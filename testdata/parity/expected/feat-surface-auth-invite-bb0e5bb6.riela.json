@@ -1,0 +1,38 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-auth-invite-bb0e5bb6",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "http://localhost/#/auth/register/WX-Wv8lR_amXBCf_bEhOsn0RofVi3YSuiUsgNRiavSM\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "http://localhost/#/auth/register/ulev6zOSnUyU2QzLecDGtYs-PsHo8UfTBVxw_UPtzeU\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

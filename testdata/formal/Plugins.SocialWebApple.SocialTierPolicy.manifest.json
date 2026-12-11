@@ -1,0 +1,46 @@
+{
+  "module": "Plugins.SocialWebApple.SocialTierPolicy",
+  "seeds": {
+    "applyDirectF2": "03d9381933776c26ef0c44e66b4b843a",
+    "applyTransition": "3e3275908629361e14369408abbd76e0",
+    "authorizeSpend": "fce312196b6757d2dba8e89c6539b7fd",
+    "checkConfirmGate": "64736777583adfd774fae3e0781bf3f7",
+    "classifyRisk": "388666f801701a121d345d6b43c8ada0",
+    "classifyTikTok": "294df2135b5974843c6de833eaab1059",
+    "edgeAllowed": "b5953bc63baa45f60864c32f9797323d",
+    "forbiddenFor": "14658c9717b2d6e821602b1bb97eea8d",
+    "reachableDeps": "787e7ce4219f500bf8369482ef573255",
+    "reachableInFuel": "1ef136fa67ade319590a20cad68436e3",
+    "reconcile": "d692ffd70cd92dcd3b530197155bf42c",
+    "resendAllowsRetry": "31d9009b7a6f84546ee22f5fd7976551",
+    "resendFollowsRedirect": "0fceeaf49acf516b9a4bfbcc33f8ae6d",
+    "tierSpec": "30cee071d1ea2ea2d768556d235047ff",
+    "tiktokAllowsRetry": "743214fa1c70275c11a406b8b3bb045e",
+    "validPluginGraph": "28f5653359b8f89bdb77a59a368dbd03"
+  },
+  "counts": {
+    "applyDirectF2": 2,
+    "applyTransition": 40,
+    "authorizeSpend": 200,
+    "checkConfirmGate": 200,
+    "classifyRisk": 200,
+    "classifyTikTok": 36,
+    "edgeAllowed": 200,
+    "forbiddenFor": 200,
+    "reachableDeps": 200,
+    "reachableInFuel": 200,
+    "reconcile": 20,
+    "resendAllowsRetry": 10,
+    "resendFollowsRedirect": 5,
+    "tierSpec": 200,
+    "tiktokAllowsRetry": 72,
+    "validPluginGraph": 200
+  },
+  "vectorsSha256": "05eb00a3a97255d04bf577bf023220175b573ca4a61265247378e3166b5c279b",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_swa/social_tier_policy.rs": "db680083b1687feebc1a1b647a251faed7fd6ce79a7dc41e9a5c9fe824f27ead",
+    "formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean": "5298abdbdff1eefa7516708476145d0707d02aba8182cea8132073e5911a17f9",
+    "formal/Oracle/Groups/PluginsSWA/Codecs/SocialTierPolicy.lean": "e4bd5931d339f261d587fcd402a0c61bb3a2290b4c8996c1341b481b8b017cf0",
+    "formal/Oracle/Groups/PluginsSWA/SocialTierPolicy.lean": "0b8f747455c15d2e30045a84b594cfb8c7d425f46a8ed31529f3ba705c8b39ee"
+  }
+}

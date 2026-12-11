@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::net::{UnixListener, UnixStream};
 
-trait PeerUid {
+pub(crate) trait PeerUid {
     fn peer_uid(&self, stream: &UnixStream) -> io::Result<u32>;
 }
 
@@ -21,7 +21,7 @@ impl PeerUid for KernelPeerUid {
     }
 }
 
-fn authorized_peer(
+pub(crate) fn authorized_peer(
     provider: &impl PeerUid,
     stream: &UnixStream,
     local: u32,
@@ -162,7 +162,12 @@ fn set_socket_mode(dir: impl AsFd, name: &std::ffi::OsStr, uid: u32, gid: u32) -
     .map_err(other)
 }
 
-async fn handle(stream: &mut UnixStream, root: &Root, dir: impl AsFd, uid: u32) -> io::Result<()> {
+pub(crate) async fn handle(
+    stream: &mut UnixStream,
+    root: &Root,
+    dir: impl AsFd,
+    uid: u32,
+) -> io::Result<()> {
     let request: Request = serde_json::from_slice(&read_frame(stream).await?).map_err(other)?;
     let head = match fs::statat(dir, ".head", AtFlags::SYMLINK_NOFOLLOW) {
         Ok(meta) => {

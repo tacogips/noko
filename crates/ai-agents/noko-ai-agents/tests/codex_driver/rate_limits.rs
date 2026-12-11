@@ -26,7 +26,7 @@ IFS= read -r first
 case "$first" in *'"method":"initialize"'*) ;; *) exit 3;; esac
 if [ "$MODE" = initialize ]; then
   : > "$MARKER"
-  while :; do :; done
+  while :; do /bin/sleep 1; done
 fi
 printf '%s\n' '{"id":0,"result":{}}'
 IFS= read -r initialized
@@ -35,12 +35,12 @@ case "$initialized" in *initialized*) ;; *) exit 4;; esac
 case "$second" in *account/rateLimits/read*) ;; *) exit 5;; esac
 if [ "$MODE" = rate ]; then
   : > "$MARKER"
-  while :; do :; done
+  while :; do /bin/sleep 1; done
 fi
 : > "$MARKER"
-while [ ! -e "$RELEASE" ]; do :; done
+while [ ! -e "$RELEASE" ]; do /bin/sleep 0.01; done
 printf '%s\n' '{"id":1,"result":{"rateLimits":{"limit":42}}}'
-while :; do :; done
+while :; do /bin/sleep 1; done
 "##,
     )
     .unwrap();
@@ -117,8 +117,13 @@ while :; do :; done
     let child = std::fs::read_to_string(&grandchild).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let gone =
-                rustix::process::test_kill_process_group(group) == Err(rustix::io::Errno::SRCH);
+            let gone = match rustix::process::test_kill_process_group(group) {
+                Err(rustix::io::Errno::SRCH) => true,
+                Ok(()) => false,
+                #[cfg(target_os = "macos")]
+                Err(rustix::io::Errno::PERM) => false,
+                Err(error) => panic!("unexpected process group check error: {error}"),
+            };
             let child_gone = !std::process::Command::new("/bin/kill")
                 .args(["-0", child.trim()])
                 .status()

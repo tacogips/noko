@@ -19,14 +19,14 @@ The root [`Cargo.toml`](Cargo.toml) configures the Phase 0 workspace (preserving
 
 ## Shipped Phase 2 AI Agents (`IMPL-02` / `IMPL-02-CONT-v2`)
 
-Phase 2 adds the AI Agents runtime library and standalone CLI binary under `unsafe_code = "forbid"` with zero `std::env` usage inside library source and zero `"gateway"` strings in user-facing output (`D12`):
+Phase 2 adds the AI Agents runtime library and standalone CLI binary under `unsafe_code = "forbid"` with zero `std::env` usage inside library source; each tool is its own `noko-*` command (`D12`):
 
 | Crate | Path | Lint Boundary | Summary |
 |---|---|---|---|
-| `noko-ai-agents` | `crates/ai-agents/noko-ai-agents` | `unsafe_code = "forbid"` | Dual-stack ACP v1/v2 `Agent`, `StreamBridge`, `PermissionBridge`, and embeddable `inproc::Host`; total injective 9-vendor `MultiVendorExecutor` (`ClaudeCode`, `Codex`, `Cursor`, `Antigravity`, `CursorApi`, `OpenAi`, `Anthropic`, `Gemini`, `OpenRouter`; no OpenCode); Codex app-server driver with isolated `CODEX_HOME`, pinned-FD ACL checks, fail-closed guarded auth write-back, and stdio `appserver::read_rate_limits`; stdio-only subscription usage (`ClaudeCode`, `Codex`); HTTP utilities (`models`, `decisions`, `transcription`); and embeddable `noko-cliargs`/`noko-buildinfo` CLI library (`server`, `client`, `readiness`, `models`, `subscription-usage`, `transcribe`, `decide`) with `--permissions` + `--agent` exit-2 mutual exclusion, raw NDJSON stdout echo, and bounded 10s teardown. |
+| `noko-ai-agents` | `crates/ai-agents/noko-ai-agents` | `unsafe_code = "forbid"` | Dual-stack ACP v1/v2 `Agent`, `StreamBridge`, `PermissionBridge`, and embeddable `inproc::Host`; multi-vendor `MultiVendorExecutor` (including Codex, Claude Code, Cursor ACP, Kiro ACP, OpenCode ACP, pi RPC, Gemini and API providers); Codex app-server driver with isolated `CODEX_HOME`, pinned-FD ACL checks, fail-closed guarded auth write-back, and stdio `appserver::read_rate_limits`; stdio-only subscription usage (`ClaudeCode`, `Codex`); HTTP utilities (`models`, `decisions`, `transcription`); and embeddable `noko-cliargs`/`noko-buildinfo` CLI library (`server`, `client`, `readiness`, `models`, `subscription-usage`, `transcribe`, `decide`) with `--permissions` + `--agent` exit-2 mutual exclusion, raw NDJSON stdout echo, and bounded 10s teardown. |
 | `noko-ai-agents-cli` | `bins/noko-ai-agents` | `unsafe_code = "forbid"` | Thin standalone `noko-ai-agents` binary composition root that snapshots `EnvMap` and CLI arguments once, installs Unix signal cancellation (`SIGINT`/`SIGTERM`/`SIGHUP`), and delegates to `noko_ai_agents::cli::run`. |
 
-The standalone `noko-ai-agents` CLI denies `cursor-acp` unless its trusted host sets both `NOKO_CURSOR_ACP_CONFINED_LAUNCHER` and `NOKO_CURSOR_ACP_WORKING_DIR` to absolute paths. The first must identify a host-provisioned launcher that enforces the required filesystem and network confinement before running the fixed Cursor ACP entry point; these settings do not create a sandbox. The launcher receives only `acp`, runs in the specified directory with an empty environment, and remains under process-group custody. Do not set these values from workflow or other untrusted input. The Phase 6 embedding host can provision the equivalent workflow-bound authority with `SdkWorkerGrant::cursor_acp`; without a grant the route denies execution.
+The standalone `noko-ai-agents` CLI denies `cursor-acp` unless its trusted host sets both `NOKO_CURSOR_ACP_CONFINED_LAUNCHER` and `NOKO_CURSOR_ACP_WORKING_DIR` to absolute paths. The first must identify a host-provisioned launcher that enforces the required filesystem and network confinement before running the fixed Cursor ACP entry point; these settings do not create a sandbox. The launcher receives only `acp`, runs in the specified directory with an empty environment, and remains under process-group custody. Do not set these values from workflow or other untrusted input. The Phase 6 embedding host can provision the equivalent workflow-bound authority with `SdkWorkerGrant::cursor_acp`; without a grant the route denies execution. The built-in model catalog has no default marker; the Cursor grant uses the lexicographically first Cursor ACP model as its default.
 
 ### TypeSafe AI / Jev decisions
 
@@ -439,3 +439,19 @@ environment variable.
 - Design specifications: [`design-docs/specs/`](design-docs/specs/) (`architecture.md`, `command.md`, `dependencies.md`, `decisions.md`, `design-aiagents-acp.md`, `design-lean-verification.md`)
 - Formal Lean 4 models: [`formal/NokoSpec/`](formal/NokoSpec/)
 - Implementation plans and schedule: [`impl-plans/README.md`](impl-plans/README.md) and [`impl-plans/SCHEDULE.md`](impl-plans/SCHEDULE.md)
+
+### Typed decision workflows
+
+The `noko/typesafe-decision` node selects the configured decision service with
+`decisionProvider` (`typesafe` or `openrouter`). It may be omitted only when
+exactly one service is available. For OpenRouter decisions, `provider` is an
+optional routing preferences object passed to OpenRouter; for example:
+
+```json
+{"decisionProvider":"openrouter","model":"perplexity/pplx-decider-v1.3","state":"Example","questions":{"relevant":{"type":"noul","instructions":"Is this relevant?"}},"provider":{"order":["perplexity"],"allow_fallbacks":false}}
+```
+
+Routing preferences are checked before dispatch, including provider lists,
+fallback and data policy flags, sorting, performance thresholds, and price
+limits. The extraction route requires a model whose catalog capability permits
+extractions.

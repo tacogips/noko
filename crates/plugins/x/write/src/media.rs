@@ -11,7 +11,6 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -276,13 +275,11 @@ impl MediaMutation {
         timeout: Duration,
     ) -> Result<Value, XErrorCode> {
         let bytes = read_admitted(&self.file_path, roots_json)?;
-        let base = Url::parse(base_url).map_err(|_| XErrorCode::ValidationError)?;
+        let base =
+            noko_httpx::validate_endpoint(base_url).map_err(|_| XErrorCode::ValidationError)?;
         let host = base.host_str().ok_or(XErrorCode::ValidationError)?;
         if !((base.scheme() == "https" && host == "api.x.com" && base.port().is_none())
-            || (base.scheme() == "http"
-                && host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())))
+            || (base.scheme() == "http" && crate::is_loopback_origin(&base)))
             || !base.username().is_empty()
             || base.password().is_some()
             || base.query().is_some()
@@ -402,8 +399,10 @@ fn read_admitted(path: &str, roots_json: Option<&str>) -> Result<Vec<u8>, XError
         };
         let relative = relative.to_str().ok_or(XErrorCode::ValidationError)?;
         let pinned = Root::open(root, true, None).map_err(|_| XErrorCode::ValidationError)?;
-        let bytes = pinned
-            .read_file(relative, MAX_BYTES)
+        let (reader, _, size) = pinned
+            .open_bounded_reader(relative, MAX_BYTES)
+            .map_err(|_| XErrorCode::ValidationError)?;
+        let bytes = crate::upload::read_bounded(reader, size, MAX_BYTES)
             .map_err(|_| XErrorCode::ValidationError)?;
         return if bytes.is_empty() {
             Err(XErrorCode::ValidationError)

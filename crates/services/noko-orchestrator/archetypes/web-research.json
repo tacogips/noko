@@ -1,0 +1,14 @@
+{
+  "id": "web-research",
+  "nodes": [
+    {
+      "id": "agent",
+      "kind": "agent",
+      "agentSandbox": "read-only",
+      "prompt": "{{variables.prompt}}",
+      "agentToolPolicy": {
+        "preset": "web-search"
+      }
+    }
+  ]
+}

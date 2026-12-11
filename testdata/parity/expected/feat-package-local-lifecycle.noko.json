@@ -1,0 +1,8 @@
+{
+  "/steps/2/events/0": {
+    "digest": "sha256:bb68f7f0871eaf75027f426b1c433cd2838def7fb8336a4e74a4814ccb13af43",
+    "name": "synthetic-package",
+    "version": "0.1.0"
+  },
+  "/steps/3/stdout": "Upsert(\"synthetic-package\")\n"
+}

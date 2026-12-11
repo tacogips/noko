@@ -1,5 +1,7 @@
 //! Read-only workflow validation and step-budget selection.
 
+mod loop_policy;
+
 use noko_workflow::{
     model::{StallRecoveryPolicy, WorkflowDefinition},
     requirements::{self, Requirement},
@@ -31,7 +33,7 @@ pub struct PreflightRequest<'a> {
     pub resume: bool,
     pub rerun: bool,
     pub max_steps: Option<u64>,
-    /// Effective loop allowance after the caller has resolved inherited settings.
+    /// Loop allowance override; zero selects the authored allowance or its default.
     pub max_loop_iterations: u64,
     pub stall_recovery: Option<&'a StallRecoveryPolicy>,
     pub supports_live_cross_workflow: bool,
@@ -51,6 +53,9 @@ pub enum PreflightError {
     InvalidWorkflow(Vec<ValidationIssue>),
     #[error("workflow requires unsupported capabilities")]
     UnsupportedFeatures(Vec<Requirement>),
+    /// A required loop policy denies a step; the message names the first denial.
+    #[error("{0}")]
+    PolicyBlocked(String),
 }
 
 /// Determine a budget without overflowing on large workflow settings.
@@ -90,6 +95,9 @@ pub fn preflight(
     let workflow = DefaultValidator
         .validate_with_payloads(request.definition, request.payloads, context)
         .map_err(PreflightError::InvalidWorkflow)?;
+    if let Some(denial) = loop_policy::first_denial(&workflow, request.payloads) {
+        return Err(PreflightError::PolicyBlocked(denial));
+    }
     if let Some(override_policy) = request.stall_recovery {
         validate_request_stall_override(&workflow.definition, override_policy)
             .map_err(PreflightError::InvalidWorkflow)?;
@@ -97,7 +105,11 @@ pub fn preflight(
     let budget = resolve_step_budget(
         request.max_steps,
         workflow.steps.len(),
-        request.max_loop_iterations,
+        if request.max_loop_iterations == 0 {
+            workflow.definition.effective_loop_limit()
+        } else {
+            request.max_loop_iterations
+        },
     );
     Ok(ValidatedRun { workflow, budget })
 }

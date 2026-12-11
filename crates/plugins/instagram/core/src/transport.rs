@@ -39,7 +39,11 @@ pub fn graph_request(
         LoginMode::Facebook => "graph.facebook.com",
         LoginMode::Instagram => "graph.instagram.com",
     };
-    if url.host_str() != Some(expected_host)
+    if url.scheme() != "https"
+        || url.host_str() != Some(expected_host)
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
         || !url.path().starts_with("/v26.0/")
         || url
             .query_pairs()
@@ -61,6 +65,8 @@ pub async fn execute_once(
     request: Request<Bytes>,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, &'static str> {
+    #[cfg(feature = "mock-provider")]
+    let request = mock_request(request)?;
     let client = HttpxClient::new(ClientOptions {
         redirect: RedirectPolicy::RefuseRedirects,
         ..ClientOptions::default()
@@ -76,6 +82,40 @@ pub async fn execute_once(
         .await
         .map(|b| b.to_vec())
         .map_err(|_| "TRANSPORT_FAILED")
+}
+
+#[cfg(feature = "mock-provider")]
+static MOCK_ORIGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Install the loopback mock origin for this process (mock-provider builds only).
+///
+/// The binary reads its environment and calls this once at startup; library code
+/// never reads the process environment. Later calls are ignored.
+#[cfg(feature = "mock-provider")]
+pub fn set_mock_origin(origin: String) {
+    let _ = MOCK_ORIGIN.set(origin);
+}
+
+// This seam is absent from normal builds and accepts only loopback IPs.
+#[cfg(feature = "mock-provider")]
+fn mock_request(mut request: Request<Bytes>) -> Result<Request<Bytes>, &'static str> {
+    let Some(origin) = MOCK_ORIGIN.get() else {
+        return Ok(request);
+    };
+    let url = noko_httpx::validate_endpoint(origin).map_err(|_| "CONFIG_INVALID")?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if url.scheme() != "http" || !loopback || url.path() != "/" {
+        return Err("CONFIG_INVALID");
+    }
+    let target = request.uri().path_and_query().ok_or("CONFIG_INVALID")?;
+    *request.uri_mut() = format!("{}{target}", origin.trim_end_matches('/'))
+        .parse()
+        .map_err(|_| "CONFIG_INVALID")?;
+    Ok(request)
 }
 
 #[cfg(test)]
@@ -109,6 +149,10 @@ mod tests {
             "//bad.example/x",
             "https://bad.example/x",
             "x?access_token=1",
+            "http://graph.instagram.com/v26.0/me",
+            "https://graph.instagram.com:8443/v26.0/me",
+            "https://user:pw@graph.instagram.com/v26.0/me",
+            "https://graph.instagram.com/v25.0/me",
         ] {
             assert!(
                 graph_request(

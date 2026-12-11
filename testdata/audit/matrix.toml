@@ -1,0 +1,163 @@
+[[area]]
+name = "Extraction"
+
+[[area.gate]]
+id = "extraction"
+command = "mise exec -- cargo nextest run --locked --offline -p noko-audit --test audit_success"
+evidence = ["extraction.log"]
+required = true
+
+[[area]]
+name = "Ledgers"
+
+[[area.gate]]
+id = "audit-check"
+command = 'env HOME="$task_home" NOKO_STATE_DIR="$task_home/state" "$bin" check --trees testdata/audit/trees.json --ledgers testdata/audit --search-path "$PATH" --nextest-list "$out/nextest-list.json" --matrix testdata/audit/matrix.toml --root "$out" --head "$rev" --decisions target/IMPL-07/p7-decisions.md'
+evidence = ["audit-check.log"]
+required = true
+
+[[area.gate]]
+id = "ledger-negative"
+command = "mise exec -- cargo nextest run --locked --offline -p noko-audit --test ledger_negative"
+evidence = ["ledger-negative.log"]
+required = true
+
+[[area]]
+name = "Policy"
+
+[[area.gate]]
+id = "surface"
+command = "mise exec -- cargo nextest run --locked --offline --test contract_surface --test cli_excluded_legacy"
+evidence = ["policy-surface.log"]
+required = true
+
+[[area.gate]]
+id = "archtest"
+command = "mise run archtest"
+evidence = ["archtest.log"]
+required = true
+
+[[area.gate]]
+id = "policy-cutover"
+command = "mise exec -- cargo nextest run --locked --offline -p noko-archtest --test policy_cutover"
+evidence = ["policy-release.log"]
+required = true
+
+[[area.gate]]
+id = "release-bijection"
+command = "mise exec -- cargo nextest run --locked --offline -p noko-release-units --test cutover_bijection"
+evidence = ["release-bijection.log"]
+required = true
+
+[[area.gate]]
+id = "plugin-lifecycle"
+command = "mise exec -- cargo nextest run --locked --offline -p noko-plugin --test installed_lifecycle_contract --test linked_lifecycle_contract"
+evidence = ["plugin-lifecycle.log"]
+required = true
+
+[[area]]
+name = "Documentation"
+
+[[area.gate]]
+id = "px-docs"
+command = "mise run p10:px-docs"
+evidence = ["px-docs.log"]
+required = true
+
+[[area.gate]]
+id = "examples"
+command = "mise exec -- cargo nextest run --locked --offline --test examples_conformance"
+evidence = ["examples.log"]
+required = true
+
+[[area.gate]]
+id = "containers"
+waiver_ref = "D37"
+command = "mise run p10:containers"
+evidence = ["containers.log"]
+required = true
+
+[[area]]
+name = "Release"
+
+[[area.gate]]
+id = "macos"
+command = "mise run p10:platform-macos"
+evidence = ["macos.log"]
+required = true
+
+[[area.gate]]
+id = "linux-user"
+waiver_ref = "D37"
+command = "mise exec -- cargo nextest run --workspace --locked --offline --no-fail-fast"
+evidence = ["linux-user.log"]
+required = true
+
+[[area.gate]]
+id = "linux-root"
+command = "mise exec -- cargo nextest run --workspace --locked --offline --no-fail-fast"
+evidence = ["linux-root.log"]
+required = true
+waiver_ref = "D-OWNER-PLATFORM-MATRIX"
+
+[[area.gate]]
+id = "linux-x64"
+waiver_ref = "D37"
+# Owner decision or a real runner command and evidence are still required.
+command = "linux-x64"
+evidence = ["linux-x64.log"]
+required = true
+
+[[area.gate]]
+id = "formal-verify"
+command = "mise run formal:verify"
+evidence = ["formal.log"]
+required = true
+
+[[area.gate]]
+id = "formal-test"
+command = "env NOKO_FORMAL_ORACLE=1 mise run formal:test"
+evidence = ["formal-test.log"]
+required = true
+
+[[area.gate]]
+id = "theorem"
+command = "mise exec -- cargo nextest run --locked --offline -p noko-audit --test lean_vectors --test theorem_correspondence"
+evidence = ["theorem.log"]
+required = true
+
+[[area.gate]]
+id = "supply-chain"
+command = "mise run p10:supply-chain"
+evidence = ["supply-chain.log"]
+required = true
+
+[[area.gate]]
+id = "gitleaks"
+command = "mise run p10:gitleaks"
+evidence = ["gitleaks.log"]
+required = true
+
+[[area.gate]]
+id = "privacy"
+command = "mise run p10:privacy-gate"
+evidence = ["privacy.log"]
+required = true
+
+[[area.gate]]
+id = "perf"
+command = "mise run p10:perf"
+evidence = ["perf.log"]
+required = true
+
+[[area.gate]]
+id = "live"
+command = 'env HOME="$task_home" NOKO_STATE_DIR="$task_home/state" "$bin" live --ledger testdata/audit/live-evidence.toml --decisions target/IMPL-07/p7-decisions.md --root .'
+evidence = ["live.log"]
+required = true
+
+[[area.gate]]
+id = "audit-vectors"
+command = "mise run p10:audit-vectors -- --check"
+evidence = ["audit-vectors.log"]
+required = true

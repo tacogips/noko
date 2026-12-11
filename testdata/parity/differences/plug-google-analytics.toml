@@ -1,0 +1,12 @@
+[[difference]]
+id = "DIFF-P11-GOOGLE-ANALYTICS-LIFECYCLE"
+case_ids = ["plug-plugin-google-analytics-actions-admin-607416e6", "plug-plugin-google-analytics-actions-read-ff7d12c8", "plug-plugin-google-analytics-actions-write-54afd6f5", "plug-plugin-google-analytics-commands-google-analytics-admin-9ffbd6f0", "plug-plugin-google-analytics-commands-google-analytics-reader-0625f24a", "plug-plugin-google-analytics-commands-google-analytics-writer-666b8391"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Riela rejects plugin lifecycle commands; the installed lifecycle is a Noko contract."
+test = "plug-plugin-google-analytics-actions-admin-607416e6"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"

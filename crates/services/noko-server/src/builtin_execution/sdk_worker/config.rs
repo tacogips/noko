@@ -38,19 +38,26 @@ pub fn parse(
     {
         return Err(invalid());
     }
-    let model = if grant.kind == SdkWorkerKind::Cursor {
-        if config.contains_key("model")
-            || config.contains_key("maxTokens")
-            || config.contains_key("systemPromptTemplate")
+    if matches!(
+        grant.kind,
+        SdkWorkerKind::Cursor | SdkWorkerKind::Kiro | SdkWorkerKind::OpenCode | SdkWorkerKind::Pi
+    ) && (config.contains_key("maxTokens") || config.contains_key("systemPromptTemplate"))
+    {
+        return Err(invalid());
+    }
+    let model = match config.get("model") {
+        None if matches!(
+            grant.kind,
+            SdkWorkerKind::Cursor
+                | SdkWorkerKind::Kiro
+                | SdkWorkerKind::OpenCode
+                | SdkWorkerKind::Pi
+        ) =>
         {
-            return Err(invalid());
+            grant.default_model.clone()
         }
-        String::new()
-    } else {
-        match config.get("model") {
-            Some(Value::String(model)) if grant.models.contains(model) => model.clone(),
-            _ => return Err(invalid()),
-        }
+        Some(Value::String(model)) if grant.models.contains(model) => model.clone(),
+        _ => return Err(invalid()),
     };
     let max_tokens = match config.get("maxTokens") {
         None => None,

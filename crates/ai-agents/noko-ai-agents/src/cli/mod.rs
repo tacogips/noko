@@ -1,6 +1,10 @@
 //! Embeddable command-line interface.
 mod client;
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub use client::formal_hooks;
 mod commands;
+mod openrouter_decisions;
 mod server;
 mod typesafe;
 use crate::{
@@ -9,6 +13,7 @@ use crate::{
         acp_external::{AcpBackend, ConfinedAcpExecutor},
         dispatch::MultiVendorExecutor,
         httpturn::{HttpxTransport, StreamingHttpTransport},
+        pi_rpc::ConfinedPiExecutor,
     },
     executor::{
         DefaultReadinessChecker, Executor, ReadinessChecker, ReadinessParams, ReadinessStatus,
@@ -26,6 +31,9 @@ pub struct CliIo {
     pub stderr: Box<dyn AsyncWrite + Send + Unpin>,
 }
 
+const PI_RPC_WORKING_DIR: &str = "NOKO_PI_RPC_WORKING_DIR";
+const OPENCODE_ACP_WORKING_DIR: &str = "NOKO_OPENCODE_ACP_WORKING_DIR";
+const KIRO_ACP_WORKING_DIR: &str = "NOKO_KIRO_ACP_WORKING_DIR";
 const CURSOR_ACP_WORKING_DIR: &str = "NOKO_CURSOR_ACP_WORKING_DIR";
 
 pub async fn run(args: Vec<String>, env: EnvMap, io: CliIo, cancel: CancellationToken) -> i32 {
@@ -60,6 +68,91 @@ pub async fn run(args: Vec<String>, env: EnvMap, io: CliIo, cancel: Cancellation
             let mut stderr = io.stderr;
             let _ = stderr
                 .write_all(b"UsageError: incomplete trusted Cursor ACP configuration\n")
+                .await;
+            return 2;
+        }
+    }
+    match (
+        env.get("NOKO_KIRO_ACP_CONFINED_LAUNCHER"),
+        env.get(KIRO_ACP_WORKING_DIR),
+    ) {
+        (None, None) => {}
+        (Some(launcher), Some(cwd)) => {
+            match ConfinedAcpExecutor::new(
+                AcpBackend::Kiro,
+                launcher.into(),
+                cwd.into(),
+                clock.clone(),
+            ) {
+                Ok(kiro) => executor = executor.with_kiro_acp_launcher(kiro),
+                Err(_) => {
+                    let mut stderr = io.stderr;
+                    let _ = stderr
+                        .write_all(b"UsageError: invalid trusted Kiro ACP configuration\n")
+                        .await;
+                    return 2;
+                }
+            }
+        }
+        _ => {
+            let mut stderr = io.stderr;
+            let _ = stderr
+                .write_all(b"UsageError: incomplete trusted Kiro ACP configuration\n")
+                .await;
+            return 2;
+        }
+    }
+    match (
+        env.get("NOKO_OPENCODE_ACP_CONFINED_LAUNCHER"),
+        env.get(OPENCODE_ACP_WORKING_DIR),
+    ) {
+        (None, None) => {}
+        (Some(launcher), Some(cwd)) => match ConfinedAcpExecutor::new(
+            AcpBackend::OpenCode,
+            launcher.into(),
+            cwd.into(),
+            clock.clone(),
+        ) {
+            // The standalone CLI has no catalog grant, so it permits only the
+            // OpenCode default placeholder model. Hosts may grant explicit models.
+            Ok(opencode) => executor = executor.with_opencode_acp_launcher(opencode),
+            Err(_) => {
+                let mut stderr = io.stderr;
+                let _ = stderr
+                    .write_all(b"UsageError: invalid trusted OpenCode ACP configuration\n")
+                    .await;
+                return 2;
+            }
+        },
+        _ => {
+            let mut stderr = io.stderr;
+            let _ = stderr
+                .write_all(b"UsageError: incomplete trusted OpenCode ACP configuration\n")
+                .await;
+            return 2;
+        }
+    }
+    match (
+        env.get("NOKO_PI_RPC_CONFINED_LAUNCHER"),
+        env.get(PI_RPC_WORKING_DIR),
+    ) {
+        (None, None) => {}
+        (Some(launcher), Some(cwd)) => {
+            match ConfinedPiExecutor::new(launcher.into(), cwd.into(), clock.clone()) {
+                Ok(pi) => executor = executor.with_pi_rpc_launcher(pi),
+                Err(_) => {
+                    let mut stderr = io.stderr;
+                    let _ = stderr
+                        .write_all(b"UsageError: invalid trusted pi RPC configuration\n")
+                        .await;
+                    return 2;
+                }
+            }
+        }
+        _ => {
+            let mut stderr = io.stderr;
+            let _ = stderr
+                .write_all(b"UsageError: incomplete trusted pi RPC configuration\n")
                 .await;
             return 2;
         }

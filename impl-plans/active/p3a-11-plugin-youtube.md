@@ -99,3 +99,12 @@ Run in foreground from repo root (all must exit `0`):
 - Added default synthetic loopback coverage through the production upload, caption, privacy, and subscription request builders and transport. Tests cover ownership checks, request data, success fields, bounded responses, redacted transport errors, and one dispatch for failed mutations, sessions, and chunks; production origins and read-only smoke remain unchanged.
 - Locked offline Rust 1.100 writer tests passed 11/11; strict all-targets Clippy, scoped formatting, and touched-file line limits passed. Complete logs and exit statuses: `target/youtube-write-verification/`.
 - Provider error-body redaction remains open: subscription, privacy, and caption APIs currently return raw provider status and body. Existing semantics were preserved. Broader plan completion criteria remain open.
+
+### Session: 2026-12-03 — P11-CAP-YOUTUBE capability closeout
+- Wired the existing refresh module into core and added private-store auth login, status, refresh, and logout with injected browser and transport dependencies; both bins resolve credentials and dispatch auth.
+- Added the bounded read-only YouTube collect workflow and reader dispatch, and connected validated video files to the resumable upload implementation. Added synthetic mock and isolated bin coverage; the manifest binding remains unchanged under W3-AMEND-01.
+- Final verification and any remaining limitations are recorded in `target/IMPL-07/evidence/P11-CAP-YOUTUBE/`; broader plan completion criteria remain open pending review.
+
+### Session: 2026-12-03 — P11-CAP-YOUTUBE review repair
+- Restricted collect credential resolution to its two allowlisted environment inputs, without reading saved credentials or refreshing tokens. Added reader regression coverage for ignored saved credentials and both supplied credential forms.
+- Verification evidence and remaining review observations are recorded in `target/IMPL-07/evidence/P11-CAP-YOUTUBE/`.

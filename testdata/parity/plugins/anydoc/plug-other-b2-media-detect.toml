@@ -1,0 +1,32 @@
+id = "plug-other-b2-media-detect"
+products = ["noko", "riela"]
+netguard = "sandbox"
+fixture = "fixtures/plug-other-b2/media"
+private_fixture_dirs = ["home", "home/.noko", "home/.noko/nokoapp"]
+mocks = []
+normalize = []
+
+[env]
+HOME = "${fixture}/home"
+
+# Compare the recorded upstream result with a node-bound Noko attachment on Linux.
+# The Docker profile is admitted only on Linux; FFmpeg executes in the container.
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "fixture", "--workflow-definition-dir", "${fixture}/${product}", "--variables", '{"mediaPath":"${fixture}/synthetic-av.mkv"}', "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+args_noko = ["workflow", "run", "fixture", "--workflow-definition-dir", "${fixture}/${product}", "--attach", "video=${fixture}/synthetic-av.mkv:source", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+env_noko = { NOKO_DEFAULT_CONTAINER_PROFILE = "media" }
+difference = "DIFF-P11-OTHER-B2-MEDIA"
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/0/events/0/rootOutput/videoFrames/kept"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/0/events/0/rootOutput/videoFrames/sampled"
+rule = "equivalent"

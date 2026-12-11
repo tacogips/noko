@@ -1,0 +1,12 @@
+[[difference]]
+id = "DIFF-P11-GOOGLE-SERVICE-LIFECYCLE"
+case_ids = ["plug-plugin-google-service-actions-admin-d757c92d", "plug-plugin-google-service-actions-auth-75259ee7", "plug-plugin-google-service-actions-delete-68bf9811", "plug-plugin-google-service-actions-read-0aa801fc", "plug-plugin-google-service-actions-write-92e2b8d3", "plug-plugin-google-service-commands-google-service-admin-69b757e1", "plug-plugin-google-service-commands-google-service-auth-0b0d13f9", "plug-plugin-google-service-commands-google-service-deleter-5d8fb532", "plug-plugin-google-service-commands-google-service-reader-0de1507a", "plug-plugin-google-service-commands-google-service-writer-eb4678b5"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Riela rejects plugin lifecycle commands; the installed lifecycle is a Noko contract."
+test = "plug-plugin-google-service-actions-admin-d757c92d"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"

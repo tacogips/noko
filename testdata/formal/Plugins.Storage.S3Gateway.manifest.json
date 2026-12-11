@@ -1,0 +1,48 @@
+{
+  "module": "Plugins.Storage.S3Gateway",
+  "seeds": {
+    "acceptChunk": "c722574187ad0a77ef21db47e094a674",
+    "authorize": "b2443b2ca79f1097e3094fc752457001",
+    "decodePageToken": "367c221a438d4927a86a8634174f870e",
+    "mapError": "c55bc5ec19807b0af2c457d7b1c97b47",
+    "nextChunk": "b2fc2fcbb1a387f25618d8cac67d8a35",
+    "parseEntityTag": "8611d900abb0ccc630aea58b4de147e3",
+    "parsePrincipalId": "ee5f23443a47cb0ebe1284deaac58025",
+    "parseVersionToken": "2666c58c7ae447e54a50e65319894805",
+    "sigv4Policy": "43a25b22ee03e0b8e1e089b197f6fe0c",
+    "validBucketName": "3b58dbefae8319ff9def6453cb8d1489",
+    "validCredentialEntry": "86ae64f2b8faf868789f53e2775e5033",
+    "validListener": "415082230cac1f43e5f2192069fd5cde",
+    "validObjectKey": "5f30f0a148cb0dbb2c4b6c23f45b64a6",
+    "validSimpleIdentifier": "8b9e682ceaf0f53cc74f3b8e9b6ac54e",
+    "validTimestampFields": "8d66417820437fc2c200940c0e33a4d7",
+    "verifyInboundHeader": "34ad4311715ebc52b025fdbcb7b331a9",
+    "verifyInboundPresigned": "4163b0c06c4f7ac1701c6d97e58271df"
+  },
+  "counts": {
+    "acceptChunk": 200,
+    "authorize": 200,
+    "decodePageToken": 200,
+    "mapError": 14,
+    "nextChunk": 200,
+    "parseEntityTag": 200,
+    "parsePrincipalId": 200,
+    "parseVersionToken": 200,
+    "sigv4Policy": 200,
+    "validBucketName": 200,
+    "validCredentialEntry": 200,
+    "validListener": 16,
+    "validObjectKey": 200,
+    "validSimpleIdentifier": 200,
+    "validTimestampFields": 200,
+    "verifyInboundHeader": 200,
+    "verifyInboundPresigned": 200
+  },
+  "vectorsSha256": "ff5e95c18a2adb5d3be7cc32fbc44722334508440f33ef5aa5314f6d14007657",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_storage/s3_gateway.rs": "eef86b6ccd84ca6d689e960ba69b1bcd1eac45b8e65116423b8e58bfc6c3298c",
+    "formal/NokoSpec/Plugins/Storage/S3Gateway.lean": "1abebcf1d07cc92a154569e92f2cb16dbb3f52f45ba39369eedda01b87bce58e",
+    "formal/Oracle/Groups/PluginsStorage/Codecs/S3Gateway.lean": "1403136fa97eb02464ca93b026054792efc8d45573c68f73b33bbd3d89e23739",
+    "formal/Oracle/Groups/PluginsStorage/S3Gateway.lean": "00e5c4f980233993eec64b67e58bbfa3cbeed29b1db630a3f19017828b7994c9"
+  }
+}

@@ -34,7 +34,7 @@ impl SqliteExecutionReader {
         };
         let owned = self
             .store
-            .load_owned_snapshot(&id, &principal.id)
+            .load_owned_snapshot(&id, principal.id())
             .map_err(|_| ExecutionRejection {
                 code: "EXECUTION_READ_FAILED".into(),
                 message: "Unable to read workflow execution".into(),

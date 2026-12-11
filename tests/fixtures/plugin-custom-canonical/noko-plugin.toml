@@ -1,0 +1,8 @@
+id = 'fixture-custom'
+name = 'Fixture custom'
+version = '1.0.0'
+
+[[actions]]
+name = 'run'
+executable = 'bin/run'
+workflow_ids = ['fixture-publisher/hello']

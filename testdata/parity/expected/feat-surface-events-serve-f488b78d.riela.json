@@ -1,0 +1,68 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-events-serve-f488b78d",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "bindings/parity-binding.json": "7585d927dc1aa35560b7dc5146e51cc9728814bf70546ca4b3d016707f7d7111",
+          "sources/parity-webhook.json": "9993681bccb3d46379fce2ebbda0f896cce9abba5abe29fd5fc6a71cd77ff17a"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"command\":\"serve\",\"records\":[\"eventRoot=${fixture}\\/riela-event-root\",\"mode=event-live\",\"status=unavailable\",\"unsupportedLiveSources=parity-webhook:webhook\"],\"scope\":\"events\",\"status\":\"failed\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "serve",
+            "records": [
+              "eventRoot=${fixture}/riela-event-root",
+              "mode=event-live",
+              "status=unavailable",
+              "unsupportedLiveSources=parity-webhook:webhook"
+            ],
+            "scope": "events",
+            "status": "failed"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "bindings/parity-binding.json": "7585d927dc1aa35560b7dc5146e51cc9728814bf70546ca4b3d016707f7d7111",
+          "sources/parity-webhook.json": "9993681bccb3d46379fce2ebbda0f896cce9abba5abe29fd5fc6a71cd77ff17a"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

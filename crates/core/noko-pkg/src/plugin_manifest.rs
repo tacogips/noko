@@ -24,6 +24,8 @@ pub struct PluginManifest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actions: Option<Vec<Action>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<Command>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<Event>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup: Option<Vec<Startup>>,
@@ -60,6 +62,67 @@ pub struct Action {
     pub timeout_seconds: Option<u64>,
 }
 
+/// A fixed executable exposed as a CLI command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Command {
+    pub name: String,
+    pub executable: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_scopes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_flags"
+    )]
+    pub flags: Option<Vec<CommandFlag>>,
+}
+
+/// A declared command flag, without the leading dashes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandFlag {
+    pub name: String,
+    pub takes_value: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeatable: Option<bool>,
+}
+
+fn deserialize_flags<'de, D>(deserializer: D) -> Result<Option<Vec<CommandFlag>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EmptyFlag {}
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum FlagEntry {
+        Flag(CommandFlag),
+        Empty(EmptyFlag),
+    }
+    let entries = Vec::<FlagEntry>::deserialize(deserializer)?;
+    if matches!(entries.as_slice(), [FlagEntry::Empty(_)]) {
+        return Ok(Some(Vec::new()));
+    }
+    entries
+        .into_iter()
+        .map(|entry| match entry {
+            FlagEntry::Flag(flag) => Ok(flag),
+            FlagEntry::Empty(_) => Err(serde::de::Error::custom(
+                "an empty flags table must be the only entry",
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
 /// A host event handler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +136,12 @@ pub struct Event {
     pub host_scopes: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<Vec<String>>,
 }
 
 /// A host-supervised startup process.
@@ -87,6 +156,26 @@ pub struct Startup {
     pub host_scopes: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restart_policy: Option<String>,
+}
+
+pub(crate) fn valid_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 63
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub(crate) fn valid_plugin_id(value: &str) -> bool {
+    valid_name(value)
+        && !["apple", "kaiba", "monja"]
+            .iter()
+            .any(|p| value.starts_with(p))
+        && !["noko", "all", "local"].contains(&value)
 }
 
 impl PluginManifest {
@@ -115,28 +204,12 @@ impl PluginManifest {
     /// Validate package metadata and the security-sensitive action bindings.
     pub fn validate(&self) -> Result<(), &'static str> {
         use std::collections::HashSet;
-        fn valid_name(value: &str) -> bool {
-            !value.is_empty()
-                && value.len() <= 63
-                && value
-                    .bytes()
-                    .next()
-                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        }
         fn valid_executable(value: &str) -> bool {
             noko_fsafe::valid_rel(value)
                 && !value.chars().any(char::is_control)
                 && !value.contains(['\\', ':'])
         }
-        if !valid_name(&self.id)
-            || ["apple", "kaiba", "monja"]
-                .iter()
-                .any(|p| self.id.starts_with(p))
-            || ["noko", "all", "local"].contains(&self.id.as_str())
-        {
+        if !valid_plugin_id(&self.id) {
             return Err("invalid or reserved plugin id");
         }
         if self.name.trim().is_empty()
@@ -212,6 +285,36 @@ impl PluginManifest {
             }
         }
         names.clear();
+        for command in self.commands.as_deref().unwrap_or_default() {
+            let mut flags = HashSet::new();
+            if !valid_name(&command.name)
+                || ["apple", "kaiba", "monja"]
+                    .iter()
+                    .any(|p| command.name.starts_with(p))
+                || ["noko", "all", "local"].contains(&command.name.as_str())
+                || !names.insert(&command.name)
+                || !(valid_executable(&command.executable)
+                    || is_shipped_executable_name(&command.executable))
+                || !valid_args(command.args.as_deref())
+                || !valid_scopes(command.host_scopes.as_deref())
+                || command
+                    .timeout_seconds
+                    .is_some_and(|n| !(1..=3600).contains(&n))
+                || command
+                    .description
+                    .as_ref()
+                    .is_some_and(|s| s.len() > 512 || s.chars().any(char::is_control))
+                || command
+                    .flags
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|flag| !valid_name(&flag.name) || !flags.insert(&flag.name))
+            {
+                return Err("invalid command");
+            }
+        }
+        names.clear();
         for event in self.events.as_deref().unwrap_or_default() {
             if !valid_name(&event.name)
                 || !names.insert(&event.name)
@@ -223,11 +326,41 @@ impl PluginManifest {
                     .on
                     .iter()
                     .any(|name| name.is_empty() || name.chars().any(char::is_control))
-                || event
-                    .timeout_seconds
-                    .is_some_and(|n| !(1..=3600).contains(&n))
             {
                 return Err("invalid event");
+            }
+            let stream = match event.mode.as_deref() {
+                None | Some("oneshot") => false,
+                Some("stream") => true,
+                Some(_) => return Err("invalid events.mode"),
+            };
+            if event
+                .network
+                .as_deref()
+                .is_some_and(|n| !["none", "egress"].contains(&n))
+            {
+                return Err("invalid events.network");
+            }
+            if (stream && event.on.as_slice() != ["source.stream"])
+                || (!stream && event.on.iter().any(|name| name == "source.stream"))
+            {
+                return Err("invalid events.on");
+            }
+            let max_timeout = if stream { 86400 } else { 3600 };
+            if event
+                .timeout_seconds
+                .is_some_and(|n| !(1..=max_timeout).contains(&n))
+            {
+                return Err("invalid events.timeout_seconds");
+            }
+            let mut env_names = HashSet::new();
+            let env = event.env.as_deref().unwrap_or_default();
+            if env.len() > 32
+                || env
+                    .iter()
+                    .any(|name| !granted_env_name_allowed(name) || !env_names.insert(name))
+            {
+                return Err("invalid events.env");
             }
         }
         names.clear();
@@ -299,6 +432,10 @@ fn valid_semver(version: &str) -> bool {
     })
 }
 
+#[path = "../../../services/noko-sandbox/src/grant_name.rs"]
+mod grant_name;
+use grant_name::granted_environment_name_allowed as granted_env_name_allowed;
+
 fn valid_args(values: Option<&[String]>) -> bool {
     values
         .unwrap_or_default()
@@ -328,6 +465,7 @@ fn plugin_keys(value: &Value) -> Result<(), DecodeError> {
             "platforms",
             "build",
             "actions",
+            "commands",
             "events",
             "startup",
         ],
@@ -351,6 +489,24 @@ fn plugin_keys(value: &Value) -> Result<(), DecodeError> {
             ],
         )
     })?;
+    elements(value, "commands", "", |entry, path| {
+        object_keys(
+            entry,
+            path,
+            &[
+                "name",
+                "executable",
+                "args",
+                "description",
+                "host_scopes",
+                "timeout_seconds",
+                "flags",
+            ],
+        )?;
+        elements(entry, "flags", path, |flag, path| {
+            object_keys(flag, path, &["name", "takes_value", "repeatable"])
+        })
+    })?;
     elements(value, "events", "", |entry, path| {
         object_keys(
             entry,
@@ -362,6 +518,9 @@ fn plugin_keys(value: &Value) -> Result<(), DecodeError> {
                 "args",
                 "host_scopes",
                 "timeout_seconds",
+                "mode",
+                "network",
+                "env",
             ],
         )
     })?;

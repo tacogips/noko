@@ -3,7 +3,7 @@ use super::media::{MediaArtifactReference, verify_batch_reference, verify_refere
 use noko_session::{Attachment, AttachmentProjector, ProjectedAttachment, ProjectionError};
 use std::{path::PathBuf, sync::Arc};
 
-pub(super) struct MediaArtifactProjector {
+pub struct MediaArtifactProjector {
     pub root: PathBuf,
     pub pinned_root: Arc<noko_fsafe::Root>,
     pub max_input_bytes: u64,

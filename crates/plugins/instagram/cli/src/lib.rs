@@ -8,6 +8,7 @@ pub struct Arguments {
     pub config: Option<String>,
     pub profile: Option<String>,
     pub cursor: Option<String>,
+    pub fields: Vec<String>,
     pub yes: bool,
     pub offline: bool,
 }
@@ -43,7 +44,7 @@ pub fn scan(args: &[String]) -> Result<Arguments, &'static str> {
                 index += 1;
                 let value = args
                     .get(index)
-                    .filter(|v| !v.is_empty())
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
                     .ok_or("missing option value")?
                     .clone();
                 let slot = match option {
@@ -55,7 +56,19 @@ pub fn scan(args: &[String]) -> Result<Arguments, &'static str> {
                     return Err("duplicate option");
                 }
             }
-            option @ ("--username"
+            "--field" => {
+                index += 1;
+                result.fields.push(
+                    args.get(index)
+                        .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                        .ok_or("missing option value")?
+                        .clone(),
+                );
+            }
+            option @ ("--account"
+            | "--body-file"
+            | "--signature"
+            | "--username"
             | "--max-width"
             | "--comments-limit"
             | "--comments-after"
@@ -77,7 +90,7 @@ pub fn scan(args: &[String]) -> Result<Arguments, &'static str> {
                 index += 1;
                 let value = args
                     .get(index)
-                    .filter(|v| !v.is_empty())
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
                     .ok_or("missing option value")?
                     .clone();
                 if result
@@ -128,14 +141,52 @@ pub async fn token(
     profile: &noko_plugin_instagram_core::config::Credential,
     env: &noko_tool_kit::EnvMap,
 ) -> Result<zeroize::Zeroizing<String>, &'static str> {
+    resolve_secret(profile, env, "access_token_ref").await
+}
+
+/// Resolve a named profile secret.
+pub async fn resolve_secret(
+    profile: &noko_plugin_instagram_core::config::Credential,
+    env: &noko_tool_kit::EnvMap,
+    key: &str,
+) -> Result<zeroize::Zeroizing<String>, &'static str> {
     use noko_plugin_instagram_core::SecretRef;
     let raw = profile
         .fields
-        .get("access_token_ref")
+        .get(key)
         .and_then(toml::Value::as_str)
         .ok_or("CONFIG_INVALID")?;
     let value = match SecretRef::parse(raw)? {
-        SecretRef::Env(name) => env.get(&name).cloned().ok_or("CONFIG_INVALID")?,
+        SecretRef::Env(name) => {
+            struct EnvResolver<'a>(&'a noko_tool_kit::EnvMap);
+            impl noko_plugin_instagram_core::SecretResolver for EnvResolver<'_> {
+                fn resolve(
+                    &self,
+                    secret: &SecretRef,
+                ) -> Result<zeroize::Zeroizing<String>, String> {
+                    match secret {
+                        SecretRef::Env(name) => self
+                            .0
+                            .get(name)
+                            .cloned()
+                            .map(zeroize::Zeroizing::new)
+                            .ok_or_else(|| "CONFIG_INVALID".to_owned()),
+                        _ => Err("CONFIG_INVALID".to_owned()),
+                    }
+                }
+            }
+            use noko_plugin_instagram_core::SecretResolver;
+            return EnvResolver(env)
+                .resolve(&SecretRef::Env(name))
+                .map_err(|_| "CONFIG_INVALID")
+                .and_then(|value| {
+                    if value.is_empty() {
+                        Err("CONFIG_INVALID")
+                    } else {
+                        Ok(value)
+                    }
+                });
+        }
         SecretRef::Kinko(name) => {
             let client = noko_kinko::KinkoClient::new(
                 "kinko".into(),
@@ -184,5 +235,13 @@ mod tests {
             ]))
             .is_ok()
         );
+    }
+
+    #[test]
+    fn scanner_rejects_flags_as_option_values() {
+        for option in ["--config", "--field", "--account"] {
+            let args = [option.to_owned(), "--yes".to_owned()];
+            assert_eq!(scan(&args), Err("missing option value"), "{option}");
+        }
     }
 }

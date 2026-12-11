@@ -95,7 +95,6 @@ impl MediaHost {
         {
             return Err(invalid());
         }
-        let ports = self.local.as_ref().ok_or_else(invalid)?;
         let timeout = options
             .timeout_ms
             .map(Duration::from_millis)
@@ -105,9 +104,9 @@ impl MediaHost {
             .checked_add(timeout)
             .ok_or_else(invalid)?;
         let pins = self.tools.clone().ok_or_else(invalid)?;
-        pins.recheck()?;
+        let runner = self.container_runner.as_ref().ok_or_else(invalid)?;
         let nonce = (!options.cache.unwrap_or(true)).then(|| uuid::Uuid::new_v4().to_string());
-        let identity = json!({"route":"video-frames","version":1,"grant":self.grant_identity,"input":reference.sha256,"interval":interval,"threshold":threshold,"width":width,"carry":options.carry_forward.unwrap_or(true),"segments":options.segments,"nonce":nonce});
+        let identity = json!({"route":"video-frames","version":1,"grant":self.grant_identity,"input":reference.sha256,"interval":interval,"threshold":threshold,"width":width,"carry":options.carry_forward.unwrap_or(true),"segments":options.segments,"tools":pins.identity(),"nonce":nonce});
         let cached = if options.cache.unwrap_or(true) {
             lookup_batch(
                 &self.cache,
@@ -131,14 +130,12 @@ impl MediaHost {
                 .admit(AdmissionContext {
                     parent: self.pinned_root.clone(),
                     parent_path: &self.grant.output_root,
-                    runner: &ports.runner,
-                    pool: &ports.pool,
-                    lifecycle: &ports.lifecycle,
+                    runner,
                     timeout: deadline.saturating_duration_since(tokio::time::Instant::now()),
                     cancel: &request.cancel,
                 })
                 .await?;
-            let mut stage = BatchStage::create(self.pinned_root.clone())?;
+            let mut stage = BatchStage::create(self.pinned_root.clone(), &self.grant.output_root)?;
             let pin = stage.copy_input_checked(
                 &self.pinned_root,
                 &self.grant.output_root,
@@ -147,34 +144,27 @@ impl MediaHost {
                 || !request.cancel.is_cancelled() && tokio::time::Instant::now() < deadline,
             )?;
             let stage = Arc::new(stage);
-            let work = stage.work_path(&self.grant.output_root);
             let invoke = |operation, probe| -> Result<_, AdapterError> {
                 Ok(ffmpeg::run(Execution {
                     tool: if probe { &tools.ffprobe } else { &tools.ffmpeg },
-                    lifecycle: &ports.lifecycle,
-                    pool: &ports.pool,
-                    runner: &ports.runner,
+                    runner,
                     custody: stage.clone(),
                     cancel: &request.cancel,
                     deadline,
                     timeout,
-                    work: &work,
-                    input: stage.child_input_fd(&pin)?,
+                    input: stage.input_mount(&pin)?,
                     operation,
                 }))
             };
             let invoke_frame = |operation| -> Result<_, AdapterError> {
                 Ok(ffmpeg::run_frame(Execution {
                     tool: &tools.ffmpeg,
-                    lifecycle: &ports.lifecycle,
-                    pool: &ports.pool,
-                    runner: &ports.runner,
+                    runner,
                     custody: stage.clone(),
                     cancel: &request.cancel,
                     deadline,
                     timeout,
-                    work: &work,
-                    input: stage.child_input_fd(&pin)?,
+                    input: stage.input_mount(&pin)?,
                     operation,
                 }))
             };
@@ -229,7 +219,7 @@ impl MediaHost {
                     let result = if matches!(first, Err(ffmpeg::RunError::ProcessExit))
                         && pos + 1 == kept.len()
                         && !request.cancel.is_cancelled()
-                        && ports.lifecycle.teardown_verified()
+                        && self.container_lifecycle.teardown_verified()
                     {
                         invoke_frame(Operation::Jpeg {
                             timestamp: time,
@@ -252,6 +242,7 @@ impl MediaHost {
                         }
                         Err(ffmpeg::RunError::ProcessExit) => {}
                         Err(ffmpeg::RunError::Unsafe(e)) => return Err(e),
+                        Err(ffmpeg::RunError::Cancelled) => return Err(invalid()),
                     }
                 }
             } else {

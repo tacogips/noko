@@ -129,6 +129,17 @@ impl PinnedFile {
         self.require_current()?;
         Ok(bytes)
     }
+
+    pub(super) fn read_binary(&self) -> Result<Vec<u8>, LifecycleError> {
+        self.require_current()?;
+        if self.expected.info.size > 256 * 1024 * 1024 {
+            return Err(FsafeError::TooLarge.into());
+        }
+        let mut bytes = vec![0; self.expected.info.size as usize];
+        read_manifest_at_start(&self.file, &mut bytes)?;
+        self.require_current()?;
+        Ok(bytes)
+    }
 }
 
 fn verify_directory(root: &Root) -> Result<(), LifecycleError> {
@@ -265,4 +276,27 @@ fn verify_leaf_fd(_file: &File, _expected: StatInfo) -> Result<(), LifecycleErro
 #[cfg(not(unix))]
 fn read_manifest_at_start(_file: &File, _bytes: &mut [u8]) -> Result<(), LifecycleError> {
     Err(FsafeError::Unsupported.into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn binary_descriptor_rejects_path_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let binary = root.join("plugin");
+        std::fs::write(&binary, b"original").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let directory = Arc::new(PinnedDirectory::open(&root).unwrap());
+        let pinned = directory.pin("plugin", true).unwrap();
+        assert_eq!(pinned.read_binary().unwrap(), b"original");
+        let replacement = root.join("replacement");
+        std::fs::write(&replacement, b"original").unwrap();
+        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::rename(replacement, binary).unwrap();
+        assert!(pinned.read_binary().is_err());
+    }
 }

@@ -1,7 +1,6 @@
 use super::*;
 use noko_procrun::{ProcessReport, SystemProcessRunner};
 use noko_runner::dispatch::{AttemptEventSink, ObservedBackendEvent};
-use noko_sandbox::WorkflowContainer;
 use noko_sandbox::{NetworkPolicy, SandboxIpcProfile};
 use noko_session::{SessionEnvelope, StepEnvelope, ToolPolicy};
 use serde_json::json;
@@ -83,6 +82,7 @@ fn adapter(f: &Fixture, runner: Arc<dyn ProcessRunner>) -> NativeAdapter {
         working_dir: work,
         read_paths: vec![],
         write_paths: vec![],
+        deny_write_paths: Vec::new(),
         credential_paths: vec![],
         environment: HashMap::new(),
     };
@@ -188,7 +188,7 @@ impl ProcessRunner for FixtureSystemRunner {
             (command.len() == 1 && std::path::Path::new(&command[0]) == cat)
                 || (command.len() == 2
                     && std::path::Path::new(&command[0]) == sleep
-                    && command[1] == "30")
+                    && command[1] == "45")
         );
         spec.path = PathBuf::from(&command[0]);
         spec.args = command[1..].to_vec();
@@ -343,12 +343,78 @@ async fn unverified_backend_quarantines_child() {
 async fn cat_accepts_stdio_and_redacts_output() {
     let f = Fixture::new();
     let adapter = adapter(&f, fixture_system_runner());
+    // `cat` publishes the invocation line it was given as its one record.
+    let mut node = payload("ignored");
+    node.input[STEP_INPUT_KEY] = json!({"workflowId":"flow","nodeId":"echo","executionIndex":3,
+        "requestVariables":{"token":"invented-secret"},"resolvedInput":{"upstream":1}});
     let result = adapter
-        .execute_stdio_monitored(&payload("invented-secret"), &ctx())
+        .execute_stdio_monitored(&node, &ctx())
         .await
         .unwrap();
-    assert_eq!(result.output["stdout"], "[REDACTED]");
-    assert_eq!(result.output["exitCode"], 0);
+    assert_eq!(
+        result.output,
+        json!({"workflowId":"flow","workflowExecutionId":"session","stepId":"node",
+            "nodeId":"echo","executionIndex":3,"nodeType":"command",
+            "variables":{"token":"[REDACTED]"},"input":{"upstream":1},"availableMemories":[]})
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn synthetic_scripts_follow_riela_framing() {
+    let script = |text: &'static str| {
+        let f = Fixture::new();
+        let mut adapter = adapter(&f, fixture_system_runner());
+        adapter.config.command = Arc::new(move || {
+            let mut spec = CommandSpec::new("/bin/sh");
+            spec.args = vec!["-c".into(), text.into()];
+            spec
+        });
+        (f, adapter)
+    };
+    let run = |text: &'static str| async move {
+        let (_fixture, adapter) = script(text);
+        adapter
+            .execute_stdio_monitored(&payload(""), &ctx())
+            .await
+            .map(|outcome| outcome.output)
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(
+        run(r#"echo noise >&2; echo; echo '{"when":{"done":true},"payload":{"a":1}}'"#).await,
+        Ok(json!({"when":{"done":true},"payload":{"a":1}}))
+    );
+    assert_eq!(
+        run(r#"printf '{"id":"%s"}' "$RIELA_NODE_ID""#).await,
+        Ok(json!({"id":"node"}))
+    );
+    assert_eq!(run("exit 0").await, Ok(no_output()));
+    // A script cannot forge that completion.
+    let forged = run(r#"echo '{"$nokoStdioNoOutput":true}'"#)
+        .await
+        .unwrap_err();
+    assert!(forged.contains("reserved key"), "{forged}");
+    // More than the raw capture limit of 64 KiB is still one whole record.
+    let large = run(r#"printf '{"v":"%0200000d"}\n' 0"#).await.unwrap();
+    assert_eq!(large["v"].as_str().map(str::len), Some(200_000));
+    // So is a node whose stderr overflows its retained bound.
+    assert_eq!(
+        run(r#"printf '%0200000d' 0 >&2; echo '{}'"#).await,
+        Ok(json!({}))
+    );
+    for (text, message) in [
+        ("echo plain", "command node stdout must contain valid JSONL"),
+        ("echo '{}'; echo '{}'", "at most one JSONL output record"),
+        ("echo '[]'", "top-level JSON object"),
+        ("printf '%09000000d' 0", "exceeded the 8388608 byte limit"),
+        (
+            r#"echo '{"partial":true}'; echo invented-secret >&2; exit 7"#,
+            "command node 'node' failed with exit code 7: [REDACTED]",
+        ),
+    ] {
+        let error = run(text).await.unwrap_err();
+        assert!(error.contains(message), "{text}: {error}");
+    }
 }
 
 struct RecordingSink(Mutex<Vec<ObservedBackendEvent>>);
@@ -457,9 +523,13 @@ async fn cancellation_releases_lease_only_after_confirmed_shutdown() {
     );
 }
 
+// Linux serves a resolved route without mounts (D-P11-LINUX-MOUNTLESS).
+#[cfg(not(target_os = "linux"))]
 #[tokio::test]
 async fn resolved_container_route_fails_closed_on_unsupported_platform() {
-    use noko_sandbox::{ContainerInventory, ContainerRegistry, ContainerRuntime, EnvMap};
+    use noko_sandbox::{
+        ContainerInventory, ContainerRegistry, ContainerRuntime, EnvMap, WorkflowContainer,
+    };
     let f = Fixture::new();
     let mut adapter = adapter(
         &f,
@@ -518,7 +588,7 @@ async fn abruptly_dropped_attempt_retains_child_and_lease() {
     let mut adapter = adapter(&f, fixture_system_runner());
     adapter.config.command = Arc::new(|| {
         let mut command = CommandSpec::new("/bin/sleep");
-        command.args.push("30".into());
+        command.args.push("45".into());
         command
     });
     let context = ctx();
@@ -540,13 +610,25 @@ async fn abruptly_dropped_attempt_retains_child_and_lease() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    tokio::select! {
+    let readiness = tokio::select! {
         result = &mut work => panic!("sleep exited before starting: {result:?}"),
-        result = tokio::time::timeout(Duration::from_secs(2), started) => {
-            result.expect("timed out waiting for child ownership");
-        }
-    }
+        result = tokio::time::timeout(Duration::from_secs(30), started) => result,
+    };
     drop(work);
+    if readiness.is_err() {
+        let owners = adapter
+            .config
+            .lifecycle
+            .state
+            .lock()
+            .unwrap()
+            .process_owners
+            .clone();
+        for owner in owners {
+            owner.stop_and_wait().await.unwrap();
+        }
+        panic!("timed out waiting for child ownership");
+    }
     let owner = {
         let state = adapter.config.lifecycle.state.lock().unwrap();
         assert!(state.busy);

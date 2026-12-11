@@ -610,3 +610,17 @@ async fn literal_following_timeline_keeps_aliases_and_legacy_memory_exchange() {
         }}),
     );
 }
+
+#[test]
+fn non_stream_output_scrubs_bearer_echo_and_fails_closed() {
+    let input =
+        serde_json::json!({"ok": true, "data": {"post": "prefix bearer-valuebearer-value suffix"}})
+            .to_string();
+    let output = super::scrub_output(&input, Some("bearer-value")).unwrap();
+    assert!(!output.contains("bearer-value"));
+    assert!(serde_json::from_str::<serde_json::Value>(&output).is_ok());
+    assert_eq!(
+        super::scrub_output(r#"{"data":null}"#, Some("null")),
+        Err(noko_redact::RedactionFailure)
+    );
+}

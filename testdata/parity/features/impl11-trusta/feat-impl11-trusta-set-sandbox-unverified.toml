@@ -1,0 +1,19 @@
+id = "feat-impl11-trusta-set-sandbox-unverified"
+products = ["noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[expected_noko]
+exit = 1
+error_class = ""
+stdout_contract = "literal:"
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "config", "set-sandbox", "false", "--release", "fixture@1.2.3+sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/0"
+rule = "upstream-absent"

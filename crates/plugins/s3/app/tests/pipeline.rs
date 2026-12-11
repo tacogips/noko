@@ -98,10 +98,17 @@ impl Backend for Memory {
     fn put_object(&self, request: PutObjectRequest) -> BackendFuture<'_, ObjectMetadata> {
         Box::pin(async move {
             let metadata = meta(&request.key, &request.body);
-            self.data
-                .lock()
-                .unwrap()
-                .insert(request.key.to_string(), request.body);
+            let mut data = self.data.lock().unwrap();
+            if request
+                .conditions
+                .if_none_match
+                .as_ref()
+                .is_some_and(|tag| tag.as_str() == "*")
+                && data.contains_key(request.key.as_str())
+            {
+                return Err(BackendError::PreconditionFailed);
+            }
+            data.insert(request.key.to_string(), request.body);
             Ok(metadata)
         })
     }
@@ -355,5 +362,28 @@ async fn pagination_token_is_bound_to_matching_grant_prefix() {
     assert_eq!(
         app.handle(signed("GET", &uri, b"")).await.status(),
         StatusCode::BAD_REQUEST
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wildcard_conditional_put_returns_http_412() {
+    let (app, _, _) = fixture();
+    let uri = "/secret-bucket/private-key";
+    assert_eq!(
+        app.handle(signed("PUT", uri, b"original")).await.status(),
+        StatusCode::OK
+    );
+    let mut conditional = signed("PUT", uri, b"replacement");
+    conditional
+        .headers_mut()
+        .insert(http::header::IF_NONE_MATCH, "*".parse().unwrap());
+    assert_eq!(
+        app.handle(conditional).await.status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        app.handle(signed("GET", uri, b"")).await.body(),
+        b"original"
     );
 }

@@ -1,0 +1,24 @@
+id = "feat-surface-node-run-3a9493f8"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/node"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["node", "run", "synthetic-addon", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["node", "run", "--unknown-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"

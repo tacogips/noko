@@ -116,7 +116,7 @@ impl ExecutionFactory for FixtureFactory {
         } else {
             json!([{"fromStepId":"prelude","target":{"kind":"local","toStepId":"start"}},{"fromStepId":"start","target":{"kind":"local","toStepId":"wait"}}])
         };
-        let definition = WorkflowDefinition::materialize(serde_json::from_value(json!({"id":"fixture", "nodes":[{"id":"prelude","kind":"agent"},{"id":"start","kind":"agent","jsonSchema":{"type":"object"}},{"id":"wait","kind":"agent"}], "loop":{"gates":[{"id":"review","stepId":"start"}]}, "transitions":transitions})).unwrap()).unwrap();
+        let definition = WorkflowDefinition::materialize(serde_json::from_value(json!({"id":"fixture", "defaults":{"monitorInstance":{"enabled":true,"intervalSeconds":900}}, "nodes":[{"id":"prelude","kind":"agent"},{"id":"start","kind":"agent","jsonSchema":{"type":"object"}},{"id":"wait","kind":"agent"}], "loop":{"gates":[{"id":"review","stepId":"start"}]}, "transitions":transitions})).unwrap()).unwrap();
         Ok(TrustedWorkflow {
             name: "trusted".into(),
             definition,
@@ -166,6 +166,7 @@ pub(super) fn provider(
 struct Witness<'a> {
     driver: &'a dyn StepExecutionDriver,
     store: &'a SqliteStore,
+    owner: &'a str,
 }
 impl StepExecutionDriver for Witness<'_> {
     fn execute_and_validate<'a>(
@@ -179,7 +180,7 @@ impl StepExecutionDriver for Witness<'_> {
             self.store
                 .record_execution_route(
                     &snapshot.session_id,
-                    "owner",
+                    self.owner,
                     execution,
                     Some("resume-fixture-v1"),
                 )
@@ -216,8 +217,19 @@ pub(super) async fn suspend(
     store: &SqliteStore,
     registry: &SessionExecutionLockRegistry,
     factory: &FixtureFactory,
+    initial: SessionSnapshot,
+    admission: &Value,
+) -> SessionSnapshot {
+    suspend_as(store, registry, factory, initial, admission, "owner").await
+}
+
+pub(super) async fn suspend_as(
+    store: &SqliteStore,
+    registry: &SessionExecutionLockRegistry,
+    factory: &FixtureFactory,
     mut initial: SessionSnapshot,
     admission: &Value,
+    owner: &str,
 ) -> SessionSnapshot {
     let id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
     initial.session_id = id.clone();
@@ -227,9 +239,8 @@ pub(super) async fn suspend(
     initial.executions.clear();
     initial.messages.clear();
     let _lock = registry.acquire(id.as_str(), false).unwrap();
-    attempt_proof::create_claimed(store, &initial, "owner", "trusted", admission, "initial")
-        .unwrap();
-    let claim = ClaimedStore::bind(store, &initial, "owner", "initial").unwrap();
+    attempt_proof::create_claimed(store, &initial, owner, "trusted", admission, "initial").unwrap();
+    let claim = ClaimedStore::bind(store, &initial, owner, "initial").unwrap();
     let trusted = factory.resolve("trusted", None).unwrap();
     let validation = ValidationContext {
         catalog: &trusted.catalog,
@@ -249,6 +260,7 @@ pub(super) async fn suspend(
     let witness = Witness {
         driver: factory.driver.as_ref(),
         store,
+        owner,
     };
     let runtime = SequentialRun {
         store,

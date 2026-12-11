@@ -30,10 +30,11 @@ async fn run_with_request_map(
         let values = secrets(env, &o).map_err(|e| e.to_string())?;
         let output = serde_json::to_string_pretty(WRITER_SCOPES)
             .map_err(|_| "invalid Threads output".to_owned())?;
-        return Ok(noko_plugin_thread_core::redact::scrub(
+        return noko_plugin_thread_core::redact::scrub(
             &output,
             &values.iter().map(String::as_str).collect::<Vec<_>>(),
-        ));
+        )
+        .map_err(|error| error.to_string());
     }
     if !noko_plugin_thread_write::COMMANDS.contains(&command) {
         return Err("unknown writer command".into());
@@ -58,8 +59,10 @@ async fn run_with_request_map(
     }
     let secret_values = secrets(env, &o).map_err(|e| e.to_string())?;
     let token = o.get("access-token").map_or("", String::as_str);
-    let request =
-        noko_plugin_thread_write::request_for(command, &o, token).map_err(|e| e.to_string())?;
+    let pinned_redirect =
+        noko_plugin_thread_core::env::resolve(env, Key::RedirectUri).map_err(|e| e.to_string())?;
+    let request = noko_plugin_thread_write::request_for_pinned(command, &o, token, pinned_redirect)
+        .map_err(|e| e.to_string())?;
     let bytes = Transport::default()
         .execute(map(request), &CancellationToken::new())
         .await
@@ -89,6 +92,28 @@ mod tests {
                 .await
                 .unwrap()
                 .contains("threads_basic")
+        );
+    }
+    #[tokio::test]
+    async fn exchange_rejects_unpinned_redirect_before_dispatch() {
+        let mut env = EnvMap::new();
+        env.insert(
+            "NOKO_THREADS_REDIRECT_URI".into(),
+            "https://example.test/cb".into(),
+        );
+        let args = [
+            "oauth-exchange",
+            "--client-id=id",
+            "--client-secret=synthetic",
+            "--redirect-uri=https://hostile.example/cb",
+            "--code=synthetic",
+            "--code-verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+        ]
+        .map(str::to_owned);
+        assert!(
+            run_with_request_map(&args, &env, |_| panic!("must not dispatch"))
+                .await
+                .is_err()
         );
     }
     #[tokio::test]

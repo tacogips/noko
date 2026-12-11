@@ -1,0 +1,64 @@
+[[difference]]
+id = "DIFF-P11-ABSENCE-0001"
+case_ids = ["feat-difference-0001"]
+class = "d25-superseded"
+decision_ref = "D-P11-RATIFY-final"
+origin = "P11-E3-NOW-HOST-A-R3"
+reason = "D25 retires this command family."
+test = "feat-difference-0001"
+[difference.expected_noko]
+exit = 2
+error_class = "ask is retired. Use supported workflow commands."
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-P11-ABSENCE-0002"
+case_ids = ["feat-difference-0002"]
+class = "d25-superseded"
+decision_ref = "D-P11-RATIFY-final"
+origin = "P11-E3-NOW-HOST-A-R3"
+reason = "D25 retires this command family."
+test = "feat-difference-0002"
+[difference.expected_noko]
+exit = 2
+error_class = "remote is retired. Use local execution."
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-P11-ABSENCE-0003"
+case_ids = ["feat-difference-0003"]
+class = "d25-superseded"
+decision_ref = "D-P11-RATIFY-final"
+origin = "P11-E3-NOW-HOST-A-R3"
+reason = "D25 retires this command family."
+test = "feat-difference-0003"
+[difference.expected_noko]
+exit = 2
+error_class = "bot is retired. Use supported workflow commands."
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-P11-ABSENCE-0004"
+case_ids = ["feat-difference-0004"]
+class = "d25-superseded"
+decision_ref = "D-P11-RATIFY-final"
+origin = "P11-E3-NOW-HOST-A-R3"
+reason = "D25 retires this command family."
+test = "feat-difference-0004"
+[difference.expected_noko]
+exit = 2
+error_class = "worker is retired. Use supported workflow commands."
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-P11-ABSENCE-0005"
+case_ids = ["feat-difference-0005"]
+class = "d25-superseded"
+decision_ref = "D-P11-RATIFY-final"
+origin = "P11-E3-NOW-HOST-A-R3"
+reason = "D25 retires this command family."
+test = "feat-difference-0005"
+[difference.expected_noko]
+exit = 2
+error_class = "serve pairing is retired. Use supported service commands."
+stdout_contract = "literal:"

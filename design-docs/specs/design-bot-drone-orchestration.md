@@ -33,7 +33,7 @@ Per binding owner ruling **D25** ([decisions.md](decisions.md)), this architectu
 
 | Command | Target | Primary Use Case |
 |---------|--------|------------------|
-| `noko run <workflow> [flags]` | Executes a specific workflow definition directly (clean top-level replacement for direct workflow invocation, analogous in role to `riela exec` without carrying over legacy flags). | Workflow development, CI/automation, debugging, and deterministic runs where the caller explicitly chooses the workflow. |
+| `noko run <workflow> [flags]` | Executes a specific workflow definition directly. | Workflow development, CI/automation, debugging, and deterministic runs where the caller explicitly chooses the workflow. |
 | `noko send <instruction> [flags]` | Sends a natural-language instruction or question to the machine's **Main Bot**. | Everyday interactive work: the Main Bot resolves the **Topic**, locates or generates an appropriate workflow, places it on a local or remote node, spawns a **Drone**, monitors it, and delivers results back to the user. |
 
 ### 1.3 Entity Hierarchy — Single Bot Per Noko Instance (`D30`)
@@ -65,7 +65,7 @@ flowchart TD
     subgraph MAIN_NODE["Main Node (Single Bot per Noko Instance)"]
         MB["Bot (Single Per-Instance Workflow + Persona + Memory + RAG)"]
         MONJA["Task Store (monja Hierarchical Kanban Tree)"]
-        KAIBA["Knowledge Store (kaiba Notes + Ontology + chat-log + FTS5/Graph)"]
+        KAIBA["Knowledge Store (kaiba Notes + Ontology + chat-log + tantivy/Graph)"]
         T1["Topic: topic:noko (Git Repo)"]
         D_RES["Research Drone (Read-Only)"]
         M1["Async DroneMonitorTask"]
@@ -121,7 +121,7 @@ The following design refinements resolve subtle scaling, security, and operation
 
 ### 3.1 Direct Execution (`noko run`)
 
-`noko run` is the canonical top-level entrypoint for direct workflow execution, reusing the underlying `noko-runner` execution flags (`--variables`, sandbox/container options, D18 stall recovery overrides) without carrying over conflicting legacy `riela` command shapes:
+`noko run` is the canonical top-level entrypoint for direct workflow execution, reusing the underlying `noko-runner` execution flags (`--variables`, sandbox/container options, D18 stall recovery overrides):
 
 ```bash
 # Direct workflow execution (local development / CI / explicit runs)
@@ -141,6 +141,7 @@ noko send "Which crates depend on noko-httpx?" --topic noko
 
 # Explicit read-only research shorthand routed through the same per-instance Bot
 noko research "How does noko-httpx enforce SSRF protection?" --topic noko
+noko research "Summarize our recent architecture decisions on D25" --topic noko
 
 # Fire-and-forget asynchronous dispatch (returns drone_id immediately; monitor in GUI or CLI)
 noko send "Refactor the parser module and run benchmarks" --topic noko --detach
@@ -158,31 +159,47 @@ Key flags for `noko send`:
 | `--detach` | Returns `{ bot_id, topic, drone_id, placement_node }` immediately without blocking on Drone completion. |
 | `--local` / `--node <node-id>` | Overrides placement scheduler to run locally or pin to a specific eligible Sub-Node (fails closed if ineligible). |
 | `--workflow <id>` | Optional hint to prefer a specific registered workflow while still running under Bot/Topic/Drone supervision. |
+| `--after <drone-id>` | Repeat up to eight times to authorize same-Topic previous outputs for read-only use by the new Drone. |
 | `--output text\|json\|jsonl` | In `text` mode, streams direct Drone output (`DroneOutputRef`) cleanly to stdout; in `jsonl` mode, emits structured Bot routing, Drone progress, escalation, and final output frames. |
 
 ### 3.3 Management Commands (`noko topic`, `noko drone`, `noko mesh`)
 
+The store CLI uses `noko board`; `noko task` remains the Work Runtime command (AMB-02 ratified). These management and store surfaces ship in the Phase 7 extension waves.
+
 ```bash
+# Research threads
+noko research show <thread> [--output text|json]
+noko research close <thread>
+noko research promote <thread> --title <title>
+
 # Topic management
 noko topic list
 noko topic create <slug> --repo <path> [--allow-delegate-tag rust-dev]
 noko topic show <slug>
+noko topic set-policy <slug> [policy flags]
 
 # Drone inspection and interaction
 noko drone list [--topic <slug>] [--status running|waiting|failed]
-noko drone status <drone-id> [--follow]
+noko drone status <drone-id> [--follow] [--export-workflow <dir>]
+noko drone approve <proposal-id> [--reject]
 noko drone answer <drone-id> --request <req-id> [--option <id> | --text <reply>]
 noko drone cancel <drone-id>
 
 # Multi-node mesh status and delegation rules
-noko mesh nodes [--output table|json]
-noko mesh telemetry [<node-id>]
+noko mesh init --env-id <id> --role main|sub [--listen <tailnet-ip:port>] --tailscale-socket <abs-path> [--reset]
+noko mesh peer add <env-id> --peer-id <stable-id> --role main|sub [--addr <ip:port>]
+noko mesh peer remove <env-id>
+noko mesh peer list [--output text|json]
+noko mesh serve
+noko mesh nodes [--output text|json]
+noko mesh telemetry [<node-id>] [--output text|json]
 noko mesh delegate-policy set <node-id> --allow-tags rust-dev,heavy-compile
+noko mesh delegate-policy show <node-id>
 
 # Unified Rust-native search across kaiba knowledge & monja tasks (usable by humans, Bots, and Drones)
 noko search <query> [--scope all|knowledge|tasks] [--topic <slug>] [--class <tag-class>] [--jev-filter] [--jev-threshold 0.65] [--limit <n>] [--output json|text]
 noko knowledge search|show|add|list ...
-noko task search|show|list|create|comment ...
+noko board list|show|create|move|locate|unlocate|status|comment|promote|link|view ...
 ```
 
 ---
@@ -267,9 +284,9 @@ pub struct DroneCompletionReceipt {
 
 ### 4.4 `kaiba` Knowledge Model, `monja` Hierarchical Kanban & Read-Only Research Drones (`D30`)
 
-#### Native Adoption of `kaiba` and `monja` Data Models (Distinct from Excluded `riela` Shims)
+#### Native Adoption of `kaiba` and `monja` Data Models
 
-While `D1`-`D13` excluded legacy `riela`'s external `kaiba/*` plugin shims and `/note` SPA routes, `noko` natively adopts the proven **data models** of `tacogips/kaiba` and `tacogips/monja` as first-class local-first SQLite stores inside `noko`:
+`noko` natively adopts the proven **data models** of `tacogips/kaiba` and `tacogips/monja` as first-class local-first SQLite stores inside `noko`:
 
 1. **Task Store (`monja` Hierarchical Kanban / Unified Work-Item Tree)**:
    - Models Folders / Projects (`Topic`) -> Tasks -> Subtasks in a single Wrike-style unified work-item hierarchy.
@@ -277,11 +294,12 @@ While `D1`-`D13` excluded legacy `riela`'s external `kaiba/*` plugin shims and `
    - Links work items directly to active/completed **Drones** and supporting **`kaiba` knowledge notes**.
 2. **Knowledge Store (`kaiba` Ontology-Oriented Note & RAG Model)**:
    - Organizes durable knowledge as Libraries -> Notebooks -> Markdown Notes (first `# ` heading as title) with **ontology-oriented tags and classes** (`topic`, `person`, `event`, `decision`, `chat-log`, domain categories), tag hierarchies, explicit **provenance** (`human`, `ai`, `system`), note-to-note links, and content-addressed attachments.
-   - **Persistent Pure-Rust Search Engine (`tantivy` + `lindera`) + Agentic Search + Optional Jev Filter/Reranker**:
-     1. **Stage 1 — Local Candidate Recall (`tantivy` + `lindera`)**: Because both `kaiba` and `monja` are ported natively into Rust, `noko` uses an embedded **`tantivy` + `lindera`** (Japanese morphological tokenization) search engine, persisting index segments on disk via `MmapDirectory` (`~/.noko/search-index/`, `0700`, with an incremental SQLite sync watermark so restarts open instantaneously with zero re-indexing; SQLite remains the source of truth for delta catch-up or schema-upgrade rebuilds) — fused with ontology tag/class filtering and personalized PageRank graph expansion (`note-retrieval-fusion`).
+   - **Persistent Pure-Rust Search Engine (`tantivy` + CJK bigram analyzer) + Agentic Search + Optional Jev Filter/Reranker**:
+     1. **Stage 1 — Local Candidate Recall (`tantivy` + CJK bigram analyzer)**: Because both `kaiba` and `monja` are ported natively into Rust, `noko` uses an embedded **`tantivy` + CJK bigram analyzer** (in-crate CJK bigram tokenization behind a Tokenizer seam; lindera deferred to P7-D4 pending an approved vendored dictionary; tantivy is the sole text index (AMB-14)) search engine, persisting index segments on disk via `MmapDirectory` (`~/.noko/search-index/`, `0700`, with an incremental SQLite sync watermark so restarts open instantaneously with zero re-indexing; SQLite remains the source of truth for delta catch-up or schema-upgrade rebuilds) — fused with ontology tag/class filtering and personalized PageRank graph expansion (`note-retrieval-fusion`).
+        Topicless documents have no topic facet and cannot satisfy the topic authorization clause, so topic-scoped retrieval never returns them. LocalOwner access requires the explicit topicless scope defined by P7-E18/E26.
      2. **Stage 2 — Optional Jev Relevance Filter & Reranker (TypeSafe AI)**: An opt-in `RelevanceFilter` stage (`--jev-filter` / `retrieval.jev.enabled = true`) calls TypeSafe AI's **Jev** classification/decision engine (`Noul` binary relevance probability `[0, 1]` or `Score` rubric over `noko-httpx` with credentials via `kinko` / composition-root `EnvMap`, redacted snippets, bounded candidate cap `<= 50`, and explicit timeout) to discard irrelevant false positives and rerank hits by calibrated utility before passing context to the generative LLM. Offline or when disabled, retrieval runs purely locally on Stage 1.
      3. **Stage 3 — Agentic Search Loop**: The per-instance Bot and read-only Research Drones perform bounded multi-step agentic search (issuing `noko search` / `retrieve` calls, following `kaiba` note links and `monja` work-item hierarchies, refining queries, and compressing results via optional Jev filtering) under strict round and byte budgets.
-   - **Unified CLI & Tool Access for Bot and Drones**: Search and read/write operations over `kaiba` knowledge and `monja` tasks are exposed both as `noko` CLI commands (`noko search`, `noko knowledge ...`, `noko task ...`) and as structured tools available to the **Bot** and **each Drone** (gated by capability/sandbox policy — read-only Drones receive read-only search/show access; authorized Bot/Drones may create tasks, comments, or distilled notes).
+   - **Unified CLI & Tool Access for Bot and Drones**: Search and read/write operations over `kaiba` knowledge and `monja` tasks are exposed both as `noko` CLI commands (`noko search`, `noko knowledge ...`, `noko board ...`) and as structured tools available to the **Bot** and **each Drone** (gated by capability/sandbox policy — read-only Drones receive read-only search/show access; authorized Bot/Drones may create tasks, comments, or distilled notes).
    - **Boundary with `noko-memory`**: `noko-memory` holds short-to-medium-term operational Bot state (Persona directives, rolling `BotSessionEpoch` handover snapshots, active Drone receipts). The `kaiba`-model Knowledge Store holds durable, searchable, category-organized long-term knowledge and archived chat transcripts.
 
 #### Research Flow and Two-Stage `kaiba` Knowledge Distillation (`D30`)
@@ -296,7 +314,7 @@ sequenceDiagram
     participant DR as Research Drone (Read-Only)
 
     U->>B: Question / research request
-    B->>STORE: Hybrid RAG (tantivy + lindera + PageRank over kaiba & monja)
+    B->>STORE: Hybrid RAG (tantivy + CJK bigram analyzer + PageRank over kaiba & monja)
     opt Deeper codebase or web investigation needed
         B->>DR: Spawn read-only Research Drone
         DR-->>U: Stream direct findings via DroneOutputRef
@@ -349,6 +367,8 @@ stateDiagram-v2
 3. **Alert Coalescing (Anti-Storm)**: If multiple Drones emit escalations within a short window (e.g., 5s), the Main Bot batches them into a prioritized summary notification rather than spamming individual alerts.
 
 ### Autonomous `monja` Pull-Queue, Read-Only Review Gate, Two-Phase Merge Queue & Declarative Config (`D29`, `serve`-Only)
+
+**Release note (D-P7-BD9-DEFER):** Production autonomous pools are deferred past 1.0. Enabled pools are validated and rejected with `AUTONOMY_NOT_AVAILABLE`; the autonomy library and storage layer remain available for development and testing. A host-enabled pool without any resolved enabled topics does not prevent serve startup.
 
 Rather than forcing users to hand-wire complex multi-agent DAGs, `noko` exposes **`autonomousPool`**, **`monitorInstance` (`D27`)**, and node-level scheduling attributes (`conflictZones`, `maxAttempts`, `maxMergeFailures`) as **declarative configuration blocks** on `workflow.json` (`defaults`, `nodes[]`, `steps[]`) and `TopicConfig` (same 3-boundary validation and inheritance pattern as `D18` `stallRecovery`, active only under `ExecutionMode::Serve`):
 
@@ -502,7 +522,7 @@ Nodes do **not** need identical pre-installed workflow sets, and every staging/s
 2. **Confined Extraction & Verification**: Sub-Node extracts into an owner-only `noko-fsafe` staging directory (rejecting symlinks/traversal), verifies the SHA-256 digest before any file is published to the executable cache, validates with `noko-workflow`, and intersects sandbox/plugin requirements with the Sub-Node's local `D24` ceiling (monotonic restriction). Stale-epoch or mismatched-digest transfers are discarded without publishing.
 3. **Tool Requirements (Pinned & Confined)**:
    - **Default (Recommended)**: Sub-Nodes are pre-provisioned for their declared `delegatableTags` (e.g., Rust toolchain + `mise` already installed on `linux-build-01`). If a required tool is missing, `drone/delegate` fails closed with `MissingToolchain`.
-   - **Opt-In Declarative Setup**: If a Sub-Node explicitly enables `allow_declarative_tool_setup = true`, it may run pinned declarative `mise install` (verified against committed `mise.toml`/`mise.lock`) or pull an allowlisted digest-pinned OCI container image (`D22`) inside a bounded, sandboxed setup step. Arbitrary imperative install scripts are never permitted.
+   - **Declarative Setup**: Deferred to P7-ED4; missing tools or capabilities fail closed.
 4. **Workspace Sync Security Boundary**:
    - Dirty-tree diffs sent from Main (`PreSyncedCheckout` / `GitBundleDelta`) include **only tracked, non-gitignored files** (explicitly excluding `.env*`, secret files, and untracked binaries unless explicitly allowlisted by Topic policy), and all remote `git apply` / `git checkout` / `git bundle unbundle` operations run inside `noko-sandbox` with git hooks disabled (`core.hooksPath=/dev/null`).
    - Temporary remote refs (`GitRemoteRef`, `refs/noko/drones/<id>`) require explicit Topic-level remote authorization and are scoped exclusively to the Drone's isolated ref namespace.
@@ -513,9 +533,9 @@ For code-modifying or compilation-heavy Topics (such as `topic:noko`), each Topi
 
 | Sync Mode | Mechanism | Best For |
 |-----------|-----------|----------|
-| `PreSyncedCheckout` (Recommended for heavy Rust repos) | Sub-Node maintains a persistent Topic clone/worktree with shared `SCCACHE_DIR` and `CARGO_HOME`. Main sends target commit SHA + optional uncommitted diff patch (`git diff`); Sub-Node applies it in an isolated worktree and returns resulting patch/branch on completion. | Fast incremental `cargo build` / `cargo nextest` on remote build boxes without cold rebuilds. |
-| `GitRemoteRef` | Main pushes a temporary ref (e.g., `refs/noko/drones/<id>`) to a shared git remote; Sub-Node fetches, executes, and pushes result ref back. | Teams or multi-machine setups already sharing a private git server. |
-| `GitBundleDelta` | Main streams a self-contained `git bundle` over Yamux `artifact` stream; Sub-Node unpacks into an ephemeral workspace and streams back a result bundle/patch. | Offline/LAN Tailcat setups without a shared git remote. |
+| `PreSyncedCheckout` (opt-in for heavy Rust repos) | Sub-Node maintains a persistent Topic clone/worktree with shared `SCCACHE_DIR` and `CARGO_HOME`. Main sends target commit SHA + optional uncommitted diff patch (`git diff`); Sub-Node applies it in an isolated worktree and returns resulting patch/branch on completion. | Fast incremental `cargo build` / `cargo nextest` on remote build boxes without cold rebuilds. |
+| `GitRemoteRef` (deferred P7-ED1) | Main pushes a temporary ref (e.g., `refs/noko/drones/<id>`) to a shared git remote; Sub-Node fetches, executes, and pushes result ref back. | Teams or multi-machine setups already sharing a private git server. |
+| `GitBundleDelta` (default) | Main streams a self-contained `git bundle` over Yamux `artifact` stream; Sub-Node unpacks into an ephemeral workspace and streams back a result bundle/patch. | Offline/LAN Tailcat setups without a shared git remote. |
 
 ---
 
@@ -530,14 +550,12 @@ For code-modifying or compilation-heavy Topics (such as `topic:noko`), each Topi
 
 ---
 
-## 9. Open Questions for Owner Confirmation
+## 9. Resolved Design Questions
 
-Before moving this design into a binding Decision (`D26+`) and formal Lean 4 specification (`formal/NokoSpec/`), the following points should be confirmed:
-
-1. **Approval Gate for Dynamically Generated Workflows**: Should Main Bot auto-run generated **read-only** Drones while always requiring user confirmation for generated **mutating** Drones (default proposed above), or should Topics support an opt-in `auto_approve_generated_mutations` flag?
-2. **Default Workspace Sync Mode**: For `topic:<git-repo>` delegated to a Rust build Sub-Node, should `PreSyncedCheckout` (warm worktree + `git diff` delta over Yamux) be the default, or `GitRemoteRef`?
-3. **Main Bot Failover / Multi-Client Access**: Since the user interacts only with the Main Bot, if the user switches from a laptop to a desktop or phone, should remote devices connect to the single Main Bot (via `noko-server` / GPUI remote mode) rather than running competing Main Bots?
-4. **Workflow Promotion**: When the Main Bot generates a new workflow that succeeds, should it remain ephemeral by default and offer a one-click/CLI "Save as reusable workflow" action, or auto-save into a Topic-scoped mutable registry?
+1. **Approval (EXT-02):** All mutating launches require an unrevoked token bound to the exact LaunchDigest; generated mutations always require a human issuer. Read-only launches need no token.
+2. **Workspace sync (EXT-03):** GitBundleDelta is the default; PreSyncedCheckout is opt-in. GitRemoteRef is deferred to P7-ED1.
+3. **Host and clients (EXT-04):** One locked host per machine uses a local durable inbox; remote multi-client access is deferred to P7-ED2.
+4. **Workflow promotion (EXT-05):** Generated workflows remain ephemeral and can be exported with `noko drone status <id> --export-workflow <dir>` for explicit registration.
 
 ---
 
@@ -545,12 +563,29 @@ Before moving this design into a binding Decision (`D26+`) and formal Lean 4 spe
 
 The following concerns were identified during architectural review and must be resolved before finalizing the formal specification and implementation plans:
 
-- [ ] **Follow-up UX with invisible `DroneOutputRef` (Execution & Research Drones)**: Because Drones hide full payloads from the single per-instance Bot to prevent context bloat and prompt injection, follow-up Drones use `previous_output_refs: Vec<DroneOutputRef>` to read prior Drone artifacts directly without polluting the Bot's context.
-- [ ] **`kaiba` knowledge distillation deduplication and `kaiba`/`monja` native Rust schema alignment**: Define the exact native `noko-store` SQLite schema subset ported from `kaiba` (`note-store.erd.jsonl`: libraries, notebooks, notes, ontology tags, links, FTS5/PageRank index, `chat-log` vs. knowledge categories) and `monja` (unified hierarchical work-item tree, multi-location, kanban views, threaded comments), plus deduplication rules so automatic distillation from `chat-log` into knowledge categories updates existing notes rather than creating noisy duplicates.
-- [ ] **Main Bot concurrency bottleneck and laptop sleep/wake SPOF**: A single Main Bot LLM session risks head-of-line blocking urgent `drone answer` / `drone cancel` / status actions behind slow workflow-generation turns, and remote Sub-Nodes lose their escalation target if the Main machine sleeps. Split the Main Bot into a deterministic non-LLM Rust control plane + async LLM routing queue, and define Sub-Node durable outbox buffering (`design-distributed-tailcat-p2p.md`) and offline escalation timeouts.
-- [ ] **Dynamic workflow generation latency and brittleness**: Generating a full `workflow.json` DAG from scratch for every unmatched ad-hoc instruction adds latency and validation-retry risk. Specify a 3-tier resolution order: (1) registered workflow match, (2) pre-validated built-in parameterized archetype Drones (`drone/readonly-qa`, `drone/code-task`, `drone/web-research`), and (3) full dynamic DAG generation only for novel multi-stage pipelines.
-- [ ] **Concurrent git mutations within the same Topic**: Multiple mutating Drones running concurrently on the same `GitRepo` Topic (local or remote) can conflict or corrupt uncommitted local files. Require isolated git worktrees and dedicated branches (`noko/drone-<id>`) per mutating Drone, returning reviewable patches/branches (or optional per-Topic single-writer locking).
-- [ ] **Stale telemetry and burst placement races**: Periodic telemetry (e.g., 15s) lags behind rapid burst dispatches, risking overloading a single Sub-Node or exhausting its AI quota. Add optimistic local slot/quota reservations on the Main Bot (reconciled on ACK/telemetry) and Sub-Node authoritative admission rejection (`Rejected::Overloaded` / `Rejected::QuotaExhausted`) with automatic spillover to the next eligible Sub-Node.
-- [ ] **Missing non-AI credentials and plugin capabilities on Sub-Nodes**: Delegated workflows may depend on non-AI secrets or plugins (e.g., GitHub auth, private registry tokens, `kinko` secrets, specific `noko-plugin`s) not provisioned on a Sub-Node. Extend `node/telemetry` to advertise capability/auth presence tags (e.g., `auth:github`, `plugin:web`, never secret values) and enforce them in the Placement Scheduler's hard eligibility filter.
+- [x] **Follow-up UX with invisible `DroneOutputRef` (Execution & Research Drones)**: Because Drones hide full payloads from the single per-instance Bot to prevent context bloat and prompt injection, follow-up Drones use `previous_output_refs: Vec<DroneOutputRef>` to read prior Drone artifacts directly without polluting the Bot's context.
+  Resolution: EXT-06: Up to eight same-Topic references are authorized together and mounted read-only; output bytes never enter Main context.
+- [x] **`kaiba` knowledge distillation deduplication and `kaiba`/`monja` native Rust schema alignment**: Define the exact native `noko-store` SQLite schema subset ported from `kaiba` (`note-store.erd.jsonl`: libraries, notebooks, notes, ontology tags, links, FTS5/PageRank index, `chat-log` vs. knowledge categories) and `monja` (unified hierarchical work-item tree, multi-location, kanban views, threaded comments), plus deduplication rules so automatic distillation from `chat-log` into knowledge categories updates existing notes rather than creating noisy duplicates.
+  Resolution: EXT-19: Archive on close, then distill with AMB-15 revision guards and an idempotent ledger; stale revisions create a note.
+- [x] **Main Bot concurrency bottleneck and laptop sleep/wake SPOF**: A single Main Bot LLM session risks head-of-line blocking urgent `drone answer` / `drone cancel` / status actions behind slow workflow-generation turns, and remote Sub-Nodes lose their escalation target if the Main machine sleeps. Split the Main Bot into a deterministic non-LLM Rust control plane + async LLM routing queue, and define Sub-Node durable outbox buffering (`design-distributed-tailcat-p2p.md`) and offline escalation timeouts.
+  Resolution: EXT-07: A deterministic control plane bypasses the bounded routing queue; durable outboxes and timeout/fencing handle disconnection.
+- [x] **Dynamic workflow generation latency and brittleness**: Generating a full `workflow.json` DAG from scratch for every unmatched ad-hoc instruction adds latency and validation-retry risk. Specify a 3-tier resolution order: (1) registered workflow match, (2) pre-validated built-in parameterized archetype Drones (`drone/readonly-qa`, `drone/code-task`, `drone/web-research`), and (3) full dynamic DAG generation only for novel multi-stage pipelines.
+  Resolution: EXT-08: Resolve registered workflows, validated archetypes, then explicitly enabled generation, with mechanically derived capabilities.
+- [x] **Concurrent git mutations within the same Topic**: Multiple mutating Drones running concurrently on the same `GitRepo` Topic (local or remote) can conflict or corrupt uncommitted local files. Require isolated git worktrees and dedicated branches (`noko/drone-<id>`) per mutating Drone, returning reviewable patches/branches (or optional per-Topic single-writer locking).
+  Resolution: EXT-09: Mutating Drones use isolated worktrees and branches; a per-repository lock serializes worktree operations.
+- [x] **Stale telemetry and burst placement races**: Periodic telemetry (e.g., 15s) lags behind rapid burst dispatches, risking overloading a single Sub-Node or exhausting its AI quota. Add optimistic local slot/quota reservations on the Main Bot (reconciled on ACK/telemetry) and Sub-Node authoritative admission rejection (`Rejected::Overloaded` / `Rejected::QuotaExhausted`) with automatic spillover to the next eligible Sub-Node.
+  Resolution: EXT-10: Persist expiring reservations, reject stale telemetry, and spill over only after confirmed rejection or cancellation.
+- [x] **Missing non-AI credentials and plugin capabilities on Sub-Nodes**: Delegated workflows may depend on non-AI secrets or plugins (e.g., GitHub auth, private registry tokens, `kinko` secrets, specific `noko-plugin`s) not provisioned on a Sub-Node. Extend `node/telemetry` to advertise capability/auth presence tags (e.g., `auth:github`, `plugin:web`, never secret values) and enforce them in the Placement Scheduler's hard eligibility filter.
+  Resolution: EXT-11: Advertise bounded capability-presence tags only and enforce them in placement eligibility.
 - [x] **Remove superseded work from the Phase 6–8 schedule**. The [D25 exit gate](../../impl-plans/SCHEDULE.md#d25-scope-and-merge-gate) tracks removal of draft runtime exposure separately.
-- [ ] **Complete the delegated Drone control contract**. §7.1 references `drone/answer` without a method entry, and §3.3 exposes cancellation without a delegated cancellation contract. Specify task and epoch binding, duplicate replies, and confirmed teardown before planning mesh acceptance.
+  Resolution: D25: The schedule tracks superseded scope separately.
+- [x] **Complete the delegated Drone control contract**. §7.1 references `drone/answer` without a method entry, and §3.3 exposes cancellation without a delegated cancellation contract. Specify task and epoch binding, duplicate replies, and confirmed teardown before planning mesh acceptance.
+  Resolution: EXT-12: Bind answers and cancellation to task, attempt and epoch; resolve answers once and acknowledge cancellation after teardown.
+
+## Phase 7 implementation profile
+
+- **Crates (EXT-26):** `crates/services/noko-bot`, `noko-orchestrator`, and `noko-mesh` are default members. The root composition adapts runner, server and other services through ports; those dependencies do not enter the three crates.
+- **Host (EXT-04):** A `bot/host.lock` flock and lease ensure one host. `noko serve` with bots enabled is persistent; foreground send/research may start an ephemeral host. A SQLite inbox uses transactional claims and idempotency keys; detach requires a persistent host.
+- **Approval (EXT-02):** Registered mutations may receive policy tokens by default; archetypes require human approval unless explicitly enabled; generated mutations always require human approval. Tokens bind the launch digest and proposals expire after 24 hours.
+- **Output durability (EXT-22):** Stage, fsync, hash and rename output before atomically recording output and receipt; issue at most one receipt per Drone attempt. Remote output is verified and committed idempotently before ACK.
+- **Deferred to IMPL-11:** P7-ED1 GitRemoteRef, P7-ED2 remote multi-client access, P7-ED3 non-CLI escalation, and P7-ED4 declarative Sub tool setup. P7-D4 defers lindera. Phase 7 uses CLI escalation and pre-provisioned tools.

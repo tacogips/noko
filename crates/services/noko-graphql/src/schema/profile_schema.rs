@@ -15,10 +15,15 @@ use crate::{
     definition::{DefinitionMutation, DefinitionProvider, DefinitionQuery},
     execution::{ExecutionMutation, ExecutionProvider, ExecutionQuery},
     handover::{HandoverMutation, HandoverQuery, TaskHandoverProvider},
+    instance_views::{InstanceViewMutation, InstanceViewQuery},
+    loop_views::LoopViewQuery,
+    manager::{ManagerMutation, ManagerQuery},
+    operator::{OperatorMutation, OperatorQuery},
     plugin::{PluginMutation, PluginProvider, PluginQuery},
     providers::{ProvidersMutation, ProvidersProvider, ProvidersQuery},
     registry::WorkflowRegistryProvider,
     routine::{RoutineMutation, RoutineProvider, RoutineQuery},
+    session_views::{CliExecutionMutation, SessionViewQuery},
 };
 
 /// Host-provided executable services for the complete GraphQL profile inventory.
@@ -51,6 +56,10 @@ struct AdditionalProviders {
 
 #[derive(MergedObject)]
 struct MachineQuery(
+    SessionViewQuery,
+    LoopViewQuery,
+    InstanceViewQuery,
+    ManagerQuery,
     QueryRoot,
     PluginQuery,
     RoutineQuery,
@@ -60,6 +69,8 @@ struct MachineQuery(
 );
 #[derive(MergedObject)]
 struct MachineMutation(
+    InstanceViewMutation,
+    ManagerMutation,
     MutationRoot,
     PluginMutation,
     RoutineMutation,
@@ -70,6 +81,11 @@ struct MachineMutation(
 
 #[derive(MergedObject)]
 struct BrowserQuery(
+    SessionViewQuery,
+    LoopViewQuery,
+    InstanceViewQuery,
+    OperatorQuery,
+    ManagerQuery,
     QueryRoot,
     PluginQuery,
     DefinitionQuery,
@@ -80,6 +96,9 @@ struct BrowserQuery(
 );
 #[derive(MergedObject)]
 struct BrowserMutation(
+    InstanceViewMutation,
+    OperatorMutation,
+    ManagerMutation,
     MutationRoot,
     PluginMutation,
     DefinitionMutation,
@@ -90,6 +109,11 @@ struct BrowserMutation(
 
 #[derive(MergedObject)]
 struct CliQuery(
+    LoopViewQuery,
+    InstanceViewQuery,
+    ManagerQuery,
+    SessionViewQuery,
+    ExecutionQuery,
     QueryRoot,
     PluginQuery,
     RoutineQuery,
@@ -98,16 +122,23 @@ struct CliQuery(
 );
 #[derive(MergedObject)]
 struct CliMutation(
+    InstanceViewMutation,
+    ManagerMutation,
     MutationRoot,
     PluginMutation,
     RoutineMutation,
     DefinitionMutation,
     HandoverMutation,
     SessionMutation,
+    CliExecutionMutation,
 );
 
 #[derive(MergedObject)]
 struct AppQuery(
+    SessionViewQuery,
+    LoopViewQuery,
+    InstanceViewQuery,
+    ManagerQuery,
     QueryRoot,
     PluginQuery,
     RoutineQuery,
@@ -118,6 +149,8 @@ struct AppQuery(
 );
 #[derive(MergedObject)]
 struct AppMutation(
+    InstanceViewMutation,
+    ManagerMutation,
     MutationRoot,
     PluginMutation,
     RoutineMutation,
@@ -216,6 +249,10 @@ impl ProfileSchema {
         let engine = match profile {
             HostSurfaceProfile::ServeMachine => build_profile(
                 MachineQuery(
+                    SessionViewQuery,
+                    LoopViewQuery,
+                    InstanceViewQuery,
+                    ManagerQuery(Arc::clone(&execution)),
                     QueryRoot(Arc::clone(&registry)),
                     PluginQuery(Arc::clone(&plugins)),
                     RoutineQuery(Arc::clone(&routines)),
@@ -224,6 +261,8 @@ impl ProfileSchema {
                     ExecutionQuery(Arc::clone(&execution)),
                 ),
                 MachineMutation(
+                    InstanceViewMutation,
+                    ManagerMutation(Arc::clone(&execution)),
                     MutationRoot(Arc::clone(&registry)),
                     PluginMutation(Arc::clone(&plugins)),
                     RoutineMutation(Arc::clone(&routines)),
@@ -235,6 +274,11 @@ impl ProfileSchema {
             ),
             HostSurfaceProfile::ServeBrowser => build_profile(
                 BrowserQuery(
+                    SessionViewQuery,
+                    LoopViewQuery,
+                    InstanceViewQuery,
+                    OperatorQuery,
+                    ManagerQuery(Arc::clone(&execution)),
                     QueryRoot(Arc::clone(&registry)),
                     PluginQuery(Arc::clone(&plugins)),
                     DefinitionQuery(Arc::clone(&definition)),
@@ -244,6 +288,9 @@ impl ProfileSchema {
                     ConfigurationQuery(Arc::clone(&configuration)),
                 ),
                 BrowserMutation(
+                    InstanceViewMutation,
+                    OperatorMutation,
+                    ManagerMutation(Arc::clone(&execution)),
                     MutationRoot(Arc::clone(&registry)),
                     PluginMutation(Arc::clone(&plugins)),
                     DefinitionMutation(Arc::clone(&definition)),
@@ -255,6 +302,11 @@ impl ProfileSchema {
             ),
             HostSurfaceProfile::CliLibrary => build_profile(
                 CliQuery(
+                    LoopViewQuery,
+                    InstanceViewQuery,
+                    ManagerQuery(Arc::clone(&execution)),
+                    SessionViewQuery,
+                    ExecutionQuery(Arc::clone(&execution)),
                     QueryRoot(Arc::clone(&registry)),
                     PluginQuery(Arc::clone(&plugins)),
                     RoutineQuery(Arc::clone(&routines)),
@@ -262,17 +314,24 @@ impl ProfileSchema {
                     HandoverQuery(Arc::clone(&handover)),
                 ),
                 CliMutation(
+                    InstanceViewMutation,
+                    ManagerMutation(Arc::clone(&execution)),
                     MutationRoot(Arc::clone(&registry)),
                     PluginMutation(Arc::clone(&plugins)),
                     RoutineMutation(Arc::clone(&routines)),
                     DefinitionMutation(Arc::clone(&definition)),
                     HandoverMutation(Arc::clone(&handover)),
                     SessionMutation(Arc::clone(&execution)),
+                    CliExecutionMutation(Arc::clone(&execution)),
                 ),
                 extra,
             ),
             HostSurfaceProfile::NokoApp => build_profile(
                 AppQuery(
+                    SessionViewQuery,
+                    LoopViewQuery,
+                    InstanceViewQuery,
+                    ManagerQuery(Arc::clone(&execution)),
                     QueryRoot(Arc::clone(&registry)),
                     PluginQuery(Arc::clone(&plugins)),
                     RoutineQuery(Arc::clone(&routines)),
@@ -282,6 +341,8 @@ impl ProfileSchema {
                     ConfigurationQuery(Arc::clone(&configuration)),
                 ),
                 AppMutation(
+                    InstanceViewMutation,
+                    ManagerMutation(Arc::clone(&execution)),
                     MutationRoot(Arc::clone(&registry)),
                     PluginMutation(Arc::clone(&plugins)),
                     RoutineMutation(Arc::clone(&routines)),

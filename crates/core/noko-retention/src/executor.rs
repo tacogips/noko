@@ -2,9 +2,11 @@
 use crate::{
     exec_lock::{ExecutionLockError, SessionExecutionLockRegistry},
     executor_family::{
-        FamilyAdapters, FamilyContext, FamilyExecutionError, RetentionFaultPoint, execute_family,
+        FamilyAdapters, FamilyContext, FamilyExecutionError, RetentionFaultPoint,
+        execute_family_mode,
     },
-    family::{ByteKind, FamilyPolicy, TerminalRetentionPlan, plan_families},
+    family::{ByteKind, Family, FamilyPolicy, TerminalRetentionPlan, plan_families},
+    report::{OrphanLockReport, ProtectedFamily},
 };
 use noko_sqlitex::{Database, OpenMode, SqliteOptions};
 use rusqlite::TransactionBehavior;
@@ -14,6 +16,12 @@ use tokio_util::sync::CancellationToken;
 pub trait SecondaryCleanup {
     /// Return false if ownership changed and cleanup must remain pending.
     fn cleanup(&self, session_id: &str) -> Result<bool, RecoveryError>;
+
+    /// Whether `cleanup` returned false because it keeps the entry on purpose.
+    /// Such a cleanup stays pending without counting against the work limit.
+    fn retained(&self, _session_id: &str) -> bool {
+        false
+    }
 }
 
 /// Summary of attempted pending tombstones.
@@ -23,6 +31,8 @@ pub struct RecoveryReport {
     pub pending_roots_mismatch: usize,
     pub execution_locked: usize,
     pub secondary_ownership_changed: usize,
+    /// Cleanups left pending because the entry is kept on purpose.
+    pub retained: usize,
 }
 
 /// Pending cleanup failed without clearing its tombstone.
@@ -46,12 +56,30 @@ pub struct RetentionReport {
     pub pending_cleanup_count: u64,
     pub resumed: usize,
     pub deleted_families: usize,
+    pub selected_families: usize,
+    /// Sessions of the selected results families.
+    pub selected_session_ids: Vec<String>,
+    pub protected_families: usize,
     pub execution_locked: usize,
     pub changed_during_admission: usize,
     pub pending_roots_mismatch: usize,
     pub secondary_ownership_changed: usize,
     pub orphan_locks_removed: usize,
+    /// Orphan locks found; a preview selects without removing.
+    pub orphan_locks_selected: usize,
+    pub orphan_locks_busy: usize,
+    /// Bytes of this category held by the selected families.
+    pub selected_bytes: u64,
+    /// Bytes of this category held by the removed families.
+    pub removed_bytes: u64,
+    /// Message bytes removed together with results families.
+    pub followed_message_bytes: u64,
+    /// Removed message sets whose session results were already retired.
+    pub orphan_sessions: usize,
+    /// Families kept, by plan protection or by admission.
+    pub protected: Vec<ProtectedFamily>,
     pub work_limit_reached: bool,
+    /// True when no byte cap is configured or the remaining bytes fit the cap.
     pub cap_achieved: bool,
 }
 
@@ -84,8 +112,6 @@ pub enum RetentionExecutionError {
     ForeignDatabase,
     #[error("invalid retention policy or metadata")]
     InvalidPolicyOrMetadata,
-    #[error("message-only retention is not implemented")]
-    MessageOnly,
 }
 
 fn read_plan(
@@ -123,13 +149,51 @@ fn read_plan(
     )))
 }
 
+/// Describe the families a plan keeps.
+pub(crate) fn protected_families(families: &[Family]) -> Vec<ProtectedFamily> {
+    families
+        .iter()
+        .filter_map(|family| {
+            family.protection.as_ref().map(|reason| ProtectedFamily {
+                root_id: family.root_id.clone(),
+                reason: reason.code().into(),
+            })
+        })
+        .collect()
+}
+
+impl RetentionReport {
+    pub(crate) fn keep(&mut self, family: &Family, reason: &str) {
+        self.protected.push(ProtectedFamily {
+            root_id: family.root_id.clone(),
+            reason: reason.into(),
+        });
+    }
+}
+
 /// Preview or execute bounded results retention, resuming prior cleanup first.
 pub fn run_retention(
     run: &RetentionRun<'_>,
     cleanup: &impl SecondaryCleanup,
 ) -> Result<RetentionReport, RetentionExecutionError> {
+    run_retention_mode(run, cleanup, false)
+}
+
+/// Run results retention while requiring the adapter to preserve independent messages.
+pub fn run_retention_preserving_messages(
+    run: &RetentionRun<'_>,
+    cleanup: &impl SecondaryCleanup,
+) -> Result<RetentionReport, RetentionExecutionError> {
+    run_retention_mode(run, cleanup, true)
+}
+
+fn run_retention_mode(
+    run: &RetentionRun<'_>,
+    cleanup: &impl SecondaryCleanup,
+    preserve_messages: bool,
+) -> Result<RetentionReport, RetentionExecutionError> {
     if matches!(run.policy.byte_kind, ByteKind::Messages) {
-        return Err(RetentionExecutionError::MessageOnly);
+        return crate::executor_messages::run_messages(run);
     }
     let Some((initial, pending)) = read_plan(run)? else {
         return Ok(RetentionReport::default());
@@ -139,6 +203,16 @@ pub fn run_retention(
         remaining_bytes: initial.remaining_bytes,
         pending_cleanup_count: pending,
         work_limit_reached: initial.work_limit_reached,
+        selected_families: initial.selected.len(),
+        selected_session_ids: initial
+            .selected
+            .iter()
+            .flat_map(|family| &family.members)
+            .map(|member| member.session_id.clone())
+            .collect(),
+        protected_families: initial.protected.len(),
+        selected_bytes: initial.selected.iter().map(|family| family.bytes).sum(),
+        protected: protected_families(&initial.protected),
         ..RetentionReport::default()
     };
     if run.dry_run {
@@ -159,7 +233,6 @@ pub fn run_retention(
             cleanup,
         )?;
         let attempted = recovered.finalized
-            + recovered.pending_roots_mismatch
             + recovered.execution_locked
             + recovered.secondary_ownership_changed;
         budget = budget.saturating_sub(attempted);
@@ -172,7 +245,7 @@ pub fn run_retention(
         return Ok(report);
     };
     for family in current.selected.iter().take(budget) {
-        match execute_family(
+        match execute_family_mode(
             run.registry,
             family,
             run.policy,
@@ -180,19 +253,36 @@ pub fn run_retention(
             run.context,
             run.adapters,
             cleanup,
+            preserve_messages,
         ) {
-            Ok(()) => report.deleted_families += 1,
+            Ok(()) => {
+                report.deleted_families += 1;
+                report.removed_bytes = report.removed_bytes.saturating_add(family.bytes);
+                if !preserve_messages {
+                    report.followed_message_bytes = family
+                        .members
+                        .iter()
+                        .fold(report.followed_message_bytes, |total, member| {
+                            total.saturating_add(member.message_bytes)
+                        });
+                }
+            }
             Err(FamilyExecutionError::Lock(ExecutionLockError::Contended)) => {
-                report.execution_locked += 1
+                report.execution_locked += 1;
+                report.keep(family, "executionLocked");
             }
             Err(FamilyExecutionError::ChangedDuringAdmission) => {
-                report.changed_during_admission += 1
+                report.changed_during_admission += 1;
+                report.keep(family, "changedDuringAdmission");
             }
             Err(error) => return Err(error.into()),
         }
     }
     report.work_limit_reached |= current.selected.len() > budget;
-    report.orphan_locks_removed = sweep_orphan_locks(run, 1000)?;
+    let orphans = sweep_orphan_locks(run, ORPHAN_LOCK_LIMIT)?;
+    report.orphan_locks_selected = usize::try_from(orphans.selected_count).unwrap_or(usize::MAX);
+    report.orphan_locks_removed = usize::try_from(orphans.removed_count).unwrap_or(usize::MAX);
+    report.orphan_locks_busy = usize::try_from(orphans.skipped_busy).unwrap_or(usize::MAX);
     run.adapters
         .fault
         .check(RetentionFaultPoint::BeforeFinalCompaction)?;
@@ -218,16 +308,95 @@ pub fn run_retention(
     Ok(report)
 }
 
+const ORPHAN_LOCK_LIMIT: usize = 1000;
+
+/// Whether a session or a retention tombstone still owns the lock for `id`.
+fn lock_is_owned(run: &RetentionRun<'_>, id: &str) -> Result<bool, RetentionExecutionError> {
+    let db = Database::open(
+        run.registry.database(),
+        OpenMode::StrictReadOnly,
+        &SqliteOptions::read_only_default(),
+        CancellationToken::new(),
+    )?;
+    if run
+        .adapters
+        .reader
+        .sessions(db.connection())?
+        .iter()
+        .any(|s| s.session_id == id)
+    {
+        return Ok(true);
+    }
+    for table in [
+        "session_retention_tombstones",
+        "session_message_retention_tombstones",
+    ] {
+        let exists: bool = db.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |r| r.get(0),
+        )?;
+        if exists
+            && db.connection().query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE session_id=?1)"),
+                [id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn lock_names(
+    run: &RetentionRun<'_>,
+    limit: usize,
+) -> Result<Vec<String>, RetentionExecutionError> {
+    Ok(run
+        .registry
+        .locks_root()
+        .names_at("")?
+        .into_iter()
+        .take(limit)
+        .filter(|name| name.strip_suffix(".lock").is_some_and(|id| !id.is_empty()))
+        .collect())
+}
+
+/// Count orphan locks without acquiring or removing any of them. The registry
+/// must be rooted at the lock directory, not at the session store.
+pub fn preview_orphan_locks(
+    run: &RetentionRun<'_>,
+) -> Result<OrphanLockReport, RetentionExecutionError> {
+    let mut report = OrphanLockReport::default();
+    if !run.registry.database().try_exists()? {
+        return Ok(report);
+    }
+    let root = run.registry.locks_root();
+    for name in lock_names(run, ORPHAN_LOCK_LIMIT)? {
+        let id = name.strip_suffix(".lock").unwrap_or_default();
+        // As in the sweep, only a regular file can be an orphan lock.
+        if !root
+            .stat_at(&name)
+            .is_ok_and(|stat| stat.info.kind == noko_fsafe::FileKind::Regular)
+        {
+            continue;
+        }
+        if !lock_is_owned(run, id)? {
+            report.selected_count += 1;
+        }
+    }
+    Ok(report)
+}
+
 fn sweep_orphan_locks(
     run: &RetentionRun<'_>,
     limit: usize,
-) -> Result<usize, RetentionExecutionError> {
+) -> Result<OrphanLockReport, RetentionExecutionError> {
     let root = run.registry.locks_root();
-    let mut removed = 0;
-    for name in root.names_at("")?.into_iter().take(limit) {
-        let Some(id) = name.strip_suffix(".lock").filter(|id| !id.is_empty()) else {
-            continue;
-        };
+    let mut report = OrphanLockReport::default();
+    for name in lock_names(run, limit)? {
+        let id = name.strip_suffix(".lock").unwrap_or_default();
         let Ok(before) = root.stat_at(&name) else {
             continue;
         };
@@ -236,11 +405,13 @@ fn sweep_orphan_locks(
         }
         let guard = match run.registry.acquire_file(id) {
             Ok(guard) => guard,
-            Err(
-                ExecutionLockError::Contended
-                | ExecutionLockError::InvalidSession
-                | ExecutionLockError::IdentityChanged,
-            ) => continue,
+            Err(ExecutionLockError::Contended) => {
+                report.skipped_busy += 1;
+                continue;
+            }
+            Err(ExecutionLockError::InvalidSession | ExecutionLockError::IdentityChanged) => {
+                continue;
+            }
             Err(e) => return Err(FamilyExecutionError::Lock(e).into()),
         };
         let Ok(current) = root.stat_at(&name) else {
@@ -251,43 +422,7 @@ fn sweep_orphan_locks(
         {
             continue;
         }
-        let db = Database::open(
-            run.registry.database(),
-            OpenMode::StrictReadOnly,
-            &SqliteOptions::read_only_default(),
-            CancellationToken::new(),
-        )?;
-        if run
-            .adapters
-            .reader
-            .sessions(db.connection())?
-            .iter()
-            .any(|s| s.session_id == id)
-        {
-            continue;
-        }
-        let mut protected = false;
-        for table in [
-            "session_retention_tombstones",
-            "session_message_retention_tombstones",
-        ] {
-            let exists: bool = db.connection().query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                [table],
-                |r| r.get(0),
-            )?;
-            if exists
-                && db.connection().query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE session_id=?1)"),
-                    [id],
-                    |r| r.get::<_, bool>(0),
-                )?
-            {
-                protected = true;
-                break;
-            }
-        }
-        if protected {
+        if lock_is_owned(run, id)? {
             continue;
         }
         let Ok(last) = root.stat_at(&name) else {
@@ -296,15 +431,18 @@ fn sweep_orphan_locks(
         if last.info.identity == before.info.identity
             && last.info.kind == noko_fsafe::FileKind::Regular
         {
+            report.selected_count += 1;
             root.unlink_at(&name)?;
-            removed += 1;
+            report.removed_count += 1;
         }
         drop(guard);
     }
-    Ok(removed)
+    Ok(report)
 }
 
 /// Resume up to `limit` pending tombstones. The caller must run this before new admissions.
+/// Tombstones of other roots and kept entries can stay pending indefinitely, so
+/// they do not count against `limit`.
 pub fn resume_pending(
     registry: &SessionExecutionLockRegistry,
     artifact_root: &str,
@@ -319,10 +457,10 @@ pub fn resume_pending(
         CancellationToken::new(),
     )?;
     let mut statement = read.connection().prepare(
-        "SELECT session_id, artifact_root, memory_root FROM session_retention_tombstones WHERE cleanup_pending=1 ORDER BY session_id LIMIT ?1",
+        "SELECT session_id, artifact_root, memory_root FROM session_retention_tombstones WHERE cleanup_pending=1 ORDER BY session_id",
     )?;
     let rows = statement
-        .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+        .query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -334,6 +472,10 @@ pub fn resume_pending(
     drop(read);
     let mut report = RecoveryReport::default();
     for (id, artifact, memory) in rows {
+        if report.finalized + report.execution_locked + report.secondary_ownership_changed >= limit
+        {
+            break;
+        }
         if artifact != artifact_root || memory != memory_root {
             report.pending_roots_mismatch += 1;
             continue;
@@ -351,7 +493,11 @@ pub fn resume_pending(
             Err(error) => return Err(error.into()),
         };
         if !cleanup.cleanup(&id)? {
-            report.secondary_ownership_changed += 1;
+            if cleanup.retained(&id) {
+                report.retained += 1;
+            } else {
+                report.secondary_ownership_changed += 1;
+            }
             continue;
         }
         let mut db = Database::open(

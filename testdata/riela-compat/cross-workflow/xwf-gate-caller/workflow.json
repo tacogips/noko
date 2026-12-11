@@ -1,0 +1,50 @@
+{
+  "workflowId": "xwf-gate-caller",
+  "description": "Synthetic cross-workflow fixture",
+  "defaults": {
+    "maxLoopIterations": 2,
+    "nodeTimeoutMs": 60000
+  },
+  "entryStepId": "start",
+  "nodes": [
+    {
+      "id": "start",
+      "nodeFile": "nodes/node-start.json"
+    },
+    {
+      "id": "after",
+      "nodeFile": "nodes/node-after.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "start",
+      "nodeId": "start",
+      "transitions": [
+        {
+          "toStepId": "work",
+          "toWorkflowId": "xwf-callee",
+          "resumeStepId": "after"
+        }
+      ]
+    },
+    {
+      "id": "after",
+      "nodeId": "after"
+    }
+  ],
+  "loop": {
+    "gates": [
+      {
+        "id": "review",
+        "stepId": "start",
+        "required": false,
+        "acceptWhen": {
+          "decision": "accepted",
+          "maxHighFindings": 0,
+          "maxMediumFindings": 0
+        }
+      }
+    ]
+  }
+}

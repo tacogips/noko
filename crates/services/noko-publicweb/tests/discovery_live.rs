@@ -8,7 +8,7 @@ fn enabled(value: Option<&str>) -> bool {
 }
 
 #[test]
-fn live_opt_in_requires_exact_value() {
+fn opt_in_requires_exact_value() {
     for value in [
         None,
         Some(""),

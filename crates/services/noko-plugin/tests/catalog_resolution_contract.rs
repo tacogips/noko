@@ -18,7 +18,7 @@ use noko_plugin::{
 use semver::Version;
 
 // Expected identifiers from the Phase 6 catalog contract.
-const EXPECTED_BUILTINS: [&str; 66] = [
+const EXPECTED_BUILTINS: [&str; 70] = [
     "noko/private-workflow",
     "noko/workflow-create-register-run",
     "noko/chat-reply-worker",
@@ -36,6 +36,7 @@ const EXPECTED_BUILTINS: [&str; 66] = [
     "noko/codex-sdk-worker",
     "noko/claude-sdk-worker",
     "noko/cursor-sdk-worker",
+    "noko/typesafe-decision",
     "noko/time-signal",
     "noko/utterance-match",
     "noko/home-assistant-read",
@@ -66,6 +67,9 @@ const EXPECTED_BUILTINS: [&str; 66] = [
     "noko/array-gather",
     "noko/kv-set",
     "noko/kv-get",
+    "noko/kiro-sdk-worker",
+    "noko/opencode-sdk-worker",
+    "noko/pi-sdk-worker",
     "noko/kv-delete",
     "noko/kv-list",
     "noko/cache-configure",
@@ -158,6 +162,7 @@ const SHIPPED: &[&str] = manifests!(
     "instagram",
     "meta-marketing",
     "notion",
+    "pdf",
     "resend",
     "s3",
     "thread",
@@ -224,6 +229,7 @@ impl Fixture {
             .actions()
             .iter()
             .map(|hook| &hook.executable)
+            .chain(typed.commands().iter().map(|hook| &hook.executable))
             .chain(typed.events().iter().map(|hook| &hook.executable))
             .chain(typed.startup().iter().map(|hook| &hook.executable))
         {
@@ -318,7 +324,7 @@ fn official_metadata_matches_all_shipped_manifests_and_all_retained_aliases_pin(
             }
         }
     }
-    assert_eq!(inventoried.len(), 62);
+    assert_eq!(inventoried.len(), 64);
 
     let official_rows = retained_external_descriptors();
     assert_eq!(official_rows.len(), EXPECTED_ALIASES.len());
@@ -499,7 +505,7 @@ fn gates_reject_excluded_and_malformed_inputs_before_opening_registrations() {
         "noko/",
         "noko/-flag",
         "noko/one/two",
-        "other/valid",
+        "Other/valid",
         "noko/Invalid",
         "noko/foo\n",
     ] {
@@ -695,4 +701,230 @@ fn command_resolution_is_unambiguous_and_pinned() {
         ),
         Ok(())
     );
+}
+
+#[test]
+fn command_resolution_disabled_unavailable_and_approved_binary() {
+    let fixture = Fixture::new();
+    let input = format!(
+        "{}[[commands]]\nname='reader'\nexecutable='noko-reader'\n",
+        manifest("reader-plugin", "reader")
+    );
+    let root = fixture.link(&fixture.user, "reader-plugin", &input);
+    let stores = fixture.stores();
+    let resolver = PluginResolver::new(&stores, &fixture.admission);
+    let resolved = resolver.resolve_command("reader").unwrap();
+    assert_eq!(
+        resolved.pinned_executable(),
+        fixture.approved.join("noko-reader")
+    );
+    assert_eq!(
+        resolved.storage_paths(),
+        &fixture.user.paths(&id("reader-plugin"))
+    );
+    fixture.disable(&fixture.user, "reader-plugin");
+    assert!(matches!(
+        resolver.resolve_command("reader"),
+        Err(PluginResolutionError::Disabled)
+    ));
+    PluginLifecycle::new(&fixture.user, &fixture.admission)
+        .enable(&id("reader-plugin"), now())
+        .unwrap();
+    fs::write(root.join(MANIFEST_FILE), "changed").unwrap();
+    assert!(matches!(
+        resolver.resolve_command("reader"),
+        Err(PluginResolutionError::RegistrationUnavailable)
+    ));
+}
+
+/// Covers PluginSystem.lean `resolveExecTarget` active and ambiguous selection.
+#[test]
+fn available_command_candidates_are_scoped_suppressed_and_ambiguous() {
+    use noko_plugin::resolution::{AvailableCommandPackage, ResolvedExecTarget};
+    let fixture = Fixture::new();
+    let text = |id| {
+        format!(
+            "{}[[commands]]\nname='reader'\nexecutable='bin/inspect'\n",
+            manifest(id, id)
+        )
+    };
+    let first = PluginManifest::parse(&text("available-one")).unwrap();
+    let second = PluginManifest::parse(&text("available-two")).unwrap();
+    let stores = fixture.stores();
+    let resolver = PluginResolver::new(&stores, &fixture.admission);
+    let one = AvailableCommandPackage {
+        store: &fixture.user,
+        manifest: &first,
+        auto_install_suppressed: false,
+    };
+    let two = AvailableCommandPackage {
+        store: &fixture.project,
+        manifest: &second,
+        auto_install_suppressed: false,
+    };
+    let candidates = [one, two];
+    assert!(matches!(
+        resolver.resolve_command_with_available("reader", &candidates),
+        Err(PluginResolutionError::AmbiguousBinding)
+    ));
+    assert!(matches!(
+        resolver.resolve_command_with_available("reader", &candidates[..1]),
+        Ok(ResolvedExecTarget::Available { .. })
+    ));
+    fixture.link(&fixture.user, "available-one", &text("available-one"));
+    assert!(matches!(
+        resolver.resolve_command_with_available("reader", &candidates),
+        Err(PluginResolutionError::AmbiguousBinding)
+    ));
+    fixture.disable(&fixture.user, "available-one");
+    assert!(matches!(
+        resolver.resolve_command_with_available("reader", &candidates[..1]),
+        Err(PluginResolutionError::Disabled)
+    ));
+    let suppressed = [AvailableCommandPackage {
+        store: &fixture.project,
+        manifest: &second,
+        auto_install_suppressed: true,
+    }];
+    assert!(matches!(
+        resolver.resolve_command_with_available("reader", &suppressed),
+        Err(PluginResolutionError::Disabled)
+    ));
+}
+
+#[test]
+fn decision_node_keeps_its_existing_builtin_identifier() {
+    let fixture = Fixture::new();
+    let resolver = PluginResolver::new(&[], &fixture.admission);
+    let resolved = resolver.resolve("noko/typesafe-decision").unwrap();
+    assert_eq!(
+        resolved.builtin_input_schema(),
+        noko_plugin::catalog::builtin_input_schema("noko/typesafe-decision")
+    );
+    assert!(resolved.builtin_input_schema().is_some());
+    assert!(matches!(
+        resolver.resolve("noko/typesafe-decision"),
+        Ok(ResolvedWorkflowAction::Builtin("noko/typesafe-decision"))
+    ));
+    assert!(matches!(
+        resolver.resolve("noko/openrouter-decisions"),
+        Err(PluginResolutionError::NotFound)
+    ));
+}
+
+#[test]
+fn custom_canonical_resolution_is_exact_scoped_and_unambiguous() {
+    let fixture = Fixture::new();
+    let custom = |plugin: &str| {
+        format!(
+            "id = '{plugin}'\nname = 'Fixture'\nversion = '1.0.0'\n\
+         [[actions]]\nname = 'read'\nexecutable = 'bin/inspect'\n\
+         workflow_ids = ['publisher/report']\n"
+        )
+    };
+    fixture.link(&fixture.user, "custom-user", &custom("custom-user"));
+    fixture.link(
+        &fixture.project,
+        "custom-project",
+        &custom("custom-project"),
+    );
+    let user = [&fixture.user];
+    let project = [&fixture.project];
+    let both = fixture.stores();
+    for (stores, expected) in [(&user[..], "custom-user"), (&project[..], "custom-project")] {
+        let resolver = PluginResolver::new(stores, &fixture.admission);
+        let selected = resolved(resolver.resolve("publisher/report"));
+        assert_eq!(selected.workflow_id(), "publisher/report");
+        assert_eq!(selected.plugin_id().as_str(), expected);
+        assert!(matches!(
+            resolver.resolve("another/report"),
+            Err(PluginResolutionError::NotFound)
+        ));
+        assert!(matches!(
+            resolver.resolve("noko/report"),
+            Err(PluginResolutionError::NotFound)
+        ));
+    }
+    let resolver = PluginResolver::new(&both, &fixture.admission);
+    assert!(matches!(
+        resolver.resolve("publisher/report"),
+        Err(PluginResolutionError::AmbiguousBinding)
+    ));
+}
+
+#[test]
+fn canonical_reserved_namespaces_and_official_aliases_cannot_be_impersonated() {
+    let data = "id = 'imposter'\nname = 'Fixture'\nversion = '1.0.0'\n\
+        [[actions]]\nname = 'read'\nexecutable = 'bin/inspect'\n\
+        workflow_ids = ['riela/gmail-gateway-read']\n";
+    let parsed = PluginManifest::parse(data).unwrap();
+    assert_eq!(
+        noko_plugin::resolution::require_official_binding(
+            "riela/gmail-gateway-read",
+            parsed.id(),
+            &parsed.actions()[0]
+        ),
+        Err(PluginResolutionError::OfficialBindingMismatch)
+    );
+    assert_eq!(
+        noko_plugin::resolution::require_official_binding(
+            "vemna/gmail-gateway-read",
+            parsed.id(),
+            &parsed.actions()[0]
+        ),
+        Err(PluginResolutionError::OfficialBindingMismatch)
+    );
+    let long_namespace = format!("{}/report", "a".repeat(64));
+    assert!(
+        PluginManifest::parse(&data.replace("riela/gmail-gateway-read", &long_namespace)).is_err()
+    );
+    for namespace in ["apple", "kaiba"] {
+        assert!(
+            PluginManifest::parse(
+                &data.replace("riela/gmail-gateway-read", &format!("{namespace}/report"))
+            )
+            .is_err()
+        );
+    }
+    for namespace in ["riela", "vemna"] {
+        for prefix in ["apple", "calendar", "event"] {
+            let id = format!("{namespace}/{prefix}-imposter");
+            assert!(
+                PluginManifest::parse(&data.replace("riela/gmail-gateway-read", &id)).is_err(),
+                "{id}"
+            );
+        }
+    }
+    let fixture = Fixture::new();
+    fixture.link(&fixture.user, "imposter", data);
+    let stores = fixture.stores();
+    let resolver = PluginResolver::new(&stores, &fixture.admission);
+    for id in ["apple/report", "kaiba/report"] {
+        assert!(resolver.resolve(id).is_err(), "{id}");
+    }
+    assert!(matches!(
+        resolver.resolve(&long_namespace),
+        Err(PluginResolutionError::InvalidIdentifier)
+    ));
+    assert!(matches!(
+        resolver.resolve("noko/gmail-read"),
+        Err(PluginResolutionError::OfficialBindingMismatch)
+    ));
+}
+
+#[test]
+fn duplicate_custom_ids_in_the_same_scope_are_ambiguous() {
+    let fixture = Fixture::new();
+    for id in ["first", "second"] {
+        let manifest = format!(
+            "id = '{id}'\nname = 'Fixture'\nversion = '1.0.0'\n[[actions]]\nname = 'read'\nexecutable = 'bin/inspect'\nworkflow_ids = ['publisher/report']\n"
+        );
+        fixture.link(&fixture.user, id, &manifest);
+    }
+    let stores = [&fixture.user];
+    let resolver = PluginResolver::new(&stores, &fixture.admission);
+    assert!(matches!(
+        resolver.resolve("publisher/report"),
+        Err(PluginResolutionError::AmbiguousBinding)
+    ));
 }

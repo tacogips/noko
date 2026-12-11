@@ -3,7 +3,9 @@
 mod installed;
 mod pin;
 
-pub use installed::{BuildHookFailure, ConfinedBuildRunner, InstallOptions, StagedPluginBuild};
+pub use installed::{
+    BuildHookFailure, CatalogInstall, ConfinedBuildRunner, InstallOptions, StagedPluginBuild,
+};
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
@@ -14,7 +16,9 @@ use thiserror::Error;
 
 use crate::{
     manifest::{Executable, MANIFEST_FILE, ManifestError, Platform, PluginId, PluginManifest},
-    registry::{ManifestDigest, PluginRecord, PluginSource, PluginStore, RegistryError},
+    registry::{
+        ManifestDigest, PluginRecord, PluginSource, PluginStore, PluginTrustTier, RegistryError,
+    },
 };
 use pin::{PinnedDirectory, PinnedFile};
 
@@ -55,6 +59,8 @@ pub enum LifecycleError {
     BuildSupervisorRequired,
     #[error("plugin build failed")]
     BuildFailed,
+    #[error("staged plugin executables differ from the approved write-trusted executables")]
+    ApprovedExecutableChanged,
     #[error("plugin manifest or registration changed")]
     RegistrationChanged,
 }
@@ -65,6 +71,10 @@ pub struct PinnedExecutable(PinnedFile);
 impl PinnedExecutable {
     pub(crate) fn identity(&self) -> noko_fsafe::Identity {
         self.0.identity()
+    }
+
+    pub(crate) fn binary_digest(&self) -> Result<ManifestDigest, LifecycleError> {
+        Ok(ManifestDigest::of(&self.0.read_binary()?))
     }
 
     /// The admitted path, usable only while its identity is verified at handoff.
@@ -85,6 +95,7 @@ pub struct AdmittedPlugin {
     manifest: PluginManifest,
     digest: ManifestDigest,
     actions: BTreeMap<String, PinnedExecutable>,
+    commands: BTreeMap<String, PinnedExecutable>,
     events: BTreeMap<String, PinnedExecutable>,
     startup: BTreeMap<String, PinnedExecutable>,
 }
@@ -120,6 +131,38 @@ impl AdmittedPlugin {
         self.startup.get(name)
     }
 
+    /// Capture executable contents to bind a subsequent trust approval.
+    pub fn current_binary_digests(
+        &self,
+    ) -> Result<BTreeMap<std::path::PathBuf, ManifestDigest>, LifecycleError> {
+        self.binary_digests(self.root_path())
+    }
+
+    /// Hash executable contents, rebasing staged plugin-relative paths to their final root.
+    fn binary_digests(
+        &self,
+        final_root: &Path,
+    ) -> Result<BTreeMap<std::path::PathBuf, ManifestDigest>, LifecycleError> {
+        let mut digests = BTreeMap::new();
+        for executable in self
+            .actions
+            .values()
+            .chain(self.commands.values())
+            .chain(self.events.values())
+            .chain(self.startup.values())
+        {
+            executable.require_current()?;
+            let bytes = executable.0.read_binary()?;
+            executable.require_current()?;
+            let path = match executable.path().strip_prefix(self.root_path()) {
+                Ok(relative) => final_root.join(relative),
+                Err(_) => executable.path().to_owned(),
+            };
+            digests.insert(path, ManifestDigest::of(&bytes));
+        }
+        Ok(digests)
+    }
+
     /// Recheck source names, the admitted manifest content, and every runtime entrypoint.
     pub fn require_current(&self) -> Result<(), LifecycleError> {
         if ManifestDigest::of(&self.pin.read_manifest()?) != self.digest {
@@ -128,6 +171,7 @@ impl AdmittedPlugin {
         for entry in self
             .actions
             .values()
+            .chain(self.commands.values())
             .chain(self.events.values())
             .chain(self.startup.values())
         {
@@ -185,6 +229,13 @@ impl PluginAdmission {
                 .iter()
                 .map(|hook| (&hook.name, &hook.executable)),
         )?;
+        let commands = self.pin_entries(
+            &root,
+            manifest
+                .commands()
+                .iter()
+                .map(|command| (&command.name, &command.executable)),
+        )?;
         let events = self.pin_entries(
             &root,
             manifest
@@ -205,6 +256,7 @@ impl PluginAdmission {
             manifest,
             digest,
             actions,
+            commands,
             events,
             startup,
         };
@@ -273,6 +325,15 @@ impl PluginAdmission {
     }
 }
 
+/// The committed uninstall and any failure to record automatic-install suppression.
+#[derive(Debug, Clone)]
+pub struct UninstallOutcome {
+    /// The removed plugin record.
+    pub record: PluginRecord,
+    /// Warning when suppression could not be recorded after removal committed.
+    pub suppression_warning: Option<String>,
+}
+
 /// Owner lifecycle operations over one configured registry scope.
 pub struct PluginLifecycle<'a> {
     store: &'a PluginStore,
@@ -287,20 +348,45 @@ impl<'a> PluginLifecycle<'a> {
 
     /// Admit a plugin in place and register it as enabled without copying its source.
     pub fn link(&self, source: &Path, when: DateTime<Utc>) -> Result<PluginRecord, LifecycleError> {
+        self.link_with_trust(source, when, PluginTrustTier::Read)
+    }
+
+    /// Admit a linked plugin with the owner's explicitly approved trust tier.
+    pub fn link_with_trust(
+        &self,
+        source: &Path,
+        when: DateTime<Utc>,
+        tier: PluginTrustTier,
+    ) -> Result<PluginRecord, LifecycleError> {
+        self.link_with_approved_manifest(source, when, tier, None)
+    }
+
+    /// Link only if the manifest is the one shown to the owner.
+    pub fn link_with_approved_manifest(
+        &self,
+        source: &Path,
+        when: DateTime<Utc>,
+        tier: PluginTrustTier,
+        expected: Option<ManifestDigest>,
+    ) -> Result<PluginRecord, LifecycleError> {
         if source.starts_with(self.store.path()) || self.store.path().starts_with(source) {
             return Err(LifecycleError::OverlappingStorage);
         }
         let admitted = self.admission.admit(source)?;
+        if expected.is_some_and(|digest| digest != admitted.manifest_digest()) {
+            return Err(LifecycleError::RegistrationChanged);
+        }
         let id = admitted.manifest().id();
         if self.store.read()?.get(id).is_some() {
             return Err(LifecycleError::AlreadyRegistered);
         }
-        let record = PluginRecord::linked(
+        let mut record = PluginRecord::linked(
             id.clone(),
             admitted.root_path().to_path_buf(),
             when,
             admitted.manifest_digest(),
         )?;
+        record.set_binary_policy(tier, admitted.binary_digests(admitted.root_path())?);
         self.store.update(|snapshot| {
             if snapshot.get(id).is_some() {
                 return Ok(Err(LifecycleError::AlreadyRegistered));
@@ -311,6 +397,59 @@ impl<'a> PluginLifecycle<'a> {
             self.store.prepare_data_dirs_locked(id)?;
             snapshot.insert(record.clone())?;
             Ok(Ok(record))
+        })?
+    }
+
+    /// Re-pin the current executables and record the owner's selected tier.
+    pub fn set_trust(
+        &self,
+        id: &PluginId,
+        tier: PluginTrustTier,
+    ) -> Result<PluginRecord, LifecycleError> {
+        self.set_trust_if_unchanged(id, tier, None)
+    }
+
+    /// Re-pin only the registration for which the owner approved the tier.
+    pub fn set_trust_if_unchanged(
+        &self,
+        id: &PluginId,
+        tier: PluginTrustTier,
+        expected: Option<&PluginRecord>,
+    ) -> Result<PluginRecord, LifecycleError> {
+        self.set_trust_with_approved_digests(id, tier, expected, None)
+    }
+
+    /// Commit trust only when the executable contents match the approved snapshot.
+    pub fn set_trust_with_approved_digests(
+        &self,
+        id: &PluginId,
+        tier: PluginTrustTier,
+        expected: Option<&PluginRecord>,
+        approved_digests: Option<&BTreeMap<std::path::PathBuf, ManifestDigest>>,
+    ) -> Result<PluginRecord, LifecycleError> {
+        self.store.update(|snapshot| {
+            let Some(record) = snapshot.get_mut(id) else {
+                return Ok(Err(LifecycleError::NotRegistered));
+            };
+            if expected.is_some_and(|expected| expected != &*record) {
+                return Ok(Err(LifecycleError::RegistrationChanged));
+            }
+            let admitted = match self.admit_record(record) {
+                Ok(admitted) => admitted,
+                Err(error) => return Ok(Err(error)),
+            };
+            let digests = match admitted.binary_digests(admitted.root_path()) {
+                Ok(digests) => digests,
+                Err(error) => return Ok(Err(error)),
+            };
+            if approved_digests.is_some_and(|approved| approved != &digests) {
+                return Ok(Err(LifecycleError::RegistrationChanged));
+            }
+            if let Err(error) = admitted.require_current() {
+                return Ok(Err(error));
+            }
+            record.set_binary_policy(tier, digests);
+            Ok(Ok(record.clone()))
         })?
     }
 
@@ -356,6 +495,7 @@ impl<'a> PluginLifecycle<'a> {
 
     /// Load and pin a currently enabled registration for resolution.
     pub fn admit_enabled(&self, id: &PluginId) -> Result<AdmittedPlugin, LifecycleError> {
+        self.migrate_legacy(id)?;
         let before = self.store.read()?;
         let record = before.get(id).ok_or(LifecycleError::NotRegistered)?;
         if !record.enabled() {
@@ -366,6 +506,46 @@ impl<'a> PluginLifecycle<'a> {
             return Err(LifecycleError::RegistrationChanged);
         }
         Ok(admitted)
+    }
+
+    /// Preserve the previously admitted scope ceiling for a pre-tier registration.
+    pub fn migrate_legacy(&self, id: &PluginId) -> Result<(), LifecycleError> {
+        if self
+            .store
+            .read()?
+            .get(id)
+            .ok_or(LifecycleError::NotRegistered)?
+            .trust_tier()
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.store.update(|snapshot| {
+            let Some(record) = snapshot.get_mut(id) else {
+                return Ok(Err(LifecycleError::NotRegistered));
+            };
+            if record.trust_tier().is_some() {
+                return Ok(Ok(()));
+            }
+            let admitted = match self.admit_record(record) {
+                Ok(admitted) => admitted,
+                Err(error) => return Ok(Err(error)),
+            };
+            let digests = match admitted.binary_digests(admitted.root_path()) {
+                Ok(digests) => digests,
+                Err(error) => return Ok(Err(error)),
+            };
+            if let Err(error) = admitted.require_current() {
+                return Ok(Err(error));
+            }
+            let tier = match admitted.manifest().required_trust_tier() {
+                Ok(tier) => tier,
+                Err(error) => return Ok(Err(error.into())),
+            };
+            record.set_binary_policy(tier, digests);
+            record.mark_trust_tier_migrated();
+            Ok(Ok(()))
+        })?
     }
 
     pub(crate) fn admit_record(

@@ -2,6 +2,8 @@
 
 /// Configuration path selection and private file operations.
 pub mod config;
+pub mod llm_config;
+
 /// Common output, URL and schema helpers.
 pub mod model;
 /// Guarded loopback proxy for explicitly isolated browser processes.

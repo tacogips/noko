@@ -1,0 +1,2 @@
+# The invalid-option mismatch is tracked as an E5 parser defect.
+difference = []

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+#MISE description="Verify Linux workspace in the provisioned Lima guest"
+set -uo pipefail
+: "${LIMA_HOME:?LIMA_HOME is required}"
+root=$(git rev-parse --show-toplevel) || exit 2
+source "$root/scripts/lima/guest-lock.sh"
+lima_lock_acquire "$LIMA_HOME" noko-verify P10-C5-LINUX-PLATFORM || exit 1
+evidence="$root/target/IMPL-07/evidence/P10-C5-LINUX-PLATFORM"
+mkdir -p "$evidence"
+printf '%s\n' 'linux-x64 coverage is pending an owner decision.' > "$evidence/x64-status.md"
+run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+build_dir="$HOME/.builds/noko-lima/noko-verify"
+summary="$evidence/summary.txt"
+revision=$(git -C "$root" rev-parse HEAD)
+lock_hash=$(shasum -a 256 "$root/Cargo.lock" | awk '{print $1}')
+dirty_hash=$({ git -C "$root" diff --binary HEAD; cd "$root" && git ls-files --others --exclude-standard -z | LC_ALL=C sort -z | xargs -0 shasum -a 256; } | shasum -a 256 | awk '{print $1}') || exit 2
+printf 'COMMAND=' > "$summary"
+printf '%q ' "$0" "$@" >> "$summary"
+printf '\nREVISION=%s\nDIRTY_TREE_SHA256=%s\nCargo.lock sha256: %s\nrun-id: %s\n' "$revision" "$dirty_hash" "$lock_hash" "$run_id" >> "$summary"
+"$root/scripts/lima/provision.sh" --lima-home "$LIMA_HOME" --check "$@"
+rc=$?
+printf 'provision EXIT_STATUS=%s\n' "$rc" >> "$summary"
+if ((rc != 0)); then echo 'Provision check failed; guest run aborted.' >&2; exit "$rc"; fi
+identity=$(limactl shell noko-verify -- bash -lc 'printf "%s %s %s\n" "$(uname -m)" "$(id -un)" "$(uname -sr)"') || exit 1
+read -r arch user kernel <<< "$identity"
+printf 'arch: %s\nuser: %s\nkernel: %s\n' "$arch" "$user" "$kernel" >> "$summary"
+limactl shell noko-verify -- bash -lc 'exec bash "$1/scripts/lima/linux-verify.sh" "$1" "$2"' _ "$root" "$run_id"
+rc=$?
+dest="$evidence/$arch-$user/$run_id"
+mkdir -p "$dest"
+if [[ -d $build_dir/evidence/$run_id ]]; then cp -R "$build_dir/evidence/$run_id/." "$dest/" || rc=1; else echo 'Guest evidence missing' >&2; rc=1; fi
+for log in "$dest"/*.log; do
+  [[ -f $log ]] || continue
+  printf '%s: %s\n' "$log" "$(tail -n 1 "$log")" >> "$summary"
+done
+exit "$rc"

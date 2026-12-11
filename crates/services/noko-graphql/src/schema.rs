@@ -18,8 +18,8 @@ use crate::{
     definition::{DefinitionPrincipal, DefinitionProvider},
     execution::{
         ContinueSessionInput, ControlPlaneResult, ExecutionPrincipal, ExecutionProvider,
-        ExecutionRejection, RerunSessionInput, ResumeSessionInput, SessionMutationPayload,
-        StopSessionInput,
+        ExecutionRejection, RerunSessionInput, ResumeSessionInput, ResumeSessionOptionsInput,
+        SessionMutationPayload, StopSessionInput,
     },
     handover::TaskHandoverProvider,
     plugin::{PluginMutation, PluginPrincipal, PluginProvider, PluginQuery},
@@ -41,9 +41,20 @@ pub struct GraphqlSchema {
     profile: HostSurfaceProfile,
     schema: MountedSchema,
     restricted_machine: bool,
+    operator_host: Option<Arc<dyn crate::operator::InstanceControlHost>>,
+    view_sources: Option<ViewSources>,
+}
+
+/// Host-owned sources used by loop, session and instance views.
+pub struct ViewSources {
+    pub loop_views: Arc<dyn crate::loop_views::LoopViewSource>,
+    pub session_list: Arc<dyn crate::session_views::SessionListSource>,
+    pub session_views: Arc<dyn crate::session_views::SessionViewSource>,
+    pub instance_views: Arc<dyn crate::instance_views::InstanceViewSource>,
 }
 
 enum MountedSchema {
+    PluginOnly(Schema<PluginQuery, PluginMutation, EmptySubscription>),
     Registry(Schema<RegistryQuery, RegistryMutation, EmptySubscription>),
     Plugins(Schema<CombinedQuery, CombinedMutation, EmptySubscription>),
     Routines(Schema<HostQuery, HostMutation, EmptySubscription>),
@@ -72,12 +83,32 @@ struct HostQuery(QueryRoot, PluginQuery, RoutineQuery);
 struct HostMutation(MutationRoot, PluginMutation, RoutineMutation);
 
 impl GraphqlSchema {
+    /// Mount only the invocation-scoped plugin GraphQL operations.
+    #[must_use]
+    pub fn plugin_only(plugins: Arc<dyn PluginProvider>) -> Self {
+        Self {
+            profile: HostSurfaceProfile::ServeMachine,
+            restricted_machine: false,
+            operator_host: None,
+            view_sources: None,
+            schema: MountedSchema::PluginOnly(
+                Schema::build(
+                    PluginQuery(Arc::clone(&plugins)),
+                    PluginMutation(plugins),
+                    EmptySubscription,
+                )
+                .finish(),
+            ),
+        }
+    }
     /// Mount the currently implemented workflow registry domain.
     #[must_use]
     pub fn new(profile: HostSurfaceProfile, registry: Arc<dyn WorkflowRegistryProvider>) -> Self {
         Self {
             profile,
             restricted_machine: false,
+            operator_host: None,
+            view_sources: None,
             schema: MountedSchema::Registry(
                 Schema::build(
                     RegistryQuery(QueryRoot(Arc::clone(&registry))),
@@ -99,6 +130,8 @@ impl GraphqlSchema {
         Self {
             profile,
             restricted_machine: false,
+            operator_host: None,
+            view_sources: None,
             schema: MountedSchema::Plugins(
                 Schema::build(
                     CombinedQuery(
@@ -128,6 +161,8 @@ impl GraphqlSchema {
         Self {
             profile,
             restricted_machine,
+            operator_host: None,
+            view_sources: None,
             schema: MountedSchema::Routines(
                 Schema::build(
                     HostQuery(
@@ -178,6 +213,8 @@ impl GraphqlSchema {
                 },
             )),
             restricted_machine: restricted_machine && profile == HostSurfaceProfile::ServeMachine,
+            operator_host: None,
+            view_sources: None,
         }
     }
 
@@ -192,13 +229,33 @@ impl GraphqlSchema {
             profile,
             schema: MountedSchema::Profiled(ProfileSchema::full(profile, providers)),
             restricted_machine: restricted_machine && profile == HostSurfaceProfile::ServeMachine,
+            operator_host: None,
+            view_sources: None,
         }
+    }
+
+    /// Attach the host-owned operator control implementation.
+    #[must_use]
+    pub fn with_instance_control(
+        mut self,
+        host: Arc<dyn crate::operator::InstanceControlHost>,
+    ) -> Self {
+        self.operator_host = Some(host);
+        self
+    }
+
+    /// Attach the host-owned view sources.
+    #[must_use]
+    pub fn with_view_sources(mut self, sources: ViewSources) -> Self {
+        self.view_sources = Some(sources);
+        self
     }
 
     /// SDL of the executable schema available through this boundary.
     #[must_use]
     pub fn sdl(&self) -> String {
         match &self.schema {
+            MountedSchema::PluginOnly(schema) => schema.sdl(),
             MountedSchema::Registry(schema) => schema.sdl(),
             MountedSchema::Plugins(schema) => schema.sdl(),
             MountedSchema::Routines(schema) => schema.sdl(),
@@ -300,6 +357,9 @@ impl GraphqlSchema {
                 .map_err(|_| GraphqlError::AuthenticationRequired)?;
         }
         let plugin_invocation = matches!(plugin_principal, PluginPrincipal::Invocation(_));
+        if matches!(self.schema, MountedSchema::PluginOnly(_)) && !plugin_invocation {
+            return Err(GraphqlError::AuthenticationRequired);
+        }
         let full = matches!(&self.schema, MountedSchema::Profiled(schema) if schema.full);
         let new_domain_identity = full
             && !plugin_invocation
@@ -362,11 +422,7 @@ impl GraphqlSchema {
             id: principal.id.clone(),
             scope,
         };
-        let execution_principal = ExecutionPrincipal {
-            id: principal.id.clone(),
-            locally_trusted: principal.locally_trusted,
-            scope,
-        };
+        let execution_principal = ExecutionPrincipal::from_registry(&principal, scope);
         if new_domain_identity {
             request = request.data(BotPrincipal {
                 id: principal.id.clone(),
@@ -374,7 +430,26 @@ impl GraphqlSchema {
                 locally_trusted: principal.locally_trusted,
             });
         }
+        if let Some(host) = &self.operator_host {
+            request = request.data(Arc::clone(host));
+        }
+        if let Some(sources) = &self.view_sources {
+            request = request
+                .data(crate::loop_views::LoopViewProvider(Arc::clone(
+                    &sources.loop_views,
+                )))
+                .data(crate::session_views::SessionListProvider(Arc::clone(
+                    &sources.session_list,
+                )))
+                .data(crate::session_views::SessionViewProvider(Arc::clone(
+                    &sources.session_views,
+                )))
+                .data(crate::instance_views::InstanceViewProvider(Arc::clone(
+                    &sources.instance_views,
+                )));
+        }
         let request = request
+            .data(crate::operator::OperatorAuthentication(authenticated))
             .data(definition_principal)
             .data(execution_principal)
             .data(ConsolePrincipal {
@@ -389,6 +464,7 @@ impl GraphqlSchema {
             .data(plugin_principal)
             .data(routine_principal);
         let response = match &self.schema {
+            MountedSchema::PluginOnly(schema) => schema.execute(request).await,
             MountedSchema::Registry(schema) => schema.execute(request).await,
             MountedSchema::Plugins(schema) => schema.execute(request).await,
             MountedSchema::Routines(schema) => schema.execute(request).await,
@@ -581,7 +657,7 @@ impl MutationRoot {
 struct SessionMutation(Arc<dyn ExecutionProvider>);
 fn session_principal<'a>(ctx: &'a Context<'_>) -> async_graphql::Result<&'a ExecutionPrincipal> {
     let principal = ctx.data::<ExecutionPrincipal>()?;
-    if !principal.scope.allows(Scope::Operate) || !principal.locally_trusted {
+    if !principal.scope().allows(Scope::Operate) || !principal.locally_trusted() {
         return Err(async_graphql::Error::new("scope_insufficient")
             .extend_with(|_, ext| ext.set("code", "scope_insufficient")));
     }
@@ -606,9 +682,14 @@ impl SessionMutation {
         &self,
         ctx: &Context<'_>,
         input: ResumeSessionInput,
+        options: Option<ResumeSessionOptionsInput>,
     ) -> async_graphql::Result<SessionMutationPayload> {
         self.0
-            .resume_session(session_principal(ctx)?, input)
+            .resume_session_with_options(
+                session_principal(ctx)?,
+                input,
+                options.unwrap_or_default(),
+            )
             .await
             .map_err(execution_error)
     }

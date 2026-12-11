@@ -1,5 +1,7 @@
 //! Pure authored workflow inheritance resolution.
 
+pub mod riela;
+
 use crate::model::{AuthoredWorkflow, StallRecoveryPolicy, WorkflowId};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,6 +58,26 @@ pub(crate) fn merge_stall(
     Some(result)
 }
 
+pub(crate) fn merge_monitor(
+    parent: Option<crate::model::MonitorInstanceOverride>,
+    child: Option<crate::model::MonitorInstanceOverride>,
+) -> Option<crate::model::MonitorInstanceOverride> {
+    let Some(child) = child else {
+        return parent;
+    };
+    let mut result = parent.unwrap_or_default();
+    if child.enabled.is_some() {
+        result.enabled = child.enabled;
+    }
+    if child.interval_seconds.is_some() {
+        result.interval_seconds = child.interval_seconds;
+    }
+    if child.max_instance_restarts.is_some() {
+        result.max_instance_restarts = child.max_instance_restarts;
+    }
+    Some(result)
+}
+
 fn validate_unique(workflow: &AuthoredWorkflow) -> Result<(), InheritanceError> {
     let mut nodes = BTreeSet::new();
     for node in &workflow.nodes {
@@ -103,10 +125,41 @@ fn merge(mut parent: AuthoredWorkflow, child: AuthoredWorkflow) -> AuthoredWorkf
         }
     }
     parent.extends = None;
+    parent.defaults.autonomous_task = crate::model::resolve_autonomous_task(
+        Some(&parent.defaults.autonomous_task),
+        Some(&child.defaults.autonomous_task),
+        None,
+    );
+    if let Some(child_pool) = child.defaults.autonomous_pool {
+        let mut pool = parent.defaults.autonomous_pool.unwrap_or_default();
+        macro_rules! overlay { ($($field:ident),+ $(,)?) => { $(if child_pool.$field.is_some() { pool.$field = child_pool.$field; })+ }; }
+        overlay!(
+            enabled,
+            profile,
+            max_slots,
+            global_token_budget,
+            max_cycles,
+            retire_after_tasks,
+            pending_review_sla_minutes,
+            discovery_cadence_minutes,
+            role_routing
+        );
+        if let Some(gate) = child_pool.review_gate {
+            let mut merged = pool.review_gate.unwrap_or_default();
+            if gate.enabled.is_some() {
+                merged.enabled = gate.enabled;
+            }
+            pool.review_gate = Some(merged);
+        }
+        parent.defaults.autonomous_pool = Some(pool);
+    }
     parent.defaults.stall_recovery = merge_stall(
         parent.defaults.stall_recovery,
         child.defaults.stall_recovery,
     );
+    if child.defaults.monitor_instance.is_some() {
+        parent.defaults.monitor_instance = child.defaults.monitor_instance;
+    }
     merge_map(&mut parent.defaults.attributes, child.defaults.attributes);
     merge_map(&mut parent.attributes, child.attributes);
     for node in child.nodes {
@@ -200,6 +253,82 @@ pub fn resolve_extends(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn autonomous_inheritance_table() {
+        for (parent_defaults, child_defaults, expected_pool, attempts, failures, zones) in [
+            (
+                json!({"autonomousPool":{"enabled":true,"maxSlots":8},"maxAttempts":5,"maxMergeFailures":4,"conflictZones":["parent"]}),
+                json!({}),
+                json!({"enabled":true,"maxSlots":8}),
+                5,
+                4,
+                "parent",
+            ),
+            (
+                json!({"autonomousPool":{"enabled":true,"maxSlots":8},"maxAttempts":5,"maxMergeFailures":4,"conflictZones":["parent"]}),
+                json!({"autonomousPool":{"enabled":false,"maxSlots":2},"maxAttempts":3,"maxMergeFailures":2,"conflictZones":["child"]}),
+                json!({"enabled":false,"maxSlots":2}),
+                3,
+                2,
+                "child",
+            ),
+            (
+                json!({"autonomousPool":{"enabled":true,"maxSlots":8,"reviewGate":{"enabled":true}},"maxAttempts":5,"maxMergeFailures":4,"conflictZones":["parent"]}),
+                json!({"autonomousPool":{"maxSlots":3,"reviewGate":{}},"maxAttempts":2}),
+                json!({"enabled":true,"maxSlots":3,"reviewGate":{"enabled":true}}),
+                2,
+                4,
+                "parent",
+            ),
+        ] {
+            let parent: AuthoredWorkflow =
+                serde_json::from_value(json!({"id":"base","defaults":parent_defaults})).unwrap();
+            let child: AuthoredWorkflow = serde_json::from_value(
+                json!({"id":"child","extends":"base","defaults":child_defaults}),
+            )
+            .unwrap();
+            let entries = BTreeMap::from([
+                (parent.id.clone(), parent),
+                (child.id.clone(), child.clone()),
+            ]);
+            let result = resolve_extends(&child.id, &entries).unwrap();
+            assert_eq!(
+                serde_json::to_value(result.defaults.autonomous_pool.unwrap()).unwrap(),
+                expected_pool
+            );
+            let task = result.defaults.autonomous_task;
+            assert_eq!(task.max_attempts, Some(attempts));
+            assert_eq!(task.max_merge_failures, Some(failures));
+            assert_eq!(task.conflict_zones, Some(vec![zones.to_owned()]));
+        }
+    }
+    #[test]
+    fn monitor_step_overrides_node_and_workflow_defaults() {
+        let workflow: AuthoredWorkflow = serde_json::from_value(json!({
+            "id":"fixture",
+            "defaults":{"monitorInstance":{"intervalSeconds":90}},
+            "nodes":[{"id":"node","kind":"projection","monitorInstance":{"intervalSeconds":30}}],
+            "steps":[{"id":"step","nodeId":"node","monitorInstance":{"intervalSeconds":5}}]
+        }))
+        .unwrap();
+        let defaults = workflow.defaults.monitor_instance.as_ref();
+        let node = workflow.nodes[0].monitor_instance.as_ref();
+        let step = workflow.steps.as_ref().unwrap()[0]
+            .monitor_instance
+            .as_ref();
+        assert_eq!(
+            crate::model::resolve_monitor_instance(defaults, None, None).interval_seconds,
+            90
+        );
+        assert_eq!(
+            crate::model::resolve_monitor_instance(defaults, node, None).interval_seconds,
+            30
+        );
+        assert_eq!(
+            crate::model::resolve_monitor_instance(defaults, node, step).interval_seconds,
+            5
+        );
+    }
     #[test]
     fn cycle_rejection_and_deterministic_merge() {
         let parent: AuthoredWorkflow = serde_json::from_value(json!({"id":"base", "defaults":{"stallRecovery":{"checkIntervalSeconds":60,"stallThresholdSeconds":180}}, "nodes":[{"id":"a","kind":"agent"}]})).unwrap();

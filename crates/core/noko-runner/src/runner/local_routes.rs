@@ -1,6 +1,9 @@
 //! Checked and replayable publication for a sequential local workflow.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use noko_session::{
     ExecutionStatus, FailureKind, SessionSnapshot, StepExecution,
@@ -33,8 +36,15 @@ const MAX_DYNAMIC_SCHEMA_BYTES: usize = 1_000_000;
 pub enum LocalRouteError {
     #[error("workflow needs a nonlocal publication driver")]
     NonlocalTransition,
-    #[error("fanout route is unsupported by local publication: {reason}")]
-    UnsupportedFanout { step: String, reason: &'static str },
+    #[error("cross-workflow transition from step {step} needs both toStepId and resumeStepId")]
+    UnsupportedCrossWorkflow { step: String },
+    #[error("fanout route is unsupported by local publication: {reason}{detail}")]
+    UnsupportedFanout {
+        step: String,
+        reason: &'static str,
+        /// Names the node and the missing read-only proof, when that is the cause.
+        detail: String,
+    },
     #[error("local publication workflow binding is invalid")]
     InvalidWorkflow,
     #[error("output contract is unsupported by local publication")]
@@ -57,6 +67,8 @@ impl DispatchDriver {
 pub struct LocalRoutePublisher {
     workflow: Arc<ValidatedWorkflow>,
     contracts: BTreeMap<StepId, OutputContract>,
+    /// Standard I/O steps without a review gate: they may publish nothing.
+    silent_steps: BTreeSet<StepId>,
     plan: [u8; 32],
 }
 
@@ -74,6 +86,9 @@ struct LocalRouteReceipt {
     source: StepId,
     selected: Option<usize>,
     output: [u8; 32],
+    /// Riela `routingDiagnostics` for flags this publication replaced.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    routing_diagnostics: Vec<String>,
 }
 
 impl LocalRoutePublisher {
@@ -82,33 +97,58 @@ impl LocalRoutePublisher {
         workflow: Arc<ValidatedWorkflow>,
         payloads: &NodePayloads,
     ) -> Result<Self, LocalRouteError> {
-        if workflow.definition.transitions().iter().any(|transition| {
-            !matches!(
-                transition.target,
-                TransitionTarget::Local { .. } | TransitionTarget::Fanout { .. }
-            )
-        }) {
-            return Err(LocalRouteError::NonlocalTransition);
+        for transition in workflow.definition.transitions() {
+            match &transition.target {
+                TransitionTarget::Local { .. } | TransitionTarget::Fanout { .. } => {}
+                TransitionTarget::CrossWorkflow {
+                    entry_step_id: Some(_),
+                    resume_step_id: Some(_),
+                    ..
+                } => {}
+                TransitionTarget::CrossWorkflow { .. } => {
+                    return Err(LocalRouteError::UnsupportedCrossWorkflow {
+                        step: transition.from_step_id.to_string(),
+                    });
+                }
+                TransitionTarget::DynamicWorkflow { .. } => {
+                    return Err(LocalRouteError::NonlocalTransition);
+                }
+            }
         }
         for transition in workflow.definition.transitions() {
             if let TransitionTarget::Fanout {
                 fanout_decl,
                 external_workflow_id,
+                target_step_id,
+                join_step_id,
                 ..
             } = &transition.target
-                && let Some(reason) = super::fanout_support::unsupported_local_fanout(
-                    fanout_decl,
-                    external_workflow_id.is_some(),
-                )
             {
-                return Err(LocalRouteError::UnsupportedFanout {
-                    step: transition.from_step_id.to_string(),
-                    reason,
-                });
+                // An external callee is proven at its own admission.
+                let proof = if external_workflow_id.is_some() {
+                    Ok(())
+                } else {
+                    super::fanout_support::read_only_chain(
+                        &workflow,
+                        payloads,
+                        target_step_id,
+                        Some(join_step_id),
+                    )
+                };
+                if let Some(reason) =
+                    super::fanout_support::unsupported_local_fanout(fanout_decl, proof.is_ok())
+                {
+                    return Err(LocalRouteError::UnsupportedFanout {
+                        step: transition.from_step_id.to_string(),
+                        reason,
+                        detail: super::fanout_support::read_only_detail(reason, &proof),
+                    });
+                }
             }
         }
         let source = workflow.definition.authored();
         let mut contracts = BTreeMap::new();
+        let mut silent_steps = BTreeSet::new();
         for step in &workflow.steps {
             let node = source
                 .nodes
@@ -123,12 +163,21 @@ impl LocalRoutePublisher {
                 .ok_or(LocalRouteError::InvalidWorkflow)?;
             let contract = OutputContract::new(&node.kind, payloads.get(&node.id))?;
             contracts.insert(step.step.id.clone(), contract);
+            let gated = source
+                .loop_metadata
+                .iter()
+                .flat_map(|metadata| &metadata.gates)
+                .any(|gate| gate.step_id == step.step.id.as_str());
+            if !gated && crate::dispatch::stdio::is_stdio_node(&node.kind, payloads.get(&node.id)) {
+                silent_steps.insert(step.step.id.clone());
+            }
         }
         let plan =
             value_digest(&(source, &contracts)).map_err(|_| LocalRouteError::InvalidWorkflow)?;
         Ok(Self {
             workflow,
             contracts,
+            silent_steps,
             plan,
         })
     }
@@ -139,6 +188,25 @@ impl LocalRoutePublisher {
             .transitions()
             .iter()
             .filter(move |transition| &transition.from_step_id == step)
+    }
+
+    /// Complete a step that published nothing: no schema check and no route.
+    fn stage_without_output(&self, step: &ValidatedStep) -> Result<StagedStepOutput, String> {
+        let payload = Value::Object(Map::new());
+        let receipt = LocalRouteReceipt {
+            version: RECEIPT_VERSION,
+            plan: self.plan,
+            source: step.step.id.clone(),
+            selected: None,
+            output: value_digest(&payload)
+                .map_err(|_| "local publication output could not be bound")?,
+            routing_diagnostics: Vec::new(),
+        };
+        Ok(StagedStepOutput {
+            accepted_output: payload,
+            pending_route_publication: serde_json::to_value(receipt)
+                .map_err(|_| "local route receipt could not be staged")?,
+        })
     }
 
     fn checked_stage(
@@ -154,18 +222,41 @@ impl LocalRoutePublisher {
         {
             return Err("local publication does not match the validated workflow".into());
         }
-        let (payload, when, completed) = normalize(output)?;
+        // The marker is in-band, so only an ungated standard I/O step may use it.
+        if output.get(crate::dispatch::stdio::NO_OUTPUT_KEY).is_some() {
+            if crate::dispatch::stdio::is_no_output(&output)
+                && self.silent_steps.contains(&step.step.id)
+            {
+                return self.stage_without_output(step);
+            }
+            return Err("this step may not complete without output".into());
+        }
+        let (mut payload, mut when, completed) = normalize(output)?;
         let contract = self
             .contracts
             .get(&step.step.id)
             .ok_or("local publication output contract is missing")?;
         contract.validate(step, snapshot, &payload, completed)?;
+        let metadata = snapshot.map(|snapshot| &snapshot.metadata);
+        if let Some(metadata) = metadata {
+            crate::loop_guard::carry_outcome(metadata, &mut payload);
+        }
+        let routing_diagnostic = crate::loop_guard::reconcile_routing(
+            &self.workflow,
+            &step.step.id,
+            metadata,
+            &mut when,
+            &payload,
+        );
 
         let mut selected = None;
         let mut predicates = None;
         for (index, transition) in self.outgoing(&step.step.id).enumerate() {
             let (condition, label) = match &transition.target {
                 TransitionTarget::Local {
+                    condition, label, ..
+                }
+                | TransitionTarget::CrossWorkflow {
                     condition, label, ..
                 }
                 | TransitionTarget::Fanout {
@@ -200,6 +291,7 @@ impl LocalRoutePublisher {
             selected,
             output: value_digest(&payload)
                 .map_err(|_| "local publication output could not be bound")?,
+            routing_diagnostics: routing_diagnostic.into_iter().collect(),
         };
         Ok(StagedStepOutput {
             accepted_output: payload,
@@ -250,6 +342,11 @@ impl LocalRoutePublisher {
                 label,
                 ..
             } => (join_step_id, label),
+            TransitionTarget::CrossWorkflow {
+                resume_step_id: Some(resume_step_id),
+                label,
+                ..
+            } => (resume_step_id, label),
             _ => return Err(invalid()),
         };
         Ok(PublishedStepRoute {
@@ -357,7 +454,24 @@ impl MonitoredOutput for LocalRoutePublisher {
                 } => Some(FanoutPublication {
                     declaration: (**fanout_decl).clone(),
                     target_step_id: target_step_id.clone(),
-                    external: external_workflow_id.is_some(),
+                    external: external_workflow_id.clone(),
+                    // Binding checked read-only metadata for every declaration with
+                    // concurrency above one. The publisher owns the same immutable
+                    // validated workflow throughout its lifetime; serial waves do
+                    // not require a read-only chain.
+                    read_only: external_workflow_id.is_none(),
+                    cross_workflow: false,
+                }),
+                TransitionTarget::CrossWorkflow {
+                    workflow_id,
+                    entry_step_id: Some(entry_step_id),
+                    ..
+                } => Some(FanoutPublication {
+                    declaration: super::fanout::external::cross_workflow_declaration(),
+                    target_step_id: entry_step_id.clone(),
+                    external: Some(workflow_id.clone()),
+                    read_only: false,
+                    cross_workflow: true,
                 }),
                 _ => None,
             });
@@ -493,6 +607,14 @@ fn matches_label(
     match label.map(TransitionLabel::as_str) {
         None | Some("always" | "true") => true,
         Some("never" | "false") => false,
+        Some(label)
+            if label
+                .bytes()
+                .any(|c| matches!(c, b'!' | b'(' | b')' | b'&' | b'|')) =>
+        {
+            noko_workflow::model::branch_label::evaluate_branch_label(label, when, payload)
+                .unwrap_or(false)
+        }
         Some(label) => {
             when.get(label)
                 .or_else(|| payload.get(label))
@@ -509,4 +631,34 @@ fn value_digest(value: &impl Serialize) -> Result<[u8; 32], serde_json::Error> {
     let mut hash = [0_u8; 32];
     hash.copy_from_slice(digest(&SHA256, &bytes).as_ref());
     Ok(hash)
+}
+
+#[cfg(test)]
+mod negated_label_tests {
+    use super::*;
+    #[test]
+    fn negated_flags_follow_upstream_precedence() {
+        let label = TransitionLabel::new("!(needs_revision)").unwrap();
+        let mut when = Map::new();
+        let payload = serde_json::json!({"needs_revision":true});
+        assert!(!matches_label(Some(&label), &when, &payload));
+        when.insert("needs_revision".into(), Value::Bool(false));
+        assert!(matches_label(Some(&label), &when, &payload));
+        assert!(matches_label(
+            Some(&label),
+            &Map::new(),
+            &serde_json::json!({})
+        ));
+        let compound = TransitionLabel::new("!(a || b)").unwrap();
+        assert!(matches_label(
+            Some(&compound),
+            &Map::new(),
+            &serde_json::json!({})
+        ));
+        assert!(!matches_label(
+            Some(&compound),
+            &Map::new(),
+            &serde_json::json!({"b":true})
+        ));
+    }
 }

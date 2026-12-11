@@ -18,17 +18,48 @@ pub mod serving_admission;
 pub mod work_execution;
 pub mod workflow_ops;
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub use serving_admission::formal_hooks;
+
 pub use application::{
-    AdditionalRequest, AdditionalRoutes, AuthenticatedPrincipal, HttpApplication,
+    AdditionalRequest, AdditionalRoutes, AuthenticatedPrincipal, BootstrapSource, HttpApplication,
     PluginAuthentication, PrincipalSources, ServerAdmission,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 pub use identity::{SERVER_ID_HEADER, ServerIdentity, ServerIdentityError};
 pub use listener::{ConnectionLimits, HTTP_MAX_HEADER_BYTES, bind_address, serve};
+#[cfg(unix)]
+pub use listener::{bind_private_unix, serve_unix};
 use subtle::ConstantTimeEq;
 
 pub(crate) use noko_plugin::invocation::PLUGIN_BEARER_PREFIX as PLUGIN_TOKEN_PREFIX;
 pub use principal::{BROWSER_SESSION_COOKIE, BrowserSessionPolicy, HostPrincipalSources};
+
+/// Mint an unpredictable CSRF token encoded as lowercase hexadecimal.
+pub fn mint_csrf_token() -> Result<Vec<u8>, &'static str> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use zeroize::Zeroizing;
+
+    let mut random = Zeroizing::new([0u8; 32]);
+    SystemRandom::new()
+        .fill(random.as_mut())
+        .map_err(|_| "random generation failed")?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut token = Vec::with_capacity(64);
+    for byte in random.iter().copied() {
+        token.push(HEX[usize::from(byte >> 4)]);
+        token.push(HEX[usize::from(byte & 15)]);
+    }
+    Ok(token)
+}
+
+impl Drop for ServerAdmission {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.csrf_token.zeroize();
+    }
+}
 
 const MIB: usize = 1024 * 1024;
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'";
@@ -345,6 +376,9 @@ pub fn admit<'a>(
         || legacy.is_some()
         || profile.is_some()
         || legacy_profile.is_some();
+    let auth = one(headers, "authorization")
+        .map_err(|_| bad(StatusCode::UNAUTHORIZED, "invalid_bearer"))?;
+    let token = bearer(auth, 256)?;
     if browser && !method.read_only() {
         if origin != Some(config.origin) {
             return Err(bad(StatusCode::FORBIDDEN, "invalid_origin"));
@@ -365,9 +399,6 @@ pub fn admit<'a>(
             ));
         }
     }
-    let auth = one(headers, "authorization")
-        .map_err(|_| bad(StatusCode::UNAUTHORIZED, "invalid_bearer"))?;
-    let token = bearer(auth, 256)?;
     Ok(AdmittedRequest {
         method,
         route,

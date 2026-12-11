@@ -2,9 +2,14 @@
 #[path = "batch.rs"]
 #[allow(dead_code)]
 pub(super) mod batch;
+mod lifecycle;
+mod recovery;
 use super::valid_magic;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 const MAX_BYTES: u64 = 25_000_000;
 
@@ -44,6 +49,8 @@ pub(crate) struct Cache {
 struct Binding {
     identity: serde_json::Value,
     reference: MediaArtifactReference,
+    #[serde(default)]
+    expires_at: Option<u64>,
 }
 
 impl Cache {
@@ -128,6 +135,30 @@ pub(super) fn lookup(
     root: &noko_fsafe::Root,
     identity: &serde_json::Value,
 ) -> Result<Option<MediaArtifactReference>, ()> {
+    let _lock = recovery::lock(cache)?;
+    recovery::reconcile(cache, root_path, root)?;
+    lifecycle::sweep_locked(cache, root_path, root, lifecycle::now()?)?;
+    lookup_locked(cache, root_path, root, identity)
+}
+
+/// Run custody reconciliation and lock acquisition outside async executor threads.
+pub(super) async fn lookup_async(
+    cache: Arc<Cache>,
+    root_path: PathBuf,
+    root: Arc<noko_fsafe::Root>,
+    identity: serde_json::Value,
+) -> Result<Option<MediaArtifactReference>, ()> {
+    tokio::task::spawn_blocking(move || lookup(&cache, &root_path, &root, &identity))
+        .await
+        .map_err(|_| ())?
+}
+
+fn lookup_locked(
+    cache: &Cache,
+    root_path: &Path,
+    root: &noko_fsafe::Root,
+    identity: &serde_json::Value,
+) -> Result<Option<MediaArtifactReference>, ()> {
     if !cache.admitted() {
         return Err(());
     }
@@ -136,7 +167,10 @@ pub(super) fn lookup(
         return Ok(None);
     };
     let binding: Binding = serde_json::from_value(value).map_err(|_| ())?;
-    if binding.identity != *identity
+    if binding
+        .expires_at
+        .is_some_and(|expiry| lifecycle::now().map_or(true, |now| now > expiry))
+        || binding.identity != *identity
         || binding.reference.fingerprint != key
         || !verify_reference(root_path, root, &binding.reference)
     {
@@ -154,11 +188,57 @@ pub(super) fn publish(
     bytes: &[u8],
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Option<(MediaArtifactReference, bool)> {
+    publish_with_expiry(
+        cache, root_path, root, identity, format, bytes, cancel, None,
+    )
+}
+
+pub(super) async fn publish_async(
+    cache: Arc<Cache>,
+    root_path: PathBuf,
+    root: Arc<noko_fsafe::Root>,
+    identity: serde_json::Value,
+    format: String,
+    bytes: Vec<u8>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Option<(MediaArtifactReference, bool)> {
+    struct CancelOnDrop(tokio_util::sync::CancellationToken);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let cancel = cancel.child_token();
+    let _guard = CancelOnDrop(cancel.clone());
+    tokio::task::spawn_blocking(move || {
+        publish(
+            &cache, &root_path, &root, &identity, &format, &bytes, &cancel,
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_with_expiry(
+    cache: &Cache,
+    root_path: &Path,
+    root: &noko_fsafe::Root,
+    identity: &serde_json::Value,
+    format: &str,
+    bytes: &[u8],
+    cancel: &tokio_util::sync::CancellationToken,
+    expires_at: Option<u64>,
+) -> Option<(MediaArtifactReference, bool)> {
+    let _lock = recovery::lock(cache).ok()?;
+    recovery::reconcile(cache, root_path, root).ok()?;
+    lifecycle::sweep_locked(cache, root_path, root, lifecycle::now().ok()?).ok()?;
     let fingerprint = fingerprint(identity);
     if cancel.is_cancelled() || !cache.admitted() || !root_matches(root_path, root) {
         return None;
     }
-    if let Some(reference) = lookup(cache, root_path, root, identity).ok()? {
+    if let Some(reference) = lookup_locked(cache, root_path, root, identity).ok()? {
         return (!cancel.is_cancelled()).then_some((reference, true));
     }
     let name = format!("tts-{}.{}", uuid::Uuid::new_v4(), format);
@@ -182,13 +262,21 @@ pub(super) fn publish(
     let temp = format!(".{name}");
     let manifest_name = format!("{name}.manifest");
     let manifest = serde_json::to_vec(&reference).ok()?;
+    let journal = recovery::start(cache, identity, &reference).ok()?;
     if root.write_atomic_without_acl(&temp, bytes, 0o600).is_err() {
         // A failed write can have crossed its rename boundary. This name is
         // unique to this publication, so cleanup cannot remove another writer.
         let _ = root.unlink_at(&temp);
         return None;
     }
-    if cancel.is_cancelled() || root.rename_exclusive(&temp, &name).is_err() {
+    // The atomic write's AfterRename hook is a fault boundary after the
+    // attempt file exists and before it can become a published artifact.
+    if cancel.is_cancelled() {
+        let quarantine = format!("{temp}.quarantine");
+        let _ = root.rename_exclusive(&temp, &quarantine);
+        return None;
+    }
+    if root.rename_exclusive(&temp, &name).is_err() {
         let _ = root.unlink_at(&temp);
         return None;
     }
@@ -217,6 +305,7 @@ pub(super) fn publish(
     let Ok(value) = serde_json::to_value(Binding {
         identity: identity.clone(),
         reference: reference.clone(),
+        expires_at,
     }) else {
         let _ = root.unlink_at(&manifest_name);
         let _ = root.unlink_at(&name);
@@ -226,11 +315,15 @@ pub(super) fn publish(
         .store
         .insert_if_absent(&cache.scope, &fingerprint, &value, 8192)
     {
-        Ok(true) => Some((reference, false)),
+        Ok(true) => {
+            let _ = cache.root.unlink_at(&journal);
+            Some((reference, false))
+        }
         Ok(false) => {
             let _ = root.unlink_at(&manifest_name);
             let _ = root.unlink_at(&name);
-            lookup(cache, root_path, root, identity)
+            let _ = cache.root.unlink_at(&journal);
+            lookup_locked(cache, root_path, root, identity)
                 .ok()
                 .flatten()
                 .map(|r| (r, true))
@@ -245,6 +338,103 @@ pub(super) fn publish(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn contended_custody_lookup_does_not_block_executor() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let output = temp.path().join("output");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::create_dir(&output).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cache =
+            Arc::new(Cache::new(&state.canonicalize().unwrap(), "workflow".into()).unwrap());
+        let output = output.canonicalize().unwrap();
+        let root = Arc::new(noko_fsafe::Root::open(&output, true, None).unwrap());
+        let lock = recovery::lock(&cache).unwrap();
+        let task = tokio::spawn(lookup_async(cache, output, root, serde_json::json!({})));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!task.is_finished());
+        drop(lock);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .is_ok()
+        );
+    }
+
+    struct CancelAfterAttempt(tokio_util::sync::CancellationToken);
+    impl noko_fsafe::FaultHooks for CancelAfterAttempt {
+        fn at(
+            &self,
+            point: noko_fsafe::FaultPoint,
+            path: &str,
+        ) -> Result<(), noko_fsafe::FsafeError> {
+            if point == noko_fsafe::FaultPoint::AfterRename && path.starts_with(".tts-") {
+                self.0.cancel();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cancellation_after_attempt_write_quarantines_uncommitted_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let output = temp.path().join("output");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::create_dir(&output).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let state = state.canonicalize().unwrap();
+        let output = output.canonicalize().unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let root = noko_fsafe::Root::open(
+            &output,
+            true,
+            Some(Arc::new(CancelAfterAttempt(cancel.clone()))),
+        )
+        .unwrap();
+        let cache = Cache::new(&state, "workflow".into()).unwrap();
+        let identity = serde_json::json!({"request":"synthetic"});
+        assert!(
+            publish(
+                &cache,
+                &output,
+                &root,
+                &identity,
+                "wav",
+                b"RIFF....WAVE",
+                &cancel
+            )
+            .is_none()
+        );
+        let entries: Vec<_> = std::fs::read_dir(&output)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].starts_with(".tts-") && entries[0].ends_with(".quarantine"));
+        assert_eq!(
+            std::fs::read(output.join(&entries[0])).unwrap(),
+            b"RIFF....WAVE"
+        );
+        drop(cache);
+        let reopened = Cache::new(&state, "workflow".into()).unwrap();
+        assert!(
+            lookup(&reopened, &output, &root, &identity)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read_dir(&output).unwrap().count(), 0);
+    }
 
     #[test]
     fn independent_authorities_compete_and_reopen_fail_closed_on_tamper() {
@@ -281,13 +471,13 @@ mod tests {
                         b"RIFF....WAVE",
                         &tokio_util::sync::CancellationToken::new(),
                     )
-                    .unwrap()
                 })
             })
             .collect();
         let mut results = threads.into_iter().map(|t| t.join().unwrap());
         let first = results.next().unwrap();
         let second = results.next().unwrap();
+        let (first, second) = (first.unwrap(), second.unwrap());
         assert_eq!(first.0, second.0);
         assert_ne!(first.1, second.1);
         let cache = Cache::new(&state, "workflow".into()).unwrap();

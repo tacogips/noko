@@ -1,0 +1,216 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-storage-gc-dry-run",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "runtime-message-log.sqlite": "6dfb24cc53d126e6efe2d9cb0a085ea210d19e6a6ff383dfa91812ece93d74b6"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"dryRun\":true,\"targets\":[{\"definitions\":{\"keepVersions\":10,\"removedAuditCount\":0,\"removedBlobBytes\":0,\"removedBlobCount\":0,\"removedVersionCount\":0,\"workflowCount\":0},\"generated\":{\"removedBytes\":0,\"removedEntryCount\":0},\"kind\":\"project\",\"logs\":{\"beforeBytes\":28,\"orphanSessionCount\":0,\"pendingCleanupCount\":0,\"policy\":{\"maxAgeDays\":30},\"policySource\":\"default\",\"protected\":{\"withinGraceWindow\":1},\"protectedFamilies\":[],\"remainingBytes\":28,\"removedBytes\":0,\"removedCount\":0,\"selectedBytes\":0,\"selectedCount\":0,\"state\":\"active\",\"workLimitReached\":false},\"messages\":{\"beforeBytes\":0,\"orphanSessionCount\":0,\"pendingCleanupCount\":0,\"policySource\":\"default\",\"protected\":{},\"protectedFamilies\":[],\"remainingBytes\":0,\"removedBytes\":0,\"removedCount\":0,\"selectedBytes\":0,\"selectedCount\":0,\"state\":\"notConfigured\",\"workLimitReached\":false},\"orphanLocks\":{\"removedCount\":0,\"selectedCount\":0,\"skippedBusy\":0},\"reclamation\":[],\"results\":{\"beforeBytes\":0,\"orphanSessionCount\":0,\"pendingCleanupCount\":0,\"policy\":{\"maxAgeDays\":1,\"maxTotalBytes\":1},\"policySource\":\"override\",\"protected\":{},\"protectedFamilies\":[],\"remainingBytes\":0,\"removedBytes\":0,\"removedCount\":0,\"selectedBytes\":0,\"selectedCount\":0,\"state\":\"active\",\"workLimitReached\":false},\"root\":\"${fixture}\\/.riela\",\"status\":\"completed\",\"warnings\":[]},{\"definitions\":{\"keepVersions\":10,\"removedAuditCount\":0,\"removedBlobBytes\":0,\"removedBlobCount\":0,\"removedVersionCount\":0,\"workflowCount\":0},\"generated\":{\"removedBytes\":0,\"removedEntryCount\":0},\"kind\":\"explicit\",\"logs\":{\"beforeBytes\":0,\"orphanSessionCount\":0,\"pendingCleanupCount\":0,\"policy\":{\"maxAgeDays\":30},\"policySource\":\"default\",\"protected\":{},\"protectedFamilies\":[],\"remainingBytes\":0,\"removedBytes\":0,\"removedCount\":0,\"selectedBytes\":0,\"selectedCount\":0,\"state\":\"active\",\"workLimitReached\":false},\"messages\":{\"beforeBytes\":0,\"orphanSessionCount\":0,\"pendingCleanupCount\":0,\"policySource\":\"default\",\"protected\":{},\"protectedFamilies\":[],\"remainingBytes\":0,\"removedBytes\":0,\"removedCount\":0,\"selectedBytes\":0,\"selectedCount\":0,\"state\":\"notConfigured\",\"workLimitReached\":false},\"orphanLocks\":{\"removedCount\":0,\"selectedCount\":0,\"skippedBusy\":0},\"reclamation\":[],\"results\":{\"beforeBytes\":3839,\"capAchieved\":true,\"orphanSessionCount\":0,\"pendingCleanupCount\":0,\"policy\":{\"maxAgeDays\":1,\"maxTotalBytes\":1},\"policySource\":\"override\",\"protected\":{},\"protectedFamilies\":[],\"remainingBytes\":0,\"removedBytes\":0,\"removedCount\":0,\"selectedBytes\":3839,\"selectedCount\":1,\"state\":\"active\",\"workLimitReached\":false},\"root\":\"${fixture}\\/sessions\\/riela\",\"status\":\"completed\",\"warnings\":[]}],\"trigger\":\"manual\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "dryRun": true,
+            "targets": [
+              {
+                "definitions": {
+                  "keepVersions": 10,
+                  "removedAuditCount": 0,
+                  "removedBlobBytes": 0,
+                  "removedBlobCount": 0,
+                  "removedVersionCount": 0,
+                  "workflowCount": 0
+                },
+                "generated": {
+                  "removedBytes": 0,
+                  "removedEntryCount": 0
+                },
+                "kind": "project",
+                "logs": {
+                  "beforeBytes": 28,
+                  "orphanSessionCount": 0,
+                  "pendingCleanupCount": 0,
+                  "policy": {
+                    "maxAgeDays": 30
+                  },
+                  "policySource": "default",
+                  "protected": {
+                    "withinGraceWindow": 1
+                  },
+                  "protectedFamilies": [],
+                  "remainingBytes": 28,
+                  "removedBytes": 0,
+                  "removedCount": 0,
+                  "selectedBytes": 0,
+                  "selectedCount": 0,
+                  "state": "active",
+                  "workLimitReached": false
+                },
+                "messages": {
+                  "beforeBytes": 0,
+                  "orphanSessionCount": 0,
+                  "pendingCleanupCount": 0,
+                  "policySource": "default",
+                  "protected": {},
+                  "protectedFamilies": [],
+                  "remainingBytes": 0,
+                  "removedBytes": 0,
+                  "removedCount": 0,
+                  "selectedBytes": 0,
+                  "selectedCount": 0,
+                  "state": "notConfigured",
+                  "workLimitReached": false
+                },
+                "orphanLocks": {
+                  "removedCount": 0,
+                  "selectedCount": 0,
+                  "skippedBusy": 0
+                },
+                "reclamation": [],
+                "results": {
+                  "beforeBytes": 0,
+                  "orphanSessionCount": 0,
+                  "pendingCleanupCount": 0,
+                  "policy": {
+                    "maxAgeDays": 1,
+                    "maxTotalBytes": 1
+                  },
+                  "policySource": "override",
+                  "protected": {},
+                  "protectedFamilies": [],
+                  "remainingBytes": 0,
+                  "removedBytes": 0,
+                  "removedCount": 0,
+                  "selectedBytes": 0,
+                  "selectedCount": 0,
+                  "state": "active",
+                  "workLimitReached": false
+                },
+                "root": "${fixture}/.riela",
+                "status": "completed",
+                "warnings": []
+              },
+              {
+                "definitions": {
+                  "keepVersions": 10,
+                  "removedAuditCount": 0,
+                  "removedBlobBytes": 0,
+                  "removedBlobCount": 0,
+                  "removedVersionCount": 0,
+                  "workflowCount": 0
+                },
+                "generated": {
+                  "removedBytes": 0,
+                  "removedEntryCount": 0
+                },
+                "kind": "explicit",
+                "logs": {
+                  "beforeBytes": 0,
+                  "orphanSessionCount": 0,
+                  "pendingCleanupCount": 0,
+                  "policy": {
+                    "maxAgeDays": 30
+                  },
+                  "policySource": "default",
+                  "protected": {},
+                  "protectedFamilies": [],
+                  "remainingBytes": 0,
+                  "removedBytes": 0,
+                  "removedCount": 0,
+                  "selectedBytes": 0,
+                  "selectedCount": 0,
+                  "state": "active",
+                  "workLimitReached": false
+                },
+                "messages": {
+                  "beforeBytes": 0,
+                  "orphanSessionCount": 0,
+                  "pendingCleanupCount": 0,
+                  "policySource": "default",
+                  "protected": {},
+                  "protectedFamilies": [],
+                  "remainingBytes": 0,
+                  "removedBytes": 0,
+                  "removedCount": 0,
+                  "selectedBytes": 0,
+                  "selectedCount": 0,
+                  "state": "notConfigured",
+                  "workLimitReached": false
+                },
+                "orphanLocks": {
+                  "removedCount": 0,
+                  "selectedCount": 0,
+                  "skippedBusy": 0
+                },
+                "reclamation": [],
+                "results": {
+                  "beforeBytes": 3839,
+                  "capAchieved": true,
+                  "orphanSessionCount": 0,
+                  "pendingCleanupCount": 0,
+                  "policy": {
+                    "maxAgeDays": 1,
+                    "maxTotalBytes": 1
+                  },
+                  "policySource": "override",
+                  "protected": {},
+                  "protectedFamilies": [],
+                  "remainingBytes": 0,
+                  "removedBytes": 0,
+                  "removedCount": 0,
+                  "selectedBytes": 3839,
+                  "selectedCount": 1,
+                  "state": "active",
+                  "workLimitReached": false
+                },
+                "root": "${fixture}/sessions/riela",
+                "status": "completed",
+                "warnings": []
+              }
+            ],
+            "trigger": "manual"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "runtime-message-log.sqlite": "6dfb24cc53d126e6efe2d9cb0a085ea210d19e6a6ff383dfa91812ece93d74b6"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

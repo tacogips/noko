@@ -1,0 +1,28 @@
+[[mapping]]
+id = "surface:model.list"
+scenarios = ["feat-surface-model-list-d079a803"]
+
+[[mapping]]
+id = "surface:provider.list"
+scenarios = ["feat-surface-provider-list-be882fa7"]
+
+
+[[mapping]]
+id = "surface:provider.add"
+scenarios = ["feat-surface-provider-add-236f975d"]
+
+[[mapping]]
+id = "surface:provider.show"
+scenarios = ["feat-surface-provider-show-6db2ea74"]
+
+[[mapping]]
+id = "surface:provider.refresh"
+scenarios = ["feat-surface-provider-refresh-2283646d"]
+
+[[mapping]]
+id = "surface:provider.update"
+scenarios = ["feat-surface-provider-update-46543d1f"]
+
+[[mapping]]
+id = "surface:provider.remove"
+scenarios = ["feat-surface-provider-remove-4d546ede"]

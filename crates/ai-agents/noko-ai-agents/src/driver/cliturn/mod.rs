@@ -26,6 +26,11 @@ pub trait CliTurnSpec: Send + Sync {
         id: Option<&str>,
     ) -> Result<(ProcessRequest, Redactor), AgentError>;
     fn parse(&self, value: &Value) -> ParsedLine;
+    /// Whether text deltas build the final result text until a record
+    /// supplies `result_text`, which then replaces what was accumulated.
+    fn accumulates_text_deltas(&self) -> bool {
+        false
+    }
 }
 /// Session that starts a fresh child for each prompt.
 pub struct CliTurnSession {
@@ -61,6 +66,7 @@ impl Session for CliTurnSession {
                 redactor.register_secret(value);
             }
             let spec = Arc::clone(&self.spec);
+            let accumulate = self.spec.accumulates_text_deltas();
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
             let process_cancel = cancel.child_token();
             let run = run_streaming_lines(
@@ -89,7 +95,7 @@ impl Session for CliTurnSession {
                     biased;
                     result = &mut run => break result,
                     parsed = rx.recv() => if let Some(parsed) = parsed
-                        && let Err(error) = deliver(parsed, &mut observed_id, &mut result_text, &mut usage, sink, &cancel).await {
+                        && let Err(error) = deliver(parsed, accumulate, &mut observed_id, &mut result_text, &mut usage, sink, &cancel).await {
                             process_cancel.cancel();
                             drop(rx);
                             let _ = run.await;
@@ -104,6 +110,7 @@ impl Session for CliTurnSession {
             while let Ok(parsed) = rx.try_recv() {
                 deliver(
                     parsed,
+                    accumulate,
                     &mut observed_id,
                     &mut result_text,
                     &mut usage,
@@ -187,6 +194,9 @@ fn merge_usage(current: &mut Option<Usage>, incoming: Usage) {
     if incoming.cached_input_tokens.is_some() {
         usage.cached_input_tokens = incoming.cached_input_tokens;
     }
+    if incoming.total_tokens.is_some() {
+        usage.total_tokens = incoming.total_tokens;
+    }
     if incoming.context_used.is_some() {
         usage.context_used = incoming.context_used;
     }
@@ -200,6 +210,7 @@ fn merge_usage(current: &mut Option<Usage>, incoming: Usage) {
 
 async fn deliver(
     parsed: ParsedLine,
+    accumulate: bool,
     observed_id: &mut Option<String>,
     result_text: &mut String,
     usage: &mut Option<Usage>,
@@ -214,6 +225,12 @@ async fn deliver(
     }
     if let Some(text) = parsed.result_text {
         *result_text = text;
+    } else if accumulate {
+        for event in &parsed.events {
+            if let AgentEvent::TextDelta(delta) = event {
+                result_text.push_str(delta);
+            }
+        }
     }
     if let Some(value) = parsed.usage {
         merge_usage(usage, value);
@@ -236,4 +253,29 @@ async fn deliver(
         return Err(AgentError::Cancelled);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn a_later_partial_report_keeps_the_vendor_total() {
+        let mut current = None;
+        merge_usage(
+            &mut current,
+            Usage {
+                total_tokens: Some(42),
+                ..Usage::default()
+            },
+        );
+        merge_usage(
+            &mut current,
+            Usage {
+                context_used: Some(1),
+                ..Usage::default()
+            },
+        );
+        assert_eq!(current.and_then(|usage| usage.total_tokens), Some(42));
+    }
 }

@@ -106,7 +106,37 @@ pub fn claim_inbound_receipt_in(
     Ok(())
 }
 
+/// A receipt's non-payload operational metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundReceiptSummary {
+    pub receipt: String,
+    pub session_id: Option<String>,
+    pub state: String,
+    pub created_at: i64,
+    pub delivered_at: Option<i64>,
+    pub terminal_at: Option<i64>,
+}
+
 impl SqliteStore {
+    /// List the most recently claimed receipts, with a bounded result count.
+    pub fn list_inbound_receipts(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<InboundReceiptSummary>, StoreError> {
+        if !(1..=1000).contains(&limit) {
+            return Err(StoreError::InvalidLimit {
+                field: "limit",
+                value: limit as usize,
+                min: 1,
+                max: 1000,
+            });
+        }
+        self.transaction(|tx| {
+            let mut stmt = tx.connection().prepare("SELECT receipt, session_id, CASE outcome WHEN 'pending' THEN 'claimed' WHEN 'delivered' THEN 'delivered' WHEN 'rejected' THEN 'rejected' WHEN 'no_effect' THEN 'rejected' ELSE 'dispatch_started' END, created_at, delivered_at, terminal_at FROM workflow_inbound_receipt_state ORDER BY created_at DESC, rowid DESC LIMIT ?1").map_err(|e| StoreError::Backend(e.to_string()))?;
+            let rows = stmt.query_map([limit], |row| Ok(InboundReceiptSummary { receipt: row.get(0)?, session_id: row.get(1)?, state: row.get(2)?, created_at: row.get(3)?, delivered_at: row.get(4)?, terminal_at: row.get(5)? })).map_err(|e| StoreError::Backend(e.to_string()))?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| StoreError::Backend(e.to_string()))
+        })
+    }
     /// Fail an owned inbound session that never dispatched, while holding its exclusive host lock.
     pub fn fail_undispatched_inbound(
         &self,

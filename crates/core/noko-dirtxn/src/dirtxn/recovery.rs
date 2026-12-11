@@ -72,6 +72,15 @@ fn marker_ok(terminal: bool, marker: MarkerState) -> bool {
     matches!(marker, MarkerState::Absent | MarkerState::Complete)
         || (terminal && marker == MarkerState::SidecarOnly(true))
 }
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks {
+    use super::{MarkerState, marker_ok};
+
+    pub fn marker_ok_for_replay(terminal: bool, marker: MarkerState) -> bool {
+        marker_ok(terminal, marker)
+    }
+}
 /// Decide recovery without changing the filesystem.
 pub fn decide_recovery(phase: TxnPhase, state: DiskState) -> RecoveryAction {
     use DirContent::*;

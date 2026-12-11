@@ -1,0 +1,78 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-provider-update-46543d1f",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "synthetic  official/anthropic-sdk  unknown  unknown  -\n  default  manifest        -\n  claude-sonnet-5-5  manifest        -\n  claude-opus-5-5  manifest        -\n  claude-fable-5-2  manifest        -\n  claude-haiku-5-5  manifest        -\n  claude-sonnet-5  manifest        -\n  claude-opus-4-8  manifest        -\n  claude-fable-5  manifest        -\n  claude-sonnet-4-6  manifest        -\n  claude-haiku-4-5  manifest        -\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "synthetic  official/anthropic-sdk  Synthetic updated  unknown  unknown  -\n  default  manifest        -\n  claude-sonnet-5-5  manifest        -\n  claude-opus-5-5  manifest        -\n  claude-fable-5-2  manifest        -\n  claude-haiku-5-5  manifest        -\n  claude-sonnet-5  manifest        -\n  claude-opus-4-8  manifest        -\n  claude-fable-5  manifest        -\n  claude-sonnet-4-6  manifest        -\n  claude-haiku-4-5  manifest        -\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "synthetic  official/anthropic-sdk  Synthetic updated  unknown  unknown  -\n  default  manifest        -\n  claude-sonnet-5-5  manifest        -\n  claude-opus-5-5  manifest        -\n  claude-fable-5-2  manifest        -\n  claude-haiku-5-5  manifest        -\n  claude-sonnet-5  manifest        -\n  claude-opus-4-8  manifest        -\n  claude-fable-5  manifest        -\n  claude-sonnet-4-6  manifest        -\n  claude-haiku-4-5  manifest        -\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

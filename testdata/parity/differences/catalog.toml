@@ -1,0 +1,25 @@
+[[difference]]
+id = "DIFF-CATALOG-PROVIDER-SAVE"
+case_ids = ["feat-surface-provider-add-236f975d", "feat-surface-provider-refresh-2283646d", "feat-surface-provider-remove-4d546ede", "feat-surface-provider-show-6db2ea74", "feat-surface-provider-update-46543d1f"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "p11-parity-review"
+reason = "Riela uses provider add --id with a manifest driver; Noko uses provider save with a positional ID and native driver."
+test = "feat-surface-provider-add-236f975d"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-CATALOG-PASSIVE-REFRESH"
+case_ids = ["feat-surface-provider-refresh-2283646d"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "p11-parity-review"
+reason = "Noko provider refresh records an availability report; API-key availability checks the environment rather than contacting the vendor."
+test = "feat-surface-provider-refresh-2283646d"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"

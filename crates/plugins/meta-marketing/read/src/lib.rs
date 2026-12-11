@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 mod collect;
 pub mod transport;
 pub use collect::{Collected, collect};

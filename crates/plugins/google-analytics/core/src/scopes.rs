@@ -46,14 +46,13 @@ impl ScopeRequirement {
     pub fn recommended(self) -> String {
         format!("{PREFIX}{}", self.accepted_suffixes()[0])
     }
-    /// An empty granted set means the provider did not expose scope metadata.
+    /// Missing or empty scope metadata grants no permissions.
     #[must_use]
     pub fn is_satisfied(self, granted: &[String]) -> bool {
-        granted.is_empty()
-            || granted.iter().any(|scope| {
-                scope
-                    .strip_prefix(PREFIX)
-                    .is_some_and(|suffix| self.accepted_suffixes().contains(&suffix))
-            })
+        granted.iter().any(|scope| {
+            scope
+                .strip_prefix(PREFIX)
+                .is_some_and(|suffix| self.accepted_suffixes().contains(&suffix))
+        })
     }
 }

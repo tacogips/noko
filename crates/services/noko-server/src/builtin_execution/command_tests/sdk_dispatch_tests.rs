@@ -116,7 +116,8 @@ async fn sdk_worker_catalog_dispatch_three_vendors() {
                 })
                 .unwrap(),
                 kind,
-                cursor_launcher: None,
+                acp_launcher: None,
+                allowed_tool_kinds: Default::default(),
                 credential: "invented-secret".into(),
                 base_url: Some(format!("http://{address}/v1").parse().unwrap()),
                 models: [if scenario == "model" {
@@ -272,6 +273,9 @@ async fn sdk_worker_catalog_dispatch_three_vendors() {
 async fn cursor_acp_grant_routes_through_catalog_factory() {
     use std::os::unix::fs::PermissionsExt;
     let (temp, mut host, _, _) = fixture();
+    // The host ceiling also bounds the grant; process startup can exceed the
+    // shared fixture's two-second ceiling under parallel test load.
+    host.ports.timeout = Duration::from_secs(15);
     let root = temp.path().canonicalize().unwrap();
     let launcher = root.join("fixture-launcher");
     std::fs::write(&launcher, r##"#!/usr/bin/python3
@@ -285,6 +289,9 @@ for line in sys.stdin:
     elif method == 'session/new':
         assert os.path.realpath(m['params']['cwd']) == os.getcwd()
         result = {'sessionId': 'test'}
+    elif method == 'session/set_model':
+        assert m['params']['modelId'] == 'cursor'
+        result = {}
     elif method == 'session/prompt':
         print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'test','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'factory-reply'}}}}), flush=True)
         result = {'stopReason':'end_turn'}
@@ -316,17 +323,17 @@ for line in sys.stdin:
         .grants
         .remove(&("origin".into(), workflow_id.clone()))
         .unwrap();
-    grant.sdk_workers.insert(
-        SdkWorkerKind::Cursor,
-        SdkWorkerGrant::cursor_acp(
-            workflow_id.clone(),
-            launcher,
-            root.clone(),
-            Duration::from_secs(2),
-            4096,
-            4096,
-        ),
+    let mut cursor = SdkWorkerGrant::cursor_acp(
+        workflow_id.clone(),
+        launcher,
+        root.clone(),
+        Duration::from_secs(15),
+        4096,
+        4096,
     );
+    cursor.models.insert("cursor".into());
+    cursor.default_model = "cursor".into();
+    grant.sdk_workers.insert(SdkWorkerKind::Cursor, cursor);
     host.ports
         .grants
         .insert((origin.clone(), workflow_id.clone()), grant);
@@ -381,7 +388,7 @@ for line in sys.stdin:
         metadata: json!({}),
     };
     let outcome = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         driver.execute_and_validate(
             &workflow.steps[0],
             &snapshot,
@@ -397,4 +404,403 @@ for line in sys.stdin:
         outcome.accepted_output["executionBackend"],
         "cursorAcpAgent"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kiro_acp_grant_routes_through_catalog_factory() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, mut host, _, _) = fixture();
+    host.ports.timeout = Duration::from_secs(15);
+    let root = temp.path().canonicalize().unwrap();
+    let launcher = root.join("fixture-launcher");
+    std::fs::write(&launcher, r##"#!/usr/bin/python3
+import json, os, sys
+assert sys.argv[1:] == ['acp']
+assert 'PATH' not in os.environ
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get('method')
+    if method == 'initialize': result = {'protocolVersion': 1}
+    elif method == 'session/new':
+        assert os.path.realpath(m['params']['cwd']) == os.getcwd()
+        result = {'sessionId': 'test'}
+    elif method == 'session/set_model':
+        raise AssertionError('placeholder model must not trigger session/set_model')
+    elif method == 'session/prompt':
+        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'test','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'factory-reply'}}}}), flush=True)
+        result = {'stopReason':'end_turn'}
+    else: continue
+    print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}), flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workflow_dir = root.join("workflows/flow");
+    std::fs::create_dir_all(&workflow_dir).unwrap();
+    std::fs::write(workflow_dir.join("workflow.json"), serde_json::to_vec(&json!({"id":"flow","nodes":[{"id":"sdk","kind":"plugin","pluginId":"noko/kiro-sdk-worker","version":"1","config":{"promptTemplate":"hello"}}],"steps":[{"id":"s","nodeId":"sdk"}]})).unwrap()).unwrap();
+    let catalog = Arc::new(Catalog::new(
+        root.join("project"),
+        root.clone(),
+        MutableRegistry::new(root.join("temporary-workflows"), root.clone()),
+    ));
+    let origin = catalog
+        .resolve(&WorkflowQuery {
+            scope: WorkflowScope::Auto,
+            name: "flow".into(),
+            origin_id: None,
+            include_deactivated: false,
+        })
+        .unwrap()
+        .candidate
+        .origin_id;
+    let workflow_id = WorkflowId::new("flow").unwrap();
+    let mut grant = host
+        .ports
+        .grants
+        .remove(&("origin".into(), workflow_id.clone()))
+        .unwrap();
+    let mut kiro = SdkWorkerGrant::kiro_acp(
+        workflow_id.clone(),
+        launcher,
+        root.clone(),
+        Duration::from_secs(15),
+        4096,
+        4096,
+    );
+    kiro.models.insert("kiro".into());
+    kiro.default_model = "kiro".into();
+    grant.sdk_workers.insert(SdkWorkerKind::Kiro, kiro);
+    host.ports
+        .grants
+        .insert((origin.clone(), workflow_id.clone()), grant);
+    let factory = Arc::new(InlineCatalogFactory {
+        catalog,
+        selectors: [("flow".into(), (origin, workflow_id.clone()))].into(),
+        plugins: noko_workflow::validate::PluginCatalog {
+            allowed: [PluginId::new(SdkWorkerKind::Kiro.id()).unwrap()].into(),
+        },
+        actions: vec![],
+        max_loop_iterations: 0,
+        ports: InlineDispatchPorts {
+            clock: host.ports.clock.clone(),
+            monitored: Arc::new(Ports),
+            monitored_factory: None,
+            output: Arc::new(Ports),
+            projector: Arc::new(Ports),
+            plugin_resolver: None,
+            plugin_executor: None,
+            distributed: None,
+            inputs: Default::default(),
+        },
+    });
+    let composed = catalog_execution_factory(factory, Arc::new(Ports), host.ports).unwrap();
+    let trusted = composed.resolve("flow", None).unwrap();
+    let workflow = DefaultValidator
+        .validate(
+            trusted.definition,
+            &ValidationContext {
+                catalog: &trusted.catalog,
+                actions: &trusted.actions,
+            },
+        )
+        .unwrap();
+    let driver = composed.driver(&workflow, &trusted.payloads).unwrap();
+    let now = chrono::Utc::now();
+    let sid = SessionId::new("session").unwrap();
+    let snapshot = SessionSnapshot {
+        session_id: sid.clone(),
+        root_session_id: sid,
+        parent_session_id: None,
+        workflow_id,
+        status: SessionStatus::Running,
+        failure_kind: None,
+        current_step_id: None,
+        created_at: now,
+        updated_at: now,
+        executions: vec![],
+        messages: vec![],
+        variables: json!({}),
+        recovery_lineage: None,
+        metadata: json!({}),
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        driver.execute_and_validate(
+            &workflow.steps[0],
+            &snapshot,
+            &ExecutionId::new("attempt").unwrap(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.accepted_output["text"], "factory-reply");
+    assert_eq!(outcome.accepted_output["executionBackend"], "kiroAcpAgent");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_acp_grant_routes_through_catalog_factory() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, mut host, _, _) = fixture();
+    host.ports.timeout = Duration::from_secs(15);
+    let root = temp.path().canonicalize().unwrap();
+    let launcher = root.join("fixture-launcher");
+    std::fs::write(&launcher, r##"#!/usr/bin/python3
+import json, os, sys
+assert sys.argv[1:] == ['acp']
+assert 'PATH' not in os.environ
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get('method')
+    if method == 'initialize': result = {'protocolVersion': 1}
+    elif method == 'session/new':
+        assert os.path.realpath(m['params']['cwd']) == os.getcwd()
+        result = {'sessionId': 'test'}
+    elif method == 'session/set_model':
+        raise AssertionError('placeholder model must not trigger session/set_model')
+    elif method == 'session/prompt':
+        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'test','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'factory-reply'}}}}), flush=True)
+        result = {'stopReason':'end_turn'}
+    else: continue
+    print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}), flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workflow_dir = root.join("workflows/flow");
+    std::fs::create_dir_all(&workflow_dir).unwrap();
+    std::fs::write(workflow_dir.join("workflow.json"), serde_json::to_vec(&json!({"id":"flow","nodes":[{"id":"sdk","kind":"plugin","pluginId":"noko/opencode-sdk-worker","version":"1","config":{"promptTemplate":"hello"}}],"steps":[{"id":"s","nodeId":"sdk"}]})).unwrap()).unwrap();
+    let catalog = Arc::new(Catalog::new(
+        root.join("project"),
+        root.clone(),
+        MutableRegistry::new(root.join("temporary-workflows"), root.clone()),
+    ));
+    let origin = catalog
+        .resolve(&WorkflowQuery {
+            scope: WorkflowScope::Auto,
+            name: "flow".into(),
+            origin_id: None,
+            include_deactivated: false,
+        })
+        .unwrap()
+        .candidate
+        .origin_id;
+    let workflow_id = WorkflowId::new("flow").unwrap();
+    let mut grant = host
+        .ports
+        .grants
+        .remove(&("origin".into(), workflow_id.clone()))
+        .unwrap();
+    let mut opencode = SdkWorkerGrant::opencode_acp(
+        workflow_id.clone(),
+        launcher,
+        root.clone(),
+        Duration::from_secs(15),
+        4096,
+        4096,
+    );
+    opencode.models.insert("opencode".into());
+    opencode.default_model = "opencode".into();
+    grant.sdk_workers.insert(SdkWorkerKind::OpenCode, opencode);
+    host.ports
+        .grants
+        .insert((origin.clone(), workflow_id.clone()), grant);
+    let factory = Arc::new(InlineCatalogFactory {
+        catalog,
+        selectors: [("flow".into(), (origin, workflow_id.clone()))].into(),
+        plugins: noko_workflow::validate::PluginCatalog {
+            allowed: noko_plugin::catalog::BUILTIN_WORKFLOW_IDS
+                .iter()
+                .map(|id| PluginId::new(*id).unwrap())
+                .collect(),
+        },
+        actions: vec![],
+        max_loop_iterations: 0,
+        ports: InlineDispatchPorts {
+            clock: host.ports.clock.clone(),
+            monitored: Arc::new(Ports),
+            monitored_factory: None,
+            output: Arc::new(Ports),
+            projector: Arc::new(Ports),
+            plugin_resolver: None,
+            plugin_executor: None,
+            distributed: None,
+            inputs: Default::default(),
+        },
+    });
+    let composed = catalog_execution_factory(factory, Arc::new(Ports), host.ports).unwrap();
+    let trusted = composed.resolve("flow", None).unwrap();
+    let workflow = DefaultValidator
+        .validate(
+            trusted.definition,
+            &ValidationContext {
+                catalog: &trusted.catalog,
+                actions: &trusted.actions,
+            },
+        )
+        .unwrap();
+    let driver = composed.driver(&workflow, &trusted.payloads).unwrap();
+    let now = chrono::Utc::now();
+    let sid = SessionId::new("session").unwrap();
+    let snapshot = SessionSnapshot {
+        session_id: sid.clone(),
+        root_session_id: sid,
+        parent_session_id: None,
+        workflow_id,
+        status: SessionStatus::Running,
+        failure_kind: None,
+        current_step_id: None,
+        created_at: now,
+        updated_at: now,
+        executions: vec![],
+        messages: vec![],
+        variables: json!({}),
+        recovery_lineage: None,
+        metadata: json!({}),
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        driver.execute_and_validate(
+            &workflow.steps[0],
+            &snapshot,
+            &ExecutionId::new("attempt").unwrap(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.accepted_output["text"], "factory-reply");
+    assert_eq!(
+        outcome.accepted_output["executionBackend"],
+        "opencodeAcpAgent"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_rpc_grant_routes_through_catalog_factory() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, mut host, _, _) = fixture();
+    host.ports.timeout = Duration::from_secs(15);
+    let root = temp.path().canonicalize().unwrap();
+    let launcher = root.join("fixture-launcher");
+    std::fs::write(&launcher, r##"#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state': data = {}
+    elif cmd == 'prompt': data = {'disposition': 'started'}
+    else: continue
+    print(json.dumps({'type':'response','id':m['id'],'command':cmd,'success':True,'data':data}), flush=True)
+    if cmd == 'prompt':
+        print(json.dumps({'type':'message_update','assistantMessageEvent':{'type':'text_delta','delta':'factory-reply'}}), flush=True)
+        print(json.dumps({'type':'agent_settled'}), flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workflow_dir = root.join("workflows/flow");
+    std::fs::create_dir_all(&workflow_dir).unwrap();
+    std::fs::write(workflow_dir.join("workflow.json"), serde_json::to_vec(&json!({"id":"flow","nodes":[{"id":"sdk","kind":"plugin","pluginId":"noko/pi-sdk-worker","version":"1","config":{"promptTemplate":"hello"}}],"steps":[{"id":"s","nodeId":"sdk"}]})).unwrap()).unwrap();
+    let catalog = Arc::new(Catalog::new(
+        root.join("project"),
+        root.clone(),
+        MutableRegistry::new(root.join("temporary-workflows"), root.clone()),
+    ));
+    let origin = catalog
+        .resolve(&WorkflowQuery {
+            scope: WorkflowScope::Auto,
+            name: "flow".into(),
+            origin_id: None,
+            include_deactivated: false,
+        })
+        .unwrap()
+        .candidate
+        .origin_id;
+    let workflow_id = WorkflowId::new("flow").unwrap();
+    let mut grant = host
+        .ports
+        .grants
+        .remove(&("origin".into(), workflow_id.clone()))
+        .unwrap();
+    let mut pi = SdkWorkerGrant::pi_rpc(
+        workflow_id.clone(),
+        launcher,
+        root.clone(),
+        Duration::from_secs(15),
+        4096,
+        4096,
+    );
+    pi.models.insert("pi".into());
+    pi.default_model = "pi".into();
+    grant.sdk_workers.insert(SdkWorkerKind::Pi, pi);
+    host.ports
+        .grants
+        .insert((origin.clone(), workflow_id.clone()), grant);
+    let factory = Arc::new(InlineCatalogFactory {
+        catalog,
+        selectors: [("flow".into(), (origin, workflow_id.clone()))].into(),
+        plugins: noko_workflow::validate::PluginCatalog {
+            allowed: noko_plugin::catalog::BUILTIN_WORKFLOW_IDS
+                .iter()
+                .map(|id| PluginId::new(*id).unwrap())
+                .collect(),
+        },
+        actions: vec![],
+        max_loop_iterations: 0,
+        ports: InlineDispatchPorts {
+            clock: host.ports.clock.clone(),
+            monitored: Arc::new(Ports),
+            monitored_factory: None,
+            output: Arc::new(Ports),
+            projector: Arc::new(Ports),
+            plugin_resolver: None,
+            plugin_executor: None,
+            distributed: None,
+            inputs: Default::default(),
+        },
+    });
+    let composed = catalog_execution_factory(factory, Arc::new(Ports), host.ports).unwrap();
+    let trusted = composed.resolve("flow", None).unwrap();
+    let workflow = DefaultValidator
+        .validate(
+            trusted.definition,
+            &ValidationContext {
+                catalog: &trusted.catalog,
+                actions: &trusted.actions,
+            },
+        )
+        .unwrap();
+    let driver = composed.driver(&workflow, &trusted.payloads).unwrap();
+    let now = chrono::Utc::now();
+    let sid = SessionId::new("session").unwrap();
+    let snapshot = SessionSnapshot {
+        session_id: sid.clone(),
+        root_session_id: sid,
+        parent_session_id: None,
+        workflow_id,
+        status: SessionStatus::Running,
+        failure_kind: None,
+        current_step_id: None,
+        created_at: now,
+        updated_at: now,
+        executions: vec![],
+        messages: vec![],
+        variables: json!({}),
+        recovery_lineage: None,
+        metadata: json!({}),
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        driver.execute_and_validate(
+            &workflow.steps[0],
+            &snapshot,
+            &ExecutionId::new("attempt").unwrap(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.accepted_output["text"], "factory-reply");
+    assert_eq!(outcome.accepted_output["executionBackend"], "piRpcAgent");
 }

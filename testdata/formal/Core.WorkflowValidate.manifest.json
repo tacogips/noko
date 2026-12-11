@@ -1,0 +1,29 @@
+{
+  "module": "Core.WorkflowValidate",
+  "seeds": {
+    "builtInDefaults": "76004567a5ad81d2b5aacb83605b7e48",
+    "overlay": "2126d1ef7051543866fb982d014cee38",
+    "resolveStallPolicy": "e1e7c7feeb20acd4ddc78c6189c2fc51",
+    "stepValid": "8bd5033448930dd6b01aa2f97dddb983",
+    "targetExists": "e427cad4d3c51db44d9f8076b6d2c68f",
+    "transitionValid": "27b72aab7d7c994c8db05a7ac6e66f3a",
+    "validateWorkflow": "cd2939c8ddce37eacb14168bf220eba4"
+  },
+  "counts": {
+    "builtInDefaults": 1,
+    "overlay": 200,
+    "resolveStallPolicy": 200,
+    "stepValid": 200,
+    "targetExists": 200,
+    "transitionValid": 200,
+    "validateWorkflow": 200
+  },
+  "vectorsSha256": "3770f6c085917676ee0c867b578da9fed252d87dd7255f48aa3988843883939b",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/core/workflow_validate.rs": "744d50748305e485978a4170ce9ec922af84878d7d9a154d4f20b83c69feb785",
+    "formal/NokoSpec/Core/WorkflowValidate.lean": "6ba0f092d15b397b10aaab7dc79800a22d80f0313e0d3be3c6ddb2587b6fffce",
+    "formal/Oracle/Groups/Core/Codecs.lean": "f79ff0a9039ea8463915bc32e4f5fdb029094db00d9dcf6a9ab07336859900ab",
+    "formal/Oracle/Groups/Core/Codecs/WorkflowValidate.lean": "5077b0196065d1c0f5e1660b987d2c4d28456d8687835f52829192174729ecb3",
+    "formal/Oracle/Groups/Core/WorkflowValidate.lean": "fc479bfef7c5ee916940539ba5e362131d9d1e5ffc49110bfe5da56e58311202"
+  }
+}

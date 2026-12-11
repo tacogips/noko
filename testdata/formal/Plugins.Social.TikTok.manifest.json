@@ -1,0 +1,38 @@
+{
+  "module": "Plugins.Social.TikTok",
+  "seeds": {
+    "allowsHttpRetry": "1df4a0e53ef9d42963190ca38769449b",
+    "backoff": "62330e7e83e5e5223fe322d3b6fbdd73",
+    "classifyTransport": "562bf667544dd7936717237a1b5ea89b",
+    "duplicateKeysValid": "4d6d6cde29e5dfbf16494fb4e3511eb1",
+    "envelopeAccepted": "f20313c6fe61ba025f62676243e93cd8",
+    "operationPath": "cc377af8e29d944a2c9934b3ac716987",
+    "paginationValid": "2a622e067f0a88566e3e4f53eb718a48",
+    "prepareUpdate": "410ef81b8d55e9c6bd262cb72ba4e93b",
+    "profileAllowed": "a99920286bfa74b86781c963925323cf",
+    "reportDatesValid": "62637012577a0bc2323a48c0364762ec",
+    "requiredKeys": "30be85eac6b02e49fa13932a87ba400a",
+    "writeOperationAllowed": "bf0e56019a9a7136a028231e0babc835"
+  },
+  "counts": {
+    "allowsHttpRetry": 200,
+    "backoff": 200,
+    "classifyTransport": 200,
+    "duplicateKeysValid": 200,
+    "envelopeAccepted": 200,
+    "operationPath": 200,
+    "paginationValid": 200,
+    "prepareUpdate": 200,
+    "profileAllowed": 4,
+    "reportDatesValid": 200,
+    "requiredKeys": 200,
+    "writeOperationAllowed": 200
+  },
+  "vectorsSha256": "9551c01395f3104623eaea5f698cc296b84c9e04bb5eb140125a5651cb6d40dc",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_social/tik_tok.rs": "c2f1da223f10dc6b56ab7545498192ff0a954a4dee1348130818cad90b83981f",
+    "formal/NokoSpec/Plugins/Social/TikTok.lean": "a48867e5b2d053162c295ad7255d9bc0eb5d944e4990f2d1a5134e8a05a652b7",
+    "formal/Oracle/Groups/PluginsSocial/Codecs/TikTok.lean": "5c56d9f5261d3c9872bc948fa4f0a15a7197aa7bd49620bfc606df0f2c0f2eea",
+    "formal/Oracle/Groups/PluginsSocial/TikTok.lean": "0898309f27b84074747d27dd1a96144e2c8019dd724badce57773e80e2be9e4c"
+  }
+}

@@ -1,0 +1,42 @@
+id = "feat-surface-setup-container-9643f3e9"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".noko/nokoapp/containers.toml"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["setup", "container", "--dry-run"]
+args_noko = ["setup", "container", "--dry-run"]
+difference = "DIFF-CONTAINER-SETUP-DRY-RUN"
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".noko/nokoapp/containers.toml"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/stdout"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/1/events"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2

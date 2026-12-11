@@ -66,6 +66,9 @@ impl Generator for NativeGenerator {
             }
             let timeout = config.timeout;
             config.lifecycle = Arc::new(NativeLifecycle::default());
+            config
+                .lifecycle
+                .enable_execution_state(config.host.state_dir.clone());
             let adapter = NativeAdapter::new(config);
             let child_cancel = cancel.child_token();
             let _cancel_on_drop = CancelOnDrop(child_cancel.clone());

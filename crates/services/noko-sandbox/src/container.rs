@@ -5,6 +5,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::GuestSettings;
+
 /// A supported concrete host container runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -84,6 +86,7 @@ pub enum ContainerError {
 #[derive(Debug, Default, Clone)]
 pub struct ContainerInventory {
     runtimes: BTreeMap<ContainerRuntime, RuntimeInventory>,
+    endpoints: BTreeMap<ContainerRuntime, String>,
     #[cfg(unix)]
     apple_artifacts: BTreeMap<(PathBuf, String), std::sync::Arc<crate::AppleArtifactSet>>,
 }
@@ -126,6 +129,65 @@ impl ContainerInventory {
             .runners
             .insert(runner_path, images);
         Ok(())
+    }
+
+    /// Add one image to a trusted runner, keeping the images it already has.
+    pub fn add_image(
+        &mut self,
+        runtime: ContainerRuntime,
+        runner_path: PathBuf,
+        image: String,
+    ) -> Result<(), ContainerError> {
+        let mut images = self
+            .runtimes
+            .get(&runtime)
+            .and_then(|available| available.runners.get(&runner_path))
+            .cloned()
+            .unwrap_or_default();
+        images.insert(image);
+        self.register(runtime, runner_path, images)
+    }
+
+    /// Record the engine endpoint trusted host composition selected for a
+    /// runtime. Every target resolved afterwards carries it.
+    pub fn set_endpoint(
+        &mut self,
+        runtime: ContainerRuntime,
+        endpoint: &str,
+    ) -> Result<(), ContainerError> {
+        if runtime == ContainerRuntime::AppleContainer || !valid_endpoint(endpoint) {
+            return Err(ContainerError::InvalidTarget("engine endpoint"));
+        }
+        self.endpoints.insert(runtime, endpoint.to_owned());
+        Ok(())
+    }
+
+    /// The selected engine endpoint of a runtime, if composition set one.
+    #[must_use]
+    pub fn endpoint(&self, runtime: ContainerRuntime) -> Option<&str> {
+        self.endpoints.get(&runtime).map(String::as_str)
+    }
+
+    /// A target that names only the engine and runner of an image build, for
+    /// checks made before the image exists.
+    pub fn build_target(
+        &self,
+        runtime: ContainerRuntime,
+        runner_path: &Path,
+    ) -> Result<ResolvedContainer, ContainerError> {
+        if !valid_runner_path(runner_path) {
+            return Err(ContainerError::InvalidTarget("runner path"));
+        }
+        Ok(ResolvedContainer {
+            runtime,
+            runner_path: runner_path.to_owned(),
+            image: "noko-build:pending".to_owned(),
+            endpoint: self.endpoints.get(&runtime).cloned(),
+            guest: GuestSettings::default(),
+            cgroup_manager: None,
+            #[cfg(unix)]
+            apple_artifacts: None,
+        })
     }
 
     /// Bind an owner-provisioned artifact set to an already inventoried, pinned Apple image.
@@ -206,6 +268,9 @@ impl ContainerInventory {
             runtime,
             runner_path: runner.clone(),
             image: image.clone(),
+            endpoint: self.endpoints.get(&runtime).cloned(),
+            guest: GuestSettings::default(),
+            cgroup_manager: None,
             #[cfg(unix)]
             apple_artifacts: self
                 .apple_artifacts
@@ -221,6 +286,9 @@ pub struct ResolvedContainer {
     runtime: ContainerRuntime,
     runner_path: PathBuf,
     image: String,
+    endpoint: Option<String>,
+    guest: GuestSettings,
+    pub(crate) cgroup_manager: Option<crate::registry::CgroupManager>,
     #[cfg(unix)]
     apple_artifacts: Option<std::sync::Arc<crate::AppleArtifactSet>>,
 }
@@ -229,7 +297,10 @@ impl PartialEq for ResolvedContainer {
     fn eq(&self, other: &Self) -> bool {
         let same = self.runtime == other.runtime
             && self.runner_path == other.runner_path
-            && self.image == other.image;
+            && self.image == other.image
+            && self.endpoint == other.endpoint
+            && self.guest == other.guest
+            && self.cgroup_manager == other.cgroup_manager;
         #[cfg(unix)]
         {
             same && match (&self.apple_artifacts, &other.apple_artifacts) {
@@ -248,6 +319,7 @@ impl Eq for ResolvedContainer {}
 
 impl ResolvedContainer {
     #[cfg(unix)]
+    #[allow(dead_code)]
     pub(crate) fn apple_artifacts(&self) -> std::io::Result<&crate::AppleArtifactSet> {
         let artifacts = self.apple_artifacts.as_ref().ok_or_else(|| {
             std::io::Error::new(
@@ -276,6 +348,25 @@ impl ResolvedContainer {
     pub fn image(&self) -> &str {
         &self.image
     }
+
+    /// The engine endpoint selected by composition, if any.
+    #[must_use]
+    pub fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
+    }
+
+    /// Container-internal settings of the node that will run.
+    #[must_use]
+    pub fn guest(&self) -> &GuestSettings {
+        &self.guest
+    }
+
+    /// Attach the node's validated container-internal settings.
+    #[must_use]
+    pub fn with_guest(mut self, guest: GuestSettings) -> Self {
+        self.guest = guest;
+        self
+    }
 }
 
 pub(crate) fn valid_runner_path(path: &Path) -> bool {
@@ -286,6 +377,15 @@ pub(crate) fn valid_runner_path(path: &Path) -> bool {
                 && noko_fsafe::valid_rel(path)
                 && !path.bytes().any(|byte| byte.is_ascii_control())
         })
+}
+
+/// Only a local Unix socket: a remote engine cannot honor local isolation.
+pub(crate) fn valid_endpoint(endpoint: &str) -> bool {
+    endpoint.strip_prefix("unix://").is_some_and(|path| {
+        path.len() <= 4095
+            && Path::new(path).is_absolute()
+            && !path.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
 }
 
 pub(crate) fn valid_image(image: &str) -> bool {
@@ -308,6 +408,9 @@ pub(crate) fn valid_profile(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        && !matches!(name, "default" | "auto")
-        && ContainerRuntime::parse(name).is_none()
+        && !reserved_profile_name(name)
+}
+
+pub(crate) fn reserved_profile_name(name: &str) -> bool {
+    matches!(name, "default" | "auto") || ContainerRuntime::parse(name).is_some()
 }

@@ -24,13 +24,19 @@ use std::{
     io::Write,
     os::{
         fd::OwnedFd,
-        unix::{fs::PermissionsExt, net::UnixListener},
+        unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        },
     },
     path::PathBuf,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+
+#[path = "d22_engine_acceptance/node_output.rs"]
+mod node_output;
 
 struct OwnedChild(Child);
 impl Drop for OwnedChild {
@@ -56,25 +62,31 @@ p.recv(1)
 #[tokio::test]
 #[ignore = "requires an isolated native Linux host, protected stage, registered principal and real local engine"]
 async fn real_engine_acceptance() {
-    real_engine_fixture(None).await;
+    real_engine_fixture(None, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the real-engine fixture and NOKO_D22_OUTPUT_SCENARIO"]
+async fn real_engine_node_output() {
+    real_engine_fixture(None, true).await;
 }
 
 #[tokio::test]
 #[ignore = "requires the isolated Podman fixture with private mount and network namespaces"]
 async fn real_podman_reopen_before_remove() {
-    real_engine_fixture(Some(RecoveryPoint::Initialized)).await;
+    real_engine_fixture(Some(RecoveryPoint::Initialized), false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires the isolated Podman fixture with private mount and network namespaces"]
 async fn real_podman_reopen_after_interrupted_init() {
-    real_engine_fixture(Some(RecoveryPoint::InitWithoutWitness)).await;
+    real_engine_fixture(Some(RecoveryPoint::InitWithoutWitness), false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires the isolated Podman fixture with private mount and network namespaces"]
 async fn real_podman_reopen_after_exit() {
-    real_engine_fixture(Some(RecoveryPoint::Exited)).await;
+    real_engine_fixture(Some(RecoveryPoint::Exited), false).await;
 }
 
 enum RecoveryPoint {
@@ -83,7 +95,7 @@ enum RecoveryPoint {
     Exited,
 }
 
-async fn real_engine_fixture(recovery: Option<RecoveryPoint>) {
+async fn real_engine_fixture(recovery: Option<RecoveryPoint>, node_output: bool) {
     let get = |name: &str| std::env::var(name).expect(name);
     let uid: u32 = get("NOKO_D22_PRINCIPAL_UID").parse().unwrap();
     let gid: u32 = get("NOKO_D22_PRINCIPAL_GID").parse().unwrap();
@@ -212,6 +224,7 @@ async fn real_engine_fixture(recovery: Option<RecoveryPoint>) {
         working_dir: source.clone(),
         read_paths: vec![],
         write_paths: vec![],
+        deny_write_paths: Vec::new(),
         credential_paths: vec![],
         environment: Default::default(),
     };
@@ -273,6 +286,24 @@ async fn real_engine_fixture(recovery: Option<RecoveryPoint>) {
         engine = engine.with_podman_storage(storage).unwrap();
     }
     let engine = std::sync::Arc::new(engine);
+    if node_output {
+        assert_eq!(names.len(), 1);
+        assert!(stage.join(&names[0]).is_dir());
+        let staged = node_output::Staged {
+            provision,
+            principal: principal.try_clone().unwrap(),
+            target,
+            runtime,
+            runner: PathBuf::from(runner),
+            engine,
+            policy,
+            host,
+        };
+        node_output::run(staged, &journal).await;
+        assert!(!stage.join(&names[0]).exists());
+        release_principal(&mut principal, &mut child);
+        return;
+    }
     let mut command = noko_procrun::CommandSpec::new("/fixture");
     command.args = vec![sentinel.path().to_str().unwrap().into()];
     command.deadline = Some(chrono::Utc::now() + chrono::Duration::seconds(60));
@@ -505,6 +536,11 @@ async fn real_engine_fixture(recovery: Option<RecoveryPoint>) {
         assert_eq!(fs::read(release).unwrap(), release_bytes);
     }
     println!("exact container {id} removed; stage {} retired", names[0]);
+    release_principal(&mut principal, &mut child);
+}
+
+/// Signal the registered principal to exit and wait for it.
+fn release_principal(principal: &mut UnixStream, child: &mut OwnedChild) {
     principal.write_all(b"x").unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {

@@ -547,9 +547,7 @@ impl Decimal {
             .filter(|c| c.is_ascii_digit())
             .map(|c| c - b'0')
             .collect();
-        while digits.len() > 1 && digits.first() == Some(&0) {
-            digits.remove(0);
-        }
+        normalize_digits(&mut digits);
         while digits.len() > 1 && digits.last() == Some(&0) {
             digits.pop();
             exponent += 1;
@@ -627,9 +625,6 @@ impl Decimal {
                 remainder.clear();
             }
             remainder.push(digit);
-            while remainder.len() > 1 && remainder[0] == 0 {
-                remainder.remove(0);
-            }
             while digits_ge(&remainder, &denominator) {
                 subtract_digits(&mut remainder, &denominator);
             }
@@ -655,7 +650,14 @@ fn subtract_digits(a: &mut Vec<u8>, b: &[u8]) {
         }
         a[index] = digit as u8;
     }
-    while a.len() > 1 && a[0] == 0 {
-        a.remove(0);
-    }
+    normalize_digits(a);
+}
+
+fn normalize_digits(digits: &mut Vec<u8>) {
+    let prefix = digits
+        .iter()
+        .take(digits.len().saturating_sub(1))
+        .take_while(|digit| **digit == 0)
+        .count();
+    digits.drain(..prefix);
 }

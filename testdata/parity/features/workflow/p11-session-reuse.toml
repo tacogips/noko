@@ -1,0 +1,45 @@
+# P11-FX-SESSION-REUSE: sessionPolicy reuse and inheritFromStepId run against the
+# same synthetic claude. Each answer is the resume id and start-prompt marker the
+# product passed: first starts fresh, second inherits first, third reuses nothing.
+id = "feat-p11-session-reuse"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/p11-session-reuse"
+mocks = []
+normalize = []
+
+[env]
+RIELA_CLAUDE_CODE_AGENT_EXECUTABLE = "${fixture}/claude.sh"
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "session-reuse", "--workflow-definition-dir", "${fixture}/shared", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 60000
+
+[[steps]]
+kind = "cli"
+args = ["session", "export", "${step:0:/session/sessionId}", "--session-store", "${case_tmp}/sessions", "--output", "json"]
+timeout_ms = 20000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/0/events/0/rootOutput/text"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/events/0/executions/0/acceptedOutput/text"
+projection_riela = "/steps/1/events/0/executions/0/acceptedOutput/payload/text"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/events/0/executions/1/acceptedOutput/text"
+projection_riela = "/steps/1/events/0/executions/1/acceptedOutput/payload/text"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/events/0/executions/2/acceptedOutput/text"
+projection_riela = "/steps/1/events/0/executions/2/acceptedOutput/payload/text"
+rule = "equivalent"

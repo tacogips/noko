@@ -1,0 +1,198 @@
+{
+  "mode": "strict",
+  "nodes": {
+    "source": [
+      {
+        "output": {
+          "items": [
+            {
+              "paths": [
+                "alpha"
+              ]
+            },
+            {
+              "paths": [
+                "beta"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "output": {
+          "items": [
+            {
+              "paths": [
+                "alpha"
+              ]
+            },
+            {
+              "paths": [
+                "beta"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "output": {
+          "items": [
+            {
+              "paths": [
+                "alpha"
+              ]
+            },
+            {
+              "paths": [
+                "beta"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "output": {
+          "items": [
+            {
+              "paths": [
+                "alpha"
+              ]
+            },
+            {
+              "paths": [
+                "beta"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "output": {
+          "items": [
+            {
+              "paths": [
+                "alpha"
+              ]
+            },
+            {
+              "paths": [
+                "beta"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "output": {
+          "items": [
+            {
+              "paths": [
+                "alpha"
+              ]
+            },
+            {
+              "paths": [
+                "beta"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "output": {
+          "items": [
+            {
+              "paths": [
+                "alpha"
+              ]
+            },
+            {
+              "paths": [
+                "beta"
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "branch": [
+      {
+        "output": {
+          "result": "branch"
+        }
+      },
+      {
+        "output": {
+          "result": "branch"
+        }
+      },
+      {
+        "output": {
+          "result": "branch"
+        }
+      },
+      {
+        "output": {
+          "result": "branch"
+        }
+      },
+      {
+        "output": {
+          "result": "branch"
+        }
+      },
+      {
+        "output": {
+          "result": "branch"
+        }
+      },
+      {
+        "output": {
+          "result": "branch"
+        }
+      },
+      {
+        "output": {
+          "result": "branch"
+        }
+      }
+    ],
+    "join": [
+      {
+        "output": {
+          "result": "join"
+        }
+      },
+      {
+        "output": {
+          "result": "join"
+        }
+      },
+      {
+        "output": {
+          "result": "join"
+        }
+      },
+      {
+        "output": {
+          "result": "join"
+        }
+      },
+      {
+        "output": {
+          "result": "join"
+        }
+      },
+      {
+        "output": {
+          "result": "join"
+        }
+      },
+      {
+        "output": {
+          "result": "join"
+        }
+      }
+    ]
+  }
+}

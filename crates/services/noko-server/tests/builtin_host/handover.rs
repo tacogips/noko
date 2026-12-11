@@ -174,15 +174,12 @@ async fn catalog_handover_runs_only_with_admitted_work_authority() {
     )
     .unwrap();
     let provider = SqliteExecutionProvider::new(store.clone(), factory.clone(), clock.clone());
-    let principal = ExecutionPrincipal {
-        id: "ordinary".into(),
-        locally_trusted: true,
-        scope: Scope::Operate,
-    };
+    let principal = ExecutionPrincipal::for_test("ordinary", Scope::Operate, true);
     let ordinary = provider
         .execute_workflow(
             &principal,
             ExecuteWorkflowInput {
+                topic: None,
                 workflow_name: "fixture".into(),
                 runtime_variables: None,
                 instance_identity: None,

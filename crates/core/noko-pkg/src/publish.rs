@@ -3,6 +3,7 @@
 mod backends;
 mod destination;
 mod local;
+mod local_git;
 mod projections;
 mod synthesize;
 mod transport;
@@ -19,6 +20,7 @@ use crate::{
     index::{IndexError, PublicationRecord},
     integrity::{IntegrityError, inspect_pinned_package},
     loop_readiness::{decode_workflow_loop, loop_notification_warnings, loop_readiness_issues},
+    runner::ExternalResolver,
 };
 
 /// Publication mode for an existing local registry checkout.
@@ -181,6 +183,42 @@ pub async fn publish(
     publish_with_registry(request, clock, runner, environment, pr, None).await
 }
 
+/// Publish into a local registry checkout without contacting a remote host.
+pub async fn publish_local_registry(
+    request: &PublishRequest,
+    clock: &dyn Clock,
+    runner: &dyn ProcessRunner,
+    environment: &GitEnvironment,
+    pr: &dyn PullRequestTransport,
+) -> Result<PublishRecord, PublishError> {
+    publish_local_registry_with_resolver(request, clock, runner, environment, pr, None).await
+}
+
+/// [`publish_local_registry`] with a host-authorized resolver for parents that
+/// live outside the package, used for backend inference.
+pub async fn publish_local_registry_with_resolver(
+    request: &PublishRequest,
+    clock: &dyn Clock,
+    runner: &dyn ProcessRunner,
+    environment: &GitEnvironment,
+    pr: &dyn PullRequestTransport,
+    external: Option<&(dyn ExternalResolver + Sync)>,
+) -> Result<PublishRecord, PublishError> {
+    let mode = PublishTarget {
+        registry: None,
+        local_only: true,
+        external,
+    };
+    publish_with_registry_mode(request, clock, runner, environment, pr, mode).await
+}
+
+/// How one publication reaches its registry and its external parents.
+struct PublishTarget<'a> {
+    registry: Option<PinnedRoot>,
+    local_only: bool,
+    external: Option<&'a (dyn ExternalResolver + Sync)>,
+}
+
 async fn publish_with_registry(
     request: &PublishRequest,
     clock: &dyn Clock,
@@ -189,6 +227,27 @@ async fn publish_with_registry(
     pr: &dyn PullRequestTransport,
     registry: Option<PinnedRoot>,
 ) -> Result<PublishRecord, PublishError> {
+    let mode = PublishTarget {
+        registry,
+        local_only: false,
+        external: None,
+    };
+    publish_with_registry_mode(request, clock, runner, environment, pr, mode).await
+}
+
+async fn publish_with_registry_mode(
+    request: &PublishRequest,
+    clock: &dyn Clock,
+    runner: &dyn ProcessRunner,
+    environment: &GitEnvironment,
+    pr: &dyn PullRequestTransport,
+    target: PublishTarget<'_>,
+) -> Result<PublishRecord, PublishError> {
+    let PublishTarget {
+        registry,
+        local_only,
+        external,
+    } = target;
     if !request.dry_run && !request.yes && !request.force {
         return Err(PublishError::ConfirmationRequired);
     }
@@ -234,7 +293,11 @@ async fn publish_with_registry(
     if source_digest(&source, synthesized.is_some())? != digest {
         return Err(PublishError::DigestMismatch);
     }
-    let backends = backends::infer(source.root(), &view)?;
+    let backends = backends::infer(
+        source.root(),
+        &view,
+        external.map(|resolver| resolver as &dyn ExternalResolver),
+    )?;
     source.require_configured_path_identity()?;
     if source_digest(&source, synthesized.is_some())? != digest {
         return Err(PublishError::DigestMismatch);
@@ -258,7 +321,12 @@ async fn publish_with_registry(
             Some(info) if info.info.kind == noko_fsafe::FileKind::Directory => true,
             Some(_) => return Err(noko_fsafe::FsafeError::NotDirectory.into()),
         };
-        let git = if has_git {
+        let local_git = if has_git && local_only {
+            Some(local_git::prepare(request, runner, environment).await?)
+        } else {
+            None
+        };
+        let git = if has_git && !local_only {
             Some(transport::prepare(request, runner, environment).await?)
         } else {
             None
@@ -326,6 +394,10 @@ async fn publish_with_registry(
             Some(revision)
         } else {
             local.finish()?;
+            if let Some(executable) = local_git {
+                commit_sha =
+                    Some(local_git::finish(request, runner, &executable, &publication).await?);
+            }
             request.source_revision.clone()
         }
     };

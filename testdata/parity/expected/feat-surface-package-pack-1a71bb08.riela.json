@@ -1,0 +1,52 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-package-pack-1a71bb08",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "package archive created\nPackage: synthetic-package 0.1.0 (workflow, valid)\nTags: workflow\nWorkflow: .\nSource: ${fixture}/riela/synthetic-package\nArchive: ${fixture}/synthetic.zip\nNext: riela package validate ${fixture}/synthetic.zip\nRielaApp: Add Workflow/Package... and choose ${fixture}/synthetic.zip, or launch RielaApp with --import-workflow-or-package ${fixture}/synthetic.zip --open-workflows\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "synthetic.zip": "79be8a3498946e03bdfa42f79513fb3218644802aa5448079d419a2524f018b3"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

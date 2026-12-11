@@ -9,8 +9,12 @@ mod homeauth_extra;
 mod live_follow_up;
 mod rate_limits;
 #[cfg(unix)]
+mod resume;
+#[cfg(unix)]
 mod session;
 mod stderr_limits;
+#[cfg(unix)]
+mod usage;
 
 use std::sync::{
     Arc,

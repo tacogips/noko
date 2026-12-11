@@ -21,6 +21,9 @@ struct NativeFixture {
     fallback: Arc<AtomicUsize>,
 }
 impl NativeHost for NativeFixture {
+    fn allow_legacy_unqualified_inputs(&self) -> bool {
+        true
+    }
     fn inputs(&self, _: &NodeId) -> Result<NativeInputs, ExecutionRejection> {
         let mut inventory = ContainerInventory::default();
         inventory
@@ -53,6 +56,7 @@ impl NativeHost for NativeFixture {
                     working_dir: self.root.join("work"),
                     read_paths: vec![],
                     write_paths: vec![],
+                    deny_write_paths: Vec::new(),
                     credential_paths: vec![],
                     environment: Default::default(),
                 },
@@ -391,15 +395,18 @@ async fn authored_registry_container_launch_rejects_unadmitted_apple_default_and
         native: noko_server::builtin_execution::NativeServerConfig {
             #[cfg(target_os = "linux")]
             linux_brokers: BTreeMap::new(),
-            nodes: [(
-                native_id,
-                native
-                    .inputs(&NodeId::new("native").unwrap())
-                    .unwrap()
-                    .config,
-            )]
-            .into_iter()
-            .collect(),
+            nodes: ["default", "concrete", "route-mismatch"]
+                .into_iter()
+                .map(|workflow| {
+                    (
+                        noko_server::builtin_execution::NativeNodeKey {
+                            workflow: WorkflowId::new(workflow).unwrap(),
+                            node: native_id.clone(),
+                        },
+                        native.inputs(&native_id).unwrap().config,
+                    )
+                })
+                .collect(),
             inventory: native
                 .inputs(&NodeId::new("native").unwrap())
                 .unwrap()

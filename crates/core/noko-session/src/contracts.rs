@@ -224,6 +224,50 @@ pub trait PluginExecutor: Send + Sync {
 pub trait RunEndObserver: Send + Sync {
     fn on_end(&self, event: &RunEvent);
 }
+/// A convergence violation, with Riela's `loop_stall` wire keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopStallEvent {
+    pub workflow_id: String,
+    pub session_id: String,
+    pub status: crate::SessionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_step_id: Option<String>,
+    pub step_id: String,
+    pub node_id: String,
+    pub execution_id: String,
+    pub loop_stall_gate_id: String,
+    pub loop_stall_violation_kind: String,
+    pub loop_stall_action: String,
+    pub loop_stall_gate_visits: u64,
+    pub loop_stall_repeated_rounds: u64,
+    pub loop_stall_fingerprints: Vec<String>,
+    pub loop_stall_policy_source: String,
+    pub node_executions: u64,
+}
+
+/// The first loop budget violation, with Riela's `budget_exceeded` wire keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetExceededEvent {
+    pub workflow_id: String,
+    pub session_id: String,
+    pub status: crate::SessionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_step_id: Option<String>,
+    pub loop_budget_diagnostic: String,
+    pub loop_budget_action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_budget_consumed_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_budget_max_total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_budget_elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_budget_max_wall_clock_ms: Option<u64>,
+    pub node_executions: u64,
+}
+
 /// Run events and their stable wire format.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
@@ -237,10 +281,15 @@ pub enum RunEvent {
     BackendEvent,
     SilenceWarning,
     Handover,
-    LoopStall,
-    BudgetExceeded,
+    LoopStall(LoopStallEvent),
+    BudgetExceeded(BudgetExceededEvent),
     StepCompleted,
+    /// The session completed successfully.
     SessionCompleted,
+    /// The session reached a failed terminal state.
+    SessionFailed,
+    /// The session was cancelled.
+    SessionCancelled,
     StallDetected {
         idle_seconds: u64,
         consecutive_nudges: u32,

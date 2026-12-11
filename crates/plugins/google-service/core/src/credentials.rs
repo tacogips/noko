@@ -226,7 +226,7 @@ impl ServiceCredentialProvider {
     ) -> Result<SecretString, ServiceError> {
         match &self.source {
             Source::Static(token) => {
-                if token.is_empty() {
+                if force_refresh || token.is_empty() {
                     Err(ServiceError::InvalidCredential)
                 } else {
                     Ok(token.clone())

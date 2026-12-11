@@ -19,7 +19,7 @@ fn deterministic_current_and_trusted_digest() {
             .canonical_bytes()
             .unwrap()
     );
-    let expected = r#"{"generatedBy":"noko","lockfileVersion":1,"packages":{"alpha":{"dependencies":["a","z"],"integrity":{"algorithm":"sha256","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","format":"noko-pkg-sha256-v1"},"kind":"workflow","name":"alpha","plugins":[{"name":"a","version":"1"},{"name":"z","version":"1"}],"source":{"archiveDigest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","archiveDigestAlgorithm":"sha256","kind":"archive","reference":"archive.nokopkg"},"version":"1"}}}"#;
+    let expected = r#"{"generatedBy":"noko","lockfileVersion":1,"packages":{"alpha":{"dependencies":["a","z"],"integrity":{"algorithm":"sha256","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","format":"noko-pkg-sha256-v1"},"kind":"workflow","name":"alpha","plugins":[{"name":"a","version":"1"},{"name":"z","version":"1"}],"source":{"archiveDigest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","archiveDigestAlgorithm":"sha256","kind":"Archive","reference":"archive.nokopkg"},"version":"1"}}}"#;
     assert_eq!(canonical, expected.as_bytes());
     let text = String::from_utf8(canonical).unwrap();
     assert!(text.contains("\"dependencies\":[\"a\",\"z\"]"));

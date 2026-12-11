@@ -217,8 +217,8 @@ fn real_remove_and_mixed_install_reclaim_checkpoint_build() {
         let foreign_ino = fs::metadata(&foreign).unwrap().ino();
         let foreign_file_ino = fs::metadata(foreign.join("checkpoint.json")).unwrap().ino();
         let lock = serde_json::json!({"lockfileVersion":1,"generatedBy":"noko","packages":{
-            "fixture":{"name":"fixture","kind":"workflow","source":{"kind":"local"}},
-            "ballast":{"name":"ballast","kind":"workflow","source":{"kind":"local","reference":"x".repeat(1024*1024)}}
+            "fixture":{"name":"fixture","kind":"workflow","source":{"kind":"Source"}},
+            "ballast":{"name":"ballast","kind":"workflow","source":{"kind":"Source","reference":"x".repeat(1024*1024)}}
         }});
         let lock_bytes = serde_json::to_vec(&lock).unwrap();
         fs::write(base.join("noko-lock.json"), &lock_bytes).unwrap();

@@ -141,10 +141,14 @@ async fn external_access_only_document_never_refreshes() {
     )
     .expect("provider");
     let token = provider
-        .token(true, 100, CancellationToken::new())
+        .token(false, 100, CancellationToken::new())
         .await
         .expect("token");
     assert_eq!(token.expose_secret(), "static-token");
+    assert!(matches!(
+        provider.token(true, 100, CancellationToken::new()).await,
+        Err(ServiceError::InvalidCredential)
+    ));
     assert_eq!(transport.count.load(Ordering::SeqCst), 0);
 }
 

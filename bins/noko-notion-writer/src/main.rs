@@ -84,7 +84,10 @@ fn standalone_options(
             if workflow {
                 return Err("policy_blocked");
             }
-            let value = args.next().ok_or("missing root path")?;
+            let value = args
+                .next()
+                .filter(|value| !value.starts_with("--"))
+                .ok_or("missing root path")?;
             let path = std::fs::canonicalize(value).map_err(|_| "invalid root path")?;
             if !path.is_dir() {
                 return Err("invalid root path");
@@ -289,6 +292,17 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn standalone_roots_reject_flag_shaped_values() {
+        for option in ["--working-dir", "--allow-read-root"] {
+            let mut env = noko_tool_kit::EnvMap::new();
+            assert_eq!(
+                standalone_options(vec![option.into(), "--other".into()], &mut env),
+                Err("missing root path")
+            );
+        }
+    }
+
     #[test]
     fn standalone_roots_are_explicit_and_workflow_fails_closed() {
         let root = tempfile::tempdir().unwrap();

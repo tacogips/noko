@@ -63,14 +63,24 @@ where
             .get(&(document.kind, field.name.clone()))
             .ok_or_else(|| GraphqlError::new("VALIDATION", "root operation has no policy"))?;
         if !mode_allows(mode, *kind) {
-            return Err(GraphqlError::new("CAPABILITY_DENIED", "operation is not permitted"));
+            return Err(GraphqlError::new(
+                "CAPABILITY_DENIED",
+                "operation is not permitted",
+            ));
         }
     }
     let estimated_requests = estimate(&document, &variables)?;
     if estimated_requests > 1_000 {
-        return Err(GraphqlError::new("RESOURCE_LIMIT", "request budget exceeded"));
+        return Err(GraphqlError::new(
+            "RESOURCE_LIMIT",
+            "request budget exceeded",
+        ));
     }
-    Ok(PreparedGraphql { document, variables, estimated_requests })
+    Ok(PreparedGraphql {
+        document,
+        variables,
+        estimated_requests,
+    })
 }
 
 #[cfg(test)]
@@ -81,30 +91,79 @@ mod tests {
 
     fn fixtures() -> (Catalog, RootPolicy) {
         let mut policy = RootPolicy::new();
-        policy.insert((OperationKind::Query, "profile".into()), GmailOpKind::ReadQuery);
-        policy.insert((OperationKind::Mutation, "sendMessage".into()), GmailOpKind::SendMutation);
-        let operations = [("profile", OperationKind::Query), ("sendMessage", OperationKind::Mutation)]
-            .into_iter().map(|(name, kind)| Operation {
-                name: name.into(), kind, description: None, args: vec![],
-                result_type: Some(TypeRef::Named("String".into())),
-            }).collect();
-        (Catalog { provider: "gmail".into(), tier: "full".into(), types: vec![], operations }, policy)
+        policy.insert(
+            (OperationKind::Query, "profile".into()),
+            GmailOpKind::ReadQuery,
+        );
+        policy.insert(
+            (OperationKind::Mutation, "sendMessage".into()),
+            GmailOpKind::SendMutation,
+        );
+        let operations = [
+            ("profile", OperationKind::Query),
+            ("sendMessage", OperationKind::Mutation),
+        ]
+        .into_iter()
+        .map(|(name, kind)| Operation {
+            name: name.into(),
+            kind,
+            description: None,
+            args: vec![],
+            result_type: Some(TypeRef::Named("String".into())),
+        })
+        .collect();
+        (
+            Catalog {
+                provider: "gmail".into(),
+                tier: "full".into(),
+                types: vec![],
+                operations,
+            },
+            policy,
+        )
     }
 
     #[test]
     fn validation_and_authorization_precede_budget() {
         let (catalog, policy) = fixtures();
         let called = Cell::new(false);
-        let error = prepare("mutation { sendMessage }", Map::new(), &catalog, &policy,
-            GmailMode::Reader, |_, _| { called.set(true); Ok(1_001) }).unwrap_err();
+        let error = prepare(
+            "mutation { sendMessage }",
+            Map::new(),
+            &catalog,
+            &policy,
+            GmailMode::Reader,
+            |_, _| {
+                called.set(true);
+                Ok(1_001)
+            },
+        )
+        .unwrap_err();
         assert_eq!(error.code, "CAPABILITY_DENIED");
         assert!(!called.get());
-        let error = prepare("query { missing }", Map::new(), &catalog, &policy,
-            GmailMode::Reader, |_, _| { called.set(true); Ok(1_001) }).unwrap_err();
+        let error = prepare(
+            "query { missing }",
+            Map::new(),
+            &catalog,
+            &policy,
+            GmailMode::Reader,
+            |_, _| {
+                called.set(true);
+                Ok(1_001)
+            },
+        )
+        .unwrap_err();
         assert_ne!(error.code, "CAPABILITY_DENIED");
         assert!(!called.get());
-        let error = prepare("{ profile }", Map::new(), &catalog, &policy,
-            GmailMode::Reader, |_, _| Ok(1_001)).unwrap_err();
+        let error = prepare(
+            "{ profile }",
+            Map::new(),
+            &catalog,
+            &policy,
+            GmailMode::Reader,
+            |_, _| Ok(1_001),
+        )
+        .unwrap_err();
         assert_eq!(error.code, "RESOURCE_LIMIT");
     }
 
@@ -114,13 +173,27 @@ mod tests {
         let mut variables = Map::new();
         variables.insert("unused".into(), Value::Bool(true));
         // A valid request without variables retains its parsed snapshot.
-        let prepared = prepare("{ profile }", Map::new(), &catalog, &policy,
-            GmailMode::Reader, |_, _| Ok(1)).unwrap();
+        let prepared = prepare(
+            "{ profile }",
+            Map::new(),
+            &catalog,
+            &policy,
+            GmailMode::Reader,
+            |_, _| Ok(1),
+        )
+        .unwrap();
         assert_eq!(prepared.document().fields[0].name, "profile");
         assert_eq!(prepared.estimated_requests(), 1);
         policy.clear();
-        let error = prepare("{ profile }", Map::new(), &catalog, &policy,
-            GmailMode::Reader, |_, _| Ok(0)).unwrap_err();
+        let error = prepare(
+            "{ profile }",
+            Map::new(),
+            &catalog,
+            &policy,
+            GmailMode::Reader,
+            |_, _| Ok(0),
+        )
+        .unwrap_err();
         assert_eq!(error.code, "VALIDATION");
         variables.clear();
     }

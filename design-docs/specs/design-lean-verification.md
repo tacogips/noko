@@ -224,12 +224,150 @@ All SQLite-backed stores (`session`, `routine`, `bot`, `ask`, `work`, `specialis
 
 ### 6.2 Differential Testing Flow (`noko-formal-harness`)
 
-1. **Oracle protocol**: `formal/Oracle/Main.lean` reads JSONL `{"module": "...", "fn": "...", "args": [...]}` and outputs `{"ok": true, "result": ...}` (exact integers serialized as strings where 64-bit precision requires it).
+1. **Oracle protocol**: `formal/Oracle/Main.lean` reads JSONL `{"id": 1, "module": "...", "fn": "...", "args": {"name": ...}}` and outputs `{"id": 1, "ok": true, "result": ...}` or an error reply. Arguments use binder names; anonymous binders use `argN` (zero-based). Exact integers are serialized as strings where 64-bit precision requires it. `noko-oracle --registry` lists registered entries; `--examples` checks the registered examples. The strict input scanner delegates parsing to Lean core `Json.parse`, which is partial and belongs to the trusted runtime boundary.
+   The architectural decision for an `Except` value inside `result` is the uniform wire shape `{"ok": v}` for success or `{"error": e}` for failure; this is distinct from the outer protocol reply. All oracle boundary codecs use this uniform representation.
 2. **Two-tier CI execution**:
    - **Always-on (`cargo nextest run`)**: Differential tests compare Rust functions against committed boundary/property vectors in `testdata/formal/*.jsonl` (runs even where Lean is not installed).
    - **Live oracle (`NOKO_FORMAL_ORACLE=1 cargo nextest run`)**: Streams `proptest`-generated inputs directly through `formal/Oracle` and asserts exact agreement with Rust.
    - **Store differential (`storediff`)**: Executes deterministic `Op` sequences against both a live `rusqlite` database and the Lean `Common.Rel` oracle, projecting SQLite tables into canonical logical snapshots after every step.
-3. **Staleness manifest**: Hashes model definitions and vector generators (excluding proof-only changes) so any model edit requires regenerating committed vectors.
+3. **Harness layout and coverage**: `src/adapters` maps oracle entries to Rust operations; `src/gen` provides boundary and seeded generators; `src/storediff` compares stateful operation transcripts and snapshots; `tests` exercises committed vectors, registry coverage and live comparisons. `Direct` adapters compare exact values, `Relational` adapters name and justify a relation, and `KnownDivergence` adapters identify a bounded model gap. The `Pending` adapter kind remains temporarily until P11-E5-FIX resolves its entries or records residual obligations. Exemptions distinguish `ModelHelper`, `ModelFixture`, `CoveredByStorediff`, `NeedsHook`, `NonRuntimePolicy`, and `Unshipped`; hook exemptions require recorded owner ratification. The divergence ledger records findings and their disposition.
+4. **Sharded manifest and regeneration**: Per-module sidecars identify vectors and generator inputs; `testdata/formal/manifest.sha256.json` hashes the shared and model inputs. Every Lean edit requires `mise run formal:vectors`, even for proof-only or comment changes. Regenerate affected vectors and commit them with their sidecars and global manifest. `mise run formal:verify` checks the manifest and compares the live oracle registry to the committed snapshot.
+5. **Configuration**: The library receives configuration explicitly and does not read the process environment. Test callers parse `NOKO_FORMAL_*` settings for the oracle, case count, workers, timeout, seed and module filter, then pass the resulting configuration in.
+
+**Owner-ratified non-plugin hook exemptions** (`D-P9-O3-HOOKS-RATIFIED`, post-1.0; see each adapter for its product-refactor rationale):
+
+- `Agents.AgentDriverPolicy.dispatch`
+- `Agents.AgentDriverPolicy.cursorLaunch`
+- `Agents.CodexIsolatedResume.authStagePermissions`
+- `Agents.CodexIsolatedResume.planIsolation`
+- `Agents.CodexIsolatedResume.applyChildWrite`
+- `Agents.CodexIsolatedResume.cleanup`
+- `Agents.CodexIsolatedResume.teardownPlan`
+- `Agents.CodexIsolatedResume.applyTeardown`
+- `Agents.CodexIsolatedResume.onCrash`
+- `Agents.CodexIsolatedResume.canStartTurn`
+- `Agents.TypeSafeDecision.accepts`
+- `Protocol.AcpStateMachine.allocId`
+- `Protocol.AcpStateMachine.cancelInFlight`
+- `Protocol.AcpStateMachine.emitOnce`
+- `Agents.AgentRpcAdmission.cancelTerminal`
+- `Agents.OpenRouterDecisions.attemptsBounded`
+- `Core.CacheBoundIO.release`
+- `Core.CacheBoundIO.openRole`
+- `Core.CacheBoundIO.rollbackSeed`
+- `Core.DistributedLeaseFence.ackStopped`
+- `Core.DistributedLeaseFence.complete`
+- `Core.DistributedLeaseFence.canClaim`
+- `Core.MemorySearch.charge`
+- `Core.NestedFanout.mayStart`
+- `Core.NestedFanout.schedulerStep`
+- `Core.NestedFanout.admitExternal`
+- `Core.NestedFanout.externalEffects`
+- `Core.NestedFanout.resumeExternal`
+- `Core.NestedFanout.externalBranchCallee`
+- `Core.NestedFanout.canSettleLocalBoundary`
+- `Core.NestedFanout.waveEligible`
+- `Core.NodeStallWatchdog.trace`
+- `Core.NodeStallWatchdog.applyAction`
+- `Core.RunnerCore.totalReducibleBytes`
+- `Core.RunnerCore.compactPrompt`
+- `Core.RunnerCore.compactFuel`
+- `Core.RunnerCore.runSteps`
+- `Core.RunnerCore.replayOrDispatch`
+- `Core.RunnerCore.stepRun`
+- `Core.RunnerCore.spillReduction`
+- `Core.RunnerCore.reducibleBytes`
+- `Core.SessionStore.executeDiscard`
+- `Core.SessionStore.releaseFuel`
+- `Core.SessionStore.releasePayloads`
+- `Core.SessionStore.sweepStep`
+- `Core.SessionStore.isReferenced`
+- `Core.SessionStore.eraseFamily`
+- `Core.SessionStore.deleteFamily`
+- `Core.SessionStore.admitsGitRecovery`
+- `Core.SessionStore.decideGitRecovery`
+- `Core.SessionStore.admitsDirectRoute`
+- `Core.SpecialistStore.mutateTask`
+- `Core.SpecialistStore.ownerActiveCount`
+- `Core.SpecialistStore.assignTask`
+- `Core.SpecialistStore.advanceLaunchPhase`
+- `Core.SpecialistStore.canRelaunch`
+- `Core.SpecialistStore.selectHeadOfLine`
+- `Core.SpecialistStore.completeDelivery`
+- `Core.SpecialistStore.fenceStaleDelivering`
+- `Core.SpecialistStore.canAutoRetry`
+- `Core.SpecialistStore.takeoverLease`
+- `Core.SpecialistStore.renewLease`
+- `Core.SpecialistStore.releaseLease`
+- `Core.SpecialistStore.clampBackoff`
+- `Runtime.DirTxnAtomicity.applyRecovery`
+- `Runtime.PkgRegistryResolve.peel`
+- `Runtime.PkgRegistryResolve.validShape`
+- `Runtime.RetentionPolicy.canAcquireSessionLock`
+- `Runtime.RetentionPolicy.canWriteMessageRow`
+- `Runtime.RetentionPolicy.canResumeCleanup`
+- `Runtime.RetentionPolicy.checkFamilyAdmission`
+- `Runtime.RetentionPolicy.rowSessionRefs`
+- `Runtime.RetentionPolicy.canWriteSessionRow`
+- `Runtime.RetentionPolicy.planTombstoneResume`
+- `Services.ServerAuthSandbox.checkRequestGate`
+- `Services.ServerAuthSandbox.dispatchBearer`
+- `Services.ServerAuthSandbox.appleCliVerified`
+- `Services.ServerAuthSandbox.appleLaunchAllowed`
+- `Services.ServerAuthSandbox.dispatchContainer`
+- `Services.ServerAuthSandbox.checkEnvelopeLimit`
+- `Services.ServerAuthSandbox.policyAllowsPluginBinary`
+- `Services.ServerAuthSandbox.mergeSandboxPluginPolicy`
+- `Services.ServerAuthSandbox.sandboxEnforcementValid`
+- `Services.ServerAuthSandbox.sandboxCanExecPluginBinary`
+- `Services.ServerAuthSandbox.beginCeremony`
+- `Services.ServerAuthSandbox.finishCeremony`
+- `Services.ServerAuthSandbox.beginSession`
+- `Services.ServerAuthSandbox.isSessionValid`
+- `Services.ServerAuthSandbox.appleNetworkFlag`
+- `Services.ServerAuthSandbox.settleApple`
+- `Services.ServerAuthSandbox.selectBackend`
+- `Services.ServerAuthSandbox.seccompAllowSyscall`
+- `Services.ServerAuthSandbox.appleMountsAdmitted`
+- `Services.ServerAuthSandbox.safeComponent`
+- `Services.ServerAuthSandbox.overlaps`
+- `Services.ServingAdmission.close`
+- `Services.ServingAdmission.confirm`
+- `Services.ContainerSelection.selectAppleArtifacts`
+- `Services.ContainerSelection.mayReleaseAppleCustody`
+- `Services.ContainerSelection.provesPodmanRoot`
+- `Services.ContainerSelection.mayRemoveReopenedPodman`
+- `Services.ContainerSelection.mayRemoveColdPodman`
+- `Services.ContainerSelection.admitsApple`
+- `Services.ContainerSelection.confirmsBrokerShutdown`
+- `Services.ContainerSelection.mayUnregisterApple`
+- `Services.ContainerSelection.mayAdoptLostPodmanCreate`
+- `Services.ContainerSelection.mayRetireOrphanStage`
+- `Services.ContainerSelection.provesReopenedPodmanAbsence`
+- `Services.MediaToolContainer.admitTool`
+- `Services.MediaToolContainer.cacheAdmission`
+- `Services.MediaToolContainer.cacheLookup`
+- `Services.PluginSystem.matchesCatalogFilter`
+- `Services.PluginSystem.searchCatalog`
+- `Services.PluginSystem.launchPluginCommand`
+- `Services.PluginSystem.launchEventStream`
+- `Services.PluginSystem.canRunUnconfined`
+- `Services.PluginSystem.planPluginExec`
+- `Services.PluginSystem.downloadCatalogPackage`
+- `Services.PluginSystem.enabledBindings`
+- `Services.PluginSystem.validateManifest`
+- `Services.PluginSystem.effectiveExecConfig`
+- `Services.PluginSystem.launchPlugin`
+- `Services.PluginSystem.overlapsReservedOwnerPath`
+- `Services.PluginSystem.canonicalPath`
+- `Services.PluginSystem.pathContains`
+- `Services.PluginSystem.selectPublishPlan`
+- `Services.PublicWebPolicy.consumeContinuation`
+- `Services.PublicWebPolicy.stepRedirect`
+- `Services.PublicWebPolicy.allowBrowserEgress`
+- `Services.TaskKnowledgeModel.reachable`
+- `Services.TaskKnowledgeModel.authorizedCorpus`
+- `Services.TaskKnowledgeModel.commitAndAdvanceWatermark`
 
 ---
 
@@ -249,3 +387,9 @@ The following concerns are tested empirically via `cargo nextest` unit, integrat
 - [architecture.md](architecture.md) — Crate boundaries and module ownership
 - [decisions.md](decisions.md) — Binding owner decisions `D15`, `D17`, `D18`, `D19`, `D20`, `D21`
 - [dependencies.md](dependencies.md) — Lean 4.36.0 and Rust verification toolchain
+
+Coverage is invoked with `bash formal/scripts/coverage.sh Common` or `bash formal/scripts/coverage.sh all`; the latter writes `formal/.lake/oracle-coverage-inventory.tsv` in sorted order. A nonzero status means coverage is incomplete.
+
+### Recursive oracle registrations
+
+Recursive registrations carry `-- oracle-recursion: <kind>; bound; proof` and a named theorem. The shared `Oracle.Fuel` kernel supplies saturation and clamp lemmas. Bounds include watchdog traces at 65,536, Cron window and search fuel at 1,048,576, and recursive value nesting at 4,096. Full-horizon Cron relies on proofs and small-window oracle cases. Coverage reached 818/818; `formal:verify` is green.

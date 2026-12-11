@@ -1,0 +1,44 @@
+id = "feat-acp-opencode-cancel"
+products = ["noko"]
+netguard = "proxy"
+fixture = "features/acp/fixtures/opencode"
+mocks = []
+normalize = []
+
+[agent_script]
+text = "Synthetic ACP response"
+model = "opencode"
+request_permission = false
+wait_for_cancel = true
+
+[env]
+NOKO_PARITY_MODE = "1"
+NOKO_OPENCODE_ACP_CONFINED_LAUNCHER = "${agent:opencode}"
+NOKO_OPENCODE_ACP_WORKING_DIR = "${case_tmp}"
+PARITY_AGENT_READY_FILE = "${case_tmp}/project/agent-ready"
+
+[[steps]]
+kind = "cli-start"
+handle = "workflow"
+args = ["workflow", "run", "synthetic-agent", "--workflow-definition-dir", "${fixture}/${product}", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+
+[[steps]]
+kind = "cli-signal"
+handle = "workflow"
+signal = "TERM"
+ready_file = "agent-ready"
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli-wait"
+handle = "workflow"
+timeout_ms = 10000
+
+[expected_noko]
+exit_class = "failure"
+error_class = ""
+stdout_contract = 'contains:"status":"cancelled"'
+
+[[compare]]
+projection = "/steps/2"
+rule = "upstream-absent"

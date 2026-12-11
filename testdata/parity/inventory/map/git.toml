@@ -1,0 +1,7 @@
+[[mapping]]
+id = "addon:riela/git-publish-branch"
+scenarios = ["plug-addon-riela-git-publish-branch-4f227216"]
+
+[[mapping]]
+id = "addon:riela/git-push"
+scenarios = ["plug-addon-riela-git-push-e1dce569"]

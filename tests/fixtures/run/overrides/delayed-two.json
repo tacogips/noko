@@ -1,0 +1,1 @@
+{"mode":"strict","nodes":{"one":[{"output":{"value":1}}],"two":[{"delayMs":1500,"output":{"value":2}}]}}

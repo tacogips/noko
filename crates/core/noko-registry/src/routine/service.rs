@@ -19,6 +19,10 @@ pub trait RoutineStore {
     fn routine_store_root(&self) -> &str;
     fn load(&self, id: &str) -> Result<Option<RoutineRecord>, String>;
     fn list(&self, filter: &RoutineFilter) -> Result<Vec<RoutineRecord>, String>;
+    /// Immutable identity that created this routine, if available.
+    fn owner(&self, _id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     /// Atomically replace the exact expected record (or absence); conflict must not mutate it.
     fn compare_write(
         &mut self,
@@ -68,6 +72,36 @@ pub trait Activator {
     /// Validate a routine's eventual deactivation target before creating it.
     fn validate_deactivation_target(&self, _workflow: &str) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Authorize a host-authenticated principal against the durable routine owner.
+    fn authorize_owned_deactivation(
+        &self,
+        _workflow: &str,
+        _principal: &str,
+        _owner: Option<&str>,
+    ) -> Result<(), String> {
+        Err("routine deactivation requires owner authority".into())
+    }
+
+    /// Deactivate using the same authenticated owner evidence.
+    fn deactivate_owned(
+        &self,
+        _workflow: &str,
+        _principal: &str,
+        _owner: Option<&str>,
+    ) -> Result<(), String> {
+        Err("routine deactivation requires owner authority".into())
+    }
+
+    /// Supply the locked routine owner to a request-scoped activator.
+    fn authorize_routine(&self, workflow: &str, _owner: Option<&str>) -> Result<(), String> {
+        self.authorize_deactivation(workflow)
+    }
+
+    /// Deactivate after routine authorization.
+    fn deactivate_routine(&self, workflow: &str, _owner: Option<&str>) -> Result<(), String> {
+        self.deactivate(workflow)
     }
 
     /// Authorize deactivation before completing a routine.
@@ -229,11 +263,12 @@ impl<'a> RoutineService<'a> {
     ) -> Result<RoutineMutationResult, RoutineServiceError> {
         let lock = self.lock()?;
         let mut record = self.get(id)?;
+        let owner = self.store.owner(id).map_err(RoutineServiceError)?;
         if record.deactivate_workflow_on_completion
             && let Some(activator) = self.activator
         {
             activator
-                .authorize_deactivation(&record.workflow)
+                .authorize_routine(&record.workflow, owner.as_deref())
                 .map_err(RoutineServiceError)?;
         }
         let expected = record.clone();
@@ -255,14 +290,16 @@ impl<'a> RoutineService<'a> {
         drop(lock);
         if result.routine.deactivate_workflow_on_completion {
             match self.activator {
-                Some(activator) => match activator.deactivate(&result.routine.workflow) {
-                    Ok(()) => result
-                        .diagnostics
-                        .push(format!("workflow={} deactivated", result.routine.workflow)),
-                    Err(error) => result
-                        .diagnostics
-                        .push(format!("workflow-deactivation-failed={error}")),
-                },
+                Some(activator) => {
+                    match activator.deactivate_routine(&result.routine.workflow, owner.as_deref()) {
+                        Ok(()) => result
+                            .diagnostics
+                            .push(format!("workflow={} deactivated", result.routine.workflow)),
+                        Err(error) => result
+                            .diagnostics
+                            .push(format!("workflow-deactivation-failed={error}")),
+                    }
+                }
                 None => result
                     .diagnostics
                     .push("workflow-deactivation-failed=no activator configured".into()),

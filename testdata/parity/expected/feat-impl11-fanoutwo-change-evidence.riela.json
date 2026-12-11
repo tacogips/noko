@@ -1,0 +1,832 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-impl11-fanoutwo-change-evidence",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"exitCode\":0,\"nodeExecutions\":2,\"recovery\":{\"attemptNumber\":1,\"childSessionIds\":[],\"entryMode\":\"run\",\"inputReusePolicy\":\"fresh-input\",\"preservedFailureEvidenceRefs\":[],\"reason\":\"initial run\"},\"rootOutput\":{\"result\":\"join\"},\"session\":{\"createdAt\":\"2026-12-10T05:23:40Z\",\"currentStepId\":\"join\",\"definitionSource\":{\"digest\":\"f0c17caa5827ddf47a95c58595b00e61b641a5544367858cddaff819cb8531f4\",\"kind\":\"file\",\"sourcePath\":\"${fixture}\\/riela\\/fanoutwo\",\"sourceScope\":\"direct\",\"workflowName\":\"fanoutwo\"},\"effectiveStepBudget\":6,\"entryStepId\":\"source\",\"executions\":[{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:23:40Z\",\"isRootOutput\":false,\"payload\":{\"items\":[{\"paths\":[\"alpha\"]},{\"paths\":[\"beta\"]}]},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"scenario-mock\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"codex-agent\",\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:23:40Z\",\"executionId\":\"source-attempt-1-exec-1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"f5fb7af362c9cb5dff13b3b7017e5e6bfbd6d2b87bd15cfe2f27982dd5af1c6a\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"2bdbc039566305ebd9d53654031129ea21d57705042894ea27d70b101f6df3f3\"},\"arguments\":{},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"source\",\"workflowExecutionId\":\"fanoutwo-session-1\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"source\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"source\",\"workflowExecutionId\":\"fanoutwo-session-1\"}},\"workflowDescription\":\"Synthetic fanout ownership parity.\",\"workflowId\":\"fanoutwo\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"source\\\",\\\"workflowExecutionId\\\":\\\"fanoutwo-session-1\\\"}}\"},\"nodeId\":\"source\",\"status\":\"completed\",\"stepId\":\"source\",\"updatedAt\":\"2026-12-10T05:23:40Z\"},{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:23:40Z\",\"isRootOutput\":true,\"payload\":{\"result\":\"join\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"scenario-mock\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"codex-agent\",\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:23:40Z\",\"executionId\":\"join-attempt-1-exec-4\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"cb01038b90344f34e1e12ed62a3cf485603f71918fe9faa6100e120750547c51\",\"variablesDigest\":\"426b629e21acb78c84df6786c7f99bf3063ae572aace0afed0f1e690c3a5b07a\",\"workflowDigest\":\"061b15c8338cbb504b3d294bf545a5f994b354fcdd14252840e80f75e2b751c3\"},\"arguments\":{\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878\",\"status\":\"completed\"}],\"changeEvidence\":{\"artifactPaths\":[\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/670A132B-3C66-4305-9321-A466C52F4A1A.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/0D664B6E-3906-4417-8558-49F7F9418C2C.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/F07FA102-D7ED-4323-A605-2020876A42A3.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/EF228596-5A1D-4A82-964B-C219466D9BF0.json\"],\"captureFailures\":[],\"complete\":true,\"hasDrift\":false,\"inlineObservationCount\":0,\"limits\":{\"artifactRoots\":64,\"artifactScanEntries\":200000,\"observationInline\":200,\"sourceEntries\":512,\"sourceFileBytes\":8000000,\"sourcePaths\":512,\"sourceTotalBytes\":64000000},\"observationBoundary\":\"workflow-node\",\"observationCount\":0,\"observationCountsByBranch\":{},\"observationOccurrenceCount\":0,\"observations\":[],\"observationsPath\":\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/observations.json\",\"observationsTruncated\":false,\"reduceFailures\":[],\"requiresSemanticReview\":true},\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"branch\"}},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[\"comm-000001\"],\"latest\":{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"source\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878\",\"status\":\"completed\"}],\"changeEvidence\":{\"artifactPaths\":[\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/670A132B-3C66-4305-9321-A466C52F4A1A.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/0D664B6E-3906-4417-8558-49F7F9418C2C.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/F07FA102-D7ED-4323-A605-2020876A42A3.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/EF228596-5A1D-4A82-964B-C219466D9BF0.json\"],\"captureFailures\":[],\"complete\":true,\"hasDrift\":false,\"inlineObservationCount\":0,\"limits\":{\"artifactRoots\":64,\"artifactScanEntries\":200000,\"observationInline\":200,\"sourceEntries\":512,\"sourceFileBytes\":8000000,\"sourcePaths\":512,\"sourceTotalBytes\":64000000},\"observationBoundary\":\"workflow-node\",\"observationCount\":0,\"observationCountsByBranch\":{},\"observationOccurrenceCount\":0,\"observations\":[],\"observationsPath\":\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/observations.json\",\"observationsTruncated\":false,\"reduceFailures\":[],\"requiresSemanticReview\":true},\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"branch\"}},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"toStepId\":\"join\",\"workflowExecutionId\":\"fanoutwo-session-1\"},\"messages\":[{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"source\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878\",\"status\":\"completed\"}],\"changeEvidence\":{\"artifactPaths\":[\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/670A132B-3C66-4305-9321-A466C52F4A1A.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/0D664B6E-3906-4417-8558-49F7F9418C2C.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/F07FA102-D7ED-4323-A605-2020876A42A3.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/EF228596-5A1D-4A82-964B-C219466D9BF0.json\"],\"captureFailures\":[],\"complete\":true,\"hasDrift\":false,\"inlineObservationCount\":0,\"limits\":{\"artifactRoots\":64,\"artifactScanEntries\":200000,\"observationInline\":200,\"sourceEntries\":512,\"sourceFileBytes\":8000000,\"sourcePaths\":512,\"sourceTotalBytes\":64000000},\"observationBoundary\":\"workflow-node\",\"observationCount\":0,\"observationCountsByBranch\":{},\"observationOccurrenceCount\":0,\"observations\":[],\"observationsPath\":\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/observations.json\",\"observationsTruncated\":false,\"reduceFailures\":[],\"requiresSemanticReview\":true},\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"branch\"}},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"toStepId\":\"join\",\"workflowExecutionId\":\"fanoutwo-session-1\"}],\"sourceStepIds\":[\"source\"],\"stepId\":\"join\",\"workflowExecutionId\":\"fanoutwo-session-1\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878\",\"status\":\"completed\"}],\"changeEvidence\":{\"artifactPaths\":[\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/670A132B-3C66-4305-9321-A466C52F4A1A.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/0D664B6E-3906-4417-8558-49F7F9418C2C.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/F07FA102-D7ED-4323-A605-2020876A42A3.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/EF228596-5A1D-4A82-964B-C219466D9BF0.json\"],\"captureFailures\":[],\"complete\":true,\"hasDrift\":false,\"inlineObservationCount\":0,\"limits\":{\"artifactRoots\":64,\"artifactScanEntries\":200000,\"observationInline\":200,\"sourceEntries\":512,\"sourceFileBytes\":8000000,\"sourcePaths\":512,\"sourceTotalBytes\":64000000},\"observationBoundary\":\"workflow-node\",\"observationCount\":0,\"observationCountsByBranch\":{},\"observationOccurrenceCount\":0,\"observations\":[],\"observationsPath\":\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/observations.json\",\"observationsTruncated\":false,\"reduceFailures\":[],\"requiresSemanticReview\":true},\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"branch\"},\"memoryCommandHelp\":\"\",\"nodeId\":\"join\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[\"comm-000001\"],\"latest\":{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"source\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878\",\"status\":\"completed\"}],\"changeEvidence\":{\"artifactPaths\":[\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/670A132B-3C66-4305-9321-A466C52F4A1A.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/0D664B6E-3906-4417-8558-49F7F9418C2C.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/F07FA102-D7ED-4323-A605-2020876A42A3.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/EF228596-5A1D-4A82-964B-C219466D9BF0.json\"],\"captureFailures\":[],\"complete\":true,\"hasDrift\":false,\"inlineObservationCount\":0,\"limits\":{\"artifactRoots\":64,\"artifactScanEntries\":200000,\"observationInline\":200,\"sourceEntries\":512,\"sourceFileBytes\":8000000,\"sourcePaths\":512,\"sourceTotalBytes\":64000000},\"observationBoundary\":\"workflow-node\",\"observationCount\":0,\"observationCountsByBranch\":{},\"observationOccurrenceCount\":0,\"observations\":[],\"observationsPath\":\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/observations.json\",\"observationsTruncated\":false,\"reduceFailures\":[],\"requiresSemanticReview\":true},\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"branch\"}},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"toStepId\":\"join\",\"workflowExecutionId\":\"fanoutwo-session-1\"},\"messages\":[{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"source\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878\",\"status\":\"completed\"}],\"changeEvidence\":{\"artifactPaths\":[\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/670A132B-3C66-4305-9321-A466C52F4A1A.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/0D664B6E-3906-4417-8558-49F7F9418C2C.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/F07FA102-D7ED-4323-A605-2020876A42A3.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/EF228596-5A1D-4A82-964B-C219466D9BF0.json\"],\"captureFailures\":[],\"complete\":true,\"hasDrift\":false,\"inlineObservationCount\":0,\"limits\":{\"artifactRoots\":64,\"artifactScanEntries\":200000,\"observationInline\":200,\"sourceEntries\":512,\"sourceFileBytes\":8000000,\"sourcePaths\":512,\"sourceTotalBytes\":64000000},\"observationBoundary\":\"workflow-node\",\"observationCount\":0,\"observationCountsByBranch\":{},\"observationOccurrenceCount\":0,\"observations\":[],\"observationsPath\":\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/observations.json\",\"observationsTruncated\":false,\"reduceFailures\":[],\"requiresSemanticReview\":true},\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"branch\"}},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"toStepId\":\"join\",\"workflowExecutionId\":\"fanoutwo-session-1\"}],\"sourceStepIds\":[\"source\"],\"stepId\":\"join\",\"workflowExecutionId\":\"fanoutwo-session-1\"},\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878\",\"status\":\"completed\"}],\"changeEvidence\":{\"artifactPaths\":[\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/670A132B-3C66-4305-9321-A466C52F4A1A.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/0D664B6E-3906-4417-8558-49F7F9418C2C.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/F07FA102-D7ED-4323-A605-2020876A42A3.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json\",\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/EF228596-5A1D-4A82-964B-C219466D9BF0.json\"],\"captureFailures\":[],\"complete\":true,\"hasDrift\":false,\"inlineObservationCount\":0,\"limits\":{\"artifactRoots\":64,\"artifactScanEntries\":200000,\"observationInline\":200,\"sourceEntries\":512,\"sourceFileBytes\":8000000,\"sourcePaths\":512,\"sourceTotalBytes\":64000000},\"observationBoundary\":\"workflow-node\",\"observationCount\":0,\"observationCountsByBranch\":{},\"observationOccurrenceCount\":0,\"observations\":[],\"observationsPath\":\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/observations.json\",\"observationsTruncated\":false,\"reduceFailures\":[],\"requiresSemanticReview\":true},\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"branch\"}},\"workflowDescription\":\"Synthetic fanout ownership parity.\",\"workflowId\":\"fanoutwo\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[\\\"comm-000001\\\"],\\\"latest\\\":{\\\"communicationId\\\":\\\"comm-000001\\\",\\\"createdOrder\\\":1,\\\"deliveryKind\\\":\\\"direct\\\",\\\"fromStepId\\\":\\\"source\\\",\\\"lifecycleStatus\\\":\\\"delivered\\\",\\\"payload\\\":{\\\"$rielaSameAs\\\":\\\"\\/_rielaInput\\/messages\\/0\\/payload\\\"},\\\"routingScope\\\":\\\"workflow\\\",\\\"sourceStepExecutionId\\\":\\\"source-attempt-1-exec-1\\\",\\\"toStepId\\\":\\\"join\\\",\\\"workflowExecutionId\\\":\\\"fanoutwo-session-1\\\"},\\\"messages\\\":[{\\\"communicationId\\\":\\\"comm-000001\\\",\\\"createdOrder\\\":1,\\\"deliveryKind\\\":\\\"direct\\\",\\\"fromStepId\\\":\\\"source\\\",\\\"lifecycleStatus\\\":\\\"delivered\\\",\\\"payload\\\":{\\\"$rielaElidedKeys\\\":[\\\"fanoutJoin\\\"]},\\\"routingScope\\\":\\\"workflow\\\",\\\"sourceStepExecutionId\\\":\\\"source-attempt-1-exec-1\\\",\\\"toStepId\\\":\\\"join\\\",\\\"workflowExecutionId\\\":\\\"fanoutwo-session-1\\\"}],\\\"sourceStepIds\\\":[\\\"source\\\"],\\\"stepId\\\":\\\"join\\\",\\\"workflowExecutionId\\\":\\\"fanoutwo-session-1\\\"},\\\"fanoutJoin\\\":{\\\"allBranchesCompleted\\\":true,\\\"branches\\\":[{\\\"branchId\\\":\\\"0\\\",\\\"index\\\":0,\\\"item\\\":{\\\"paths\\\":[\\\"alpha\\\"]},\\\"output\\\":{\\\"result\\\":\\\"branch\\\"},\\\"sessionId\\\":\\\"nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264\\\",\\\"status\\\":\\\"completed\\\"},{\\\"branchId\\\":\\\"1\\\",\\\"index\\\":1,\\\"item\\\":{\\\"paths\\\":[\\\"beta\\\"]},\\\"output\\\":{\\\"result\\\":\\\"branch\\\"},\\\"sessionId\\\":\\\"nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878\\\",\\\"status\\\":\\\"completed\\\"}],\\\"changeEvidence\\\":{\\\"artifactPaths\\\":[\\\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/670A132B-3C66-4305-9321-A466C52F4A1A.json\\\",\\\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/0D664B6E-3906-4417-8558-49F7F9418C2C.json\\\",\\\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json\\\",\\\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/F07FA102-D7ED-4323-A605-2020876A42A3.json\\\",\\\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json\\\",\\\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/EF228596-5A1D-4A82-964B-C219466D9BF0.json\\\"],\\\"captureFailures\\\":[],\\\"complete\\\":true,\\\"hasDrift\\\":false,\\\"inlineObservationCount\\\":0,\\\"limits\\\":{\\\"artifactRoots\\\":64,\\\"artifactScanEntries\\\":200000,\\\"observationInline\\\":200,\\\"sourceEntries\\\":512,\\\"sourceFileBytes\\\":8000000,\\\"sourcePaths\\\":512,\\\"sourceTotalBytes\\\":64000000},\\\"observationBoundary\\\":\\\"workflow-node\\\",\\\"observationCount\\\":0,\\\"observationCountsByBranch\\\":{},\\\"observationOccurrenceCount\\\":0,\\\"observations\\\":[],\\\"observationsPath\\\":\\\"${fixture}\\/tmp\\/riela-fanout\\/D9E80302-B900-40F6-8298-FCE2BE49B260\\/observations.json\\\",\\\"observationsTruncated\\\":false,\\\"reduceFailures\\\":[],\\\"requiresSemanticReview\\\":true},\\\"completedBranchIds\\\":[],\\\"dispatchedBranchIds\\\":[\\\"0\\\",\\\"1\\\"],\\\"failurePolicy\\\":\\\"fail-fast\\\",\\\"fanoutGroupRunId\\\":\\\"wave:source-attempt-1-exec-1\\\",\\\"groupId\\\":\\\"wave\\\",\\\"joinStepId\\\":\\\"join\\\",\\\"pendingBranchIds\\\":[],\\\"resultOrder\\\":\\\"input\\\",\\\"sourceStepExecutionId\\\":\\\"source-attempt-1-exec-1\\\",\\\"sourceStepId\\\":\\\"source\\\",\\\"targetStepId\\\":\\\"branch\\\"}}\"},\"nodeId\":\"join\",\"status\":\"completed\",\"stepId\":\"join\",\"updatedAt\":\"2026-12-10T05:23:40Z\"}],\"instanceConfiguration\":{},\"instanceIdentity\":\"default\",\"instanceKind\":\"default\",\"reviewFindings\":[],\"rootSessionId\":\"fanoutwo-session-1\",\"sessionId\":\"fanoutwo-session-1\",\"status\":\"completed\",\"updatedAt\":\"2026-12-10T05:23:40Z\",\"workflowId\":\"fanoutwo\"},\"status\":\"completed\",\"transitions\":1,\"workflowId\":\"fanoutwo\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "exitCode": 0,
+            "nodeExecutions": 2,
+            "recovery": {
+              "attemptNumber": 1,
+              "childSessionIds": [],
+              "entryMode": "run",
+              "inputReusePolicy": "fresh-input",
+              "preservedFailureEvidenceRefs": [],
+              "reason": "initial run"
+            },
+            "rootOutput": {
+              "result": "join"
+            },
+            "session": {
+              "createdAt": "2026-12-10T05:23:40Z",
+              "currentStepId": "join",
+              "definitionSource": {
+                "digest": "f0c17caa5827ddf47a95c58595b00e61b641a5544367858cddaff819cb8531f4",
+                "kind": "file",
+                "sourcePath": "${fixture}/riela/fanoutwo",
+                "sourceScope": "direct",
+                "workflowName": "fanoutwo"
+              },
+              "effectiveStepBudget": 6,
+              "entryStepId": "source",
+              "executions": [
+                {
+                  "acceptedOutput": {
+                    "acceptedAt": "2026-12-10T05:23:40Z",
+                    "isRootOutput": false,
+                    "payload": {
+                      "items": [
+                        {
+                          "paths": [
+                            "alpha"
+                          ]
+                        },
+                        {
+                          "paths": [
+                            "beta"
+                          ]
+                        }
+                      ]
+                    },
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "adapterOutput": {
+                    "completionPassed": true,
+                    "model": "synthetic",
+                    "provider": "scenario-mock",
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "attempt": 1,
+                  "backend": "codex-agent",
+                  "backendWorkingDirectory": "${fixture}",
+                  "createdAt": "2026-12-10T05:23:40Z",
+                  "executionId": "source-attempt-1-exec-1",
+                  "inputSnapshot": {
+                    "_rielaHistoryContract": {
+                      "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                      "payloadDigest": "f5fb7af362c9cb5dff13b3b7017e5e6bfbd6d2b87bd15cfe2f27982dd5af1c6a",
+                      "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                      "workflowDigest": "2bdbc039566305ebd9d53654031129ea21d57705042894ea27d70b101f6df3f3"
+                    },
+                    "arguments": {},
+                    "freshPromptText": "Return the synthetic result.",
+                    "mergedVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "source",
+                        "workflowExecutionId": "fanoutwo-session-1"
+                      },
+                      "availableMemories": {
+                        "node": [],
+                        "workflow": []
+                      },
+                      "memoryCommandHelp": "",
+                      "nodeId": "source",
+                      "nodeKind": "worker",
+                      "runtimeVariables": {
+                        "_rielaInput": {
+                          "communicationIds": [],
+                          "messages": [],
+                          "sourceStepIds": [],
+                          "stepId": "source",
+                          "workflowExecutionId": "fanoutwo-session-1"
+                        }
+                      },
+                      "workflowDescription": "Synthetic fanout ownership parity.",
+                      "workflowId": "fanoutwo"
+                    },
+                    "promptText": "Return the synthetic result.",
+                    "resumedPromptText": "Return the synthetic result.",
+                    "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"source\",\"workflowExecutionId\":\"fanoutwo-session-1\"}}"
+                  },
+                  "nodeId": "source",
+                  "status": "completed",
+                  "stepId": "source",
+                  "updatedAt": "2026-12-10T05:23:40Z"
+                },
+                {
+                  "acceptedOutput": {
+                    "acceptedAt": "2026-12-10T05:23:40Z",
+                    "isRootOutput": true,
+                    "payload": {
+                      "result": "join"
+                    },
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "adapterOutput": {
+                    "completionPassed": true,
+                    "model": "synthetic",
+                    "provider": "scenario-mock",
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "attempt": 1,
+                  "backend": "codex-agent",
+                  "backendWorkingDirectory": "${fixture}",
+                  "createdAt": "2026-12-10T05:23:40Z",
+                  "executionId": "join-attempt-1-exec-4",
+                  "inputSnapshot": {
+                    "_rielaHistoryContract": {
+                      "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                      "payloadDigest": "cb01038b90344f34e1e12ed62a3cf485603f71918fe9faa6100e120750547c51",
+                      "variablesDigest": "426b629e21acb78c84df6786c7f99bf3063ae572aace0afed0f1e690c3a5b07a",
+                      "workflowDigest": "061b15c8338cbb504b3d294bf545a5f994b354fcdd14252840e80f75e2b751c3"
+                    },
+                    "arguments": {
+                      "fanoutJoin": {
+                        "allBranchesCompleted": true,
+                        "branches": [
+                          {
+                            "branchId": "0",
+                            "index": 0,
+                            "item": {
+                              "paths": [
+                                "alpha"
+                              ]
+                            },
+                            "output": {
+                              "result": "branch"
+                            },
+                            "sessionId": "nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264",
+                            "status": "completed"
+                          },
+                          {
+                            "branchId": "1",
+                            "index": 1,
+                            "item": {
+                              "paths": [
+                                "beta"
+                              ]
+                            },
+                            "output": {
+                              "result": "branch"
+                            },
+                            "sessionId": "nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878",
+                            "status": "completed"
+                          }
+                        ],
+                        "changeEvidence": {
+                          "artifactPaths": [
+                            "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/670A132B-3C66-4305-9321-A466C52F4A1A.json",
+                            "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/0D664B6E-3906-4417-8558-49F7F9418C2C.json",
+                            "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json",
+                            "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/F07FA102-D7ED-4323-A605-2020876A42A3.json",
+                            "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json",
+                            "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/EF228596-5A1D-4A82-964B-C219466D9BF0.json"
+                          ],
+                          "captureFailures": [],
+                          "complete": true,
+                          "hasDrift": false,
+                          "inlineObservationCount": 0,
+                          "limits": {
+                            "artifactRoots": 64,
+                            "artifactScanEntries": 200000,
+                            "observationInline": 200,
+                            "sourceEntries": 512,
+                            "sourceFileBytes": 8000000,
+                            "sourcePaths": 512,
+                            "sourceTotalBytes": 64000000
+                          },
+                          "observationBoundary": "workflow-node",
+                          "observationCount": 0,
+                          "observationCountsByBranch": {},
+                          "observationOccurrenceCount": 0,
+                          "observations": [],
+                          "observationsPath": "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/observations.json",
+                          "observationsTruncated": false,
+                          "reduceFailures": [],
+                          "requiresSemanticReview": true
+                        },
+                        "completedBranchIds": [],
+                        "dispatchedBranchIds": [
+                          "0",
+                          "1"
+                        ],
+                        "failurePolicy": "fail-fast",
+                        "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                        "groupId": "wave",
+                        "joinStepId": "join",
+                        "pendingBranchIds": [],
+                        "resultOrder": "input",
+                        "sourceStepExecutionId": "source-attempt-1-exec-1",
+                        "sourceStepId": "source",
+                        "targetStepId": "branch"
+                      }
+                    },
+                    "freshPromptText": "Return the synthetic result.",
+                    "mergedVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [
+                          "comm-000001"
+                        ],
+                        "latest": {
+                          "communicationId": "comm-000001",
+                          "createdOrder": 1,
+                          "deliveryKind": "direct",
+                          "fromStepId": "source",
+                          "lifecycleStatus": "delivered",
+                          "payload": {
+                            "fanoutJoin": {
+                              "allBranchesCompleted": true,
+                              "branches": [
+                                {
+                                  "branchId": "0",
+                                  "index": 0,
+                                  "item": {
+                                    "paths": [
+                                      "alpha"
+                                    ]
+                                  },
+                                  "output": {
+                                    "result": "branch"
+                                  },
+                                  "sessionId": "nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264",
+                                  "status": "completed"
+                                },
+                                {
+                                  "branchId": "1",
+                                  "index": 1,
+                                  "item": {
+                                    "paths": [
+                                      "beta"
+                                    ]
+                                  },
+                                  "output": {
+                                    "result": "branch"
+                                  },
+                                  "sessionId": "nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878",
+                                  "status": "completed"
+                                }
+                              ],
+                              "changeEvidence": {
+                                "artifactPaths": [
+                                  "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/670A132B-3C66-4305-9321-A466C52F4A1A.json",
+                                  "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/0D664B6E-3906-4417-8558-49F7F9418C2C.json",
+                                  "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json",
+                                  "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/F07FA102-D7ED-4323-A605-2020876A42A3.json",
+                                  "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json",
+                                  "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/EF228596-5A1D-4A82-964B-C219466D9BF0.json"
+                                ],
+                                "captureFailures": [],
+                                "complete": true,
+                                "hasDrift": false,
+                                "inlineObservationCount": 0,
+                                "limits": {
+                                  "artifactRoots": 64,
+                                  "artifactScanEntries": 200000,
+                                  "observationInline": 200,
+                                  "sourceEntries": 512,
+                                  "sourceFileBytes": 8000000,
+                                  "sourcePaths": 512,
+                                  "sourceTotalBytes": 64000000
+                                },
+                                "observationBoundary": "workflow-node",
+                                "observationCount": 0,
+                                "observationCountsByBranch": {},
+                                "observationOccurrenceCount": 0,
+                                "observations": [],
+                                "observationsPath": "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/observations.json",
+                                "observationsTruncated": false,
+                                "reduceFailures": [],
+                                "requiresSemanticReview": true
+                              },
+                              "completedBranchIds": [],
+                              "dispatchedBranchIds": [
+                                "0",
+                                "1"
+                              ],
+                              "failurePolicy": "fail-fast",
+                              "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                              "groupId": "wave",
+                              "joinStepId": "join",
+                              "pendingBranchIds": [],
+                              "resultOrder": "input",
+                              "sourceStepExecutionId": "source-attempt-1-exec-1",
+                              "sourceStepId": "source",
+                              "targetStepId": "branch"
+                            }
+                          },
+                          "routingScope": "workflow",
+                          "sourceStepExecutionId": "source-attempt-1-exec-1",
+                          "toStepId": "join",
+                          "workflowExecutionId": "fanoutwo-session-1"
+                        },
+                        "messages": [
+                          {
+                            "communicationId": "comm-000001",
+                            "createdOrder": 1,
+                            "deliveryKind": "direct",
+                            "fromStepId": "source",
+                            "lifecycleStatus": "delivered",
+                            "payload": {
+                              "fanoutJoin": {
+                                "allBranchesCompleted": true,
+                                "branches": [
+                                  {
+                                    "branchId": "0",
+                                    "index": 0,
+                                    "item": {
+                                      "paths": [
+                                        "alpha"
+                                      ]
+                                    },
+                                    "output": {
+                                      "result": "branch"
+                                    },
+                                    "sessionId": "nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264",
+                                    "status": "completed"
+                                  },
+                                  {
+                                    "branchId": "1",
+                                    "index": 1,
+                                    "item": {
+                                      "paths": [
+                                        "beta"
+                                      ]
+                                    },
+                                    "output": {
+                                      "result": "branch"
+                                    },
+                                    "sessionId": "nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878",
+                                    "status": "completed"
+                                  }
+                                ],
+                                "changeEvidence": {
+                                  "artifactPaths": [
+                                    "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/670A132B-3C66-4305-9321-A466C52F4A1A.json",
+                                    "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/0D664B6E-3906-4417-8558-49F7F9418C2C.json",
+                                    "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json",
+                                    "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/F07FA102-D7ED-4323-A605-2020876A42A3.json",
+                                    "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json",
+                                    "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/EF228596-5A1D-4A82-964B-C219466D9BF0.json"
+                                  ],
+                                  "captureFailures": [],
+                                  "complete": true,
+                                  "hasDrift": false,
+                                  "inlineObservationCount": 0,
+                                  "limits": {
+                                    "artifactRoots": 64,
+                                    "artifactScanEntries": 200000,
+                                    "observationInline": 200,
+                                    "sourceEntries": 512,
+                                    "sourceFileBytes": 8000000,
+                                    "sourcePaths": 512,
+                                    "sourceTotalBytes": 64000000
+                                  },
+                                  "observationBoundary": "workflow-node",
+                                  "observationCount": 0,
+                                  "observationCountsByBranch": {},
+                                  "observationOccurrenceCount": 0,
+                                  "observations": [],
+                                  "observationsPath": "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/observations.json",
+                                  "observationsTruncated": false,
+                                  "reduceFailures": [],
+                                  "requiresSemanticReview": true
+                                },
+                                "completedBranchIds": [],
+                                "dispatchedBranchIds": [
+                                  "0",
+                                  "1"
+                                ],
+                                "failurePolicy": "fail-fast",
+                                "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                                "groupId": "wave",
+                                "joinStepId": "join",
+                                "pendingBranchIds": [],
+                                "resultOrder": "input",
+                                "sourceStepExecutionId": "source-attempt-1-exec-1",
+                                "sourceStepId": "source",
+                                "targetStepId": "branch"
+                              }
+                            },
+                            "routingScope": "workflow",
+                            "sourceStepExecutionId": "source-attempt-1-exec-1",
+                            "toStepId": "join",
+                            "workflowExecutionId": "fanoutwo-session-1"
+                          }
+                        ],
+                        "sourceStepIds": [
+                          "source"
+                        ],
+                        "stepId": "join",
+                        "workflowExecutionId": "fanoutwo-session-1"
+                      },
+                      "availableMemories": {
+                        "node": [],
+                        "workflow": []
+                      },
+                      "fanoutJoin": {
+                        "allBranchesCompleted": true,
+                        "branches": [
+                          {
+                            "branchId": "0",
+                            "index": 0,
+                            "item": {
+                              "paths": [
+                                "alpha"
+                              ]
+                            },
+                            "output": {
+                              "result": "branch"
+                            },
+                            "sessionId": "nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264",
+                            "status": "completed"
+                          },
+                          {
+                            "branchId": "1",
+                            "index": 1,
+                            "item": {
+                              "paths": [
+                                "beta"
+                              ]
+                            },
+                            "output": {
+                              "result": "branch"
+                            },
+                            "sessionId": "nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878",
+                            "status": "completed"
+                          }
+                        ],
+                        "changeEvidence": {
+                          "artifactPaths": [
+                            "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/670A132B-3C66-4305-9321-A466C52F4A1A.json",
+                            "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/0D664B6E-3906-4417-8558-49F7F9418C2C.json",
+                            "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json",
+                            "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/F07FA102-D7ED-4323-A605-2020876A42A3.json",
+                            "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json",
+                            "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/EF228596-5A1D-4A82-964B-C219466D9BF0.json"
+                          ],
+                          "captureFailures": [],
+                          "complete": true,
+                          "hasDrift": false,
+                          "inlineObservationCount": 0,
+                          "limits": {
+                            "artifactRoots": 64,
+                            "artifactScanEntries": 200000,
+                            "observationInline": 200,
+                            "sourceEntries": 512,
+                            "sourceFileBytes": 8000000,
+                            "sourcePaths": 512,
+                            "sourceTotalBytes": 64000000
+                          },
+                          "observationBoundary": "workflow-node",
+                          "observationCount": 0,
+                          "observationCountsByBranch": {},
+                          "observationOccurrenceCount": 0,
+                          "observations": [],
+                          "observationsPath": "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/observations.json",
+                          "observationsTruncated": false,
+                          "reduceFailures": [],
+                          "requiresSemanticReview": true
+                        },
+                        "completedBranchIds": [],
+                        "dispatchedBranchIds": [
+                          "0",
+                          "1"
+                        ],
+                        "failurePolicy": "fail-fast",
+                        "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                        "groupId": "wave",
+                        "joinStepId": "join",
+                        "pendingBranchIds": [],
+                        "resultOrder": "input",
+                        "sourceStepExecutionId": "source-attempt-1-exec-1",
+                        "sourceStepId": "source",
+                        "targetStepId": "branch"
+                      },
+                      "memoryCommandHelp": "",
+                      "nodeId": "join",
+                      "nodeKind": "worker",
+                      "runtimeVariables": {
+                        "_rielaInput": {
+                          "communicationIds": [
+                            "comm-000001"
+                          ],
+                          "latest": {
+                            "communicationId": "comm-000001",
+                            "createdOrder": 1,
+                            "deliveryKind": "direct",
+                            "fromStepId": "source",
+                            "lifecycleStatus": "delivered",
+                            "payload": {
+                              "fanoutJoin": {
+                                "allBranchesCompleted": true,
+                                "branches": [
+                                  {
+                                    "branchId": "0",
+                                    "index": 0,
+                                    "item": {
+                                      "paths": [
+                                        "alpha"
+                                      ]
+                                    },
+                                    "output": {
+                                      "result": "branch"
+                                    },
+                                    "sessionId": "nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264",
+                                    "status": "completed"
+                                  },
+                                  {
+                                    "branchId": "1",
+                                    "index": 1,
+                                    "item": {
+                                      "paths": [
+                                        "beta"
+                                      ]
+                                    },
+                                    "output": {
+                                      "result": "branch"
+                                    },
+                                    "sessionId": "nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878",
+                                    "status": "completed"
+                                  }
+                                ],
+                                "changeEvidence": {
+                                  "artifactPaths": [
+                                    "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/670A132B-3C66-4305-9321-A466C52F4A1A.json",
+                                    "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/0D664B6E-3906-4417-8558-49F7F9418C2C.json",
+                                    "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json",
+                                    "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/F07FA102-D7ED-4323-A605-2020876A42A3.json",
+                                    "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json",
+                                    "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/EF228596-5A1D-4A82-964B-C219466D9BF0.json"
+                                  ],
+                                  "captureFailures": [],
+                                  "complete": true,
+                                  "hasDrift": false,
+                                  "inlineObservationCount": 0,
+                                  "limits": {
+                                    "artifactRoots": 64,
+                                    "artifactScanEntries": 200000,
+                                    "observationInline": 200,
+                                    "sourceEntries": 512,
+                                    "sourceFileBytes": 8000000,
+                                    "sourcePaths": 512,
+                                    "sourceTotalBytes": 64000000
+                                  },
+                                  "observationBoundary": "workflow-node",
+                                  "observationCount": 0,
+                                  "observationCountsByBranch": {},
+                                  "observationOccurrenceCount": 0,
+                                  "observations": [],
+                                  "observationsPath": "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/observations.json",
+                                  "observationsTruncated": false,
+                                  "reduceFailures": [],
+                                  "requiresSemanticReview": true
+                                },
+                                "completedBranchIds": [],
+                                "dispatchedBranchIds": [
+                                  "0",
+                                  "1"
+                                ],
+                                "failurePolicy": "fail-fast",
+                                "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                                "groupId": "wave",
+                                "joinStepId": "join",
+                                "pendingBranchIds": [],
+                                "resultOrder": "input",
+                                "sourceStepExecutionId": "source-attempt-1-exec-1",
+                                "sourceStepId": "source",
+                                "targetStepId": "branch"
+                              }
+                            },
+                            "routingScope": "workflow",
+                            "sourceStepExecutionId": "source-attempt-1-exec-1",
+                            "toStepId": "join",
+                            "workflowExecutionId": "fanoutwo-session-1"
+                          },
+                          "messages": [
+                            {
+                              "communicationId": "comm-000001",
+                              "createdOrder": 1,
+                              "deliveryKind": "direct",
+                              "fromStepId": "source",
+                              "lifecycleStatus": "delivered",
+                              "payload": {
+                                "fanoutJoin": {
+                                  "allBranchesCompleted": true,
+                                  "branches": [
+                                    {
+                                      "branchId": "0",
+                                      "index": 0,
+                                      "item": {
+                                        "paths": [
+                                          "alpha"
+                                        ]
+                                      },
+                                      "output": {
+                                        "result": "branch"
+                                      },
+                                      "sessionId": "nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264",
+                                      "status": "completed"
+                                    },
+                                    {
+                                      "branchId": "1",
+                                      "index": 1,
+                                      "item": {
+                                        "paths": [
+                                          "beta"
+                                        ]
+                                      },
+                                      "output": {
+                                        "result": "branch"
+                                      },
+                                      "sessionId": "nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878",
+                                      "status": "completed"
+                                    }
+                                  ],
+                                  "changeEvidence": {
+                                    "artifactPaths": [
+                                      "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/670A132B-3C66-4305-9321-A466C52F4A1A.json",
+                                      "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/0D664B6E-3906-4417-8558-49F7F9418C2C.json",
+                                      "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json",
+                                      "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/F07FA102-D7ED-4323-A605-2020876A42A3.json",
+                                      "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json",
+                                      "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/EF228596-5A1D-4A82-964B-C219466D9BF0.json"
+                                    ],
+                                    "captureFailures": [],
+                                    "complete": true,
+                                    "hasDrift": false,
+                                    "inlineObservationCount": 0,
+                                    "limits": {
+                                      "artifactRoots": 64,
+                                      "artifactScanEntries": 200000,
+                                      "observationInline": 200,
+                                      "sourceEntries": 512,
+                                      "sourceFileBytes": 8000000,
+                                      "sourcePaths": 512,
+                                      "sourceTotalBytes": 64000000
+                                    },
+                                    "observationBoundary": "workflow-node",
+                                    "observationCount": 0,
+                                    "observationCountsByBranch": {},
+                                    "observationOccurrenceCount": 0,
+                                    "observations": [],
+                                    "observationsPath": "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/observations.json",
+                                    "observationsTruncated": false,
+                                    "reduceFailures": [],
+                                    "requiresSemanticReview": true
+                                  },
+                                  "completedBranchIds": [],
+                                  "dispatchedBranchIds": [
+                                    "0",
+                                    "1"
+                                  ],
+                                  "failurePolicy": "fail-fast",
+                                  "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                                  "groupId": "wave",
+                                  "joinStepId": "join",
+                                  "pendingBranchIds": [],
+                                  "resultOrder": "input",
+                                  "sourceStepExecutionId": "source-attempt-1-exec-1",
+                                  "sourceStepId": "source",
+                                  "targetStepId": "branch"
+                                }
+                              },
+                              "routingScope": "workflow",
+                              "sourceStepExecutionId": "source-attempt-1-exec-1",
+                              "toStepId": "join",
+                              "workflowExecutionId": "fanoutwo-session-1"
+                            }
+                          ],
+                          "sourceStepIds": [
+                            "source"
+                          ],
+                          "stepId": "join",
+                          "workflowExecutionId": "fanoutwo-session-1"
+                        },
+                        "fanoutJoin": {
+                          "allBranchesCompleted": true,
+                          "branches": [
+                            {
+                              "branchId": "0",
+                              "index": 0,
+                              "item": {
+                                "paths": [
+                                  "alpha"
+                                ]
+                              },
+                              "output": {
+                                "result": "branch"
+                              },
+                              "sessionId": "nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264",
+                              "status": "completed"
+                            },
+                            {
+                              "branchId": "1",
+                              "index": 1,
+                              "item": {
+                                "paths": [
+                                  "beta"
+                                ]
+                              },
+                              "output": {
+                                "result": "branch"
+                              },
+                              "sessionId": "nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878",
+                              "status": "completed"
+                            }
+                          ],
+                          "changeEvidence": {
+                            "artifactPaths": [
+                              "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/670A132B-3C66-4305-9321-A466C52F4A1A.json",
+                              "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/0D664B6E-3906-4417-8558-49F7F9418C2C.json",
+                              "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json",
+                              "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/F07FA102-D7ED-4323-A605-2020876A42A3.json",
+                              "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json",
+                              "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/EF228596-5A1D-4A82-964B-C219466D9BF0.json"
+                            ],
+                            "captureFailures": [],
+                            "complete": true,
+                            "hasDrift": false,
+                            "inlineObservationCount": 0,
+                            "limits": {
+                              "artifactRoots": 64,
+                              "artifactScanEntries": 200000,
+                              "observationInline": 200,
+                              "sourceEntries": 512,
+                              "sourceFileBytes": 8000000,
+                              "sourcePaths": 512,
+                              "sourceTotalBytes": 64000000
+                            },
+                            "observationBoundary": "workflow-node",
+                            "observationCount": 0,
+                            "observationCountsByBranch": {},
+                            "observationOccurrenceCount": 0,
+                            "observations": [],
+                            "observationsPath": "${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/observations.json",
+                            "observationsTruncated": false,
+                            "reduceFailures": [],
+                            "requiresSemanticReview": true
+                          },
+                          "completedBranchIds": [],
+                          "dispatchedBranchIds": [
+                            "0",
+                            "1"
+                          ],
+                          "failurePolicy": "fail-fast",
+                          "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                          "groupId": "wave",
+                          "joinStepId": "join",
+                          "pendingBranchIds": [],
+                          "resultOrder": "input",
+                          "sourceStepExecutionId": "source-attempt-1-exec-1",
+                          "sourceStepId": "source",
+                          "targetStepId": "branch"
+                        }
+                      },
+                      "workflowDescription": "Synthetic fanout ownership parity.",
+                      "workflowId": "fanoutwo"
+                    },
+                    "promptText": "Return the synthetic result.",
+                    "resumedPromptText": "Return the synthetic result.",
+                    "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[\"comm-000001\"],\"latest\":{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"source\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaSameAs\":\"/_rielaInput/messages/0/payload\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"toStepId\":\"join\",\"workflowExecutionId\":\"fanoutwo-session-1\"},\"messages\":[{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"source\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaElidedKeys\":[\"fanoutJoin\"]},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"toStepId\":\"join\",\"workflowExecutionId\":\"fanoutwo-session-1\"}],\"sourceStepIds\":[\"source\"],\"stepId\":\"join\",\"workflowExecutionId\":\"fanoutwo-session-1\"},\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-e42809bb6da6fa6c5d66cf5ef3178dcf497b683867f2fb62615f055af979c264\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"branch\"},\"sessionId\":\"nested-v1-3e9994ad3c7c314c6f9deeb4b19e7c618f6f208ff6bad35f357d10b9f9d1e878\",\"status\":\"completed\"}],\"changeEvidence\":{\"artifactPaths\":[\"${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/670A132B-3C66-4305-9321-A466C52F4A1A.json\",\"${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/0D664B6E-3906-4417-8558-49F7F9418C2C.json\",\"${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/05AA76CC-7C57-462F-A5FB-165303A6C8A5.json\",\"${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/F07FA102-D7ED-4323-A605-2020876A42A3.json\",\"${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/15ECF7D6-F316-4FB4-A755-A6DF95B7FAD2.json\",\"${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/EF228596-5A1D-4A82-964B-C219466D9BF0.json\"],\"captureFailures\":[],\"complete\":true,\"hasDrift\":false,\"inlineObservationCount\":0,\"limits\":{\"artifactRoots\":64,\"artifactScanEntries\":200000,\"observationInline\":200,\"sourceEntries\":512,\"sourceFileBytes\":8000000,\"sourcePaths\":512,\"sourceTotalBytes\":64000000},\"observationBoundary\":\"workflow-node\",\"observationCount\":0,\"observationCountsByBranch\":{},\"observationOccurrenceCount\":0,\"observations\":[],\"observationsPath\":\"${fixture}/tmp/riela-fanout/D9E80302-B900-40F6-8298-FCE2BE49B260/observations.json\",\"observationsTruncated\":false,\"reduceFailures\":[],\"requiresSemanticReview\":true},\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"branch\"}}"
+                  },
+                  "nodeId": "join",
+                  "status": "completed",
+                  "stepId": "join",
+                  "updatedAt": "2026-12-10T05:23:40Z"
+                }
+              ],
+              "instanceConfiguration": {},
+              "instanceIdentity": "default",
+              "instanceKind": "default",
+              "reviewFindings": [],
+              "rootSessionId": "fanoutwo-session-1",
+              "sessionId": "fanoutwo-session-1",
+              "status": "completed",
+              "updatedAt": "2026-12-10T05:23:40Z",
+              "workflowId": "fanoutwo"
+            },
+            "status": "completed",
+            "transitions": 1,
+            "workflowId": "fanoutwo"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

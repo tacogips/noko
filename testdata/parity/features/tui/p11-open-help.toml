@@ -1,0 +1,19 @@
+id = "feat-tui-p11-open-help"
+products = ["noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:tui"
+
+[[steps]]
+kind = "cli"
+args = ["tui", "--help"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0"
+rule = "upstream-absent"

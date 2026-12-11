@@ -14,6 +14,38 @@ use tokio_util::sync::CancellationToken;
 
 type LineCallbackFuture = Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send>>;
 
+struct StreamingChild {
+    child: Child,
+    pgid: Option<u32>,
+    armed: bool,
+}
+impl std::ops::Deref for StreamingChild {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+impl std::ops::DerefMut for StreamingChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+impl Drop for StreamingChild {
+    fn drop(&mut self) {
+        if self.armed {
+            #[cfg(unix)]
+            if let Some(pid) = self
+                .pgid
+                .and_then(|id| i32::try_from(id).ok())
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
 pub fn spawn_piped_group(
     executable: &str,
     args: &[String],
@@ -55,13 +87,18 @@ where
     if cancel.is_cancelled() {
         return Err(ProcessError::Cancelled);
     }
-    let (mut child, pgid) = spawn_piped_group(
+    let (child, pgid) = spawn_piped_group(
         &req.executable,
         &req.args,
         req.cwd.as_deref(),
         &req.env,
         &req.extra_env,
     )?;
+    let mut child = StreamingChild {
+        child,
+        pgid,
+        armed: true,
+    };
     let mut stdout = child
         .stdout
         .take()
@@ -130,6 +167,7 @@ where
             }
         }
         let status = tokio::select! { biased; _ = cancel.cancelled() => return Err(ProcessError::Cancelled), result = child.wait() => result.map_err(|e| ProcessError::Io(e.to_string()))? };
+        child.armed = false;
         let outcome = ExitOutcome { exit_code: exit_code(status), stderr_tail: tail.as_string() };
         if outcome.exit_code != 0 { return Err(ProcessError::NonZeroExit { code: outcome.exit_code, stderr_tail: outcome.stderr_tail }); }
         Ok(outcome)
@@ -139,7 +177,9 @@ where
             terminate_process_group(pgid, req.kill_grace, clock.as_ref()).await;
         }
         let _ = child.kill().await;
-        let _ = child.wait().await;
+        if child.wait().await.is_ok() {
+            child.armed = false;
+        }
     }
     result
 }

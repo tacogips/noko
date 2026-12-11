@@ -1,3 +1,5 @@
+mod rootless;
+
 use std::{
     fs::{self, File},
     io::{Seek, Write},
@@ -74,33 +76,17 @@ pub(super) async fn run(
         mount_args.push((mount, source));
     }
 
-    let mut info = client(&runtime_binary, runtime, host);
-    info.deadline = spec.deadline;
-    let (info_format, image_format) = match runtime {
-        ContainerRuntime::Docker => (HOST_DOCKER, IMAGE_DOCKER),
-        ContainerRuntime::Podman => (HOST_PODMAN, IMAGE_PODMAN),
-        ContainerRuntime::AppleContainer => return Err(blocked("unsupported OCI runtime").into()),
-    };
-    info.args
-        .extend(["info".into(), "--format".into(), info_format.into()]);
-    let host_status = probe(info, runner, &cancel).await?;
-    let store = command::local_store(&host_status.stdout, runtime)
-        .ok_or_else(|| blocked("local OCI engine cannot enforce the required resource limits"))?;
-    check_free_space(&store, limits.minimum_free_mib)?;
-
-    let mut inspect = client(&runtime_binary, runtime, host);
-    inspect.deadline = spec.deadline;
-    inspect.args.extend([
-        "image".into(),
-        "inspect".into(),
-        "--format".into(),
-        image_format.into(),
-        "--".into(),
-        resolved.image().to_owned(),
-    ]);
-    let image = probe(inspect, runner, &cancel).await?;
-    let image_id = command::local_image_id(&image.stdout, runtime)
-        .ok_or_else(|| blocked("local OCI image is absent or declares unsupported mounts"))?;
+    let (runtime_binary, image_id) = prepare_engine(
+        resolved,
+        &runtime_binary,
+        host,
+        limits,
+        spec.deadline.map(Into::into),
+        runner,
+        &cancel,
+        None,
+    )
+    .await?;
 
     let id = temporary_name(Path::new(&state_source))?;
     let env_fd = environment_fd(&environment)?;
@@ -120,11 +106,101 @@ pub(super) async fn run(
     if runtime == ContainerRuntime::Podman {
         add_podman_home(&mut command, host);
     }
+    settle(
+        id,
+        runtime,
+        &runtime_binary,
+        host,
+        command,
+        pins,
+        runner,
+        cancel,
+        None,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_engine(
+    resolved: &ResolvedContainer,
+    runtime_binary: &Path,
+    host: &HostPaths,
+    limits: ContainerLimits,
+    deadline: Option<SystemTime>,
+    runner: &dyn ProcessRunner,
+    cancel: &CancellationToken,
+    docker_host: Option<&str>,
+) -> Result<(PathBuf, String), OciRunError> {
+    let runtime = resolved.runtime();
+    let mut info = client(runtime_binary, runtime, host, docker_host);
+    info.deadline = deadline.map(Into::into);
+    let (info_format, image_format) = match runtime {
+        ContainerRuntime::Docker => (HOST_DOCKER, IMAGE_DOCKER),
+        ContainerRuntime::Podman => (HOST_PODMAN, IMAGE_PODMAN),
+        ContainerRuntime::AppleContainer => return Err(blocked("unsupported OCI runtime").into()),
+    };
+    info.args
+        .extend(["info".into(), "--format".into(), info_format.into()]);
+    let host_status = probe(info, runner, cancel).await?;
+    let store = command::local_store(&host_status.stdout, runtime)
+        .ok_or_else(|| blocked("local OCI engine cannot enforce the required resource limits"))?;
+    check_free_space(&store, limits.minimum_free_mib)?;
+
+    let mut inspect = client(runtime_binary, runtime, host, docker_host);
+    inspect.deadline = deadline.map(Into::into);
+    inspect.args.extend([
+        "image".into(),
+        "inspect".into(),
+        "--format".into(),
+        image_format.into(),
+        "--".into(),
+        resolved.image().to_owned(),
+    ]);
+    let image = probe(inspect, runner, cancel).await?;
+    let image_id = command::local_image_id(&image.stdout, runtime)
+        .ok_or_else(|| blocked("local OCI image is absent or declares unsupported mounts"))?;
+
+    Ok((runtime_binary.to_owned(), image_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn settle(
+    id: String,
+    runtime: ContainerRuntime,
+    runtime_binary: &Path,
+    host: &HostPaths,
+    command: CommandSpec,
+    pins: Vec<OwnedFd>,
+    runner: &dyn ProcessRunner,
+    cancel: CancellationToken,
+    docker_host: Option<&str>,
+    tool_sources: &[(PathBuf, Identity)],
+) -> Result<RunResult, OciRunError> {
     let pins = noko_procrun::ProcessResources::named(pins, id.clone());
     runner.retain_resources(pins.clone());
-    let run = runner.run(command, cancel).await;
+    let child_cancel = cancel.child_token();
+    let run_future = runner.run(command, child_cancel.clone());
+    tokio::pin!(run_future);
+    let mut changed = false;
+    let run = loop {
+        tokio::select! {
+            result = &mut run_future => break result,
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                if tool_sources.iter().any(|(path, identity)| verify_tool_source(path, *identity).is_err()) {
+                    changed = true;
+                    child_cancel.cancel();
+                }
+            }
+        }
+    };
+    changed |= tool_sources
+        .iter()
+        .any(|(path, identity)| verify_tool_source(path, *identity).is_err());
     let outcome = match run {
-        Ok(result) if !result.signaled && result.exit_code != 125 && !result.truncated => {
+        Ok(result)
+            if !changed && !result.signaled && result.exit_code != 125 && !result.truncated =>
+        {
             runner.release_resources(&pins);
             return Ok(result);
         }
@@ -134,11 +210,14 @@ pub(super) async fn run(
     };
     // The host process may fail before the runtime removes its container.
     // Retain every source descriptor until that daemon-side cleanup has ended.
-    let removed = remove(&id, runtime, &runtime_binary, host, runner).await;
+    let removed = remove(&id, runtime, runtime_binary, host, runner, docker_host).await;
     if removed.is_ok() {
         runner.release_resources(&pins);
     }
     super::cleanup_outcome(removed, id, pins)?;
+    if changed {
+        return Err(blocked("tool bind source changed during execution").into());
+    }
     outcome
 }
 
@@ -153,15 +232,40 @@ fn deadline<T: From<SystemTime>>(duration: Duration) -> Option<T> {
     SystemTime::now().checked_add(duration).map(Into::into)
 }
 
-fn client(path: &Path, runtime: ContainerRuntime, host: &HostPaths) -> CommandSpec {
+fn client(
+    path: &Path,
+    runtime: ContainerRuntime,
+    host: &HostPaths,
+    docker_host: Option<&str>,
+) -> CommandSpec {
     let mut command = CommandSpec::new(path);
     command.args = command::prefix(runtime);
     command.inherit_env = false;
     command.output_limit = Some(16 * 1024);
+    add_docker_host(&mut command, runtime, docker_host);
     if runtime == ContainerRuntime::Podman {
         add_podman_home(&mut command, host);
     }
     command
+}
+
+fn add_docker_host(
+    command: &mut CommandSpec,
+    runtime: ContainerRuntime,
+    docker_host: Option<&str>,
+) {
+    if runtime == ContainerRuntime::Docker
+        && let Some(value) = docker_host
+    {
+        if let Some(host) = command
+            .args
+            .iter_mut()
+            .find(|arg| arg.starts_with("--host="))
+        {
+            *host = format!("--host={value}");
+        }
+        command.env.push(("DOCKER_HOST".into(), value.into()));
+    }
 }
 
 fn add_podman_home(command: &mut CommandSpec, host: &HostPaths) {
@@ -195,21 +299,16 @@ async fn remove(
     path: &Path,
     host: &HostPaths,
     runner: &dyn ProcessRunner,
+    docker_host: Option<&str>,
 ) -> Result<(), OciRunError> {
-    let mut command = client(path, runtime, host);
+    let mut command = client(path, runtime, host, docker_host);
     command.deadline = deadline(Duration::from_secs(5));
-    command.args.extend([
-        "rm".into(),
-        "--force".into(),
-        "--volumes".into(),
-        "--".into(),
-        id.to_owned(),
-    ]);
+    command.args.extend(super::removal_arguments(runtime, id));
     let removal = runner.run(command, CancellationToken::new()).await;
     if removal.is_ok_and(|output| !output.signaled && output.exit_code == 0) {
         return Ok(());
     }
-    let mut query = client(path, runtime, host);
+    let mut query = client(path, runtime, host, docker_host);
     query.deadline = deadline(Duration::from_secs(5));
     query.args.extend([
         "container".into(),
@@ -280,6 +379,45 @@ fn pin_mount(path: &Path, identity: Identity) -> Result<OwnedFd, SandboxError> {
         return Err(blocked("OCI bind source changed after admission"));
     }
     Ok(fd)
+}
+
+fn verify_tool_source(path: &Path, identity: Identity) -> Result<OwnedFd, SandboxError> {
+    if fs::canonicalize(path).ok().as_deref() != Some(path) {
+        return Err(blocked(
+            "tool bind source must be canonical and contain no symlinks",
+        ));
+    }
+    let pin = pin_mount(path, identity)?;
+    let info = fstat(&pin).map_err(|_| blocked("cannot inspect tool bind source"))?;
+    if FileType::from_raw_mode(info.st_mode) != FileType::Directory
+        || info.st_uid != current_euid()
+        || info.st_mode & 0o7777 != 0o711
+    {
+        return Err(blocked(
+            "tool bind source must be an owner-controlled traverse-only directory",
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| blocked("tool bind source has no parent"))?;
+    let parent_fd = openat2(
+        CWD,
+        parent,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(|_| blocked("cannot pin tool bind parent"))?;
+    let parent_info = fstat(&parent_fd).map_err(|_| blocked("cannot inspect tool bind parent"))?;
+    if FileType::from_raw_mode(parent_info.st_mode) != FileType::Directory
+        || parent_info.st_uid != current_euid()
+        || parent_info.st_mode & 0o7777 != 0o700
+    {
+        return Err(blocked(
+            "tool bind parent must be an owner-controlled private directory",
+        ));
+    }
+    Ok(pin)
 }
 
 fn check_free_space(store: &Path, minimum_mib: u32) -> Result<(), SandboxError> {
@@ -411,12 +549,206 @@ fn require_same_mount_authority(
     Ok(())
 }
 
+pub(super) async fn inspect_tool(
+    profile: &super::tool::ToolContainerProfile,
+    host: &HostPaths,
+    runner: &dyn ProcessRunner,
+    cancel: CancellationToken,
+    until: SystemTime,
+) -> Result<String, OciRunError> {
+    if cancel.is_cancelled() {
+        return Err(OciRunError::Process(ProcrunError::Cancelled));
+    }
+    let binary = trusted_executable(profile.resolved.runner_path())?;
+    let (_, image_id) = prepare_engine(
+        &profile.resolved,
+        &binary,
+        host,
+        profile.limits,
+        Some(until),
+        runner,
+        &cancel,
+        profile.docker_host(),
+    )
+    .await?;
+    let normalized = image_id.strip_prefix("sha256:").unwrap_or(&image_id);
+    if profile.image.as_str().strip_prefix("sha256:") != Some(normalized) {
+        return Err(blocked("local OCI image ID does not match the admitted digest").into());
+    }
+    Ok(format!("sha256:{normalized}"))
+}
+
+pub(super) async fn run_tool(
+    profile: &super::tool::ToolContainerProfile,
+    host: &HostPaths,
+    mut invocation: super::tool::ToolInvocation,
+    runner: &dyn ProcessRunner,
+    cancel: CancellationToken,
+) -> Result<RunResult, OciRunError> {
+    if cancel.is_cancelled() {
+        return Err(OciRunError::Process(ProcrunError::Cancelled));
+    }
+    let runtime = profile.resolved.runtime();
+    let mut rootless_docker = false;
+    if runtime == ContainerRuntime::Docker {
+        let binary = trusted_executable(profile.resolved.runner_path())?;
+        let mut info = client(&binary, runtime, host, profile.docker_host());
+        info.args.extend([
+            "info".into(),
+            "--format".into(),
+            "{{json .SecurityOptions}}".into(),
+        ]);
+        info.deadline = Some(invocation.deadline.into());
+        let security = probe(info, runner, &cancel).await?;
+        rootless_docker = super::rootless_detection::security_is_rootless(&security.stdout)
+            .ok_or_else(|| blocked("Docker security options are malformed"))?;
+        if rootless_docker {
+            let mut context = client(&binary, runtime, host, profile.docker_host());
+            context.args.extend(["context".into(), "inspect".into()]);
+            context.deadline = Some(invocation.deadline.into());
+            let selected = probe(context, runner, &cancel).await?;
+            if !super::rootless_detection::detected(
+                &security.stdout,
+                &selected.stdout,
+                current_euid(),
+            ) {
+                return Err(
+                    blocked("rootless Docker context endpoint could not be verified").into(),
+                );
+            }
+        }
+    }
+    let until = deadline(profile.limits.timeout).map_or(invocation.deadline, |d: SystemTime| {
+        d.min(invocation.deadline)
+    });
+    let binary = trusted_executable(profile.resolved.runner_path())?;
+    let (binary, image_id) = prepare_engine(
+        &profile.resolved,
+        &binary,
+        host,
+        profile.limits,
+        Some(until),
+        runner,
+        &cancel,
+        profile.docker_host(),
+    )
+    .await?;
+    let normalized = image_id.strip_prefix("sha256:").unwrap_or(&image_id);
+    if profile.image.as_str().strip_prefix("sha256:") != Some(normalized) {
+        return Err(blocked("local OCI image ID does not match the admitted digest").into());
+    }
+    let mut pins = Vec::new();
+    let mut mounts = Vec::new();
+    let mut sources = Vec::new();
+    for ((path, identity), destination) in &invocation.read_only_files {
+        let pin = verify_tool_source(path, *identity)?;
+        let source = path
+            .to_str()
+            .ok_or_else(|| blocked("invalid tool bind source"))?;
+        mounts.push((destination.clone(), source.to_owned()));
+        sources.push((path.clone(), *identity));
+        pins.push(pin);
+    }
+    if rootless_docker {
+        rootless::prove(
+            profile,
+            host,
+            &invocation,
+            &binary,
+            &image_id,
+            runner,
+            &cancel,
+        )
+        .await?;
+    }
+    let id = temporary_name(&host.state_dir)?;
+    let env_fd = environment_fd(&[])?;
+    invocation.deadline = until;
+    let mut spec = command::tool_command(
+        invocation,
+        runtime,
+        &binary,
+        profile.limits,
+        &id,
+        &image_id,
+        mounts,
+    )?;
+    profile.add_cgroup_manager(&mut spec.args)?;
+    spec.extra_files.push(env_fd);
+    add_docker_host(&mut spec, runtime, profile.docker_host());
+    if runtime == ContainerRuntime::Podman {
+        add_podman_home(&mut spec, host);
+    }
+    settle(
+        id,
+        runtime,
+        &binary,
+        host,
+        spec,
+        pins,
+        runner,
+        cancel,
+        profile.docker_host(),
+        &sources,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::DirBuilderExt;
 
     use super::*;
     use crate::{NetworkPolicy, SandboxBackend, SandboxIpcProfile};
+
+    #[test]
+    fn tool_bind_source_requires_traverse_only_stage_and_private_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let parent_path = parent.path().canonicalize().unwrap();
+        fs::set_permissions(&parent_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let stage = parent_path.join("stage");
+        fs::create_dir(&stage).unwrap();
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o711)).unwrap();
+        let metadata = fs::metadata(&stage).unwrap();
+        let identity = Identity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        };
+        assert!(verify_tool_source(&stage, identity).is_ok());
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(verify_tool_source(&stage, identity).is_err());
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o711)).unwrap();
+        fs::set_permissions(&parent_path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify_tool_source(&stage, identity).is_err());
+        fs::set_permissions(&parent_path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn docker_endpoint_is_forwarded_only_to_docker_clients() {
+        let host = HostPaths {
+            app_root: "/tmp".into(),
+            owner_home: "/tmp".into(),
+            state_dir: "/tmp".into(),
+        };
+        for runtime in [ContainerRuntime::Docker, ContainerRuntime::Podman] {
+            let spec = client(
+                Path::new("/usr/bin/engine"),
+                runtime,
+                &host,
+                Some("unix:///run/user/1/docker.sock"),
+            );
+            let endpoint = spec.env.iter().find(|(key, _)| key == "DOCKER_HOST");
+            if runtime == ContainerRuntime::Docker {
+                assert_eq!(
+                    endpoint.map(|(_, value)| value.as_str()),
+                    Some("unix:///run/user/1/docker.sock")
+                );
+            } else {
+                assert!(endpoint.is_none());
+            }
+        }
+    }
 
     #[test]
     fn private_directories_extend_only_the_admitted_state() {
@@ -434,6 +766,7 @@ mod tests {
             working_dir: base.join("work"),
             read_paths: vec![],
             write_paths: vec![],
+            deny_write_paths: Vec::new(),
             credential_paths: vec![],
             environment: Default::default(),
         };

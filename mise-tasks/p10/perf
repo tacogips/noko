@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+#MISE description="Measure release performance budgets"
+set -euo pipefail
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+export CARGO_TERM_QUIET=true
+export NEXTEST_STATUS_LEVEL=pass NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1
+CARGO_TERM_QUIET=true mise exec -- cargo build --release --locked --offline -p noko
+target_dir=$(CARGO_TERM_QUIET=true mise exec -- cargo metadata --format-version 1 --locked --offline --no-deps | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+export NOKO_PERF_BIN="$target_dir/release/noko"
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+arch=$(uname -m)
+[[ $os != darwin ]] || os=macos
+[[ $arch != arm64 ]] || arch=aarch64
+platform="$os-$arch"
+evidence="$root/target/IMPL-07/evidence/P10-C5-PERF"
+mkdir -p "$evidence"
+export NOKO_PERF_OUT="$evidence/observed-$platform.json"
+mise exec -- cargo nextest run --locked --offline -p noko --run-ignored only -E 'binary(perf_budgets)' --test-threads 1

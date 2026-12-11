@@ -6,10 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+formal-hooks = []
+
 [lints]
 workspace = true
 
 [dependencies]
+noko-plugin-apple-core = { path = "../core" }
+noko-tool-kit = { path = "../../../sdk/noko-tool-kit" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }

@@ -1,0 +1,24 @@
+{
+  "module": "Plugins.Google.GmailTier",
+  "seeds": {
+    "PreflightOutcome.exitCode": "d68229da349552dd9ad0f2dce8c37c23",
+    "modeAllows": "f738e7c699fe56133ad285f05e62336f",
+    "mutationRetryDecision": "aedfc2c320013a06d48850a98850a409",
+    "preflightDecision": "8a36e804d1e7828ae9dbbcfbf434d447",
+    "recoverTxn": "fc5710e31f0b9f7e72546da4f16937d2"
+  },
+  "counts": {
+    "PreflightOutcome.exitCode": 4,
+    "modeAllows": 30,
+    "mutationRetryDecision": 3289,
+    "preflightDecision": 252,
+    "recoverTxn": 120
+  },
+  "vectorsSha256": "4f6ac2944a02e8a25c8eb699647b0e6455ab3855c7e20eb506e769adc8f16bc8",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_gp/gmail_tier.rs": "fe441bc1316cc191499a09388466904010c0faf806cc3c797132ef3866d52484",
+    "formal/NokoSpec/Plugins/Google/GmailTier.lean": "6eea2cd7d89cbf5c3238983a34a5cca7055f845a4eb0f8d5fa5f234dab39a7be",
+    "formal/Oracle/Groups/PluginsGP/Codecs/GmailTier.lean": "3285a39017f5203c940e9fc04f219fc400a0acade24572b129e6a2aee4c3fb8c",
+    "formal/Oracle/Groups/PluginsGP/GmailTier.lean": "b29c4e83a79fd96e242a5df18b85e33221524638c1e1f9b0c4f4da141d510a26"
+  }
+}

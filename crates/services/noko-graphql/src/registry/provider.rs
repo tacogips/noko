@@ -164,7 +164,8 @@ fn map_error(error: ProviderError) -> WorkflowRegistryErrorCode {
         ProviderError::Catalog(CatalogError::Resolve(ResolveError::WorkflowDeactivated)) => {
             E::WorkflowDeactivated
         }
-        ProviderError::Mutable(MutableError::Invalid)
+        ProviderError::Mutable(MutableError::Invalid | MutableError::DerivedUnsupported)
+        | ProviderError::Catalog(CatalogError::Mutable(MutableError::DerivedUnsupported))
         | ProviderError::Catalog(CatalogError::InvalidSource)
         | ProviderError::Catalog(CatalogError::Mutable(MutableError::Invalid)) => {
             E::InvalidWorkflow

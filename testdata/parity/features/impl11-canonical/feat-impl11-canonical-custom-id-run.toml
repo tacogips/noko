@@ -1,0 +1,24 @@
+id = "feat-impl11-canonical-custom-id-run"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/impl11-canonical/custom"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "link", "${fixture}/plugin"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "fixture", "--workflow-definition-dir", "${fixture}/${product}/workflow", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/stdout"
+rule = "equivalent"

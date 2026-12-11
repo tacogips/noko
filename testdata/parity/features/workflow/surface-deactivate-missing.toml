@@ -1,0 +1,18 @@
+# Invalid invocation: required arguments are omitted. Normal behavior is not covered here.
+id = "feat-surface-workflow-deactivate-70562ccc"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[env]
+HOME = "${home}"
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "deactivate"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"

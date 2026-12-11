@@ -49,6 +49,7 @@ fn fixture() -> (Document, SessionSnapshot) {
         payload,
         created_order: 0,
         created_at: time,
+        transition_condition: None,
     };
     let context = json!({"status":"ok"});
     let proposal = json!({"patch":[]});
@@ -100,4 +101,24 @@ fn provenance_requires_graph_messages_digest_and_execution_order() {
     snapshot.messages[1].from_step_id = StepId::new("proposer").unwrap();
     snapshot.executions.swap(0, 1);
     assert!(!resolve_inputs(&snapshot));
+}
+
+#[test]
+fn resolve_pending_requires_terminal_failed_apply_attempt() {
+    let (document, mut snapshot) = fixture();
+    snapshot.status = SessionStatus::Failed;
+    snapshot.executions[2].status = ExecutionStatus::Running;
+    assert!(resolve_pending(&document, &snapshot).is_err());
+    snapshot.executions[2].status = ExecutionStatus::Completed;
+    assert!(resolve_pending(&document, &snapshot).is_err());
+    snapshot.executions[2].status = ExecutionStatus::Failed;
+    assert!(resolve_pending(&document, &snapshot).is_ok());
+    snapshot.status = SessionStatus::Running;
+    assert!(resolve_pending(&document, &snapshot).is_err());
+    snapshot.status = SessionStatus::Failed;
+    snapshot.executions.swap(1, 2);
+    assert!(resolve_pending(&document, &snapshot).is_err());
+    snapshot.executions.swap(1, 2);
+    snapshot.messages.pop();
+    assert!(resolve_pending(&document, &snapshot).is_err());
 }

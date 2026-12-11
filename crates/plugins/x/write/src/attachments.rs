@@ -4,7 +4,7 @@ use bytes::Bytes;
 use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, RedirectPolicy, read_body};
 use noko_plugin_x_core::error::XErrorCode;
 use serde_json::{Value, json};
-use std::{io::Read, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -59,13 +59,10 @@ async fn upload_inner(
     direct_message: bool,
 ) -> Result<Vec<String>, XErrorCode> {
     let mut files = preflight_attachments(attachments, roots)?;
-    let base = Url::parse(base).map_err(|_| XErrorCode::ValidationError)?;
+    let base = noko_httpx::validate_endpoint(base).map_err(|_| XErrorCode::ValidationError)?;
     let host = base.host_str().ok_or(XErrorCode::ValidationError)?;
     if !((base.scheme() == "https" && host == "api.x.com" && base.port().is_none())
-        || (base.scheme() == "http"
-            && host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())))
+        || (base.scheme() == "http" && crate::is_loopback_origin(&base)))
         || !base.username().is_empty()
         || base.password().is_some()
         || base.query().is_some()
@@ -94,97 +91,28 @@ async fn upload_inner(
         };
         let prefix = if direct_message { "dm" } else { "tweet" };
         let category = format!("{prefix}_{}", item.kind);
-        let init = json!({"media_type":mime,"total_bytes":file.size,"media_category":category});
-        let response = json_request(
-            &base,
+        let mut transport = crate::upload::V2Transport {
+            base: &base,
             token,
             credentials,
             timeout,
-            "POST",
-            "/2/media/upload/initialize",
-            Some(&init),
+            category: &category,
+            mime,
+            max_poll_delay_secs: if direct_message {
+                60
+            } else {
+                crate::upload::MAX_POLL_DELAY_SECS
+            },
+        };
+        let id = crate::upload::upload_chunked(
+            &mut file.reader,
+            &mut transport,
+            file.size,
+            mime,
+            crate::upload::DEFAULT_UPLOAD_LIMIT,
+            crate::upload::MAX_SEGMENT_BYTES,
         )
         .await?;
-        let id = response
-            .pointer("/data/id")
-            .or_else(|| response.pointer("/data/media_id"))
-            .or_else(|| response.get("media_id"))
-            .and_then(provider_id)
-            .ok_or(XErrorCode::UpstreamFailure)?;
-        let mut left = file.size;
-        let mut segment = 0_u32;
-        while left > 0 {
-            let len = usize::try_from(left.min(4 * 1024 * 1024))
-                .map_err(|_| XErrorCode::ValidationError)?;
-            let mut bytes = vec![0; len];
-            file.reader
-                .read_exact(&mut bytes)
-                .map_err(|_| XErrorCode::ValidationError)?;
-            let boundary = format!("noko-{}", uuid::Uuid::new_v4().simple());
-            if bytes
-                .windows(boundary.len())
-                .any(|v| v == boundary.as_bytes())
-            {
-                return Err(XErrorCode::ValidationError);
-            }
-            let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"segment_index\"\r\n\r\n{segment}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"media\"; filename=\"media\"\r\nContent-Type: {mime}\r\n\r\n").into_bytes();
-            body.extend_from_slice(&bytes);
-            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-            request(
-                &base,
-                token,
-                credentials,
-                timeout,
-                "POST",
-                &format!("/2/media/upload/{id}/append"),
-                (
-                    body,
-                    Some(&format!("multipart/form-data; boundary={boundary}")),
-                ),
-            )
-            .await?;
-            left -= len as u64;
-            segment = segment.checked_add(1).ok_or(XErrorCode::ValidationError)?;
-        }
-        let mut response = json_request(
-            &base,
-            token,
-            credentials,
-            timeout,
-            "POST",
-            &format!("/2/media/upload/{id}/finalize"),
-            None,
-        )
-        .await?;
-        for attempt in 0..=10 {
-            let info = response
-                .pointer("/data/processing_info")
-                .or_else(|| response.get("processing_info"));
-            let Some(info) = info else { break };
-            match info.get("state").and_then(Value::as_str) {
-                Some("succeeded") => break,
-                Some("pending" | "in_progress") if attempt < 10 => {
-                    let delay = info
-                        .get("check_after_secs")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1)
-                        .max(1);
-                    let delay = if direct_message { delay } else { delay.min(5) };
-                    tokio::time::sleep(Duration::from_secs(delay)).await;
-                    response = json_request(
-                        &base,
-                        token,
-                        credentials,
-                        timeout,
-                        "GET",
-                        &format!("/2/media/upload?media_id={id}"),
-                        None,
-                    )
-                    .await?;
-                }
-                _ => return Err(XErrorCode::UpstreamFailure),
-            }
-        }
         if !direct_message && let Some(alt) = &item.alt_text {
             let body = json!({"id":id,"metadata":{"alt_text":{"text":alt}}});
             json_request(
@@ -212,7 +140,7 @@ pub(crate) fn provider_id(value: &Value) -> Option<String> {
     (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(id)
 }
 
-async fn json_request(
+pub(crate) async fn json_request(
     base: &Url,
     token: &str,
     credentials: Option<&crate::oauth1::Credentials>,
@@ -238,7 +166,7 @@ async fn json_request(
     .await
 }
 
-async fn request(
+pub(crate) async fn request(
     base: &Url,
     token: &str,
     credentials: Option<&crate::oauth1::Credentials>,

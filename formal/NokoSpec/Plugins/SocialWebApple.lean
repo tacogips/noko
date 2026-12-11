@@ -7,3 +7,5 @@ import NokoSpec.Plugins.SocialWebApple.XAuthorCollection
 import NokoSpec.Plugins.SocialWebApple.XDigest
 import NokoSpec.Plugins.SocialWebApple.XFollowingTimeline
 import NokoSpec.Plugins.SocialWebApple.XLookupCollection
+
+import NokoSpec.Plugins.SocialWebApple.PdfPolicy

@@ -1,0 +1,91 @@
+[[difference]]
+id = "DIFF-EVENTS-LIST-OUTPUT"
+case_ids = ["feat-surface-events-list-a0680dc3"]
+class = "d15-rust-native"
+decision_ref = "D-P11-ENVELOPE"
+origin = "events-list-output"
+reason = "Noko emits a named events envelope; the populated command regression verifies this shape."
+test = "feat-surface-events-list-a0680dc3"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:{\"events\":[]}\n"
+
+[[difference]]
+id = "DIFF-EVENTS-REPLIES-OUTPUT"
+case_ids = ["feat-surface-events-replies-c6f681ae"]
+class = "d15-rust-native"
+decision_ref = "D-P11-ENVELOPE"
+origin = "events-replies-output"
+reason = "Noko emits a named replies envelope; the populated command regression verifies this shape."
+test = "feat-surface-events-replies-c6f681ae"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:{\"replies\":[]}\n"
+
+[[difference]]
+id = "DIFF-EVENTS-SCHEDULES-LIST-OUTPUT"
+case_ids = ["feat-surface-events-schedules-list-0692bb8d"]
+class = "d15-rust-native"
+decision_ref = "D-P11-ENVELOPE"
+origin = "events-schedules-list-output"
+reason = "Noko emits a named schedules envelope; the populated command regression verifies this shape."
+test = "feat-surface-events-schedules-list-0692bb8d"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:{\"schedules\":[]}\n"
+
+[[difference]]
+id = "DIFF-EVENTS-VALIDATE-OUTPUT"
+case_ids = ["feat-surface-events-validate-5159f0bd"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "events-validate-output"
+reason = "For an accepted empty configuration, Riela returns a status and paths while Noko returns an empty diagnostics array."
+test = "feat-surface-events-validate-5159f0bd"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:{\"diagnostics\":[]}\n"
+
+[[difference]]
+id = "DIFF-EVENTS-RECEIPT-IDENTITY"
+case_ids = ["feat-surface-events-replay-abf7655e"]
+class = "d15-rust-native"
+decision_ref = "D-P11-A-CONTRACT-ACCEPT"
+origin = "events-receipt-identity"
+reason = "Noko returns receipt identity and replay status as JSON fields rather than Riela's records envelope. parity_fixture_replay_after_dry_run_dispatches_and_preserves_receipt checks dispatch and receipt identity."
+test = "feat-surface-events-replay-abf7655e"
+[difference.expected_noko]
+exit_class = "success"
+error_class = ""
+stdout_contract = "Receipt identity is a JSON field."
+
+
+[[difference]]
+id = "DIFF-EVENTS-SCHEDULES-REFUSAL-INSPECT"
+case_ids = ["feat-surface-events-schedules-inspect-19e43bc4"]
+class = "d15-rust-native"
+decision_ref = "D-P11-ENVELOPE"
+origin = "events-schedules-inspect-refusal"
+reason = "Both commands fail for the missing schedule; Noko writes a plain diagnostic while Riela emits a JSON error."
+test = "feat-surface-events-schedules-inspect-19e43bc4"
+[difference.expected_noko]
+exit = 1
+error_class = ""
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-EVENTS-SCHEDULES-REFUSAL-CANCEL"
+case_ids = ["feat-surface-events-schedules-cancel-470cfe0b"]
+class = "d15-rust-native"
+decision_ref = "D-P11-ENVELOPE"
+origin = "events-schedules-cancel-refusal"
+reason = "Both commands fail for the missing schedule; Noko writes a plain diagnostic while Riela emits a JSON error."
+test = "feat-surface-events-schedules-cancel-470cfe0b"
+[difference.expected_noko]
+exit = 1
+error_class = ""
+stdout_contract = "literal:"

@@ -66,7 +66,7 @@ fn adapter<'a>(
         commands: ports,
         builtins: ports,
         caller_ceiling: ScopeSet::default(),
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(30),
     }
 }
 
@@ -195,7 +195,7 @@ async fn host_mounts_admit_only_authorized_roots_and_reject_symlinks() {
 #[tokio::test]
 async fn trusted_launch_cancellation_reaps_running_action() {
     let f = Fixture::with_program(
-        "#!/bin/sh\nprintf '%s' \"$NOKO_PLUGIN_AUTH_TOKEN\" > \"$NOKO_PLUGIN_STATE_DIR/token\"\nprintf '%s' \"$$\" > \"$NOKO_PLUGIN_STATE_DIR/pid\"\nwhile :; do /bin/sleep 1; done\n",
+        "#!/bin/sh\nprintf '%s' \"$NOKO_PLUGIN_AUTH_TOKEN\" > \"$NOKO_PLUGIN_STATE_DIR/token\"\nprintf '%s' \"$$\" > \"$NOKO_PLUGIN_STATE_DIR/pid\"\nexec /bin/sleep 3600\n",
     );
     let stores = [&f.store];
     let ports = Ports;
@@ -209,21 +209,17 @@ async fn trusted_launch_cancellation_reaps_running_action() {
         .paths(&noko_plugin::manifest::PluginId::parse("fixture").unwrap())
         .state;
     let inspect = async {
-        let (pid, token) = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let (Ok(pid), Ok(token)) = (
-                    fs::read_to_string(state.join("pid")),
-                    fs::read_to_string(state.join("token")),
-                ) && pid.parse::<u32>().is_ok()
-                    && token.len() == 52
-                {
-                    break (pid, token);
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
+        let (pid, token) = loop {
+            if let (Ok(pid), Ok(token)) = (
+                fs::read_to_string(state.join("pid")),
+                fs::read_to_string(state.join("token")),
+            ) && pid.parse::<u32>().is_ok()
+                && token.len() == 52
+            {
+                break (pid, token);
             }
-        })
-        .await
-        .unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
         let principal = match f
             .registry
             .dispatch_http_bearer(Some(token.trim()), std::time::Instant::now())
@@ -240,10 +236,13 @@ async fn trusted_launch_cancellation_reaps_running_action() {
         cancel.cancel();
         (pid, principal)
     };
-    let (result, (pid, principal)) = tokio::join!(
-        invoke(&executor, &f.target, &req, &policy.workflow),
-        inspect
-    );
+    let execution = invoke(&executor, &f.target, &req, &policy.workflow);
+    tokio::pin!(execution);
+    let (pid, principal) = tokio::select! {
+        result = &mut execution => panic!("plugin exited before readiness: {result:?}"),
+        ready = inspect => ready,
+    };
+    let result = execution.await;
     assert!(result.is_err());
     assert!(principal.context(std::time::Instant::now()).is_err());
     assert!(

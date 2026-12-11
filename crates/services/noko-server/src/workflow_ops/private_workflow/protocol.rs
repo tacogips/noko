@@ -9,19 +9,19 @@ use serde::{Deserialize, Serialize};
 
 use super::host::{WorkerFailure, WorkerOutput, WorkerRequest};
 
-const MAX_RECORD: usize = 64 * 1024 * 1024;
-const APPLE_EPOCH: u64 = 978_307_200;
+pub(super) const MAX_RECORD: usize = 64 * 1024 * 1024;
+pub(super) const APPLE_EPOCH: u64 = 978_307_200;
 const COMMAND: &str = "__noko-private-workflow-worker";
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Request<'a> {
-    version: u8,
-    plan: &'a super::plan::Plan,
-    deadline: f64,
-    environment: &'a std::collections::BTreeMap<String, String>,
-    credentials: Vec<Credential<'a>>,
-    capabilities: &'a [Capability],
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Request {
+    pub version: u8,
+    pub plan: super::plan::Plan,
+    pub deadline: f64,
+    pub environment: std::collections::BTreeMap<String, String>,
+    pub credentials: Vec<Credential>,
+    pub capabilities: Vec<Capability>,
 }
 
 /// Exact worker capabilities provisioned by the host, never workflow input.
@@ -49,11 +49,17 @@ pub(super) fn valid_capabilities(capabilities: &[Capability]) -> bool {
             .all(|(i, cap)| !capabilities[..i].contains(cap))
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Credential<'a> {
-    home_path: &'a str,
-    value: &'a str,
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Credential {
+    pub home_path: String,
+    pub value: String,
+}
+impl Drop for Credential {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.value.zeroize();
+    }
 }
 
 struct Bounded(Vec<u8>);
@@ -102,14 +108,17 @@ pub(super) fn command(
         .as_secs_f64();
     let wire = Request {
         version: 3,
-        plan: &request.plan,
+        plan: request.plan.clone(),
         deadline: seconds,
-        environment: &request.environment,
-        capabilities,
+        environment: request.environment.clone(),
+        capabilities: capabilities.to_vec(),
         credentials: request
             .credentials
             .iter()
-            .map(|(home_path, value)| Credential { home_path, value })
+            .map(|(home_path, value)| Credential {
+                home_path: home_path.clone(),
+                value: value.clone(),
+            })
             .collect(),
     };
     let mut frame = Bounded(Vec::new());
@@ -126,7 +135,7 @@ pub(super) fn command(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Reply {
+pub(super) struct Reply {
     version: u8,
     capabilities: Vec<Capability>,
     kind: String,

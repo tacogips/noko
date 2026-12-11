@@ -32,6 +32,14 @@ impl LaunchPhase {
     }
 }
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks {
+    pub fn launch_rank(phase: super::LaunchPhase) -> i64 {
+        phase.rank()
+    }
+}
+
 pub fn init_dispatch_schema_tx(tx: &mut Tx<'_>) -> Result<(), SpecialistError> {
     tx.connection().execute_batch(
         "CREATE TABLE IF NOT EXISTS specialist_dispatches (
@@ -74,6 +82,28 @@ pub fn reserve_dispatch_tx(
     tx.connection().execute("INSERT INTO specialist_dispatches(dispatch_id,task_id,child_session_id,state,launch_phase) VALUES(?1,?2,?3,'prepared',0)", params![dispatch_id,task_id,child.session_id.as_str()])?;
     tx.save_snapshot_tx(child)
         .map_err(|e| SpecialistError::Store(e.to_string()))?;
+    Ok(())
+}
+
+/// Reserve a dispatch and child identifier without creating a runtime snapshot.
+/// The execution provider creates the snapshot when the child is launched.
+pub fn reserve_dispatch_id_tx(
+    tx: &mut Tx<'_>,
+    dispatch_id: &str,
+    task_id: &str,
+    child: &SessionId,
+) -> Result<(), SpecialistError> {
+    let exists: bool = tx.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM specialist_dispatches WHERE dispatch_id=?1 OR child_session_id=?2) OR EXISTS(SELECT 1 FROM workflow_runtime_snapshots WHERE session_id=?2)",
+        params![dispatch_id, child.as_str()],
+        |row| row.get(0),
+    )?;
+    if exists {
+        return Err(SpecialistError::Conflict(
+            "dispatch or child session already exists".into(),
+        ));
+    }
+    tx.connection().execute("INSERT INTO specialist_dispatches(dispatch_id,task_id,child_session_id,state,launch_phase) VALUES(?1,?2,?3,'prepared',0)", params![dispatch_id,task_id,child.as_str()])?;
     Ok(())
 }
 

@@ -7,13 +7,35 @@ use noko_graphql::console::ConsoleProvider;
 use std::sync::Arc;
 
 pub struct OverviewRoutes {
-    host: ConsoleHost,
+    source: OverviewSource,
     successor: Option<Arc<dyn AdditionalRoutes>>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+enum OverviewSource {
+    Console(ConsoleHost),
+    Counts(Arc<dyn Fn() -> Result<(usize, usize), ()> + Send + Sync>),
 }
 impl OverviewRoutes {
     #[must_use]
     pub fn new(host: ConsoleHost, successor: Option<Arc<dyn AdditionalRoutes>>) -> Self {
-        Self { host, successor }
+        Self {
+            source: OverviewSource::Console(host),
+            successor,
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        }
+    }
+
+    /// Read live instance and active-instance counts from a host-owned source.
+    #[must_use]
+    pub fn with_counts(
+        counts: Arc<dyn Fn() -> Result<(usize, usize), ()> + Send + Sync>,
+        successor: Option<Arc<dyn AdditionalRoutes>>,
+    ) -> Self {
+        Self {
+            source: OverviewSource::Counts(counts),
+            successor,
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        }
     }
 }
 #[async_trait]
@@ -25,8 +47,28 @@ impl AdditionalRoutes for OverviewRoutes {
                 None => None,
             };
         }
-        let (status, body) = match self.host.instances().await {
-            Ok(snapshot) => (StatusCode::OK, serde_json::json!({"serviceName":"noko", "instances": snapshot.items.len(), "activeInstances": snapshot.items.iter().filter(|item| item.active).count()}).to_string()),
+        let counts = match &self.source {
+            OverviewSource::Console(host) => host.instances().await.map(|snapshot| {
+                (
+                    snapshot.items.len(),
+                    snapshot.items.iter().filter(|item| item.active).count(),
+                )
+            }),
+            OverviewSource::Counts(source) => {
+                let source = source.clone();
+                match self.slots.clone().try_acquire_owned() {
+                    Ok(permit) => tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        source()
+                    })
+                    .await
+                    .unwrap_or(Err(())),
+                    Err(_) => Err(()),
+                }
+            }
+        };
+        let (status, body) = match counts {
+            Ok((instances, active)) => (StatusCode::OK, serde_json::json!({"serviceName":"noko", "instances": instances, "activeInstances": active}).to_string()),
             Err(()) => (StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({"serviceName":"noko", "error":"unavailable"}).to_string()),
         };
         let mut response = Response::new(Body::from(body));

@@ -182,3 +182,54 @@ fn definition_document_keeps_inherited_payloads_but_not_inherited_authored_files
         PROMPT
     );
 }
+
+#[test]
+fn derived_definition_authors_only_its_declaration() {
+    const DECLARATION: &str = r#"{"workflowId":"child","extends":{"workflowId":"base"}}"#;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (child, base) = (root.join("child"), root.join("base"));
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir_all(&base).unwrap();
+    fs::write(child.join("workflow.json"), DECLARATION).unwrap();
+    fs::write(
+        base.join("workflow.json"),
+        r#"{"id":"base","nodeRegistry":[{"id":"run","nodeFile":"node.json"}]}"#,
+    )
+    .unwrap();
+    fs::write(base.join("node.json"), NODE).unwrap();
+    fs::write(base.join("prompt.md"), PROMPT).unwrap();
+    fs::write(base.join("variant.md"), VARIANT).unwrap();
+    let bundle = load_bundle(
+        BundleSource::direct(&child)
+            .unwrap()
+            .with_definition_capture(),
+        None,
+        None,
+        4096,
+        &NoShared,
+        |_| Ok(BundleSource::direct(&base)?),
+    )
+    .unwrap();
+
+    let document = Document::from_bundle(&bundle).unwrap();
+    assert!(document.is_derived());
+    assert_eq!(
+        document.authored_files,
+        BTreeMap::from([("workflow.json".to_owned(), DECLARATION.to_owned())])
+    );
+    assert_eq!(document.runtime.workflow.id.as_str(), "child");
+    let payload = document.runtime.node_payloads.values().next().unwrap();
+    assert_eq!(payload["promptTemplate"], PROMPT);
+    let bytes = document.canonical_bytes().unwrap();
+    assert_eq!(Document::decode(&bytes).unwrap(), document);
+
+    // The declaration must name the runtime workflow, and stands alone.
+    let mut other: Value = serde_json::from_slice(&bytes).unwrap();
+    other["authoredFiles"]["workflow.json"] =
+        json!(r#"{"workflowId":"other","extends":{"workflowId":"base"}}"#);
+    assert!(Document::decode(&serde_json::to_vec(&other).unwrap()).is_err());
+    let mut extra: Value = serde_json::from_slice(&bytes).unwrap();
+    extra["authoredFiles"]["node.json"] = json!(NODE);
+    assert!(Document::decode(&serde_json::to_vec(&extra).unwrap()).is_err());
+}

@@ -23,6 +23,31 @@ pub(super) fn resolve<'a>(
     apply_step: &StepId,
     execution: &ExecutionId,
 ) -> Result<ApplyInputs<'a>, AdapterError> {
+    let (inputs, context_index, proposal_index) = resolve_inputs(document, snapshot, apply_step)?;
+    let current = snapshot
+        .executions
+        .iter()
+        .position(|step| {
+            &step.execution_id == execution
+                && &step.step_id == apply_step
+                && step.attempt == 1
+                && step.status == ExecutionStatus::Running
+        })
+        .ok_or_else(unauthorized)?;
+    if context_index >= proposal_index
+        || proposal_index >= current
+        || current + 1 != snapshot.executions.len()
+    {
+        return Err(unauthorized());
+    }
+    Ok(inputs)
+}
+
+fn resolve_inputs<'a>(
+    document: &'a Document,
+    snapshot: &'a SessionSnapshot,
+    apply_step: &StepId,
+) -> Result<(ApplyInputs<'a>, usize, usize), AdapterError> {
     let workflow = &document.runtime.workflow;
     let graph = WorkflowDefinition::materialize(workflow.clone()).map_err(|_| unauthorized())?;
     let apply = graph
@@ -138,27 +163,82 @@ pub(super) fn resolve<'a>(
     };
     let (context_value, context_index) = find(&context.id, proposer)?;
     let (proposal_value, proposal_index) = find(proposer, apply_step)?;
-    let current = snapshot
-        .executions
+    Ok((
+        ApplyInputs {
+            context_step: context.id.to_string(),
+            context_node: context.node_id.to_string(),
+            context: context_value,
+            proposal: proposal_value,
+        },
+        context_index,
+        proposal_index,
+    ))
+}
+
+pub(super) struct PendingApply<'a> {
+    pub inputs: ApplyInputs<'a>,
+    pub apply_step: StepId,
+    pub apply_execution: ExecutionId,
+    pub proposer_execution: ExecutionId,
+}
+
+pub(super) fn resolve_pending<'a>(
+    document: &'a Document,
+    snapshot: &'a SessionSnapshot,
+) -> Result<PendingApply<'a>, AdapterError> {
+    if !snapshot.status.is_terminal() {
+        return Err(unauthorized());
+    }
+    let graph = WorkflowDefinition::materialize(document.runtime.workflow.clone())
+        .map_err(|_| unauthorized())?;
+    let workflow = &document.runtime.workflow;
+    let steps: Vec<_> = graph
+        .steps()
         .iter()
-        .position(|step| {
-            &step.execution_id == execution
-                && &step.step_id == apply_step
-                && step.attempt == 1
-                && step.status == ExecutionStatus::Running
+        .filter(|step| {
+            workflow
+                .nodes
+                .iter()
+                .chain(&workflow.node_registry)
+                .any(|node| {
+                    node.id == step.node_id
+                        && match &node.kind {
+                            NodeKind::Plugin(plugin) => {
+                                plugin.plugin_id.as_str() == "noko/improve-workflow-apply"
+                            }
+                            NodeKind::Registry(registry) => {
+                                registry.plugin.as_ref().is_some_and(|p| {
+                                    p.plugin_id.as_str() == "noko/improve-workflow-apply"
+                                })
+                            }
+                            _ => false,
+                        }
+                })
         })
-        .ok_or_else(unauthorized)?;
-    if context_index >= proposal_index
-        || proposal_index >= current
-        || current + 1 != snapshot.executions.len()
+        .collect();
+    if steps.len() != 1 {
+        return Err(unauthorized());
+    }
+    let apply_step = &steps[0].id;
+    let last = snapshot.executions.last().ok_or_else(unauthorized)?;
+    if &last.step_id != apply_step
+        || last.attempt != 1
+        || !matches!(
+            last.status,
+            ExecutionStatus::Failed | ExecutionStatus::Cancelled
+        )
     {
         return Err(unauthorized());
     }
-    Ok(ApplyInputs {
-        context_step: context.id.to_string(),
-        context_node: context.node_id.to_string(),
-        context: context_value,
-        proposal: proposal_value,
+    let (inputs, context_index, proposal_index) = resolve_inputs(document, snapshot, apply_step)?;
+    if context_index >= proposal_index || proposal_index + 1 > snapshot.executions.len() - 1 {
+        return Err(unauthorized());
+    }
+    Ok(PendingApply {
+        inputs,
+        apply_step: apply_step.clone(),
+        apply_execution: last.execution_id.clone(),
+        proposer_execution: snapshot.executions[proposal_index].execution_id.clone(),
     })
 }
 

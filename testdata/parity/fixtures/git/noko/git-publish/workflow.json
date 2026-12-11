@@ -1,0 +1,21 @@
+{
+  "id": "git-publish",
+  "nodes": [
+    {
+      "id": "publish",
+      "kind": "plugin",
+      "pluginId": "noko/git-publish-branch",
+      "version": "1",
+      "config": {
+        "allowCreateBranch": true
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "publish",
+      "nodeId": "publish"
+    }
+  ],
+  "transitions": []
+}

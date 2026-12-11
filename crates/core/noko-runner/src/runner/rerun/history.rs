@@ -235,11 +235,22 @@ fn verified_prefix_using(
         .map(|execution| &execution.step_id)
         .collect::<Vec<_>>();
     path.push(target);
-    if workflow.steps.first().map(|step| &step.step.id) != path.first().copied() {
+    let entry = match source.metadata.get("_nokoEntryStep") {
+        Some(value) => {
+            let id = value.as_str()?;
+            workflow
+                .steps
+                .iter()
+                .find(|step| step.step.id.as_str() == id)
+                .map(|step| &step.step.id)?
+        }
+        None => &workflow.steps.first()?.step.id,
+    };
+    if Some(entry) != path.first().copied() {
         return None;
     }
     for pair in path.windows(2) {
-        if !workflow.definition.transitions().iter().any(|transition| &transition.from_step_id == pair[0] && matches!(&transition.target, TransitionTarget::Local { to_step_id, .. } if to_step_id == pair[1])) { return None; }
+        if !workflow.definition.transitions().iter().any(|transition| &transition.from_step_id == pair[0] && matches!(&transition.target, TransitionTarget::Local { to_step_id, .. } | TransitionTarget::CrossWorkflow { resume_step_id: Some(to_step_id), .. } | TransitionTarget::Fanout { join_step_id: to_step_id, .. } if to_step_id == pair[1])) { return None; }
     }
     for (index, execution) in prefix.iter().enumerate() {
         if execution.status != ExecutionStatus::Completed
@@ -399,8 +410,30 @@ pub fn apply_review_overlay(
 }
 
 /// Construct and atomically commit a rerun with a verified sequential prefix.
-/// The caller supplies an empty, owner-bound destination with rerun lineage.
 pub fn commit_preserved<S: noko_session::RerunStore + noko_session::SessionStore>(
+    store: &S,
+    source: &noko_session::SessionSnapshot,
+    destination: noko_session::SessionSnapshot,
+    workflow: &noko_workflow::validate::ValidatedWorkflow,
+    payloads: &Value,
+    target: &noko_workflow::model::StepId,
+    identity: (&str, &str),
+) -> Result<noko_session::SessionSnapshot, noko_session::StoreError> {
+    let commit = prepare_preserved(
+        store,
+        source,
+        destination,
+        workflow,
+        payloads,
+        target,
+        identity,
+    )?;
+    store.commit_rerun(&commit)?;
+    Ok(commit.destination)
+}
+
+/// Prepare a rerun with a verified sequential prefix without writing it to the store.
+pub fn prepare_preserved<S: noko_session::RerunStore + noko_session::SessionStore>(
     store: &S,
     source: &noko_session::SessionSnapshot,
     mut destination: noko_session::SessionSnapshot,
@@ -408,7 +441,7 @@ pub fn commit_preserved<S: noko_session::RerunStore + noko_session::SessionStore
     payloads: &Value,
     target: &noko_workflow::model::StepId,
     identity: (&str, &str),
-) -> Result<noko_session::SessionSnapshot, noko_session::StoreError> {
+) -> Result<noko_session::RerunCommit, noko_session::StoreError> {
     use noko_session::{CommunicationId, ExecutionId, RerunCommit, SessionStatus, StoreError};
     use std::collections::BTreeMap;
     let invalid = || StoreError::InvalidHistory("rerun evidence is unavailable or invalid".into());
@@ -486,6 +519,11 @@ pub fn commit_preserved<S: noko_session::RerunStore + noko_session::SessionStore
             .ok_or_else(invalid)?;
         let mut execution = original.clone();
         execution.execution_id = execution_ids.get(old_id).ok_or_else(invalid)?.clone();
+        // Riela imports no usage: it must not count against this session's budget.
+        execution.tokens = 0;
+        if let Some(metadata) = execution.metadata.as_object_mut() {
+            metadata.remove(crate::usage::USAGE_METADATA_KEY);
+        }
         if let Some(output) = execution
             .accepted_output
             .as_mut()
@@ -533,18 +571,17 @@ pub fn commit_preserved<S: noko_session::RerunStore + noko_session::SessionStore
         &mut destination.metadata,
         replay.variables,
     )?;
-    store.commit_rerun(&RerunCommit {
+    Ok(RerunCommit {
         expected_source: source.clone(),
         expected_ancestors: ancestors.into_values().collect(),
         selected_execution_ids: selected,
         review_execution_ids: replay.execution_ids,
         expected_review_receipts: replay.receipt_bindings,
         preserve_history: true,
-        destination: destination.clone(),
+        destination,
         owner: identity.0.to_owned(),
         workflow_name: identity.1.to_owned(),
-    })?;
-    Ok(destination)
+    })
 }
 
 fn resolve_origin(

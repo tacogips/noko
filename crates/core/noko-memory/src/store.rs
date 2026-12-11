@@ -107,7 +107,7 @@ impl<'a> MemoryStore<'a> {
         let mut conn = Connection::open_with_flags(&path, flags)?;
         conn.busy_timeout(Duration::from_millis(5_000))?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if existing && version != 7 {
+        if existing && version != 7 && version != 8 {
             return Err(MemoryError::UnsupportedSchema(version));
         }
         conn.pragma_update(None, "foreign_keys", true)?;
@@ -116,6 +116,20 @@ impl<'a> MemoryStore<'a> {
             conn.pragma_update(None, "journal_mode", "DELETE")?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             crate::schema::create(&tx)?;
+            tx.commit()?;
+        }
+        if existing && version == 7 {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let locked_version: i64 =
+                tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            match locked_version {
+                7 => {
+                    records::schema(&tx)?;
+                    history::migrate(&tx, id.as_str())?;
+                }
+                8 => {}
+                other => return Err(MemoryError::UnsupportedSchema(other)),
+            }
             tx.commit()?;
         }
         Ok(Some(conn))
@@ -206,6 +220,9 @@ impl<'a> MemoryStore<'a> {
 
 /// Workflow-scoped durable record APIs.
 pub mod records;
+
+mod history;
+pub use history::{RecordVersion, RetirementScope};
 
 /// Atomic snapshot operations.
 pub mod snapshot;

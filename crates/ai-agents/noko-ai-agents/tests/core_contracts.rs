@@ -11,7 +11,7 @@ use std::str::FromStr;
 
 proptest! {
     #[test]
-    fn vendor_roundtrips(index in 0usize..9) {
+    fn vendor_roundtrips(index in 0usize..Vendor::ALL.len()) {
         let vendor = Vendor::ALL[index];
         prop_assert_eq!(Vendor::from_str(vendor.as_str()), Ok(vendor));
         prop_assert!(!vendor.supports_mcp() || vendor.is_cli());
@@ -37,13 +37,41 @@ proptest! {
 
 #[test]
 fn vendor_capabilities_and_catalog_are_closed() {
-    assert_eq!(Vendor::ALL.len(), 10);
-    assert_eq!(Vendor::ALL.iter().filter(|v| v.is_cli()).count(), 5);
+    let expected = [
+        Vendor::ClaudeCode,
+        Vendor::Codex,
+        Vendor::Cursor,
+        Vendor::CursorAcp,
+        Vendor::KiroAcp,
+        Vendor::OpenCodeAcp,
+        Vendor::PiRpc,
+        Vendor::Antigravity,
+        Vendor::CursorApi,
+        Vendor::OpenAi,
+        Vendor::Anthropic,
+        Vendor::Gemini,
+        Vendor::OpenRouter,
+    ];
+    assert_eq!(
+        Vendor::ALL
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>(),
+        expected.into_iter().collect()
+    );
+    assert_eq!(Vendor::ALL.len(), expected.len());
+    for vendor in Vendor::ALL {
+        assert_eq!(Vendor::from_str(vendor.as_str()), Ok(vendor));
+    }
+    assert_eq!(Vendor::ALL.iter().filter(|v| v.is_cli()).count(), 8);
     assert_eq!(
         Vendor::ALL.iter().filter(|v| v.supports_models()).count(),
         5
     );
     assert!(Vendor::from_str("opencode").is_err());
+    assert_eq!(Vendor::OpenCodeAcp.default_executable(), Some("opencode"));
+    assert_eq!(Vendor::PiRpc.default_executable(), Some("pi"));
+    assert_eq!(Vendor::PiRpc.as_str(), "pi-rpc");
+    assert!(Vendor::PiRpc.is_cli());
     assert_eq!(
         Vendor::Antigravity.pricing_lookup_keys("m"),
         ["gemini/m", "m"]
@@ -300,6 +328,7 @@ async fn scripted_executor_delivers_events_permissions_and_home_kept() {
         permissions: PermissionMode::Ask,
         mcp_servers: vec![],
         vendor_session_id: None,
+        session_reuse: false,
         retry: RetryPolicy {
             max_attempts: 1,
             initial_delay_ms: 0,
@@ -541,6 +570,7 @@ async fn scripted_permission_finishes_cancellation_cleanup_before_returning() {
         permissions: PermissionMode::Ask,
         mcp_servers: vec![],
         vendor_session_id: None,
+        session_reuse: false,
         retry: RetryPolicy {
             max_attempts: 1,
             initial_delay_ms: 0,

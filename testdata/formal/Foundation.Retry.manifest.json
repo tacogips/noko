@@ -1,0 +1,35 @@
+{
+  "module": "Foundation.Retry",
+  "seeds": {
+    "attempts": "759e10b93763112338a51a735596cea4",
+    "backoff": "4533a8cd8775c6b7fc0ee80ba423680f",
+    "capDelay": "284c318f936ef0b7d1900f476814d22b",
+    "maxDurationMs": "e70e4929a24e36762763667decab5efc",
+    "next": "5093d4bb1035e7c2559ffd4ea6b9f6a7",
+    "retryAfterDelay": "f7e61eabb8ccacc0339301495ce5e080",
+    "run": "a192bfb9f0cc0e945e6cd0f2406cc140",
+    "runLoop": "35b576c785842297a0080e2bef7657f3",
+    "satAdd": "8739dfafea4900f7781adf6882778d42",
+    "satMulPow2": "89a430d8fed856ea7aecff0b3d50a820"
+  },
+  "counts": {
+    "attempts": 200,
+    "backoff": 200,
+    "capDelay": 200,
+    "maxDurationMs": 1,
+    "next": 200,
+    "retryAfterDelay": 200,
+    "run": 200,
+    "runLoop": 200,
+    "satAdd": 200,
+    "satMulPow2": 200
+  },
+  "vectorsSha256": "06df5f9b862f646a4a1d44fa143fff2c12784a5f1e4a1274aa0b5c7331a88585",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/foundation/retry.rs": "2565c24b1eee48b3a848b0f50163778ddf970930d1c8ea325693c429f69ad712",
+    "formal/NokoSpec/Foundation/Retry.lean": "ed28c5c754158179beb5a87b2d4c1e91960007edd633e502c721779772fd9dca",
+    "formal/Oracle/Groups/Foundation/Codecs.lean": "c30efb658ccda014d052fd923fda016beefec96712b7388ad487252dfaa6c50c",
+    "formal/Oracle/Groups/Foundation/Codecs/Retry.lean": "326b197896661d95132543ce4b3170b0f687421bf0dd86666ca6706aebbe3d81",
+    "formal/Oracle/Groups/Foundation/Retry.lean": "c416937f4d54838a1671f76e651ae28e34f86b19f320ba09430eef88fc9122e6"
+  }
+}

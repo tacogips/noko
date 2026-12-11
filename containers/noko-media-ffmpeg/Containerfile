@@ -1,0 +1,54 @@
+FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS sources
+RUN rm -f /etc/apt/sources.list.d/* && \
+    printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261101T000000Z/ bookworm main\n' > /etc/apt/sources.list && \
+    apt-get update && apt-get install -y --allow-downgrades --no-install-recommends perl-base=5.36.0-7+deb12u3 ca-certificates curl gpg gpg-agent build-essential pkg-config xz-utils && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+RUN set -eux; \
+    curl -fsSLO https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz; \
+    curl -fsSLO https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz.asc; \
+    curl -fsSLo key.asc https://ffmpeg.org/ffmpeg-devel.asc; \
+    curl -fsSLo lame-3.100.tar.gz https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz; \
+    echo 'de668509caf9e35e3cd162473441fdb29538c6d96ed080292b3cf9e6fc5d558f  ffmpeg-7.1.5.tar.xz' | sha256sum -c -; \
+    echo 'ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e  lame-3.100.tar.gz' | sha256sum -c -; \
+    export GNUPGHOME="$(mktemp -d)"; \
+    gpg --batch --import key.asc; \
+    test "$(gpg --batch --with-colons --fingerprint | awk -F: '$1 == "fpr" { print $10; exit }')" = FCF986EA15E6E293A5644F10B4322F04D67658D8; \
+    gpg --batch --status-fd 1 --verify ffmpeg-7.1.5.tar.xz.asc ffmpeg-7.1.5.tar.xz | grep -F '[GNUPG:] VALIDSIG FCF986EA15E6E293A5644F10B4322F04D67658D8 '; \
+    rm -rf "$GNUPGHOME"; \
+    tar xf ffmpeg-7.1.5.tar.xz; tar xf lame-3.100.tar.gz; \
+    cd lame-3.100; ./configure --prefix=/opt/lame --disable-shared --enable-static --disable-frontend; make -j2; make install
+
+FROM sources AS compile
+RUN cd /build/ffmpeg-7.1.5 && \
+    PKG_CONFIG_PATH=/opt/lame/lib/pkgconfig ./configure \
+      --prefix=/opt/ffmpeg --pkg-config-flags=--static --extra-cflags=-I/opt/lame/include --extra-ldflags='-L/opt/lame/lib -static' --extra-libs='-lm -lpthread' \
+      --disable-everything --disable-x86asm --disable-network --disable-autodetect --disable-doc --disable-debug --disable-ffplay \
+      --enable-static --disable-shared --enable-ffprobe --enable-libmp3lame --enable-swscale --enable-swresample \
+      --enable-protocol=file,pipe,fd --enable-demuxer=wav,mp3,flac,ogg,mov,matroska,aac \
+      --enable-parser=aac,aac_latm,flac,h264,hevc,mjpeg,mpegaudio,opus,png,vp3,vp8,vp9,vorbis \
+      --enable-decoder=pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_u8,pcm_s8,pcm_f32le,pcm_f64le,mp3,mp3float,flac,vorbis,opus,aac,h264,hevc,vp8,vp9,mjpeg,png \
+      --enable-encoder=libmp3lame,mjpeg,rawvideo,pcm_s16le,wrapped_avframe --enable-muxer=mp3,image2pipe,rawvideo,null \
+      --enable-filter=silencedetect,aresample,aformat,anull,scale,fps,format,null,trim,atrim,transpose,hflip,vflip,rotate,crop && \
+    make -j2 && make install && \
+    mkdir -p /out/usr/bin /out/usr/share/licenses/ffmpeg /out/usr/share/licenses/lame && \
+    cp /opt/ffmpeg/bin/ffmpeg /opt/ffmpeg/bin/ffprobe /out/usr/bin/ && \
+    cp COPYING.LGPLv2.1 LICENSE.md /out/usr/share/licenses/ffmpeg/ && \
+    cp /build/lame-3.100/COPYING /out/usr/share/licenses/lame/
+
+FROM scratch AS media
+ARG REVISION
+LABEL org.opencontainers.image.source="https://github.com/tacogips/noko" org.opencontainers.image.revision="$REVISION" org.opencontainers.image.version="7.1.5" org.opencontainers.image.licenses="LGPL-2.1-or-later AND LGPL-2.0-or-later"
+COPY --from=compile /out/ /
+USER 65534:65534
+
+FROM sources AS fixture-build
+RUN cd /build/ffmpeg-7.1.5 && \
+    PKG_CONFIG_PATH=/opt/lame/lib/pkgconfig ./configure --prefix=/opt/ffmpeg --pkg-config-flags=--static --extra-cflags=-I/opt/lame/include --extra-ldflags='-L/opt/lame/lib -static' --extra-libs='-lm -lpthread' --disable-everything --disable-x86asm --disable-network --disable-autodetect --disable-doc --disable-debug --disable-ffplay --enable-static --disable-shared --enable-ffprobe --enable-libmp3lame --enable-swscale --enable-swresample --enable-protocol=file,pipe,fd --enable-indev=lavfi --enable-decoder=wrapped_avframe,pcm_s16le --enable-filter=testsrc2,sine,format,aformat,scale,aresample,null,anull,trim,atrim --enable-encoder=mjpeg,pcm_s16le,wrapped_avframe --enable-muxer=matroska && \
+    make -j2 && make install && mkdir -p /out/usr/bin /out/usr/share/licenses/ffmpeg /out/usr/share/licenses/lame && \
+    cp /opt/ffmpeg/bin/ffmpeg /opt/ffmpeg/bin/ffprobe /out/usr/bin/ && cp COPYING.LGPLv2.1 LICENSE.md /out/usr/share/licenses/ffmpeg/ && cp /build/lame-3.100/COPYING /out/usr/share/licenses/lame/
+FROM scratch AS fixturegen
+ARG REVISION
+LABEL org.opencontainers.image.source="https://github.com/tacogips/noko" org.opencontainers.image.revision="$REVISION" org.opencontainers.image.version="7.1.5" org.opencontainers.image.licenses="LGPL-2.1-or-later AND LGPL-2.0-or-later"
+COPY --from=fixture-build /out/ /
+USER 65534:65534

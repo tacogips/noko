@@ -1,0 +1,28 @@
+{
+  "module": "Plugins.Storage.Anydoc",
+  "seeds": {
+    "admitRequest": "d02b60a64a705619f8a90a3a46c4a0df",
+    "detectFormat": "84535b4dd81c8c9b24c38bc52e31bca0",
+    "operatorPolicyFixture": "6a537dfb92644231af8cb35b02e83b21",
+    "pluginModeBlocked": "cbab04d0251a53ad316382a781518c40",
+    "validVersion": "f022337a27d0b6175fb9608fbd1934fc",
+    "workflowEnvelope": "ea8389151233dd3176c0d5d48ad43405",
+    "workflowExitCode": "5b105c81e6d687c750f026fa63f938f0"
+  },
+  "counts": {
+    "admitRequest": 200,
+    "detectFormat": 200,
+    "operatorPolicyFixture": 1,
+    "pluginModeBlocked": 4,
+    "validVersion": 200,
+    "workflowEnvelope": 200,
+    "workflowExitCode": 3
+  },
+  "vectorsSha256": "b134b3da766ddafe08086fbf1846b275b1d4233b60daea3cb982997f2bb72d8a",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_storage/anydoc.rs": "78bd734a90425cf5a5cc6604fa96392c0a283dd4eee6802af97535e6619f48ee",
+    "formal/NokoSpec/Plugins/Storage/Anydoc.lean": "13e74bf67e4c45311e6aacf85676a4279a83e1b267b1a2790b2dc8dc92a68e4d",
+    "formal/Oracle/Groups/PluginsStorage/Anydoc.lean": "9d5c30eaea2fc44b9ef1488f8b3251370b544fd3a7808fa6c67d65328c4dabb4",
+    "formal/Oracle/Groups/PluginsStorage/Codecs/Anydoc.lean": "6caee824e4233e43535370736435db3bfbfaa2cb54e884db20aefbae8937e954"
+  }
+}

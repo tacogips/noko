@@ -1,0 +1,76 @@
+id = "feat-surface-provider-add-236f975d"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[http_mocks]]
+name = "vendor"
+
+[[http_mocks.routes]]
+method = "GET"
+path = "/v1/models"
+responses = [{ status = 200, body = '{"data":[]}' }]
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".noko/nokoapp/providers.json", ".riela/**"]
+exclude = ["**/*.lock", "**/*.sqlite*", "**/runtime-records/**", "**/sessions/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["provider", "add", "--id", "synthetic", "--driver", "official/anthropic-sdk"]
+args_noko = ["provider", "save", "synthetic", "--driver", "anthropic", "--base-url", "${mock:vendor}", "--api-key-env", "ANTHROPIC_API_KEY"]
+difference = "DIFF-CATALOG-PROVIDER-SAVE"
+env = { ANTHROPIC_BASE_URL = "${mock:vendor}", ANTHROPIC_API_KEY = "synthetic" }
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["provider", "show", "synthetic"]
+env = { ANTHROPIC_BASE_URL = "${mock:vendor}", ANTHROPIC_API_KEY = "synthetic" }
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".noko/nokoapp/providers.json", ".riela/**"]
+exclude = ["**/*.lock", "**/*.sqlite*", "**/runtime-records/**", "**/sessions/**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+# The save operation has a product-specific output shape.
+[[compare]]
+projection = "/steps/1/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/mock_trace_delta"
+rule = "side-effects"
+
+[[compare]]
+projection = "/steps/2/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/2/stdout"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/mock_trace_delta"
+rule = "side-effects"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 3

@@ -1,0 +1,40 @@
+{
+  "module": "Plugins.Social.XWrite",
+  "seeds": {
+    "admitMutation": "93df71278a6cda1c265801157ad23d7c",
+    "articleSelection": "59b9c8d61957ae503a9fb4808de7ce93",
+    "articleSupports": "3c6b5edafb9eacd09e3ffe1354cd8f88",
+    "attachmentFixture": "2bdc3098db4312ef4cf684f941493ce6",
+    "dmSelection": "1105531436059c85778fa5b061a54aaa",
+    "dmSupports": "196fdc73cc81705dd82cec476efd3fdd",
+    "listSelection": "39e988ed5fe1423feed06b8f9cdf515b",
+    "listSupports": "63d46e54d53c699cabbc5c280b949e90",
+    "openapiSelection": "399e04a1379f62ded503b3a26671b09c",
+    "openapiSupports": "23a663fcbdcf71014fa6732b593947f4",
+    "readBounded": "8e6b026ccda4c2842baba23ccb3ec656",
+    "readerOptions": "1b82404ebf5601ba8d9d7100de66e825",
+    "validId": "031ba1b139b4a07fae28614c71844010"
+  },
+  "counts": {
+    "admitMutation": 4,
+    "articleSelection": 200,
+    "articleSupports": 200,
+    "attachmentFixture": 6,
+    "dmSelection": 200,
+    "dmSupports": 200,
+    "listSelection": 200,
+    "listSupports": 200,
+    "openapiSelection": 200,
+    "openapiSupports": 200,
+    "readBounded": 200,
+    "readerOptions": 4,
+    "validId": 200
+  },
+  "vectorsSha256": "40554e6659c4c7ba42bc0e575482fde164251b2f7ab9b21c6816ecbaad8a5611",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_social/x_write.rs": "003c81d5a64c3a53f3e746e8c56c9e69a0b427a9a04b56bfe7413e142ee5b15f",
+    "formal/NokoSpec/Plugins/Social/XWrite.lean": "e6b6816825c0569d279af2c0175a4d9dfc86b146fec0e7fcf25d378885481f45",
+    "formal/Oracle/Groups/PluginsSocial/Codecs/XWrite.lean": "e8ac783f14067921aeaec7832f317738985318e97c578a76544337bb24233331",
+    "formal/Oracle/Groups/PluginsSocial/XWrite.lean": "46959fdf727e94b76ac9b7a81934b061fd588798103cb183cc97cb6c9c5917c1"
+  }
+}

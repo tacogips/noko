@@ -1,0 +1,41 @@
+{
+  "mode": "strict",
+  "nodes": {
+    "manager": [
+      {
+        "output": {
+          "when": {
+            "rejected": true
+          },
+          "payload": {
+            "approved": false
+          }
+        }
+      }
+    ],
+    "accepted": [
+      {
+        "output": {
+          "when": {
+            "always": true
+          },
+          "payload": {
+            "selected": "accepted"
+          }
+        }
+      }
+    ],
+    "rejected": [
+      {
+        "output": {
+          "when": {
+            "always": true
+          },
+          "payload": {
+            "selected": "rejected"
+          }
+        }
+      }
+    ]
+  }
+}

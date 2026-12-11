@@ -1,0 +1,189 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-example-step-json",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"exitCode\":0,\"nodeExecutions\":1,\"recovery\":{\"attemptNumber\":1,\"childSessionIds\":[],\"entryMode\":\"run\",\"inputReusePolicy\":\"fresh-input\",\"preservedFailureEvidenceRefs\":[],\"reason\":\"initial run\"},\"rootOutput\":{\"text\":\"Synthetic response\"},\"session\":{\"createdAt\":\"2026-12-10T02:12:04Z\",\"currentStepId\":\"main-worker\",\"definitionSource\":{\"digest\":\"bc073349afe68b0a26a270b3fd2d618cff93e3f9289956340a4f2f2da72dc3e2\",\"kind\":\"file\",\"sourcePath\":\"${fixture}\\/riela\\/synthetic-agent\",\"sourceScope\":\"direct\",\"workflowName\":\"synthetic-agent\"},\"effectiveStepBudget\":4,\"entryStepId\":\"main-worker\",\"executions\":[{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T02:12:13Z\",\"isRootOutput\":true,\"payload\":{\"text\":\"Synthetic response\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"gpt-5\",\"provider\":\"codex\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"codex-agent\",\"backendEventCount\":4,\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T02:12:05Z\",\"executionId\":\"main-worker-attempt-1-exec-1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"fc9d760de4166f74236694e3cbbadc5b8a87f9a2af6132634fa97979e053604f\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"755f70d8adaa775bebb0966171a9134eaced0bdfeddf2b98467fade7046a15d9\"},\"arguments\":{},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"synthetic-agent-session-1\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"main-worker\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"synthetic-agent-session-1\"}},\"workflowDescription\":\"Synthetic ACP worker\",\"workflowId\":\"synthetic-agent\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"main-worker\\\",\\\"workflowExecutionId\\\":\\\"synthetic-agent-session-1\\\"}}\"},\"lastBackendEventAt\":\"2026-12-10T02:12:13Z\",\"lastBackendEventType\":\"stop\",\"nodeId\":\"main-worker\",\"recentBackendEvents\":[{\"at\":\"2026-12-10T02:12:12Z\",\"channel\":\"assistant\",\"content\":\"Synthetic response\",\"eventType\":\"agent_message_chunk\",\"sequence\":1},{\"at\":\"2026-12-10T02:12:13Z\",\"channel\":\"usage\",\"eventType\":\"usage_update\",\"sequence\":2},{\"at\":\"2026-12-10T02:12:13Z\",\"channel\":\"lifecycle\",\"eventType\":\"reported_model\",\"sequence\":3},{\"at\":\"2026-12-10T02:12:13Z\",\"channel\":\"lifecycle\",\"eventType\":\"stop\",\"sequence\":4}],\"status\":\"completed\",\"stepId\":\"main-worker\",\"streamedResponseText\":\"Synthetic response\",\"updatedAt\":\"2026-12-10T02:12:13Z\",\"usage\":{\"inputTokens\":0,\"outputTokens\":0,\"providerRaw\":{},\"totalTokens\":0}}],\"instanceConfiguration\":{},\"instanceIdentity\":\"default\",\"instanceKind\":\"default\",\"reviewFindings\":[],\"rootSessionId\":\"synthetic-agent-session-1\",\"sessionId\":\"synthetic-agent-session-1\",\"status\":\"completed\",\"updatedAt\":\"2026-12-10T02:12:13Z\",\"workflowId\":\"synthetic-agent\"},\"status\":\"completed\",\"transitions\":0,\"workflowId\":\"synthetic-agent\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "exitCode": 0,
+            "nodeExecutions": 1,
+            "recovery": {
+              "attemptNumber": 1,
+              "childSessionIds": [],
+              "entryMode": "run",
+              "inputReusePolicy": "fresh-input",
+              "preservedFailureEvidenceRefs": [],
+              "reason": "initial run"
+            },
+            "rootOutput": {
+              "text": "Synthetic response"
+            },
+            "session": {
+              "createdAt": "2026-12-10T02:12:04Z",
+              "currentStepId": "main-worker",
+              "definitionSource": {
+                "digest": "bc073349afe68b0a26a270b3fd2d618cff93e3f9289956340a4f2f2da72dc3e2",
+                "kind": "file",
+                "sourcePath": "${fixture}/riela/synthetic-agent",
+                "sourceScope": "direct",
+                "workflowName": "synthetic-agent"
+              },
+              "effectiveStepBudget": 4,
+              "entryStepId": "main-worker",
+              "executions": [
+                {
+                  "acceptedOutput": {
+                    "acceptedAt": "2026-12-10T02:12:13Z",
+                    "isRootOutput": true,
+                    "payload": {
+                      "text": "Synthetic response"
+                    },
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "adapterOutput": {
+                    "completionPassed": true,
+                    "model": "gpt-5",
+                    "provider": "codex",
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "attempt": 1,
+                  "backend": "codex-agent",
+                  "backendEventCount": 4,
+                  "backendWorkingDirectory": "${fixture}",
+                  "createdAt": "2026-12-10T02:12:05Z",
+                  "executionId": "main-worker-attempt-1-exec-1",
+                  "inputSnapshot": {
+                    "_rielaHistoryContract": {
+                      "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                      "payloadDigest": "fc9d760de4166f74236694e3cbbadc5b8a87f9a2af6132634fa97979e053604f",
+                      "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                      "workflowDigest": "755f70d8adaa775bebb0966171a9134eaced0bdfeddf2b98467fade7046a15d9"
+                    },
+                    "arguments": {},
+                    "freshPromptText": "Return the synthetic result.",
+                    "mergedVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "main-worker",
+                        "workflowExecutionId": "synthetic-agent-session-1"
+                      },
+                      "availableMemories": {
+                        "node": [],
+                        "workflow": []
+                      },
+                      "memoryCommandHelp": "",
+                      "nodeId": "main-worker",
+                      "nodeKind": "worker",
+                      "runtimeVariables": {
+                        "_rielaInput": {
+                          "communicationIds": [],
+                          "messages": [],
+                          "sourceStepIds": [],
+                          "stepId": "main-worker",
+                          "workflowExecutionId": "synthetic-agent-session-1"
+                        }
+                      },
+                      "workflowDescription": "Synthetic ACP worker",
+                      "workflowId": "synthetic-agent"
+                    },
+                    "promptText": "Return the synthetic result.",
+                    "resumedPromptText": "Return the synthetic result.",
+                    "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"synthetic-agent-session-1\"}}"
+                  },
+                  "lastBackendEventAt": "2026-12-10T02:12:13Z",
+                  "lastBackendEventType": "stop",
+                  "nodeId": "main-worker",
+                  "recentBackendEvents": [
+                    {
+                      "at": "2026-12-10T02:12:12Z",
+                      "channel": "assistant",
+                      "content": "Synthetic response",
+                      "eventType": "agent_message_chunk",
+                      "sequence": 1
+                    },
+                    {
+                      "at": "2026-12-10T02:12:13Z",
+                      "channel": "usage",
+                      "eventType": "usage_update",
+                      "sequence": 2
+                    },
+                    {
+                      "at": "2026-12-10T02:12:13Z",
+                      "channel": "lifecycle",
+                      "eventType": "reported_model",
+                      "sequence": 3
+                    },
+                    {
+                      "at": "2026-12-10T02:12:13Z",
+                      "channel": "lifecycle",
+                      "eventType": "stop",
+                      "sequence": 4
+                    }
+                  ],
+                  "status": "completed",
+                  "stepId": "main-worker",
+                  "streamedResponseText": "Synthetic response",
+                  "updatedAt": "2026-12-10T02:12:13Z",
+                  "usage": {
+                    "inputTokens": 0,
+                    "outputTokens": 0,
+                    "providerRaw": {},
+                    "totalTokens": 0
+                  }
+                }
+              ],
+              "instanceConfiguration": {},
+              "instanceIdentity": "default",
+              "instanceKind": "default",
+              "reviewFindings": [],
+              "rootSessionId": "synthetic-agent-session-1",
+              "sessionId": "synthetic-agent-session-1",
+              "status": "completed",
+              "updatedAt": "2026-12-10T02:12:13Z",
+              "workflowId": "synthetic-agent"
+            },
+            "status": "completed",
+            "transitions": 0,
+            "workflowId": "synthetic-agent"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "[]\n",
+        "stderr": "",
+        "events": [
+          []
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

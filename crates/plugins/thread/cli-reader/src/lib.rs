@@ -46,11 +46,18 @@ async fn run_with_target(args: &[String], env: &EnvMap, target: Target) -> Resul
             let redirect = resolve(&o, env, "redirect-uri", Key::RedirectUri)
                 .map_err(|e| e.to_string())?
                 .ok_or("invalid Threads input")?;
-            local::auth_url(
+            let state = o.get("state").map_or("", String::as_str);
+            let pinned = noko_plugin_thread_core::env::resolve(env, Key::RedirectUri)
+                .map_err(|e| e.to_string())?
+                .filter(|uri| !uri.is_empty())
+                .ok_or("invalid Threads input")?;
+            local::auth_url_pkce(
                 &id,
                 &redirect,
                 READER_SCOPES,
-                o.get("state").map_or("", String::as_str),
+                state,
+                get("code-verifier")?,
+                pinned,
             )
             .map_err(|e| e.to_string())?
         }
@@ -70,8 +77,24 @@ async fn run_with_target(args: &[String], env: &EnvMap, target: Target) -> Resul
             .to_owned()
         }
         "webhook-parse" => {
-            let data = std::fs::read(get("file")?)
+            use std::io::Read;
+            let file = std::fs::File::open(get("file")?)
                 .map_err(|_| "could not read webhook payload".to_owned())?;
+            let mut data = Vec::new();
+            file.take((local::MAX_WEBHOOK_BODY + 1) as u64)
+                .read_to_end(&mut data)
+                .map_err(|_| "could not read webhook payload".to_owned())?;
+            if data.len() > local::MAX_WEBHOOK_BODY {
+                return Err("invalid Threads input".into());
+            }
+            if o.get("unverified").map(String::as_str) != Some("true") {
+                let secret = resolve(&o, env, "client-secret", Key::AppSecret)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("invalid Threads input")?;
+                if !local::verify_webhook_signature(secret.as_bytes(), &data, get("signature")?) {
+                    return Err("invalid Threads input".into());
+                }
+            }
             let value = local::webhook_parse(&data).map_err(|e| e.to_string())?;
             safe_json(
                 &serde_json::to_vec(&value).map_err(|_| "invalid Threads input")?,
@@ -129,14 +152,46 @@ async fn run_with_target(args: &[String], env: &EnvMap, target: Target) -> Resul
             safe_json(&data, &secret_values, false).map_err(|e| e.to_string())?
         }
     };
-    Ok(redact::scrub(
+    redact::scrub(
         &result,
         &secret_values.iter().map(String::as_str).collect::<Vec<_>>(),
-    ))
+    )
+    .map_err(|error| error.to_string())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn webhook_parse_fails_closed_unless_explicitly_unverified() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), br#"{"entry":[]}"#).unwrap();
+        let path = file.path().to_str().unwrap();
+        let mut env = EnvMap::new();
+        env.insert("THREADS_APP_SECRET".into(), "synthetic".into());
+        let base = ["webhook-parse", "--file", path];
+        assert!(run(&base.map(str::to_owned), &env).await.is_err());
+        for signature in [
+            "bad",
+            "sha256=0000000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            let args =
+                ["webhook-parse", "--file", path, "--signature", signature].map(str::to_owned);
+            assert!(run(&args, &env).await.is_err());
+        }
+        let args = [
+            "webhook-parse",
+            "--file",
+            path,
+            "--signature",
+            "sha256=e287bce848a4e863e22a1742a6d25dc541ac6e4d5bdde582dfe47b7e639bf5c4",
+        ]
+        .map(str::to_owned);
+        assert!(run(&args, &env).await.is_ok());
+        let args = ["webhook-parse", "--file", path, "--unverified"].map(str::to_owned);
+        assert!(run(&args, &EnvMap::new()).await.is_ok());
+        let args = ["webhook-parse", "--file", path, "--unverified=false"].map(str::to_owned);
+        assert!(run(&args, &env).await.is_err());
+    }
     #[tokio::test]
     async fn reader_help_and_tier_isolation() {
         let env = EnvMap::new();
@@ -187,6 +242,28 @@ mod tests {
             ["posts", "--user-id", "u", "--before", "a", "--after", "b"].map(str::to_owned);
         assert!(run(&invalid, &env).await.is_err());
     }
+    #[tokio::test]
+    async fn auth_url_requires_pkce_verifier() {
+        let mut env = EnvMap::new();
+        env.insert(
+            "NOKO_THREADS_REDIRECT_URI".into(),
+            "https://example.test/cb".into(),
+        );
+        let mut args = [
+            "auth-url",
+            "--client-id=id",
+            "--redirect-uri=https://example.test/cb",
+            "--state=state",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert!(run(&args, &env).await.is_err());
+        args.push("--code-verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".into());
+        let output = run(&args, &env).await.unwrap();
+        assert!(output.contains("code_challenge_method=S256"));
+        assert!(output.contains("code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
+    }
+
     #[tokio::test]
     async fn attached_options_enforce_validation_and_scrubbing() {
         let env = EnvMap::new();

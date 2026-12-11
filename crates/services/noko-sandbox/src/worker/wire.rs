@@ -317,6 +317,7 @@ pub enum WorkerFailureCode {
     InvalidInput,
     PolicyBlocked,
     Timeout,
+    Cancelled,
     InvalidOutput,
     TemplateResolutionFailed,
 }

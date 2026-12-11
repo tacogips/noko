@@ -1,0 +1,40 @@
+id = "plug-other-a1-meta-marketing-enabled-json"
+products = ["noko"]
+netguard = "product"
+fixture = "fixtures/plug-other-a1/meta-marketing"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:\"name\":\"meta-marketing\",\"source\":\"installed\",\"state\":\"enabled\""
+
+[env]
+HOME = "${fixture}/home"
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "disable", "meta-marketing"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "enable", "meta-marketing"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+difference = "DIFF-PLUG-OTHER-A1-META-MARKETING-ENABLED-JSON"
+args = ["plugin", "list", "--output", "json"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/3"
+rule = "upstream-absent"

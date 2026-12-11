@@ -1,0 +1,19 @@
+//! Local, isolated client for the Lean formal oracle.
+pub mod adapter;
+pub mod adapters;
+pub mod aeneas_boundary;
+pub mod canon;
+pub mod config;
+pub mod coverage;
+pub mod r#gen;
+pub mod generate;
+pub mod interop;
+pub mod live;
+pub mod manifest;
+pub mod plugin_ledger;
+pub mod pool;
+pub mod protocol;
+pub mod registry;
+pub mod storediff;
+pub mod vectors;
+pub mod worker;

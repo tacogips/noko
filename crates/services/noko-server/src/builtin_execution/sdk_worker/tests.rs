@@ -9,10 +9,11 @@ fn grant() -> SdkWorkerGrant {
     SdkWorkerGrant {
         workflow_id: WorkflowId::new("flow").unwrap(),
         kind: SdkWorkerKind::Codex,
-        cursor_launcher: None,
+        acp_launcher: None,
         credential: SecretString::new("synthetic-secret"),
         base_url: None,
         models: ["allowed".into()].into(),
+        allowed_tool_kinds: Default::default(),
         default_model: "allowed".into(),
         timeout: Duration::from_secs(2),
         max_prompt_bytes: 100,
@@ -199,24 +200,50 @@ fn sdk_worker_output_rejects_overflow_and_forgery_and_redacts() {
 #[path = "transport_tests.rs"]
 mod transport_tests;
 
+#[cfg(unix)]
 #[test]
 fn cursor_grant_admits_only_acp_configuration_without_http_fields() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let launcher = cwd.join("launcher");
+    std::fs::write(&launcher, "fixture").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
     let workflow = WorkflowId::new("flow").unwrap();
-    let grant = SdkWorkerGrant::cursor_acp(
+    let mut grant = SdkWorkerGrant::cursor_acp(
         workflow.clone(),
-        "/trusted/launcher".into(),
-        "/trusted/work".into(),
+        launcher,
+        cwd,
         Duration::from_secs(1),
         100,
         1024,
     );
+    assert!(
+        grant
+            .authorize(&workflow, SdkWorkerKind::Cursor, false)
+            .is_none()
+    );
+    grant.models.insert("allowed".into());
+    grant.default_model = "allowed".into();
     let auth = grant
         .authorize(&workflow, SdkWorkerKind::Cursor, false)
         .unwrap();
     let valid = json!({"promptTemplate":"hello"});
     let parsed = config::parse(Some("1"), valid.as_object().unwrap(), &Value::Null, &auth).unwrap();
-    assert!(parsed.model.is_empty());
-    for field in ["model", "maxTokens", "systemPromptTemplate"] {
+    assert_eq!(parsed.model, "allowed");
+    let explicit = json!({"promptTemplate":"hello", "model":"allowed"});
+    assert!(
+        config::parse(
+            Some("1"),
+            explicit.as_object().unwrap(),
+            &Value::Null,
+            &auth
+        )
+        .is_ok()
+    );
+    let wrong = json!({"promptTemplate":"hello", "model":"other"});
+    assert!(config::parse(Some("1"), wrong.as_object().unwrap(), &Value::Null, &auth).is_err());
+    for field in ["maxTokens", "systemPromptTemplate"] {
         let mut invalid = valid.as_object().unwrap().clone();
         invalid.insert(field.into(), json!("untrusted"));
         assert!(config::parse(Some("1"), &invalid, &Value::Null, &auth).is_err());

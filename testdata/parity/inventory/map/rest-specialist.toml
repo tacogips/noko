@@ -1,0 +1,7 @@
+[[mapping]]
+id = "surface:specialist.serve"
+scenarios = ["feat-rest-specialist-once", "feat-rest-specialist-live-config"]
+
+[[mapping]]
+id = "surface:specialist.reconcile"
+scenarios = ["feat-rest-specialist-reconcile-delivery-usage", "feat-rest-specialist-reconcile-dispatch-usage"]

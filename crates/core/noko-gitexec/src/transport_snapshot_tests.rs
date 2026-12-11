@@ -40,15 +40,20 @@ fn snapshot_checks_evidence_destination_head_and_tracking() {
     let mut run = |spec: CommandSpec| -> Result<RunResult, FsafeError> {
         let args = &spec.args;
         let last = args.last().unwrap().as_str();
-        let value = if spec.stdout_limit == Some(4096) {
-            match last {
-                "--show-toplevel" => top.to_string_lossy().into_owned(),
-                "--absolute-git-dir" | "--git-common-dir" => common.to_string_lossy().into_owned(),
-                "objects" => common.join("objects").to_string_lossy().into_owned(),
-                "index" => common.join("index").to_string_lossy().into_owned(),
-                "--show-object-format" => "sha1".into(),
-                _ => panic!("discovery {last}"),
-            }
+        let value = if spec.args.iter().any(|arg| arg == "rev-parse")
+            && spec
+                .args
+                .last()
+                .is_some_and(|arg| arg == "--show-object-format")
+        {
+            format!(
+                "{}\n{}\n{}\n{}\n{}\nsha1",
+                top.display(),
+                common.display(),
+                common.display(),
+                common.join("objects").display(),
+                common.join("index").display()
+            )
         } else if args.iter().any(|a| a == "--get-all") {
             match last {
                 "branch.task.remote" | "branch.task.merge" => {

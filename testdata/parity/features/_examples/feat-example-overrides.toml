@@ -1,0 +1,17 @@
+id = "feat-example-overrides"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["session", "list", "--session-store", "${case_tmp}/sessions", "--output", "json"]
+args_noko = ["session", "list", "--output", "json", "--session-store", "${case_tmp}/sessions"]
+env_riela = { PARITY_PRODUCT_SHAPE = "riela" }
+difference = "DIFF-EXAMPLE-OVERRIDES"
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"

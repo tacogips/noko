@@ -50,7 +50,14 @@ async fn durable_fifo_retries_reopen_and_scope() {
     let clock = SystemClock;
     let workflow = WorkflowId::new("flow").unwrap();
     let host = || MemoryBuiltinWorkflow {
-        store: OwnerMemoryStore::new(&OwnerRoot::new(&dir, "test-owner").unwrap(), &clock),
+        store: OwnerMemoryStore::new(
+            &OwnerRoot::new(
+                &dir,
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+            )
+            .unwrap(),
+            &clock,
+        ),
         workflow_id: workflow.clone(),
         allowed_memories: BTreeSet::from(["allowed".into()]),
         query_limits: Default::default(),
@@ -140,7 +147,14 @@ async fn pending_capacity_is_bounded_and_independent_between_scopes() {
     let clock = SystemClock;
     let workflow = WorkflowId::new("flow").unwrap();
     let host = MemoryBuiltinWorkflow {
-        store: OwnerMemoryStore::new(&OwnerRoot::new(&dir, "test-owner").unwrap(), &clock),
+        store: OwnerMemoryStore::new(
+            &OwnerRoot::new(
+                &dir,
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+            )
+            .unwrap(),
+            &clock,
+        ),
         workflow_id: workflow.clone(),
         allowed_memories: BTreeSet::from(["allowed".into()]),
         query_limits: Default::default(),
@@ -163,7 +177,14 @@ fn concurrent_claims_are_serialized_and_receipts_are_bounded() {
     std::fs::create_dir(&dir).unwrap();
     let dir = dir.canonicalize().unwrap();
     let clock = SystemClock;
-    let store = OwnerMemoryStore::new(&OwnerRoot::new(&dir, "test-owner").unwrap(), &clock);
+    let store = OwnerMemoryStore::new(
+        &OwnerRoot::new(
+            &dir,
+            &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+        )
+        .unwrap(),
+        &clock,
+    );
     let id = MemoryId::new("allowed").unwrap();
     store
         .durable_queue(

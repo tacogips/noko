@@ -76,6 +76,7 @@ fn controlled_host() -> (
                 default_vendor: Vendor::Codex,
                 default_config: config(),
                 permission_cancel_grace: Duration::from_millis(250),
+                allowed_tool_kinds: Default::default(),
             },
             pipe_capacity: 32,
             clock: Arc::new(SystemClock),

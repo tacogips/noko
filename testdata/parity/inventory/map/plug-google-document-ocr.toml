@@ -1,0 +1,57 @@
+# Inventory selection; these mappings do not claim behavioral completion.
+
+[[mapping]]
+id = "binary:noko-google-document-ocr"
+scenarios = ["plug-binary-noko-google-document-ocr-c0f01e21"]
+
+[[mapping]]
+id = "binary:noko-google-document-ocr-deleter"
+scenarios = ["plug-binary-noko-google-document-ocr-deleter-ff1bba4d"]
+
+[[mapping]]
+id = "binary:noko-google-document-ocr-reader"
+scenarios = ["plug-binary-noko-google-document-ocr-reader-99384059"]
+
+[[mapping]]
+id = "binary:noko-google-document-ocr-writer"
+scenarios = ["plug-binary-noko-google-document-ocr-writer-1e9bf88a"]
+
+[[mapping]]
+id = "plugin:google-document-ocr:actions:delete"
+scenarios = ["plug-google-document-ocr-unverifiable-outbound"]
+
+[[mapping]]
+id = "plugin:google-document-ocr:actions:read"
+scenarios = ["plug-google-document-ocr-unverifiable-outbound"]
+
+[[mapping]]
+id = "plugin:google-document-ocr:actions:write"
+scenarios = ["plug-google-document-ocr-unverifiable-outbound"]
+
+[[mapping]]
+id = "plugin:google-document-ocr:commands:google-document-ocr-deleter"
+scenarios = ["plug-google-document-ocr-unverifiable-outbound"]
+
+[[mapping]]
+id = "plugin:google-document-ocr:commands:google-document-ocr-reader"
+scenarios = ["plug-google-document-ocr-unverifiable-outbound"]
+
+[[mapping]]
+id = "plugin:google-document-ocr:commands:google-document-ocr-writer"
+scenarios = ["plug-google-document-ocr-unverifiable-outbound"]
+
+[[mapping]]
+id = "tool:noko-google-document-ocr"
+scenarios = ["plug-google-document-ocr-unverifiable-outbound"]
+
+[[mapping]]
+id = "tool:noko-google-document-ocr-deleter"
+scenarios = ["plug-google-document-ocr-unverifiable-outbound"]
+
+[[mapping]]
+id = "tool:noko-google-document-ocr-reader"
+scenarios = ["plug-google-document-ocr-unverifiable-outbound"]
+
+[[mapping]]
+id = "tool:noko-google-document-ocr-writer"
+scenarios = ["plug-google-document-ocr-unverifiable-outbound"]

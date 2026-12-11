@@ -1,0 +1,34 @@
+{
+  "workflowId": "conditional-without-schema",
+  "defaults": {
+    "nodeTimeoutMs": 120000,
+    "maxLoopIterations": 3
+  },
+  "entryStepId": "review",
+  "nodes": [
+    {
+      "id": "review",
+      "nodeFile": "nodes/review.json"
+    },
+    {
+      "id": "done",
+      "nodeFile": "nodes/done.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "review",
+      "nodeId": "review",
+      "transitions": [
+        {
+          "toStepId": "done",
+          "label": "accepted"
+        }
+      ]
+    },
+    {
+      "id": "done",
+      "nodeId": "done"
+    }
+  ]
+}

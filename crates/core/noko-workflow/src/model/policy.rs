@@ -321,3 +321,11 @@ mod tests {
         assert!(validate_handover_template(DEFAULT_HANDOVER_TEMPLATE).is_ok());
     }
 }
+
+#[cfg(test)]
+mod formal_default_regression {
+    #[test]
+    fn stall_recovery_is_disabled_by_default() {
+        assert!(!super::resolve_stall_recovery(None, None, None, None).enabled);
+    }
+}

@@ -1,0 +1,16 @@
+{
+  "activationState": {
+    "wrappedValue": "active"
+  },
+  "diagnostics": [],
+  "mutable": true,
+  "nodeValidationResults": [],
+  "provenance": {
+    "wrappedValue": "mutable"
+  },
+  "sourceKind": "workflow",
+  "sourceScope": "user",
+  "valid": true,
+  "workflowDirectory": "<HOME>/.riela/temporary-workflows/worker-only-single-step",
+  "workflowId": "worker-only-single-step"
+}

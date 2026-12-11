@@ -110,6 +110,7 @@ async fn spawn_browser(
         working_dir: directory.to_owned(),
         read_paths: reads,
         write_paths: vec![],
+        deny_write_paths: Vec::new(),
         credential_paths: vec![],
         environment: HashMap::from([(
             "PLAYWRIGHT_BROWSERS_PATH".into(),

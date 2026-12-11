@@ -1,9 +1,14 @@
 //! Release catalog validation, rendering and vulnerability triage.
 #![forbid(unsafe_code)]
+pub mod bijection;
 pub mod manifest;
+pub mod pxdocs;
+
 pub mod render;
 pub mod triage;
 pub mod validate;
+
+pub use bijection::{CatalogCounts, reconcile_live_catalog};
 
 /// Errors encountered while reading or rendering release data.
 #[derive(Debug, thiserror::Error)]

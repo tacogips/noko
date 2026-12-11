@@ -394,7 +394,9 @@ pub fn check_files(root: &Path, config: &ArchConfig) -> anyhow::Result<Vec<ArchV
             let is_library = (relative.starts_with("crates")
                 && relative.components().any(|c| c.as_os_str() == "src"))
                 || (relative.starts_with("src") && relative != Path::new("src/main.rs"));
+            let parity_binary = relative == Path::new("crates/tooling/noko-parity/src/main.rs");
             if is_library
+                && !parity_binary
                 && !config
                     .env_exemptions
                     .iter()

@@ -1,0 +1,8 @@
+{
+  "coverage": "all nine operations with seeded sequences and catalogued divergences",
+  "excludedOps": [],
+  "seedAlgorithm": "ChaCha",
+  "sequences": 64,
+  "sha256": "407152e487c138b21a72129d7d8be8d135aae7d4cd4a0a0a53d4c64a459d9a97",
+  "store": "work"
+}

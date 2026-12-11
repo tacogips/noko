@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+noko-redact = { path = "../../../foundation/noko-redact" }
 noko-clock = { path = "../../../foundation/noko-clock" }
 noko-httpx = { path = "../../../foundation/noko-httpx" }
 base64 = { workspace = true }

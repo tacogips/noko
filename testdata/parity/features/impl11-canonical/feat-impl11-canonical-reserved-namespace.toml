@@ -1,0 +1,15 @@
+id = "feat-impl11-canonical-reserved-namespace"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/impl11-canonical/reserved"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "link", "${fixture}/plugin"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"

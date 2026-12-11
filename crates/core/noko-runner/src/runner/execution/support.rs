@@ -1,5 +1,28 @@
 use super::*;
 
+/// Tells the driver, when the run loop of a session ends in any way, to drop
+/// what it kept in memory for the run.
+pub(super) struct RunScope<'a> {
+    driver: &'a dyn StepExecutionDriver,
+    session: SessionId,
+}
+
+pub(super) fn run_scope<'a>(
+    driver: &'a dyn StepExecutionDriver,
+    session: &SessionId,
+) -> RunScope<'a> {
+    RunScope {
+        driver,
+        session: session.clone(),
+    }
+}
+
+impl Drop for RunScope<'_> {
+    fn drop(&mut self) {
+        self.driver.end_session_run(&self.session);
+    }
+}
+
 /// Preserve a running snapshot byte-for-byte so its pinned wave remains authoritative.
 pub(super) fn start_running(
     snapshot: &mut SessionSnapshot,
@@ -21,7 +44,7 @@ pub(super) fn start_running(
                 cancelled.updated_at = runtime.clock.now();
                 claim.release_claimed(&previous, &cancelled)?;
                 for observer in runtime.observers {
-                    observer.on_end(&RunEvent::SessionCompleted);
+                    observer.on_end(&RunEvent::SessionCancelled);
                 }
                 return Ok(Some(cancelled));
             }
@@ -95,6 +118,7 @@ pub(super) fn append_local_delivery(
     snapshot: &mut SessionSnapshot,
     execution_index: usize,
     next: Option<&StepId>,
+    label: Option<&noko_workflow::model::TransitionLabel>,
     created_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), SequentialRunError> {
     let invalid = || SequentialRunError::Publication("invalid local message delivery".into());
@@ -137,6 +161,8 @@ pub(super) fn append_local_delivery(
         payload: payload.clone(),
         created_order,
         created_at,
+        // Riela records the label of the selected transition on the message.
+        transition_condition: label.map(|label| label.as_str().to_owned()),
     });
     Ok(())
 }
@@ -193,7 +219,48 @@ pub(super) fn cancel_claimed_race(
         claim.publish_claimed(&cancelled, &cancelled, execution, true, None)?;
     }
     for observer in runtime.observers {
-        observer.on_end(&RunEvent::SessionCompleted);
+        observer.on_end(&RunEvent::SessionCancelled);
     }
     Ok(cancelled)
+}
+
+/// A cancelled run publishes nothing more, so an execution whose staged output
+/// still awaits publication (a fanout wave) ends with the session, as Riela ends
+/// running executions, and so does every session its wave admitted. The claim is kept: the host may still record how the run
+/// was entered, and the caller releases the reloaded snapshot.
+pub(super) fn cancel_staged_execution(
+    snapshot: &mut SessionSnapshot,
+    runtime: &SequentialRun<'_>,
+    claim: &dyn noko_session::ClaimedSessionStore,
+) -> Result<(), SequentialRunError> {
+    let previous = runtime.store.load(&snapshot.session_id)?;
+    let mut cancelled = previous.clone();
+    let Some(entry) = cancelled.executions.iter_mut().find(|entry| {
+        entry.status == ExecutionStatus::Running && entry.pending_route_publication().is_some()
+    }) else {
+        return Ok(());
+    };
+    entry.status = ExecutionStatus::Cancelled;
+    entry.failure_kind = Some(FailureKind::Cancelled);
+    entry.completed_at = Some(runtime.clock.now());
+    clear_output(entry);
+    cancelled.status = SessionStatus::Cancelled;
+    cancelled.failure_kind = Some(FailureKind::Cancelled);
+    cancelled.updated_at = runtime.clock.now();
+    // Every child of an already pinned wave ends and is fenced with its caller.
+    claim.cancel_claimed_family(&previous, &cancelled)?;
+    *snapshot = runtime.store.load(&snapshot.session_id)?;
+    Ok(())
+}
+
+/// Notify observers of the terminal state persisted in the session snapshot.
+pub(super) fn notify_terminal(snapshot: &SessionSnapshot, runtime: &SequentialRun<'_>) {
+    let event = match snapshot.status {
+        SessionStatus::Failed => RunEvent::SessionFailed,
+        SessionStatus::Cancelled => RunEvent::SessionCancelled,
+        _ => RunEvent::SessionCompleted,
+    };
+    for observer in runtime.observers {
+        observer.on_end(&event);
+    }
 }

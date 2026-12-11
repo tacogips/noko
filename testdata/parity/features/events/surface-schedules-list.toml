@@ -1,0 +1,38 @@
+id = "feat-surface-events-schedules-list-0692bb8d"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/events"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/event-root"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["events", "schedules", "list", "--event-root", "${fixture}/event-root", "--output", "json"]
+difference = "DIFF-EVENTS-SCHEDULES-LIST-OUTPUT"
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/event-root"
+paths = ["**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/events"
+rule = "noko-contract"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2

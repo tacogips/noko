@@ -1,0 +1,2 @@
+scope = "excluded"
+reason = "Local execution currently rejects cross-workflow publication."

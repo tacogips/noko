@@ -11,11 +11,21 @@ use http::{
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+static DEFAULT_ROOTS: LazyLock<Arc<rustls::RootCertStore>> = LazyLock::new(|| {
+    Arc::new(rustls::RootCertStore::from_iter(
+        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+    ))
+});
 #[derive(Clone, Default)]
 pub struct ClientOptions {
     pub timeout: Option<Duration>,
@@ -26,7 +36,7 @@ pub struct ClientOptions {
 }
 #[derive(Clone, Default)]
 pub struct HttpxClient {
-    options: ClientOptions,
+    pub(crate) options: ClientOptions,
 }
 pub trait HttpDoer: Send + Sync {
     fn execute<'a>(
@@ -201,7 +211,7 @@ impl HttpxClient {
         let mut stream = None;
         for addr in addrs {
             if let Some(guard) = &self.options.ip_guard {
-                guard.validate_ip(addr.ip())?;
+                guard.validate_endpoint_ip(url, addr.ip(), addr.port())?;
             }
             let dial = TcpStream::connect(addr);
             let result = tokio::select! { _=cancel.cancelled() => return Err(transport_error(tracker, std::io::Error::new(std::io::ErrorKind::Interrupted, "request cancelled"), ErrInfo { is_context: true, is_dns: false })), result=dial => result };
@@ -254,12 +264,9 @@ impl HttpxClient {
         if url.scheme() == "https" {
             tracker.step(Event::TlsStart);
             let config = self.options.tls_config.clone().unwrap_or_else(|| {
-                let roots = rustls::RootCertStore::from_iter(
-                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-                );
                 Arc::new(
                     rustls::ClientConfig::builder()
-                        .with_root_certificates(roots)
+                        .with_root_certificates(Arc::clone(&DEFAULT_ROOTS))
                         .with_no_client_auth(),
                 )
             });
@@ -357,5 +364,66 @@ impl HttpDoer for HttpxClient {
                 self.perform(request, cancel, &mut tracker).await
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod endpoint_guard_tests {
+    use super::*;
+    use std::{net::IpAddr, sync::Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Default)]
+    struct Guard(Mutex<Vec<(Url, IpAddr, u16)>>);
+    impl IpGuard for Guard {
+        fn validate_ip(&self, _: IpAddr) -> Result<(), HttpxError> {
+            Ok(())
+        }
+        fn validate_endpoint_ip(&self, url: &Url, ip: IpAddr, port: u16) -> Result<(), HttpxError> {
+            self.0.lock().unwrap().push((url.clone(), ip, port));
+            if url.path() == "/blocked" {
+                Err(HttpxError::SsrfBlocked { ip })
+            } else {
+                Ok(())
+            }
+        }
+    }
+    #[tokio::test]
+    async fn endpoint_guard_blocks_redirect_before_dial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: https://{address}/blocked\r\nContent-Length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let guard = Arc::new(Guard::default());
+        let client = HttpxClient::new(ClientOptions {
+            ip_guard: Some(guard.clone()),
+            redirect: RedirectPolicy::Follow(crate::RedirectRules::default()),
+            ..Default::default()
+        });
+        let request = Request::get(format!("http://{address}/start"))
+            .body(Bytes::new())
+            .unwrap();
+        assert!(matches!(
+            client.execute(request, &CancellationToken::new()).await,
+            Err(HttpxError::SsrfBlocked { .. })
+        ));
+        server.await.unwrap();
+        let calls = guard.0.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0.path(), "/blocked");
+        assert_eq!(calls[1].1, address.ip());
+        assert_eq!(calls[1].2, address.port());
     }
 }

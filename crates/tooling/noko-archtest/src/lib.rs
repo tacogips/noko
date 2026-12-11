@@ -1,5 +1,7 @@
 //! Architectural checks for a workspace.
 pub mod metadata;
+pub mod policy;
+pub use policy::{PolicyAllowlist, check_cutover_policy};
 pub mod rules;
 pub mod scan;
 
@@ -18,6 +20,10 @@ pub enum RuleId {
     GatewayBan,
     FileLengthLimit,
     CoreIsolation,
+    CutoverWording,
+    LegacyNamespace,
+    AppleWorkflowPlugin,
+    UnsafeExactSet,
 }
 
 /// A rule violation and its location.
@@ -29,9 +35,18 @@ pub struct ArchViolation {
 }
 
 /// Paths explicitly exempted from the environment isolation rule, relative to the root.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ArchConfig {
     pub env_exemptions: Vec<PathBuf>,
+}
+
+impl Default for ArchConfig {
+    fn default() -> Self {
+        Self {
+            // P7-01 / AMB-03: this root composition module captures the process environment.
+            env_exemptions: vec![PathBuf::from("src/composition/env.rs")],
+        }
+    }
 }
 
 /// Check all rules against the workspace at `root`.

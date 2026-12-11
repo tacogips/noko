@@ -1,0 +1,32 @@
+{
+  "id": "simple",
+  "nodes": [
+    {
+      "id": "one",
+      "kind": "agent"
+    },
+    {
+      "id": "two",
+      "kind": "agent"
+    }
+  ],
+  "steps": [
+    {
+      "id": "one",
+      "nodeId": "one"
+    },
+    {
+      "id": "two",
+      "nodeId": "two"
+    }
+  ],
+  "transitions": [
+    {
+      "fromStepId": "one",
+      "target": {
+        "kind": "local",
+        "toStepId": "two"
+      }
+    }
+  ]
+}

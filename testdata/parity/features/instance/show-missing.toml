@@ -1,0 +1,22 @@
+id = "feat-instance-show-missing"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["instance", "show", "synthetic-missing", "--scope", "project", "--output", "json"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/0/stdout"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/0/events"
+rule = "equivalent"

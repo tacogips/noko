@@ -41,6 +41,7 @@ pub struct PosixBackend {
     commit: PosixCommitOps,
     locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     closed: AtomicBool,
+    max_object_bytes: u64,
 }
 impl PosixBackend {
     pub fn open(
@@ -65,7 +66,13 @@ impl PosixBackend {
             commit: PosixCommitOps::new(mode, hook),
             locks: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            max_object_bytes: 1024 * 1024 * 1024,
         })
+    }
+    /// Set the maximum size of object bodies returned by this backend.
+    pub fn with_max_object_bytes(mut self, limit: u64) -> Self {
+        self.max_object_bytes = limit;
+        self
     }
     fn check_open(&self) -> Result<(), BackendError> {
         if self.closed.load(Ordering::Acquire) {
@@ -91,11 +98,11 @@ impl PosixBackend {
         *entry = Arc::downgrade(&lock);
         Ok(lock)
     }
-    pub(crate) fn read(
+    fn open_regular(
         &self,
         bucket: &BucketName,
         key: &ObjectKey,
-    ) -> Result<GetObjectResult, BackendError> {
+    ) -> Result<(std::fs::File, FileIdentity), BackendError> {
         let (parent, leaf) = self.mapper.parent(bucket, key, false)?;
         let fd = fs::openat(
             &parent,
@@ -114,12 +121,28 @@ impl PosixBackend {
         if fs::FileType::from_raw_mode(stat.st_mode) != fs::FileType::RegularFile {
             return Err(BackendError::AccessDenied);
         }
-        let mut file = std::fs::File::from(fd);
+        let file = std::fs::File::from(fd);
         let before =
             FileIdentity::from_metadata(&file.metadata().map_err(|_| BackendError::Internal)?);
+        Ok((file, before))
+    }
+    pub(crate) fn read(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<GetObjectResult, BackendError> {
+        let (mut file, before) = self.open_regular(bucket, key)?;
+        if before.size > self.max_object_bytes {
+            return Err(BackendError::EntityTooLarge);
+        }
         let mut body = Vec::new();
-        file.read_to_end(&mut body)
+        (&mut file)
+            .take(self.max_object_bytes.saturating_add(1))
+            .read_to_end(&mut body)
             .map_err(|_| BackendError::Internal)?;
+        if body.len() as u64 > self.max_object_bytes {
+            return Err(BackendError::EntityTooLarge);
+        }
         let after =
             FileIdentity::from_metadata(&file.metadata().map_err(|_| BackendError::Internal)?);
         if before != after || body.len() as u64 != after.size {
@@ -141,27 +164,112 @@ impl PosixBackend {
             body,
         })
     }
-    fn conditions(
+    fn head(&self, bucket: &BucketName, key: &ObjectKey) -> Result<ObjectMetadata, BackendError> {
+        self.metadata(bucket, key, false)
+    }
+
+    pub(crate) fn listing_metadata(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<ObjectMetadata, BackendError> {
+        self.metadata(bucket, key, true)
+    }
+
+    fn metadata(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        bounded: bool,
+    ) -> Result<ObjectMetadata, BackendError> {
+        let (mut file, before) = self.open_regular(bucket, key)?;
+        if bounded && before.size > self.max_object_bytes {
+            return Err(BackendError::EntityTooLarge);
+        }
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buffer = [0u8; 65536];
+        let mut size = 0u64;
+        loop {
+            let allowed = if bounded {
+                self.max_object_bytes
+                    .saturating_add(1)
+                    .saturating_sub(size)
+                    .min(buffer.len() as u64) as usize
+            } else {
+                buffer.len()
+            };
+            if allowed == 0 {
+                break;
+            }
+            let count = match file.read(&mut buffer[..allowed]) {
+                Ok(count) => count,
+                Err(error) if bounded && error.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(_) => return Err(BackendError::Internal),
+            };
+            if count == 0 {
+                break;
+            }
+            size = size
+                .checked_add(count as u64)
+                .ok_or(BackendError::Unavailable)?;
+            digest.update(&buffer[..count]);
+        }
+        if bounded && size > self.max_object_bytes {
+            return Err(BackendError::EntityTooLarge);
+        }
+        let after =
+            FileIdentity::from_metadata(&file.metadata().map_err(|_| BackendError::Internal)?);
+        if before != after || size != after.size {
+            return Err(BackendError::Unavailable);
+        }
+        let etag = digest
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        Ok(ObjectMetadata {
+            key: key.clone(),
+            size,
+            etag: Some(EntityTag::parse(&etag)?),
+            version: None,
+        })
+    }
+    pub(crate) fn conditions(
         etag: Option<&EntityTag>,
         m: Option<&EntityTag>,
         n: Option<&EntityTag>,
     ) -> Result<(), BackendError> {
-        if m.is_some() && m != etag {
+        if m.is_some_and(|tag| {
+            if tag.as_str() == "*" {
+                etag.is_none()
+            } else {
+                Some(tag) != etag
+            }
+        }) {
             return Err(BackendError::PreconditionFailed);
         }
-        if n.is_some() && n == etag {
+        if n.is_some_and(|tag| {
+            if tag.as_str() == "*" {
+                etag.is_some()
+            } else {
+                Some(tag) == etag
+            }
+        }) {
             return Err(BackendError::PreconditionFailed);
         }
         Ok(())
     }
-    fn write_conditions(
+    pub(crate) fn write_conditions(
         &self,
         bucket: &BucketName,
         key: &ObjectKey,
         conditions: &WriteConditions,
     ) -> Result<(), BackendError> {
-        let existing = match self.read(bucket, key) {
-            Ok(value) => Some(value.metadata),
+        let existing = match self.head(bucket, key) {
+            Ok(value) => Some(value),
             Err(BackendError::NoSuchKey) => None,
             Err(e) => return Err(e),
         };
@@ -206,7 +314,7 @@ impl Backend for PosixBackend {
     ) -> BackendFuture<'a, ObjectMetadata> {
         Box::pin(async move {
             self.check_open()?;
-            Ok(self.read(bucket, key)?.metadata)
+            self.head(bucket, key)
         })
     }
     fn get_object<'a>(
@@ -218,19 +326,20 @@ impl Backend for PosixBackend {
     ) -> BackendFuture<'a, GetObjectResult> {
         Box::pin(async move {
             self.check_open()?;
-            let mut result = self.read(bucket, key)?;
-            if conditions
-                .if_match
-                .as_ref()
-                .is_some_and(|tag| Some(tag) != result.metadata.etag.as_ref())
-            {
+            let mut result = match self.read(bucket, key) {
+                Err(BackendError::NoSuchKey) if conditions.if_match.is_some() => {
+                    return Err(BackendError::PreconditionFailed);
+                }
+                other => other?,
+            };
+            if conditions.if_match.as_ref().is_some_and(|tag| {
+                tag.as_str() != "*" && Some(tag) != result.metadata.etag.as_ref()
+            }) {
                 return Err(BackendError::PreconditionFailed);
             }
-            if conditions
-                .if_none_match
-                .as_ref()
-                .is_some_and(|tag| Some(tag) == result.metadata.etag.as_ref())
-            {
+            if conditions.if_none_match.as_ref().is_some_and(|tag| {
+                tag.as_str() == "*" || Some(tag) == result.metadata.etag.as_ref()
+            }) {
                 return Err(BackendError::NotModified);
             }
             if let Some(range) = range {
@@ -253,8 +362,17 @@ impl Backend for PosixBackend {
             self.check_open()?;
             self.write_conditions(&request.bucket, &request.key, &request.conditions)?;
             let (parent, leaf) = self.mapper.parent(&request.bucket, &request.key, true)?;
-            self.commit.commit(&parent, &leaf, &request.body)?;
-            Ok(self.read(&request.bucket, &request.key)?.metadata)
+            if request
+                .conditions
+                .if_none_match
+                .as_ref()
+                .is_some_and(|tag| tag.as_str() == "*")
+            {
+                self.commit.commit_new(&parent, &leaf, &request.body)?;
+            } else {
+                self.commit.commit(&parent, &leaf, &request.body)?;
+            }
+            self.head(&request.bucket, &request.key)
         })
     }
     fn delete_object<'a>(

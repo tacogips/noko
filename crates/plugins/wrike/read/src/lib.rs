@@ -1,5 +1,12 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks;
+
+mod resolvers;
+pub use resolvers::{ReadError, register_read_resolvers};
+
 use noko_plugin_wrike_core::{Definition, Executor, Tier};
 use serde_json::Value;
 
@@ -151,6 +158,37 @@ impl<E: Executor> Client<E> {
     /// Execute an operation authorized by this client's tier.
     pub fn execute(&self, operation: Operation, arguments: Value) -> Result<Value, E::Error> {
         self.executor.execute(operation.names().1, arguments)
+    }
+}
+
+impl<E: Executor> Client<E> {
+    /// Reconcile a correlation marker by scanning at most ten task pages.
+    ///
+    /// The predicate identifies matching task records. Incomplete or repeated
+    /// cursors never establish a successful reconciliation.
+    pub fn reconcile_tasks(
+        &self,
+        folder_id: &str,
+        mut matches: impl FnMut(&Value) -> bool,
+    ) -> Result<noko_plugin_wrike_core::ReconcileOutcome, ReadError> {
+        noko_plugin_wrike_core::reconciliation::traverse(|cursor| {
+            let response = self
+                .tasks(folder_id, cursor)
+                .map_err(|_| ReadError::Execution)?;
+            let items = response
+                .get("data")
+                .and_then(Value::as_array)
+                .ok_or(ReadError::InvalidResponse)?;
+            let next_cursor = match response.get("nextPageToken") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(cursor)) if !cursor.is_empty() => Some(cursor.clone()),
+                _ => return Err(ReadError::InvalidResponse),
+            };
+            Ok(noko_plugin_wrike_core::reconciliation::Page {
+                matches: items.iter().filter(|item| matches(item)).count(),
+                next_cursor,
+            })
+        })
     }
 }
 

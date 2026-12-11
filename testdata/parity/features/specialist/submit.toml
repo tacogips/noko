@@ -1,0 +1,44 @@
+# Missing-state error path; a populated lifecycle remains to be added.
+id = "feat-surface-specialist-submit-06f62049"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["specialist", "submit", "parity-missing-id", "--state-root", "${case_tmp}/state", "--workflow", "parity-missing-workflow", "--specialist-config", "${case_tmp}/missing.toml"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["specialist", "submit", "--invalid-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit_class"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/stdout"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2
+
+[[compare]]
+projection = "/steps/3/exit_class"
+rule = "equivalent"

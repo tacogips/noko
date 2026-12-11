@@ -14,6 +14,7 @@ pub enum Submission {
 pub struct TurnCoordinator {
     next_id: u64,
     running: bool,
+    closed: bool,
     held: VecDeque<(u64, Option<String>)>,
     inserted: HashMap<String, u64>,
     interrupt_requested: bool,
@@ -39,6 +40,12 @@ impl TurnCoordinator {
                 return Ok(Submission::Held(*id));
             }
         }
+        if self.closed {
+            return Err(AcpError::new(
+                ErrorCode::InvalidRequest,
+                "session is closed or deleted",
+            ));
+        }
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
             AcpError::new(ErrorCode::InternalError, "message identifier exhausted")
@@ -53,6 +60,11 @@ impl TurnCoordinator {
             }
             Ok(Submission::Inserted(id))
         }
+    }
+
+    /// Prevent new prompt submissions after the session closes or is deleted.
+    pub fn close(&mut self) {
+        self.closed = true;
     }
 
     /// Returns true only when a held submission was withdrawn.
@@ -123,6 +135,24 @@ mod tests {
         assert_eq!(turns.submit_prompt(Some("d")).unwrap(), Submission::Held(3));
         assert_eq!(turns.handle_session_cancel(), vec![3]);
         assert!(turns.interrupt_requested());
+    }
+
+    #[test]
+    fn closed_or_deleted_sessions_reject_new_prompts_but_replay_settled_keys() {
+        let mut turns = TurnCoordinator::default();
+        assert_eq!(
+            turns.submit_prompt(Some("old")).unwrap(),
+            Submission::Inserted(0)
+        );
+        turns.close();
+        assert_eq!(
+            turns.submit_prompt(Some("old")).unwrap(),
+            Submission::Inserted(0)
+        );
+        assert_eq!(
+            turns.submit_prompt(Some("new")).unwrap_err().code,
+            ErrorCode::InvalidRequest.value()
+        );
     }
 
     #[test]

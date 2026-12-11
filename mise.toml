@@ -28,11 +28,12 @@ rust_cache = '''
 # It is pinned explicitly so a stale per-project CARGO_HOME inherited from an
 # older shell or agent process cannot repoint the shared toolchain symlink.
 CARGO_HOME = "{{ env.HOME }}/.cargo"
-# Resolve relative overrides from the project root and preserve absolute overrides.
-CARGO_BUILD_BUILD_DIR = '{{ env.CARGO_BUILD_BUILD_DIR | default(value=env.HOME ~ "/builds/rust-targets/{workspace-path-hash}", boolean=true) }}'
 PRE_COMMIT_HOME = "{{ vars.project_tool_cache }}/pre-commit"
+# Resolve relative overrides from the project root and preserve absolute overrides.
 SCCACHE_DIR = '{{ [config_root, env.SCCACHE_DIR | default(value=vars.rust_cache ~ "/sccache", boolean=true)] | join_path }}'
-RUSTC_WRAPPER = "sccache"
+# NOKO_SCCACHE=0 runs rustc without the wrapper (empty RUSTC_WRAPPER means none to
+# cargo); used when a sandboxed sccache server cannot materialise cached outputs.
+RUSTC_WRAPPER = '{% if env.NOKO_SCCACHE is defined and env.NOKO_SCCACHE == "0" %}{% else %}sccache{% endif %}'
 CARGO_TERM_QUIET = "true"
 
 [[hooks.enter]]
@@ -58,8 +59,16 @@ sccache = "latest"
 taplo = "latest"
 "cargo:cargo-nextest" = "latest"
 "cargo:cargo-audit" = "latest"
+"cargo:cargo-deny" = "0.19.0"
 gitleaks = "latest"
 pre-commit = "latest"
+# Agent CLIs driven by Noko's ACP/RPC agent backends (owner request 2026-12-03, D-P11-OPENROUTER).
+# Exact pins: these are third-party agents executed by tests and live opt-in verification.
+# aqua backends install checksum-verified GitHub release binaries (the npm backend's sigstore
+# provenance fetch fails with mise 2026.11.12: TUF "bad protocol version"; see D-P11-AGENTS-MISE).
+node = "26.12.1"
+"aqua:sst/opencode" = "2.4.3"
+"aqua:earendil-works/pi" = "1.7.0"
 
 [tools."github:leanprover/lean4"]
 version = "4.36.0"
@@ -88,10 +97,14 @@ description = "Build all Lean 4 specifications and proofs under formal/"
 dir = "{{ config_root }}/formal"
 run = "lake build"
 
+[tasks."formal:aeneas"]
+description = "Run the optional Aeneas bridge"
+run = "bash formal/scripts/aeneas.sh"
+
 [tasks."formal:verify"]
-description = "Verify all Lean 4 specs with compiler warnings treated as errors"
-# The NokoSpec Lake library rejects both proof placeholders as compiler warnings.
-depends = ["formal:build"]
+description = "Run strict Lean integrity checks"
+dir = "{{ config_root }}/formal"
+run = "bash scripts/verify.sh"
 
 [tasks.default]
 description = "Show available tasks"
@@ -111,7 +124,19 @@ run = "cargo run"
 
 [tasks.test]
 description = "Run tests with nextest"
-run = "cargo nextest run"
+run = "cargo nextest run --features voice-test-support"
+
+[tasks."live:opencode-acp"]
+description = "Opt in: kinko exec --env OPENROUTER_API_KEY -- env NOKO_LIVE_OPENCODE=1 mise run --quiet live:opencode-acp"
+run = "sh crates/ai-agents/noko-ai-agents/tests/opencode-live-smoke.sh"
+
+[tasks."live:pi-rpc"]
+description = "Opt in: kinko exec --env OPENROUTER_API_KEY -- env NOKO_LIVE_PI=1 mise run --quiet live:pi-rpc"
+run = "sh crates/ai-agents/noko-ai-agents/tests/pi-live-smoke.sh"
+
+[tasks."live:openrouter-decisions"]
+description = "Opt in: kinko exec -- env NOKO_TEST_LIVE_OPENROUTER=1 mise run --quiet live:openrouter-decisions"
+run = "sh crates/ai-agents/noko-ai-agents/tests/openrouter-decisions-live-smoke.sh"
 
 [tasks."test:api"]
 description = "Run external API tests with loopback networking only"
@@ -154,15 +179,15 @@ sh scripts/test-external-api-offline.sh -p noko-server --lib -E 'test(catalog_ho
 
 [tasks.test-verbose]
 description = "Run tests with verbose output"
-run = "cargo nextest run --no-capture"
+run = "cargo nextest run --features voice-test-support --no-capture"
 
 [tasks.test-cargo]
 description = "Run tests with cargo test"
-run = "cargo test"
+run = "cargo test --features voice-test-support"
 
 [tasks.check]
-description = "Run cargo check"
-run = "cargo check"
+description = "Check the workspace and Phase 10 cutover gates"
+run = ["python3 scripts/p10/test-data-path-hygiene.py", "python3 scripts/p10/testdata-path-hygiene.py", "cargo check --workspace --locked --offline", "mise run p10:cutover"]
 
 [tasks.check-pkg]
 description = "Fast type-check for a single workspace package (skips codegen and linking)"
@@ -191,11 +216,11 @@ run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly build -Zcodege
 
 [tasks.test-cranelift]
 description = "Fast dev test run using nightly Cranelift codegen backend"
-run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly nextest run -Zcodegen-backend"
+run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly nextest run -Zcodegen-backend --features voice-test-support"
 
 [tasks.clippy]
 description = "Run clippy"
-run = "cargo clippy --all-targets -- -D warnings"
+run = "cargo clippy --all-targets --features voice-test-support -- -D warnings"
 
 [tasks.fmt]
 description = "Format code"
@@ -223,7 +248,7 @@ run = "cargo doc --no-deps --open"
 
 [tasks.audit]
 description = "Run security audit"
-run = "cargo audit"
+run = "cargo audit && cargo deny check advisories bans licenses sources"
 
 [tasks.ci]
 description = "Run all CI checks"
@@ -251,3 +276,248 @@ fi
 [tasks.archtest]
 description = "Run architecture tests"
 run = "cargo nextest run --locked --offline -p noko-archtest"
+
+[tasks."media:check-pins"]
+hide = true
+run = """
+python3 - <<'PYCODE'
+import pathlib, tomllib
+from urllib.parse import urlparse
+p = pathlib.Path('containers/noko-media-ffmpeg')
+d = tomllib.loads((p / 'SOURCES.toml').read_text())
+c = (p / 'Containerfile').read_text()
+pins = [d['base']['image'], d['base']['snapshot_url'], d['base']['snapshot_date']]
+for name in ('ffmpeg', 'lame'):
+    entry = d[name]
+    pins.extend(entry[k] for k in ('version', 'url'))
+    pins.append(entry['sha256'] + '  ' + pathlib.PurePosixPath(urlparse(entry['url']).path).name)
+pins.extend(d['ffmpeg'][k] for k in ('signature_url', 'key_url', 'signing_key_fingerprint'))
+missing = [pin for pin in pins if pin not in c]
+if missing:
+    raise SystemExit('Containerfile missing SOURCES.toml pins: ' + repr(missing))
+PYCODE
+"""
+
+[tasks."media:build"]
+description = "Build the local Noko FFmpeg image (requires network)"
+usage = 'flag "--engine <engine>" { choices "podman" "docker" }'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+engine=${usage_engine:?--engine is required}
+mise run --quiet media:check-pins
+args=(build --build-arg "REVISION=$(git rev-parse HEAD)" --target media --tag localhost/noko-media-ffmpeg:local --file containers/noko-media-ffmpeg/Containerfile)
+if [[ "$engine" == podman ]]; then
+  export SOURCE_DATE_EPOCH=0
+  args+=(--timestamp 0)
+fi
+"$engine" "${args[@]}" containers/noko-media-ffmpeg
+'''
+
+[tasks."media:id"]
+description = "Print the local Noko FFmpeg image ID"
+usage = 'flag "--engine <engine>" { choices "podman" "docker" }'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+engine=${usage_engine:?--engine is required}
+# The image manifest Config is the platform image identity, not an index digest.
+id=$("$engine" save localhost/noko-media-ffmpeg:local | python3 -c 'import json,sys,tarfile; t=tarfile.open(fileobj=sys.stdin.buffer, mode="r|*"); m=next(x for x in t if x.name.lstrip("./")=="manifest.json"); entries=json.load(t.extractfile(m)); assert len(entries)==1; print(entries[0]["Config"].split("/")[-1].removesuffix(".json"))')
+id=${id#sha256:}
+[[ "$id" =~ ^[[:xdigit:]]{64}$ ]] || { echo "Invalid image ID" >&2; exit 1; }
+printf 'sha256:%s\n' "$id"
+'''
+
+[tasks."media:fixtures"]
+description = "Build the fixture generator and write synthetic media to stdout"
+usage = 'flag "--engine <engine>" { choices "podman" "docker" }; flag "--cover-mp3"'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${usage_cover_mp3:-false} == true ]]; then
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  ffmpeg -hide_banner -loglevel error -f lavfi -i 'color=c=blue:s=32x32' -frames:v 1 "$tmp/cover.jpg"
+  ffmpeg -hide_banner -loglevel error -f lavfi -i 'sine=frequency=440:sample_rate=8000:duration=1' -f lavfi -i 'anullsrc=r=8000:cl=mono:d=1' -f lavfi -i 'sine=frequency=440:sample_rate=8000:duration=1' -i "$tmp/cover.jpg" -filter_complex '[0:a][1:a][2:a]concat=n=3:v=0:a=1[a]' -map '[a]' -map 3:v -c:a libmp3lame -b:a 32k -c:v copy -disposition:v attached_pic "$tmp/cover-gap.mp3"
+  cat "$tmp/cover-gap.mp3"
+  exit
+fi
+engine=${usage_engine:?--engine is required}
+mise run --quiet media:check-pins
+args=(build --build-arg "REVISION=$(git rev-parse HEAD)" --target fixturegen --tag localhost/noko-media-fixturegen:local --file containers/noko-media-ffmpeg/Containerfile)
+if [[ "$engine" == podman ]]; then
+  export SOURCE_DATE_EPOCH=0
+  args+=(--timestamp 0)
+fi
+"$engine" "${args[@]}" containers/noko-media-ffmpeg >&2
+"$engine" run --rm --pull=never --network=none --read-only --cap-drop=ALL --user=65534:65534 --entrypoint=/usr/bin/ffmpeg localhost/noko-media-fixturegen:local -hide_banner -loglevel error -f lavfi -i 'testsrc2=size=96x64:rate=5:duration=2' -f lavfi -i 'sine=frequency=440:sample_rate=8000:duration=2' -c:v mjpeg -q:v 8 -c:a pcm_s16le -f matroska pipe:1
+'''
+
+[tasks."media:smoke-lima"]
+description = "Cross-build and run the opt-in synthetic media matrix on Lima"
+run = '''
+#!/usr/bin/env bash
+set -o pipefail
+: "${LIMA_HOME:?Set LIMA_HOME to the Lima instance directory}"
+: "${NOKO_MEDIA_SMOKE_IMAGE:?Set NOKO_MEDIA_SMOKE_IMAGE to the host image ID}"
+instance=${NOKO_MEDIA_SMOKE_INSTANCE:-noko-verify}
+evidence=target/IMPL-07/evidence/MEDIA-7f
+mkdir -p "$evidence"
+logcmd() {
+  local log=$1; shift
+  { printf '%q ' "$@"; printf '\n'; "$@"; local status=$?; printf 'EXIT_STATUS=%s\n' "$status"; return "$status"; } > "$log" 2>&1
+}
+# Cross compiler variables must be supplied by the caller for the local toolchain.
+logcmd "$evidence/cross-build.log" env CARGO_TERM_QUIET=true mise exec -- cargo test --locked --offline -p noko-server --lib --target aarch64-unknown-linux-gnu --no-run --message-format=json || exit 1
+binary=$(python3 -c 'import json,sys; rows=[json.loads(x) for x in open(sys.argv[1]) if x.startswith("{")]; print(next(x["executable"] for x in rows if x.get("reason")=="compiler-artifact" and x.get("target",{}).get("name")=="noko_server" and x.get("profile",{}).get("test") and x.get("executable")))' "$evidence/cross-build.log") || exit 1
+logcmd "$evidence/fixture.log" bash -c 'set -e; ffmpeg -version | head -1; mise run --quiet media:fixtures -- --cover-mp3 > "$1/cover-gap.mp3"; ffprobe -v error -show_entries stream=codec_type:stream_disposition=attached_pic -of json "$1/cover-gap.mp3"' _ "$evidence" || exit 1
+guest=/tmp/noko-media-7e-$$
+cleanup() {
+  local cleanup_id=${loaded:-$NOKO_MEDIA_SMOKE_IMAGE}
+  logcmd "$evidence/cleanup.log" limactl shell "$instance" -- bash -c 'sudo podman rmi -f "$1" localhost/noko-media-ffmpeg:local localhost/noko-media-7b-other 2>/dev/null || :; podman rmi -f "$1" localhost/noko-media-ffmpeg:local localhost/noko-media-7b-other 2>/dev/null || :; sudo env DOCKER_HOST=unix:///var/run/docker.sock docker rmi -f "$1" localhost/noko-media-ffmpeg:local localhost/noko-media-7b-other 2>/dev/null || :; env DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock docker rmi -f "$1" localhost/noko-media-ffmpeg:local localhost/noko-media-7b-other 2>/dev/null || :; sudo rm -rf "$2"' _ "${cleanup_id:-none}" "$guest" || true
+}
+trap cleanup EXIT
+logcmd "$evidence/transfer.log" bash -c '
+set -euo pipefail
+image=$1; instance=$2; binary=$3; cover=$4; guest=$5
+host_id=$(mise run --quiet media:id -- --engine docker)
+printf "host config ID=%s expected=%s\n" "$host_id" "$image"
+test "$host_id" = "$image"
+host_hash=$(shasum -a 256 "$binary" | awk "{print \$1}")
+printf "host sha256=%s\n" "$host_hash"
+limactl shell "$instance" -- mkdir -p "$guest"
+limactl copy "$binary" "$instance:$guest/test"
+limactl copy "$cover" "$instance:$guest/cover.mp3"
+guest_hash=$(limactl shell "$instance" -- sha256sum "$guest/test" | awk "{print \$1}")
+printf "guest sha256=%s\n" "$guest_hash"
+test "$host_hash" = "$guest_hash"
+docker save localhost/noko-media-ffmpeg:local | limactl shell "$instance" -- sudo podman load
+docker save localhost/noko-media-ffmpeg:local | limactl shell "$instance" -- podman load
+for prefix in rootful rootless; do
+  if [[ $prefix == rootful ]]; then cmd=(sudo podman); else cmd=(podman); fi
+  actual=$(limactl shell "$instance" -- "${cmd[@]}" image inspect "$image" | python3 -c '"'"'import json,sys; print(json.load(sys.stdin)[0]["Id"])'"'"')
+  actual="sha256:${actual#sha256:}"
+  printf "%s config ID=%s expected=%s\n" "$prefix" "$actual" "$image"
+  test "$actual" = "$image"
+done
+' _ "$NOKO_MEDIA_SMOKE_IMAGE" "$instance" "$binary" "$evidence/cover-gap.mp3" "$guest" || exit 1
+# Both engines have verified the loaded config ID against the pin in transfer.log.
+loaded=$NOKO_MEDIA_SMOKE_IMAGE
+[[ $loaded =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+result=0
+limactl shell "$instance" -- bash -c 'mkdir -p "$1/build"; printf "FROM scratch\nLABEL purpose=media-smoke-mismatch\n" > "$1/build/Containerfile"; podman build --network=none -t localhost/noko-media-7b-other "$1/build"; sudo podman build --network=none -t localhost/noko-media-7b-other "$1/build"' _ "$guest" || exit 1
+for mode in rootful-podman rootless-podman rootful-docker rootless-docker; do
+  engine=${mode#*-}; prefix=(); [[ $mode == rootful-* ]] && prefix=(sudo)
+  socket=unix:///var/run/docker.sock
+  [[ $mode == rootless-docker ]] && socket=unix:///run/user/$(limactl shell "$instance" -- id -u)/docker.sock
+  if [[ $engine == docker ]] && ! limactl shell "$instance" -- "${prefix[@]}" env DOCKER_HOST="$socket" docker info >/dev/null 2>&1; then
+    { printf 'limactl shell %q -- ' "$instance"; printf '%q ' "${prefix[@]}" env DOCKER_HOST="$socket" docker info; printf '\n'; limactl shell "$instance" -- "${prefix[@]}" env DOCKER_HOST="$socket" docker info; status=$?; printf 'WAIVER: Docker daemon unavailable at %s\nEXIT_STATUS=%s\n' "$socket" "$status"; } > "$evidence/smoke-$mode.log" 2>&1
+    continue
+  fi
+  if [[ $engine == docker ]]; then
+    logcmd "$evidence/load-$mode.log" bash -c 'set -euo pipefail; docker save localhost/noko-media-ffmpeg:local | limactl shell "$2" -- "${@:4}" env DOCKER_HOST="$3" docker load; actual=$(limactl shell "$2" -- "${@:4}" env DOCKER_HOST="$3" docker image inspect "$1" --format "$(printf "\173\173.Id\175\175")"); printf "docker config ID=%s expected=%s\n" "$actual" "$1"; test "$actual" = "$1"' _ "$NOKO_MEDIA_SMOKE_IMAGE" "$instance" "$socket" "${prefix[@]}" || { result=1; continue; }
+    limactl shell "$instance" -- "${prefix[@]}" env DOCKER_HOST="$socket" docker build --network=none -f "$guest/build/Containerfile" -t localhost/noko-media-7b-other "$guest/build" || { result=1; continue; }
+  fi
+  engine_env=()
+  [[ $engine == docker ]] && engine_env=(DOCKER_HOST="$socket")
+  [[ $mode == rootless-podman ]] && engine_env=(DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(limactl shell "$instance" -- id -u)/bus")
+  other=$(limactl shell "$instance" -- "${prefix[@]}" env "${engine_env[@]}" "$engine" image inspect localhost/noko-media-7b-other --format "$(printf '\173\173.Id\175\175')" | tail -1)
+  other="sha256:${other#sha256:}"
+  [[ $other =~ ^sha256:[0-9a-f]{64}$ && $other != "$loaded" ]] || { echo "Invalid scratch image ID: $other" >&2; result=1; continue; }
+  if [[ $mode == rootless-podman ]]; then
+    prefix=(systemd-run --user --scope --property=Delegate=yes --quiet)
+  fi
+  logcmd "$evidence/smoke-$mode.log" limactl shell "$instance" -- "${prefix[@]}" env "${engine_env[@]}" NOKO_MEDIA_SMOKE_RUNTIME="$engine" NOKO_MEDIA_SMOKE_RUNNER="/usr/bin/$engine" NOKO_MEDIA_SMOKE_IMAGE="$loaded" NOKO_MEDIA_SMOKE_OTHER_IMAGE="$other" NOKO_MEDIA_SMOKE_COVER_MP3="$guest/cover.mp3" "$guest/test" --ignored container_media_tools --test-threads=1 --nocapture || result=1
+done
+exit "$result"
+'''
+
+[tasks."formal:oracle-build"]
+description = "Build the formal oracle"
+dir = "{{ config_root }}/formal"
+run = '"$(mise which lake)" build noko-oracle'
+
+[tasks."formal:vectors"]
+description = "Generate formal replay vectors and update the manifest"
+depends = ["formal:oracle-build"]
+run = '''#!/usr/bin/env bash
+set -e
+cargo run --locked --offline -p noko-formal-harness --bin noko-formal-vectors -- generate "$@" --oracle formal/.lake/build/bin/noko-oracle
+cargo run --locked --offline -p noko-formal-harness --bin noko-formal-vectors -- update-manifest
+'''
+
+[tasks."formal:test"]
+description = "Run formal harness tests against the oracle"
+depends = ["formal:oracle-build"]
+run = 'NOKO_FORMAL_ORACLE=1 NOKO_FORMAL_CASES="${NOKO_FORMAL_CASES:-256}" cargo nextest run --locked --offline -p noko-formal-harness'
+
+[tasks."formal:test-ci"]
+description = "Run the live formal harness with 1000 cases"
+run = 'NOKO_FORMAL_CASES=1000 mise run formal:test'
+
+[tasks."interop:capture"]
+description = "Manual live interop capture (requires riela and its checkout)"
+run = 'bash scripts/interop/capture.sh "$@"'
+
+[tasks."ci:formal"]
+description = "Run offline formal verification, integrity self-tests and optional Aeneas"
+run = '''#!/usr/bin/env bash
+set -euo pipefail
+mise run formal:verify
+bash formal/scripts/integrity-selftest.sh
+mise run formal:test-ci
+mise run formal:aeneas
+'''
+
+[tasks."parity:baseline"]
+description = "Run parity baseline"
+run = '''#!/usr/bin/env bash
+set -o pipefail
+mkdir -p target/parity
+CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- baseline "$@" 2>&1 | tee target/parity/baseline.log
+'''
+
+[tasks."parity:coverage"]
+description = "Run parity coverage (supports --run, --rows, and --area)"
+run = '''#!/usr/bin/env bash
+set -o pipefail
+mkdir -p target/parity
+CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- coverage "$@" 2>&1 | tee target/parity/coverage.log
+'''
+
+[tasks."parity:record"]
+description = "Run parity record"
+run = '''#!/usr/bin/env bash
+set -o pipefail
+mkdir -p target/parity
+CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- record "$@" 2>&1 | tee target/parity/record.log
+'''
+
+[tasks."parity:build-noko"]
+description = "Build the Noko binary for live parity evidence"
+run = "CARGO_TERM_QUIET=true cargo build --release --locked --offline --bin noko"
+
+[tasks."parity:run"]
+description = "Run parity run"
+run = '''#!/usr/bin/env bash
+set -o pipefail
+mkdir -p target/parity
+if [ "${NOKO_PARITY_PREBUILT:-0}" = "1" ]; then
+  test -x target/release/noko || { echo "NOKO_PARITY_PREBUILT=1 but target/release/noko is missing" >&2; exit 1; }
+  shasum -a 256 target/release/noko | tee target/parity/prebuilt-noko.sha256 >&2
+else
+  mise run --quiet parity:build-noko || { echo "Noko build failed; parity requires a freshly built binary" >&2; exit 1; }
+fi
+CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- run "$@" 2>&1 | tee target/parity/run.log
+'''
+
+[tasks."parity:report"]
+description = "Run parity report"
+run = '''#!/usr/bin/env bash
+set -o pipefail
+mkdir -p target/parity
+CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- report "$@" 2>&1 | tee target/parity/report.log
+'''
+
+[tasks."apple:voice-helper"]
+description = "Build and sign the macOS voice capture helper"
+run = "tools/apple/voice-capture/build.sh"

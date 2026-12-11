@@ -52,15 +52,12 @@ async fn ownerless_catalog_binding_rejects_stateful_builtins() {
             Arc::new(noko_clock::SystemClock),
         )
         .with_local_routes();
-        let principal = ExecutionPrincipal {
-            id: "fixture-owner".into(),
-            locally_trusted: true,
-            scope: Scope::Operate,
-        };
+        let principal = ExecutionPrincipal::for_test("fixture-owner", Scope::Operate, true);
         let result = provider
             .execute_workflow(
                 &principal,
                 ExecuteWorkflowInput {
+                    topic: None,
                     workflow_name: "fixture".into(),
                     runtime_variables: None,
                     instance_identity: None,

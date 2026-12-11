@@ -1,0 +1,30 @@
+{
+  "/steps/0/fs_snapshot": {},
+  "/steps/1/exit": 0,
+  "/steps/1/stdout": "",
+  "/steps/1/events": [],
+  "/steps/2/exit": 0,
+  "/steps/2/stdout": "",
+  "/steps/2/events": [],
+  "/steps/3/exit": 0,
+  "/steps/3/stdout": "{\"profile\":\"sample\"}\n",
+  "/steps/3/events": [
+    {
+      "profile": "sample"
+    }
+  ],
+  "/steps/4/exit": 0,
+  "/steps/4/stdout": "{\"default\":true,\"image\":\"example.invalid/synthetic:latest\",\"name\":\"sample\",\"runner_path\":null,\"runtime\":\"podman\"}\n",
+  "/steps/4/events": [
+    {
+      "default": true,
+      "image": "example.invalid/synthetic:latest",
+      "name": "sample",
+      "runner_path": null,
+      "runtime": "podman"
+    }
+  ],
+  "/steps/5/fs_snapshot": {
+    ".noko/nokoapp/containers.toml": "ec727ea30f6b4c7df8c82fb19df4fe4d7d9489de97fcace17d7aef5eca40e744"
+  }
+}

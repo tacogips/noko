@@ -114,6 +114,7 @@ impl Mapper {
                     input_tokens: usage.get("inputTokens").and_then(Value::as_u64),
                     output_tokens: usage.get("outputTokens").and_then(Value::as_u64),
                     cached_input_tokens: usage.get("cachedInputTokens").and_then(Value::as_u64),
+                    total_tokens: usage.get("totalTokens").and_then(Value::as_u64),
                     context_window: params
                         .pointer("/tokenUsage/modelContextWindow")
                         .and_then(Value::as_u64),
@@ -189,6 +190,18 @@ fn tool_event(item: &Value, output: Option<String>, completed: bool) -> Option<A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_usage_keeps_the_vendor_total() {
+        let events = Mapper::default().observe(
+            "thread/tokenUsage/updated",
+            &json!({"tokenUsage":{"total":{"inputTokens":7,"outputTokens":3,"totalTokens":42}}}),
+        );
+        let [AgentEvent::Usage(usage)] = events.as_slice() else {
+            panic!("expected usage")
+        };
+        assert_eq!(usage.total_tokens, Some(42));
+    }
 
     #[test]
     fn observes_items_before_deltas_and_caps_command_output() {

@@ -563,6 +563,29 @@ async fn index_two_schemas_preserve_search_fields_filters_and_archive_selection(
             .ends_with("Next: noko workflow package")
     );
 
+    for filter in [
+        SearchFilter {
+            tags: vec!["absent".into()],
+            ..Default::default()
+        },
+        SearchFilter {
+            backends: vec!["absent".into()],
+            ..Default::default()
+        },
+    ] {
+        let absent = discovery
+            .discover(
+                DiscoveryCommand::Search,
+                &RegistrySelection::default(),
+                &filter,
+                false,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(absent.is_empty());
+    }
+
     let registry = &read_registry_config(&world.cwd).unwrap().registries[0];
     assert!(matches!(
         find_archive(&world.cwd, &world.home, registry, None, "alpha"),
@@ -860,4 +883,67 @@ async fn generate_index_plugin_only_binds_publication_identity_and_preserves_las
             .unwrap()
             .up_to_date
     );
+}
+
+#[tokio::test]
+async fn plugin_catalog_stalled_body_obeys_cancellation() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let catalog = noko_pkg::plugin_catalog::PluginCatalog::new(&format!(
+        "http://{}/",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 1024];
+        assert!(socket.read(&mut buf).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.cancel();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    });
+    let error = tokio::time::timeout(Duration::from_secs(2), catalog.index(&token))
+        .await
+        .expect("body read hung")
+        .unwrap_err();
+    assert!(error.contains("cancel"), "{error}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn plugin_catalog_stalled_body_obeys_timeout() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let catalog = noko_pkg::plugin_catalog::PluginCatalog::new(&format!(
+        "http://{}/",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 1024];
+        assert!(socket.read(&mut buf).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(40)).await;
+    });
+    let error = tokio::time::timeout(
+        Duration::from_secs(35),
+        catalog.index(&CancellationToken::new()),
+    )
+    .await
+    .expect("body read hung")
+    .unwrap_err();
+    assert!(error.contains("timed out"), "{error}");
+    server.abort();
 }

@@ -20,57 +20,40 @@ pub fn reachable_steps(workflow: &ValidatedWorkflow, target: &StepId) -> Option<
     let mut seen = BTreeSet::from([target.clone()]);
     let mut pending = vec![target.clone()];
     while let Some(step) = pending.pop() {
-        if let Some(authored) = workflow.definition.steps().iter().find(|s| s.id == step) {
-            for transition in &authored.transitions {
-                for id in
-                    std::iter::once(&transition.to_step_id).chain(transition.resume_step_id.iter())
-                {
-                    if seen.insert(id.clone()) {
-                        pending.push(id.clone());
-                    }
-                }
-            }
-        }
         for transition in workflow
             .definition
             .transitions()
             .iter()
             .filter(|t| t.from_step_id == step)
         {
-            let mut add = |id: &StepId| {
-                if seen.insert(id.clone()) {
-                    pending.push(id.clone());
-                }
-            };
-            match &transition.target {
-                TransitionTarget::Local { to_step_id, .. } => add(to_step_id),
-                TransitionTarget::CrossWorkflow {
-                    entry_step_id,
-                    resume_step_id,
-                    ..
-                } => {
-                    if let Some(id) = entry_step_id {
-                        add(id);
-                    }
-                    if let Some(id) = resume_step_id {
-                        add(id);
-                    }
-                }
-                TransitionTarget::DynamicWorkflow { resume_step_id, .. } => {
-                    if let Some(id) = resume_step_id {
-                        add(id);
-                    }
+            // Riela's `rerunGraphDestination`: a transition into another workflow
+            // continues here at its resume step, never at the callee entry, and
+            // a fanout also continues at its join.
+            let destinations = match &transition.target {
+                TransitionTarget::Local { to_step_id, .. } => [Some(to_step_id), None],
+                TransitionTarget::CrossWorkflow { resume_step_id, .. }
+                | TransitionTarget::DynamicWorkflow { resume_step_id, .. } => {
+                    [resume_step_id.as_ref(), None]
                 }
                 TransitionTarget::Fanout {
                     join_step_id,
                     target_step_id,
+                    external_workflow_id,
                     ..
-                } => {
-                    add(target_step_id);
-                    add(join_step_id);
+                } => [
+                    external_workflow_id.is_none().then_some(target_step_id),
+                    Some(join_step_id),
+                ],
+            };
+            for id in destinations.into_iter().flatten() {
+                if seen.insert(id.clone()) {
+                    pending.push(id.clone());
                 }
             }
         }
     }
     Some(seen)
 }
+
+#[cfg(test)]
+mod tests;

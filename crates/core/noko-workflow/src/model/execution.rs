@@ -170,6 +170,14 @@ pub struct ContainerExecution {
     pub working_directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored_working_directory: Option<String>,
+    // Riela package fields. Any shape decodes; a host interprets them when the
+    // node runs and reports what it cannot honor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_policy: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Value>,
 }
 impl ContainerExecution {
     /// Return the D22 selection, using the registered default when no selector is present.
@@ -339,6 +347,27 @@ mod tests {
                 ..
             })
         ));
+    }
+    /// Host-interpreted fields never fail decoding, whatever their value.
+    #[test]
+    fn riela_container_fields_decode_and_round_trip() {
+        let authored = json!({"runtime":"docker", "image":"a:local", "entrypoint":["node"],
+            "argsTemplate":["{{workflowInput.name}}"], "workingDirectory":"/app",
+            "networkPolicy":"disabled", "workspace":{"mode":"ephemeral","mountPath":"/workspace"},
+            "resources":{"cpuMax":1,"memoryMaxMb":256,"pidsMax":64}});
+        let execution = decode_container(authored.clone()).unwrap();
+        assert_eq!(execution.command, ["node", "{{workflowInput.name}}"]);
+        let wire = serde_json::to_value(&execution).unwrap();
+        for key in [
+            "networkPolicy",
+            "workspace",
+            "resources",
+            "workingDirectory",
+        ] {
+            assert_eq!(wire[key], authored[key], "{key}");
+        }
+        assert!(decode_container(json!({"networkPolicy":7, "resources":[]})).is_ok());
+        assert!(decode_container(json!({"unknownField":true})).is_err());
     }
     #[test]
     fn direct_container_execution_admits_registered_default_and_concrete_profile() {

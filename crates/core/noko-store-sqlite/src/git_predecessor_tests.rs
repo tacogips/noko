@@ -58,6 +58,7 @@ fn exact_commit_delivery_is_bound_to_active_transport_and_sealed_settlement() {
         payload: serde_json::json!({"ok":true}),
         created_order: 1,
         created_at: Utc::now(),
+        transition_condition: None,
     });
     next.executions.push(transport);
     session::save_with_cancellation_settlement(&tx, &next, false).unwrap();

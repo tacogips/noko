@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
+pub mod collect;
+
 /// Maximum payload size for the collect workflow.
 pub const COLLECT_PAYLOAD_LIMIT: usize = 8 * 1024 * 1024;
 
@@ -32,7 +37,13 @@ impl Resource {
 /// Videos requests must contain between one and fifty IDs.
 #[must_use]
 pub fn valid_video_ids(ids: &[String]) -> bool {
-    (1..=50).contains(&ids.len()) && ids.iter().all(|id| !id.is_empty())
+    (1..=50).contains(&ids.len())
+        && ids.iter().all(|id| {
+            id.len() == 11
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
 }
 
 /// Convert read command arguments to a resource and Data API query pairs.
@@ -52,6 +63,9 @@ pub fn parse_read_args(args: &[String]) -> Result<(Resource, Vec<(String, String
     }
     let mut query = Vec::new();
     for pair in pairs {
+        if pair[1].starts_with("--") {
+            return Err(ReadError::InvalidRequest);
+        }
         let key = pair[0]
             .strip_prefix("--")
             .filter(|s| !s.is_empty())
@@ -64,8 +78,15 @@ pub fn parse_read_args(args: &[String]) -> Result<(Resource, Vec<(String, String
 /// Failure while constructing or executing a read-only Data API request.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
+    #[error("collection limit exceeded")]
+    LimitExceeded,
     #[error("invalid read request")]
     InvalidRequest,
+    #[cfg(feature = "mock-provider")]
+    #[error("invalid mock provider origin")]
+    InvalidMockOrigin,
+    #[error("provider rejected read request ({0})")]
+    Provider(http::StatusCode),
     #[error("read transport failed: {0}")]
     Transport(#[from] noko_httpx::HttpxError),
 }
@@ -117,6 +138,29 @@ async fn get_resource_at(
     Ok(transport.execute(request, cancel).await?)
 }
 
+/// Send to a loopback mock provider when the test-only feature is enabled.
+#[cfg(feature = "mock-provider")]
+pub async fn get_resource_mock(
+    transport: &noko_plugin_youtube_core::YouTubeTransport,
+    origin: &str,
+    resource: Resource,
+    token: &str,
+    query: &[(&str, &str)],
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(http::StatusCode, Vec<u8>), ReadError> {
+    let endpoint =
+        noko_httpx::validate_endpoint(origin).map_err(|_| ReadError::InvalidMockOrigin)?;
+    let loopback = match endpoint.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if endpoint.scheme() != "http" || !loopback {
+        return Err(ReadError::InvalidMockOrigin);
+    }
+    get_resource_at(transport, origin, resource, token, query, cancel).await
+}
+
 /// Whether a credential environment key is allowed to pass into collect.
 #[must_use]
 pub fn collect_env_allowed(key: &str) -> bool {
@@ -148,8 +192,22 @@ mod tests {
     #[test]
     fn videos_enforces_id_count() {
         assert!(!valid_video_ids(&[]));
-        assert!(valid_video_ids(&vec!["id".into(); 50]));
-        assert!(!valid_video_ids(&vec!["id".into(); 51]));
+        assert!(valid_video_ids(&vec!["Abc_123-xyz".into(); 50]));
+        assert!(!valid_video_ids(&vec!["Abc_123-xyz".into(); 51]));
+    }
+
+    #[test]
+    fn videos_reject_invalid_id_characters_and_lengths() {
+        for id in [
+            "abcdefghij",
+            "abcdefghijkl",
+            "abcd/efghij",
+            "abcd%2Fghij",
+            "abcd efghij",
+            "ébcdefghij",
+        ] {
+            assert!(!valid_video_ids(&[id.to_owned()]), "{id}");
+        }
     }
 
     #[test]

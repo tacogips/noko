@@ -151,3 +151,71 @@ async fn url_userinfo_is_rejected_before_dispatch() {
         Err(ExecuteError::InvalidRequest)
     ));
 }
+
+#[tokio::test]
+async fn redirects_cannot_dial_other_loopback_origins() {
+    let forbidden = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = MockServer::start().await;
+    Mock::given(path("/"))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "location",
+            format!("https://{}/", forbidden.local_addr().unwrap()),
+        ))
+        .mount(&server)
+        .await;
+    let request = Request::get(server.uri()).body(Bytes::new()).unwrap();
+    assert!(matches!(
+        execute(request, &CancellationToken::new(), 1024).await,
+        Err(ExecuteError::Transport)
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), forbidden.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn stalled_headers_and_body_obey_deadline() {
+    use noko_plugin_resend_core::transport::execute_with_timeout;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for body in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            if body {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\na")
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        });
+        let request = Request::get(format!("http://{address}/"))
+            .body(Bytes::new())
+            .unwrap();
+        let result = execute_with_timeout(
+            request,
+            &CancellationToken::new(),
+            1024,
+            std::time::Duration::from_millis(80),
+        )
+        .await;
+        assert!(result.is_err());
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn other_loopback_literals_are_not_approved() {
+    let request = Request::get("http://127.0.0.2:1/")
+        .body(Bytes::new())
+        .unwrap();
+    assert!(matches!(
+        execute(request, &CancellationToken::new(), 1024).await,
+        Err(ExecuteError::Transport)
+    ));
+}

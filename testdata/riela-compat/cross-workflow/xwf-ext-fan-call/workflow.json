@@ -1,0 +1,47 @@
+{
+  "workflowId": "xwf-ext-fan-call",
+  "description": "Synthetic cross-workflow fixture",
+  "defaults": {
+    "maxLoopIterations": 2,
+    "nodeTimeoutMs": 60000
+  },
+  "entryStepId": "split",
+  "nodes": [
+    {
+      "id": "split",
+      "nodeFile": "nodes/node-split.json"
+    },
+    {
+      "id": "merge",
+      "nodeFile": "nodes/node-merge.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "split",
+      "nodeId": "split",
+      "transitions": [
+        {
+          "toStepId": "item",
+          "toWorkflowId": "xwf-calling-callee",
+          "fanout": {
+            "groupId": "parts",
+            "itemsFrom": "/items",
+            "joinStepId": "merge",
+            "concurrency": 2,
+            "writeOwnership": {
+              "mode": "shared-workspace"
+            },
+            "changeTracking": {
+              "pathsFrom": "/paths"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "merge",
+      "nodeId": "merge"
+    }
+  ]
+}

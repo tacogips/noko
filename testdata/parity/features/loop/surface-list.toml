@@ -1,0 +1,38 @@
+id = "feat-surface-loop-list-f69ccdf1"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+# The runner creates a separate HOME and project directory for each product.
+[env]
+HOME = "${home}"
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["loop", "list", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/events"
+rule = "noko-contract"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2

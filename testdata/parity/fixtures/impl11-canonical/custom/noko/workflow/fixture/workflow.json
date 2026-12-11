@@ -1,0 +1,1 @@
+{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"fixture/action","config":{}}],"steps":[{"id":"run","nodeId":"run"}]}

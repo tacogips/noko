@@ -1,0 +1,54 @@
+id = "feat-surface-routine-delete-472bffa0"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/routine"
+private_fixture_dirs = ["home", "home/.noko", "home/.noko/nokoapp"]
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+env = { HOME = "${fixture}/home" }
+args = ["routine", "create", "--name", "parity", "--task", "synthetic task", "--workflow", "example", "--every", "30m", "--routine-store", "${case_tmp}/routines", "--event-root", "${case_tmp}/events", "--working-dir", "${case_tmp}"]
+args_noko = ["routine", "create", "--name", "parity", "--task", "synthetic task", "--workflow", "example", "--every", "30m", "--routine-store", "${case_tmp}/routines"]
+difference = "DIFF-SWEEP2-ROUTINE-ID-SHAPE"
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+env = { HOME = "${fixture}/home" }
+args = ["routine", "delete", "${step:0:/target}", "--routine-store", "${case_tmp}/routines", "--event-root", "${case_tmp}/events"]
+args_noko = ["routine", "delete", "${step:0:/data/createRoutine/routine/routineId}", "--routine-store", "${case_tmp}/routines"]
+difference = "DIFF-SWEEP2-ROUTINE-ID-SHAPE"
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+env = { HOME = "${fixture}/home" }
+args = ["routine", "inspect", "${step:0:/target}", "--routine-store", "${case_tmp}/routines"]
+args_noko = ["routine", "inspect", "${step:0:/data/createRoutine/routine/routineId}", "--routine-store", "${case_tmp}/routines"]
+difference = "DIFF-SWEEP2-ROUTINE-ID-SHAPE"
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+env = { HOME = "${fixture}/home" }
+args = ["routine", "delete", "--unknown-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/2/exit"
+rule = "exit-class"
+
+
+[[compare]]
+projection = "/steps/3/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/3/events"
+rule = "equivalent"

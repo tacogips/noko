@@ -52,3 +52,9 @@ identifier!(HandoverId);
 pub trait IdGenerator: Send + Sync {
     fn generate(&self, prefix: &str) -> String;
 }
+
+/// Generate an unpredictable suffix for locally created work records.
+#[must_use]
+pub fn new_local_suffix() -> String {
+    uuid::Uuid::new_v4().to_string()
+}

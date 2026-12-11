@@ -9,6 +9,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+formal-hooks = []
+
 [dependencies]
 noko-clock = { path = "../../foundation/noko-clock" }
 noko-fsafe = { path = "../../foundation/noko-fsafe" }
@@ -17,6 +20,7 @@ noko-workflow = { path = "../noko-workflow" }
 noko-session = { path = "../noko-session" }
 noko-loop = { path = "../noko-loop" }
 noko-distributed = { path = "../noko-distributed" }
+base64 = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 ring = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

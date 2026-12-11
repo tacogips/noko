@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A single metadata record; no session payload is required for planning.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionMetadata {
     pub session_id: String,
     pub workflow_id: String,

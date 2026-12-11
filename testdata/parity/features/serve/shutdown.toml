@@ -1,0 +1,22 @@
+id = "feat-serve-shutdown"
+products = ["riela", "noko"]
+netguard = "sandbox"
+ports = ["api"]
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "daemon-start"
+args = ["serve", "--host", "127.0.0.1", "--port", "${port:api}"]
+timeout_ms = 15000
+ready_port = "${port:api}"
+
+[[steps]]
+kind = "shutdown"
+signal = "TERM"
+port = "${port:api}"
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit_class"
+rule = "equivalent"

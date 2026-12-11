@@ -1,8 +1,13 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 use noko_plugin_meta_core::{GraphPath, validate_json};
 use noko_plugin_meta_write::MutationPlan;
 use std::path::Path;
+
+mod brokered;
 
 /// Result of parsing and executing a writer command.
 #[derive(Debug, Eq, PartialEq)]
@@ -22,6 +27,18 @@ const INVALID: CommandResult = CommandResult {
 /// Handle direct application denial and offline plan creation without credentials.
 #[must_use]
 pub fn run(args: &[String]) -> CommandResult {
+    run_with_token(args, || None)
+}
+
+/// Execute a command using a lazily resolved access token for brokered apply.
+#[must_use]
+pub fn run_with_token(args: &[String], token: impl FnOnce() -> Option<String>) -> CommandResult {
+    if args.first().is_some_and(|v| v == "plan") && args.get(1).is_some_and(|v| v == "apply") {
+        return brokered::run(&args[2..], token, false);
+    }
+    if args.first().is_some_and(|v| v == "plan") && args.get(1).is_some_and(|v| v == "reconcile") {
+        return brokered::run(&args[2..], token, true);
+    }
     let direct_post =
         args.first().is_some_and(|v| v == "graph") && args.get(1).is_some_and(|v| v == "post");
     if direct_post
@@ -43,6 +60,9 @@ pub fn run(args: &[String]) -> CommandResult {
     let mut body = None;
     let mut output = None;
     for [key, value] in pairs {
+        if value.starts_with("--") {
+            return INVALID;
+        }
         let slot = match key.as_str() {
             "--account" => &mut account,
             "--path" => &mut operation,
@@ -59,10 +79,10 @@ pub fn run(args: &[String]) -> CommandResult {
     else {
         return INVALID;
     };
-    if account.is_empty()
-        || GraphPath::parse(operation).is_err()
-        || validate_json(body.as_bytes()).is_err()
-    {
+    let Ok(_graph_path) = GraphPath::parse(operation) else {
+        return INVALID;
+    };
+    if account.is_empty() || validate_json(body.as_bytes()).is_err() {
         return INVALID;
     }
     let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
@@ -97,6 +117,35 @@ pub fn run(args: &[String]) -> CommandResult {
 mod tests {
     use super::*;
     #[test]
+    fn flag_shaped_values_are_rejected_for_plan_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = dir.path().join("plan.json");
+        let args = [
+            "graph",
+            "post",
+            "--account",
+            "--other",
+            "--path",
+            "act_1/campaigns",
+            "--body",
+            "{}",
+            "--plan-out",
+            plan.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        assert_eq!(run(&args), INVALID);
+        assert!(!plan.exists());
+        for args in [
+            vec!["plan", "apply", "--plan", "--other"],
+            vec!["plan", "reconcile", "--plan", "--other"],
+        ] {
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(run(&args), INVALID);
+        }
+    }
+    #[test]
     fn direct_apply_is_denied_before_other_work() {
         for args in [
             vec!["graph", "post", "--apply", "true"],
@@ -114,7 +163,7 @@ mod tests {
             "graph".to_owned(),
             "post".into(),
             "--account".into(),
-            "acct".into(),
+            "act_1".into(),
             "--path".into(),
             "act_1/campaigns".into(),
             "--body".into(),
@@ -124,8 +173,45 @@ mod tests {
         ];
         assert_eq!(run(&args).exit_code, 0);
         let plan: MutationPlan = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert!(plan.is_valid("acct", plan.created_at));
+        assert!(plan.is_valid("act_1", plan.created_at));
         assert_eq!(plan.operation, "act_1/campaigns");
+    }
+    #[test]
+    fn offline_plan_accepts_object_and_unprefixed_account_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        for (index, (account, operation)) in [
+            ("123", "123"),
+            ("123", "123/insights"),
+            ("act_1", "123"),
+            ("acct", "act_1/campaigns"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let output = dir
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(format!("plan-{index}.json"));
+            let args = [
+                "graph",
+                "post",
+                "--account",
+                account,
+                "--path",
+                operation,
+                "--body",
+                "{}",
+                "--plan-out",
+                output.to_str().unwrap(),
+            ]
+            .map(str::to_owned);
+            assert_eq!(run(&args).exit_code, 0);
+            let plan: MutationPlan =
+                serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+            assert_eq!(plan.operation, operation);
+            assert_eq!(plan.ad_account, account);
+        }
     }
     #[test]
     fn unsupported_commands_fail_closed() {

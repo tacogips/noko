@@ -137,15 +137,29 @@ fn apply_parent_constraints_inner(
         }
     }
     if let Some(limit) = parent.max_loop_iterations {
+        if let (Some(root), Some(default)) = (
+            staged.attributes.get("maxLoopIterations"),
+            staged.defaults.attributes.get("maxLoopIterations"),
+        ) && root != default
+        {
+            return Err(DynamicError::InvalidParentConstraint);
+        }
         let existing = staged
             .attributes
             .get("maxLoopIterations")
+            .or_else(|| staged.defaults.attributes.get("maxLoopIterations"))
             .map(|value| value.as_u64().ok_or(DynamicError::InvalidParentConstraint))
             .transpose()?;
-        staged.attributes.insert(
-            "maxLoopIterations".into(),
-            Value::from(existing.map_or(limit, |value| value.min(limit))),
-        );
+        let effective = Value::from(existing.map_or(limit, |value| value.min(limit)));
+        if staged.defaults.attributes.contains_key("maxLoopIterations") {
+            staged
+                .defaults
+                .attributes
+                .insert("maxLoopIterations".into(), effective.clone());
+        }
+        staged
+            .attributes
+            .insert("maxLoopIterations".into(), effective);
     }
     *workflow = staged;
     Ok(())

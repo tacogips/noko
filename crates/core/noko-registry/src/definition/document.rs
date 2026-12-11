@@ -7,6 +7,7 @@ use crate::{
     },
 };
 use noko_workflow::{
+    inherit::riela::{Declaration, is_derived},
     model::{AuthoredWorkflow, NodeKind},
     validate::NodePayloads,
 };
@@ -44,6 +45,8 @@ pub enum DocumentError {
     InvalidPath(String),
     #[error("authored overlay file set does not match the workflow references")]
     IncompleteOverlay,
+    #[error("a derived workflow's prompts are edited in its parent")]
+    DerivedPrompt,
     #[error("invalid authored UTF-8: {0}")]
     Utf8(#[from] std::string::FromUtf8Error),
     #[error("invalid definition JSON: {0}")]
@@ -111,9 +114,18 @@ impl Document {
             .authored_files
             .get("workflow.json")
             .ok_or(DocumentError::Invalid)?;
-        let workflow = noko_workflow::validate::validate_authored_bytes(source.as_bytes())
-            .map_err(|_| DocumentError::Invalid)?;
-        if workflow.id != self.runtime.workflow.id
+        // A derived declaration is not itself a workflow; its runtime is.
+        let id = match Declaration::parse(source.as_bytes()).map_err(|_| DocumentError::Invalid)? {
+            // As Riela, a derived definition authors only its declaration.
+            Some(declaration) if self.authored_files.len() == 1 => declaration.workflow_id,
+            Some(_) => return Err(DocumentError::Invalid),
+            None => {
+                noko_workflow::validate::validate_authored_bytes(source.as_bytes())
+                    .map_err(|_| DocumentError::Invalid)?
+                    .id
+            }
+        };
+        if id != self.runtime.workflow.id
             || noko_workflow::validate::validate_authored_typed(&self.runtime.workflow).is_err()
             || self
                 .runtime
@@ -201,11 +213,22 @@ impl Document {
             .collect()
     }
 
+    /// Whether the authored workflow uses object-form `extends`.
+    #[must_use]
+    pub fn is_derived(&self) -> bool {
+        self.authored_files
+            .get("workflow.json")
+            .is_some_and(|source| is_derived(source.as_bytes()))
+    }
+
     pub(crate) fn prompt_update(
         &self,
         node_id: Option<&str>,
         prompt: &str,
     ) -> Result<BTreeMap<String, String>, DocumentError> {
+        if self.is_derived() {
+            return Err(DocumentError::DerivedPrompt);
+        }
         let workflow: AuthoredWorkflow = serde_json::from_str(
             self.authored_files
                 .get("workflow.json")

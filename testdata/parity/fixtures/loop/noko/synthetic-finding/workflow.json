@@ -1,0 +1,29 @@
+{
+  "workflowId": "synthetic-finding",
+  "description": "Synthetic single-worker parity fixture.",
+  "entryStepId": "main-worker",
+  "nodeRegistry": [
+    {
+      "id": "main-worker",
+      "nodeFile": "nodes/node-main-worker.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "main-worker",
+      "nodeId": "main-worker",
+      "loop": {
+        "role": "gate",
+        "gateId": "review"
+      }
+    }
+  ],
+  "loop": {
+    "gates": [
+      {
+        "id": "review",
+        "stepId": "main-worker"
+      }
+    ]
+  }
+}

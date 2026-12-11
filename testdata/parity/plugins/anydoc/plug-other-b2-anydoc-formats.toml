@@ -1,0 +1,37 @@
+# Riela has no corresponding standalone anydoc command.
+id = "plug-other-b2-anydoc-formats"
+products = ["noko", "riela"]
+netguard = "product"
+fixture = "fixtures/plug-other-b2/anydoc"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[env]
+HOME = "${fixture}/home"
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+args_riela = ["--help"]
+difference = "DIFF-P11-OTHER-B2-DIRECT"
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "exec", "anydoc", "--", "formats"]
+args_riela = ["--help"]
+difference = "DIFF-P11-OTHER-B2-DIRECT"
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/1/stdout"
+rule = "noko-contract"

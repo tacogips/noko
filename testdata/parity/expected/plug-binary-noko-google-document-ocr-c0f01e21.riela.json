@@ -1,0 +1,128 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "plug-binary-noko-google-document-ocr-c0f01e21",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          ".noko/config.toml": "445f7c10143afbf5d0b0d2906cfb2a305584b03c3141fbed37d6ab6d9a79a5d2"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"install\",\"error\":\"3 unexpected arguments: 'plugin', 'install', '${fixture}\\/plugin'\",\"exitCode\":2,\"scope\":\"plugin\",\"target\":\"${fixture}\\/plugin\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "install",
+            "error": "3 unexpected arguments: 'plugin', 'install', '${fixture}/plugin'",
+            "exitCode": 2,
+            "scope": "plugin",
+            "target": "${fixture}/plugin"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"disable\",\"error\":\"3 unexpected arguments: 'plugin', 'disable', 'google-document-ocr'\",\"exitCode\":2,\"scope\":\"plugin\",\"target\":\"google-document-ocr\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "disable",
+            "error": "3 unexpected arguments: 'plugin', 'disable', 'google-document-ocr'",
+            "exitCode": 2,
+            "scope": "plugin",
+            "target": "google-document-ocr"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"enable\",\"error\":\"3 unexpected arguments: 'plugin', 'enable', 'google-document-ocr'\",\"exitCode\":2,\"scope\":\"plugin\",\"target\":\"google-document-ocr\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "enable",
+            "error": "3 unexpected arguments: 'plugin', 'enable', 'google-document-ocr'",
+            "exitCode": 2,
+            "scope": "plugin",
+            "target": "google-document-ocr"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"uninstall\",\"error\":\"3 unexpected arguments: 'plugin', 'uninstall', 'google-document-ocr'\",\"exitCode\":2,\"scope\":\"plugin\",\"target\":\"google-document-ocr\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "uninstall",
+            "error": "3 unexpected arguments: 'plugin', 'uninstall', 'google-document-ocr'",
+            "exitCode": 2,
+            "scope": "plugin",
+            "target": "google-document-ocr"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          ".noko/config.toml": "445f7c10143afbf5d0b0d2906cfb2a305584b03c3141fbed37d6ab6d9a79a5d2"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

@@ -1,6 +1,7 @@
 //! Schema admission and migration.
 mod discard;
 mod preflight;
+pub mod riela;
 mod staged;
 
 use self::preflight::PinnedInspection;
@@ -170,11 +171,11 @@ pub fn open_with_authority(
     } else {
         None
     };
-    let (mut generation, table_count, has_heads, has_legacy) = if main
+    let (mut generation, table_count, has_heads, has_legacy, is_riela) = if main
         .as_ref()
         .is_none_or(|entry| entry.size == 0)
     {
-        (0, 0, false, false)
+        (0, 0, false, false, false)
     } else {
         let connection = if let Some(copy) = &staged {
             Connection::open_with_flags(
@@ -218,7 +219,13 @@ pub fn open_with_authority(
         } else {
             false
         };
-        (generation, tables, heads, legacy)
+        (
+            generation,
+            tables,
+            heads,
+            legacy,
+            generation == 13 && riela::is_gen13(&connection)?,
+        )
     };
     pinned.verify_unchanged()?;
     if generation > CURRENT_GENERATION {
@@ -349,6 +356,16 @@ pub fn open_with_authority(
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(StoreError::Backend("failed to enable WAL".into()));
     }
+    if is_riela {
+        let (busy, _, _): (i64, i64, i64) = connection
+            .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(backend)?;
+        if busy != 0 {
+            return Err(StoreError::Backend("Riela WAL checkpoint is busy".into()));
+        }
+    }
     noko_sqlitex::probe_features(connection, true, false).map_err(backend)?;
     let tx = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -359,6 +376,13 @@ pub fn open_with_authority(
     if actual != generation {
         return Err(StoreError::ConcurrentProbeMutation);
     }
+    let imported = if is_riela {
+        let snapshots = riela::snapshots(&tx)?;
+        riela::archive(&tx)?;
+        snapshots
+    } else {
+        Vec::new()
+    };
     tx.execute_batch(crate::session::SCHEMA).map_err(backend)?;
     tx.execute_batch(crate::definition_apply::SCHEMA)
         .map_err(backend)?;
@@ -367,12 +391,20 @@ pub fn open_with_authority(
     tx.execute_batch(crate::auxiliary::SCHEMA)
         .map_err(backend)?;
     tx.execute_batch(crate::journal::SCHEMA).map_err(backend)?;
+    tx.execute_batch(crate::manager_control::SCHEMA)
+        .map_err(backend)?;
     tx.execute_batch(crate::inbound_receipts::SCHEMA)
         .map_err(backend)?;
     crate::inbound_receipts::migrate(&tx)?;
+    crate::loop_baseline::migrate(&tx)?;
     tx.execute_batch(crate::definition_history::SCHEMA)
         .map_err(backend)?;
     tx.execute_batch(crate::routine::SCHEMA).map_err(backend)?;
+    tx.execute_batch(crate::backend_events::SCHEMA)
+        .map_err(backend)?;
+    for snapshot in &imported {
+        crate::session::save(&crate::tx::Tx::new(&tx), snapshot)?;
+    }
     tx.pragma_update(None, "user_version", CURRENT_GENERATION)
         .map_err(backend)?;
     tx.commit().map_err(backend)?;

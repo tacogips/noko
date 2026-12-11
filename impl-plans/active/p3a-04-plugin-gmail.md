@@ -43,6 +43,7 @@ Implement the complete Rust-native **Gmail** official plugin under `crates/plugi
    - `mode.rs`: `GmailMode { Reader, Draft, Sender, Threads, MessageBox }`, `AccessMode { Read, ReadSend, ReadModify, Full }`.
    - `config.rs`: TOML subset config loader (`NokoSpec.Common.TomlSubset`), env alias folding (`NOKO_GMAIL_*` before `GMAIL_GATEWAY_*`), conflict rejection.
    - `token_store.rs`: Journaled `PinStrict` token-file store over `noko-fsafe` + `noko-flock` (`<HOME>/.local/state/gmail-gateway/auth-locks/<id>-<mode>.lock`, `0700` dir, `0600` owner-held lock, 6-crash-point `RenameExclusive` replace/revoke recovery with `expected_identity(dev, ino)`).
+     Cooperating writers serialize through the private lock. A noncooperating process running as the same user can already read or replace credentials in the user-owned `0700` directory and is outside the credential threat model; identity checks still fail closed when an unexpected entry is observed.
    - `transport.rs` & `retry.rs`: Single HTTP choke point (`GmailHttpClient`), origin-pinned `BoundedGet` (`https://gmail.googleapis.com`), dedicated ephemeral HTTP/1-only non-pooled mutation transport (`noko_httpx::HttpxClient` with `RefuseRedirects`, non-rewindable body, detached deadline `min(request_timeout, 30s)`), single-attempt `HttpxError` adapter mapping (requires `failure.not_dispatched() == true`, supplies `failure.last_stage` — NOT inferred HTTPS `failure.stage` — as the observed stage so proven HTTPS TCP `ConnectionRefused` reaches `(Stage::Connect, Cause::ConnectionRefused)`, classifies typed `source` errors into `Timeout`/`Canceled`/`Reset`/`ConnectionRefused`/`NetworkUnreachable`/DNS causes, maps `RedirectRefused` -> `PROVIDER_API_ERROR` exit 6 and `Cancelled` -> `CANCELLED` exit 5), and positive-evidence disjoint `mutation_retry_decision` matching `GmailTier.lean` (`D21-01`: `status = Some(s)` branches disjointly on `5xx -> OutcomeUnknown`, `429` or qualifying all-rate-limit `403` with `retry_after <= 60s -> Retry`, else `Stop`; `status = None` requires `not_dispatched() == true` and `cause ∉ {Canceled, Timeout, Reset}`, retrying only on allowlisted `(Dns, {NoSuchHost, DnsTemporary, NetworkUnreachable, Other})` or `(Connect, {ConnectionRefused, NetworkUnreachable})` using `last_stage`, returning `OutcomeUnknown` for `last_stage == Stage::None` or `last_stage >= Stage::Tls`).
    - `catalog.rs`, `preflight.rs`, `budget.rs`: Names-only `FullCatalog` (15 queries, 24 mutations, 27 objects, 17 inputs, 9 enums, `DateTime`), `preflight_graphql` enforcing exact precedence: parse/validate (exit 2) -> tier authorization (`CAPABILITY_DENIED` exit 5, winning over static budget) -> static hydration budget (`> 1000` -> `RESOURCE_LIMIT` exit 2) producing immutable `PreparedGraphQL`.
 2. **`noko-plugin-gmail-read`** (`crates/plugins/gmail/read/src/`):
@@ -126,3 +127,40 @@ Run in foreground from repo root (all must exit `0`):
 - Added unexported, unverified client and preflight drafts. The client references a dependency unavailable directly and requires correction before integration.
 - **Blocked**: The required token journal needs caller-supplied expected-identity rename and deletion, but the public `noko-fsafe::Root` and `noko-google-auth` storage APIs do not expose these operations. The plan forbids foundation/SDK and dependency-manifest changes.
 - **Resume**: Amend the checkpoint and scope to supply an identity-bound transaction seam or a direct safe low-level filesystem dependency, then implement and verify the journal and six crash-point recoveries. No final-source scoped verification was run after discovering this blocker.
+
+### Session: 2026-12-03 (P11 Gmail tier integration)
+- **CTX**: Shared bounded API context, validated path segments, and mutation retry handling were implemented; the 429-without-Retry-After policy still needs alignment with the SEND slice requirement.
+- **DRAFT**: Draft operations and MIME reply/forward planning were implemented. Loopback request-flow coverage remains dependent on enabling core's test-support feature in tier dev-dependencies.
+- **MAILBOX**: Mailbox mutation planning and dispatch were implemented, including typed path segments. HTTP-level loopback coverage remains open.
+- **INGEST**: Import and insert request planning and dispatch were implemented; HTTP mock coverage remains open.
+- **SEND**: Send, reply, forward, and draft-send operations and their catalog/resolvers were implemented. See the P11-PLUG-GMAIL-SEND evidence directory for verification and remaining gaps.
+- **Open integration**: CLI GraphQL wiring, the token journal described in section 3 (including the original lines 126–128), and binary resolver registration remain open. The completion criteria above remain unchecked.
+
+### Session: 2026-12-03 (P11 Gmail journal investigation)
+- Added a descriptor-bound private credential read in `noko-fsafe` that returns the identity of the admitted file; this does not authorize a later pathname mutation.
+- **Remaining**: identity-bound rename/delete, the token journal and its six crash-point recovery tests, and Gmail credential integration. A pathname identity check followed by rename or unlink is vulnerable to a concurrent noncooperating same-user writer; an atomic namespace strategy or an explicit threat-model decision is needed before implementing that seam.
+- Scoped verification evidence is under `target/IMPL-07/evidence/P11-PLUG-GMAIL-JOURNAL/`. Overall Gmail completion criteria remain open.
+
+### Session: 2026-12-03 (P11 Gmail journal revision)
+- Added identity-checked quarantine and a locked, durable Gmail core replace/revoke journal with recovery and fault-injection tests. The preceding investigation's seam and threat-model blockers are addressed by the decision in section 3.
+- **Remaining**: Production Gmail credential handling still uses the concrete store in `crates/sdk/noko-google-auth`, outside this slice's write set. It must be wired to the journal before this deliverable is complete. Overall Gmail completion criteria remain open.
+
+### Session: 2026-12-03 (P11 Gmail journal provider repair)
+- Added a journaled Gmail token provider with refresh and revoke, and recovery that rolls forward after the journal commit point. The provider takes the SDK refresh lock first and then the journal lock; SDK login and refresh take the same SDK lock. It verifies that the journal store and SDK storage point to the same credential, and writes the revocation sentinel before deletion to prevent legacy credential resurrection.
+- Synthetic tests exercise refresh crashes, concurrent replacement, cancellation, and recovery cleanup. **Pending P11-PLUG-GMAIL-CLI**: switch the Gmail binaries to the journaled production provider and construct its store for the matching token path. Overall Gmail completion criteria remain open.
+
+### Session: 2026-12-03 (P11 Gmail CLI integration)
+- Wired the available draft, send, mailbox, and ingest resolvers into tier-specific GraphQL dispatch; added message, profile, labels, thread, threads, and attachment queries, local preflight, and journaled providers for the five binaries. Loopback binary tests cover the implemented operations and tier denial.
+- Recovery now preserves a later private credential after an interrupted journal and cleans up its journal files. SDK login does not itself recover or refuse a pending journal; the quarantine restore diagnostic also remains open in `noko-fsafe`.
+- **Remaining**: The read tier's full GraphQL catalog and resolvers, complete product catalog and command surface, credential variants, and full acceptance verification. Overall completion criteria remain unchecked. Verification evidence is in `target/IMPL-07/evidence/P11-PLUG-GMAIL-CLI/`.
+
+### Session: 2026-12-03 (P11 Gmail CLI review repair)
+- Credential lookup now selects the matching Gmail role for each binary. Each tier exercises a synthetic stored credential against a loopback mock and checks that journal staging files are absent.
+- The draft query catalog belongs to the draft tier according to the P11 plugin design. SDK login journal recovery and the `noko-fsafe` restore-failure diagnostic remain cross-slice work; the broader Gmail completion criteria remain open.
+- Verification evidence is recorded under `target/IMPL-07/evidence/P11-PLUG-GMAIL-CLI/`.
+
+### Session: 2026-12-03 (P11 Gmail upload follow-up)
+- Added bounded resumable uploads for large ingested and sent messages, including session-status probes after interrupted chunks, confirmed byte ranges, a size cap, and unknown-outcome handling.
+- Added synthetic HTTP contract coverage, immediate-send descriptions for reply and forward, and a mock-backed invalid-ID dispatch check; removed unused read-tier dependencies from ingest and mailbox.
+- Focused upload tests passed with two tests reported as leaky; full slice verification is recorded under `target/IMPL-07/evidence/P11-PLUG-GMAIL-UPLOAD/`. Broader Gmail completion criteria remain open.
+- Final scoped verification: 165 Gmail tests passed (4 skipped), 28 architecture tests passed, and package formatting, strict Clippy, and Hakari verification exited successfully. Cargo reported unrelated unused-dependency warnings in the Clippy log.

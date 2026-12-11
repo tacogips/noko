@@ -160,6 +160,12 @@ pub enum FanoutError {
     UnknownDependency(String),
     #[error("branch dependencies contain a cycle")]
     CyclicDependencies,
+    #[error("fanout dependencies and branches are mutually exclusive")]
+    AmbiguousBranches,
+    #[error("invalid fanout item variable {name:?}: {reason}")]
+    InvalidItemVariable { name: String, reason: String },
+    #[error("duplicate included step output: {0}")]
+    DuplicateStepOutput(String),
     #[error("unsupported fanout field")]
     UnsupportedField,
     #[error("fanout concurrency must be positive")]
@@ -201,7 +207,38 @@ pub fn validate_declaration(decl: &FanoutDeclaration) -> Result<(), FanoutError>
         }
         validate_pointer(pointer)?;
     }
+    if let Some(variable) = &decl.item_variable {
+        let mut bytes = variable.bytes();
+        let reason = if variable.len() > 64 {
+            Some("must be at most 64 bytes")
+        } else if !bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            Some("must be an ASCII identifier")
+        } else if matches!(variable.as_str(), "fanout" | "stepOutputs") {
+            Some("name is reserved")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(FanoutError::InvalidItemVariable {
+                name: variable.clone(),
+                reason: reason.into(),
+            });
+        }
+    }
+    let mut outputs = BTreeSet::new();
+    for id in &decl.include_step_outputs {
+        if !outputs.insert(id) {
+            return Err(FanoutError::DuplicateStepOutput(id.to_string()));
+        }
+    }
     if let Some(dependencies) = &decl.dependencies {
+        if !decl.branches.is_empty() {
+            return Err(FanoutError::AmbiguousBranches);
+        }
         validate_pointer(&dependencies.branch_id_from)?;
         validate_pointer(&dependencies.depends_on_from)?;
         if let Some(pointer) = &dependencies.completed_branch_ids_from {
@@ -215,39 +252,60 @@ pub fn validate_declaration(decl: &FanoutDeclaration) -> Result<(), FanoutError>
         }
         if tracking
             .observation_inline_limit
-            .is_some_and(|value| !(1..=10_000).contains(&value))
+            .is_some_and(|value| value > 10_000)
         {
             return Err(FanoutError::InvalidObservationLimit);
         }
     }
-    if let Some(ownership) = &decl.write_ownership {
-        if ownership.mode == FanoutWriteOwnershipMode::IsolatedWorkspace {
-            return Err(FanoutError::IsolatedWorkspace);
-        }
-        if ownership.mode == FanoutWriteOwnershipMode::DisjointPaths {
-            let mut paths = Vec::new();
-            for raw in ownership.paths.iter().chain(&ownership.directories) {
-                let path = std::path::Path::new(raw);
-                if raw.is_empty()
-                    || raw.contains('\\')
-                    || path.is_absolute()
-                    || path
-                        .components()
-                        .any(|part| !matches!(part, std::path::Component::Normal(_)))
-                {
-                    return Err(FanoutError::InvalidWritePath);
-                }
-                if paths.iter().any(|prior: &&std::path::Path| {
-                    path.starts_with(prior) || prior.starts_with(path)
-                }) {
-                    return Err(FanoutError::OverlappingWritePaths);
-                }
-                paths.push(path);
-            }
-        }
+    if let Some(ownership) = &decl.write_ownership
+        && ownership.mode == FanoutWriteOwnershipMode::DisjointPaths
+    {
+        normalized_write_paths(ownership)?;
     }
     select_wave(&decl.branches, &BTreeSet::new())?;
     Ok(())
+}
+
+/// Validate and normalize the entries of a disjoint write declaration.
+///
+/// Disjoint ownership is advisory unless change tracking is enabled.
+pub fn normalized_write_paths(
+    ownership: &FanoutWriteOwnership,
+) -> Result<Vec<String>, FanoutError> {
+    let mut paths = Vec::new();
+    for raw in ownership.paths.iter().chain(&ownership.directories) {
+        if raw.is_empty()
+            || raw.starts_with('/')
+            || raw.contains('\\')
+            || raw.split('/').any(|part| part == "." || part == "..")
+        {
+            return Err(FanoutError::InvalidWritePath);
+        }
+        let normalized = raw
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        if normalized.is_empty() {
+            return Err(FanoutError::InvalidWritePath);
+        }
+        paths.push(normalized);
+    }
+    if paths.is_empty() {
+        return Err(FanoutError::InvalidWritePath);
+    }
+    paths.sort();
+    let mut seen = BTreeSet::new();
+    for path in &paths {
+        if !seen.insert(path.as_str())
+            || path
+                .match_indices('/')
+                .any(|(index, _)| seen.contains(&path[..index]))
+        {
+            return Err(FanoutError::OverlappingWritePaths);
+        }
+    }
+    Ok(paths)
 }
 
 /// Resolve the branch items pointer and require an array.
@@ -355,6 +413,73 @@ pub fn select_wave(
 mod tests {
     use super::*;
     use serde_json::json;
+    fn declaration() -> FanoutDeclaration {
+        FanoutDeclaration {
+            group_id: Some("group".into()),
+            items_from: Some("/items".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dependencies_and_branches_are_exclusive() {
+        let mut decl = declaration();
+        decl.dependencies = Some(FanoutDependencies {
+            branch_id_from: "/id".into(),
+            depends_on_from: "/deps".into(),
+            completed_branch_ids_from: None,
+        });
+        assert!(validate_declaration(&decl).is_ok());
+        decl.branches.push(Branch {
+            id: "a".into(),
+            depends_on: vec![],
+        });
+        assert_eq!(
+            validate_declaration(&decl),
+            Err(FanoutError::AmbiguousBranches)
+        );
+    }
+
+    #[test]
+    fn item_variable_requires_safe_identifier() {
+        let mut decl = declaration();
+        for variable in [
+            "",
+            "1item",
+            "with-dash",
+            "é",
+            "fanout",
+            "stepOutputs",
+            &"a".repeat(65),
+        ] {
+            decl.item_variable = Some(variable.into());
+            let Err(FanoutError::InvalidItemVariable { name, reason }) =
+                validate_declaration(&decl)
+            else {
+                panic!("expected invalid item variable: {variable}");
+            };
+            assert_eq!(name, variable);
+            assert!(!reason.is_empty());
+        }
+        for variable in ["_", "item2", &"a".repeat(64)] {
+            decl.item_variable = Some(variable.into());
+            assert!(validate_declaration(&decl).is_ok(), "{variable}");
+        }
+    }
+
+    #[test]
+    fn duplicate_step_outputs_are_rejected() {
+        let mut decl = declaration();
+        decl.include_step_outputs = vec![
+            crate::model::StepId::new("one").unwrap(),
+            crate::model::StepId::new("one").unwrap(),
+        ];
+        assert_eq!(
+            validate_declaration(&decl),
+            Err(FanoutError::DuplicateStepOutput("one".into()))
+        );
+    }
+
     #[test]
     fn ownership_rejects_unsafe_and_overlapping_paths() {
         let declaration = |paths: Vec<&str>| FanoutDeclaration {
@@ -377,6 +502,30 @@ mod tests {
             Err(FanoutError::OverlappingWritePaths)
         );
         assert!(validate_declaration(&declaration(vec!["a", "ab"])).is_ok());
+        assert_eq!(
+            validate_declaration(&declaration(vec!["a", "a-b", "a/b"])),
+            Err(FanoutError::OverlappingWritePaths)
+        );
+        for path in ["", ".", "..", "a/./b", "a/../b", "/absolute", "a\\b"] {
+            assert_eq!(
+                validate_declaration(&declaration(vec![path])),
+                Err(FanoutError::InvalidWritePath),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            validate_declaration(&declaration(vec![])),
+            Err(FanoutError::InvalidWritePath)
+        );
+        assert_eq!(
+            validate_declaration(&declaration(vec!["a//b", "a/b/"])),
+            Err(FanoutError::OverlappingWritePaths)
+        );
+        let ownership = declaration(vec!["z", "a//b"]).write_ownership.unwrap();
+        assert_eq!(
+            normalized_write_paths(&ownership).unwrap(),
+            vec!["a/b", "z"]
+        );
     }
     #[test]
     fn snapshot_reduction_is_stable() {

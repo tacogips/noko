@@ -89,6 +89,8 @@ fn settled_child_replacement_is_generation_fenced_after_reopen() {
         entry: StepId::new("branch").unwrap(),
         input: json!({}),
         context: None,
+        failure_policy: None,
+        concurrency: 1,
         branches: vec![LocalFanoutBranch {
             index: 0,
             item: json!("arbitrary"),

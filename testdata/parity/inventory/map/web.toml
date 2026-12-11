@@ -1,0 +1,105 @@
+# Surface rows are selected explicitly so coverage reports missing cases.
+
+[[mapping]]
+id = "surface:web-auth.device-cancel"
+scenarios = ["feat-surface-web-auth-device-cancel-84b44c97"]
+
+[[mapping]]
+id = "surface:web-auth.device-info"
+scenarios = ["feat-surface-web-auth-device-info-a9bed576"]
+
+[[mapping]]
+id = "surface:web-auth.device-poll"
+scenarios = ["feat-surface-web-auth-device-poll-f0514127"]
+
+[[mapping]]
+id = "surface:web-auth.device-start"
+scenarios = ["feat-surface-web-auth-device-start-39d65f32"]
+
+[[mapping]]
+id = "surface:web-auth.login-finish"
+scenarios = ["feat-surface-web-auth-login-finish-bec4f123"]
+
+[[mapping]]
+id = "surface:web-auth.login-options"
+scenarios = ["feat-surface-web-auth-login-options-75dd510b"]
+
+[[mapping]]
+id = "surface:web-auth.logout"
+scenarios = ["feat-surface-web-auth-logout-0a1ef0c0"]
+
+[[mapping]]
+id = "surface:web-auth.register-finish"
+scenarios = ["feat-surface-web-auth-register-finish-650185de"]
+
+[[mapping]]
+id = "surface:web-auth.register-options"
+scenarios = ["feat-surface-web-auth-register-options-26f49746"]
+
+[[mapping]]
+id = "surface:web-auth.status"
+scenarios = ["feat-surface-web-auth-status-7ffef18b"]
+
+[[mapping]]
+id = "surface:web-editor.definition"
+scenarios = ["feat-surface-web-editor-definition-b7dea31f"]
+
+[[mapping]]
+id = "surface:web-editor.editable-copy"
+scenarios = ["feat-surface-web-editor-editable-copy-7f24d728"]
+
+[[mapping]]
+id = "surface:web-editor.launch-start"
+scenarios = ["feat-surface-web-editor-launch-start-711468c5"]
+
+[[mapping]]
+id = "surface:web-editor.launch-status"
+scenarios = ["feat-surface-web-editor-launch-status-24831d60"]
+
+[[mapping]]
+id = "surface:web-editor.node-settings"
+scenarios = ["feat-surface-web-editor-node-settings-3ea5453b"]
+
+[[mapping]]
+id = "surface:web-editor.run-evidence"
+scenarios = ["feat-surface-web-editor-run-evidence-4a9c66b5"]
+
+[[mapping]]
+id = "surface:web-editor.run-step-evidence"
+scenarios = ["feat-surface-web-editor-run-step-evidence-1ab2a575"]
+
+[[mapping]]
+id = "surface:web-settings.api-keys-issue"
+scenarios = ["feat-surface-web-settings-api-keys-issue-f6f3628b"]
+
+[[mapping]]
+id = "surface:web-settings.api-keys-policy"
+scenarios = ["feat-surface-web-settings-api-keys-policy-ea06da41"]
+
+[[mapping]]
+id = "surface:web-settings.api-keys-read"
+scenarios = ["feat-surface-web-settings-api-keys-read-7ae948cb"]
+
+[[mapping]]
+id = "surface:web-settings.api-keys-revoke"
+scenarios = ["feat-surface-web-settings-api-keys-revoke-fdddca00"]
+
+[[mapping]]
+id = "surface:web-settings.server-open"
+scenarios = ["feat-surface-web-settings-server-open-f0de977a"]
+
+[[mapping]]
+id = "surface:web-settings.workers-read"
+scenarios = ["feat-surface-web-settings-workers-read-a4d10fc3"]
+
+[[mapping]]
+id = "surface:web-settings.workers-start"
+scenarios = ["feat-surface-web-settings-workers-start-15ee3493"]
+
+[[mapping]]
+id = "surface:web-settings.workers-stop"
+scenarios = ["feat-surface-web-settings-workers-stop-a816e61c"]
+
+[[mapping]]
+id = "surface:web-settings.workers-write"
+scenarios = ["feat-surface-web-settings-workers-write-cdec8c23"]

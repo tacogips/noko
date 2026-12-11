@@ -39,6 +39,14 @@ impl SmbBackend {
     pub fn new(share: Arc<dyn Share>) -> Self {
         Self { share }
     }
+
+    /// Construct the configured production transport once an SMB2/3 client is approved.
+    /// No transport is currently available, so construction fails closed.
+    pub fn production(
+        _config: &noko_plugin_s3_config::SmbBackendConfig,
+    ) -> Result<Self, ProductionTransportUnavailable> {
+        Err(ProductionTransportUnavailable)
+    }
 }
 impl Backend for SmbBackend {
     fn kind(&self) -> BackendKind {
@@ -90,14 +98,23 @@ impl Backend for SmbBackend {
     }
 }
 
+/// An SMB2/3 client dependency has not yet been approved for this workspace.
+#[derive(Debug, thiserror::Error)]
+#[error("SMB backend unavailable: no approved SMB2/3 client transport")]
+pub struct ProductionTransportUnavailable;
+
 /// In-memory share used to exercise the backend without a network service.
 #[derive(Default)]
 pub struct FakeShare {
     objects: Mutex<BTreeMap<(BucketName, ObjectKey), Vec<u8>>>,
     closed: Mutex<bool>,
+    deny_access: bool,
 }
 impl FakeShare {
     fn ready(&self) -> Result<(), BackendError> {
+        if self.deny_access {
+            return Err(BackendError::AccessDenied);
+        }
         if *self.closed.lock().map_err(|_| BackendError::Internal)? {
             Err(BackendError::Unavailable)
         } else {
@@ -230,6 +247,53 @@ mod tests {
     use noko_plugin_s3_core::WriteConditions;
 
     #[tokio::test]
+    async fn authentication_failure_is_propagated() {
+        let share = FakeShare {
+            deny_access: true,
+            ..FakeShare::default()
+        };
+        let backend = SmbBackend::new(Arc::new(share));
+        assert_eq!(
+            backend.probe_ready().await.unwrap_err(),
+            BackendError::AccessDenied
+        );
+        let bucket = BucketName::parse("bucket").unwrap();
+        let key = ObjectKey::parse("file").unwrap();
+        assert_eq!(
+            backend.head_object(&bucket, &key).await.unwrap_err(),
+            BackendError::AccessDenied
+        );
+    }
+
+    #[test]
+    fn rejects_path_escape_before_transport() {
+        for key in ["../escape", "dir/../../escape", "/absolute", "dir/../file"] {
+            assert_eq!(
+                ObjectKey::parse(key).unwrap_err(),
+                BackendError::InvalidObjectKey
+            );
+        }
+    }
+
+    #[test]
+    fn production_transport_fails_closed_with_specific_reason() {
+        let config = noko_plugin_s3_config::SmbBackendConfig {
+            server: "server".into(),
+            share: "share".into(),
+            domain: None,
+            root_prefix: "root".into(),
+        };
+        let error = match SmbBackend::production(&config) {
+            Ok(_) => panic!("SMB transport must not be available without a client"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "SMB backend unavailable: no approved SMB2/3 client transport"
+        );
+    }
+
+    #[tokio::test]
     async fn fake_share_crud_range_list_and_close() {
         let backend = SmbBackend::new(Arc::new(FakeShare::default()));
         let bucket = BucketName::parse("bucket").unwrap();
@@ -245,6 +309,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(backend.head_object(&bucket, &key).await.unwrap().size, 5);
+        assert_eq!(
+            backend
+                .get_object(&bucket, &key, None, &ReadConditions::default())
+                .await
+                .unwrap()
+                .body,
+            b"hello"
+        );
         let result = backend
             .get_object(
                 &bucket,

@@ -1,8 +1,16 @@
 //! Fixed workflow plugin inventory. Compatibility names are input-only.
 
 mod data;
+mod schema;
 
 pub use data::BUILTIN_WORKFLOW_IDS;
+pub use schema::{builtin_input_schema, validate_decision_input};
+
+/// User-facing description for a built-in node, when documented in the catalog.
+#[must_use]
+pub fn builtin_node_description(workflow_id: &str) -> Option<&'static str> {
+    (workflow_id == "noko/typesafe-decision").then_some(data::TYPED_DECISION_DESCRIPTION)
+}
 
 /// The declared package, action and executable tier of an official workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

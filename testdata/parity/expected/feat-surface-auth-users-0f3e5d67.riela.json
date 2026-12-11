@@ -1,0 +1,64 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-auth-users-0f3e5d67",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "[\n\n]\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "",
+        "stderr": "Riela remote console Passkey administration (run on the server)\n\nUsage:\n  riela auth invite <user>              Issue a one-use registration link (15 minutes).\n  riela auth users                      List users and public credential IDs as JSON.\n  riela auth revoke-user <user>          Disable the user, invitations and all sessions.\n  riela auth revoke-key <credential-id>  Revoke one Passkey and its sessions.\n\nSet RIELA_WEB_ORIGIN=https://riela.example for both this command and `riela serve`.\nRIELA_WEB_AUTH_ROOT overrides the default ~/.riela/web-auth store.\nReuse `invite <user>` to add a backup Passkey or recover after revoking a lost key.\nRegistered users have full console operator access. Local mode needs no registration.\nRegistration links grant access: share them privately. Private keys never reach Riela.\nRIELA_WEB_TOKEN no longer authenticates remote console requests.\n",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

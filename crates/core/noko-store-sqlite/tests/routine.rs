@@ -36,6 +36,36 @@ fn record(id: &str) -> RoutineRecord {
 }
 
 #[test]
+fn owner_filter_precedes_limit() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = store(root.path());
+    store
+        .immediate_transaction(|tx| {
+            routine::create(tx, &record("0-unowned"))?;
+            routine::create_with_owner(tx, &record("a-foreign"), "a")?;
+            routine::create_with_owner(tx, &record("b-owned"), "b")
+        })
+        .unwrap();
+    let filter = RoutineFilter {
+        limit: Some(1),
+        ..RoutineFilter::default()
+    };
+    assert_eq!(
+        store
+            .transaction(|tx| routine::list_owned(tx, &filter, Some("b")))
+            .unwrap(),
+        vec![record("b-owned")]
+    );
+    assert_eq!(
+        store
+            .transaction(|tx| routine::list_owned(tx, &filter, None))
+            .unwrap(),
+        vec![record("0-unowned")]
+    );
+}
+
+#[test]
 fn disk_reopen_updates_filters_and_deletes() {
     let root = tempfile::tempdir().unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();

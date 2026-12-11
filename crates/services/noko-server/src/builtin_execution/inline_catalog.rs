@@ -19,6 +19,7 @@ use noko_runner::{
 };
 use noko_session::{AttachmentProjector, PluginExecutor, PluginResolver};
 use noko_workflow::{
+    agent_node::{default_backend, payload_node_type},
     model::{NodeId, NodeKind, WorkflowDefinition, WorkflowId},
     placement::Placement,
     validate::{NodePayloads, PluginCatalog, ResolvedPluginAction, ValidatedWorkflow},
@@ -56,6 +57,71 @@ pub struct InlineCatalogFactory {
     pub actions: Vec<ResolvedPluginAction>,
     pub max_loop_iterations: u64,
     pub ports: InlineDispatchPorts,
+}
+
+/// Host-owned resolution of an instance against an already trusted catalog workflow.
+/// The returned lowercase SHA-256 digest must bind the complete effective instance
+/// configuration produced by this same resolution, including configuration not
+/// projected into the workflow payloads. The provider must reject aliases: the
+/// supplied identity is the canonical effective identity persisted for recovery.
+pub trait TrustedInstanceProvider: Send + Sync + 'static {
+    fn apply(
+        &self,
+        identity: &str,
+        workflow: &mut TrustedWorkflow,
+    ) -> Result<String, ExecutionRejection>;
+}
+
+/// Adds host-authorized instance resolution to the catalog factory.
+pub struct InstanceCatalogFactory {
+    pub base: Arc<InlineCatalogFactory>,
+    pub instances: Arc<dyn TrustedInstanceProvider>,
+}
+
+impl ExecutionFactory for InstanceCatalogFactory {
+    fn resolve(
+        &self,
+        name: &str,
+        instance: Option<&str>,
+    ) -> Result<TrustedWorkflow, ExecutionRejection> {
+        self.resolve_with_instance_digest(name, instance)
+            .map(|(workflow, _)| workflow)
+    }
+    fn resolve_with_instance_digest(
+        &self,
+        name: &str,
+        instance: Option<&str>,
+    ) -> Result<(TrustedWorkflow, Option<String>), ExecutionRejection> {
+        let mut workflow = self.base.resolve(name, None)?;
+        let mut digest = None;
+        if let Some(identity) = instance {
+            if identity.is_empty() {
+                return Err(invalid());
+            }
+            digest = Some(self.instances.apply(identity, &mut workflow)?);
+        }
+        Ok((workflow, digest))
+    }
+    fn pin_receipt(
+        &self,
+        operation: &noko_registry::mutable::PinOperation,
+    ) -> Result<Option<noko_registry::mutable::PinReceipt>, ExecutionRejection> {
+        self.base.pin_receipt(operation)
+    }
+    fn driver(
+        &self,
+        workflow: &ValidatedWorkflow,
+        payloads: &NodePayloads,
+    ) -> Result<DispatchDriver, ExecutionRejection> {
+        self.base.driver(workflow, payloads)
+    }
+    fn monitored_driver(
+        &self,
+        workflow: &ValidatedWorkflow,
+        payloads: &NodePayloads,
+    ) -> Result<MonitoredDriver, ExecutionRejection> {
+        self.base.monitored_driver(workflow, payloads)
+    }
 }
 
 /// Select the registered official Web Collect action for the host catalog.
@@ -139,13 +205,18 @@ impl ExecutionFactory for InlineCatalogFactory {
         if let Some(lease) = bundle.pinned_execution {
             definition = definition.with_execution_lease(lease);
         }
+        let max_loop_iterations = definition.effective_loop_limit();
         Ok(TrustedWorkflow {
             name: name.to_owned(),
             definition,
             payloads: bundle.node_payloads,
             catalog: self.plugins.clone(),
             actions: self.actions.clone(),
-            max_loop_iterations: self.max_loop_iterations,
+            max_loop_iterations: if self.max_loop_iterations == 0 {
+                max_loop_iterations
+            } else {
+                self.max_loop_iterations
+            },
         })
     }
 
@@ -186,8 +257,9 @@ impl ExecutionFactory for InlineCatalogFactory {
                     NodeKind::Registry(_)
                         if payloads
                             .get(&node.id)
-                            .and_then(|p| p.get("nodeType"))
-                            .and_then(Value::as_str)
+                            .and_then(|payload| {
+                                payload_node_type(payload, default_backend(&source.defaults))
+                            })
                             .is_some_and(|kind| {
                                 matches!(kind, "agent" | "command" | "container")
                             }) =>
@@ -319,7 +391,7 @@ impl ExecutionFactory for InlineCatalogFactory {
 
 /// Enrich selected catalog workflows from the host-owned plugin registry.
 pub(super) struct CatalogPluginPolicy {
-    pub base: Arc<InlineCatalogFactory>,
+    pub base: Arc<dyn ExecutionFactory>,
     pub stores: Vec<Arc<noko_plugin::registry::PluginStore>>,
     pub admission: Arc<
         dyn Fn() -> Result<noko_plugin::lifecycle::PluginAdmission, ExecutionRejection>
@@ -339,7 +411,15 @@ impl ExecutionFactory for CatalogPluginPolicy {
         name: &str,
         instance: Option<&str>,
     ) -> Result<TrustedWorkflow, ExecutionRejection> {
-        let mut trusted = self.base.resolve(name, instance)?;
+        self.resolve_with_instance_digest(name, instance)
+            .map(|(trusted, _)| trusted)
+    }
+    fn resolve_with_instance_digest(
+        &self,
+        name: &str,
+        instance: Option<&str>,
+    ) -> Result<(TrustedWorkflow, Option<String>), ExecutionRejection> {
+        let (mut trusted, digest) = self.base.resolve_with_instance_digest(name, instance)?;
         let source = trusted.definition.authored();
         let uses_web = source
             .nodes
@@ -363,7 +443,7 @@ impl ExecutionFactory for CatalogPluginPolicy {
             });
             trusted.actions.push(selected);
         }
-        Ok(trusted)
+        Ok((trusted, digest))
     }
     fn driver(
         &self,

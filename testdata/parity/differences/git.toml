@@ -1,0 +1,12 @@
+[[difference]]
+id = "DIFF-GIT-PUSH-LOCAL-TRANSPORT"
+case_ids = ["plug-addon-riela-git-push-e1dce569"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "p11-parity-review"
+reason = "The pinned Riela git-push addon reports policyBlocked for local and file remotes."
+test = "plug-addon-riela-git-push-e1dce569"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"

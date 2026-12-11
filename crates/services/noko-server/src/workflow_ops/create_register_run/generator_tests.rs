@@ -52,11 +52,14 @@ fn identity() -> PluginExecutionIdentity {
     }
 }
 fn fixture(root: &std::path::Path, runner: Arc<dyn ProcessRunner>) -> NativeGenerator {
+    use std::os::unix::fs::PermissionsExt;
+    let root = root.canonicalize().unwrap();
     let paths: Vec<_> = ["app", "owner", "state", "work"]
         .iter()
         .map(|p| {
             let p = root.join(p);
             std::fs::create_dir(&p).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
             p
         })
         .collect();
@@ -81,6 +84,7 @@ fn fixture(root: &std::path::Path, runner: Arc<dyn ProcessRunner>) -> NativeGene
                 working_dir: paths[3].clone(),
                 read_paths: vec![],
                 write_paths: vec![],
+                deny_write_paths: Vec::new(),
                 credential_paths: vec![],
                 environment: HashMap::new(),
             },

@@ -1,0 +1,58 @@
+{
+  "cases": [
+    {
+      "decision": "D25; P9-O3 decision 10",
+      "id": "workflow-definition",
+      "path": "workflow/workflow.json",
+      "status": "observed"
+    },
+    {
+      "decision": "D25; P9-O3 decision 10",
+      "id": "workflow-node-definition",
+      "path": "workflow/nodes/node-main-worker.json",
+      "status": "observed"
+    },
+    {
+      "decision": "D25; P9-O3 decision 10",
+      "id": "registry-index",
+      "path": "registry/registry-index.json",
+      "status": "observed"
+    },
+    {
+      "decision": "D25; P9-O3 decision 10",
+      "id": "package-catalog",
+      "path": "registry/packages/interop-filecompat/riela-package.json",
+      "status": "observed"
+    },
+    {
+      "decision": "D25; P9-O3 decision 10",
+      "detail": "Riela validates workflow/workflow.json and its node definitions; no separately published JSON Schema was found.",
+      "id": "workflow-schema",
+      "path": "workflow-validation.json",
+      "status": "observed"
+    },
+    {
+      "decision": "D25; P9-O3 decision 10",
+      "detail": "Riela example contains riela/time-signal and riela/chat-reply-worker add-on identifiers.",
+      "id": "catalog-riela-name",
+      "path": "addon-workflow/workflow.json",
+      "status": "observed"
+    },
+    {
+      "decision": "D25; P9-O3 decision 10",
+      "detail": "RielaHook/HookContracts.swift exposes auto/off/required recording and redacted/metadata-only/full capture controls, but Sources/RielaCLI/ScopedParityCommands.swift:97-113 hook CLI only parses the event and does not invoke the recorder or write a recording path. The library API requires a Swift capture harness.",
+      "id": "recording-mechanism-mode-path",
+      "status": "unobservable"
+    },
+    {
+      "decision": "D25; P9-O3 decision 10",
+      "id": "session-lock-exclusion",
+      "status": "superseded"
+    },
+    {
+      "decision": "D25; P9-O3 decision 10",
+      "id": "distributed-worker-files",
+      "status": "superseded"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+[[difference]]
+id = "DIFF-P11-INSTANCE-FIXTURE"
+case_ids = ["feat-instance-positive-flow"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "P11-E3-NOW-HOST-A-R3"
+reason = "Each product requires its own workflow fixture and emits the created identity at a different JSON path."
+test = "feat-instance-positive-flow"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"

@@ -1,0 +1,61 @@
+id = "feat-package-local-lifecycle"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/package/native"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/.${product}/packages"
+paths = ["synthetic-package/workflow.json", "synthetic-package/nodes/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["package", "pack", "${fixture}/riela/synthetic-package", "--destination", "synthetic.rielapkg"]
+args_noko = ["package", "pack", "${fixture}/noko", "--destination", "synthetic.nokopkg"]
+difference = "DIFF-PACKAGE-CHECKED-PACK-LEGACY"
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["package", "validate", "synthetic.rielapkg", "--output", "json"]
+args_noko = ["package", "validate", "synthetic.nokopkg", "--output", "json"]
+difference = "DIFF-PACKAGE-VALIDATE-OUTPUT"
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["package", "install", "synthetic.rielapkg", "--scope", "project"]
+args_noko = ["package", "install", "synthetic.nokopkg", "--scope", "project"]
+difference = "DIFF-PACKAGE-CHECKED-PACK-LEGACY"
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+[[compare]]
+projection = "/steps/2/exit"
+rule = "exit-class"
+[[compare]]
+projection = "/steps/3/exit"
+rule = "exit-class"
+[[compare]]
+projection = "/steps/2/events/0"
+rule = "noko-contract"
+[[compare]]
+projection = "/steps/3/stdout"
+rule = "noko-contract"
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/.${product}/packages"
+paths = ["synthetic-package/workflow.json", "synthetic-package/nodes/**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 4

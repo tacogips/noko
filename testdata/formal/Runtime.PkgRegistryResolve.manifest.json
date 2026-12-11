@@ -1,0 +1,26 @@
+{
+  "module": "Runtime.PkgRegistryResolve",
+  "seeds": {
+    "encodeFramedPackage": "f88a3a5b92ee8dde090f245c6fac64de",
+    "frame": "18d86e55c8e45ecffe4779aad632bbf3",
+    "resolvePluginWorkflowId": "3eba90005d816a90472abfd4b4a26c1b",
+    "resolveWorkflow": "e9b68678bbb452e839d566ade37dec8e",
+    "topoSort": "13099dfbf2c67a7f60dcaaf034ecb033",
+    "verifyLockReplay": "34d91b9c3db9f2e38770c0f496e8977c"
+  },
+  "counts": {
+    "encodeFramedPackage": 200,
+    "frame": 200,
+    "resolvePluginWorkflowId": 200,
+    "resolveWorkflow": 200,
+    "topoSort": 200,
+    "verifyLockReplay": 200
+  },
+  "vectorsSha256": "a20b7d414fe577c4579487f849222314feefa57801923b91ee9e700bf7ea92be",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/runtime/pkg_registry_resolve.rs": "3cd22de8183280eec9b63fd6af624c0eb046c4e24adf47d244d0c27ff0b89899",
+    "formal/NokoSpec/Runtime/PkgRegistryResolve.lean": "64dd47721bdd81dff296e5a83f3390705367ca419590e795578a3061ff250f9a",
+    "formal/Oracle/Groups/Runtime/Codecs/PkgRegistryResolve.lean": "a0bb464e030ea6edebf729d2c3e33ae850a0048171b4da8e30d6f0a9f06dec49",
+    "formal/Oracle/Groups/Runtime/PkgRegistryResolve.lean": "80e4c745962c0c81caadaacb05667fbb65bfd463cd272509a7c45f76df6476db"
+  }
+}

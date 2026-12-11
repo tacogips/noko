@@ -252,8 +252,11 @@ fn persona_adapter_with_scopes(
     let builtin = Box::leak(Box::new(BuiltinHost {
         workflow_id: WorkflowId::new("flow").unwrap(),
         data_config: &Provider,
-        owner_root: noko_adapter::workflow_plugin::composition::OwnerRoot::new(&root, "test-owner")
-            .unwrap(),
+        owner_root: noko_adapter::workflow_plugin::composition::OwnerRoot::new(
+            &root,
+            &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+        )
+        .unwrap(),
         kv_store_id: "state".into(),
         kv_scopes: Default::default(),
         cache_scopes: Default::default(),
@@ -396,9 +399,8 @@ async fn run_authored(
 #[tokio::test]
 async fn validated_composition_dispatches_families_and_rejects_unavailable() {
     use std::os::unix::fs::PermissionsExt;
-    let root = std::env::temp_dir().join(format!("noko-composition-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let root = root.canonicalize().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let root = root.canonicalize().unwrap();
     let adapter = adapter(&root);
@@ -508,9 +510,8 @@ async fn validated_composition_dispatches_families_and_rejects_unavailable() {
 #[tokio::test]
 async fn authored_page_state_dispatches_through_composed_host() {
     use std::os::unix::fs::PermissionsExt;
-    let root = std::env::temp_dir().join(format!("noko-page-host-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
-    let root = root.canonicalize().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let root = root.canonicalize().unwrap();
     let host = adapter(&root);
@@ -554,9 +555,8 @@ async fn authored_page_state_dispatches_through_composed_host() {
 #[tokio::test]
 async fn persona_memory_authored_dispatch_requires_grant_and_isolates_scope_after_reopen() {
     use std::os::unix::fs::PermissionsExt;
-    let root = std::env::temp_dir().join(format!("noko-persona-memory-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let root = root.canonicalize().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let root = root.canonicalize().unwrap();
     let grant = |scope: &str| PersonaMemoryGrant {
@@ -734,8 +734,11 @@ async fn persona_memory_authored_dispatch_requires_grant_and_isolates_scope_afte
 async fn routine_storage_is_created_only_for_routine_calls() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let owner =
-        noko_adapter::workflow_plugin::composition::OwnerRoot::new(&root, "test-owner").unwrap();
+    let owner = noko_adapter::workflow_plugin::composition::OwnerRoot::new(
+        &root,
+        &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+    )
+    .unwrap();
     let routines = owner.as_path().join("routines");
     let host = persona_adapter_with_scopes(&root, None, false, true, &[]);
     run(

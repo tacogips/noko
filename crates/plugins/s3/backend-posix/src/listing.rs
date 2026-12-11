@@ -60,7 +60,7 @@ fn walk(
                     continue;
                 }
                 let key = ObjectKey::parse(&path)?;
-                let metadata = backend.read(&request.bucket, &key)?.metadata;
+                let metadata = backend.listing_metadata(&request.bucket, &key)?;
                 items.insert(path, Item::Object(metadata));
             }
             _ => return Err(BackendError::AccessDenied),

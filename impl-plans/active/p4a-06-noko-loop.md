@@ -1,5 +1,11 @@
 # IMPL-04A-CONT Wave 2: noko-loop Implementation Plan
 
+> **SUPERSEDED (D-P11-LOOP-FORMAL-ACCEPT, 2026-12-10):** the loop model in this plan is superseded by the
+> ratified Riela loop model (loops are expressed as workflow transitions/steps run by the Riela-compatible
+> runner, with Lean proofs under `formal/NokoSpec/Services/`). Sections below are historical; do not implement
+> from them without re-checking `target/IMPL-07/p7-decisions.md` (D-P11-LOOP-FORMAL-ACCEPT).
+
+
 **Plan ID**: `p4a-06-noko-loop`
 **Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p4-loop-convergence.md`

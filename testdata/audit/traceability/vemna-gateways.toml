@@ -1,0 +1,1609 @@
+schema = 1
+
+[[row]]
+id = "vemna-feature:gateways-a.md:API client and resources"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/youtube/read"]
+plan_ref = "impl-plans/active/p3a-11-plugin-youtube.md"
+test_evidence = ["noko-plugin-youtube-read collect::tests::collects_liked_pages_and_batches_video_lookup"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:API keys"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-service/read"]
+plan_ref = "impl-plans/active/p3a-09-plugin-google-service.md"
+test_evidence = ["noko-plugin-gservice-read tests::api_keys_failure_preserves_rate_limit_and_server_error"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Admin capabilities (admin tier)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/wrike/admin"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-admin tests::catalog_matches_metadata"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Authentication and credential storage"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/wrike/core"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-core auth::file_store::tests::private_store_round_trip_and_host_isolation"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Authentication: OAuth1, OAuth2, doctor"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/x/core"]
+plan_ref = "impl-plans/active/p3b-03-plugin-x.md"
+test_evidence = ["noko-plugin-x-core auth::tests::rfc_5849_signature_example"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Billing"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-service/admin"]
+plan_ref = "impl-plans/active/p3a-09-plugin-google-service.md"
+test_evidence = ["noko-plugin-gservice-admin http::tests::real_http_apply_sends_one_put_and_rejects_replay"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Bootstrap (argv interception and gcloud provider)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-google-auth"]
+plan_ref = "impl-plans/active/p1-05-noko-google-auth.md"
+test_evidence = ["noko-google-auth::bootstrap_flow bound_command_injects_token_and_uses_isolated_profile"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:CLI"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/youtube/cli"]
+plan_ref = "impl-plans/active/p3a-11-plugin-youtube.md"
+test_evidence = ["noko-plugin-youtube-cli tests::reader_rejects_all_write_commands"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:CLI and executables"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/notion/cli"]
+plan_ref = "impl-plans/active/p3a-12-plugin-notion.md"
+test_evidence = ["noko-plugin-notion-cli tests::reader_denies_mutations_before_handler", "noko-plugin-notion-cli tests::workflow_query_maps_variable_names_to_arguments"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:CLI frame and composition"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/wrike/cli"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-cli tests::parses_and_validates_commands"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:CLI frame, flags, usage, mains"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/x/cli"]
+plan_ref = "impl-plans/active/p3b-03-plugin-x.md"
+test_evidence = ["noko-plugin-x-cli tests::graphql_keeps_its_document_and_legacy_option_behavior"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Capability engine"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/wrike/core"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-core executor::tests::reader_cannot_invoke_higher_tier_capabilities"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Catalog and SDK"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/notion/core"]
+plan_ref = "impl-plans/active/p3a-12-plugin-notion.md"
+test_evidence = ["noko-plugin-notion-core catalog::tests::catalog_and_tiers_match_policy"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Catalog model and validation"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-tool-kit"]
+plan_ref = "impl-plans/active/p1-03-noko-tool-kit.md"
+test_evidence = ["noko-tool-kit::catalog_search_builders type_reference_round_trip_and_invalid_double_non_null"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Client registration and logout"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-google-auth"]
+plan_ref = "impl-plans/active/p1-05-noko-google-auth.md"
+test_evidence = ["noko-google-auth::bootstrap service_registration_validates_and_writes_client_and_callback"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Credential stores"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-service/core"]
+plan_ref = "impl-plans/active/p3a-09-plugin-google-service.md"
+test_evidence = ["noko-plugin-gservice-core credentials_tests::canonical_credential_precedes_legacy_credential"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Document, selection and argv builders"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-tool-kit/src/builders.rs", "crates/sdk/noko-tool-kit/src/graphql/projection.rs"]
+plan_ref = "impl-plans/active/p1-03-noko-tool-kit.md"
+test_evidence = ["noko-tool-kit graphql::projection::tests::projection_handles_aliases_and_lists"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Envelope, errors and the SDK protocol"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-tool-kit"]
+plan_ref = "impl-plans/active/p1-03-noko-tool-kit.md"
+test_evidence = ["noko-tool-kit::catalog_search_builders envelope_preserves_data_on_mixed_shapes"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Error model and diagnostics"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/x/core"]
+plan_ref = "impl-plans/active/p3b-03-plugin-x.md"
+test_evidence = ["noko-plugin-x-core error::tests::maps_all_categories_to_their_exit_codes"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Error model, JSON value, validation, digest"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-service/admin"]
+plan_ref = "impl-plans/active/p3a-09-plugin-google-service.md"
+test_evidence = ["noko-plugin-gservice-admin tests::invalid_plans_never_consume_or_update_and_replay_is_rejected"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Errors and secrets"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/wrike/core"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-core tests::secrets_are_redacted"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Executables and role adapters"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-service/cli"]
+plan_ref = "impl-plans/active/p3a-09-plugin-google-service.md"
+test_evidence = ["noko-plugin-gservice-cli::tier_matrix every_command_is_dispatched_only_to_authorized_tiers", "noko-plugin-gservice-cli tests::strict_flags_and_quota"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:GraphQL contract: schema, lexing, argument extraction, operation parsing"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/x/core"]
+plan_ref = "impl-plans/active/p3b-03-plugin-x.md"
+test_evidence = ["noko-plugin-x-core gqlscan::tests::rejects_multiple_operations_directives_fragments_and_unbalanced_input"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:GraphQL front end"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/wrike/core"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-core graphql::tests::enforces_wrike_limits"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:GraphQL runtime"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-tool-kit"]
+plan_ref = "impl-plans/active/p1-03-noko-tool-kit.md"
+test_evidence = ["noko-tool-kit graphql::runtime::tests::private_errors_are_masked_with_partial_data"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:HTTP transport and error model"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/youtube/read"]
+plan_ref = "impl-plans/active/p3a-11-plugin-youtube.md"
+test_evidence = ["noko-plugin-youtube-read collect::tests::authentication_and_quota_failures_abort_collection"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Image and file transfer"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/notion/read"]
+plan_ref = "impl-plans/active/p3a-12-plugin-notion.md"
+test_evidence = ["noko-plugin-notion-read resolvers::tests::native_download_rejects_redirect_and_oversize_without_leaking_body"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:JSON value and variable type check"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-tool-kit"]
+plan_ref = "impl-plans/active/p1-03-noko-tool-kit.md"
+test_evidence = ["noko-tool-kit::graphql_validation nested_enum_literals_and_variable_types_are_checked"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Live executor, request encoding and adapters"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/x/read"]
+plan_ref = "impl-plans/active/p3b-03-plugin-x.md"
+test_evidence = ["noko-plugin-x-read::structured_sdk account_me_uses_one_authenticated_user_read_per_supported_entry"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Loopback GraphQL HTTP server"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/notion/cli"]
+plan_ref = "impl-plans/active/p3a-12-plugin-notion.md"
+test_evidence = ["noko-plugin-notion-cli tests::loopback_http_enforces_origin_and_response_headers"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:OAuth and storage"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/youtube/core"]
+plan_ref = "impl-plans/active/p3a-11-plugin-youtube.md"
+test_evidence = ["noko-plugin-youtube-core oauth::tests::authorization_requires_loopback_and_s256"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:OAuth callback server, settings and validation"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-google-auth"]
+plan_ref = "impl-plans/active/p1-05-noko-google-auth.md"
+test_evidence = ["noko-google-auth::callback callback_accepts_expected_code_and_rejects_untrusted_values"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:OAuth client, login and auth adapter"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-google-auth"]
+plan_ref = "impl-plans/active/p1-05-noko-google-auth.md"
+test_evidence = ["noko-google-auth::oauth_client_revision all_grants_submit_expected_forms_and_parse_tokens"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Page path helpers"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/notion/write"]
+plan_ref = "impl-plans/active/p3a-12-plugin-notion.md"
+test_evidence = ["noko-plugin-notion-write page_path::tests::content_only_sent_to_new_leaf"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Private storage helpers"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-google-auth"]
+plan_ref = "impl-plans/active/p1-05-noko-google-auth.md"
+test_evidence = ["noko-google-auth::storage_security replacement_checks_mode_and_size"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Product table and errors"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-google-auth"]
+plan_ref = "impl-plans/active/p1-05-noko-google-auth.md"
+test_evidence = ["noko-google-auth::product_env product_and_marketing_role_matrix_matches_formal_model"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Quotas and usage"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-service/write"]
+plan_ref = "impl-plans/active/p3a-09-plugin-google-service.md"
+test_evidence = ["noko-plugin-gservice-write tests::quota_override_encodes_metric_and_limit_and_rejects_invalid_values"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Read capabilities (reader tier)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/wrike/read"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-read tests::catalog_matches_metadata"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Request planning and HTTP transport"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/notion/core"]
+plan_ref = "impl-plans/active/p3a-12-plugin-notion.md"
+test_evidence = ["noko-plugin-notion-core transport::tests::request_is_pinned_to_api_origin"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Response projection"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/x/read"]
+plan_ref = "impl-plans/active/p3b-03-plugin-x.md"
+test_evidence = ["noko-plugin-x-read::following_timeline_planning legacy_aliases_and_structured_selection_share_a_typed_projection"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:SDK facade"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/wrike/cli"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-cli catalog::tests::parses_tier_schemas"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:SDL printer and schema search"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-tool-kit"]
+plan_ref = "impl-plans/active/p1-03-noko-tool-kit.md"
+test_evidence = ["noko-tool-kit::catalog_search_builders search_rejects_unsafe_constructs"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Service Usage, operations, IAM, projects"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-service/read"]
+plan_ref = "impl-plans/active/p3a-09-plugin-google-service.md"
+test_evidence = ["noko-plugin-gservice-read service_state::tests::reads_synthetic_service_state_over_loopback"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Transport"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/wrike/core"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-core executor::tests::configured_loopback_origin_dispatches_real_request"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Transport and token providers"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-service/core"]
+plan_ref = "impl-plans/active/p3a-09-plugin-google-service.md"
+test_evidence = ["noko-plugin-gservice-core credentials_tests::refresh_grant_round_trips_form_and_caches_response"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Usage observations and user memory"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/x/core"]
+plan_ref = "impl-plans/active/p3b-03-plugin-x.md"
+test_evidence = ["noko-plugin-x-core::user_memory queries_unknown_ids_and_emits_only_valid_new_metadata"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Value model"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/wrike/core"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-core tests::checked_conversion_rejects_out_of_range_and_fraction"]
+
+[[row]]
+id = "vemna-feature:gateways-a.md:Write capabilities (writer tier)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/wrike/write"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-write tests::catalog_matches_metadata"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C1. C ABI (`CAnydocFFI` + `native/anydoc-ffi`)"
+origin = "vemna"
+category = "workflow_feature"
+# Anydoc Swift-to-native C FFI shim eliminated by the Rust implementation (design-plugins-social-web-apple.md).
+disposition = "excluded"
+exclusion_reason = "c_shim"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C1. Executable entry points (317 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/cli"]
+plan_ref = "impl-plans/active/p3b-13f-apple-tiers-bins.md"
+test_evidence = ["noko-plugin-apple-cli tests::dispatch_status_uses_injected_adapter", "noko-plugin-apple-cli::dispatch schemas_and_global_flags"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C1. Executable entry points (5 binaries)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/cli"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::authorization_precedes_credentials", "noko-plugin-gmail-cli tests::doctor_and_config_validation_need_no_credentials"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C1. Executable entry points (67 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-documents/cli", "crates/plugins/google-documents/core"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-core catalog::tests::catalog_sizes_and_authorization"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C1. Package manifest and executable entry points"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-analytics/cli"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-cli::preparation file_query_is_read_once_and_tier_checked_locally"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C1. WebHooky client library (1,746 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/webhooky/stream"]
+plan_ref = "impl-plans/active/p3b-10-plugin-webhooky.md"
+test_evidence = ["noko-plugin-webhooky-stream::stream fragmented_record_is_reassembled"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C10. Admin capability declarations (`GoogleAnalyticsGatewayAdmin`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-analytics/admin"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-admin::contracts delete_dispatch_uses_loopback_and_sends_once"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C10. Mail domain (2,754 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/mail"]
+plan_ref = "impl-plans/active/p3b-13d-apple-notes-mail-clock.md"
+test_evidence = ["noko-plugin-apple-mail::mail mailbox_paths_preserve_ampersands_and_plus"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C10. Message file materialization and bounded in-memory reads"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/read"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-read digest::tests::preview_large_current_text_and_materialized_text"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C11. Notifications domain (1,650 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/notifications"]
+plan_ref = "impl-plans/active/p3b-13e-apple-notifications-bundle.md"
+test_evidence = ["noko-plugin-apple-notifications::notifications protocol_operations_and_gate"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C11. Write services (send, draft, reply/forward, mailbox, ingest)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/draft", "crates/plugins/gmail/send", "crates/plugins/gmail/mailbox", "crates/plugins/gmail/ingest"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-draft::http_contract reply_and_forward_fetch_then_create"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C12. Clock alarms and phone calls domains (2,524 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/clock", "crates/plugins/apple/phone"]
+plan_ref = "impl-plans/active/p3b-13d-apple-notes-mail-clock.md"
+test_evidence = ["noko-plugin-apple-clock::clock lists_and_mutates_alarms", "noko-plugin-apple-phone::phone disabled_and_single_attempt_actions"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C12. GraphQL schema catalog, executor, resolvers, SDK"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/mailbox"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-mailbox::validation catalog_and_resolvers_cover_all_mutations"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C13. GraphQL runtime and schema modules (4,574 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/gql"]
+plan_ref = "impl-plans/active/p3b-13b-apple-gql-schema-cli-core.md"
+test_evidence = ["noko-plugin-apple-gql::engine authorization_and_serial_projection"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C13. Tests: CLI, config, catalog, SDK, request protocol"
+origin = "vemna"
+category = "workflow_feature"
+# Non-feature documentation section (D-P10-VEMNA-DOCSECTION)
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C14. SDK facade (365 lines)"
+origin = "vemna"
+category = "workflow_feature"
+# Apple CLI dispatch, GraphQL executor, and role-filtered schema catalog replace the Swift SDK facade.
+disposition = "replaced"
+rust_targets = ["crates/plugins/apple/cli", "crates/plugins/apple/gql", "crates/plugins/apple/schema"]
+plan_ref = "impl-plans/active/p3b-13f-apple-tiers-bins.md"
+test_evidence = ["noko-plugin-apple-cli::dispatch graphql_file_variables_and_operation_modes", "noko-plugin-apple-gql::engine authorization_and_serial_projection", "noko-plugin-apple-schema::catalog search_and_describe_obey_roles"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C14. Tests: persistent auth"
+origin = "vemna"
+category = "workflow_feature"
+# Non-feature documentation section (D-P10-VEMNA-DOCSECTION)
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C15. Tests: gateway behavior (drafts, mailbox, reply/forward, reads, retry)"
+origin = "vemna"
+category = "workflow_feature"
+# Non-feature documentation section (D-P10-VEMNA-DOCSECTION)
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C16. Smoke-test executable"
+origin = "vemna"
+category = "workflow_feature"
+# Rust nextest suites replace the standalone Swift smoke-test harness.
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/cli", "crates/plugins/gmail/core", "crates/plugins/gmail/read"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::malformed_documents_precede_credentials", "noko-plugin-gmail-core token_provider::tests::refresh_crashes_recover_and_cleanup", "noko-plugin-gmail-read digest::tests::preview_large_current_text_and_materialized_text"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C17. Platform shim (C)"
+origin = "vemna"
+category = "workflow_feature"
+# Gmail platform C shim (gateways-b.md:425).
+disposition = "excluded"
+exclusion_reason = "c_shim"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C2. AnydocKit (162 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/anydoc/native"]
+plan_ref = "impl-plans/active/p3b-12-plugin-anydoc.md"
+test_evidence = ["noko-plugin-anydoc-native::native pdf_flate_stream_extracts_invented_text"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C2. CLI command layer (1,021 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/cli"]
+plan_ref = "impl-plans/active/p3b-13b-apple-gql-schema-cli-core.md"
+test_evidence = ["noko-plugin-apple-cli::dispatch global_flags_work_in_all_positions_and_respect_terminator"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C2. CLI frame (`Core/CLI`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-analytics/cli"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-cli::preparation file_query_is_read_once_and_tier_checked_locally"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C2. CLI front end, argument parsing, help, doctor"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/cli"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::doctor_and_config_validation_need_no_credentials", "noko-plugin-gmail-cli tests::malformed_documents_precede_credentials"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C2. Role model, capability catalog, version (167 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-documents/core"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-core catalog::tests::catalog_sizes_and_authorization"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C2. webhooky CLI (1,194 lines; not linked by riela)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/webhooky/cli"]
+plan_ref = "impl-plans/active/p3b-10-plugin-webhooky.md"
+test_evidence = ["noko-plugin-webhooky-cli::cli invalid_commands_are_usage_errors"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C3. Authentication and credentials (`Core/Auth`, `Core/Files`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-google-auth"]
+plan_ref = "impl-plans/active/p1-05-noko-google-auth.md"
+test_evidence = ["noko-google-auth::storage_security replacement_checks_mode_and_size"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C3. CLI (`AnydocAppCore` + `AnydocCLI`, 373 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/anydoc/cli"]
+plan_ref = "impl-plans/active/p3b-12-plugin-anydoc.md"
+test_evidence = ["noko-plugin-anydoc-cli tests::paths_are_deduplicated_and_limited", "noko-plugin-anydoc-cli tests::workflow_authority_rejects_overrides"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C3. Command runner and CLI (985 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-documents/cli"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-cli tests::parsing_rejects_malformed_flags_and_auth_arguments"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C3. Core types, error model, service facade, utilities"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/core"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-core message::tests::validates_ids_and_filters_response"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C3. Error envelope (223 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/core"]
+plan_ref = "impl-plans/active/p3b-13a-apple-foundation.md"
+test_evidence = ["noko-plugin-apple-core error::tests::encode_with_secrets_removes_secrets_from_all_fields"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C3. Package manifests (out of line counts above except 35)"
+origin = "vemna"
+category = "workflow_feature"
+# Non-feature documentation section (D-P10-VEMNA-DOCSECTION)
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C4. Capability framework (`Core/Capabilities`, `Core/Models`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-analytics/core"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::preflight preflight_rejects_wrong_tier_and_large_document"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C4. Configuration (879 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/config"]
+plan_ref = "impl-plans/active/p3b-13a-apple-foundation.md"
+test_evidence = ["noko-plugin-apple-config tests::load_resolves_cache_and_rejects_alias_conflicts"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C4. Configuration loading and credential environment"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/cli"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::doctor_and_config_validation_need_no_credentials"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C4. Request builder (491 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-documents/read"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-read tests::nested_drive_resources_and_media_are_correct"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C5. OAuth client, login bootstrap, token refresh"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-google-auth"]
+plan_ref = "impl-plans/active/p1-05-noko-google-auth.md"
+test_evidence = ["noko-google-auth::bootstrap login_checks_callback_before_process_and_publishes_binding_after_token"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C5. Permissions (989 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/permissions"]
+plan_ref = "impl-plans/active/p3b-13c-apple-permissions-calendar-phone.md"
+test_evidence = ["noko-plugin-apple-permissions tests::status_and_progress_order"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C5. Runtime: transport, authorizers, input validation (658 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-documents/read"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-read tests::read_post_and_paths_are_bounded_to_fixed_hosts"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C5. Transport and upstream error mapping (`Core/Transport`, `Core/Errors`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-analytics/core"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::failure distinguishes_dispatch_and_incomplete_responses"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C6. Credentials, OAuth, secure token files (743 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-documents/cli"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-cli auth::tests::explicit_access_and_token_json_are_selected"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C6. File store and download keys (565 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/filestore"]
+plan_ref = "impl-plans/active/p3b-13a-apple-foundation.md"
+test_evidence = ["noko-plugin-apple-filestore tests::signed_key_checks_integrity_and_expiry"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C6. GraphQL engine (`Core/GraphQL`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-analytics/read"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-read::schema reader_schema_accepts_report_inputs_and_nested_results"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C6. Persistent auth coordinator, resolver, vault"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/sdk/noko-google-auth"]
+plan_ref = "impl-plans/active/p1-05-noko-google-auth.md"
+test_evidence = ["noko-google-auth::token_selection selection_honors_precedence_and_revocation"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C7. Apple Event bridge (480 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/osa"]
+plan_ref = "impl-plans/active/p3b-13a-apple-foundation.md"
+test_evidence = ["noko-plugin-apple-osa tests::write_marker_is_available_before_script_body"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C7. SDK facade (`Core/SDK`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-analytics/read"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-read::account account_catalog_preflight_and_resolver_are_connected"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C7. SDK facade and command catalog (3,659 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-documents/core"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-core catalog::tests::catalog_sizes_and_authorization"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C7. Token file security, lifecycle lock, legacy migration (POSIX-level)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/core"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-core token_store::tests::rejects_insecure_lock_files"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C8. Calendar and Reminders domain (2,698 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/calendar"]
+plan_ref = "impl-plans/active/p3b-13c-apple-permissions-calendar-phone.md"
+test_evidence = ["noko-plugin-apple-calendar tests::pages_cross_windows_and_reject_changed_cursors"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C8. Gmail HTTP transport, request builders, retry and budgets"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/core"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-core client::api_contract::message_reader_runs_through_authenticated_bounded_loopback"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C8. Reader capability declarations (`GoogleAnalyticsGatewayRead`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-analytics/read"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-read::account account_catalog_preflight_and_resolver_are_connected"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C9. Notes domain (2,469 lines)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/notes"]
+plan_ref = "impl-plans/active/p3b-13d-apple-notes-mail-clock.md"
+test_evidence = ["noko-plugin-apple-notes::notes metadata_hydration_uses_bulk_collection_getters"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C9. Provider adapter and live Gmail readers/writers"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/core"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-core client::api_contract::message_reader_runs_through_authenticated_bounded_loopback"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:C9. Writer capability declarations (`GoogleAnalyticsGatewayWrite`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-analytics/write"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-write::mutations mutation_table_is_exactly_the_writer_tier"]
+
+[[row]]
+id = "vemna-feature:gateways-b.md:Tier separation and how it is enforced"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-analytics/core"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::preflight preflight_rejects_wrong_tier_and_large_document"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:1. Package manifest"
+origin = "vemna"
+category = "workflow_feature"
+# Non-feature documentation section (D-P10-VEMNA-DOCSECTION)
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-feature:gateways-c.md:10. Writer operations"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/thread/write"]
+plan_ref = "impl-plans/active/p3b-08-plugin-thread.md"
+test_evidence = ["noko-plugin-thread-write tests::writer_requests_and_token_grants"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:11. Webhooks and web intents"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/thread/core"]
+plan_ref = "impl-plans/active/p3b-08-plugin-thread.md"
+test_evidence = ["noko-plugin-thread-core local::tests::constructs_urls_and_validates_webhooks"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:2. Executable entry points"
+# Also covers Threads: impl-plans/active/p3b-08-plugin-thread.md.
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/instagram/cli-reader", "crates/plugins/thread/cli-reader"]
+plan_ref = "impl-plans/active/p3b-04-plugin-instagram.md"
+test_evidence = ["noko-plugin-instagram-cli-reader tests::reader_rejects_writer_and_write_profile", "noko-plugin-thread-cli-reader tests::reader_help_and_tier_isolation"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:3. CLI"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/thread/cli"]
+plan_ref = "impl-plans/active/p3b-08-plugin-thread.md"
+test_evidence = ["noko-plugin-thread-cli tests::rejects_malformed_option_tokens", "noko-plugin-thread-cli tests::accepts_option_forms_and_registers_attached_secrets"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:3. CLI dispatcher and argument parser"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/instagram/cli"]
+plan_ref = "impl-plans/active/p3b-04-plugin-instagram.md"
+test_evidence = ["noko-plugin-instagram-cli tests::scanner_rejects_duplicate_and_unsafe_options"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:4. Authorization model and OAuth"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/thread/core"]
+plan_ref = "impl-plans/active/p3b-08-plugin-thread.md"
+test_evidence = ["noko-plugin-thread-core local::tests::auth_requires_state_pkce_and_pinned_redirect"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:4. Core library (single file)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/instagram/core"]
+plan_ref = "impl-plans/active/p3b-04-plugin-instagram.md"
+test_evidence = ["noko-plugin-instagram-core config::tests::strict_config"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:5. HTTP transport, client, errors"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/thread/core"]
+plan_ref = "impl-plans/active/p3b-08-plugin-thread.md"
+test_evidence = ["noko-plugin-thread-core transport::tests::refuses_redirects_without_leaking_credentials"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:6. Field enums"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/thread/core"]
+plan_ref = "impl-plans/active/p3b-08-plugin-thread.md"
+test_evidence = ["noko-plugin-thread-core tests::validates_pages_and_fields"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:7. Response models"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/thread/core"]
+plan_ref = "impl-plans/active/p3b-08-plugin-thread.md"
+test_evidence = ["noko-plugin-thread-core tests::accepts_lenient_models_and_ranges"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:8. Publishing request models"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/thread/core"]
+plan_ref = "impl-plans/active/p3b-08-plugin-thread.md"
+test_evidence = ["noko-plugin-thread-core publishing::tests::encodes_post_attachments_and_rejects_bad_ranges"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:9. Reader operations"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/thread/read"]
+plan_ref = "impl-plans/active/p3b-08-plugin-thread.md"
+test_evidence = ["noko-plugin-thread-read tests::reader_paths_and_validation"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Application and service"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/s3/app"]
+plan_ref = "impl-plans/active/p3b-11a-s3-domain-security.md"
+test_evidence = ["noko-plugin-s3-app::pipeline authorized_pipeline_and_private_telemetry"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:CLI (`Sources/AppCLI`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/web/cli"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-cli strategy_tests::strategy_commands_persist_revisions"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:CLI and server lifecycle"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/s3/server"]
+plan_ref = "impl-plans/active/p3b-11d-s3-app-server.md"
+test_evidence = ["noko-plugin-s3-server::limits_shutdown limits_and_drain_before_close"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:CLI dispatch and reader commands"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-marketing/read"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-read requests::marketing_wire_tests::account_and_collection_reads_use_their_exact_routes"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:CLI framework (`Sources/ResendGatewayCore/CLI`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/resend/cli"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-cli tests::longest_prefix_wins", "noko-plugin-resend-cli::runner executes_operation_and_scrubs_input_key"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Capability catalog, generator and build plugin"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/meta-marketing/catalog"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-catalog tests::tier_projections_use_the_expected_http_method"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Configuration"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/s3/config"]
+plan_ref = "impl-plans/active/p3b-11a-s3-domain-security.md"
+test_evidence = ["noko-plugin-s3-config::validation load_from_path_enforces_private_file_and_valid_configuration"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Configuration and orchestration (`Sources/AppCore/Gateway`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/web/core"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-core config::tests::precedence_and_private_exclusive_init"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Configuration loading"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-calendar/core"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-plugin-gcal-core tests::base_validation_enforces_shared_policy_and_literal_loopback"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Core service, models and mutations"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-calendar/write"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-plugin-gcal-write wire_tests::mutations_use_encoded_paths_auth_and_json"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Credential environment variables (names only)"
+origin = "vemna"
+category = "workflow_feature"
+# Non-feature documentation section (D-P10-VEMNA-DOCSECTION)
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Credential profiles and resolution"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-marketing/cli"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-cli auth::tests::product_and_role_profiles_are_isolated"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Credentials (`Sources/ResendGatewayCore/Auth`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/resend/core/src/auth.rs"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-core auth::tests::precedence_and_secret_debug"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Credentials and auth"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-document-ocr/auth"]
+plan_ref = "impl-plans/active/p3a-10-plugin-google-document-ocr.md"
+test_evidence = ["noko-plugin-gocr-auth tests::explicit_profile_shadows_and_conflicts_fail_closed"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Credentials, OAuth and token storage"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-calendar/cli"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-plugin-gcal-cli auth::tests::migrates_legacy_once_and_logout_prevents_reuse"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Deleter kit and CLI"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/meta-marketing/deleter", "crates/plugins/meta-marketing/cli-deleter"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-deleter tests::delete_once_sends_one_exact_request_and_bounds_responses"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Discovery catalog and request construction"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-document-ocr/core"]
+plan_ref = "impl-plans/active/p3a-10-plugin-google-document-ocr.md"
+test_evidence = ["noko-plugin-gocr-core catalog::tests::discovery_parameters_are_checked_and_routed"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Domain (`Sources/AppCore/Domain`, `Version.swift`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/web/core"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-core model::tests::additional_property_schema_is_enforced"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Domain model"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/s3/core"]
+plan_ref = "impl-plans/active/p3b-11a-s3-domain-security.md"
+test_evidence = ["noko-plugin-s3-core tests::keys_are_contained"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Entry point and CLI (`Sources/AppCLI`, `DocumentAICLI.swift`, `Command.swift`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-document-ocr/cli"]
+plan_ref = "impl-plans/active/p3a-10-plugin-google-document-ocr.md"
+test_evidence = ["noko-plugin-gocr-cli runner_tests::delete_methods_denied_before_dispatch", "noko-plugin-gocr-cli tests::restricted_executables_deny_unlinked_tiers"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Errors and redaction (`Sources/ResendGatewayCore/Errors`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/resend/core/src/redact.rs"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-core redact::tests::scrubs_active_and_encoded_resend_tokens"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Executables"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/tiktok-business/cli-reader"]
+plan_ref = "impl-plans/active/p3b-06-plugin-tiktok-business.md"
+test_evidence = ["noko-plugin-tiktok-cli-reader::scope catalog_contains_exactly_the_six_reader_operations", "noko-plugin-tiktok-cli-reader tests::authorization_and_utility_commands_fail_closed"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Executables and tiers"
+# Also covers Google Marketing: impl-plans/active/p3a-08-plugin-google-marketing.md.
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/resend/cli-reader", "crates/plugins/google-marketing/cli"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-cli-reader tests::reader_rejects_write_and_scopes_contact_list", "noko-plugin-gmarketing-cli tests::role_matrix_is_enforced"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Executables, CLI and argument parsing"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-calendar/cli"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-plugin-gcal-cli auth::tests::explicit_token_does_not_require_client_configuration", "noko-plugin-gcal-cli tests::reader_rejects_mutation"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Google Calendar live client and write retry"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-calendar/write"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-plugin-gcal-write wire_tests::ambiguous_and_non_rate_limit_failures_are_redacted_and_never_replayed"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Graph primitives (`Sources/MetaGraphPrimitives`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/meta-marketing/core"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-core query::tests::rejects_reserved_names_and_encodes_values"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:GraphQL surface"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-calendar/core"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-plugin-gcal-core graphql::tests::accepts_one_field_and_rejects_dynamic_features"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:HTTP transport (SwiftNIO)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/s3/server"]
+plan_ref = "impl-plans/active/p3b-11d-s3-app-server.md"
+test_evidence = ["noko-plugin-s3-server::limits_shutdown limits_and_drain_before_close"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:JSON, crypto, webhook verification"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/resend/core/src/webhook.rs"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-core webhook::tests::accepts_a_matching_signature_and_rejects_stale_or_invalid"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:LLM clients (`Sources/AppCore/LLM`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/web/llm"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-llm adapter_tests::acp_negotiates_and_collects_response"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Models (`Sources/ResendGatewayCore/Models`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/resend/model"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-model tests::mixed_case_keys_and_unknown_fields_round_trip"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:OAuth"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-marketing/cli"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-cli auth::tests::rejects_scope_override_before_oauth_or_storage"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Operation catalog"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-marketing/core"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-core catalog::tests::catalog_has_unique_ids_and_all_states"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:POSIX backend"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/s3/backend-posix"]
+plan_ref = "impl-plans/active/p3b-11b-s3-backend-posix.md"
+test_evidence = ["noko-plugin-s3-backend-posix::backend intermediate_symlink_is_rejected", "noko-plugin-s3-backend-posix::commit durability_traces_follow_real_operations"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Package manifest"
+origin = "vemna"
+category = "workflow_feature"
+# Non-feature documentation section (D-P10-VEMNA-DOCSECTION)
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Packaging and release"
+origin = "vemna"
+category = "workflow_feature"
+# Replaced by Noko release-unit catalog and Homebrew rendering.
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-release-units", "packaging/homebrew/units.toml"]
+plan_ref = "impl-plans/active/p0-16-noko-release-units.md"
+test_evidence = ["noko-release-units::release homebrew_rendering"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Persistence (`Sources/AppCore/Persistence`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/web/store"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-store tests::revisions_and_counts_survive_reopen"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Platform notes"
+origin = "vemna"
+category = "workflow_feature"
+# Non-feature documentation section (D-P10-VEMNA-DOCSECTION)
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-feature:gateways-c.md:REST passthrough and retry (`Sources/AppCore/REST`, `Sources/AppCore/Retry`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/web/rest"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-rest tests::standalone_dispatches_once_and_refuses_redirects"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Read surface (`Sources/ResendGatewayRead`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/resend/read"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-read parity_tests::nested_and_alias_routes_match_provider_and_cli_flags"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Reader core"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/tiktok-business/read"]
+plan_ref = "impl-plans/active/p3b-06-plugin-tiktok-business.md"
+test_evidence = ["noko-plugin-tiktok-read tests::reports_are_bounded"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Reader kit and CLI"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/meta-marketing/read", "crates/plugins/meta-marketing/cli-reader"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-read tests::page_budget_cannot_be_exceeded_or_partially_consumed"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Request builders: Google Ads"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-marketing/read"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-read requests::marketing_wire_tests::ads_reads_send_bearer_developer_and_encoded_bodies"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Request builders: publisher, analytics, search console"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-marketing/read"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-read requests::marketing_wire_tests::analytics_reports_and_admob_report_versions_preserve_the_request_body"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:S3 protocol layer"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/s3/protocol"]
+plan_ref = "impl-plans/active/p3b-11a-s3-domain-security.md"
+test_evidence = ["noko-plugin-s3-protocol tests::resolves_and_routes_addressing", "noko-plugin-s3-protocol tests::escapes_and_parses_keys"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Scraping backends and process/HTTP plumbing (`Sources/AppCore/Scraping`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/web/scrape"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-scrape direct_tests::follows_relative_and_cross_origin_hops_with_wire_header_policy"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Security: credentials, SigV4, authorization, pagination tokens"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/s3/sigv4", "crates/plugins/s3/app"]
+plan_ref = "impl-plans/active/p3b-11a-s3-domain-security.md"
+test_evidence = ["noko-plugin-s3-sigv4 request_tests::signer_and_header_verifier_roundtrip_and_reject_tampering"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Shared: HTTP transport, API envelope, JSON, errors"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/tiktok-business/core"]
+plan_ref = "impl-plans/active/p3b-06-plugin-tiktok-business.md"
+test_evidence = ["noko-plugin-tiktok-core http::tests::default_transport_fails_closed_and_loopback_is_bounded"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Shared: operation catalog, configuration, credentials"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/tiktok-business/core"]
+plan_ref = "impl-plans/active/p3b-06-plugin-tiktok-business.md"
+test_evidence = ["noko-plugin-tiktok-core fs::tests::rejects_permissive_or_oversized_files"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Strategy learning (`Sources/AppCore/Learning`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/web/learn"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-learn tests::retries_with_validation_feedback"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Strategy model, extraction, normalization (`Sources/AppCore/Strategy`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/web/strategy"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-strategy tests::normalizes_url_and_dates"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Tier commands: writer, deleter, admin"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-marketing/remove"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-remove tests::requires_matching_customer_and_resource"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Transport and diagnostics"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-document-ocr/core"]
+plan_ref = "impl-plans/active/p3a-10-plugin-google-document-ocr.md"
+test_evidence = ["noko-plugin-gocr-core diagnostic::tests::diagnostics_fail_closed_or_redact_secrets"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Transport and secure files"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-marketing/cli"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-cli auth::tests::product_and_role_profiles_are_isolated"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Transport, executor, retry (`Sources/ResendGatewayCore/Transport`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/resend/core/src/retry.rs"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-core retry::tests::delete_and_keyless_writes_are_never_retried"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Trusted-head protocol and broker"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/meta-marketing/trustedhead"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-trustedhead server::tests::cas_rejects_stale_expected_head_and_persists"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Upstream S3 backend"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/s3/backend-upstream"]
+plan_ref = "impl-plans/active/p3b-11c-s3-backends-remote.md"
+test_evidence = ["noko-plugin-s3-backend-upstream::upstream signed_read_write_operations_exchange_synthetic_fixtures"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Workflows: pagination, local documents, long-running operations"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-document-ocr/read"]
+plan_ref = "impl-plans/active/p3a-10-plugin-google-document-ocr.md"
+test_evidence = ["noko-plugin-gocr-read tests::polling_obeys_deadline_and_operation_identity"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Write surface (`Sources/ResendGatewayWrite`)"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/resend/write"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-write parity_tests::rejects_invalid_recipients_and_oversize_batches"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Writer core"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/tiktok-business/write"]
+plan_ref = "impl-plans/active/p3b-06-plugin-tiktok-business.md"
+test_evidence = ["noko-plugin-tiktok-write tests::confirms_status_and_disallows_partial_success"]
+
+[[row]]
+id = "vemna-feature:gateways-c.md:Writer kit and CLI"
+origin = "vemna"
+category = "workflow_feature"
+disposition = "ported"
+rust_targets = ["crates/plugins/meta-marketing/write", "crates/plugins/meta-marketing/cli-writer"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-write pipeline::tests::broker_failure_prevents_physical_dispatch"]

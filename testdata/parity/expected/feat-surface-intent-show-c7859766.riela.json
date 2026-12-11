@@ -1,0 +1,80 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-intent-show-c7859766",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"show\",\"error\":\"3 unexpected arguments: 'intent', 'show', 'parity-missing-intent'\",\"exitCode\":2,\"scope\":\"intent\",\"target\":\"parity-missing-intent\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "show",
+            "error": "3 unexpected arguments: 'intent', 'show', 'parity-missing-intent'",
+            "exitCode": 2,
+            "scope": "intent",
+            "target": "parity-missing-intent"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"show\",\"error\":\"Unknown option '--invalid-option'\",\"exitCode\":2,\"scope\":\"intent\",\"target\":\"parity-missing-intent\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "show",
+            "error": "Unknown option '--invalid-option'",
+            "exitCode": 2,
+            "scope": "intent",
+            "target": "parity-missing-intent"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

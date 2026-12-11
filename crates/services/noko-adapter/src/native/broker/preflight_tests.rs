@@ -110,6 +110,7 @@ async fn withheld(mode: u8) {
         working_dir: work,
         read_paths: vec![],
         write_paths: vec![],
+        deny_write_paths: Vec::new(),
         credential_paths: vec![],
         environment: HashMap::new(),
     };
@@ -170,7 +171,14 @@ async fn withheld(mode: u8) {
     );
     let task = tokio::spawn(async move {
         adapter
-            .run_linux_broker(&target, command, token, Duration::from_secs(1))
+            .run_linux_broker(
+                &target,
+                &adapter.config.policy,
+                &adapter.config.host,
+                command,
+                token,
+                Duration::from_secs(1),
+            )
             .await
     });
     tokio::time::timeout(Duration::from_secs(2), started_rx)

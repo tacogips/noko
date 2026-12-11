@@ -1,0 +1,61 @@
+# PENDING: verify this inventory endpoint against pinned Riela; run 1796405861862040000-50378 reported HTTP 404 Unknown API route for the compared request. For multi-step cases that request is the auth/status read-back, so it does not establish the mutation route behavior. See e5-mismatches.md.
+# PENDING: authenticated mutation and ${step:...} read-back: pinned Riela GET / lacks the noko-csrf meta tag; runner reports unresolved prior-step token in csrf-probe-fixture.log (run 1796404984166170000-18970). Noko with fixture emits the tag; its sampled POST returned 404. See target/IMPL-07/evidence/P11-E3-NOW-SURF-A-R/e5-mismatches.md#feat-surface-console-bootstrap-750f8bf7.
+id = "feat-surface-web-auth-device-cancel-84b44c97"
+products = ["riela", "noko"]
+netguard = "sandbox"
+ports = ["api"]
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "daemon-start"
+args = ["serve", "--host", "127.0.0.1", "--port", "${port:api}"]
+ready_port = "${port:api}"
+timeout_ms = 15000
+
+# Empty request body; normal authenticated flows remain pending.
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".riela/**", ".noko/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "http"
+method = "POST"
+url = "http://127.0.0.1:${port:api}/api/v1/auth/device/cancel"
+headers = { "Content-Type" = "application/json", Origin = "http://127.0.0.1:${port:api}" }
+body = "{}"
+timeout_ms = 5000
+
+[[steps]]
+kind = "http"
+method = "GET"
+url = "http://127.0.0.1:${port:api}/api/v1/auth/status"
+timeout_ms = 5000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".riela/**", ".noko/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "shutdown"
+signal = "TERM"
+port = "${port:api}"
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/2/api_responses"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/3/api_responses"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 1
+after_step = 4

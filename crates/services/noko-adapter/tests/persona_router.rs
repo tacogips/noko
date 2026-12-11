@@ -188,3 +188,22 @@ async fn authored_catalog_route_uses_trusted_event_and_denies_cross_scope() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn local_owner_routes_and_other_non_registry_callers_are_rejected() {
+    let mut local = grant();
+    local.caller = noko_workflow::LOCAL_OWNER.into();
+    let result = execute(Some(local), true, "flow", config(), json!({}))
+        .await
+        .unwrap();
+    assert_eq!(result.output["payload"]["target"], "beta");
+    for caller in ["local:other", "other:owner", "local:owner:extra"] {
+        let mut invalid = grant();
+        invalid.caller = caller.into();
+        assert!(
+            execute(Some(invalid), true, "flow", config(), json!({}))
+                .await
+                .is_err()
+        );
+    }
+}

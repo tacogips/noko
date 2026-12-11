@@ -1,0 +1,144 @@
+# Outbound coverage remains PENDING; these are not claims of exercised mocks:
+# notion: the production transport fixes api.notion.com (crates/plugins/notion/
+# core/src/lib.rs:10 and transport.rs:31-35); no runtime loopback override was found.
+# resend: the standalone reader uses RESEND_BASE_URL for the loopback mock.
+# web: workflow plugins reject private network access (crates/plugins/web/core/src/
+# ssrf.rs:95-100); standalone CLI has a distinct allow-private mode. A runnable
+# standalone loopback case and its observed result are still needed.
+# Lifecycle cases supplement the pinned behavioral scenarios.
+[[mapping]]
+id = "plugin:notion:actions:publish-blocks"
+scenarios = ["plug-other-a2-notion-lifecycle", "plug-other-a2-notion-lifecycle-text", "plug-plugin-notion-actions-publish-blocks-0a921d5c"]
+
+[[mapping]]
+id = "plugin:notion:actions:read"
+scenarios = ["plug-other-a2-notion-lifecycle", "plug-other-a2-notion-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:notion:actions:write"
+scenarios = ["plug-other-a2-notion-lifecycle", "plug-other-a2-notion-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:notion:commands:notion-reader"
+scenarios = ["plug-other-a2-notion-lifecycle", "plug-other-a2-notion-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:notion:commands:notion-writer"
+scenarios = ["plug-other-a2-notion-lifecycle", "plug-other-a2-notion-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:resend:actions:read"
+scenarios = ["plug-other-a2-resend-lifecycle", "plug-other-a2-resend-lifecycle-text", "plug-resend-unverifiable-outbound"]
+
+[[mapping]]
+id = "plugin:resend:actions:write"
+scenarios = ["plug-other-a2-resend-lifecycle", "plug-other-a2-resend-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:resend:commands:resend-reader"
+scenarios = ["plug-other-a2-resend-lifecycle", "plug-other-a2-resend-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:resend:commands:resend-writer"
+scenarios = ["plug-other-a2-resend-lifecycle", "plug-other-a2-resend-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:tiktok-business:actions:read"
+scenarios = ["plug-other-a2-tiktok-business-lifecycle", "plug-other-a2-tiktok-business-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:tiktok-business:actions:write"
+scenarios = ["plug-other-a2-tiktok-business-lifecycle", "plug-other-a2-tiktok-business-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:tiktok-business:commands:tiktok-business-reader"
+scenarios = ["plug-other-a2-tiktok-business-lifecycle", "plug-other-a2-tiktok-business-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:tiktok-business:commands:tiktok-business-writer"
+scenarios = ["plug-other-a2-tiktok-business-lifecycle", "plug-other-a2-tiktok-business-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:web:actions:collect"
+scenarios = ["plug-other-a2-web-lifecycle", "plug-other-a2-web-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:web:actions:fetch"
+scenarios = ["plug-other-a2-web-lifecycle", "plug-other-a2-web-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:web:actions:rest"
+scenarios = ["plug-other-a2-web-lifecycle", "plug-other-a2-web-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:web:actions:strategy"
+scenarios = ["plug-other-a2-web-lifecycle", "plug-other-a2-web-lifecycle-text"]
+
+[[mapping]]
+id = "plugin:web:commands:web"
+scenarios = ["plug-other-a2-web-lifecycle", "plug-other-a2-web-lifecycle-text"]
+
+
+[[mapping]]
+id = "binary:noko-notion-reader"
+scenarios = ["plug-binary-noko-notion-reader-aa14f1d2"]
+
+[[mapping]]
+id = "binary:noko-notion-writer"
+scenarios = ["plug-binary-noko-notion-writer-b56cb00e"]
+
+[[mapping]]
+id = "binary:noko-resend-reader"
+scenarios = ["plug-binary-noko-resend-reader-b6faaefa"]
+
+[[mapping]]
+id = "binary:noko-resend-writer"
+scenarios = ["plug-binary-noko-resend-writer-448ede53"]
+
+[[mapping]]
+id = "binary:noko-tiktok-business-reader"
+scenarios = ["plug-binary-noko-tiktok-business-reader-b54ae84e"]
+
+[[mapping]]
+id = "binary:noko-tiktok-business-writer"
+scenarios = ["plug-binary-noko-tiktok-business-writer-2c733f84"]
+
+[[mapping]]
+id = "binary:noko-web"
+scenarios = ["plug-binary-noko-web-4a1ad800"]
+
+[[mapping]]
+id = "tool:noko-notion-reader"
+scenarios = ["plug-tool-noko-notion-reader-1af24742"]
+
+[[mapping]]
+id = "tool:noko-notion-writer"
+scenarios = ["plug-tool-noko-notion-writer-e7c91532"]
+
+[[mapping]]
+id = "tool:noko-resend-reader"
+scenarios = ["plug-tool-noko-resend-reader-e0828113"]
+
+[[mapping]]
+id = "tool:noko-resend-writer"
+scenarios = ["plug-tool-noko-resend-writer-a36bdff1"]
+
+[[mapping]]
+id = "tool:noko-web"
+scenarios = ["plug-tool-noko-web-34f209c6"]
+
+[[mapping]]
+id = "addon:riela/notion-gateway-read"
+scenarios = ["plug-addon-riela-notion-gateway-read-7a13e256"]
+
+[[mapping]]
+id = "addon:riela/notion-gateway-write"
+scenarios = ["plug-addon-riela-notion-gateway-write-2ec23757"]
+
+[[mapping]]
+id = "addon:riela/web-collect"
+scenarios = ["plug-addon-riela-web-collect-b90db3e1"]
+
+# PENDING DIFF-0063: installed TikTok reader exits 4 with "transport failure"
+# at DNS and produces an empty loopback trace; it uses a fixed origin and the
+# launcher strips the base URL override. See e5-mismatches.md for source lines.

@@ -1,4 +1,6 @@
 //! Agent and standard I/O execution through monitored supervision.
+//! `MonitoredDriver` is a concrete leaf; external callee resolution is injected at
+//! the `DispatchDriver` layer above monitoring.
 
 use chrono::{DateTime, Utc};
 use noko_clock::Clock;
@@ -25,8 +27,8 @@ use crate::{
     dispatch::{
         AttemptExecutionContext, BackendEventObserver, BackendEventReceipt, LegacyTeardownPolicy,
         MonitoredNodeAdapter, MonitoredStdioExecutor, ReceiptedAttemptEventSink,
-        agent::{AgentAttempt, execute_agent},
-        stdio::{StdioAttempt, execute_stdio},
+        agent::{AgentAttempt, execute_agent, with_step_input},
+        stdio::{StdioAttempt, execute_stdio, stdio_payload},
     },
     runner::execution::{
         PublishedStepRoute, StagedStepOutput, StepExecutionDriver, StepFailure, StepPublication,
@@ -38,7 +40,14 @@ use crate::{
     supervisor::RaceOutcome,
 };
 
+mod workspace_output;
+pub use workspace_output::FanoutWorkspaceOutput;
+
 /// A configured supported node executor; callers must derive configuration from preflight.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value per configured node; boxing the policies buys nothing"
+)]
 pub enum MonitoredKind {
     Agent {
         adapter: Arc<dyn MonitoredNodeAdapter>,
@@ -62,6 +71,11 @@ pub struct MonitoredConfig {
 
 /// Host validation and idempotent route publication boundary.
 pub trait MonitoredOutput: Send + Sync {
+    /// Host-authorized workspace for fanout change evidence. A host binds it on
+    /// [`MonitoredDriver::output`] with [`FanoutWorkspaceOutput`].
+    fn fanout_workspace_root(&self) -> Option<&std::path::Path> {
+        None
+    }
     fn validate_and_stage(
         &self,
         step: &ValidatedStep,
@@ -194,6 +208,33 @@ impl StepPolicyMonitoredDriver {
 }
 
 impl StepExecutionDriver for MonitoredDriver {
+    fn end_session_run(&self, session: &noko_session::SessionId) {
+        for config in self.nodes.values() {
+            if let MonitoredKind::Agent { adapter, .. } = &config.kind {
+                adapter.end_session_run(session);
+            }
+        }
+    }
+
+    fn fanout_workspace_root(&self) -> Option<&std::path::Path> {
+        self.output.fanout_workspace_root()
+    }
+
+    fn supports_step_timeout(&self, step: &ValidatedStep) -> bool {
+        self.nodes.get(&step.step.node_id).is_some_and(|config| {
+            let policy = match &config.kind {
+                MonitoredKind::Agent { adapter, .. } => adapter.teardown_policy(),
+                MonitoredKind::Stdio { executor, .. } => executor.teardown_policy(),
+            };
+            !matches!(policy, LegacyTeardownPolicy::Unverified)
+        })
+    }
+
+    fn history_input(&self, step: &ValidatedStep, snapshot: &SessionSnapshot) -> Option<Value> {
+        self.nodes.get(&step.step.node_id)?;
+        noko_session::resolve_inbox(snapshot, &step.step.id).ok()
+    }
+
     fn requires_step_teardown_proof(&self, step: &ValidatedStep) -> bool {
         self.nodes.get(&step.step.node_id).is_some_and(|config| {
             let policy = match &config.kind {
@@ -217,6 +258,24 @@ impl StepExecutionDriver for MonitoredDriver {
         self.execute_with_publication(step, snapshot, execution_id, cancel, self.output.as_ref())
     }
 
+    fn execute_with_stall_policy<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        output: Option<&'a dyn MonitoredOutput>,
+        policy: &'a ResolvedStallPolicy,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        self.execute_using_policy(
+            step,
+            snapshot,
+            execution_id,
+            cancel,
+            output.unwrap_or(self.output.as_ref()),
+            Some(policy),
+        )
+    }
     fn execute_with_publication<'a>(
         &'a self,
         step: &'a ValidatedStep,
@@ -270,10 +329,18 @@ impl MonitoredDriver {
                 .nodes
                 .get(&step.step.node_id)
                 .ok_or_else(|| "monitored node is not configured".to_owned())?;
+            if let Some(observer) = &self.observer {
+                observer.session_started(&snapshot.session_id);
+                observer.node_started(&snapshot.session_id);
+            }
             let progress = Arc::new(ProgressTracker::new(self.clock.clone()));
             let events = Arc::new(ReceiptedAttemptEventSink {
                 progress: progress.clone(),
-                receipt: self.receipt.clone(),
+                receipt: Arc::new(crate::dispatch::AttemptBoundReceipt::new(
+                    self.receipt.clone(),
+                    snapshot.session_id.clone(),
+                    execution_id.clone(),
+                )),
                 observer: self.observer.clone(),
             });
             let ctx = AttemptExecutionContext {
@@ -313,6 +380,9 @@ impl MonitoredDriver {
                         | WatchdogOutcome::HandoverRestart
                         | WatchdogOutcome::FailStalled
                 ) {
+                    if let Some(observer) = &self.observer {
+                        observer.stalled(&snapshot.session_id, outcome);
+                    }
                     monitor_claim.cancel();
                 }
                 outcome
@@ -323,9 +393,11 @@ impl MonitoredDriver {
                         adapter,
                         force_read_only,
                     } => {
+                        let mut ctx = ctx;
+                        ctx.events = crate::usage::observe_agent(ctx.events);
                         execute_agent(AgentAttempt {
                             adapter: adapter.clone(),
-                            payload: config.payload.clone(),
+                            payload: with_step_input(&config.payload, snapshot, &step.step.id),
                             context: ctx,
                             clock: self.clock.clone(),
                             parent_cancel: cancel,
@@ -345,7 +417,7 @@ impl MonitoredDriver {
                         policy_input,
                         StdioAttempt {
                             executor: executor.clone(),
-                            payload: config.payload.clone(),
+                            payload: stdio_payload(&**executor, &config.payload, snapshot, step),
                             context: ctx,
                             clock: self.clock.clone(),
                             parent_cancel: cancel,
@@ -421,6 +493,42 @@ impl MonitoredDriver {
 }
 
 impl StepExecutionDriver for StepPolicyMonitoredDriver {
+    fn end_session_run(&self, session: &noko_session::SessionId) {
+        self.driver.end_session_run(session);
+    }
+
+    fn supports_step_timeout(&self, step: &ValidatedStep) -> bool {
+        matches!(self.bindings.get(&step.step.id), Some((node, _)) if node == &step.step.node_id)
+            && self.driver.supports_step_timeout(step)
+    }
+
+    fn fanout_workspace_root(&self) -> Option<&std::path::Path> {
+        self.driver.fanout_workspace_root()
+    }
+
+    fn history_input(&self, step: &ValidatedStep, snapshot: &SessionSnapshot) -> Option<Value> {
+        match self.bindings.get(&step.step.id) {
+            Some((node, _)) if node == &step.step.node_id => {
+                self.driver.history_input(step, snapshot)
+            }
+            _ => None,
+        }
+    }
+
+    fn external_callees(
+        &self,
+    ) -> Option<&dyn crate::runner::fanout::external::ExternalCalleeResolver> {
+        self.driver.external_callees()
+    }
+
+    fn callee_launch_limits(&self) -> crate::runner::execution::CalleeLaunchLimits {
+        self.driver.callee_launch_limits()
+    }
+
+    fn max_fanout_concurrency(&self) -> usize {
+        self.driver.max_fanout_concurrency()
+    }
+
     fn requires_step_teardown_proof(&self, step: &ValidatedStep) -> bool {
         self.driver.requires_step_teardown_proof(step)
     }
@@ -441,6 +549,23 @@ impl StepExecutionDriver for StepPolicyMonitoredDriver {
         )
     }
 
+    fn execute_with_stall_policy<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        output: Option<&'a dyn MonitoredOutput>,
+        _policy: &'a ResolvedStallPolicy,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        self.execute_with_publication(
+            step,
+            snapshot,
+            execution_id,
+            cancel,
+            output.unwrap_or(self.driver.output.as_ref()),
+        )
+    }
     fn execute_with_publication<'a>(
         &'a self,
         step: &'a ValidatedStep,
@@ -493,183 +618,4 @@ impl StepExecutionDriver for StepPolicyMonitoredDriver {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        dispatch::ObservedBackendEvent,
-        preflight::PreflightRequest,
-        runner::{WorkflowRunner, execution::SequentialRun},
-    };
-    use noko_clock::FakeClock;
-    use noko_session::{
-        AdapterError, AdapterFuture, MemStore, NodeOutcome, SessionId, ToolPolicy, ToolPolicyPreset,
-    };
-    use noko_workflow::{
-        model::{WorkflowDefinition, policy::resolve_stall_recovery},
-        validate::{NodePayloads, PluginCatalog, ValidationContext},
-    };
-    use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[derive(Default)]
-    struct ProofStore {
-        inner: MemStore,
-        attempt: std::sync::Mutex<Option<ExecutionId>>,
-    }
-    impl noko_session::SessionStore for ProofStore {
-        fn execution_persistence(&self) -> noko_session::ExecutionPersistence {
-            noko_session::ExecutionPersistence::Durable
-        }
-        fn load(&self, id: &SessionId) -> Result<SessionSnapshot, noko_session::StoreError> {
-            self.inner.load(id)
-        }
-        fn save(&self, snapshot: &SessionSnapshot) -> Result<(), noko_session::StoreError> {
-            self.inner.save(snapshot)
-        }
-        fn reserve_attempt_proof(
-            &self,
-            _: &SessionId,
-            id: &ExecutionId,
-        ) -> Result<(), noko_session::StoreError> {
-            let mut attempt = self.attempt.lock().unwrap();
-            if attempt.is_some() {
-                return Err(noko_session::StoreError::InvocationConflict);
-            }
-            *attempt = Some(id.clone());
-            Ok(())
-        }
-        fn settle_attempt_proof(
-            &self,
-            _: &SessionId,
-            id: &ExecutionId,
-        ) -> Result<(), noko_session::StoreError> {
-            let mut attempt = self.attempt.lock().unwrap();
-            if attempt.as_ref() != Some(id) {
-                return Err(noko_session::StoreError::InvocationConflict);
-            }
-            *attempt = None;
-            Ok(())
-        }
-    }
-    struct Agent(AtomicUsize);
-    impl MonitoredNodeAdapter for Agent {
-        fn execute_monitored<'a>(
-            &'a self,
-            _: &'a NodePayload,
-            _: &'a AttemptExecutionContext,
-        ) -> AdapterFuture<'a, NodeOutcome> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async {
-                Ok(NodeOutcome {
-                    output: json!({"ok": true}),
-                })
-            })
-        }
-    }
-    struct Receipt;
-    impl BackendEventReceipt for Receipt {
-        fn persist<'a>(&'a self, _: &'a ObservedBackendEvent) -> AdapterFuture<'a, ()> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-    struct Output;
-    impl MonitoredOutput for Output {
-        fn validate_and_stage(
-            &self,
-            _: &ValidatedStep,
-            output: Value,
-        ) -> Result<StagedStepOutput, String> {
-            if output != json!({"ok": true}) {
-                return Err("invalid output".into());
-            }
-            Ok(StagedStepOutput {
-                accepted_output: output,
-                pending_route_publication: Value::Null,
-            })
-        }
-        fn publish(
-            &self,
-            _: &ValidatedStep,
-            _: &SessionSnapshot,
-            _: &StepExecution,
-        ) -> Result<Option<StepId>, String> {
-            Ok(None)
-        }
-    }
-    #[tokio::test]
-    async fn agent_executes_through_monitored_driver_and_publication() -> Result<(), AdapterError> {
-        let agent = Arc::new(Agent(AtomicUsize::new(0)));
-        let clock = Arc::new(FakeClock::new(Utc::now()));
-        let id = NodeId::new("n").unwrap();
-        let driver = MonitoredDriver {
-            nodes: BTreeMap::from([(
-                id,
-                MonitoredConfig {
-                    kind: MonitoredKind::Agent {
-                        adapter: agent.clone(),
-                        force_read_only: false,
-                    },
-                    payload: NodePayload {
-                        input: Value::Null,
-                        tool_policy: ToolPolicy {
-                            preset: ToolPolicyPreset::Default,
-                        },
-                    },
-                    stall: resolve_stall_recovery(None, None, None, None),
-                    deadline: None,
-                    teardown_timeout: Duration::from_secs(1),
-                },
-            )]),
-            clock: clock.clone(),
-            receipt: Arc::new(Receipt),
-            observer: None,
-            follow_up: None,
-            workspace_probe: None,
-            output: Arc::new(Output),
-        };
-        let store = ProofStore::default();
-        let runtime = SequentialRun {
-            store: &store,
-            clock,
-            driver: &driver,
-            observers: &[],
-            cancel: CancellationToken::new(),
-            default_step_timeout_ms: None,
-        };
-        let definition = WorkflowDefinition::materialize(
-            serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n", "kind":"agent"}]}))
-                .unwrap(),
-        )
-        .unwrap();
-        let payloads = NodePayloads::new();
-        let catalog = PluginCatalog::default();
-        let validation = ValidationContext {
-            catalog: &catalog,
-            actions: &[],
-        };
-        let request = PreflightRequest {
-            definition,
-            payloads: &payloads,
-            fresh: true,
-            resume: false,
-            rerun: false,
-            max_steps: None,
-            max_loop_iterations: 0,
-            stall_recovery: None,
-            supports_live_cross_workflow: false,
-        };
-        let result = WorkflowRunner::default()
-            .run_sequential(
-                request,
-                &validation,
-                SessionId::new("agent").unwrap(),
-                &runtime,
-            )
-            .await
-            .unwrap();
-        assert_eq!(result.status, noko_session::SessionStatus::Completed);
-        assert_eq!(agent.0.load(Ordering::SeqCst), 1);
-        assert!(store.attempt.lock().unwrap().is_none());
-        Ok(())
-    }
-}
+mod tests;

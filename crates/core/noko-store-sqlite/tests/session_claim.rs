@@ -126,17 +126,59 @@ fn claimed_route_evidence_requires_the_exact_active_attempt() {
     store
         .record_claimed_direct_route(&active, "owner", "generation", &execution, "driver")
         .unwrap();
-    assert!(
-        store
-            .record_claimed_direct_route(&active, "owner", "generation", &execution, "driver")
-            .is_err()
-    );
+    store
+        .record_claimed_direct_route(&active, "owner", "generation", &execution, "driver")
+        .unwrap();
+    assert!(matches!(
+        store.record_claimed_direct_route(&active, "owner", "generation", &execution, "other"),
+        Err(noko_session::StoreError::InvocationConflict)
+    ));
     drop(store);
     assert!(
         open(&path)
             .direct_route_history_matches(&base.session_id, "owner", &[execution], "driver")
             .unwrap()
     );
+}
+
+#[test]
+fn execution_route_replay_is_idempotent_and_fences_conflicts() {
+    use std::os::unix::fs::PermissionsExt;
+    let artifact_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../target/d20-array-gather-route-replay");
+    std::fs::create_dir_all(&artifact_root).unwrap();
+    let dir = tempfile::tempdir_in(artifact_root).unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = open(&dir.path().canonicalize().unwrap());
+    let base = snapshot();
+    let execution = ExecutionId::new("execution").unwrap();
+    let active = running(&base, &execution);
+    attempt_proof::create_claimed(&store, &base, "owner", "workflow", &json!({}), "generation")
+        .unwrap();
+    attempt_proof::transfer(&store, &base, &active, "owner", "generation", &execution).unwrap();
+    store
+        .record_execution_route(&base.session_id, "owner", &execution, None)
+        .unwrap();
+    store
+        .record_execution_route(&base.session_id, "owner", &execution, None)
+        .unwrap();
+    assert!(matches!(
+        store.record_execution_route(&base.session_id, "owner", &execution, Some("driver")),
+        Err(noko_session::StoreError::InvocationConflict)
+    ));
+    assert!(matches!(
+        store.record_execution_route(&base.session_id, "foreign", &execution, None),
+        Err(noko_session::StoreError::InvocationConflict)
+    ));
+    drop(store);
+    let reopened = open(&dir.path().canonicalize().unwrap());
+    reopened
+        .record_execution_route(&base.session_id, "owner", &execution, None)
+        .unwrap();
+    assert!(matches!(
+        reopened.record_execution_route(&base.session_id, "owner", &execution, Some("driver")),
+        Err(noko_session::StoreError::InvocationConflict)
+    ));
 }
 #[test]
 fn claimed_route_capability_denies_a_fenced_generation() {

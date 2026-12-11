@@ -1,0 +1,297 @@
+id = "feat-surface-gc-sweep-e4a1afec"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/retention"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "synthetic-worker", "--workflow-definition-dir", "${fixture}/riela", "--mock-scenario", "${fixture}/riela/synthetic-worker/mock-scenario.json", "--session-store", "sessions", "--artifact-root", "artifacts", "--output", "json"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["sessions/**", "artifacts/**"]
+exclude = ["**/*-wal", "**/*-shm"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["gc", "--scope", "all", "--session-store", "sessions", "--results-max-age-days", "1", "--results-max-total-bytes", "1", "--dry-run", "--output", "json"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["sessions/**", "artifacts/**"]
+exclude = ["**/*-wal", "**/*-shm"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["gc", "--scope", "all", "--session-store", "sessions", "--results-max-age-days", "1", "--results-max-total-bytes", "1", "--output", "json"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["sessions/**", "artifacts/**"]
+exclude = ["**/*-wal", "**/*-shm"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/0/events/0/status"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/2/events/0/dryRun"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/trigger"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/removed"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/0/kind"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/0/status"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/kind"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/status"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/results/state"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/results/policySource"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/results/policy"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/results/selectedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/results/removedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/results/capAchieved"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/results/protected"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/results/protectedFamilies"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/results/pendingCleanupCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/results/workLimitReached"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/results/orphanSessionCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/messages/state"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/messages/policySource"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/messages/selectedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/messages/removedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/messages/protected"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/logs/state"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/logs/policySource"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/logs/policy"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/logs/selectedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/1/logs/removedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/0/results/selectedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/targets/0/results/removedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 1
+after_step = 3
+
+[[compare]]
+projection = "/steps/4/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/4/events/0/dryRun"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/trigger"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/0/kind"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/0/status"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/kind"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/status"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/results/state"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/results/policySource"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/results/policy"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/results/selectedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/results/removedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/results/capAchieved"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/results/protected"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/results/protectedFamilies"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/results/pendingCleanupCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/results/workLimitReached"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/results/orphanSessionCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/messages/state"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/messages/policySource"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/messages/selectedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/messages/removedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/messages/protected"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/logs/state"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/logs/policySource"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/logs/policy"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/logs/selectedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/1/logs/removedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/0/results/selectedCount"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events/0/targets/0/results/removedCount"
+rule = "equivalent"

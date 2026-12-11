@@ -32,6 +32,14 @@ fn file_url(path: &Path) -> String {
 }
 
 #[test]
+fn file_url_encodes_reserved_bytes() {
+    assert_eq!(
+        file_url(Path::new("/synthetic/space and#hash")),
+        "file:///synthetic/space%20and%23hash"
+    );
+}
+
+#[test]
 #[ignore = "requires an installed Apple Container helper and provisioned synthetic boot and workload images"]
 fn installed_apple_helper_runs_and_cancels_through_rust_transport() {
     assert_eq!(env::var("NOKO_TEST_APPLE_SUBPROCESS").as_deref(), Ok("1"));

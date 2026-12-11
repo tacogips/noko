@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+#MISE description="Run one explicitly opted-in live evidence case"
+set -euo pipefail
+root=$(git rev-parse --show-toplevel)
+exec "$root/scripts/p10/live.sh" "$@"

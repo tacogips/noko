@@ -33,6 +33,7 @@ url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 zeroize = { workspace = true }
 noko-plugin-resend-read = { path = "../read" }
+noko-plugin-resend-model = { path = "../model" }
 noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]

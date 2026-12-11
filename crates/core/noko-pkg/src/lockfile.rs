@@ -37,6 +37,10 @@ pub struct LockEntry {
     pub kind: PackageKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
+    /// Registry or repository branch the package was acquired with, if one was
+    /// selected. Absent entries serialize exactly as they did without the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<ManifestIntegrity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +120,22 @@ impl LockFile {
             ));
         }
         let mut current = self.clone();
+        for entry in current.packages.values_mut() {
+            entry.source.kind = match entry.source.kind.as_str() {
+                "Archive" | "archive" => "Archive",
+                "Source" | "source" => "Source",
+                "Registry" | "registry" => "Registry",
+                "Installed" | "installed" => "Installed",
+                "GitHub" | "github" => "GitHub",
+                _ => {
+                    return Err(LockfileError::Invalid(format!(
+                        "unsupported lock source kind for {}: {}",
+                        entry.name, entry.source.kind
+                    )));
+                }
+            }
+            .into();
+        }
         current.generated_by = "noko".into();
         for entry in current.packages.values_mut() {
             entry.dependencies.sort();

@@ -1,0 +1,1 @@
+{"mode":"strict","nodes":{"start":[{"output":{"decision":"approved"}}],"approved":[{"output":{"result":"accepted"}}],"other":[{"output":{"result":"declined"}}]}}

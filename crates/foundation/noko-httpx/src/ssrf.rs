@@ -3,6 +3,14 @@ use crate::HttpxError;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub trait IpGuard: Send + Sync {
     fn validate_ip(&self, ip: IpAddr) -> Result<(), HttpxError>;
+    fn validate_endpoint_ip(
+        &self,
+        _url: &url::Url,
+        ip: IpAddr,
+        _port: u16,
+    ) -> Result<(), HttpxError> {
+        self.validate_ip(ip)
+    }
 }
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PublicIpGuard;

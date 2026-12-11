@@ -1,0 +1,59 @@
+id = "feat-acp-cursor-text"
+products = ["riela", "noko"]
+netguard = "proxy"
+fixture = "features/acp/fixtures/cursor"
+mocks = []
+[[normalize]]
+path = "/steps/0/stdout"
+rule = "path"
+
+[agent_script]
+text = "Synthetic ACP response"
+model = "auto"
+request_permission = false
+wait_for_cancel = false
+
+[env]
+NOKO_PARITY_MODE = "1"
+RIELA_CURSOR_CLI_AGENT_EXECUTABLE = "${agent:cursor}"
+NOKO_CURSOR_ACP_CONFINED_LAUNCHER = "${agent:cursor}"
+NOKO_CURSOR_ACP_WORKING_DIR = "${case_tmp}"
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "synthetic-agent", "--workflow-definition-dir", "${fixture}/${product}", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["session", "status", '${step:0:/session/sessionId}', "--session-store", "${case_tmp}/sessions", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${case_tmp}"
+paths = ["sessions/**", "artifacts/**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/0/events/0/status"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/0/events/0/rootOutput/text"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/events/0/status"
+rule = "equivalent"
+
+# Both stores create an empty schema lock, under different product-specific paths.
+[[compare]]
+projection = "/steps/2/fs_snapshot/sessions~1runtime-records~1.riela~1runtime-schema.lock"
+projection_riela = "/steps/2/fs_snapshot/sessions~1runtime-records~1.riela~1runtime-schema.lock"
+projection_noko = "/steps/2/fs_snapshot/sessions~1.noko~1runtime-schema.lock"
+rule = "equivalent"

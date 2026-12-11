@@ -253,6 +253,19 @@ fn valid_destination(destination: &str) -> bool {
         && destination != "/"
 }
 
+/// Write stdin beside output consumption, so a node that produces output before
+/// reading cannot deadlock. A node need not read its input, so delivery errors
+/// are ignored; the stream's deadline and cancellation bound the thread.
+fn deliver_stdin(mut stream: ControlledStream, input: Vec<u8>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("noko-container-stdin".into())
+        .spawn(move || {
+            let _ = stream.write_all(&input);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        })?;
+    Ok(())
+}
+
 /// A broker grant bound to the peer credentials of one executor connection.
 /// Dropping this value leaves the durable attempt charged.
 pub struct ScopedAttempt<'a> {
@@ -611,9 +624,8 @@ impl<'a> ScopedAttempt<'a> {
             .attach(engine.attach(id, false)?);
         drop(output);
         let input = self.stdin.lock().map_err(|_| invalid())?.take();
-        let mut attach = input
-            .as_ref()
-            .map(|_| engine.attach_stdin(id))
+        let mut delivery = input
+            .map(|input| engine.attach_stdin(id).map(|stream| (stream, input)))
             .transpose()?;
         let submit = || {
             let (status, _) = engine.request(
@@ -624,9 +636,8 @@ impl<'a> ScopedAttempt<'a> {
             if status != 204 {
                 return Err(invalid());
             }
-            if let (Some(stream), Some(input)) = (attach.as_mut(), input.as_ref()) {
-                stream.write_all(input)?;
-                stream.shutdown(std::net::Shutdown::Write)?;
+            if let Some((stream, input)) = delivery.take() {
+                deliver_stdin(stream, input)?;
             }
             Ok(())
         };
@@ -653,7 +664,12 @@ impl<'a> ScopedAttempt<'a> {
     pub fn configure_output(&self, stdout: usize, stderr: usize, total: usize) -> io::Result<()> {
         verify_principal(&self.principal, self.peer)?;
         let mut output = self.output.lock().map_err(|_| invalid())?;
-        if output.is_some() || stdout > 65536 || stderr > 65536 || total > 65536 {
+        let most = crate::StdioLimits::NODE;
+        if output.is_some()
+            || stdout as u64 > most.stdout
+            || stderr as u64 > most.stderr
+            || total as u64 > most.total
+        {
             return Err(invalid());
         }
         *output = Some(super::output::OutputStream::new(stdout, stderr, total));
@@ -716,6 +732,11 @@ impl<'a> ScopedAttempt<'a> {
         let engine = DockerEngine::connect(&self.config)?;
         if *self.profile.lock().map_err(|_| invalid())? != Some(engine.profile()) {
             return Err(invalid());
+        }
+        // Output that exceeded its total limit, or was cancelled, is still
+        // unread. Detach before removal, as a killed engine client would.
+        if let Some(output) = self.output.lock().map_err(|_| invalid())?.as_mut() {
+            output.detach();
         }
         self.intent
             .settle_absence(id, self.config.generation(), || {

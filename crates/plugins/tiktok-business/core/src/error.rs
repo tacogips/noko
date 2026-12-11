@@ -11,6 +11,8 @@ pub enum TikTokError {
     MissingCredential,
     #[error("transport failure: {0}")]
     TransportFailure(String),
+    #[error(transparent)]
+    Redaction(#[from] noko_redact::RedactionFailure),
     #[error("response too large")]
     ResponseTooLarge,
     #[error("invalid response: {0}")]
@@ -22,7 +24,8 @@ impl TikTokError {
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
         match self {
-            Self::InvalidArgument(_)
+            Self::Redaction(_)
+            | Self::InvalidArgument(_)
             | Self::InvalidConfiguration(_)
             | Self::UnauthorizedOperation(_) => 2,
             Self::MissingCredential => 3,

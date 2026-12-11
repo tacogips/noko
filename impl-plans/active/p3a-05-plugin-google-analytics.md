@@ -105,3 +105,11 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 6 Second Continuation)
 - Connected two reader queries and a partial CLI and three binaries, and added error mapping and a delete confirmation guard.
 - The remaining 117 reader and 169 mutation capabilities, stored credential bootstrap, retry and refresh, complete CLI and delete integration remain outstanding. Completion criteria remain unchecked.
+
+### Session: 2026-12-03 (P11 Google Analytics writer)
+- Added writer mutation metadata and resolver wiring: 67 supported and 43 unsupported of 110 writer mutations. Unsupported operations fail closed; see `target/IMPL-07/evidence/P11-PLUG-GA-WRITE/unsupported.md`.
+- Verification evidence is recorded under `target/IMPL-07/evidence/P11-PLUG-GA-WRITE/`; overall plugin completion criteria remain open.
+
+### Session: 2026-12-03 (P11 Google Analytics admin and reader follow-up)
+- Registered the complete reader resolver groups in the writer and admin binaries. Tag Manager list inputs retain the page token and omit the unsupported page size; loopback tests cover collection response shaping.
+- Extended supported admin mutations and resource validation; remaining unsupported operations are recorded in `target/IMPL-07/evidence/P11-PLUG-GA-ADMIN2/unsupported.md`. Slice verification evidence is recorded in the same directory. Overall plugin completion criteria remain open.

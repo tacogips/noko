@@ -1,4 +1,6 @@
-use super::{ReadError, ReadOperation, authenticated_request, execute_request};
+use super::{
+    ReadError, ReadOperation, authenticated_request, execute_request, execute_request_with,
+};
 use http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -60,9 +62,15 @@ async fn document_read_projects_invented_title_and_text_over_loopback() {
     });
     expect_document_read(&server, ResponseTemplate::new(200).set_body_json(&document)).await;
 
-    let body = execute_request(fixture_request(&server), 4096, &CancellationToken::new())
-        .await
-        .expect("read fixture document");
+    let client = noko_plugin_gdocs_core::transport(Default::default());
+    let body = execute_request_with(
+        &client,
+        fixture_request(&server),
+        4096,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("read fixture document");
     let body: Value = serde_json::from_slice(&body).expect("parse fixture document");
     assert_eq!(body, document);
     assert_eq!(server.received_requests().await.unwrap().len(), 1);

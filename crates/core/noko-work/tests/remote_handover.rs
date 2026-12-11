@@ -985,3 +985,6 @@ mod suspension_tests;
 
 #[path = "remote_handover/pending.rs"]
 mod pending;
+
+#[path = "remote_handover/snapshotless_release.rs"]
+mod snapshotless_release;

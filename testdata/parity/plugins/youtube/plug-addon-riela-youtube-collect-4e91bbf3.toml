@@ -1,0 +1,66 @@
+# The fixture reports its argument vector and standard input.
+id = "plug-addon-riela-youtube-collect-4e91bbf3"
+products = ["noko"]
+netguard = "product"
+fixture = "fixtures/plug-youtube"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:argc=0\nstdin=\n"
+
+[env]
+HOME = "${fixture}/home"
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/home"
+paths = [".noko/config.toml"]
+exclude = ["**/*.lock", "**/*.sqlite*"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "action", "youtube", "collect"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "disable", "youtube"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "enable", "youtube"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "uninstall", "youtube"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/home"
+paths = [".noko/config.toml"]
+exclude = ["**/*.lock", "**/*.sqlite*"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/2"
+rule = "upstream-absent"
+
+# Installation and removal must leave the isolated configuration unchanged.
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 6

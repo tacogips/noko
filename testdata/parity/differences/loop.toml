@@ -1,0 +1,77 @@
+[[difference]]
+id = "DIFF-LOOP-MOCK-SHAPES"
+case_ids = ["feat-surface-loop-start-63d9774c"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "mock-scenario-loader"
+reason = "Cross-format runs reject both fixtures: Riela reports a dictionary type mismatch at mode; Noko reports unknown field main-worker. See P11-E3-NOW-WF-A2-R6/mock-shapes.log, captured with prebuilt SHA-256 ea28e1ec940d888234c44403caad0b884490f2f19cda617358d39244f22160e9."
+test = "feat-surface-loop-start-63d9774c"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "Synthetic workflow completes successfully."
+
+[[difference]]
+id = "DIFF-LOOP-SESSION-ID"
+case_ids = ["feat-surface-loop-baseline-set-8ce852fc", "feat-surface-loop-gates-843f35d9", "feat-surface-loop-recover-b5e99875", "feat-surface-loop-start-63d9774c", "feat-surface-loop-promote-7b092153", "feat-surface-loop-stats-081a8bac", "feat-surface-loop-baseline-clear-61b184d6", "feat-surface-loop-evidence-82aebe39", "feat-surface-loop-diff-f3276052", "feat-surface-loop-status-2738e4e8", "feat-surface-loop-baseline-show-40cc80f3", "feat-surface-loop-history-4da2e8db", "feat-surface-loop-regress-85d70f60"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "loop-start-output"
+reason = "Riela session IDs use stdout-line extraction; Noko IDs use the /sessionId JSON projection."
+test = "feat-surface-loop-baseline-set-8ce852fc"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "Loop start exposes a session identifier."
+
+[[difference]]
+id = "DIFF-LOOP-HISTORY-STORE"
+case_ids = ["feat-surface-loop-history-4da2e8db"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "loop-history-options"
+reason = "Riela accepts --session-store and Noko uses its isolated default HOME."
+test = "feat-surface-loop-history-4da2e8db"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "History lists sessions in the isolated store."
+
+[[difference]]
+id = "DIFF-LOOP-FINDINGS-STORE"
+case_ids = ["feat-surface-loop-findings-720198a9"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "loop-findings-options"
+reason = "Riela accepts --session-store; Noko rejects that flag and --output. Both commands use the same isolated store, and Riela's multi-document output requires stdout-line session ID extraction."
+test = "feat-surface-loop-findings-720198a9"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "Findings use the isolated default store."
+
+[[difference]]
+id = "DIFF-LOOP-BASELINE-STORE"
+case_ids = ["feat-surface-loop-baseline-set-8ce852fc"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "loop-baseline-options"
+reason = "Riela receives an explicit session store; Noko set, show, regress and clear use the isolated HOME default."
+test = "feat-surface-loop-baseline-set-8ce852fc"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "Baseline commands use the isolated store."
+
+[[difference]]
+id = "DIFF-LOOP-LIST-ROW-FIELDS"
+case_ids = ["feat-surface-loop-list-f69ccdf1"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "loop-list-row-compatibility"
+reason = "POST-1.0 COMPAT GAP: Target 1.1: Populated Riela rows expose entryMode, loopEvidenceRecorded, loopRequired and possiblyStale; Noko lacks durable inputs or agreed derivation for all four fields. Restoring the full contract needs persisted lineage, evidence and policy state plus a staleness definition across runtime and store layers."
+test = "feat-surface-loop-list-f69ccdf1"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:\"sessions\""

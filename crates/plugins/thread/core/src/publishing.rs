@@ -17,6 +17,29 @@ impl CreatePostRequest<'_> {
         if !["TEXT", "IMAGE", "VIDEO", "CAROUSEL"].contains(&media.as_str()) {
             return Err(InvalidInput);
         }
+        // Threads post text is limited to 500 Unicode characters.
+        if o.get("text").is_some_and(|text| text.chars().count() > 500) {
+            return Err(InvalidInput);
+        }
+        let image = o.get("image-url").is_some_and(|value| !value.is_empty());
+        let video = o.get("video-url").is_some_and(|value| !value.is_empty());
+        let valid_media = match media.as_str() {
+            "IMAGE" => image && !o.contains_key("video-url"),
+            "VIDEO" => video && !o.contains_key("image-url"),
+            _ => !o.contains_key("image-url") && !o.contains_key("video-url"),
+        };
+        if !valid_media {
+            return Err(InvalidInput);
+        }
+        if (media == "CAROUSEL") != o.contains_key("children") {
+            return Err(InvalidInput);
+        }
+        if let Some(children) = o.get("children") {
+            let ids: Vec<_> = children.split(',').collect();
+            if !(2..=20).contains(&ids.len()) || ids.iter().any(|id| id.trim().is_empty()) {
+                return Err(InvalidInput);
+            }
+        }
         let mut result = BTreeMap::from([("media_type".into(), media)]);
         for (flag, field) in [
             ("text", "text"),
@@ -135,6 +158,59 @@ impl CreatePostRequest<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn text_limit_counts_unicode_characters() {
+        let mut options = BTreeMap::from([
+            ("media-type".into(), "TEXT".into()),
+            ("text".into(), "あ".repeat(500)),
+        ]);
+        assert!(CreatePostRequest { options: &options }.form().is_ok());
+        options.insert("text".into(), "あ".repeat(501));
+        assert!(CreatePostRequest { options: &options }.form().is_err());
+    }
+    #[test]
+    fn carousel_accepts_up_to_twenty_children() {
+        let mut options = BTreeMap::from([("media-type".into(), "CAROUSEL".into())]);
+        assert!(CreatePostRequest { options: &options }.form().is_err());
+        for (count, valid) in [(1, false), (2, true), (20, true), (21, false)] {
+            options.insert("children".into(), vec!["id"; count].join(","));
+            assert_eq!(
+                CreatePostRequest { options: &options }.form().is_ok(),
+                valid
+            );
+        }
+    }
+    #[test]
+    fn media_type_requires_its_single_matching_media_url() {
+        for (kind, image, video, valid) in [
+            ("IMAGE", Some("https://example.test/image"), None, true),
+            ("VIDEO", None, Some("https://example.test/video"), true),
+            ("IMAGE", None, None, false),
+            ("VIDEO", None, None, false),
+            ("TEXT", Some("https://example.test/image"), None, false),
+            ("IMAGE", Some("image"), Some("video"), false),
+        ] {
+            let mut options = BTreeMap::from([("media-type".into(), kind.into())]);
+            if let Some(value) = image {
+                options.insert("image-url".into(), value.into());
+            }
+            if let Some(value) = video {
+                options.insert("video-url".into(), value.into());
+            }
+            assert_eq!(
+                CreatePostRequest { options: &options }.form().is_ok(),
+                valid
+            );
+        }
+    }
+    #[test]
+    fn children_are_only_valid_for_carousels() {
+        let options = BTreeMap::from([
+            ("media-type".into(), "TEXT".into()),
+            ("children".into(), "a,b".into()),
+        ]);
+        assert!(CreatePostRequest { options: &options }.form().is_err());
+    }
     #[test]
     fn encodes_post_attachments_and_rejects_bad_ranges() {
         let mut o = BTreeMap::from([

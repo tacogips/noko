@@ -24,6 +24,7 @@ fn public_recovery_rejects_a_retired_inode_that_copies_the_expected_slot() {
     .unwrap();
     let materialized = crate::materialize::source(&source, &project, None).unwrap();
     let candidate = Candidate {
+        registry: None,
         inspection: materialized.inspection(),
         source: materialized.source().clone(),
         branch: None,

@@ -1,0 +1,1007 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-p11-session-reuse",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"exitCode\":0,\"nodeExecutions\":3,\"recovery\":{\"attemptNumber\":1,\"childSessionIds\":[],\"entryMode\":\"run\",\"inputReusePolicy\":\"fresh-input\",\"preservedFailureEvidenceRefs\":[],\"reason\":\"initial run\"},\"rootOutput\":{\"text\":\"resume=none start=no\"},\"session\":{\"createdAt\":\"2026-12-10T05:24:01Z\",\"currentStepId\":\"third\",\"definitionSource\":{\"digest\":\"0f26c7a86f981afcdb85c3fe86f931b5a6a9b0a079ad182a594dbfc874d2baaa\",\"kind\":\"file\",\"sourcePath\":\"${fixture}\\/shared\\/session-reuse\",\"sourceScope\":\"direct\",\"workflowName\":\"session-reuse\"},\"effectiveStepBudget\":6,\"entryStepId\":\"first\",\"executions\":[{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:24:02Z\",\"isRootOutput\":false,\"payload\":{\"text\":\"resume=none start=yes\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"claude-code\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"claude-code-agent\",\"backendEventCount\":4,\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:24:01Z\",\"executionId\":\"first-attempt-1-exec-1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"3c0f1a6b44fe1b039fab09bff3544a9f6f78b2584094a80a0036351f21d3b9e6\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"ccb0db47bb658f8ad8a9538ff193353d27ffe7f6ffb4bac8019f8b34b15784dd\"},\"arguments\":{},\"freshPromptText\":\"START\\n\\nASK\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"first\",\"workflowExecutionId\":\"session-reuse-session-1\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"first\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"first\",\"workflowExecutionId\":\"session-reuse-session-1\"}},\"workflowDescription\":\"Three Claude Code steps that continue one another's conversation.\",\"workflowId\":\"session-reuse\"},\"promptText\":\"START\\n\\nASK\",\"resumedPromptText\":\"ASK\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"first\\\",\\\"workflowExecutionId\\\":\\\"session-reuse-session-1\\\"}}\"},\"lastBackendEventAt\":\"2026-12-10T05:24:02Z\",\"lastBackendEventType\":\"stop\",\"nodeId\":\"first\",\"recentBackendEvents\":[{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"assistant\",\"content\":\"resume=none start=yes\",\"eventType\":\"agent_message_chunk\",\"sequence\":1},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"usage\",\"eventType\":\"usage_update\",\"sequence\":2},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"lifecycle\",\"eventType\":\"reported_model\",\"sequence\":3},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"lifecycle\",\"eventType\":\"stop\",\"sequence\":4}],\"status\":\"completed\",\"stepId\":\"first\",\"streamedResponseText\":\"resume=none start=yes\",\"updatedAt\":\"2026-12-10T05:24:02Z\",\"usage\":{\"inputTokens\":1,\"outputTokens\":1,\"providerRaw\":{},\"totalTokens\":2}},{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:24:02Z\",\"isRootOutput\":false,\"payload\":{\"text\":\"resume=conv-after-none start=no\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"claude-code\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"claude-code-agent\",\"backendEventCount\":4,\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:24:02Z\",\"executionId\":\"second-attempt-1-exec-2\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"de47c24367e22a2b84f8b5060330bf6affd698fd9db3bb331c15cf662ff3bc6e\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"cffa6584e4562950dbf36bf0ec2b34e1e550db54d492279016b1e59204cdf6d8\"},\"arguments\":{},\"freshPromptText\":\"START\\n\\nASK\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[\"comm-000001\"],\"latest\":{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"first\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=none start=yes\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"first-attempt-1-exec-1\",\"toStepId\":\"second\",\"workflowExecutionId\":\"session-reuse-session-1\"},\"messages\":[{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"first\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=none start=yes\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"first-attempt-1-exec-1\",\"toStepId\":\"second\",\"workflowExecutionId\":\"session-reuse-session-1\"}],\"sourceStepIds\":[\"first\"],\"stepId\":\"second\",\"workflowExecutionId\":\"session-reuse-session-1\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"second\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[\"comm-000001\"],\"latest\":{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"first\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=none start=yes\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"first-attempt-1-exec-1\",\"toStepId\":\"second\",\"workflowExecutionId\":\"session-reuse-session-1\"},\"messages\":[{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"first\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=none start=yes\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"first-attempt-1-exec-1\",\"toStepId\":\"second\",\"workflowExecutionId\":\"session-reuse-session-1\"}],\"sourceStepIds\":[\"first\"],\"stepId\":\"second\",\"workflowExecutionId\":\"session-reuse-session-1\"},\"text\":\"resume=none start=yes\"},\"text\":\"resume=none start=yes\",\"workflowDescription\":\"Three Claude Code steps that continue one another's conversation.\",\"workflowId\":\"session-reuse\"},\"promptText\":\"START\\n\\nASK\",\"resumedPromptText\":\"ASK\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[\\\"comm-000001\\\"],\\\"latest\\\":{\\\"communicationId\\\":\\\"comm-000001\\\",\\\"createdOrder\\\":1,\\\"deliveryKind\\\":\\\"direct\\\",\\\"fromStepId\\\":\\\"first\\\",\\\"lifecycleStatus\\\":\\\"delivered\\\",\\\"payload\\\":{\\\"$rielaSameAs\\\":\\\"\\/_rielaInput\\/messages\\/0\\/payload\\\"},\\\"routingScope\\\":\\\"workflow\\\",\\\"sourceStepExecutionId\\\":\\\"first-attempt-1-exec-1\\\",\\\"toStepId\\\":\\\"second\\\",\\\"workflowExecutionId\\\":\\\"session-reuse-session-1\\\"},\\\"messages\\\":[{\\\"communicationId\\\":\\\"comm-000001\\\",\\\"createdOrder\\\":1,\\\"deliveryKind\\\":\\\"direct\\\",\\\"fromStepId\\\":\\\"first\\\",\\\"lifecycleStatus\\\":\\\"delivered\\\",\\\"payload\\\":{\\\"$rielaElidedKeys\\\":[\\\"text\\\"]},\\\"routingScope\\\":\\\"workflow\\\",\\\"sourceStepExecutionId\\\":\\\"first-attempt-1-exec-1\\\",\\\"toStepId\\\":\\\"second\\\",\\\"workflowExecutionId\\\":\\\"session-reuse-session-1\\\"}],\\\"sourceStepIds\\\":[\\\"first\\\"],\\\"stepId\\\":\\\"second\\\",\\\"workflowExecutionId\\\":\\\"session-reuse-session-1\\\"},\\\"text\\\":\\\"resume=none start=yes\\\"}\"},\"lastBackendEventAt\":\"2026-12-10T05:24:02Z\",\"lastBackendEventType\":\"stop\",\"nodeId\":\"second\",\"recentBackendEvents\":[{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"assistant\",\"content\":\"resume=conv-after-none start=no\",\"eventType\":\"agent_message_chunk\",\"sequence\":1},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"usage\",\"eventType\":\"usage_update\",\"sequence\":2},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"lifecycle\",\"eventType\":\"reported_model\",\"sequence\":3},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"lifecycle\",\"eventType\":\"stop\",\"sequence\":4}],\"status\":\"completed\",\"stepId\":\"second\",\"streamedResponseText\":\"resume=conv-after-none start=no\",\"updatedAt\":\"2026-12-10T05:24:02Z\",\"usage\":{\"inputTokens\":1,\"outputTokens\":1,\"providerRaw\":{},\"totalTokens\":2}},{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:24:02Z\",\"isRootOutput\":true,\"payload\":{\"text\":\"resume=none start=no\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"claude-code\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"claude-code-agent\",\"backendEventCount\":4,\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:24:02Z\",\"executionId\":\"third-attempt-1-exec-3\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"6d0c22bcc53283408b9f7cb182675ddc845e9a7004a5ae4150ca85cf94e65ff0\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"d45c991a733676ba08573bcadf880f9f5d9afa63e70ddf1beee92861259acac4\"},\"arguments\":{},\"freshPromptText\":\"START\\n\\nASK\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[\"comm-000002\"],\"latest\":{\"communicationId\":\"comm-000002\",\"createdOrder\":2,\"deliveryKind\":\"direct\",\"fromStepId\":\"second\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=conv-after-none start=no\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"second-attempt-1-exec-2\",\"toStepId\":\"third\",\"workflowExecutionId\":\"session-reuse-session-1\"},\"messages\":[{\"communicationId\":\"comm-000002\",\"createdOrder\":2,\"deliveryKind\":\"direct\",\"fromStepId\":\"second\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=conv-after-none start=no\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"second-attempt-1-exec-2\",\"toStepId\":\"third\",\"workflowExecutionId\":\"session-reuse-session-1\"}],\"sourceStepIds\":[\"second\"],\"stepId\":\"third\",\"workflowExecutionId\":\"session-reuse-session-1\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"third\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[\"comm-000002\"],\"latest\":{\"communicationId\":\"comm-000002\",\"createdOrder\":2,\"deliveryKind\":\"direct\",\"fromStepId\":\"second\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=conv-after-none start=no\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"second-attempt-1-exec-2\",\"toStepId\":\"third\",\"workflowExecutionId\":\"session-reuse-session-1\"},\"messages\":[{\"communicationId\":\"comm-000002\",\"createdOrder\":2,\"deliveryKind\":\"direct\",\"fromStepId\":\"second\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=conv-after-none start=no\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"second-attempt-1-exec-2\",\"toStepId\":\"third\",\"workflowExecutionId\":\"session-reuse-session-1\"}],\"sourceStepIds\":[\"second\"],\"stepId\":\"third\",\"workflowExecutionId\":\"session-reuse-session-1\"},\"text\":\"resume=conv-after-none start=no\"},\"text\":\"resume=conv-after-none start=no\",\"workflowDescription\":\"Three Claude Code steps that continue one another's conversation.\",\"workflowId\":\"session-reuse\"},\"promptText\":\"START\\n\\nASK\",\"resumedPromptText\":\"ASK\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[\\\"comm-000002\\\"],\\\"latest\\\":{\\\"communicationId\\\":\\\"comm-000002\\\",\\\"createdOrder\\\":2,\\\"deliveryKind\\\":\\\"direct\\\",\\\"fromStepId\\\":\\\"second\\\",\\\"lifecycleStatus\\\":\\\"delivered\\\",\\\"payload\\\":{\\\"$rielaSameAs\\\":\\\"\\/_rielaInput\\/messages\\/0\\/payload\\\"},\\\"routingScope\\\":\\\"workflow\\\",\\\"sourceStepExecutionId\\\":\\\"second-attempt-1-exec-2\\\",\\\"toStepId\\\":\\\"third\\\",\\\"workflowExecutionId\\\":\\\"session-reuse-session-1\\\"},\\\"messages\\\":[{\\\"communicationId\\\":\\\"comm-000002\\\",\\\"createdOrder\\\":2,\\\"deliveryKind\\\":\\\"direct\\\",\\\"fromStepId\\\":\\\"second\\\",\\\"lifecycleStatus\\\":\\\"delivered\\\",\\\"payload\\\":{\\\"$rielaElidedKeys\\\":[\\\"text\\\"]},\\\"routingScope\\\":\\\"workflow\\\",\\\"sourceStepExecutionId\\\":\\\"second-attempt-1-exec-2\\\",\\\"toStepId\\\":\\\"third\\\",\\\"workflowExecutionId\\\":\\\"session-reuse-session-1\\\"}],\\\"sourceStepIds\\\":[\\\"second\\\"],\\\"stepId\\\":\\\"third\\\",\\\"workflowExecutionId\\\":\\\"session-reuse-session-1\\\"},\\\"text\\\":\\\"resume=conv-after-none start=no\\\"}\"},\"lastBackendEventAt\":\"2026-12-10T05:24:02Z\",\"lastBackendEventType\":\"stop\",\"nodeId\":\"third\",\"recentBackendEvents\":[{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"assistant\",\"content\":\"resume=none start=no\",\"eventType\":\"agent_message_chunk\",\"sequence\":1},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"usage\",\"eventType\":\"usage_update\",\"sequence\":2},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"lifecycle\",\"eventType\":\"reported_model\",\"sequence\":3},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"lifecycle\",\"eventType\":\"stop\",\"sequence\":4}],\"status\":\"completed\",\"stepId\":\"third\",\"streamedResponseText\":\"resume=none start=no\",\"updatedAt\":\"2026-12-10T05:24:02Z\",\"usage\":{\"inputTokens\":1,\"outputTokens\":1,\"providerRaw\":{},\"totalTokens\":2}}],\"instanceConfiguration\":{},\"instanceIdentity\":\"default\",\"instanceKind\":\"default\",\"reviewFindings\":[],\"rootSessionId\":\"session-reuse-session-1\",\"sessionId\":\"session-reuse-session-1\",\"status\":\"completed\",\"updatedAt\":\"2026-12-10T05:24:02Z\",\"workflowId\":\"session-reuse\"},\"status\":\"completed\",\"transitions\":2,\"workflowId\":\"session-reuse\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "exitCode": 0,
+            "nodeExecutions": 3,
+            "recovery": {
+              "attemptNumber": 1,
+              "childSessionIds": [],
+              "entryMode": "run",
+              "inputReusePolicy": "fresh-input",
+              "preservedFailureEvidenceRefs": [],
+              "reason": "initial run"
+            },
+            "rootOutput": {
+              "text": "resume=none start=no"
+            },
+            "session": {
+              "createdAt": "2026-12-10T05:24:01Z",
+              "currentStepId": "third",
+              "definitionSource": {
+                "digest": "0f26c7a86f981afcdb85c3fe86f931b5a6a9b0a079ad182a594dbfc874d2baaa",
+                "kind": "file",
+                "sourcePath": "${fixture}/shared/session-reuse",
+                "sourceScope": "direct",
+                "workflowName": "session-reuse"
+              },
+              "effectiveStepBudget": 6,
+              "entryStepId": "first",
+              "executions": [
+                {
+                  "acceptedOutput": {
+                    "acceptedAt": "2026-12-10T05:24:02Z",
+                    "isRootOutput": false,
+                    "payload": {
+                      "text": "resume=none start=yes"
+                    },
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "adapterOutput": {
+                    "completionPassed": true,
+                    "model": "synthetic",
+                    "provider": "claude-code",
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "attempt": 1,
+                  "backend": "claude-code-agent",
+                  "backendEventCount": 4,
+                  "backendWorkingDirectory": "${fixture}",
+                  "createdAt": "2026-12-10T05:24:01Z",
+                  "executionId": "first-attempt-1-exec-1",
+                  "inputSnapshot": {
+                    "_rielaHistoryContract": {
+                      "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                      "payloadDigest": "3c0f1a6b44fe1b039fab09bff3544a9f6f78b2584094a80a0036351f21d3b9e6",
+                      "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                      "workflowDigest": "ccb0db47bb658f8ad8a9538ff193353d27ffe7f6ffb4bac8019f8b34b15784dd"
+                    },
+                    "arguments": {},
+                    "freshPromptText": "START\n\nASK",
+                    "mergedVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "first",
+                        "workflowExecutionId": "session-reuse-session-1"
+                      },
+                      "availableMemories": {
+                        "node": [],
+                        "workflow": []
+                      },
+                      "memoryCommandHelp": "",
+                      "nodeId": "first",
+                      "nodeKind": "worker",
+                      "runtimeVariables": {
+                        "_rielaInput": {
+                          "communicationIds": [],
+                          "messages": [],
+                          "sourceStepIds": [],
+                          "stepId": "first",
+                          "workflowExecutionId": "session-reuse-session-1"
+                        }
+                      },
+                      "workflowDescription": "Three Claude Code steps that continue one another's conversation.",
+                      "workflowId": "session-reuse"
+                    },
+                    "promptText": "START\n\nASK",
+                    "resumedPromptText": "ASK",
+                    "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"first\",\"workflowExecutionId\":\"session-reuse-session-1\"}}"
+                  },
+                  "lastBackendEventAt": "2026-12-10T05:24:02Z",
+                  "lastBackendEventType": "stop",
+                  "nodeId": "first",
+                  "recentBackendEvents": [
+                    {
+                      "at": "2026-12-10T05:24:02Z",
+                      "channel": "assistant",
+                      "content": "resume=none start=yes",
+                      "eventType": "agent_message_chunk",
+                      "sequence": 1
+                    },
+                    {
+                      "at": "2026-12-10T05:24:02Z",
+                      "channel": "usage",
+                      "eventType": "usage_update",
+                      "sequence": 2
+                    },
+                    {
+                      "at": "2026-12-10T05:24:02Z",
+                      "channel": "lifecycle",
+                      "eventType": "reported_model",
+                      "sequence": 3
+                    },
+                    {
+                      "at": "2026-12-10T05:24:02Z",
+                      "channel": "lifecycle",
+                      "eventType": "stop",
+                      "sequence": 4
+                    }
+                  ],
+                  "status": "completed",
+                  "stepId": "first",
+                  "streamedResponseText": "resume=none start=yes",
+                  "updatedAt": "2026-12-10T05:24:02Z",
+                  "usage": {
+                    "inputTokens": 1,
+                    "outputTokens": 1,
+                    "providerRaw": {},
+                    "totalTokens": 2
+                  }
+                },
+                {
+                  "acceptedOutput": {
+                    "acceptedAt": "2026-12-10T05:24:02Z",
+                    "isRootOutput": false,
+                    "payload": {
+                      "text": "resume=conv-after-none start=no"
+                    },
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "adapterOutput": {
+                    "completionPassed": true,
+                    "model": "synthetic",
+                    "provider": "claude-code",
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "attempt": 1,
+                  "backend": "claude-code-agent",
+                  "backendEventCount": 4,
+                  "backendWorkingDirectory": "${fixture}",
+                  "createdAt": "2026-12-10T05:24:02Z",
+                  "executionId": "second-attempt-1-exec-2",
+                  "inputSnapshot": {
+                    "_rielaHistoryContract": {
+                      "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                      "payloadDigest": "de47c24367e22a2b84f8b5060330bf6affd698fd9db3bb331c15cf662ff3bc6e",
+                      "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                      "workflowDigest": "cffa6584e4562950dbf36bf0ec2b34e1e550db54d492279016b1e59204cdf6d8"
+                    },
+                    "arguments": {},
+                    "freshPromptText": "START\n\nASK",
+                    "mergedVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [
+                          "comm-000001"
+                        ],
+                        "latest": {
+                          "communicationId": "comm-000001",
+                          "createdOrder": 1,
+                          "deliveryKind": "direct",
+                          "fromStepId": "first",
+                          "lifecycleStatus": "delivered",
+                          "payload": {
+                            "text": "resume=none start=yes"
+                          },
+                          "routingScope": "workflow",
+                          "sourceStepExecutionId": "first-attempt-1-exec-1",
+                          "toStepId": "second",
+                          "workflowExecutionId": "session-reuse-session-1"
+                        },
+                        "messages": [
+                          {
+                            "communicationId": "comm-000001",
+                            "createdOrder": 1,
+                            "deliveryKind": "direct",
+                            "fromStepId": "first",
+                            "lifecycleStatus": "delivered",
+                            "payload": {
+                              "text": "resume=none start=yes"
+                            },
+                            "routingScope": "workflow",
+                            "sourceStepExecutionId": "first-attempt-1-exec-1",
+                            "toStepId": "second",
+                            "workflowExecutionId": "session-reuse-session-1"
+                          }
+                        ],
+                        "sourceStepIds": [
+                          "first"
+                        ],
+                        "stepId": "second",
+                        "workflowExecutionId": "session-reuse-session-1"
+                      },
+                      "availableMemories": {
+                        "node": [],
+                        "workflow": []
+                      },
+                      "memoryCommandHelp": "",
+                      "nodeId": "second",
+                      "nodeKind": "worker",
+                      "runtimeVariables": {
+                        "_rielaInput": {
+                          "communicationIds": [
+                            "comm-000001"
+                          ],
+                          "latest": {
+                            "communicationId": "comm-000001",
+                            "createdOrder": 1,
+                            "deliveryKind": "direct",
+                            "fromStepId": "first",
+                            "lifecycleStatus": "delivered",
+                            "payload": {
+                              "text": "resume=none start=yes"
+                            },
+                            "routingScope": "workflow",
+                            "sourceStepExecutionId": "first-attempt-1-exec-1",
+                            "toStepId": "second",
+                            "workflowExecutionId": "session-reuse-session-1"
+                          },
+                          "messages": [
+                            {
+                              "communicationId": "comm-000001",
+                              "createdOrder": 1,
+                              "deliveryKind": "direct",
+                              "fromStepId": "first",
+                              "lifecycleStatus": "delivered",
+                              "payload": {
+                                "text": "resume=none start=yes"
+                              },
+                              "routingScope": "workflow",
+                              "sourceStepExecutionId": "first-attempt-1-exec-1",
+                              "toStepId": "second",
+                              "workflowExecutionId": "session-reuse-session-1"
+                            }
+                          ],
+                          "sourceStepIds": [
+                            "first"
+                          ],
+                          "stepId": "second",
+                          "workflowExecutionId": "session-reuse-session-1"
+                        },
+                        "text": "resume=none start=yes"
+                      },
+                      "text": "resume=none start=yes",
+                      "workflowDescription": "Three Claude Code steps that continue one another's conversation.",
+                      "workflowId": "session-reuse"
+                    },
+                    "promptText": "START\n\nASK",
+                    "resumedPromptText": "ASK",
+                    "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[\"comm-000001\"],\"latest\":{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"first\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaSameAs\":\"/_rielaInput/messages/0/payload\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"first-attempt-1-exec-1\",\"toStepId\":\"second\",\"workflowExecutionId\":\"session-reuse-session-1\"},\"messages\":[{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"first\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaElidedKeys\":[\"text\"]},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"first-attempt-1-exec-1\",\"toStepId\":\"second\",\"workflowExecutionId\":\"session-reuse-session-1\"}],\"sourceStepIds\":[\"first\"],\"stepId\":\"second\",\"workflowExecutionId\":\"session-reuse-session-1\"},\"text\":\"resume=none start=yes\"}"
+                  },
+                  "lastBackendEventAt": "2026-12-10T05:24:02Z",
+                  "lastBackendEventType": "stop",
+                  "nodeId": "second",
+                  "recentBackendEvents": [
+                    {
+                      "at": "2026-12-10T05:24:02Z",
+                      "channel": "assistant",
+                      "content": "resume=conv-after-none start=no",
+                      "eventType": "agent_message_chunk",
+                      "sequence": 1
+                    },
+                    {
+                      "at": "2026-12-10T05:24:02Z",
+                      "channel": "usage",
+                      "eventType": "usage_update",
+                      "sequence": 2
+                    },
+                    {
+                      "at": "2026-12-10T05:24:02Z",
+                      "channel": "lifecycle",
+                      "eventType": "reported_model",
+                      "sequence": 3
+                    },
+                    {
+                      "at": "2026-12-10T05:24:02Z",
+                      "channel": "lifecycle",
+                      "eventType": "stop",
+                      "sequence": 4
+                    }
+                  ],
+                  "status": "completed",
+                  "stepId": "second",
+                  "streamedResponseText": "resume=conv-after-none start=no",
+                  "updatedAt": "2026-12-10T05:24:02Z",
+                  "usage": {
+                    "inputTokens": 1,
+                    "outputTokens": 1,
+                    "providerRaw": {},
+                    "totalTokens": 2
+                  }
+                },
+                {
+                  "acceptedOutput": {
+                    "acceptedAt": "2026-12-10T05:24:02Z",
+                    "isRootOutput": true,
+                    "payload": {
+                      "text": "resume=none start=no"
+                    },
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "adapterOutput": {
+                    "completionPassed": true,
+                    "model": "synthetic",
+                    "provider": "claude-code",
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "attempt": 1,
+                  "backend": "claude-code-agent",
+                  "backendEventCount": 4,
+                  "backendWorkingDirectory": "${fixture}",
+                  "createdAt": "2026-12-10T05:24:02Z",
+                  "executionId": "third-attempt-1-exec-3",
+                  "inputSnapshot": {
+                    "_rielaHistoryContract": {
+                      "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                      "payloadDigest": "6d0c22bcc53283408b9f7cb182675ddc845e9a7004a5ae4150ca85cf94e65ff0",
+                      "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                      "workflowDigest": "d45c991a733676ba08573bcadf880f9f5d9afa63e70ddf1beee92861259acac4"
+                    },
+                    "arguments": {},
+                    "freshPromptText": "START\n\nASK",
+                    "mergedVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [
+                          "comm-000002"
+                        ],
+                        "latest": {
+                          "communicationId": "comm-000002",
+                          "createdOrder": 2,
+                          "deliveryKind": "direct",
+                          "fromStepId": "second",
+                          "lifecycleStatus": "delivered",
+                          "payload": {
+                            "text": "resume=conv-after-none start=no"
+                          },
+                          "routingScope": "workflow",
+                          "sourceStepExecutionId": "second-attempt-1-exec-2",
+                          "toStepId": "third",
+                          "workflowExecutionId": "session-reuse-session-1"
+                        },
+                        "messages": [
+                          {
+                            "communicationId": "comm-000002",
+                            "createdOrder": 2,
+                            "deliveryKind": "direct",
+                            "fromStepId": "second",
+                            "lifecycleStatus": "delivered",
+                            "payload": {
+                              "text": "resume=conv-after-none start=no"
+                            },
+                            "routingScope": "workflow",
+                            "sourceStepExecutionId": "second-attempt-1-exec-2",
+                            "toStepId": "third",
+                            "workflowExecutionId": "session-reuse-session-1"
+                          }
+                        ],
+                        "sourceStepIds": [
+                          "second"
+                        ],
+                        "stepId": "third",
+                        "workflowExecutionId": "session-reuse-session-1"
+                      },
+                      "availableMemories": {
+                        "node": [],
+                        "workflow": []
+                      },
+                      "memoryCommandHelp": "",
+                      "nodeId": "third",
+                      "nodeKind": "worker",
+                      "runtimeVariables": {
+                        "_rielaInput": {
+                          "communicationIds": [
+                            "comm-000002"
+                          ],
+                          "latest": {
+                            "communicationId": "comm-000002",
+                            "createdOrder": 2,
+                            "deliveryKind": "direct",
+                            "fromStepId": "second",
+                            "lifecycleStatus": "delivered",
+                            "payload": {
+                              "text": "resume=conv-after-none start=no"
+                            },
+                            "routingScope": "workflow",
+                            "sourceStepExecutionId": "second-attempt-1-exec-2",
+                            "toStepId": "third",
+                            "workflowExecutionId": "session-reuse-session-1"
+                          },
+                          "messages": [
+                            {
+                              "communicationId": "comm-000002",
+                              "createdOrder": 2,
+                              "deliveryKind": "direct",
+                              "fromStepId": "second",
+                              "lifecycleStatus": "delivered",
+                              "payload": {
+                                "text": "resume=conv-after-none start=no"
+                              },
+                              "routingScope": "workflow",
+                              "sourceStepExecutionId": "second-attempt-1-exec-2",
+                              "toStepId": "third",
+                              "workflowExecutionId": "session-reuse-session-1"
+                            }
+                          ],
+                          "sourceStepIds": [
+                            "second"
+                          ],
+                          "stepId": "third",
+                          "workflowExecutionId": "session-reuse-session-1"
+                        },
+                        "text": "resume=conv-after-none start=no"
+                      },
+                      "text": "resume=conv-after-none start=no",
+                      "workflowDescription": "Three Claude Code steps that continue one another's conversation.",
+                      "workflowId": "session-reuse"
+                    },
+                    "promptText": "START\n\nASK",
+                    "resumedPromptText": "ASK",
+                    "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[\"comm-000002\"],\"latest\":{\"communicationId\":\"comm-000002\",\"createdOrder\":2,\"deliveryKind\":\"direct\",\"fromStepId\":\"second\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaSameAs\":\"/_rielaInput/messages/0/payload\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"second-attempt-1-exec-2\",\"toStepId\":\"third\",\"workflowExecutionId\":\"session-reuse-session-1\"},\"messages\":[{\"communicationId\":\"comm-000002\",\"createdOrder\":2,\"deliveryKind\":\"direct\",\"fromStepId\":\"second\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaElidedKeys\":[\"text\"]},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"second-attempt-1-exec-2\",\"toStepId\":\"third\",\"workflowExecutionId\":\"session-reuse-session-1\"}],\"sourceStepIds\":[\"second\"],\"stepId\":\"third\",\"workflowExecutionId\":\"session-reuse-session-1\"},\"text\":\"resume=conv-after-none start=no\"}"
+                  },
+                  "lastBackendEventAt": "2026-12-10T05:24:02Z",
+                  "lastBackendEventType": "stop",
+                  "nodeId": "third",
+                  "recentBackendEvents": [
+                    {
+                      "at": "2026-12-10T05:24:02Z",
+                      "channel": "assistant",
+                      "content": "resume=none start=no",
+                      "eventType": "agent_message_chunk",
+                      "sequence": 1
+                    },
+                    {
+                      "at": "2026-12-10T05:24:02Z",
+                      "channel": "usage",
+                      "eventType": "usage_update",
+                      "sequence": 2
+                    },
+                    {
+                      "at": "2026-12-10T05:24:02Z",
+                      "channel": "lifecycle",
+                      "eventType": "reported_model",
+                      "sequence": 3
+                    },
+                    {
+                      "at": "2026-12-10T05:24:02Z",
+                      "channel": "lifecycle",
+                      "eventType": "stop",
+                      "sequence": 4
+                    }
+                  ],
+                  "status": "completed",
+                  "stepId": "third",
+                  "streamedResponseText": "resume=none start=no",
+                  "updatedAt": "2026-12-10T05:24:02Z",
+                  "usage": {
+                    "inputTokens": 1,
+                    "outputTokens": 1,
+                    "providerRaw": {},
+                    "totalTokens": 2
+                  }
+                }
+              ],
+              "instanceConfiguration": {},
+              "instanceIdentity": "default",
+              "instanceKind": "default",
+              "reviewFindings": [],
+              "rootSessionId": "session-reuse-session-1",
+              "sessionId": "session-reuse-session-1",
+              "status": "completed",
+              "updatedAt": "2026-12-10T05:24:02Z",
+              "workflowId": "session-reuse"
+            },
+            "status": "completed",
+            "transitions": 2,
+            "workflowId": "session-reuse"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"currentStepId\":\"third\",\"executionCount\":3,\"executions\":[{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:24:02Z\",\"isRootOutput\":false,\"payload\":{\"text\":\"resume=none start=yes\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"claude-code\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"claude-code-agent\",\"backendEventCount\":4,\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:24:01Z\",\"executionId\":\"first-attempt-1-exec-1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"3c0f1a6b44fe1b039fab09bff3544a9f6f78b2584094a80a0036351f21d3b9e6\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"ccb0db47bb658f8ad8a9538ff193353d27ffe7f6ffb4bac8019f8b34b15784dd\"},\"arguments\":{},\"freshPromptText\":\"START\\n\\nASK\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"first\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"first\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"first\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"}},\"workflowDescription\":\"Three Claude Code steps that continue one another's conversation.\",\"workflowId\":\"session-reuse\"},\"promptText\":\"START\\n\\nASK\",\"resumedPromptText\":\"ASK\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"first\\\",\\\"workflowExecutionId\\\":\\\"${step:0:/session/sessionId}\\\"}}\"},\"lastBackendEventAt\":\"2026-12-10T05:24:02Z\",\"lastBackendEventType\":\"stop\",\"nodeId\":\"first\",\"recentBackendEvents\":[{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"assistant\",\"content\":\"resume=none start=yes\",\"eventType\":\"agent_message_chunk\",\"sequence\":1},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"usage\",\"eventType\":\"usage_update\",\"sequence\":2},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"lifecycle\",\"eventType\":\"reported_model\",\"sequence\":3},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"lifecycle\",\"eventType\":\"stop\",\"sequence\":4}],\"status\":\"completed\",\"stepId\":\"first\",\"streamedResponseText\":\"resume=none start=yes\",\"updatedAt\":\"2026-12-10T05:24:02Z\",\"usage\":{\"inputTokens\":1,\"outputTokens\":1,\"providerRaw\":{},\"totalTokens\":2}},{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:24:02Z\",\"isRootOutput\":false,\"payload\":{\"text\":\"resume=conv-after-none start=no\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"claude-code\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"claude-code-agent\",\"backendEventCount\":4,\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:24:02Z\",\"executionId\":\"second-attempt-1-exec-2\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"de47c24367e22a2b84f8b5060330bf6affd698fd9db3bb331c15cf662ff3bc6e\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"cffa6584e4562950dbf36bf0ec2b34e1e550db54d492279016b1e59204cdf6d8\"},\"arguments\":{},\"freshPromptText\":\"START\\n\\nASK\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[\"comm-000001\"],\"latest\":{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"first\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=none start=yes\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"first-attempt-1-exec-1\",\"toStepId\":\"second\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"messages\":[{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"first\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=none start=yes\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"first-attempt-1-exec-1\",\"toStepId\":\"second\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"}],\"sourceStepIds\":[\"first\"],\"stepId\":\"second\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"second\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[\"comm-000001\"],\"latest\":{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"first\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=none start=yes\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"first-attempt-1-exec-1\",\"toStepId\":\"second\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"messages\":[{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"first\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=none start=yes\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"first-attempt-1-exec-1\",\"toStepId\":\"second\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"}],\"sourceStepIds\":[\"first\"],\"stepId\":\"second\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"text\":\"resume=none start=yes\"},\"text\":\"resume=none start=yes\",\"workflowDescription\":\"Three Claude Code steps that continue one another's conversation.\",\"workflowId\":\"session-reuse\"},\"promptText\":\"START\\n\\nASK\",\"resumedPromptText\":\"ASK\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[\\\"comm-000001\\\"],\\\"latest\\\":{\\\"communicationId\\\":\\\"comm-000001\\\",\\\"createdOrder\\\":1,\\\"deliveryKind\\\":\\\"direct\\\",\\\"fromStepId\\\":\\\"first\\\",\\\"lifecycleStatus\\\":\\\"delivered\\\",\\\"payload\\\":{\\\"$rielaSameAs\\\":\\\"\\/_rielaInput\\/messages\\/0\\/payload\\\"},\\\"routingScope\\\":\\\"workflow\\\",\\\"sourceStepExecutionId\\\":\\\"first-attempt-1-exec-1\\\",\\\"toStepId\\\":\\\"second\\\",\\\"workflowExecutionId\\\":\\\"${step:0:/session/sessionId}\\\"},\\\"messages\\\":[{\\\"communicationId\\\":\\\"comm-000001\\\",\\\"createdOrder\\\":1,\\\"deliveryKind\\\":\\\"direct\\\",\\\"fromStepId\\\":\\\"first\\\",\\\"lifecycleStatus\\\":\\\"delivered\\\",\\\"payload\\\":{\\\"$rielaElidedKeys\\\":[\\\"text\\\"]},\\\"routingScope\\\":\\\"workflow\\\",\\\"sourceStepExecutionId\\\":\\\"first-attempt-1-exec-1\\\",\\\"toStepId\\\":\\\"second\\\",\\\"workflowExecutionId\\\":\\\"${step:0:/session/sessionId}\\\"}],\\\"sourceStepIds\\\":[\\\"first\\\"],\\\"stepId\\\":\\\"second\\\",\\\"workflowExecutionId\\\":\\\"${step:0:/session/sessionId}\\\"},\\\"text\\\":\\\"resume=none start=yes\\\"}\"},\"lastBackendEventAt\":\"2026-12-10T05:24:02Z\",\"lastBackendEventType\":\"stop\",\"nodeId\":\"second\",\"recentBackendEvents\":[{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"assistant\",\"content\":\"resume=conv-after-none start=no\",\"eventType\":\"agent_message_chunk\",\"sequence\":1},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"usage\",\"eventType\":\"usage_update\",\"sequence\":2},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"lifecycle\",\"eventType\":\"reported_model\",\"sequence\":3},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"lifecycle\",\"eventType\":\"stop\",\"sequence\":4}],\"status\":\"completed\",\"stepId\":\"second\",\"streamedResponseText\":\"resume=conv-after-none start=no\",\"updatedAt\":\"2026-12-10T05:24:02Z\",\"usage\":{\"inputTokens\":1,\"outputTokens\":1,\"providerRaw\":{},\"totalTokens\":2}},{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:24:02Z\",\"isRootOutput\":true,\"payload\":{\"text\":\"resume=none start=no\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"claude-code\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"claude-code-agent\",\"backendEventCount\":4,\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:24:02Z\",\"executionId\":\"third-attempt-1-exec-3\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"6d0c22bcc53283408b9f7cb182675ddc845e9a7004a5ae4150ca85cf94e65ff0\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"d45c991a733676ba08573bcadf880f9f5d9afa63e70ddf1beee92861259acac4\"},\"arguments\":{},\"freshPromptText\":\"START\\n\\nASK\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[\"comm-000002\"],\"latest\":{\"communicationId\":\"comm-000002\",\"createdOrder\":2,\"deliveryKind\":\"direct\",\"fromStepId\":\"second\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=conv-after-none start=no\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"second-attempt-1-exec-2\",\"toStepId\":\"third\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"messages\":[{\"communicationId\":\"comm-000002\",\"createdOrder\":2,\"deliveryKind\":\"direct\",\"fromStepId\":\"second\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=conv-after-none start=no\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"second-attempt-1-exec-2\",\"toStepId\":\"third\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"}],\"sourceStepIds\":[\"second\"],\"stepId\":\"third\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"third\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[\"comm-000002\"],\"latest\":{\"communicationId\":\"comm-000002\",\"createdOrder\":2,\"deliveryKind\":\"direct\",\"fromStepId\":\"second\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=conv-after-none start=no\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"second-attempt-1-exec-2\",\"toStepId\":\"third\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"messages\":[{\"communicationId\":\"comm-000002\",\"createdOrder\":2,\"deliveryKind\":\"direct\",\"fromStepId\":\"second\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"text\":\"resume=conv-after-none start=no\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"second-attempt-1-exec-2\",\"toStepId\":\"third\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"}],\"sourceStepIds\":[\"second\"],\"stepId\":\"third\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"text\":\"resume=conv-after-none start=no\"},\"text\":\"resume=conv-after-none start=no\",\"workflowDescription\":\"Three Claude Code steps that continue one another's conversation.\",\"workflowId\":\"session-reuse\"},\"promptText\":\"START\\n\\nASK\",\"resumedPromptText\":\"ASK\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[\\\"comm-000002\\\"],\\\"latest\\\":{\\\"communicationId\\\":\\\"comm-000002\\\",\\\"createdOrder\\\":2,\\\"deliveryKind\\\":\\\"direct\\\",\\\"fromStepId\\\":\\\"second\\\",\\\"lifecycleStatus\\\":\\\"delivered\\\",\\\"payload\\\":{\\\"$rielaSameAs\\\":\\\"\\/_rielaInput\\/messages\\/0\\/payload\\\"},\\\"routingScope\\\":\\\"workflow\\\",\\\"sourceStepExecutionId\\\":\\\"second-attempt-1-exec-2\\\",\\\"toStepId\\\":\\\"third\\\",\\\"workflowExecutionId\\\":\\\"${step:0:/session/sessionId}\\\"},\\\"messages\\\":[{\\\"communicationId\\\":\\\"comm-000002\\\",\\\"createdOrder\\\":2,\\\"deliveryKind\\\":\\\"direct\\\",\\\"fromStepId\\\":\\\"second\\\",\\\"lifecycleStatus\\\":\\\"delivered\\\",\\\"payload\\\":{\\\"$rielaElidedKeys\\\":[\\\"text\\\"]},\\\"routingScope\\\":\\\"workflow\\\",\\\"sourceStepExecutionId\\\":\\\"second-attempt-1-exec-2\\\",\\\"toStepId\\\":\\\"third\\\",\\\"workflowExecutionId\\\":\\\"${step:0:/session/sessionId}\\\"}],\\\"sourceStepIds\\\":[\\\"second\\\"],\\\"stepId\\\":\\\"third\\\",\\\"workflowExecutionId\\\":\\\"${step:0:/session/sessionId}\\\"},\\\"text\\\":\\\"resume=conv-after-none start=no\\\"}\"},\"lastBackendEventAt\":\"2026-12-10T05:24:02Z\",\"lastBackendEventType\":\"stop\",\"nodeId\":\"third\",\"recentBackendEvents\":[{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"assistant\",\"content\":\"resume=none start=no\",\"eventType\":\"agent_message_chunk\",\"sequence\":1},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"usage\",\"eventType\":\"usage_update\",\"sequence\":2},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"lifecycle\",\"eventType\":\"reported_model\",\"sequence\":3},{\"at\":\"2026-12-10T05:24:02Z\",\"channel\":\"lifecycle\",\"eventType\":\"stop\",\"sequence\":4}],\"status\":\"completed\",\"stepId\":\"third\",\"streamedResponseText\":\"resume=none start=no\",\"updatedAt\":\"2026-12-10T05:24:02Z\",\"usage\":{\"inputTokens\":1,\"outputTokens\":1,\"providerRaw\":{},\"totalTokens\":2}}],\"instanceConfiguration\":{},\"instanceIdentity\":\"default\",\"instanceKind\":\"default\",\"lastCompletedStepId\":\"third\",\"loopEvidenceRecorded\":false,\"reviewFindingCount\":0,\"reviewFindings\":[],\"rootSessionId\":\"${step:0:/session/sessionId}\",\"sessionId\":\"${step:0:/session/sessionId}\",\"status\":\"completed\",\"workflowName\":\"session-reuse\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "currentStepId": "third",
+            "executionCount": 3,
+            "executions": [
+              {
+                "acceptedOutput": {
+                  "acceptedAt": "2026-12-10T05:24:02Z",
+                  "isRootOutput": false,
+                  "payload": {
+                    "text": "resume=none start=yes"
+                  },
+                  "when": {
+                    "always": true
+                  }
+                },
+                "adapterOutput": {
+                  "completionPassed": true,
+                  "model": "synthetic",
+                  "provider": "claude-code",
+                  "when": {
+                    "always": true
+                  }
+                },
+                "attempt": 1,
+                "backend": "claude-code-agent",
+                "backendEventCount": 4,
+                "backendWorkingDirectory": "${fixture}",
+                "createdAt": "2026-12-10T05:24:01Z",
+                "executionId": "first-attempt-1-exec-1",
+                "inputSnapshot": {
+                  "_rielaHistoryContract": {
+                    "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                    "payloadDigest": "3c0f1a6b44fe1b039fab09bff3544a9f6f78b2584094a80a0036351f21d3b9e6",
+                    "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                    "workflowDigest": "ccb0db47bb658f8ad8a9538ff193353d27ffe7f6ffb4bac8019f8b34b15784dd"
+                  },
+                  "arguments": {},
+                  "freshPromptText": "START\n\nASK",
+                  "mergedVariables": {
+                    "_rielaInput": {
+                      "communicationIds": [],
+                      "messages": [],
+                      "sourceStepIds": [],
+                      "stepId": "first",
+                      "workflowExecutionId": "${step:0:/session/sessionId}"
+                    },
+                    "availableMemories": {
+                      "node": [],
+                      "workflow": []
+                    },
+                    "memoryCommandHelp": "",
+                    "nodeId": "first",
+                    "nodeKind": "worker",
+                    "runtimeVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "first",
+                        "workflowExecutionId": "${step:0:/session/sessionId}"
+                      }
+                    },
+                    "workflowDescription": "Three Claude Code steps that continue one another's conversation.",
+                    "workflowId": "session-reuse"
+                  },
+                  "promptText": "START\n\nASK",
+                  "resumedPromptText": "ASK",
+                  "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"first\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"}}"
+                },
+                "lastBackendEventAt": "2026-12-10T05:24:02Z",
+                "lastBackendEventType": "stop",
+                "nodeId": "first",
+                "recentBackendEvents": [
+                  {
+                    "at": "2026-12-10T05:24:02Z",
+                    "channel": "assistant",
+                    "content": "resume=none start=yes",
+                    "eventType": "agent_message_chunk",
+                    "sequence": 1
+                  },
+                  {
+                    "at": "2026-12-10T05:24:02Z",
+                    "channel": "usage",
+                    "eventType": "usage_update",
+                    "sequence": 2
+                  },
+                  {
+                    "at": "2026-12-10T05:24:02Z",
+                    "channel": "lifecycle",
+                    "eventType": "reported_model",
+                    "sequence": 3
+                  },
+                  {
+                    "at": "2026-12-10T05:24:02Z",
+                    "channel": "lifecycle",
+                    "eventType": "stop",
+                    "sequence": 4
+                  }
+                ],
+                "status": "completed",
+                "stepId": "first",
+                "streamedResponseText": "resume=none start=yes",
+                "updatedAt": "2026-12-10T05:24:02Z",
+                "usage": {
+                  "inputTokens": 1,
+                  "outputTokens": 1,
+                  "providerRaw": {},
+                  "totalTokens": 2
+                }
+              },
+              {
+                "acceptedOutput": {
+                  "acceptedAt": "2026-12-10T05:24:02Z",
+                  "isRootOutput": false,
+                  "payload": {
+                    "text": "resume=conv-after-none start=no"
+                  },
+                  "when": {
+                    "always": true
+                  }
+                },
+                "adapterOutput": {
+                  "completionPassed": true,
+                  "model": "synthetic",
+                  "provider": "claude-code",
+                  "when": {
+                    "always": true
+                  }
+                },
+                "attempt": 1,
+                "backend": "claude-code-agent",
+                "backendEventCount": 4,
+                "backendWorkingDirectory": "${fixture}",
+                "createdAt": "2026-12-10T05:24:02Z",
+                "executionId": "second-attempt-1-exec-2",
+                "inputSnapshot": {
+                  "_rielaHistoryContract": {
+                    "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                    "payloadDigest": "de47c24367e22a2b84f8b5060330bf6affd698fd9db3bb331c15cf662ff3bc6e",
+                    "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                    "workflowDigest": "cffa6584e4562950dbf36bf0ec2b34e1e550db54d492279016b1e59204cdf6d8"
+                  },
+                  "arguments": {},
+                  "freshPromptText": "START\n\nASK",
+                  "mergedVariables": {
+                    "_rielaInput": {
+                      "communicationIds": [
+                        "comm-000001"
+                      ],
+                      "latest": {
+                        "communicationId": "comm-000001",
+                        "createdOrder": 1,
+                        "deliveryKind": "direct",
+                        "fromStepId": "first",
+                        "lifecycleStatus": "delivered",
+                        "payload": {
+                          "text": "resume=none start=yes"
+                        },
+                        "routingScope": "workflow",
+                        "sourceStepExecutionId": "first-attempt-1-exec-1",
+                        "toStepId": "second",
+                        "workflowExecutionId": "${step:0:/session/sessionId}"
+                      },
+                      "messages": [
+                        {
+                          "communicationId": "comm-000001",
+                          "createdOrder": 1,
+                          "deliveryKind": "direct",
+                          "fromStepId": "first",
+                          "lifecycleStatus": "delivered",
+                          "payload": {
+                            "text": "resume=none start=yes"
+                          },
+                          "routingScope": "workflow",
+                          "sourceStepExecutionId": "first-attempt-1-exec-1",
+                          "toStepId": "second",
+                          "workflowExecutionId": "${step:0:/session/sessionId}"
+                        }
+                      ],
+                      "sourceStepIds": [
+                        "first"
+                      ],
+                      "stepId": "second",
+                      "workflowExecutionId": "${step:0:/session/sessionId}"
+                    },
+                    "availableMemories": {
+                      "node": [],
+                      "workflow": []
+                    },
+                    "memoryCommandHelp": "",
+                    "nodeId": "second",
+                    "nodeKind": "worker",
+                    "runtimeVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [
+                          "comm-000001"
+                        ],
+                        "latest": {
+                          "communicationId": "comm-000001",
+                          "createdOrder": 1,
+                          "deliveryKind": "direct",
+                          "fromStepId": "first",
+                          "lifecycleStatus": "delivered",
+                          "payload": {
+                            "text": "resume=none start=yes"
+                          },
+                          "routingScope": "workflow",
+                          "sourceStepExecutionId": "first-attempt-1-exec-1",
+                          "toStepId": "second",
+                          "workflowExecutionId": "${step:0:/session/sessionId}"
+                        },
+                        "messages": [
+                          {
+                            "communicationId": "comm-000001",
+                            "createdOrder": 1,
+                            "deliveryKind": "direct",
+                            "fromStepId": "first",
+                            "lifecycleStatus": "delivered",
+                            "payload": {
+                              "text": "resume=none start=yes"
+                            },
+                            "routingScope": "workflow",
+                            "sourceStepExecutionId": "first-attempt-1-exec-1",
+                            "toStepId": "second",
+                            "workflowExecutionId": "${step:0:/session/sessionId}"
+                          }
+                        ],
+                        "sourceStepIds": [
+                          "first"
+                        ],
+                        "stepId": "second",
+                        "workflowExecutionId": "${step:0:/session/sessionId}"
+                      },
+                      "text": "resume=none start=yes"
+                    },
+                    "text": "resume=none start=yes",
+                    "workflowDescription": "Three Claude Code steps that continue one another's conversation.",
+                    "workflowId": "session-reuse"
+                  },
+                  "promptText": "START\n\nASK",
+                  "resumedPromptText": "ASK",
+                  "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[\"comm-000001\"],\"latest\":{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"first\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaSameAs\":\"/_rielaInput/messages/0/payload\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"first-attempt-1-exec-1\",\"toStepId\":\"second\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"messages\":[{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"first\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaElidedKeys\":[\"text\"]},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"first-attempt-1-exec-1\",\"toStepId\":\"second\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"}],\"sourceStepIds\":[\"first\"],\"stepId\":\"second\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"text\":\"resume=none start=yes\"}"
+                },
+                "lastBackendEventAt": "2026-12-10T05:24:02Z",
+                "lastBackendEventType": "stop",
+                "nodeId": "second",
+                "recentBackendEvents": [
+                  {
+                    "at": "2026-12-10T05:24:02Z",
+                    "channel": "assistant",
+                    "content": "resume=conv-after-none start=no",
+                    "eventType": "agent_message_chunk",
+                    "sequence": 1
+                  },
+                  {
+                    "at": "2026-12-10T05:24:02Z",
+                    "channel": "usage",
+                    "eventType": "usage_update",
+                    "sequence": 2
+                  },
+                  {
+                    "at": "2026-12-10T05:24:02Z",
+                    "channel": "lifecycle",
+                    "eventType": "reported_model",
+                    "sequence": 3
+                  },
+                  {
+                    "at": "2026-12-10T05:24:02Z",
+                    "channel": "lifecycle",
+                    "eventType": "stop",
+                    "sequence": 4
+                  }
+                ],
+                "status": "completed",
+                "stepId": "second",
+                "streamedResponseText": "resume=conv-after-none start=no",
+                "updatedAt": "2026-12-10T05:24:02Z",
+                "usage": {
+                  "inputTokens": 1,
+                  "outputTokens": 1,
+                  "providerRaw": {},
+                  "totalTokens": 2
+                }
+              },
+              {
+                "acceptedOutput": {
+                  "acceptedAt": "2026-12-10T05:24:02Z",
+                  "isRootOutput": true,
+                  "payload": {
+                    "text": "resume=none start=no"
+                  },
+                  "when": {
+                    "always": true
+                  }
+                },
+                "adapterOutput": {
+                  "completionPassed": true,
+                  "model": "synthetic",
+                  "provider": "claude-code",
+                  "when": {
+                    "always": true
+                  }
+                },
+                "attempt": 1,
+                "backend": "claude-code-agent",
+                "backendEventCount": 4,
+                "backendWorkingDirectory": "${fixture}",
+                "createdAt": "2026-12-10T05:24:02Z",
+                "executionId": "third-attempt-1-exec-3",
+                "inputSnapshot": {
+                  "_rielaHistoryContract": {
+                    "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                    "payloadDigest": "6d0c22bcc53283408b9f7cb182675ddc845e9a7004a5ae4150ca85cf94e65ff0",
+                    "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                    "workflowDigest": "d45c991a733676ba08573bcadf880f9f5d9afa63e70ddf1beee92861259acac4"
+                  },
+                  "arguments": {},
+                  "freshPromptText": "START\n\nASK",
+                  "mergedVariables": {
+                    "_rielaInput": {
+                      "communicationIds": [
+                        "comm-000002"
+                      ],
+                      "latest": {
+                        "communicationId": "comm-000002",
+                        "createdOrder": 2,
+                        "deliveryKind": "direct",
+                        "fromStepId": "second",
+                        "lifecycleStatus": "delivered",
+                        "payload": {
+                          "text": "resume=conv-after-none start=no"
+                        },
+                        "routingScope": "workflow",
+                        "sourceStepExecutionId": "second-attempt-1-exec-2",
+                        "toStepId": "third",
+                        "workflowExecutionId": "${step:0:/session/sessionId}"
+                      },
+                      "messages": [
+                        {
+                          "communicationId": "comm-000002",
+                          "createdOrder": 2,
+                          "deliveryKind": "direct",
+                          "fromStepId": "second",
+                          "lifecycleStatus": "delivered",
+                          "payload": {
+                            "text": "resume=conv-after-none start=no"
+                          },
+                          "routingScope": "workflow",
+                          "sourceStepExecutionId": "second-attempt-1-exec-2",
+                          "toStepId": "third",
+                          "workflowExecutionId": "${step:0:/session/sessionId}"
+                        }
+                      ],
+                      "sourceStepIds": [
+                        "second"
+                      ],
+                      "stepId": "third",
+                      "workflowExecutionId": "${step:0:/session/sessionId}"
+                    },
+                    "availableMemories": {
+                      "node": [],
+                      "workflow": []
+                    },
+                    "memoryCommandHelp": "",
+                    "nodeId": "third",
+                    "nodeKind": "worker",
+                    "runtimeVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [
+                          "comm-000002"
+                        ],
+                        "latest": {
+                          "communicationId": "comm-000002",
+                          "createdOrder": 2,
+                          "deliveryKind": "direct",
+                          "fromStepId": "second",
+                          "lifecycleStatus": "delivered",
+                          "payload": {
+                            "text": "resume=conv-after-none start=no"
+                          },
+                          "routingScope": "workflow",
+                          "sourceStepExecutionId": "second-attempt-1-exec-2",
+                          "toStepId": "third",
+                          "workflowExecutionId": "${step:0:/session/sessionId}"
+                        },
+                        "messages": [
+                          {
+                            "communicationId": "comm-000002",
+                            "createdOrder": 2,
+                            "deliveryKind": "direct",
+                            "fromStepId": "second",
+                            "lifecycleStatus": "delivered",
+                            "payload": {
+                              "text": "resume=conv-after-none start=no"
+                            },
+                            "routingScope": "workflow",
+                            "sourceStepExecutionId": "second-attempt-1-exec-2",
+                            "toStepId": "third",
+                            "workflowExecutionId": "${step:0:/session/sessionId}"
+                          }
+                        ],
+                        "sourceStepIds": [
+                          "second"
+                        ],
+                        "stepId": "third",
+                        "workflowExecutionId": "${step:0:/session/sessionId}"
+                      },
+                      "text": "resume=conv-after-none start=no"
+                    },
+                    "text": "resume=conv-after-none start=no",
+                    "workflowDescription": "Three Claude Code steps that continue one another's conversation.",
+                    "workflowId": "session-reuse"
+                  },
+                  "promptText": "START\n\nASK",
+                  "resumedPromptText": "ASK",
+                  "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[\"comm-000002\"],\"latest\":{\"communicationId\":\"comm-000002\",\"createdOrder\":2,\"deliveryKind\":\"direct\",\"fromStepId\":\"second\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaSameAs\":\"/_rielaInput/messages/0/payload\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"second-attempt-1-exec-2\",\"toStepId\":\"third\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"messages\":[{\"communicationId\":\"comm-000002\",\"createdOrder\":2,\"deliveryKind\":\"direct\",\"fromStepId\":\"second\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaElidedKeys\":[\"text\"]},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"second-attempt-1-exec-2\",\"toStepId\":\"third\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"}],\"sourceStepIds\":[\"second\"],\"stepId\":\"third\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"text\":\"resume=conv-after-none start=no\"}"
+                },
+                "lastBackendEventAt": "2026-12-10T05:24:02Z",
+                "lastBackendEventType": "stop",
+                "nodeId": "third",
+                "recentBackendEvents": [
+                  {
+                    "at": "2026-12-10T05:24:02Z",
+                    "channel": "assistant",
+                    "content": "resume=none start=no",
+                    "eventType": "agent_message_chunk",
+                    "sequence": 1
+                  },
+                  {
+                    "at": "2026-12-10T05:24:02Z",
+                    "channel": "usage",
+                    "eventType": "usage_update",
+                    "sequence": 2
+                  },
+                  {
+                    "at": "2026-12-10T05:24:02Z",
+                    "channel": "lifecycle",
+                    "eventType": "reported_model",
+                    "sequence": 3
+                  },
+                  {
+                    "at": "2026-12-10T05:24:02Z",
+                    "channel": "lifecycle",
+                    "eventType": "stop",
+                    "sequence": 4
+                  }
+                ],
+                "status": "completed",
+                "stepId": "third",
+                "streamedResponseText": "resume=none start=no",
+                "updatedAt": "2026-12-10T05:24:02Z",
+                "usage": {
+                  "inputTokens": 1,
+                  "outputTokens": 1,
+                  "providerRaw": {},
+                  "totalTokens": 2
+                }
+              }
+            ],
+            "instanceConfiguration": {},
+            "instanceIdentity": "default",
+            "instanceKind": "default",
+            "lastCompletedStepId": "third",
+            "loopEvidenceRecorded": false,
+            "reviewFindingCount": 0,
+            "reviewFindings": [],
+            "rootSessionId": "${step:0:/session/sessionId}",
+            "sessionId": "${step:0:/session/sessionId}",
+            "status": "completed",
+            "workflowName": "session-reuse"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

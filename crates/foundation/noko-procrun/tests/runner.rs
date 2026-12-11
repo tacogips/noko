@@ -40,6 +40,24 @@ async fn stdin_output_caps_and_invalid_utf8() {
 }
 
 #[tokio::test]
+async fn streams_more_than_eight_mib_to_child() {
+    use tokio::io::AsyncReadExt;
+    let size = 9 * 1024 * 1024;
+    let mut spec = CommandSpec::new("/usr/bin/wc");
+    spec.args.push("-c".into());
+    spec.stdin_stream = Some(Box::new(tokio::io::repeat(b'x').take(size)));
+    let result = SystemProcessRunner
+        .run(spec, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap().trim(),
+        size.to_string()
+    );
+}
+
+#[tokio::test]
 async fn cancellation_deadline_and_limit() {
     let cancel = CancellationToken::new();
     cancel.cancel();
@@ -177,4 +195,53 @@ async fn normal_exit_sweeps_pipe_holding_grandchild() {
         rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap()),
         Err(rustix::io::Errno::SRCH)
     );
+}
+
+#[tokio::test]
+async fn extra_file_closes_in_parent_while_child_runs() {
+    use std::os::unix::net::UnixStream;
+    use tokio::io::AsyncReadExt;
+    let (reader, writer) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let mut reader = tokio::net::UnixStream::from_std(reader).unwrap();
+    let mut spec = CommandSpec::new("/bin/sh");
+    spec.args = vec!["-c".into(), "exec 3>&-; sleep 2".into()];
+    spec.extra_files.push(writer.into());
+    let task = tokio::spawn(async move {
+        SystemProcessRunner
+            .run(spec, CancellationToken::new())
+            .await
+    });
+    let mut byte = [0];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), reader.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn newline_free_callback_is_bounded() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let largest = Arc::new(AtomicUsize::new(0));
+    let observed = largest.clone();
+    let mut spec = CommandSpec::new("/bin/cat");
+    spec.stdin = Some(vec![b'x'; 256 * 1024]);
+    spec.stdout_limit = Some(1024);
+    spec.output_limit = None;
+    spec.on_line = Some(Arc::new(move |_, bytes| {
+        observed.fetch_max(bytes.len(), Ordering::Relaxed);
+    }));
+    let result = SystemProcessRunner
+        .run(spec, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(result.truncated);
+    assert!(largest.load(Ordering::Relaxed) <= 1024);
 }

@@ -1,4 +1,6 @@
 use super::*;
+mod riela_defaults;
+mod riela_resume;
 use noko_clock::FakeClock;
 use noko_session::MemStore;
 use noko_workflow::{
@@ -381,12 +383,20 @@ impl StepExecutionDriver for FailureDriver {
         panic!("failed output must not be published")
     }
 }
+struct FailureCounter(AtomicUsize);
+impl RunEndObserver for FailureCounter {
+    fn on_end(&self, event: &RunEvent) {
+        assert_eq!(*event, RunEvent::SessionFailed);
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 #[tokio::test]
 async fn timeout_and_stall_failure_kinds_are_durable() {
     for kind in [FailureKind::NodeTimeout, FailureKind::Stalled] {
         let store = MemStore::new();
         let driver = FailureDriver(kind.clone());
-        let observer = Arc::new(EndCounter(AtomicUsize::new(0)));
+        let observer = Arc::new(FailureCounter(AtomicUsize::new(0)));
         let observers: Vec<Arc<dyn RunEndObserver>> = vec![observer.clone()];
         let runtime = SequentialRun {
             store: &store,
@@ -555,7 +565,7 @@ fn authored_default_and_step_timeouts_work_without_override() {
         (json!({"id":"s", "nodeId":"n", "timeoutMs": 15}), 15),
     ] {
         let wf = WorkflowDefinition::materialize(serde_json::from_value(json!({
-            "id":"demo", "defaults":{"timeoutMs":45}, "nodes":[{"id":"n", "kind":"agent"}], "steps":[step]
+            "id":"demo", "defaults":{"nodeTimeoutMs":45, "maxLoopIterations":3}, "nodes":[{"id":"n", "kind":"agent"}], "steps":[step]
         })).unwrap()).unwrap();
         let mut req = request(&payloads, false, None);
         req.definition = wf;

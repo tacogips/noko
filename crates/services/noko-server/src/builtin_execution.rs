@@ -31,29 +31,41 @@ use std::{
 
 mod chat_reply;
 mod compose;
+mod decision_host;
+pub use compose::{HostRoutineAuthority, host_routine_activator};
 mod git_commit;
 mod home_assistant;
 pub(crate) mod inline_catalog;
+mod local_git;
+mod local_host;
 mod media;
 mod media_projection;
 mod native_host;
+pub mod openrouter_decisions_binding;
 mod persona;
 mod persona_router;
 pub mod sdk_worker;
 mod serving;
 mod speech;
 mod speech_binding;
+pub mod typesafe_binding;
 pub use chat_reply::{ChatReplyAuthority, OutboundConnector, OutboundMessage, OutboundResult};
 pub use git_commit::GitCommitGrant;
 pub use home_assistant::HomeAssistantGrant;
-pub use inline_catalog::{InlineCatalogFactory, InlineDispatchPorts, official_web_collect_action};
+pub use inline_catalog::{
+    InlineCatalogFactory, InlineDispatchPorts, InstanceCatalogFactory, TrustedInstanceProvider,
+    official_web_collect_action,
+};
+pub use local_git::{LocalGitError, LocalGitGrant, LocalGitRequest};
+pub use local_host::*;
 pub use media::{
     AppleTtsConfig, CommandTtsConfig, MediaArtifactReference, MediaGrant, MediaProviderGrant,
-    MediaToolGrant,
+    MediaToolGrant, MediaToolsConfig,
 };
+pub use media_projection::MediaArtifactProjector;
 #[cfg(target_os = "linux")]
 pub use native_host::LinuxNodeBroker;
-pub use native_host::ServerNativeHost;
+pub use native_host::{NativeNodeKey, ServerNativeHost};
 pub use persona::PersonaMemoryAuthority;
 pub use persona_router::PersonaRouterAuthority;
 pub use serving::{CatalogServeError, serve_catalog, serve_catalog_with_work};
@@ -116,11 +128,126 @@ fn invalid() -> ExecutionRejection {
         message: "Trusted built-in configuration unavailable".into(),
     }
 }
+fn media_input_node(
+    definition: &noko_workflow::model::WorkflowDefinition,
+    node_id: &noko_workflow::model::NodeId,
+) -> bool {
+    let authored = definition.authored();
+    let Some(node) = authored
+        .nodes
+        .iter()
+        .chain(&authored.node_registry)
+        .find(|node| &node.id == node_id)
+    else {
+        return false;
+    };
+    let plugin = match &node.kind {
+        noko_workflow::model::NodeKind::Plugin(plugin) => Some(plugin),
+        noko_workflow::model::NodeKind::Registry(registry) => registry.plugin.as_ref(),
+        _ => None,
+    };
+    definition
+        .steps()
+        .iter()
+        .any(|step| &step.node_id == node_id)
+        && plugin.is_some_and(|plugin| {
+            matches!(
+                plugin.plugin_id.as_str(),
+                "noko/audio-segments" | "noko/video-frames"
+            )
+        })
+}
+
+#[cfg(test)]
+mod artifact_node_tests {
+    use super::*;
+    #[test]
+    fn attachment_recipient_must_be_a_bound_media_node() {
+        let authored = serde_json::from_value(serde_json::json!({
+            "id":"fixture", "nodes":[
+                {"id":"video","kind":"plugin","pluginId":"noko/video-frames","version":"1"},
+                {"id":"other","kind":"plugin","pluginId":"noko/json-compose","version":"1"},
+                {"id":"unused","kind":"plugin","pluginId":"noko/video-frames","version":"1"}
+            ], "steps":[{"id":"run","nodeId":"video"},{"id":"other-step","nodeId":"other"}]
+        }))
+        .unwrap();
+        let definition = noko_workflow::model::WorkflowDefinition::materialize(authored).unwrap();
+        assert!(media_input_node(
+            &definition,
+            &noko_workflow::model::NodeId::new("video").unwrap()
+        ));
+        for id in ["other", "unused", "missing"] {
+            assert!(!media_input_node(
+                &definition,
+                &noko_workflow::model::NodeId::new(id).unwrap()
+            ));
+        }
+    }
+}
+
 impl<F, B> BuiltinDispatchHost for ServerBuiltinHost<F, B>
 where
     F: GuardedFetch + Clone + Send + Sync + 'static,
     B: BrowserBridge + Clone + Send + Sync + 'static,
 {
+    fn artifact_binding(
+        &self,
+        workflow: &noko_graphql::execution::TrustedWorkflow,
+    ) -> Result<Option<serde_json::Value>, ExecutionRejection> {
+        use noko_session::AttachmentProjector;
+        let id = &workflow.definition.authored().id;
+        let mut matches = self.ports.grants.iter().filter(|((_, key), _)| key == id);
+        let Some(((origin, _), grants)) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err(invalid());
+        }
+        let Some(grant) = &grants.media else {
+            return Ok(None);
+        };
+        if grant.artifacts.is_empty() {
+            return Ok(None);
+        }
+        if self
+            .catalog_origins
+            .as_ref()
+            .and_then(|origins| origins.get(id))
+            != Some(origin)
+            || !grant.valid()
+        {
+            return Err(invalid());
+        }
+        for (node_id, references) in &grant.artifacts {
+            if references.is_empty() || !media_input_node(&workflow.definition, node_id) {
+                return Err(invalid());
+            }
+        }
+        let references = grant
+            .artifacts
+            .values()
+            .flatten()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| invalid())?;
+        let projector = media_projection::MediaArtifactProjector {
+            root: grant.output_root.clone(),
+            max_input_bytes: grant.max_input_bytes,
+            pinned_root: Arc::new(
+                noko_fsafe::Root::open(&grant.output_root, true, None).map_err(|_| invalid())?,
+            ),
+            references: references.clone(),
+        };
+        for reference in references {
+            projector
+                .project(&noko_session::Attachment { value: reference })
+                .map_err(|_| invalid())?;
+        }
+        serde_json::to_value(&grant.artifacts)
+            .map(Some)
+            .map_err(|_| invalid())
+    }
+
     fn bind_speech_attachments(
         &self,
         workflow: &ValidatedWorkflow,
@@ -256,14 +383,14 @@ where
     fn bind_for_owner(
         &self,
         workflow: &ValidatedWorkflow,
-        owner: &str,
+        owner: &noko_adapter::workflow_plugin::AuthenticatedOwner,
     ) -> Result<OwnedWorkflowPluginAdapter, ExecutionRejection> {
         self.bind_persona(workflow, Some(owner))
     }
     fn bind_for_inbound(
         &self,
         workflow: &ValidatedWorkflow,
-        owner: &str,
+        owner: &noko_adapter::workflow_plugin::AuthenticatedOwner,
         event: &noko_graphql::execution::TrustedInboundEvent,
         session: &noko_session::SessionId,
     ) -> Result<OwnedWorkflowPluginAdapter, ExecutionRejection> {
@@ -278,22 +405,24 @@ where
         if matches.next().is_some() {
             return Err(invalid());
         }
-        adapter.builtins = persona_router::bind(
-            grants.persona_router.as_ref(),
-            event,
-            owner,
-            origin,
-            self.catalog_origins
-                .as_ref()
-                .and_then(|origins| origins.get(id)),
-            id,
-            adapter.builtins,
-        )?;
+        if grants.persona_memory.is_some() || grants.persona_router.is_some() {
+            adapter.builtins = persona_router::bind(
+                grants.persona_router.as_ref(),
+                event,
+                owner.as_str(),
+                origin,
+                self.catalog_origins
+                    .as_ref()
+                    .and_then(|origins| origins.get(id)),
+                id,
+                adapter.builtins,
+            )?;
+        }
         if let Some(grant) = grants.chat_reply.as_ref() {
             adapter.builtins = chat_reply::bind(
                 grant,
                 event,
-                owner,
+                owner.as_str(),
                 origin,
                 id,
                 adapter.builtins,
@@ -343,6 +472,20 @@ where
     F: GuardedFetch + Clone + Send + Sync + 'static,
     B: BrowserBridge + Clone + Send + Sync + 'static,
 {
+    catalog_execution_factory_with_instances(factory, native, ports, None)
+}
+
+/// Bind optional host-owned instance resolution to catalog-backed execution.
+pub fn catalog_execution_factory_with_instances<F, B>(
+    factory: Arc<InlineCatalogFactory>,
+    native: Arc<dyn NativeHost>,
+    ports: BuiltinPorts<F, B>,
+    instances: Option<Arc<dyn TrustedInstanceProvider>>,
+) -> Result<Arc<dyn ExecutionFactory>, ExecutionRejection>
+where
+    F: GuardedFetch + Clone + Send + Sync + 'static,
+    B: BrowserBridge + Clone + Send + Sync + 'static,
+{
     for (origin, id) in factory.selectors.values() {
         if factory
             .selectors
@@ -356,8 +499,15 @@ where
             return Err(invalid());
         }
     }
+    let base: Arc<dyn ExecutionFactory> = match instances {
+        Some(instances) => Arc::new(InstanceCatalogFactory {
+            base: factory.clone(),
+            instances,
+        }),
+        None => factory.clone(),
+    };
     let policy = Arc::new(inline_catalog::CatalogPluginPolicy {
-        base: factory.clone(),
+        base,
         stores: ports.stores.clone(),
         admission: ports.admission.clone(),
     });
@@ -379,6 +529,41 @@ where
             .collect(),
     );
     Ok(composed_factory(policy, native, Arc::new(host)))
+}
+
+/// Controls for catalog-backed execution.
+#[derive(Default)]
+pub struct ProviderControls {
+    pub local_routes: bool,
+    pub locks: Option<Arc<noko_graphql::execution::SessionExecutionLockRegistry>>,
+    pub direct_driver: Option<DirectDriverRegistration>,
+}
+
+/// Construct a catalog execution provider with optional host controls.
+pub fn catalog_provider<F, B>(
+    factory: Arc<InlineCatalogFactory>,
+    native: Arc<dyn NativeHost>,
+    ports: BuiltinPorts<F, B>,
+    controls: ProviderControls,
+) -> Result<(Arc<SqliteExecutionProvider>, Arc<dyn ExecutionFactory>), ExecutionRejection>
+where
+    F: GuardedFetch + Clone + Send + Sync + 'static,
+    B: BrowserBridge + Clone + Send + Sync + 'static,
+{
+    let store = ports.store.clone();
+    let clock = ports.clock.clone();
+    let composed = catalog_execution_factory(factory, native, ports)?;
+    let mut provider = SqliteExecutionProvider::new(store, composed.clone(), clock);
+    if controls.local_routes {
+        provider = provider.with_local_routes();
+    }
+    if let Some(locks) = controls.locks {
+        provider = provider.with_execution_locks(locks);
+    }
+    if let Some(driver) = controls.direct_driver {
+        provider = provider.with_direct_driver(driver);
+    }
+    Ok((Arc::new(provider), composed))
 }
 
 /// Install the composed execution provider into the selected server profile.
@@ -427,7 +612,14 @@ impl crate::HttpApplication {
         F: GuardedFetch + Clone + Send + Sync + 'static,
         B: BrowserBridge + Clone + Send + Sync + 'static,
     {
-        Self::inline_builtin_execution(ports, Some(registration)).map(|(app, _, _)| app)
+        Self::inline_builtin_execution(
+            ports,
+            ProviderControls {
+                direct_driver: Some(registration),
+                ..ProviderControls::default()
+            },
+        )
+        .map(|(app, _, _)| app)
     }
 
     /// Construct the HTTP application with trusted, inline catalog execution.
@@ -440,26 +632,19 @@ impl crate::HttpApplication {
         F: GuardedFetch + Clone + Send + Sync + 'static,
         B: BrowserBridge + Clone + Send + Sync + 'static,
     {
-        Self::inline_builtin_execution(ports, None).map(|(app, _, _)| app)
+        Self::inline_builtin_execution(ports, ProviderControls::default()).map(|(app, _, _)| app)
     }
 
     fn inline_builtin_execution<F, B>(
         ports: InlineServerPorts<F, B>,
-        registration: Option<DirectDriverRegistration>,
+        controls: ProviderControls,
     ) -> Result<CatalogExecutionParts, ExecutionRejection>
     where
         F: GuardedFetch + Clone + Send + Sync + 'static,
         B: BrowserBridge + Clone + Send + Sync + 'static,
     {
-        let store = ports.builtins.store.clone();
-        let clock = ports.builtins.clock.clone();
-        let factory = catalog_execution_factory(ports.factory, ports.native, ports.builtins)?;
-        let execution = SqliteExecutionProvider::new(store, factory.clone(), clock);
-        let execution = match registration {
-            Some(registration) => execution.with_direct_driver(registration),
-            None => execution,
-        };
-        let execution = Arc::new(execution);
+        let (execution, factory) =
+            catalog_provider(ports.factory, ports.native, ports.builtins, controls)?;
         let mut providers = ports.providers;
         providers.execution = execution.clone();
         let schema = noko_graphql::GraphqlSchema::with_full_providers(
@@ -478,14 +663,14 @@ impl crate::HttpApplication {
 }
 
 /// Trusted native inputs for the production catalog-backed listener.
-/// Node IDs are host-wide authority keys and must not be reused for different policies.
+/// Each binding is scoped to its authored workflow and node.
 pub struct NativeServerConfig {
-    pub nodes: BTreeMap<noko_workflow::model::NodeId, noko_adapter::NativeHostConfig>,
+    pub nodes: BTreeMap<NativeNodeKey, noko_adapter::NativeHostConfig>,
     pub inventory: noko_sandbox::ContainerInventory,
     pub environment: noko_sandbox::EnvMap,
     /// Exact per-node broker authority; each execution requires a fresh provision.
     #[cfg(target_os = "linux")]
-    pub linux_brokers: BTreeMap<noko_workflow::model::NodeId, Arc<LinuxNodeBroker>>,
+    pub linux_brokers: BTreeMap<NativeNodeKey, Arc<LinuxNodeBroker>>,
 }
 
 /// Production listener composition: all authority is supplied by the host.
@@ -521,7 +706,20 @@ impl crate::HttpApplication {
         F: GuardedFetch + Clone + Send + Sync + 'static,
         B: BrowserBridge + Clone + Send + Sync + 'static,
     {
-        Self::catalog_execution_parts(ports).map(|(app, execution, _)| (app, execution))
+        Self::with_catalog_execution_controls(ports, ProviderControls::default())
+    }
+
+    /// Compose catalog execution with host-provided controls.
+    pub fn with_catalog_execution_controls<F, B>(
+        ports: CatalogServerPorts<F, B>,
+        controls: ProviderControls,
+    ) -> Result<(Self, Arc<SqliteExecutionProvider>), ExecutionRejection>
+    where
+        F: GuardedFetch + Clone + Send + Sync + 'static,
+        B: BrowserBridge + Clone + Send + Sync + 'static,
+    {
+        Self::catalog_execution_parts_with_controls(ports, controls)
+            .map(|(app, execution, _)| (app, execution))
     }
 
     fn catalog_execution_parts<F, B>(
@@ -531,13 +729,24 @@ impl crate::HttpApplication {
         F: GuardedFetch + Clone + Send + Sync + 'static,
         B: BrowserBridge + Clone + Send + Sync + 'static,
     {
-        let native = ServerNativeHost::from_host_config(
+        Self::catalog_execution_parts_with_controls(ports, ProviderControls::default())
+    }
+
+    fn catalog_execution_parts_with_controls<F, B>(
+        ports: CatalogServerPorts<F, B>,
+        controls: ProviderControls,
+    ) -> Result<CatalogExecutionParts, ExecutionRejection>
+    where
+        F: GuardedFetch + Clone + Send + Sync + 'static,
+        B: BrowserBridge + Clone + Send + Sync + 'static,
+    {
+        let native = ServerNativeHost::from_qualified_host_config(
             ports.native.nodes,
             ports.native.inventory,
             ports.native.environment,
         );
         #[cfg(target_os = "linux")]
-        let native = native.with_linux_brokers(ports.native.linux_brokers)?;
+        let native = native.with_qualified_linux_brokers(ports.native.linux_brokers)?;
         let native = Arc::new(native);
         Self::inline_builtin_execution(
             InlineServerPorts {
@@ -551,7 +760,7 @@ impl crate::HttpApplication {
                 principals: ports.principals,
                 identity: ports.identity,
             },
-            None,
+            controls,
         )
     }
 }

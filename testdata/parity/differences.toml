@@ -1,0 +1,708 @@
+[[difference]]
+id = "DIFF-0001"
+case_ids = ["feat-difference-0001"]
+class = "d25-superseded"
+decision_ref = "design-docs/specs/decisions.md#D25"
+origin = "design-verification-cutover"
+reason = "ask retired by D25; see Retired by D25 rows in crates/core/noko-surface/src/catalog_rows.rs."
+test = "feat-difference-0001"
+[difference.expected_noko]
+exit = 2
+error_class = "superseded"
+stdout_contract = "No success output; stderr: ask is retired. Use supported workflow commands."
+
+[[difference]]
+id = "DIFF-0002"
+case_ids = ["feat-difference-0002"]
+class = "d25-superseded"
+decision_ref = "design-docs/specs/decisions.md#D25"
+origin = "design-verification-cutover"
+reason = "remote retired by D25; see Retired by D25 rows in crates/core/noko-surface/src/catalog_rows.rs."
+test = "feat-difference-0002"
+[difference.expected_noko]
+exit = 2
+error_class = "superseded"
+stdout_contract = "No success output; stderr: remote is retired. Use local execution."
+
+[[difference]]
+id = "DIFF-0003"
+case_ids = ["feat-difference-0003"]
+class = "d25-superseded"
+decision_ref = "design-docs/specs/decisions.md#D25"
+origin = "design-verification-cutover"
+reason = "flat bot CRUD retired by D25; see Retired by D25 rows in crates/core/noko-surface/src/catalog_rows.rs."
+test = "feat-difference-0003"
+[difference.expected_noko]
+exit = 2
+error_class = "superseded"
+stdout_contract = "No success output; stderr: bot is retired. Use supported workflow commands."
+
+[[difference]]
+id = "DIFF-0004"
+case_ids = ["feat-difference-0004"]
+class = "d25-superseded"
+decision_ref = "design-docs/specs/decisions.md#D25"
+origin = "design-verification-cutover"
+reason = "worker retired by D25; see Retired by D25 rows in crates/core/noko-surface/src/catalog_rows.rs."
+test = "feat-difference-0004"
+[difference.expected_noko]
+exit = 2
+error_class = "superseded"
+stdout_contract = "No success output; stderr: worker is retired. Use supported workflow commands."
+
+[[difference]]
+id = "DIFF-0005"
+case_ids = ["feat-difference-0005"]
+class = "d25-superseded"
+decision_ref = "design-docs/specs/decisions.md#D25"
+origin = "design-verification-cutover"
+reason = "serve pairing retired by D25; see Retired by D25 rows in crates/core/noko-surface/src/catalog_rows.rs."
+test = "feat-difference-0005"
+[difference.expected_noko]
+exit = 2
+error_class = "superseded"
+stdout_contract = "No success output; stderr: serve pairing is retired. Use supported service commands."
+
+[[difference]]
+id = "DIFF-0006"
+case_ids = ["feat-difference-0006"]
+class = "d25-superseded"
+decision_ref = "design-docs/specs/decisions.md#D25"
+origin = "design-verification-cutover"
+reason = "legacy HTTP polling worker exercises the retired worker command shape; see Retired by D25 rows in crates/core/noko-surface/src/catalog_rows.rs."
+test = "feat-difference-0006"
+[difference.expected_noko]
+exit = 2
+error_class = "superseded"
+stdout_contract = "No success output; stderr: worker is retired. Use supported workflow commands."
+
+[[difference]]
+id = "DIFF-0007"
+case_ids = ["feat-difference-0007"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D12"
+origin = "design-verification-cutover"
+reason = "Explicitly excluded legacy command: gateway."
+test = "feat-difference-0007"
+[difference.expected_noko]
+exit = 2
+error_class = "unknown-command"
+stdout_contract = "No success output"
+
+[[difference]]
+id = "DIFF-0008"
+case_ids = ["feat-difference-0008"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D15"
+origin = "design-verification-cutover"
+reason = "Explicitly excluded legacy command: riela-addon-worker."
+test = "feat-difference-0008"
+[difference.expected_noko]
+exit_class = "not-applicable"
+error_class = "binary-absent"
+stdout_contract = "Standalone binary is not installed; no noko subcommand invocation or process exit exists"
+
+[[difference]]
+id = "DIFF-0009"
+case_ids = ["feat-difference-0009"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D1-D13"
+origin = "design-verification-cutover"
+reason = "Explicitly excluded legacy command: kaiba instance."
+test = "feat-difference-0009"
+[difference.expected_noko]
+exit = 2
+error_class = "unknown-command"
+stdout_contract = "No success output"
+
+[[difference]]
+id = "DIFF-0010"
+case_ids = ["feat-difference-0010"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D1-D13"
+origin = "design-verification-cutover"
+reason = "Explicitly excluded legacy command: graphql note-document."
+test = "feat-difference-0010"
+[difference.expected_noko]
+exit = 2
+error_class = "unknown-command"
+stdout_contract = "No success output"
+
+[[difference]]
+id = "DIFF-0011"
+case_ids = ["feat-difference-0011"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D1-D13"
+origin = "design-verification-cutover"
+reason = "Explicitly excluded legacy command: serve --note-api."
+test = "feat-difference-0011"
+[difference.expected_noko]
+exit = 2
+error_class = "usage"
+stdout_contract = "Unknown flag produces an unexpected-argument usage error; no success output"
+
+[[difference]]
+id = "DIFF-0012"
+case_ids = ["feat-difference-0012"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D1-D13"
+origin = "design-verification-cutover"
+reason = "Explicitly excluded legacy command: serve --note-root."
+test = "feat-difference-0012"
+[difference.expected_noko]
+exit = 2
+error_class = "usage"
+stdout_contract = "Unknown flag produces an unexpected-argument usage error; no success output"
+
+[[difference]]
+id = "DIFF-0013"
+case_ids = ["feat-difference-0013"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D16"
+origin = "design-verification-cutover"
+reason = "Explicitly excluded legacy command: noko/apple-* workflow plugins."
+test = "feat-difference-0013"
+[difference.expected_noko]
+exit_class = "not-applicable"
+error_class = "catalog-entry-absent"
+stdout_contract = "Plugin or workflow catalog entry is absent; invocation-specific exit remains to be verified"
+
+[[difference]]
+id = "DIFF-0014"
+case_ids = ["feat-difference-0014"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D15"
+origin = "design-verification-cutover"
+reason = "Explicitly excluded legacy command: package registry sync."
+test = "feat-difference-0014"
+[difference.expected_noko]
+exit = 2
+error_class = "unknown-command"
+stdout_contract = "No success output"
+
+[[difference]]
+id = "DIFF-0015"
+case_ids = ["feat-difference-0015"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D15"
+origin = "design-verification-cutover"
+reason = "Explicitly excluded legacy command: workflow run --workflow-json."
+test = "feat-difference-0015"
+[difference.expected_noko]
+exit = 2
+error_class = "usage"
+stdout_contract = "Unknown flag produces an unexpected-argument usage error; no success output"
+
+[[difference]]
+id = "DIFF-0016"
+case_ids = ["feat-difference-0016"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D15"
+origin = "design-verification-cutover"
+reason = "Explicitly excluded legacy command: workflow run --workflow-json-file."
+test = "feat-difference-0016"
+[difference.expected_noko]
+exit = 2
+error_class = "usage"
+stdout_contract = "Unknown flag produces an unexpected-argument usage error; no success output"
+
+[[difference]]
+id = "DIFF-0017"
+case_ids = ["feat-difference-0017"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D15"
+origin = "design-verification-cutover"
+reason = "Explicitly excluded legacy command: deprecated alias binaries (google-documents and google-marketing reader alias)."
+test = "feat-difference-0017"
+[difference.expected_noko]
+exit_class = "not-applicable"
+error_class = "binary-absent"
+stdout_contract = "Standalone binary is not installed; no noko subcommand invocation or process exit exists"
+
+[[difference]]
+id = "DIFF-0018"
+case_ids = ["feat-difference-0018"]
+class = "d15-rust-native"
+decision_ref = "design-docs/specs/decisions.md#D15"
+origin = "design-verification-cutover"
+reason = "P2: SQLite REAL-to-TEXT float formatting uses Rust-native canonical digest formatting."
+test = "feat-difference-0018"
+[difference.expected_noko]
+exit = 0
+error_class = "none"
+stdout_contract = "Compare declared structural projection"
+
+[[difference]]
+id = "DIFF-0019"
+case_ids = ["feat-difference-0019"]
+class = "d15-rust-native"
+decision_ref = "design-docs/specs/decisions.md#D15"
+origin = "design-verification-cutover"
+reason = "P4: Workflow input filters use a Rust JavaScript engine."
+test = "feat-difference-0019"
+[difference.expected_noko]
+exit = 0
+error_class = "none"
+stdout_contract = "Compare declared structural projection"
+
+[[difference]]
+id = "DIFF-0020"
+case_ids = ["feat-difference-0020"]
+class = "d15-rust-native"
+decision_ref = "design-docs/specs/decisions.md#D15"
+origin = "design-verification-cutover"
+reason = "P8: Persisted timestamps require strict RFC 3339; authored inputs use bounded lenient parsing."
+test = "feat-difference-0020"
+[difference.expected_noko]
+exit = 0
+error_class = "none"
+stdout_contract = "Compare declared structural projection"
+
+[[difference]]
+id = "DIFF-0021"
+case_ids = ["feat-difference-0021"]
+class = "d15-rust-native"
+decision_ref = "design-docs/specs/decisions.md#D15"
+origin = "design-verification-cutover"
+reason = "P16: Compressed history bytes may differ; decoded payloads must match structurally."
+test = "feat-difference-0021"
+[difference.expected_noko]
+exit = 0
+error_class = "none"
+stdout_contract = "Compare declared structural projection"
+
+[[difference]]
+id = "DIFF-0022"
+case_ids = ["feat-difference-0022"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D21"
+origin = "design-verification-cutover"
+reason = "F1: Reject event offset paths escaping the event root."
+test = "feat-difference-0022"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverified-fail-closed"
+stdout_contract = "No success output; exact contract requires scenario"
+
+[[difference]]
+id = "DIFF-0023"
+case_ids = ["feat-difference-0023"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D21"
+origin = "design-verification-cutover"
+reason = "F2: Meta marketing apply fails closed before credentials or HTTP."
+test = "feat-difference-0023"
+[difference.expected_noko]
+exit = 6
+error_class = "policyDenied"
+stdout_contract = "Denied before credentials or HTTP; no apply success output"
+
+[[difference]]
+id = "DIFF-0024"
+case_ids = ["feat-difference-0024"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D21"
+origin = "design-verification-cutover"
+reason = "F4: Incompatible work store schema fails closed."
+test = "feat-difference-0024"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "IncompatibleSchemaGeneration"
+stdout_contract = "Library-level incompatible schema error; CLI exit depends on caller"
+
+[[difference]]
+id = "DIFF-0025"
+case_ids = ["feat-difference-0025"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D21"
+origin = "design-verification-cutover"
+reason = "F8: Package checksum and archive paths use NFC and reject symlink roots; integrity inspection rejects duplicate normalized paths and unsafe roots."
+test = "feat-difference-0025"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "DuplicateNormalizedPath|MissingPackageRoot|AmbiguousPackageRoot"
+stdout_contract = "Library-level archive error: duplicate normalized path <normalized>: <first_raw> and <second_raw>; archive does not contain a package root; or archive does not contain a unique package wrapper directory. CLI exit depends on caller"
+
+[[difference]]
+id = "DIFF-0026"
+case_ids = ["feat-difference-0026"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D21"
+origin = "design-verification-cutover"
+reason = "F10: Open blocking findings prevent gate acceptance."
+test = "feat-difference-0026"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "GateNotAccepted"
+stdout_contract = "Library-level gate rejection; CLI exit depends on caller"
+
+[[difference]]
+id = "DIFF-0027"
+case_ids = ["feat-difference-0027"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D21"
+origin = "design-verification-cutover"
+reason = "F11: Production TOML rejects literal secrets."
+test = "feat-difference-0027"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverified-fail-closed"
+stdout_contract = "No success output; exact contract requires scenario"
+
+[[difference]]
+id = "DIFF-0028"
+case_ids = ["feat-difference-0028"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D21"
+origin = "design-verification-cutover"
+reason = "P3: Native dlopen addons are superseded by manifest subprocess plugins."
+test = "feat-difference-0028"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverified-fail-closed"
+stdout_contract = "No success output; exact contract requires scenario"
+
+[[difference]]
+id = "DIFF-0029"
+case_ids = ["feat-difference-0029"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D21"
+origin = "design-verification-cutover"
+reason = "P12: Package archives enforce size limits and safe paths; ArchiveError::LimitExceeded reports archive exceeds resource limits, and InvalidArchive reports invalid or unsupported package archive."
+test = "feat-difference-0029"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "LimitExceeded|InvalidArchive"
+stdout_contract = "Library-level archive error: archive exceeds resource limits or invalid or unsupported package archive. CLI exit depends on caller"
+
+[[difference]]
+id = "DIFF-0030"
+case_ids = ["feat-difference-0030"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D21"
+origin = "design-verification-cutover"
+reason = "P14: GC refuses unsafe symlink traversal."
+test = "feat-difference-0030"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverified-fail-closed"
+stdout_contract = "Symlinks and special files are not followed or removed; exact scenario contract remains unverified"
+
+[[difference]]
+id = "DIFF-0032"
+case_ids = ["feat-difference-0032"]
+class = "impl11-deferred"
+decision_ref = "impl-plans/records/p7-decisions.md#D-P11-IMPL11"
+origin = "p7-decisions (transcribed)"
+reason = "P7-D6 / AMB-18: the TUI is gated on the Phase 7 extension waves. Output is headless text/json/jsonl."
+test = "feat-difference-0032"
+closes_by = "IMPL-11"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverified-fail-closed"
+stdout_contract = "No direct CLI entry point for this deferred capability; library-level behavior requires a scenario"
+
+[[difference]]
+id = "DIFF-0034"
+case_ids = ["feat-difference-0034"]
+class = "impl11-deferred"
+decision_ref = "impl-plans/records/p7-decisions.md#D-P11-IMPL11"
+origin = "p7-decisions (transcribed)"
+reason = "P7-ED1: GitRemoteRef sync is gated on the Phase 7 extension waves."
+test = "feat-difference-0034"
+closes_by = "IMPL-11"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverified-fail-closed"
+stdout_contract = "No direct CLI entry point for this deferred capability; library-level behavior requires a scenario"
+
+[[difference]]
+id = "DIFF-0035"
+case_ids = ["feat-difference-0035"]
+class = "impl11-deferred"
+decision_ref = "impl-plans/records/p7-decisions.md#D-P11-IMPL11"
+origin = "p7-decisions (transcribed)"
+reason = "P7-ED2: remote multi-client Main Bot access is gated on the Phase 7 extension waves."
+test = "feat-difference-0035"
+closes_by = "IMPL-11"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverified-fail-closed"
+stdout_contract = "No direct CLI entry point for this deferred capability; library-level behavior requires a scenario"
+
+[[difference]]
+id = "DIFF-0036"
+case_ids = ["feat-difference-0036"]
+class = "impl11-deferred"
+decision_ref = "impl-plans/records/p7-decisions.md#D-P11-IMPL11"
+origin = "p7-decisions (transcribed)"
+reason = "P7-ED3: non-CLI escalation channels are gated on the Phase 7 extension waves."
+test = "feat-difference-0036"
+closes_by = "IMPL-11"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverified-fail-closed"
+stdout_contract = "No direct CLI entry point for this deferred capability; library-level behavior requires a scenario"
+
+[[difference]]
+id = "DIFF-0037"
+case_ids = ["feat-difference-0037"]
+class = "impl11-deferred"
+decision_ref = "impl-plans/records/p7-decisions.md#D-P11-IMPL11"
+origin = "p7-decisions (transcribed)"
+reason = "P7-ED4: declarative tool setup on Sub is gated on the Phase 7 extension waves."
+test = "feat-difference-0037"
+closes_by = "IMPL-11"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverified-fail-closed"
+stdout_contract = "No direct CLI entry point for this deferred capability; library-level behavior requires a scenario"
+
+[[difference]]
+id = "DIFF-0054"
+case_ids = ["feat-difference-0054"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D21"
+origin = "design-verification-cutover"
+reason = "F5: x-digest replaces a hardcoded default account with required explicit account configuration."
+test = "feat-difference-0054"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "VALIDATION_ERROR"
+stdout_contract = "Unset account is rejected; invocation-specific exit requires a scenario"
+
+[[difference]]
+id = "DIFF-0056"
+case_ids = ["plug-kaiba-extension-deferred"]
+class = "impl11-deferred"
+decision_ref = "impl-plans/records/p7-decisions.md#2026-12-02-phase-11-design-p11-design-ratified"
+origin = "p7-decisions: Phase 11 inventory scope, 2026-12-03"
+reason = "Upstream kaiba addon descriptors without a current D20 disposition await the native kaiba store in the Phase 7 extension waves. The legacy deferred class is used for this after-ext deferral."
+test = "plug-kaiba-extension-deferred"
+closes_by = "Phase 7 extension waves"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverified-fail-closed"
+stdout_contract = "No current parity contract; exercise the native store after the extension waves."
+
+[[difference]]
+id = "DIFF-0057"
+case_ids = ["plug-instagram-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "impl-plans/records/p7-decisions.md#2026-12-02-phase-11-design-p11-design-ratified"
+origin = "Phase 11 architect: network isolation"
+reason = "Pinned Instagram gateway CLI selects its provider URL internally, so an upstream outbound trace cannot be redirected to the required loopback mock. This concerns test evidence rather than feature availability."
+test = "plug-instagram-unverifiable-outbound"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverifiable-outbound"
+stdout_contract = "Run Noko against a loopback provider mock; no upstream outbound comparison is claimed."
+
+[[difference]]
+id = "DIFF-0058"
+case_ids = ["plug-google-calendar-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "impl-plans/records/p7-decisions.md#2026-12-02-phase-11-design-p11-design-ratified"
+origin = "Phase 11 architect: inventory scope and network isolation"
+reason = "No pinned upstream counterpart is identified for the google-calendar operations in this inventory; outbound comparison is unverifiable. This does not assert feature absence in Noko."
+test = "plug-google-calendar-unverifiable-outbound"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverifiable-outbound"
+stdout_contract = "Exercise Noko against synthetic loopback mocks; no upstream outbound comparison is claimed."
+
+[[difference]]
+id = "DIFF-0059"
+case_ids = ["plug-google-document-ocr-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "impl-plans/records/p7-decisions.md#2026-12-02-phase-11-design-p11-design-ratified"
+origin = "Phase 11 architect: inventory scope and network isolation"
+reason = "No pinned upstream counterpart is identified for the google-document-ocr operations in this inventory; outbound comparison is unverifiable. This does not assert feature absence in Noko."
+test = "plug-google-document-ocr-unverifiable-outbound"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverifiable-outbound"
+stdout_contract = "Exercise Noko against synthetic loopback mocks; no upstream outbound comparison is claimed."
+
+[[difference]]
+id = "DIFF-0060"
+case_ids = ["plug-google-marketing-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "impl-plans/records/p7-decisions.md#2026-12-02-phase-11-design-p11-design-ratified"
+origin = "Phase 11 architect: inventory scope and network isolation"
+reason = "No pinned upstream counterpart is identified for the google-marketing operations in this inventory; outbound comparison is unverifiable. This does not assert feature absence in Noko."
+test = "plug-google-marketing-unverifiable-outbound"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverifiable-outbound"
+stdout_contract = "Exercise Noko against synthetic loopback mocks; no upstream outbound comparison is claimed."
+
+[[difference]]
+id = "DIFF-0061"
+case_ids = ["plug-google-service-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "impl-plans/records/p7-decisions.md#2026-12-02-phase-11-design-p11-design-ratified"
+origin = "Phase 11 architect: inventory scope and network isolation"
+reason = "No pinned upstream counterpart is identified for the google-service operations in this inventory; outbound comparison is unverifiable. This does not assert feature absence in Noko."
+test = "plug-google-service-unverifiable-outbound"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverifiable-outbound"
+stdout_contract = "Exercise Noko against synthetic loopback mocks; no upstream outbound comparison is claimed."
+
+[[difference]]
+id = "DIFF-0062"
+case_ids = ["plug-s3-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "impl-plans/records/p7-decisions.md#2026-12-02-phase-11-design-p11-design-ratified"
+origin = "Phase 11 architect: inventory scope and network isolation"
+reason = "No pinned upstream counterpart is identified for the s3 operations in this inventory; outbound comparison is unverifiable. This does not assert feature absence in Noko."
+test = "plug-s3-unverifiable-outbound"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverifiable-outbound"
+stdout_contract = "Exercise Noko against synthetic loopback mocks; no upstream outbound comparison is claimed."
+
+[[difference]]
+id = "DIFF-0063"
+case_ids = ["plug-tiktok-business-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "impl-plans/records/p7-decisions.md#2026-12-02-phase-11-design-p11-design-ratified"
+origin = "Phase 11 architect: inventory scope and network isolation"
+reason = "No pinned upstream counterpart is identified for the tiktok-business operations in this inventory; outbound comparison is unverifiable. This does not assert feature absence in Noko."
+test = "plug-tiktok-business-unverifiable-outbound"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverifiable-outbound"
+stdout_contract = "Exercise Noko against synthetic loopback mocks; no upstream outbound comparison is claimed."
+
+[[difference]]
+id = "DIFF-0064"
+case_ids = ["plug-webhooky-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "impl-plans/records/p7-decisions.md#2026-12-02-phase-11-design-p11-design-ratified"
+origin = "Phase 11 architect: inventory scope and network isolation"
+reason = "No pinned upstream counterpart is identified for the webhooky operations in this inventory; outbound comparison is unverifiable. This does not assert feature absence in Noko."
+test = "plug-webhooky-unverifiable-outbound"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverifiable-outbound"
+stdout_contract = "Exercise Noko against synthetic loopback mocks; no upstream outbound comparison is claimed."
+
+[[difference]]
+id = "DIFF-0065"
+case_ids = ["plug-x-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "impl-plans/records/p7-decisions.md#2026-12-02-phase-11-design-p11-design-ratified"
+origin = "Phase 11 architect: inventory scope and network isolation"
+reason = "No pinned upstream counterpart is identified for the x operations in this inventory; outbound comparison is unverifiable. This does not assert feature absence in Noko."
+test = "plug-x-unverifiable-outbound"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverifiable-outbound"
+stdout_contract = "Exercise Noko against synthetic loopback mocks; no upstream outbound comparison is claimed."
+
+[[difference]]
+id = "DIFF-0066"
+case_ids = ["plug-youtube-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "impl-plans/records/p7-decisions.md#2026-12-02-phase-11-design-p11-design-ratified"
+origin = "Phase 11 architect: inventory scope and network isolation"
+reason = "No pinned upstream counterpart is identified for the youtube operations in this inventory; outbound comparison is unverifiable. This does not assert feature absence in Noko."
+test = "plug-youtube-unverifiable-outbound"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverifiable-outbound"
+stdout_contract = "Exercise Noko against synthetic loopback mocks; no upstream outbound comparison is claimed."
+
+
+[[difference]]
+id = "DIFF-0067"
+case_ids = ["feat-phase8-desktop-skipped"]
+class = "phase8-skipped"
+decision_ref = "impl-plans/records/p7-decisions.md#2026-12-02-phase-9-o3-o6-design-p9-o3-design-ratified"
+origin = "Phase 11 architect: owner decision"
+reason = "The Phase 8 GPUI desktop application was skipped by owner decision; noko-app has no corresponding executable."
+test = "feat-phase8-desktop-skipped"
+[difference.expected_noko]
+exit_class = "not-applicable"
+error_class = "phase8-skipped"
+stdout_contract = "No desktop application executable is provided."
+
+[[difference]]
+id = "DIFF-0068"
+case_ids = ["feat-pairing-redeem-superseded"]
+class = "d25-superseded"
+decision_ref = "design-docs/specs/decisions.md#D25"
+origin = "Phase 11 architect: D25 pairing decision"
+reason = "The pairing redeem web API is superseded by D25."
+test = "feat-pairing-redeem-superseded"
+[difference.expected_noko]
+exit = 2
+error_class = "superseded"
+stdout_contract = "The legacy pairing redeem API is not provided."
+
+[[difference]]
+id = "opencode-acp-upstream-absent"
+case_ids = ["feat-acp-opencode-prompt", "feat-acp-opencode-permission-denied", "feat-acp-opencode-cancel"]
+class = "upstream-absent"
+decision_ref = "impl-plans/records/p7-decisions.md#d-p11-or-ratify-2026-12-03-architect"
+origin = "D-P11-AGENTS-MISE, 2026-12-03"
+reason = "The owner requested OpenCode coverage; the pinned Riela 0.3.13 catalog has no OpenCode SDK worker."
+test = "feat-acp-opencode-prompt"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:Synthetic ACP response"
+
+[[difference]]
+id = "openrouter-decisions-upstream-absent"
+case_ids = ["feat-openrouter-decisions-decision-noul", "feat-openrouter-decisions-decision-choice", "feat-openrouter-decisions-decision-score", "feat-openrouter-decisions-extraction-span", "feat-openrouter-decisions-refusal-fail-closed", "feat-openrouter-decisions-error-402", "feat-openrouter-decisions-error-429-retry"]
+class = "upstream-absent"
+decision_ref = "impl-plans/records/p7-decisions.md#d-p11-or-ratify-2026-12-03-architect"
+origin = "D-P11-OPENROUTER, 2026-12-03"
+reason = "The owner requested OpenRouter Decisions coverage; Riela 0.3.13 has no OpenRouter Decisions provider."
+test = "feat-openrouter-decisions-decision-noul"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverified-fail-closed"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-0070"
+case_ids = ["feat-acp-cursor-denial", "feat-acp-opencode-permission-denied", "feat-acp-kiro-denial"]
+class = "d15-rust-native"
+decision_ref = "D-P11-OR-CONTRACT"
+origin = "Phase 11 architect ratification"
+reason = "Noko denies agent permission requests unless workflow policy allows them, while Riela's synthetic Cursor flow grants them. Cursor and Kiro forward permission requests in Ask mode and cancel them in other modes."
+test = "feat-acp-opencode-permission-denied"
+[difference.expected_noko]
+exit_class = "failure"
+error_class = "permission-refused"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-I11-MANAGER-04"
+case_ids = ["feat-impl11-manager-retry-communication-usage"]
+class = "d15-rust-native"
+decision_ref = "design-docs/specs/decisions.md#D15"
+origin = "manager-cli-usage"
+reason = "With no target or workflow, Noko reports usage with exit 2 on stderr; Riela reports exit 1 in JSON on stdout."
+test = "feat-impl11-manager-retry-communication-usage"
+[difference.expected_noko]
+exit_class = "usage"
+error_class = "unverified-plain-stderr"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-I11-MANAGER-05"
+case_ids = ["feat-impl11-manager-retry-communication-delivery-usage"]
+class = "d15-rust-native"
+decision_ref = "design-docs/specs/decisions.md#D15"
+origin = "manager-cli-usage"
+reason = "With no target or workflow, Noko reports usage with exit 2 on stderr; Riela reports exit 1 in JSON on stdout."
+test = "feat-impl11-manager-retry-communication-delivery-usage"
+[difference.expected_noko]
+exit_class = "usage"
+error_class = "unverified-plain-stderr"
+stdout_contract = "literal:"

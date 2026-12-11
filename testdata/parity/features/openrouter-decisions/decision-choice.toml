@@ -1,0 +1,32 @@
+id = "feat-openrouter-decisions-decision-choice"
+products = ["noko"]
+netguard = "proxy"
+fixture = "features/openrouter-decisions/fixtures/decision-choice"
+mocks = []
+normalize = []
+
+[[http_mocks]]
+name = "openrouter"
+
+[[http_mocks.routes]]
+method = "POST"
+path = "/alpha/decisions"
+responses = [{ status = 200, body = "{\"answers\":{\"answer\":{\"choice\":\"sunny\",\"confidence\":0.99811353364034,\"probabilities\":{\"rainy\":0.000943233179829965,\"sunny\":0.99905676682017},\"type\":\"choice\"}},\"id\":\"gen-dec-RECORDED-choice\",\"model\":\"perplexity/pplx-decider-flash-v1.3-20261112\",\"provider\":\"Perplexity\",\"usage\":{\"cost\":0,\"cost_details\":{\"upstream_inference_completions_cost\":0,\"upstream_inference_cost\":0,\"upstream_inference_prompt_cost\":0},\"input_tokens\":77,\"is_byok\":false,\"output_tokens\":1}}" }]
+
+[env]
+NOKO_PARITY_MODE = "1"
+NOKO_PARITY_OPENROUTER_BASE_URL = "${mock:openrouter}"
+
+[expected_noko]
+exit_class = "success"
+error_class = ""
+stdout_contract = "contains:sunny"
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "fixture", "--workflow-definition-dir", "${fixture}/${product}", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/0"
+rule = "upstream-absent"

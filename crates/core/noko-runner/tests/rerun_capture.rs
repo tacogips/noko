@@ -219,6 +219,7 @@ async fn production_projection_commits_exact_inputs_after_sqlite_reopen() {
         payload: json!({"order":order}),
         created_order: order,
         created_at: chrono::Utc::now(),
+        transition_condition: None,
     };
     seeded.messages = vec![message("second", 2), message("first", 1)];
     reopened.save(&seeded).unwrap();
@@ -476,4 +477,168 @@ async fn production_projection_commits_exact_inputs_after_sqlite_reopen() {
         &input,
         &variables
     ));
+}
+
+struct TestAgent;
+impl noko_runner::dispatch::MonitoredNodeAdapter for TestAgent {
+    fn execute_monitored<'a>(
+        &'a self,
+        _: &'a noko_session::NodePayload,
+        _: &'a noko_runner::dispatch::AttemptExecutionContext,
+    ) -> noko_session::AdapterFuture<'a, noko_session::NodeOutcome> {
+        Box::pin(async {
+            Ok(noko_session::NodeOutcome {
+                output: json!({"ok": true}),
+            })
+        })
+    }
+}
+struct TestReceipt;
+impl noko_runner::dispatch::BackendEventReceipt for TestReceipt {
+    fn persist<'a>(
+        &'a self,
+        _: &'a noko_runner::dispatch::ObservedBackendEvent,
+    ) -> noko_session::AdapterFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn monitored_agent_history_is_persisted_and_preservable() {
+    use noko_runner::runner::dispatch::{MonitoredConfig, MonitoredDriver, MonitoredKind};
+    use noko_session::{NodePayload, ToolPolicy, ToolPolicyPreset};
+    use noko_workflow::model::policy::resolve_stall_recovery;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let store = SqliteStore::from_database(schema::open(&path).unwrap());
+    let definition = WorkflowDefinition::materialize(
+        serde_json::from_value(json!({
+            "id":"demo", "nodes":[{"id":"n","kind":"agent"},{"id":"next","kind":"agent"}],
+            "transitions":[{"fromStepId":"n","target":{"kind":"local","toStepId":"next"}}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let workflow_value = serde_json::to_value(definition.authored()).unwrap();
+    let payloads = NodePayloads::new();
+    let payload_value = serde_json::to_value(&payloads).unwrap();
+    let catalog = PluginCatalog::default();
+    let context = ValidationContext {
+        catalog: &catalog,
+        actions: &[],
+    };
+    let workflow = DefaultValidator
+        .validate_with_payloads(definition.clone(), &payloads, &context)
+        .unwrap();
+    let clock = Arc::new(FakeClock::new(chrono::Utc::now()));
+    let monitored = MonitoredDriver {
+        nodes: BTreeMap::from([(
+            NodeId::new("n").unwrap(),
+            MonitoredConfig {
+                kind: MonitoredKind::Agent {
+                    adapter: Arc::new(TestAgent),
+                    force_read_only: false,
+                },
+                payload: NodePayload {
+                    input: Value::Null,
+                    tool_policy: ToolPolicy {
+                        preset: ToolPolicyPreset::Default,
+                    },
+                },
+                stall: resolve_stall_recovery(None, None, None, None),
+                deadline: None,
+                teardown_timeout: Duration::from_secs(1),
+            },
+        )]),
+        clock: clock.clone(),
+        receipt: Arc::new(TestReceipt),
+        observer: None,
+        follow_up: None,
+        workspace_probe: None,
+        output: Arc::new(Fixture),
+    };
+    let driver = DispatchDriver {
+        workflow: Arc::new(workflow.clone()),
+        nodes: BTreeMap::from([(NodeId::new("n").unwrap(), DispatchNode::Monitored)]),
+        monitored: Arc::new(monitored),
+        output: Arc::new(Fixture),
+        clock: clock.clone(),
+        plugin_resolver: None,
+        plugin_executor: None,
+        projector: Arc::new(Fixture),
+        distributed: None,
+    };
+    let runtime = SequentialRun {
+        store: &store,
+        clock,
+        driver: &driver,
+        observers: &[],
+        cancel: CancellationToken::new(),
+        default_step_timeout_ms: None,
+    };
+    let request = PreflightRequest {
+        definition,
+        payloads: &payloads,
+        fresh: true,
+        resume: false,
+        rerun: false,
+        max_steps: Some(1),
+        max_loop_iterations: 0,
+        stall_recovery: None,
+        supports_live_cross_workflow: false,
+    };
+    let session = SessionId::new("monitored-source").unwrap();
+    WorkflowRunner::default()
+        .run_sequential(request, &context, session.clone(), &runtime)
+        .await
+        .unwrap();
+    drop(runtime);
+    drop(store);
+    let store = SqliteStore::from_database(schema::open(&path).unwrap());
+    let mut source = store.load(&session).unwrap();
+    assert!(history::verify_execution(
+        &source,
+        0,
+        &workflow_value,
+        &payload_value,
+        &source.variables
+    ));
+    let target = StepId::new("next").unwrap();
+    let mut failed = source.executions[0].clone();
+    failed.execution_id = ExecutionId::new("failed-target").unwrap();
+    failed.step_id = target.clone();
+    failed.node_id = NodeId::new("next").unwrap();
+    failed.status = noko_session::ExecutionStatus::Failed;
+    let input = noko_session::resolve_inbox(&source, &target).unwrap();
+    history::attach(
+        &mut failed.input_snapshot,
+        &workflow_value,
+        &payload_value,
+        &input,
+        &source.variables,
+    );
+    source.executions.push(failed);
+    source.status = noko_session::SessionStatus::Failed;
+    source.current_step_id = Some(target.clone());
+    store.save(&source).unwrap();
+    let mut destination = source.clone();
+    destination.session_id = SessionId::new("monitored-destination").unwrap();
+    destination.parent_session_id = Some(session.clone());
+    destination.status = noko_session::SessionStatus::Created;
+    destination.executions.clear();
+    destination.messages.clear();
+    destination.recovery_lineage = Some(serde_json::from_value(json!({"entryMode":"rerun", "sourceSessionId":session.as_str(), "parentSessionId":session.as_str(), "rootSessionId":session.as_str(), "inputReusePolicy":"source-session"})).unwrap());
+    history::prepare_preserved(
+        &store,
+        &source,
+        destination,
+        &workflow,
+        &payload_value,
+        &target,
+        ("owner", "demo"),
+    )
+    .unwrap();
 }

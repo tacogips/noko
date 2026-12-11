@@ -1,0 +1,38 @@
+{
+  "module": "Plugins.Google.ServiceOps",
+  "seeds": {
+    "billingReplayAllowed": "2e2d4d309bfed0dd69896292148b537f",
+    "checkAllowed": "142a8fe291b62154d285764a19254261",
+    "classifyApiKeysFailure": "d59b91a6460807ff50cfb64c3ccb64c2",
+    "credentialName": "fd9b7938758682579d57798180ab775b",
+    "iamProjectValid": "af220b4114ece67901af2b957701becb",
+    "inlineFlagValid": "d1d4f067f6906223dc54ccb85ddf75ab",
+    "pollingOutcome": "d14a2b90827e5ae64219de58ca0dcb41",
+    "quotaAllowed": "7a87356836094c2f5ee52da70dd95b33",
+    "requestSummary": "38a76c6e3a22b5ae72926ea535c708b1",
+    "scrubText": "cbd898a89bec900939944adbfc0313c8",
+    "validOperationName": "3b6b16700b891e9757411b891c67b37b",
+    "validSegment": "5fab45307a5957930264eacf05d0b880"
+  },
+  "counts": {
+    "billingReplayAllowed": 4,
+    "checkAllowed": 260,
+    "classifyApiKeysFailure": 270,
+    "credentialName": 16,
+    "iamProjectValid": 263,
+    "inlineFlagValid": 261,
+    "pollingOutcome": 4,
+    "quotaAllowed": 257,
+    "requestSummary": 263,
+    "scrubText": 264,
+    "validOperationName": 264,
+    "validSegment": 265
+  },
+  "vectorsSha256": "26e05a519102a31661ae09512b96fc6cf3ff24b8de1d4da56ff268502599024a",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_gp/service_ops.rs": "57e23ac52f05b55e099c8d8c2874eeec25fb912abe093d5514721a223c6ff8c1",
+    "formal/NokoSpec/Plugins/Google/ServiceOps.lean": "0d917ccfcf12804c0e09c49a7581dd9da378590027c6f2501e1f060805701560",
+    "formal/Oracle/Groups/PluginsGP/Codecs/ServiceOps.lean": "c7f49f4341e081fe901050fb711809a9a1283d20075dcd7c319dfa9b27819d5c",
+    "formal/Oracle/Groups/PluginsGP/ServiceOps.lean": "69254c3e4eb1f936b174c305acc25732ede9d86df1a51ab7d05141386074843f"
+  }
+}

@@ -63,6 +63,7 @@ fn snapshot(id: &str) -> SessionSnapshot {
             payload: json!({"output": 1}),
             created_order: 1,
             created_at: time,
+            transition_condition: None,
         }],
         variables: json!({}),
         recovery_lineage: None,
@@ -113,6 +114,97 @@ fn setup(root: &TempDir) -> (SqliteStore, SessionSnapshot, RerunCommit) {
 fn missing(store: &SqliteStore, id: &SessionId) {
     assert!(matches!(store.load(id), Err(StoreError::NotFound)));
     assert!(store.load_owned_snapshot(id, "owner").unwrap().is_none());
+}
+
+#[test]
+fn serve_rerun_admission_and_destination_commit_together() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, _, request) = setup(&root);
+    store.transaction(|tx| {
+        tx.connection().execute_batch("CREATE TRIGGER reject_serve_marker BEFORE INSERT ON workflow_serve_admissions BEGIN SELECT RAISE(ABORT, 'injected marker failure'); END;")
+            .map_err(|error| StoreError::Backend(error.to_string()))
+    }).unwrap();
+    assert!(
+        store
+            .commit_serve_rerun_with_destination_admission(&request, None, None)
+            .is_err()
+    );
+    missing(&store, &request.destination.session_id);
+    store
+        .transaction(|tx| {
+            tx.connection()
+                .execute_batch("DROP TRIGGER reject_serve_marker")
+                .map_err(|error| StoreError::Backend(error.to_string()))
+        })
+        .unwrap();
+    store
+        .commit_serve_rerun_with_destination_admission(&request, None, None)
+        .unwrap();
+    assert!(
+        store
+            .is_serve_admitted(&request.destination.session_id)
+            .unwrap()
+    );
+    assert_eq!(
+        store.load(&request.destination.session_id).unwrap(),
+        request.destination
+    );
+}
+
+#[test]
+fn monitor_rerun_requires_drain_fence_and_records_successor_atomically() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, source, request) = setup(&root);
+    let epoch = store
+        .acquire_monitor(&source.session_id)
+        .unwrap()
+        .unwrap()
+        .epoch;
+    assert!(
+        store
+            .commit_monitor_rerun(&request, None, None, epoch)
+            .is_err()
+    );
+    missing(&store, &request.destination.session_id);
+    assert!(
+        store
+            .record_monitor_drain(&source.session_id, epoch + 1)
+            .is_err()
+    );
+    store
+        .record_monitor_drain(&source.session_id, epoch)
+        .unwrap();
+    assert!(
+        store
+            .commit_monitor_rerun(&request, None, None, epoch + 1)
+            .is_err()
+    );
+    store
+        .commit_monitor_rerun(&request, None, None, epoch)
+        .unwrap();
+    assert!(
+        store
+            .is_serve_admitted(&request.destination.session_id)
+            .unwrap()
+    );
+    let successor: String = store
+        .transaction(|tx| {
+            tx.connection().query_row(
+        "SELECT successor_id FROM workflow_monitor_restarts WHERE session_id=?1 AND epoch=?2",
+        (source.session_id.as_str(), epoch), |row| row.get(0),
+    ).map_err(|error| StoreError::Backend(error.to_string()))
+        })
+        .unwrap();
+    assert_eq!(successor, request.destination.session_id.as_str());
+    assert!(
+        store
+            .reserve_attempt_proof(
+                &source.session_id,
+                "owner",
+                &ExecutionId::new("new-attempt").unwrap()
+            )
+            .is_err()
+    );
 }
 
 #[test]

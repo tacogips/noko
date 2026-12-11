@@ -95,3 +95,25 @@ Run in foreground from repo root (all must exit `0`):
 - Added partial core, read and write implementations, upload state-machine tests, and preliminary CLI and binary bindings. Provider operations, authentication and CLI integration remain incomplete.
 - Secure staged download/export cleanup requires a pinned removal primitive that `noko-fsafe::Root` does not expose. The foundation crate is outside this plan's write paths; resume after an approved primitive is provided or the authorized scope is amended.
 - Focused tests and final scoped verification are recorded under `tmp/impl-03a-p3a-plugins-google-productivity/p3a-06-plugin-google-documents/`; formal reviews remain downstream.
+
+### Session: 2026-12-05 (P11-CAP-GDOCS-CLI partial implementation)
+- **Status**: In progress; completion criteria remain open.
+- Added a tier-neutral command handler and credential selection, plus reader adapters for the catalog operations. Dry-run and tier authorization remain local.
+- The write provider does not currently expose `execute_write`, and the read provider fixes production endpoints internally; writer routing and mock-backed command coverage require those upstream provider changes.
+- Added scoped PKCE login with an injected browser, refresh, status and logout. Profile selection, legacy migration, grant verification for directly supplied tokens, and successful mock token-exchange coverage remain outstanding. See `target/IMPL-07/evidence/P11-CAP-GDOCS-CLI/` for verification results.
+
+### Session: 2026-12-05 (P11-CAP-GDOCS-CLI review repair)
+- **Status**: In progress; provider dispatch completion criteria remain open.
+- Added CLI parsing, missing-credential, token-store path, profile precedence and expiry tests; added isolated missing-credential bin tests and writer catalog dry-run and tier-denial tests.
+- Bounded reader response size and preserved supported provider error classifications. The newly available write interface supports 15 writer mappings; 16 operations remain unavailable pending safe resumable upload or remote-state handling. Mock-backed command coverage remains dependent on provider transport seams. Verification evidence is under `target/IMPL-07/evidence/P11-CAP-GDOCS-CLI/`.
+
+### Session: 2026-12-05 (P11 writer review repair)
+- **Status**: In progress; provider mock integration remains open.
+- Mapped the newly available writer operations, including resumable upload through a bounded fsafe read. Exact target confirmations and broad-access and permanent-delete acknowledgments are enforced locally.
+- Replace-content remains unavailable because the writer has no read dependency to verify modified time before replacing content. Other mutations reject supplied expected modified-time or role preconditions until a read lookup exists; without those optional preconditions they dispatch.
+- Mock-backed bin coverage for all commands remains open because production provider transports have no injection seam. Handler pre-transport validation and fail-closed tests are catalogued in the command coverage evidence.
+
+### Session: 2026-12-05 (P11 request-planning review repair)
+- **Status**: In progress; provider mock integration and completion criteria remain open.
+- Factored reader and writer request planning and added catalog-wide synthetic request assertions, upload coverage, input exclusivity, text and values bodies, pagination and data-filter coverage. Changes list requires a page token and zero response limits are rejected.
+- Replace-content and requested stale-state preconditions remain fail-closed pending lookup support. Per-command mock-server integration requires provider transport injection; successful OAuth exchange and refresh mocks, profile selection, legacy migration and direct-token scope checks remain open. See `target/IMPL-07/evidence/P11-CAP-GDOCS-CLI/` for verification.

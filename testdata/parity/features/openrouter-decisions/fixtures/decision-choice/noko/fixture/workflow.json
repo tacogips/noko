@@ -1,0 +1,31 @@
+{
+  "id": "fixture",
+  "nodes": [
+    {
+      "id": "n",
+      "kind": "plugin",
+      "pluginId": "noko/typesafe-decision",
+      "version": "1",
+      "config": {
+        "decisionProvider": "openrouter",
+        "model": "perplexity/pplx-decider-flash-v1.3",
+        "state": "fixture",
+        "questions": {
+          "answer": {
+            "type": "choice",
+            "criteria": {
+              "sunny": "sunny",
+              "rainy": "rainy"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s",
+      "nodeId": "n"
+    }
+  ]
+}

@@ -82,6 +82,14 @@ Run in foreground from repo root (all must exit `0`):
 
 ## 6. Progress Log
 
+### Session: 2026-12-03 (P11-CAP-GSERVICE review repair)
+- Added concrete-handler routing tests for all 16 admin commands and all 10 auth/OAuth commands, asserting neither tier denial nor an unavailable-handler response. The existing probe matrix still covers authorization across tiers. Full credential-to-network admin read coverage and explicit auth profile selection remain open.
+
+### Session: 2026-12-03 (P11-CAP-GSERVICE)
+- Implemented auth and OAuth command routing, PKCE loopback login, credential status and refresh, logout and revocation using the existing private credential store and provider.
+- Shared the reader dispatch with the admin binary. Service Usage mutations now consume the required deadline-bounded GET poller; the design explicitly requires polling, so the poller was retained.
+- Added synthetic OAuth, service-account status, admin read, and polling coverage. The tier matrix exercises the shared frame with a probe rather than every concrete binary handler; full end-to-end credential-to-admin-read coverage and explicit auth profile selection remain open. Package-scoped formatting, offline locked strict Clippy, the 28-test offline nextest run, and the rule scan passed; evidence is under `target/IMPL-07/evidence/P11-CAP-GSERVICE/`. Overall plan completion criteria remain unchecked.
+
 ### Session: 2026-11-29 (Step 4 IMPL-03A-CONT Planning)
 - **Status**: Ready for parallel Wave 1 execution in `IMPL-03A-CONT` on top of HEAD `13fa4ab` (`DES-GSERVICE-01` accepted by Step 3 design review).
 

@@ -9,6 +9,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+formal-hooks = []
+
 [dependencies]
 noko-clock = { path = "../../../foundation/noko-clock" }
 noko-httpx = { path = "../../../foundation/noko-httpx" }
@@ -45,6 +48,7 @@ webpki-roots = { workspace = true }
 zeroize = { workspace = true }
 noko-plugin-instagram-core = { path = "../core" }
 noko-plugin-instagram-write = { path = "../write" }
+noko-plugin-instagram-webhook = { path = "../webhook", features = ["subscription-write"] }
 noko-plugin-instagram-cli = { path = "../cli" }
 noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 

@@ -1,0 +1,19 @@
+id = "feat-plugin-p11-trust-help"
+products = ["noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:trust"
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "trust", "--help"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0"
+rule = "upstream-absent"

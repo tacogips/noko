@@ -1,0 +1,38 @@
+{
+  "module": "Plugins.Pdf.PageOps",
+  "seeds": {
+    "clearMetadata": "76fc28f9fa0a7bed0a496bdd74076b79",
+    "decodeBudget": "957b39a1a649f3d1977de5831eb02b97",
+    "dedupeNames": "8e442a984f3739357b8e08d064651926",
+    "encryptionAllowed": "2f42a8626c1dd117eaef3818f1c14ebf",
+    "mergeWithinLimits": "5ea9ec112f9e720378b81c16f4112a1d",
+    "metadataPatchKey": "218aa6eb7635fe82824d6da7251ad722",
+    "parsePermutation": "dd5968da4b7bad191990248077724391",
+    "rotate": "9e98978922399427556b3e2642a3c285",
+    "saveBounded": "9889825403416b07b5fa08bbe05a167a",
+    "setMetadata": "07c551049649c9ebddc7c85a56a9d4f1",
+    "splitEach": "bb23a37c59f2dcfa5b3ae559fb3ed6fc",
+    "splitRanges": "c7e6607e87fc45c2f64f62078553fbaa"
+  },
+  "counts": {
+    "clearMetadata": 200,
+    "decodeBudget": 200,
+    "dedupeNames": 200,
+    "encryptionAllowed": 10,
+    "mergeWithinLimits": 200,
+    "metadataPatchKey": 200,
+    "parsePermutation": 200,
+    "rotate": 200,
+    "saveBounded": 200,
+    "setMetadata": 200,
+    "splitEach": 200,
+    "splitRanges": 200
+  },
+  "vectorsSha256": "adb8ea7dac91ae6facec43039d5a9a733a3b3e5e8955babeb459a54fd901de55",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_pdf/page_ops.rs": "a45845c8f9ae3a0d7b7ce61c74c31326b89c42b878603a92e18644fc1dcd6d65",
+    "formal/NokoSpec/Plugins/Pdf/PageOps.lean": "9af4f9179786b25438c4dd4e5762617124a66c62fd3a72f099cb9231ac09171e",
+    "formal/Oracle/Groups/PluginsPdf/Codecs/PageOps.lean": "71d9369e6dd067e3f66895fea463e9ebeb1bad8bd5f867d72474e2b9b5d1bd2e",
+    "formal/Oracle/Groups/PluginsPdf/PageOps.lean": "db220dbfe79452548946e6a9f5d91ddc11f35b966f0c1ba915db49f74f879f4b"
+  }
+}

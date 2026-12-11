@@ -1,0 +1,28 @@
+{
+  "module": "Plugins.Google.DocsCalendarMutate",
+  "seeds": {
+    "analyticsMapFailure": "e39280016380652755ccf594eb8f4a48",
+    "calModeAllowsRaw": "f305880e628682489c92099e3f82d51d",
+    "calWriteRetry": "783df683ef31cf28388cdcbe8c71ee44",
+    "docAllows": "6cd6d95c4a8407b7f479f82759d1d81e",
+    "rawApiTokenUse": "00ed50855d0c8e10f3ab2994696ff580",
+    "uploadChunkStep": "dada79b42fb27c2bf1e75d544378c89f",
+    "validUploadUrl": "3d1c11c42ec94a1b9b3b5fdb19e0564d"
+  },
+  "counts": {
+    "analyticsMapFailure": 672,
+    "calModeAllowsRaw": 30,
+    "calWriteRetry": 1296,
+    "docAllows": 6,
+    "rawApiTokenUse": 15,
+    "uploadChunkStep": 773,
+    "validUploadUrl": 80
+  },
+  "vectorsSha256": "f0e5d5a5f23173687f35d8e8d85db4e325f19d7b6c4f038206c042804dff9da8",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_gp/docs_calendar_mutate.rs": "208e71db14d92a4fcda70abc32733f41dc7f4ae3d250d6ea63230c341400e002",
+    "formal/NokoSpec/Plugins/Google/DocsCalendarMutate.lean": "2da48140554422fc60eb84a1e21c078eb82220aec5823e6ab8e00235f9fca978",
+    "formal/Oracle/Groups/PluginsGP/Codecs/DocsCalendarMutate.lean": "151343b6c9fca01b2617651c270ca5c26434f7551b237db7192374bf9425169e",
+    "formal/Oracle/Groups/PluginsGP/DocsCalendarMutate.lean": "74bed75607d8034a4d4a2b1f6698e11b66ca2adce33895152fb876fd4c747add"
+  }
+}

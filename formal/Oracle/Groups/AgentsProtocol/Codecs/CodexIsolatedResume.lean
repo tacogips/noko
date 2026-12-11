@@ -1,0 +1,224 @@
+import Oracle.Entry
+import NokoSpec.Agents.CodexIsolatedResume
+namespace Oracle.Groups.AgentsProtocol.CodexIsolatedResume
+open Lean Oracle NokoSpec.Agents.CodexIsolatedResume
+def codexFlagCodec : Codec.ObjectCodec CodexFlag := Codec.variant
+  (fun v => match v with
+    | .config => ("config", Json.mkObj [])
+    | .enable => ("enable", Json.mkObj [])
+    | .disable => ("disable", Json.mkObj [])
+    | .strictConfig => ("strictConfig", Json.mkObj [])
+    | .sandbox => ("sandbox", Json.mkObj [])
+    | .askForApprovalValid => ("askForApprovalValid", Json.mkObj [])
+    | .askForApprovalOnFailure => ("askForApprovalOnFailure", Json.mkObj [])
+    | .fullAuto => ("fullAuto", Json.mkObj [])
+    | .dangerouslyBypass => ("dangerouslyBypass", Json.mkObj [])
+    | .profile => ("profile", Json.mkObj [])
+    | .image => ("image", Json.mkObj [])
+    | .model => ("model", Json.mkObj [])
+    | .cd => ("cd", Json.mkObj [])
+    | .outputSchema => ("outputSchema", Json.mkObj [])
+    | .ignoreUserConfig => ("ignoreUserConfig", Json.mkObj [])
+    | .ignoreRules => ("ignoreRules", Json.mkObj [])
+    | .ephemeral => ("ephemeral", Json.mkObj [])
+    | .skipGitRepoCheck => ("skipGitRepoCheck", Json.mkObj [])
+    | .json => ("json", Json.mkObj [])
+    | .color => ("color", Json.mkObj [])
+    | .unsupported name => ("unsupported", Json.mkObj [("name", toJson name)])
+  ) [
+    ⟨"config", [], fun _ => pure .config⟩,
+    ⟨"enable", [], fun _ => pure .enable⟩,
+    ⟨"disable", [], fun _ => pure .disable⟩,
+    ⟨"strictConfig", [], fun _ => pure .strictConfig⟩,
+    ⟨"sandbox", [], fun _ => pure .sandbox⟩,
+    ⟨"askForApprovalValid", [], fun _ => pure .askForApprovalValid⟩,
+    ⟨"askForApprovalOnFailure", [], fun _ => pure .askForApprovalOnFailure⟩,
+    ⟨"fullAuto", [], fun _ => pure .fullAuto⟩,
+    ⟨"dangerouslyBypass", [], fun _ => pure .dangerouslyBypass⟩,
+    ⟨"profile", [], fun _ => pure .profile⟩,
+    ⟨"image", [], fun _ => pure .image⟩,
+    ⟨"model", [], fun _ => pure .model⟩,
+    ⟨"cd", [], fun _ => pure .cd⟩,
+    ⟨"outputSchema", [], fun _ => pure .outputSchema⟩,
+    ⟨"ignoreUserConfig", [], fun _ => pure .ignoreUserConfig⟩,
+    ⟨"ignoreRules", [], fun _ => pure .ignoreRules⟩,
+    ⟨"ephemeral", [], fun _ => pure .ephemeral⟩,
+    ⟨"skipGitRepoCheck", [], fun _ => pure .skipGitRepoCheck⟩,
+    ⟨"json", [], fun _ => pure .json⟩,
+    ⟨"color", [], fun _ => pure .color⟩,
+    ⟨"unsupported", ["name"], fun j => return .unsupported (← j.getObjValAs? String "name")⟩]
+instance : OracleEncode CodexFlag := ⟨codexFlagCodec.encode⟩
+instance : OracleDecode CodexFlag := ⟨codexFlagCodec.decode⟩
+def translateOutcomeCodec : Codec.ObjectCodec TranslateOutcome := Codec.variant
+  (fun v => match v with
+    | .mapped => ("mapped", Json.mkObj [])
+    | .noop => ("noop", Json.mkObj [])
+    | .invalidParams => ("invalidParams", Json.mkObj [])
+  ) [
+    ⟨"mapped", [], fun _ => pure .mapped⟩,
+    ⟨"noop", [], fun _ => pure .noop⟩,
+    ⟨"invalidParams", [], fun _ => pure .invalidParams⟩]
+instance : OracleEncode TranslateOutcome := ⟨translateOutcomeCodec.encode⟩
+instance : OracleDecode TranslateOutcome := ⟨translateOutcomeCodec.decode⟩
+def homeEntryCodec : Codec.ObjectCodec HomeEntry := Codec.variant
+  (fun v => match v with
+    | .authJson => ("authJson", Json.mkObj [])
+    | .sessions => ("sessions", Json.mkObj [])
+    | .sessionIndex => ("sessionIndex", Json.mkObj [])
+    | .threadWriterLocks => ("threadWriterLocks", Json.mkObj [])
+    | .configToml => ("configToml", Json.mkObj [])
+    | .rules => ("rules", Json.mkObj [])
+    | .agentsMd => ("agentsMd", Json.mkObj [])
+    | .prompts => ("prompts", Json.mkObj [])
+    | .skills => ("skills", Json.mkObj [])
+    | .plugins => ("plugins", Json.mkObj [])
+    | .sqliteState => ("sqliteState", Json.mkObj [])
+  ) [
+    ⟨"authJson", [], fun _ => pure .authJson⟩,
+    ⟨"sessions", [], fun _ => pure .sessions⟩,
+    ⟨"sessionIndex", [], fun _ => pure .sessionIndex⟩,
+    ⟨"threadWriterLocks", [], fun _ => pure .threadWriterLocks⟩,
+    ⟨"configToml", [], fun _ => pure .configToml⟩,
+    ⟨"rules", [], fun _ => pure .rules⟩,
+    ⟨"agentsMd", [], fun _ => pure .agentsMd⟩,
+    ⟨"prompts", [], fun _ => pure .prompts⟩,
+    ⟨"skills", [], fun _ => pure .skills⟩,
+    ⟨"plugins", [], fun _ => pure .plugins⟩,
+    ⟨"sqliteState", [], fun _ => pure .sqliteState⟩]
+instance : OracleEncode HomeEntry := ⟨homeEntryCodec.encode⟩
+instance : OracleDecode HomeEntry := ⟨homeEntryCodec.decode⟩
+def authStageModeCodec : Codec.ObjectCodec AuthStageMode := Codec.variant
+  (fun v => match v with
+    | .privateFileCopy => ("privateFileCopy", Json.mkObj [])
+    | .absentOptional => ("absentOptional", Json.mkObj [])
+  ) [
+    ⟨"privateFileCopy", [], fun _ => pure .privateFileCopy⟩,
+    ⟨"absentOptional", [], fun _ => pure .absentOptional⟩]
+instance : OracleEncode AuthStageMode := ⟨authStageModeCodec.encode⟩
+instance : OracleDecode AuthStageMode := ⟨authStageModeCodec.decode⟩
+def childWriteKindCodec : Codec.ObjectCodec ChildWriteKind := Codec.variant
+  (fun v => match v with
+    | .inPlaceRewrite => ("inPlaceRewrite", Json.mkObj [])
+    | .atomicRename => ("atomicRename", Json.mkObj [])
+  ) [
+    ⟨"inPlaceRewrite", [], fun _ => pure .inPlaceRewrite⟩,
+    ⟨"atomicRename", [], fun _ => pure .atomicRename⟩]
+instance : OracleEncode ChildWriteKind := ⟨childWriteKindCodec.encode⟩
+instance : OracleDecode ChildWriteKind := ⟨childWriteKindCodec.decode⟩
+def stagedAuthStateCodec : Codec.ObjectCodec StagedAuthState := Codec.variant
+  (fun v => match v with
+    | .absent => ("absent", Json.mkObj [])
+    | .unchanged => ("unchanged", Json.mkObj [])
+    | .changedPrivateRegular => ("changedPrivateRegular", Json.mkObj [])
+    | .untrustedOrInvalid => ("untrustedOrInvalid", Json.mkObj [])
+  ) [
+    ⟨"absent", [], fun _ => pure .absent⟩,
+    ⟨"unchanged", [], fun _ => pure .unchanged⟩,
+    ⟨"changedPrivateRegular", [], fun _ => pure .changedPrivateRegular⟩,
+    ⟨"untrustedOrInvalid", [], fun _ => pure .untrustedOrInvalid⟩]
+instance : OracleEncode StagedAuthState := ⟨stagedAuthStateCodec.encode⟩
+instance : OracleDecode StagedAuthState := ⟨stagedAuthStateCodec.decode⟩
+def coordinationStateCodec : Codec.ObjectCodec CoordinationState := Codec.variant
+  (fun v => match v with
+    | .verified => ("verified", Json.mkObj [])
+    | .unavailable => ("unavailable", Json.mkObj [])
+  ) [
+    ⟨"verified", [], fun _ => pure .verified⟩,
+    ⟨"unavailable", [], fun _ => pure .unavailable⟩]
+instance : OracleEncode CoordinationState := ⟨coordinationStateCodec.encode⟩
+instance : OracleDecode CoordinationState := ⟨coordinationStateCodec.decode⟩
+def writeBackResultCodec : Codec.ObjectCodec WriteBackResult := Codec.variant
+  (fun v => match v with
+    | .failedBeforePublish => ("failedBeforePublish", Json.mkObj [])
+    | .publishedUnconfirmed => ("publishedUnconfirmed", Json.mkObj [])
+    | .durable => ("durable", Json.mkObj [])
+  ) [
+    ⟨"failedBeforePublish", [], fun _ => pure .failedBeforePublish⟩,
+    ⟨"publishedUnconfirmed", [], fun _ => pure .publishedUnconfirmed⟩,
+    ⟨"durable", [], fun _ => pure .durable⟩]
+instance : OracleEncode WriteBackResult := ⟨writeBackResultCodec.encode⟩
+instance : OracleDecode WriteBackResult := ⟨writeBackResultCodec.decode⟩
+def syncResultCodec : Codec.ObjectCodec SyncResult := Codec.variant
+  (fun v => match v with
+    | .ok => ("ok", Json.mkObj [])
+    | .failed => ("failed", Json.mkObj [])
+  ) [
+    ⟨"ok", [], fun _ => pure .ok⟩,
+    ⟨"failed", [], fun _ => pure .failed⟩]
+instance : OracleEncode SyncResult := ⟨syncResultCodec.encode⟩
+instance : OracleDecode SyncResult := ⟨syncResultCodec.decode⟩
+def cleanupActionCodec : Codec.ObjectCodec CleanupAction := Codec.variant
+  (fun v => match v with
+    | .noWriteRemove => ("noWriteRemove", Json.mkObj [])
+    | .confirmAndRemove => ("confirmAndRemove", Json.mkObj [])
+    | .writeAndRemove => ("writeAndRemove", Json.mkObj [])
+    | .keepHomeWithError => ("keepHomeWithError", Json.mkObj [])
+  ) [
+    ⟨"noWriteRemove", [], fun _ => pure .noWriteRemove⟩,
+    ⟨"confirmAndRemove", [], fun _ => pure .confirmAndRemove⟩,
+    ⟨"writeAndRemove", [], fun _ => pure .writeAndRemove⟩,
+    ⟨"keepHomeWithError", [], fun _ => pure .keepHomeWithError⟩]
+instance : OracleEncode CleanupAction := ⟨cleanupActionCodec.encode⟩
+instance : OracleDecode CleanupAction := ⟨cleanupActionCodec.decode⟩
+def sessionPhaseCodec : Codec.ObjectCodec SessionPhase := Codec.variant
+  (fun v => match v with
+    | .open_ => ("open_", Json.mkObj [])
+    | .running => ("running", Json.mkObj [])
+    | .interrupted => ("interrupted", Json.mkObj [])
+    | .crashed => ("crashed", Json.mkObj [])
+    | .dead => ("dead", Json.mkObj [])
+    | .closed => ("closed", Json.mkObj [])
+  ) [
+    ⟨"open_", [], fun _ => pure .open_⟩,
+    ⟨"running", [], fun _ => pure .running⟩,
+    ⟨"interrupted", [], fun _ => pure .interrupted⟩,
+    ⟨"crashed", [], fun _ => pure .crashed⟩,
+    ⟨"dead", [], fun _ => pure .dead⟩,
+    ⟨"closed", [], fun _ => pure .closed⟩]
+instance : OracleEncode SessionPhase := ⟨sessionPhaseCodec.encode⟩
+instance : OracleDecode SessionPhase := ⟨sessionPhaseCodec.decode⟩
+def approvalInputCodec : Codec.ObjectCodec ApprovalInput := Codec.variant
+  (fun v => match v with
+    | .cancelled => ("cancelled", Json.mkObj [])
+    | .unknownOption => ("unknownOption", Json.mkObj [])
+    | .permissionNone => ("permissionNone", Json.mkObj [])
+    | .approved => ("approved", Json.mkObj [])
+    | .declined => ("declined", Json.mkObj [])
+  ) [
+    ⟨"cancelled", [], fun _ => pure .cancelled⟩,
+    ⟨"unknownOption", [], fun _ => pure .unknownOption⟩,
+    ⟨"permissionNone", [], fun _ => pure .permissionNone⟩,
+    ⟨"approved", [], fun _ => pure .approved⟩,
+    ⟨"declined", [], fun _ => pure .declined⟩]
+instance : OracleEncode ApprovalInput := ⟨approvalInputCodec.encode⟩
+instance : OracleDecode ApprovalInput := ⟨approvalInputCodec.decode⟩
+def approvalResponseCodec : Codec.ObjectCodec ApprovalResponse := Codec.variant
+  (fun v => match v with
+    | .accept => ("accept", Json.mkObj [])
+    | .refuseOrCancel => ("refuseOrCancel", Json.mkObj [])
+  ) [
+    ⟨"accept", [], fun _ => pure .accept⟩,
+    ⟨"refuseOrCancel", [], fun _ => pure .refuseOrCancel⟩]
+instance : OracleEncode ApprovalResponse := ⟨approvalResponseCodec.encode⟩
+instance : OracleDecode ApprovalResponse := ⟨approvalResponseCodec.decode⟩
+def teardownCodec : Codec.ObjectCodec TeardownOp := Codec.variant
+  (fun v => match v with
+    | .unlinkSymlink e => ("unlinkSymlink", Json.mkObj [("e", OracleEncode.encode e)])
+    | .removePrivateContainer => ("removePrivateContainer", Json.mkObj []))
+  [⟨"unlinkSymlink", ["e"], fun j => return .unlinkSymlink (← OracleDecode.decode (← j.getObjVal? "e"))⟩,
+   ⟨"removePrivateContainer", [], fun _ => pure .removePrivateContainer⟩]
+instance : OracleEncode TeardownOp := ⟨teardownCodec.encode⟩
+instance : OracleDecode TeardownOp := ⟨teardownCodec.decode⟩
+def sharedCodec : Codec.ObjectCodec SharedAuthState := Codec.struct
+  [⟨"digest", fun v => Codec.encodeU64 v.digest⟩, ⟨"durable", fun v => toJson v.durable⟩]
+  (fun j => return ⟨← Codec.u64 (← j.getObjVal? "digest"), ← j.getObjValAs? Bool "durable"⟩)
+instance : OracleEncode SharedAuthState := ⟨sharedCodec.encode⟩
+instance : OracleDecode SharedAuthState := ⟨sharedCodec.decode⟩
+def planCodec : Codec.ObjectCodec IsolationPlan := Codec.struct
+  [⟨"privateHome", fun v => toJson v.privateHome⟩, ⟨"ephemeral", fun v => toJson v.ephemeral⟩,
+   ⟨"authStageMode", fun v => OracleEncode.encode v.authStageMode⟩,
+   ⟨"linkedEntries", fun v => OracleEncode.encode v.linkedEntries⟩]
+  (fun j => return ⟨← j.getObjValAs? Bool "privateHome", ← j.getObjValAs? Bool "ephemeral",
+    ← OracleDecode.decode (← j.getObjVal? "authStageMode"), ← OracleDecode.decode (← j.getObjVal? "linkedEntries")⟩)
+instance : OracleEncode IsolationPlan := ⟨planCodec.encode⟩
+end Oracle.Groups.AgentsProtocol.CodexIsolatedResume

@@ -1,0 +1,13 @@
+[[difference]]
+id = "DIFF-SWEEP2-ROUTINE-ID-SHAPE"
+case_ids = ["feat-surface-routine-disable-e2c7c539", "feat-surface-routine-create-d316c67d", "feat-surface-routine-complete-561ad3ae", "feat-surface-routine-inspect-afff3375", "feat-surface-routine-set-overlap-policy-b09c038a", "feat-surface-routine-delete-472bffa0", "feat-surface-routine-set-status-c7d418cc"]
+class = "d15-rust-native"
+decision_ref = "D-P11-BUCKET-A-RULINGS"
+origin = "p11-e3-surf-sweep-2"
+reason = "routine_event_root_actions_preserve_target_and_results verifies populated event sources, bindings, targets and action results; action-specific record formatting still differs."
+test = "feat-surface-routine-disable-e2c7c539"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "Routine command returns a JSON response."
+

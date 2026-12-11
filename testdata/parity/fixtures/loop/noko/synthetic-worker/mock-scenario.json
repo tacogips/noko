@@ -1,0 +1,12 @@
+{
+  "mode": "strict",
+  "nodes": {
+    "main-worker": [
+      {
+        "output": {
+          "result": "synthetic result"
+        }
+      }
+    ]
+  }
+}

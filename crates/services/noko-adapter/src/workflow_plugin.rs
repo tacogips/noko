@@ -430,8 +430,28 @@ impl WorkflowPluginAdapter<'_> {
             let mut options = PluginLaunchOptions::isolated(self.timeout);
             options.arguments = &projected.arguments;
             options.caller_ceiling = self.caller_ceiling.clone();
-            let launcher =
-                PluginLauncher::new(self.registry, self.stores, self.admission, self.host);
+            let policy = pinned_policy::PinnedLaunchPolicy::new(
+                &self.host.app_root,
+                self.stores,
+                &bound.plugin,
+                bound.resolved.pinned_executable(),
+                pinned_policy::required_tier(bound.resolved.declared_host_scopes(), false)
+                    .map_err(AdapterError)?,
+            )
+            .map_err(|error| AdapterError(error.to_string()))?;
+            let authorize = |path: &std::path::Path| {
+                policy
+                    .authorize(path)
+                    .map(|permit| Box::new(permit) as Box<dyn Send>)
+                    .map_err(|_| noko_plugin::launcher::PluginLaunchError::EntryUnavailable)
+            };
+            let launcher = PluginLauncher::new(
+                self.registry,
+                self.stores,
+                self.admission,
+                self.host,
+                &authorize,
+            );
             let authorized = AuthorizedAction {
                 workflow: bound.workflow,
                 plugin: &bound.plugin,
@@ -544,6 +564,8 @@ impl noko_session::PluginExecutor for TrustedWorkflowPluginAdapter<'_, '_> {
 
 /// Host-approved workflow launch configuration.
 pub mod launch_options;
+/// Shared host trust enforcement for plugin actions.
+pub mod pinned_policy;
 
 mod collection_checkpoint;
 /// Deterministic data operations with host-supplied rendered configuration.
@@ -584,3 +606,6 @@ pub mod owned;
 
 mod queue;
 mod snapshot;
+
+mod owner;
+pub use owner::{AuthenticatedOwner, MintKey, OwnerError};

@@ -6,7 +6,6 @@ use std::{
 };
 
 use async_graphql::{ScalarType, async_trait::async_trait};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use noko_clock::Clock;
 use noko_session::{model::SessionSnapshot, store::StoreError};
 use noko_store_sqlite::{SqliteStore, Tx};
@@ -24,6 +23,9 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::*;
+
+#[path = "terminal.rs"]
+mod terminal;
 
 /// Host-derived worker placement; GraphQL input is never a source of authority.
 #[derive(Clone)]
@@ -338,16 +340,6 @@ fn packet(stored: handover::StoredHandover) -> Result<HandoverPacket, HandoverEr
         packet: wire(value)?,
     })
 }
-fn token(value: &str) -> Result<Vec<u8>, HandoverErrorCode> {
-    let bytes = URL_SAFE_NO_PAD
-        .decode(value)
-        .map_err(|_| HandoverErrorCode::Unauthorized)?;
-    if bytes.len() != 32 {
-        return Err(HandoverErrorCode::Unauthorized);
-    }
-    Ok(bytes)
-}
-
 #[async_trait]
 impl TaskHandoverProvider for HostTaskHandoverProvider {
     async fn task_handover(
@@ -591,12 +583,29 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
     ) -> Result<TakeoverTaskPayload, HandoverErrorCode> {
         self.host.authorize(actor, Some(&input.task_id))?;
         let placement = self.host.placement(actor)?;
-        if input.host_id != placement.host_id
-            || input.traits != placement.traits
+        if input
+            .host_id
+            .as_ref()
+            .is_some_and(|host| host != &placement.host_id)
+            || input
+                .traits
+                .as_ref()
+                .is_some_and(|traits| traits != &placement.traits)
             || input.backend != placement.backend
             || input.model != placement.model
         {
             return Err(HandoverErrorCode::Unauthorized);
+        }
+        if input.force_orphan == Some(true) {
+            let store = self.store.clone();
+            let task_id = input.task_id.clone();
+            let now = self.clock.now();
+            let (binding, request_id) = self
+                .run(move || force_orphan::expired_owner(&store, &task_id, now))
+                .await?
+                .ok_or(HandoverErrorCode::Conflict)?;
+            self.reconcile_expired_owner(actor, binding, request_id)
+                .await?;
         }
         let store = self.store.clone();
         let clock = self.clock.clone();
@@ -607,14 +616,20 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
                 .map_err(|_| HandoverErrorCode::Internal)?;
             let task_id =
                 TaskId::new(input.task_id).map_err(|_| HandoverErrorCode::InvalidInput)?;
-            let handover_id =
-                HandoverId::new(input.handover_id).map_err(|_| HandoverErrorCode::InvalidInput)?;
+
             let attempt_id =
                 AttemptId::new(id("attempt")).map_err(|_| HandoverErrorCode::Internal)?;
             let decision_id =
                 DecisionId::new(id("decision")).map_err(|_| HandoverErrorCode::Internal)?;
             let session_id = id("session");
             transaction(&store, |tx| {
+                let handover_id = match input.handover_id.as_deref() {
+                    Some(id) => id.to_owned(),
+                    None => force_orphan::latest_handover_id(tx, task_id.as_str())?
+                        .ok_or(HandoverErrorCode::NotFound)?,
+                };
+                let handover_id =
+                    HandoverId::new(handover_id).map_err(|_| HandoverErrorCode::InvalidInput)?;
                 ensure_takeover_admission(tx, &task_id, &handover_id)?;
                 let now = clock.now();
                 let reservation = takeover::reserve(
@@ -675,6 +690,7 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
                     })
                     .transpose()?;
                 Ok(TakeoverTaskPayload {
+                    host_id: Some(placement.host_id.clone()),
                     attempt_id: Some(reservation.attempt.id.to_string()),
                     session_id: Some(reservation.attempt.session_id),
                     fence: Some(
@@ -682,7 +698,7 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
                             .map_err(|_| HandoverErrorCode::Internal)?,
                     ),
                     expires_at: Some(reservation.expires_at.to_rfc3339()),
-                    heartbeat_token: Some(URL_SAFE_NO_PAD.encode(credential)),
+                    heartbeat_token: Some(encode_lease_token(&credential)),
                     heartbeat_ms: Some(
                         i32::try_from(reservation.heartbeat_ms)
                             .map_err(|_| HandoverErrorCode::Internal)?,
@@ -701,7 +717,7 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
         attempt_id: String,
         token_string: String,
     ) -> Result<LeaseStatePayload, HandoverErrorCode> {
-        let credential = token(&token_string)?;
+        let credential = decode_lease_token(&token_string)?;
         let placement = self.host.placement(actor)?;
         let actor = actor.clone();
         let host = self.host.clone();
@@ -748,7 +764,7 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
         actor: &RegistryPrincipal,
         input: ReportAttemptInput,
     ) -> Result<ReportAttemptPayload, HandoverErrorCode> {
-        let credential = token(&input.token)?;
+        let credential = decode_lease_token(&input.token)?;
         let placement = self.host.placement(actor)?;
         let snapshot: SessionSnapshot = serde_json::from_value(json_value(&input.snapshot)?)
             .map_err(|_| HandoverErrorCode::InvalidInput)?;
@@ -805,6 +821,7 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
                                     .map_err(transition)?;
                                 match candidate {
                                     Some((trusted, packet)) if placement_matches && trusted == snapshot => Some(packet),
+                                    _ if terminal::verify(tx, &binding, &attempt_id, &credential, now, &snapshot)? => None,
                                     _ => return Err(HandoverErrorCode::Unauthorized),
                                 }
                             }

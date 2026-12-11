@@ -1,0 +1,22 @@
+{
+  "id": "worker",
+  "nodes": [
+    {
+      "id": "worker",
+      "kind": "plugin",
+      "pluginId": "noko/json-compose",
+      "version": "1",
+      "config": {
+        "payload": {
+          "ok": true
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "worker",
+      "nodeId": "worker"
+    }
+  ]
+}

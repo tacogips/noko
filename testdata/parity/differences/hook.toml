@@ -1,0 +1,25 @@
+[[difference]]
+id = "DIFF-HOOK-CLAUDE-UPSTREAM"
+case_ids = ["feat-surface-hook-claude-ee3bdaff"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "p11-e3-surface-sweep"
+reason = "Noko accepts the synthetic Claude hook payload while the pinned Riela CLI rejects this vendor; this records an upstream capability difference."
+test = "feat-surface-hook-claude-ee3bdaff"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-HOOK-CURSOR-UPSTREAM"
+case_ids = ["feat-surface-hook-cursor-119f51cb"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "p11-e3-surface-sweep"
+reason = "Noko accepts the synthetic Cursor hook payload while the pinned Riela CLI rejects this vendor; this records an upstream capability difference."
+test = "feat-surface-hook-cursor-119f51cb"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"

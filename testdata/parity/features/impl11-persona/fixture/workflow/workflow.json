@@ -1,0 +1,1 @@
+{"id":"fixture","nodes":[{"id":"router","kind":"plugin","pluginId":"noko/chat-persona-router","version":"1","config":{"personas":[{"id":"alpha"}],"defaultPersonaId":"alpha"}}],"steps":[{"id":"router","nodeId":"router"}]}

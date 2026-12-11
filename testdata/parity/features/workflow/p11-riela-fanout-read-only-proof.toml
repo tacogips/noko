@@ -1,0 +1,16 @@
+id = "feat-p11-riela-fanout-read-only-proof"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/p11-riela-fanout"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "read-only-fanout", "--workflow-definition-dir", "${fixture}/${product}", "--mock-scenario", "${fixture}/${product}/read-only-fanout/mock-scenario.json", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 30000
+difference = "DIFF-P11-RIELA-FANOUT-READ-ONLY-PROOF"
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"

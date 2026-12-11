@@ -13,8 +13,8 @@
 ## Intent and Context
 
 Author two complete, portable, idiomatic Rust Phase 9–10 implementation plan documents:
-1. `impl-plans/active/p9-lean-oracle-differential-tests.md`
-2. `impl-plans/active/p10-cutover-verification.md`
+1. `impl-plans/completed/p9-lean-oracle-differential-tests.md`
+2. `impl-plans/completed/p10-cutover-verification.md`
 
 These plans translate `design-docs/specs/design-verification-cutover.md` into executable Phase 9 and Phase 10 contracts: the Lean 4 <-> Rust JSONL oracle (`formal/Oracle/Main.lean`), `formal/Audit.lean` extending the `GATE-0` strict three-part formal integrity checks to `Oracle.*` (with the `NokoSpec.AuditFixture` `@[implemented_by]` negative regression test), `crates/tooling/noko-formal-harness` (`proptest` + `storediff` + committed vector floor + SHA-256 staleness manifest), the opt-in Aeneas 5-kernel boundary (`mise run formal:aeneas`), `p9-conformance-riela-interop` zero-Swift golden fixtures, `crates/tooling/noko-audit` with independent `requiredIds` and `requiredDefectIds` extraction, all five Phase 10 omission/duplicate negative regression tests, `px-docs` per-binary command documentation + live CLI-parse gate, and the final cutover sign-off gate.
 
@@ -34,7 +34,7 @@ These plans translate `design-docs/specs/design-verification-cutover.md` into ex
 
 ## Deliverables and Exact Technical Requirements
 
-### Deliverable 1: `impl-plans/active/p9-lean-oracle-differential-tests.md`
+### Deliverable 1: `impl-plans/completed/p9-lean-oracle-differential-tests.md`
 Must specify subtasks (`O1`–`O6`), exact file paths, JSONL/Rust/Lean interface shapes, invariants, pitfalls, test matrix, and verification commands covering:
 1. **Executable Lean 4 JSONL Oracle (`formal/Oracle/Main.lean`) (`O1`)**:
    - Lake executable `[[lean_exe]] name = "noko-oracle"` (dev/CI only, never shipped in release archives).
@@ -56,7 +56,7 @@ Must specify subtasks (`O1`–`O6`), exact file paths, JSONL/Rust/Lean interface
 6. **Test Matrix & Verification Commands (`O6`)**:
    - Cases for JSONL round-trip & `i64`/`u64` precision, stale manifest failure, `NokoSpec.AuditFixture` Check B rejection, `proptest` counterexample shrinking, `storediff` error/state parity, interop fixtures `a`–`f`, and optional Aeneas kernel check.
 
-### Deliverable 2: `impl-plans/active/p10-cutover-verification.md`
+### Deliverable 2: `impl-plans/completed/p10-cutover-verification.md`
 Must specify subtasks (`C1`–`C6`), exact file paths (`crates/tooling/noko-audit/`, `testdata/audit/`, `docs/`), exact Rust signatures mirroring `formal/NokoSpec/Audit/TraceabilityCompleteness.lean`, invariants, pitfalls, test matrix, and verification commands covering:
 1. **Automated Completeness Audit Engine (`crates/tooling/noko-audit`) (`C1`)**:
    - Data model & pure decision functions mirroring `TraceabilityCompleteness.lean` 1:1: `SourceOrigin`, `AuditCategory`, `Disposition`, `ExclusionReason` (8-variant closed enum), `TraceRow`, `DefectRow`, `GapRow`, `DriftRow`, `AuditSnapshot { required_ids, required_defect_ids, rows, defects, gaps, drifts, formal_clean, archtest_clean, supply_chain_clean }`, `valid_trace_row`, `valid_defect_row`, `no_duplicate_row_ids`, `exactly_one_valid_row`, `all_required_covered`, `no_duplicate_defect_ids`, `exactly_one_valid_defect_row`, `all_required_defects_covered`, `cutover_ready`, `surface_missing`.
@@ -84,8 +84,8 @@ Must specify subtasks (`C1`–`C6`), exact file paths (`crates/tooling/noko-audi
 ## Parallel Execution and Edit Safety Protocol
 - Read the latest `design-docs/specs/design-verification-cutover.md` freshly before writing.
 - Touch ONLY this plan's declared `writePaths`:
-  - `impl-plans/active/p9-lean-oracle-differential-tests.md`
-  - `impl-plans/active/p10-cutover-verification.md`
+  - `impl-plans/completed/p9-lean-oracle-differential-tests.md`
+  - `impl-plans/completed/p10-cutover-verification.md`
   - `impl-plans/active/wave8-p9-p10-plans-oracle-cutover.md`
 - `sharedPaths`: `[]`, `artifactRoots`: `[]`.
 
@@ -95,23 +95,23 @@ Must specify subtasks (`C1`–`C6`), exact file paths (`crates/tooling/noko-audi
 
 ```bash
 set -euo pipefail
-test -s impl-plans/active/p9-lean-oracle-differential-tests.md
-test -s impl-plans/active/p10-cutover-verification.md
-for f in impl-plans/active/p9-lean-oracle-differential-tests.md impl-plans/active/p10-cutover-verification.md; do
+test -s impl-plans/completed/p9-lean-oracle-differential-tests.md
+test -s impl-plans/completed/p10-cutover-verification.md
+for f in impl-plans/completed/p9-lean-oracle-differential-tests.md impl-plans/completed/p10-cutover-verification.md; do
   lines=$(wc -l < "$f")
   echo "$f: $lines lines"
   test "$lines" -lt 1000
 done
-rg -n 'noko-oracle|formal/Audit\.lean|Lean\.ConstantInfo\.isUnsafe|NokoSpec\.AuditFixture|storediff|NOKO_FORMAL_ORACLE|formal:aeneas|p9-conformance-riela-interop' impl-plans/active/p9-lean-oracle-differential-tests.md
-rg -n 'noko-audit|required_ids|required_defect_ids|hostweb:machine-apikey-graphql|W2-D21-08|cli:voice devices|px-docs|W3-AMEND-01|TraceabilityCompleteness\.lean' impl-plans/active/p10-cutover-verification.md
+rg -n 'noko-oracle|formal/Audit\.lean|Lean\.ConstantInfo\.isUnsafe|NokoSpec\.AuditFixture|storediff|NOKO_FORMAL_ORACLE|formal:aeneas|p9-conformance-riela-interop' impl-plans/completed/p9-lean-oracle-differential-tests.md
+rg -n 'noko-audit|required_ids|required_defect_ids|hostweb:machine-apikey-graphql|W2-D21-08|cli:voice devices|px-docs|W3-AMEND-01|TraceabilityCompleteness\.lean' impl-plans/completed/p10-cutover-verification.md
 ```
 Expected evidence: both plan files exist and are non-empty, each `< 1000` lines (target `< 400` lines), and all `rg` contract checks exit `0`.
 
 ---
 
 ## Completion Criteria
-- [x] `impl-plans/active/p9-lean-oracle-differential-tests.md` written covering JSONL oracle, `formal/Audit.lean` + `NokoSpec.AuditFixture`, `noko-formal-harness` (`proptest` + `storediff` + staleness), opt-in Aeneas 5-kernel boundary, zero-Swift interop fixtures, and test matrix.
-- [x] `impl-plans/active/p10-cutover-verification.md` written covering `noko-audit`, independent `required_ids` / `required_defect_ids` derivation, all 5 negative regression tests, surface/D12/D16/D20/release gates, `px-docs` gate, cross-platform/security/live verification, and `TraceabilityCompleteness.lean` traceability.
+- [x] `impl-plans/completed/p9-lean-oracle-differential-tests.md` written covering JSONL oracle, `formal/Audit.lean` + `NokoSpec.AuditFixture`, `noko-formal-harness` (`proptest` + `storediff` + staleness), opt-in Aeneas 5-kernel boundary, zero-Swift interop fixtures, and test matrix.
+- [x] `impl-plans/completed/p10-cutover-verification.md` written covering `noko-audit`, independent `required_ids` / `required_defect_ids` derivation, all 5 negative regression tests, surface/D12/D16/D20/release gates, `px-docs` gate, cross-platform/security/live verification, and `TraceabilityCompleteness.lean` traceability.
 - [x] Verification commands pass with exit status `0` and both files under 1,000 lines.
 - [x] Progress Log updated.
 

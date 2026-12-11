@@ -1,0 +1,33 @@
+{
+  "module": "Foundation.Fsafe",
+  "seeds": {
+    "checkOwnerPolicy": "bbd6b44da0826a0970fae20e8a2dd750",
+    "clean": "dc943ab0a18b87d079e3a3d79c664518",
+    "hasParentComponent": "da138ea002d87fbf06fad9038df4235a",
+    "resolve": "4ec1a4940dab22613e16cea448ca4165",
+    "splitLeaf": "7b75f32df49fac8550c0bcf4ea8c9675",
+    "splitRel": "0dc9bd8b809f9331bdc35a4b4bd5490a",
+    "trimRoot": "75eb1e733247f82b96fc90c5eb9a3807",
+    "validComponent": "8d845104f5049c98118927d4fbbad426",
+    "validRel": "af44111fd19e6fef2adf26e287291e08"
+  },
+  "counts": {
+    "checkOwnerPolicy": 200,
+    "clean": 200,
+    "hasParentComponent": 200,
+    "resolve": 200,
+    "splitLeaf": 200,
+    "splitRel": 200,
+    "trimRoot": 200,
+    "validComponent": 200,
+    "validRel": 200
+  },
+  "vectorsSha256": "5ce16e915f621ba39d5603b639d79fbaaa72668239181869f092dd7fa12a15e0",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/foundation/fsafe.rs": "34bd9558ada34ddc422a34b0feaf8e31f3ef59676dd69141b65087822639c18d",
+    "formal/NokoSpec/Foundation/Fsafe.lean": "6575e01faf3a164f2ed66304ea6e55deb487e4fa2cfab64246053a60db85321c",
+    "formal/Oracle/Groups/Foundation/Codecs.lean": "c30efb658ccda014d052fd923fda016beefec96712b7388ad487252dfaa6c50c",
+    "formal/Oracle/Groups/Foundation/Codecs/Fsafe.lean": "2a459830a097681eb2a64c0e776c8453cb381d4318d7aba635cf13c8d953ec5e",
+    "formal/Oracle/Groups/Foundation/Fsafe.lean": "8067f468636528b9c96ddd430e5d5a64a3437ad38d2a1d546bf1b3151197499b"
+  }
+}

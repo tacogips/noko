@@ -1,0 +1,20 @@
+id = "feat-impl11-nodeworker-command-node"
+products = ["noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[expected_noko]
+# No bootstrap input: the private worker fails closed with its reserved status.
+exit = 112
+error_class = ""
+stdout_contract = "literal:"
+
+[[steps]]
+kind = "cli"
+args = ["__noko-node-worker"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0"
+rule = "upstream-absent"

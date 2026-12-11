@@ -1,0 +1,53 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-node-install-8b8305fe",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "{\"command\":\"install\",\"error\":\"package destination already exists: ${fixture}\\/.riela\\/packages\\/synthetic-package; pass --overwrite to replace it\",\"exitCode\":1,\"scope\":\"node\",\"target\":\"synthetic-package\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "install",
+            "error": "package destination already exists: ${fixture}/.riela/packages/synthetic-package; pass --overwrite to replace it",
+            "exitCode": 1,
+            "scope": "node",
+            "target": "synthetic-package"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"install\",\"error\":\"node install requires an add-on or package name\",\"exitCode\":2,\"scope\":\"node\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "install",
+            "error": "node install requires an add-on or package name",
+            "exitCode": 2,
+            "scope": "node"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

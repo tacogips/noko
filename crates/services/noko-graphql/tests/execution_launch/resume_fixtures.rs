@@ -258,12 +258,28 @@ async fn real_resume_reopens_sqlite_and_rejects_contended_or_wrong_owner() {
     assert_eq!(resumed.status, SessionStatus::Completed);
     assert_eq!(resumed.executions.len(), 3);
     assert_eq!(
-        resumed.recovery_lineage.unwrap().source_step_id.as_deref(),
+        resumed
+            .recovery_lineage
+            .clone()
+            .unwrap()
+            .source_step_id
+            .as_deref(),
         Some("start")
     );
+    // A second resume reports the finished session without touching it.
+    let again = provider
+        .resume_session(&principal("owner"), request())
+        .await
+        .unwrap();
+    assert_eq!(again.status.as_deref(), Some("completed"));
+    assert_eq!(
+        store.load_owned_snapshot(&id, "owner").unwrap().unwrap().1,
+        resumed
+    );
+    // The terminal answer is only for the owner.
     assert!(
         provider
-            .resume_session(&principal("owner"), request())
+            .resume_session(&principal("intruder"), request())
             .await
             .is_err()
     );

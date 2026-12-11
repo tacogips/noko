@@ -1,0 +1,70 @@
+{
+  "id": "main-worker",
+  "description": "Returns synthetic primitive values.",
+  "executionBackend": "codex-agent",
+  "model": "gpt-6.2-sol",
+  "promptTemplate": "Return the synthetic result.",
+  "variables": {},
+  "agentSandbox": "read-only",
+  "nodeType": "agent",
+  "output": {
+    "jsonSchema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "pattern": "^[a-z]+$",
+          "enum": [
+            "synthetic"
+          ]
+        },
+        "number": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "boolean": {
+          "type": "boolean",
+          "const": true
+        },
+        "null_value": {
+          "type": "null"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true
+        },
+        "grapheme": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1
+        }
+      },
+      "required": [
+        "text",
+        "number",
+        "boolean",
+        "null_value",
+        "items",
+        "grapheme"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "number": {
+              "const": 43
+            }
+          }
+        }
+      ]
+    }
+  }
+}

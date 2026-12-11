@@ -15,7 +15,7 @@
 
 Author two tightly-coupled Rust implementation plan documents so `HostPaths` (`control.sock`, `operator/control.secret`, `plugin/plugin-api.sock`), `D20` `herdr`-style plugin hosting, and the 35-subcommand `noko` CLI/daemon/events runtime stay 100% aligned:
 1. `impl-plans/active/p6-plugin-host-catalog.md` (Crates: `noko-plugin`, `noko-adapter`)
-2. `impl-plans/active/p7-cli-noko-root.md` (Crates: `noko-app-core`, `noko-events`, `bins/noko`)
+2. `impl-plans/completed/p7-cli-noko-root.md` (Crates: `noko-app-core`, `noko-events`, `bins/noko`)
 
 ### Reference Sources to Imitate / Trace (Read-Only)
 - Plan format & style to imitate: `impl-plans/active/p4-runner-core.md`, `impl-plans/active/p4-specialist-surface-observe.md` (concise executable contract, target `< 600` lines, hard cap `< 1000` lines per file, Rust trait/struct/enum signatures only, NO full function bodies).
@@ -54,7 +54,7 @@ Must specify task table, module trees, public Rust trait/struct/enum signatures,
    - Concrete dispatching adapter (`Agent` -> in-process `noko-ai-agents` ACP across all 7 backends, `Command`/`Stdio` -> `noko-procrun` + `noko-sandbox` + lock lease, `Container`, `Plugin`/wire alias `"addon"`, `Scenario`).
    - ACP `PermissionLifetime` critical cleanup ordering (`lt.cancel()` -> `lt.wait_for_replies(detached_cleanup_timeout)` -> `host.close()` outside cancelled turn token), `FollowUpSender` bound to non-empty `backend_session_id`, ACP `-32602` non-retryable mapping, `noko-redact` error scrubbing.
 
-### Deliverable 2: `impl-plans/active/p7-cli-noko-root.md` (Crates: `noko-app-core`, `noko-events`, `bins/noko`)
+### Deliverable 2: `impl-plans/completed/p7-cli-noko-root.md` (Crates: `noko-app-core`, `noko-events`, `bins/noko`)
 Must specify task table, module trees, public Rust trait/struct/enum signatures, invariants, pitfalls, test matrices, verification commands, and Lean traceability (`PluginSystem.lean`, `ServerAuthSandbox.lean`) covering:
 1. **`noko-app-core` (Shared Host Support, `U-P7-07`, `W7-DES-02`)**:
    - Profiles & settings (`~/.noko/nokoapp/` with read-only fallback `~/.riela/rielaapp/`), assistant vendor resolution order.
@@ -74,7 +74,7 @@ Must specify task table, module trees, public Rust trait/struct/enum signatures,
 - Read `design-docs/specs/design-server-cli-bots-ask.md` and `design-docs/specs/command.md` freshly before writing.
 - Touch ONLY this plan's declared `writePaths` (`sharedPaths: []`, `artifactRoots: []`):
   - `impl-plans/active/p6-plugin-host-catalog.md`
-  - `impl-plans/active/p7-cli-noko-root.md`
+  - `impl-plans/completed/p7-cli-noko-root.md`
   - `impl-plans/active/wave7-plans-p6-plugin-p7-cli.md`
 
 ---
@@ -83,10 +83,10 @@ Must specify task table, module trees, public Rust trait/struct/enum signatures,
 
 ```bash
 test -s impl-plans/active/p6-plugin-host-catalog.md \
-  && test -s impl-plans/active/p7-cli-noko-root.md \
-  && wc -l impl-plans/active/p6-plugin-host-catalog.md impl-plans/active/p7-cli-noko-root.md \
+  && test -s impl-plans/completed/p7-cli-noko-root.md \
+  && wc -l impl-plans/active/p6-plugin-host-catalog.md impl-plans/completed/p7-cli-noko-root.md \
   && rg -n 'noko-plugin\.toml|SandboxUnavailable|noko_plg_|riela/gmail-gateway-draft|riela/gmail-gateway-sender|PermissionLifetime|PluginSystem\.lean' impl-plans/active/p6-plugin-host-catalog.md \
-  && rg -n 'HostPaths|control\.sock|plugin/plugin-api\.sock|event_root_relative|ignore_self|require_mention|noko-webhooky|serve pairing revoke|PluginSystem\.lean' impl-plans/active/p7-cli-noko-root.md
+  && rg -n 'HostPaths|control\.sock|plugin/plugin-api\.sock|event_root_relative|ignore_self|require_mention|noko-webhooky|serve pairing revoke|PluginSystem\.lean' impl-plans/completed/p7-cli-noko-root.md
 ```
 Expected evidence: both plan files exist, are non-empty, each `< 1000` lines, contain zero emojis, and both `rg` checks exit `0`.
 
@@ -94,7 +94,7 @@ Expected evidence: both plan files exist, are non-empty, each `< 1000` lines, co
 
 ## Completion Criteria
 - [x] `impl-plans/active/p6-plugin-host-catalog.md` authored covering D20 manifest/lifecycle/confinement/dual-transport auth, all 66 built-ins + complete 29-row external descriptor table (`W7-DES-03`), `noko-adapter`, test matrix, and `PluginSystem.lean` traceability.
-- [x] `impl-plans/active/p7-cli-noko-root.md` authored covering `HostPaths` dual sockets (`W7-DES-02`), daemon/editor runtime, `noko-events` (`U-P7-01`, `U-P7-02`, `webhooky`), all 35 `noko` CLI subcommands (`U-P7-04`, `U-P7-10`), test matrix, and Lean traceability.
+- [x] `impl-plans/completed/p7-cli-noko-root.md` authored covering `HostPaths` dual sockets (`W7-DES-02`), daemon/editor runtime, `noko-events` (`U-P7-01`, `U-P7-02`, `webhooky`), all 35 `noko` CLI subcommands (`U-P7-04`, `U-P7-10`), test matrix, and Lean traceability.
 - [x] Verification command passes with exit status `0` and both files `< 1000` lines.
 - [x] Progress Log updated.
 

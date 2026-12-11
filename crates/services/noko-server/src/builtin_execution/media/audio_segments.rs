@@ -1,6 +1,6 @@
 //! Authorized, bounded audio segmentation.
 use super::custody::{batch, fingerprint};
-use super::{MediaArtifactReference, MediaHost, ffmpeg, local, stage::BatchStage, tools};
+use super::{MediaArtifactReference, MediaHost, ffmpeg, stage::BatchStage, tools};
 use noko_session::{AdapterError, NodeOutcome, PluginAuthoredContext, PluginExecutionRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -68,7 +68,7 @@ impl MediaHost {
         {
             return Err(invalid());
         }
-        let ports = self.local.as_ref().ok_or_else(invalid)?;
+        let runner = self.container_runner.as_ref().ok_or_else(invalid)?;
         let timeout = config
             .timeout_ms
             .map(Duration::from_millis)
@@ -83,9 +83,7 @@ impl MediaHost {
             .admit(tools::AdmissionContext {
                 parent: self.pinned_root.clone(),
                 parent_path: &self.grant.output_root,
-                runner: &ports.runner,
-                pool: &ports.pool,
-                lifecycle: &ports.lifecycle,
+                runner,
                 timeout,
                 cancel: &request.cancel,
             })
@@ -105,7 +103,7 @@ impl MediaHost {
             }
             return output(&self.grant.output_root, &identity, &dir, &manifest, true);
         }
-        let mut stage = BatchStage::create(self.pinned_root.clone())?;
+        let mut stage = BatchStage::create(self.pinned_root.clone(), &self.grant.output_root)?;
         let source_path = reference.file_path.parent().ok_or_else(invalid)?;
         let source = noko_fsafe::Root::open(source_path, true, None).map_err(|_| invalid())?;
         let pin = stage.copy_input(
@@ -114,14 +112,12 @@ impl MediaHost {
             &reference,
             self.grant.max_input_bytes.min(25_000_000),
         )?;
-        let work = stage.work_path(&self.grant.output_root);
         let mut stage = Arc::new(stage);
         let probe = run(
             &admitted.ffprobe,
-            ports,
+            runner,
             &stage,
             &pin,
-            &work,
             deadline,
             timeout,
             &request.cancel,
@@ -147,10 +143,9 @@ impl MediaHost {
             .ok_or_else(invalid)?;
         let normalized = run(
             &admitted.ffmpeg,
-            ports,
+            runner,
             &stage,
             &pin,
-            &work,
             deadline,
             timeout,
             &request.cancel,
@@ -163,10 +158,9 @@ impl MediaHost {
             .replace_input(&normalized)?;
         let silence = run(
             &admitted.ffmpeg,
-            ports,
+            runner,
             &stage,
             &pin,
-            &work,
             deadline,
             timeout,
             &request.cancel,
@@ -187,10 +181,9 @@ impl MediaHost {
             cuts.push(
                 run(
                     &admitted.ffmpeg,
-                    ports,
+                    runner,
                     &stage,
                     &pin,
-                    &work,
                     deadline,
                     timeout,
                     &request.cancel,
@@ -243,10 +236,9 @@ impl MediaHost {
 #[allow(clippy::too_many_arguments)]
 async fn run(
     tool: &tools::AdmittedTool,
-    ports: &local::Ports,
+    runner: &Arc<dyn super::container::MediaContainerRunner>,
     stage: &Arc<BatchStage>,
     pin: &super::stage::InputPin,
-    work: &std::path::Path,
     deadline: tokio::time::Instant,
     timeout: Duration,
     cancel: &tokio_util::sync::CancellationToken,
@@ -254,15 +246,12 @@ async fn run(
 ) -> Result<noko_procrun::RunResult, AdapterError> {
     ffmpeg::run(ffmpeg::Execution {
         tool,
-        lifecycle: &ports.lifecycle,
-        pool: &ports.pool,
-        runner: &ports.runner,
+        runner,
         custody: stage.clone(),
         cancel,
         deadline,
         timeout,
-        work,
-        input: stage.child_input_fd(pin)?,
+        input: stage.input_mount(pin)?,
         operation,
     })
     .await

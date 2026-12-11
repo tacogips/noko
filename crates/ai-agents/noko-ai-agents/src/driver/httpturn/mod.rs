@@ -92,7 +92,8 @@ pub async fn read_error_excerpt(
         data.extend_from_slice(&chunk[..count]);
     }
     Ok(redactor
-        .redact_str(&String::from_utf8_lossy(&data))
+        .scrub_response(&String::from_utf8_lossy(&data))
+        .unwrap_or_default()
         .chars()
         .take(500)
         .collect())

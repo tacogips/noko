@@ -1,0 +1,158 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "plug-other-b2-media-detect",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"exitCode\":0,\"nodeExecutions\":1,\"recovery\":{\"attemptNumber\":1,\"childSessionIds\":[],\"entryMode\":\"run\",\"inputReusePolicy\":\"fresh-input\",\"preservedFailureEvidenceRefs\":[],\"reason\":\"initial run\"},\"rootOutput\":{\"videoFrames\":{\"cached\":false,\"dedupeThreshold\":0.15,\"frames\":[{\"path\":\"${case_tmp}\\/artifacts\\/video-frames\\/63e8af992facdc6b8d6e73e9\\/frame_000000_000.jpg\",\"timeSeconds\":0},{\"path\":\"${case_tmp}\\/artifacts\\/video-frames\\/63e8af992facdc6b8d6e73e9\\/frame_000001_000.jpg\",\"timeSeconds\":1}],\"intervalSeconds\":1,\"kept\":2,\"outputDir\":\"${case_tmp}\\/artifacts\\/video-frames\\/63e8af992facdc6b8d6e73e9\",\"sampled\":2,\"sourcePath\":\"${fixture}\\/synthetic-av.mkv\",\"status\":\"completed\"}},\"session\":{\"createdAt\":\"2026-12-10T05:26:58Z\",\"currentStepId\":\"s\",\"definitionSource\":{\"digest\":\"6674eec561866742b18a0ee9599403442f296d91149b564f5aa9094d11122c50\",\"kind\":\"file\",\"sourcePath\":\"${fixture}\\/riela\\/fixture\",\"sourceScope\":\"direct\",\"workflowName\":\"fixture\"},\"effectiveStepBudget\":4,\"entryStepId\":\"s\",\"executions\":[{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:26:58Z\",\"isRootOutput\":true,\"payload\":{\"videoFrames\":{\"cached\":false,\"dedupeThreshold\":0.15,\"frames\":[{\"path\":\"${case_tmp}\\/artifacts\\/video-frames\\/63e8af992facdc6b8d6e73e9\\/frame_000000_000.jpg\",\"timeSeconds\":0},{\"path\":\"${case_tmp}\\/artifacts\\/video-frames\\/63e8af992facdc6b8d6e73e9\\/frame_000001_000.jpg\",\"timeSeconds\":1}],\"intervalSeconds\":1,\"kept\":2,\"outputDir\":\"${case_tmp}\\/artifacts\\/video-frames\\/63e8af992facdc6b8d6e73e9\",\"sampled\":2,\"sourcePath\":\"${fixture}\\/synthetic-av.mkv\",\"status\":\"completed\"}},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"riela\\/video-frames\",\"provider\":\"riela-builtin-addon\",\"when\":{\"always\":true}},\"attempt\":1,\"createdAt\":\"2026-12-10T05:26:58Z\",\"executionId\":\"s-attempt-1-exec-1\",\"inputSnapshot\":{\"resolvedInputPayload\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"s\",\"workflowExecutionId\":\"fixture-session-1\"},\"runtime\":{\"executedNodeIds\":[],\"executedStepIds\":[],\"sessionId\":\"fixture-session-1\",\"workflowId\":\"fixture\"},\"upstream\":[]},\"variables\":{\"mediaPath\":\"${fixture}\\/synthetic-av.mkv\"}},\"nodeId\":\"video\",\"status\":\"completed\",\"stepId\":\"s\",\"updatedAt\":\"2026-12-10T05:26:58Z\"}],\"instanceBaseIdentity\":\"default\",\"instanceConfiguration\":{\"defaultVariables\":{\"mediaPath\":\"${fixture}\\/synthetic-av.mkv\"}},\"instanceIdentity\":\"default+overrides\",\"instanceKind\":\"ephemeral\",\"reviewFindings\":[],\"rootSessionId\":\"fixture-session-1\",\"sessionId\":\"fixture-session-1\",\"status\":\"completed\",\"updatedAt\":\"2026-12-10T05:26:58Z\",\"workflowId\":\"fixture\"},\"status\":\"completed\",\"transitions\":0,\"workflowId\":\"fixture\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "exitCode": 0,
+            "nodeExecutions": 1,
+            "recovery": {
+              "attemptNumber": 1,
+              "childSessionIds": [],
+              "entryMode": "run",
+              "inputReusePolicy": "fresh-input",
+              "preservedFailureEvidenceRefs": [],
+              "reason": "initial run"
+            },
+            "rootOutput": {
+              "videoFrames": {
+                "cached": false,
+                "dedupeThreshold": 0.15,
+                "frames": [
+                  {
+                    "path": "${case_tmp}/artifacts/video-frames/63e8af992facdc6b8d6e73e9/frame_000000_000.jpg",
+                    "timeSeconds": 0
+                  },
+                  {
+                    "path": "${case_tmp}/artifacts/video-frames/63e8af992facdc6b8d6e73e9/frame_000001_000.jpg",
+                    "timeSeconds": 1
+                  }
+                ],
+                "intervalSeconds": 1,
+                "kept": 2,
+                "outputDir": "${case_tmp}/artifacts/video-frames/63e8af992facdc6b8d6e73e9",
+                "sampled": 2,
+                "sourcePath": "${fixture}/synthetic-av.mkv",
+                "status": "completed"
+              }
+            },
+            "session": {
+              "createdAt": "2026-12-10T05:26:58Z",
+              "currentStepId": "s",
+              "definitionSource": {
+                "digest": "6674eec561866742b18a0ee9599403442f296d91149b564f5aa9094d11122c50",
+                "kind": "file",
+                "sourcePath": "${fixture}/riela/fixture",
+                "sourceScope": "direct",
+                "workflowName": "fixture"
+              },
+              "effectiveStepBudget": 4,
+              "entryStepId": "s",
+              "executions": [
+                {
+                  "acceptedOutput": {
+                    "acceptedAt": "2026-12-10T05:26:58Z",
+                    "isRootOutput": true,
+                    "payload": {
+                      "videoFrames": {
+                        "cached": false,
+                        "dedupeThreshold": 0.15,
+                        "frames": [
+                          {
+                            "path": "${case_tmp}/artifacts/video-frames/63e8af992facdc6b8d6e73e9/frame_000000_000.jpg",
+                            "timeSeconds": 0
+                          },
+                          {
+                            "path": "${case_tmp}/artifacts/video-frames/63e8af992facdc6b8d6e73e9/frame_000001_000.jpg",
+                            "timeSeconds": 1
+                          }
+                        ],
+                        "intervalSeconds": 1,
+                        "kept": 2,
+                        "outputDir": "${case_tmp}/artifacts/video-frames/63e8af992facdc6b8d6e73e9",
+                        "sampled": 2,
+                        "sourcePath": "${fixture}/synthetic-av.mkv",
+                        "status": "completed"
+                      }
+                    },
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "adapterOutput": {
+                    "completionPassed": true,
+                    "model": "riela/video-frames",
+                    "provider": "riela-builtin-addon",
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "attempt": 1,
+                  "createdAt": "2026-12-10T05:26:58Z",
+                  "executionId": "s-attempt-1-exec-1",
+                  "inputSnapshot": {
+                    "resolvedInputPayload": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "s",
+                        "workflowExecutionId": "fixture-session-1"
+                      },
+                      "runtime": {
+                        "executedNodeIds": [],
+                        "executedStepIds": [],
+                        "sessionId": "fixture-session-1",
+                        "workflowId": "fixture"
+                      },
+                      "upstream": []
+                    },
+                    "variables": {
+                      "mediaPath": "${fixture}/synthetic-av.mkv"
+                    }
+                  },
+                  "nodeId": "video",
+                  "status": "completed",
+                  "stepId": "s",
+                  "updatedAt": "2026-12-10T05:26:58Z"
+                }
+              ],
+              "instanceBaseIdentity": "default",
+              "instanceConfiguration": {
+                "defaultVariables": {
+                  "mediaPath": "${fixture}/synthetic-av.mkv"
+                }
+              },
+              "instanceIdentity": "default+overrides",
+              "instanceKind": "ephemeral",
+              "reviewFindings": [],
+              "rootSessionId": "fixture-session-1",
+              "sessionId": "fixture-session-1",
+              "status": "completed",
+              "updatedAt": "2026-12-10T05:26:58Z",
+              "workflowId": "fixture"
+            },
+            "status": "completed",
+            "transitions": 0,
+            "workflowId": "fixture"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

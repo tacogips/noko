@@ -43,12 +43,16 @@ pub enum BackendError {
     InvalidRange,
     #[error("entity too large")]
     EntityTooLarge,
+    #[error("recovery directory depth or count limit exceeded")]
+    RecoveryLimitExceeded,
     #[error("checksum mismatch")]
     ChecksumMismatch,
     #[error("access denied")]
     AccessDenied,
     #[error("backend unavailable")]
     Unavailable,
+    #[error("operation unsupported by the filesystem")]
+    Unsupported,
     #[error("internal error")]
     Internal,
 }

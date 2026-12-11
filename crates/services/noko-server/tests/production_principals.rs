@@ -431,6 +431,72 @@ host_scopes = ["kv:read", "owner:control", "plugin:read", "plugin:run"]
 }
 
 #[tokio::test]
+async fn loopback_probe_authenticates_read_only_and_requires_bearer() {
+    let fixture = Fixture::start().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let authority = format!("127.0.0.1:{}", addr.port());
+    let app = Arc::new(
+        HttpApplication::new(
+            ServerAdmission {
+                authority: format!("0.0.0.0:{}", addr.port()),
+                origin: "http://0.0.0.0".into(),
+                csrf_token: vec![],
+                anonymous_scope: None,
+            },
+            Arc::new(GraphqlSchema::new(
+                HostSurfaceProfile::ServeMachine,
+                fixture.graph.clone(),
+            )),
+            fixture.principals.clone(),
+            ServerIdentity::new(uuid::Uuid::new_v4(), "Fixture").unwrap(),
+        )
+        .with_loopback_alias(authority.clone(), format!("http://{authority}"))
+        .with_loopback_probe_token(Zeroizing::new("probe-fixture".into())),
+    );
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(serve(
+        listener,
+        app,
+        ConnectionLimits::default(),
+        stop.clone(),
+    ));
+    for (host, bearer, expected) in [
+        (authority.as_str(), Some("probe-fixture"), 200),
+        (authority.as_str(), None, 401),
+        ("foreign.invalid", Some("probe-fixture"), 403),
+    ] {
+        let authorization = bearer.map_or(String::new(), |token| {
+            format!("Authorization: Bearer {token}\r\n")
+        });
+        let request = format!(
+            "POST /graphql HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{authorization}\r\n{GRAPHQL}",
+            GRAPHQL.len()
+        );
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert_eq!(
+            response
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap(),
+            expected
+        );
+    }
+    let principal = fixture.graph.seen.lock().unwrap().clone().unwrap();
+    assert_eq!(principal.id, "local-probe");
+    assert!(!principal.locally_trusted);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn plugin_graphql_scope_and_all_operations_are_checked_over_http() {
     let fixture = Fixture::start().await;
     let active = fixture.issue_plugin(true, Duration::from_secs(30));

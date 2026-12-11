@@ -322,7 +322,7 @@ fn discover_paths(
         .require_current()?
         .to_str()
         .ok_or(FsafeError::InvalidPath)?;
-    let mut query = |arg: &[&str]| -> Result<String, FsafeError> {
+    let mut query = || -> Result<Vec<String>, FsafeError> {
         if let Some((layout, config)) = trusted {
             layout.require_current()?;
             config.require_current()?;
@@ -395,11 +395,24 @@ fn discover_paths(
             }
             spec.args.splice(1..1, args);
         }
-        spec.args.extend(arg.iter().map(|s| (*s).to_owned()));
+        spec.args.extend(
+            [
+                "--show-toplevel",
+                "--absolute-git-dir",
+                "--git-common-dir",
+                "--git-path",
+                "objects",
+                "--git-path",
+                "index",
+                "--show-object-format",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
         spec.deadline = Some(deadline);
-        spec.stdout_limit = Some(4096);
+        spec.stdout_limit = Some(24576);
         spec.stderr_limit = Some(4096);
-        spec.output_limit = Some(8192);
+        spec.output_limit = Some(28672);
         let result = run(spec);
         if let Some((layout, config)) = trusted {
             layout
@@ -416,25 +429,32 @@ fn discover_paths(
             || result.signaled
             || result.truncated
             || result.survivors != 0
-            || result.stdout.len() > 4096
+            || result.stdout.len() > 24576
             || result.stderr.len() > 4096
         {
             return Err(FsafeError::InvalidPath);
         }
         let text = std::str::from_utf8(&result.stdout).map_err(|_| FsafeError::InvalidPath)?;
         let value = text.strip_suffix('\n').ok_or(FsafeError::InvalidPath)?;
-        if value.is_empty() || value.contains(['\n', '\r', '\0']) {
+        let lines: Vec<String> = value.split('\n').map(str::to_owned).collect();
+        if lines.len() != 6
+            || lines
+                .iter()
+                .any(|line| line.is_empty() || line.len() > 4095 || line.contains(['\r', '\0']))
+        {
             return Err(FsafeError::InvalidPath);
         }
-        Ok(value.to_owned())
+        Ok(lines)
     };
+    // A single rev-parse emits all six values in order; discovery still runs twice.
+    let values = query()?;
     let paths = RepositoryPaths {
-        top_level: query(&["--show-toplevel"])?.into(),
-        git_dir: query(&["--absolute-git-dir"])?.into(),
-        common_dir: query(&["--git-common-dir"])?.into(),
-        objects: query(&["--git-path", "objects"])?.into(),
-        index: query(&["--git-path", "index"])?.into(),
-        object_format: query(&["--show-object-format"])?,
+        top_level: values[0].clone().into(),
+        git_dir: values[1].clone().into(),
+        common_dir: values[2].clone().into(),
+        objects: values[3].clone().into(),
+        index: values[4].clone().into(),
+        object_format: values[5].clone(),
     };
     if let Some((layout, _)) = trusted
         && (paths.top_level != layout.top_level()

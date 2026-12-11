@@ -105,6 +105,124 @@ fn timeout_admission_rejects_mismatched_route_kind() {
 
 struct PluginFixture;
 
+#[derive(Default)]
+struct RouteClaim(std::sync::Mutex<Vec<String>>);
+impl noko_session::ClaimedSessionStore for RouteClaim {
+    fn record_route(
+        &self,
+        _: &SessionSnapshot,
+        _: &ExecutionId,
+        identity: &str,
+    ) -> Result<(), noko_session::StoreError> {
+        self.0.lock().unwrap().push(identity.to_owned());
+        Ok(())
+    }
+    fn save_claimed(
+        &self,
+        _: &SessionSnapshot,
+        _: &SessionSnapshot,
+    ) -> Result<(), noko_session::StoreError> {
+        unreachable!()
+    }
+    fn release_claimed(
+        &self,
+        _: &SessionSnapshot,
+        _: &SessionSnapshot,
+    ) -> Result<(), noko_session::StoreError> {
+        unreachable!()
+    }
+    fn transfer_claimed(
+        &self,
+        _: &SessionSnapshot,
+        _: &SessionSnapshot,
+        _: &ExecutionId,
+    ) -> Result<(), noko_session::StoreError> {
+        unreachable!()
+    }
+    fn settle_claimed(
+        &self,
+        _: &SessionSnapshot,
+        _: &SessionSnapshot,
+        _: &ExecutionId,
+        _: bool,
+    ) -> Result<(), noko_session::StoreError> {
+        unreachable!()
+    }
+    fn publish_claimed(
+        &self,
+        _: &SessionSnapshot,
+        _: &SessionSnapshot,
+        _: &ExecutionId,
+        _: bool,
+        _: Option<&noko_session::AcceptedReviewReceipt>,
+    ) -> Result<(), noko_session::StoreError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn external_projection_claim_records_only_validated_route() {
+    let definition = WorkflowDefinition::materialize(
+        serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n", "kind":"projection"}]}))
+            .unwrap(),
+    )
+    .unwrap();
+    let catalog = PluginCatalog::default();
+    let workflow = Arc::new(
+        DefaultValidator
+            .validate(
+                definition,
+                &ValidationContext {
+                    catalog: &catalog,
+                    actions: &[],
+                },
+            )
+            .unwrap(),
+    );
+    let driver = DispatchDriver {
+        workflow: workflow.clone(),
+        nodes: BTreeMap::from([(NodeId::new("n").unwrap(), DispatchNode::Projection)]),
+        monitored: Arc::new(PluginFixture),
+        output: Arc::new(PluginFixture),
+        clock: Arc::new(SystemClock),
+        plugin_resolver: None,
+        plugin_executor: None,
+        projector: Arc::new(PluginFixture),
+        distributed: None,
+    };
+    let mut child = snapshot(&workflow);
+    child.metadata = json!({"externalPinChain": [{}]});
+    let claim = RouteClaim::default();
+    let execution = ExecutionId::new("exec").unwrap();
+    let step = &workflow.steps[0];
+    let _ = driver
+        .execute_claimed_owned(
+            step,
+            &child,
+            &execution,
+            CancellationToken::new(),
+            None,
+            Some(&claim),
+        )
+        .await;
+    assert_eq!(*claim.0.lock().unwrap(), ["noko:projection:v1"]);
+    child.workflow_id = noko_workflow::model::WorkflowId::new("other").unwrap();
+    assert!(
+        driver
+            .execute_claimed_owned(
+                step,
+                &child,
+                &execution,
+                CancellationToken::new(),
+                None,
+                Some(&claim)
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(claim.0.lock().unwrap().len(), 1);
+}
+
 struct TimeoutFixture(bool);
 impl PluginExecutor for TimeoutFixture {
     fn supports_step_timeout(
@@ -335,6 +453,9 @@ impl MonitoredOutput for PluginFixture {
 }
 
 impl StepExecutionDriver for PluginFixture {
+    fn max_fanout_concurrency(&self) -> usize {
+        3
+    }
     fn execute_and_validate<'a>(
         &'a self,
         _: &'a ValidatedStep,
@@ -503,3 +624,278 @@ fn placed_kind_must_exactly_match_preflight() {
     });
     assert!(!route_matches(&agent, &request));
 }
+
+#[test]
+fn nested_dispatch_wrappers_forward_external_resolver() {
+    use crate::runner::fanout::external::{
+        CalleeDefinition, CalleeRequest, CalleeResolutionError, ExternalCalleeResolver,
+        WithExternalCallees,
+    };
+    struct Resolver(PluginCatalog);
+    impl ExternalCalleeResolver for Resolver {
+        fn resolve(
+            &self,
+            _: &CalleeRequest<'_>,
+        ) -> Result<CalleeDefinition, CalleeResolutionError> {
+            Err(CalleeResolutionError::Unknown)
+        }
+        fn validation_context(&self) -> ValidationContext<'_> {
+            ValidationContext {
+                catalog: &self.0,
+                actions: &[],
+            }
+        }
+        fn driver(
+            &self,
+            _: &crate::preflight::ValidatedRun,
+            _: &noko_workflow::validate::NodePayloads,
+        ) -> Result<Arc<dyn StepExecutionDriver>, CalleeResolutionError> {
+            Err(CalleeResolutionError::Unknown)
+        }
+    }
+    let definition = WorkflowDefinition::materialize(
+        serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n", "kind":"agent"}]})).unwrap(),
+    )
+    .unwrap();
+    let catalog = PluginCatalog::default();
+    let workflow = Arc::new(
+        DefaultValidator
+            .validate(
+                definition,
+                &ValidationContext {
+                    catalog: &catalog,
+                    actions: &[],
+                },
+            )
+            .unwrap(),
+    );
+    let make = |monitored: Arc<dyn StepExecutionDriver>| DispatchDriver {
+        workflow: workflow.clone(),
+        nodes: BTreeMap::new(),
+        monitored,
+        output: Arc::new(PluginFixture),
+        clock: Arc::new(SystemClock),
+        plugin_resolver: None,
+        plugin_executor: None,
+        projector: Arc::new(PluginFixture),
+        distributed: None,
+    };
+    let resolver = Arc::new(Resolver(PluginCatalog::default()));
+    let inner = WithExternalCallees {
+        inner: PluginFixture,
+        resolver,
+    };
+    let outer = make(Arc::new(make(Arc::new(inner))));
+    assert!(outer.external_callees().is_some());
+    assert_eq!(outer.max_fanout_concurrency(), 3);
+}
+
+struct WorkerDispatchFixture(std::sync::atomic::AtomicUsize);
+impl StepExecutionDriver for WorkerDispatchFixture {
+    fn execute_and_validate<'a>(
+        &'a self,
+        _: &'a ValidatedStep,
+        _: &'a SessionSnapshot,
+        _: &'a ExecutionId,
+        _: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            Ok(StagedStepOutput {
+                accepted_output: json!({}),
+                pending_route_publication: json!({}),
+            })
+        })
+    }
+    fn publish(
+        &self,
+        _: &ValidatedStep,
+        _: &SessionSnapshot,
+        _: &StepExecution,
+    ) -> Result<Option<StepId>, String> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn worker_model_policy_is_enforced_before_agent_dispatch() {
+    for (role, model, base_url, expected) in [
+        (Some("worker"), Some("model-a"), false, None),
+        (Some("manager"), Some("model-b"), false, None),
+        (None, Some("model-b"), false, None),
+        (
+            Some("worker"),
+            Some(""),
+            true,
+            Some("process.requiredWorkerModel: step worker model custom, required model-a"),
+        ),
+        (
+            Some("worker"),
+            Some("model-b"),
+            false,
+            Some("process.requiredWorkerModel: step worker model model-b, required model-a"),
+        ),
+        (
+            Some("worker"),
+            None,
+            false,
+            Some("process.requiredWorkerModel: step worker model <empty>, required model-a"),
+        ),
+    ] {
+        let node = json!({"id":"n", "kind":"agent"});
+        let mut payload = json!({"nodeType":"agent"});
+        if let Some(model) = model {
+            payload["model"] = json!(model);
+        }
+        if base_url {
+            payload["baseURL"] = json!("https://example.invalid");
+        }
+        let payloads =
+            noko_workflow::validate::NodePayloads::from([(NodeId::new("n").unwrap(), payload)]);
+        let mut step = json!({"id":"worker", "nodeId":"n"});
+        if let Some(role) = role {
+            step["role"] = json!(role);
+        }
+        let definition = WorkflowDefinition::materialize(
+            serde_json::from_value(json!({
+                "id":"demo", "nodes":[node], "steps":[step],
+                "loop":{"policies":{"process":{"requiredWorkerModel":"model-a"}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let catalog = PluginCatalog::default();
+        let workflow = Arc::new(
+            DefaultValidator
+                .validate_with_payloads(
+                    definition,
+                    &payloads,
+                    &ValidationContext {
+                        catalog: &catalog,
+                        actions: &[],
+                    },
+                )
+                .unwrap(),
+        );
+        let fixture = Arc::new(WorkerDispatchFixture(std::sync::atomic::AtomicUsize::new(
+            0,
+        )));
+        let driver = DispatchDriver {
+            workflow: workflow.clone(),
+            nodes: BTreeMap::from([(NodeId::new("n").unwrap(), DispatchNode::Monitored)]),
+            monitored: fixture.clone(),
+            output: Arc::new(PluginFixture),
+            clock: Arc::new(SystemClock),
+            plugin_resolver: None,
+            plugin_executor: None,
+            projector: Arc::new(PluginFixture),
+            distributed: None,
+        };
+        let result = driver
+            .execute_and_validate(
+                &workflow.steps[0],
+                &snapshot(&workflow),
+                &ExecutionId::new("exec").unwrap(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(
+            fixture.0.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(expected.is_none())
+        );
+        match expected {
+            None => assert!(result.is_ok()),
+            Some(message) => {
+                let error = result.err().expect("worker model must be denied");
+                assert_eq!(error.kind, FailureKind::PolicyBlocked);
+                assert_eq!(error.message, message);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn worker_model_uses_validated_agent_payload_for_registry_and_inline_nodes() {
+    // `shape` is the resolved payload form: explicit nodeType, a legacy
+    // backend pin without nodeType, or a backend policy supplying the model.
+    for (registry, shape, model, accepted) in [
+        (true, "typed", "model-a", true),
+        (true, "typed", "model-b", false),
+        (false, "typed", "model-a", true),
+        (false, "typed", "model-b", false),
+        (true, "legacy", "model-a", true),
+        (true, "legacy", "model-b", false),
+        (true, "policy", "model-a", true),
+        (true, "policy", "model-b", false),
+    ] {
+        let node = if registry {
+            json!({"id":"n", "kind":"task"})
+        } else {
+            json!({"id":"n", "kind":"agent"})
+        };
+        let mut source = json!({"id":"demo", "steps":[{"id":"worker", "nodeId":"n", "role":"worker"}],
+            "loop":{"policies":{"process":{"requiredWorkerModel":"model-a"}}}});
+        source[if registry { "nodeRegistry" } else { "nodes" }] = json!([node]);
+        let definition =
+            WorkflowDefinition::materialize(serde_json::from_value(source).unwrap()).unwrap();
+        let payloads = noko_workflow::validate::NodePayloads::from([(
+            NodeId::new("n").unwrap(),
+            match shape {
+                "typed" => json!({"nodeType":"agent", "model":model}),
+                "legacy" => json!({"executionBackend":"codex-agent", "model":model}),
+                _ => json!({"backendPolicy":{"allowed":["codex-agent"], "preferred":[],
+                    "modelByBackend":["codex-agent", model]}}),
+            },
+        )]);
+        let catalog = PluginCatalog::default();
+        let workflow = Arc::new(
+            DefaultValidator
+                .validate_with_payloads(
+                    definition,
+                    &payloads,
+                    &ValidationContext {
+                        catalog: &catalog,
+                        actions: &[],
+                    },
+                )
+                .unwrap(),
+        );
+        let fixture = Arc::new(WorkerDispatchFixture(Default::default()));
+        let driver = DispatchDriver {
+            workflow: workflow.clone(),
+            nodes: BTreeMap::from([(NodeId::new("n").unwrap(), DispatchNode::Monitored)]),
+            monitored: fixture.clone(),
+            output: Arc::new(PluginFixture),
+            clock: Arc::new(SystemClock),
+            plugin_resolver: None,
+            plugin_executor: None,
+            projector: Arc::new(PluginFixture),
+            distributed: None,
+        };
+        let result = driver
+            .execute_and_validate(
+                &workflow.steps[0],
+                &snapshot(&workflow),
+                &ExecutionId::new("exec").unwrap(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(
+            fixture.0.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(accepted),
+            "{shape} {model}"
+        );
+        if accepted {
+            assert!(result.is_ok());
+        } else {
+            let error = result.err().expect("worker model must be denied");
+            assert_eq!(error.kind, FailureKind::PolicyBlocked);
+            assert_eq!(
+                error.message,
+                "process.requiredWorkerModel: step worker model model-b, required model-a"
+            );
+        }
+    }
+}
+
+mod stall_policy_test;

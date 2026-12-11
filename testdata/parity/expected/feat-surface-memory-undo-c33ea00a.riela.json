@@ -1,0 +1,166 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-memory-undo-c33ea00a",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"databasePath\":\"${fixture}\\/memory\\/demo.sqlite\",\"memoryId\":\"demo\",\"record\":{\"files\":[],\"memoryId\":\"demo\",\"payload\":{\"text\":\"before\"},\"recordId\":1,\"registeredAt\":\"2026-12-10T05:25:00Z\",\"relatedRecordIds\":[],\"tags\":[],\"workflowId\":\"wf\"}}\n",
+        "stderr": "",
+        "events": [
+          {
+            "databasePath": "${fixture}/memory/demo.sqlite",
+            "memoryId": "demo",
+            "record": {
+              "files": [],
+              "memoryId": "demo",
+              "payload": {
+                "text": "before"
+              },
+              "recordId": 1,
+              "registeredAt": "2026-12-10T05:25:00Z",
+              "relatedRecordIds": [],
+              "tags": [],
+              "workflowId": "wf"
+            }
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"databasePath\":\"${fixture}\\/memory\\/demo.sqlite\",\"memoryId\":\"demo\",\"record\":{\"files\":[],\"memoryId\":\"demo\",\"payload\":{\"text\":\"after\"},\"recordId\":1,\"registeredAt\":\"2026-12-10T05:25:00Z\",\"relatedRecordIds\":[],\"tags\":[],\"workflowId\":\"wf\"},\"updated\":true}\n",
+        "stderr": "",
+        "events": [
+          {
+            "databasePath": "${fixture}/memory/demo.sqlite",
+            "memoryId": "demo",
+            "record": {
+              "files": [],
+              "memoryId": "demo",
+              "payload": {
+                "text": "after"
+              },
+              "recordId": 1,
+              "registeredAt": "2026-12-10T05:25:00Z",
+              "relatedRecordIds": [],
+              "tags": [],
+              "workflowId": "wf"
+            },
+            "updated": true
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"fromVersion\":2,\"headVersion\":1,\"record\":{\"files\":[],\"memoryId\":\"demo\",\"payload\":{\"text\":\"before\"},\"recordId\":1,\"registeredAt\":\"2026-12-10T05:25:00Z\",\"relatedRecordIds\":[],\"tags\":[],\"workflowId\":\"wf\"},\"revision\":3}\n",
+        "stderr": "",
+        "events": [
+          {
+            "fromVersion": 2,
+            "headVersion": 1,
+            "record": {
+              "files": [],
+              "memoryId": "demo",
+              "payload": {
+                "text": "before"
+              },
+              "recordId": 1,
+              "registeredAt": "2026-12-10T05:25:00Z",
+              "relatedRecordIds": [],
+              "tags": [],
+              "workflowId": "wf"
+            },
+            "revision": 3
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"allWorkflows\":false,\"databasePath\":\"${fixture}\\/memory\\/demo.sqlite\",\"limit\":30,\"matchPatterns\":[],\"maxPayloadBytes\":1000000,\"memoryId\":\"demo\",\"records\":[{\"files\":[],\"memoryId\":\"demo\",\"payload\":{\"text\":\"before\"},\"recordId\":1,\"registeredAt\":\"2026-12-10T05:25:00Z\",\"relatedRecordIds\":[],\"tags\":[],\"workflowId\":\"wf\"}],\"relatedRecordIds\":[],\"tags\":[],\"workflowId\":\"wf\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "allWorkflows": false,
+            "databasePath": "${fixture}/memory/demo.sqlite",
+            "limit": 30,
+            "matchPatterns": [],
+            "maxPayloadBytes": 1000000,
+            "memoryId": "demo",
+            "records": [
+              {
+                "files": [],
+                "memoryId": "demo",
+                "payload": {
+                  "text": "before"
+                },
+                "recordId": 1,
+                "registeredAt": "2026-12-10T05:25:00Z",
+                "relatedRecordIds": [],
+                "tags": [],
+                "workflowId": "wf"
+              }
+            ],
+            "relatedRecordIds": [],
+            "tags": [],
+            "workflowId": "wf"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"undo\",\"error\":\"memory undo requires a memory id\",\"exitCode\":2,\"scope\":\"memory\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "undo",
+            "error": "memory undo requires a memory id",
+            "exitCode": 2,
+            "scope": "memory"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

@@ -381,17 +381,16 @@ fn mock(
 {
     move |spec| {
         assert!(!spec.inherit_env);
-        assert_eq!(spec.stdout_limit, Some(4096));
-        let arg = spec.args.last().unwrap().as_str();
-        let value = match arg {
-            "--show-toplevel" => paths.top_level.to_str().unwrap(),
-            "--absolute-git-dir" => paths.git_dir.to_str().unwrap(),
-            "--git-common-dir" => paths.common_dir.to_str().unwrap(),
-            "objects" => paths.objects.to_str().unwrap(),
-            "index" => paths.index.to_str().unwrap(),
-            "--show-object-format" => &paths.object_format,
-            _ => panic!("unexpected discovery"),
-        };
+        assert_eq!(spec.stdout_limit, Some(24576));
+        let value = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
+            paths.top_level.display(),
+            paths.git_dir.display(),
+            paths.common_dir.display(),
+            paths.objects.display(),
+            paths.index.display(),
+            paths.object_format
+        );
         Ok(noko_procrun::RunResult {
             stdout: format!("{value}\n").into_bytes(),
             ..Default::default()
@@ -474,11 +473,10 @@ fn discovery_rejects_failed_oversized_and_changing_results() {
     let mut original = mock(&repository.paths);
     let mut changed = |spec| {
         count += 1;
-        if count == 7 {
-            Ok(noko_procrun::RunResult {
-                stdout: b"/different\n".to_vec(),
-                ..Default::default()
-            })
+        if count == 2 {
+            let mut result = original(spec)?;
+            result.stdout[0] = b'X';
+            Ok(result)
         } else {
             original(spec)
         }
@@ -567,7 +565,9 @@ fn prepare_uses_confined_private_index_and_rejects_policy_violations() {
         let mut commands = Vec::new();
         let mut diff_count = 0;
         let mut run = |spec: noko_procrun::CommandSpec| {
-            if spec.stdout_limit == Some(4096) {
+            if spec.args.contains(&"rev-parse".into())
+                && spec.args.contains(&"--show-object-format".into())
+            {
                 return discovery(spec);
             }
             assert!(!spec.inherit_env);
@@ -753,8 +753,8 @@ fn ref_cas_uses_expected_old_oid_and_treats_effect_failures_as_ambiguous() {
                     ]
                 );
                 let expected = format!(
-                    "start\0option no-deref\0symref-verify HEAD\0{}\0option no-deref\0update {}\0{}\0{}\0prepare\0commit\0",
-                    journal.branch, journal.branch, journal.candidate, journal.parent
+                    "start\0option no-deref\0update {}\0{}\0{}\0prepare\0commit\0",
+                    journal.branch, journal.candidate, journal.parent
                 );
                 assert_eq!(spec.stdin.as_deref(), Some(expected.as_bytes()));
                 Ok(noko_procrun::RunResult {
@@ -873,7 +873,9 @@ fn production_backend_observes_and_synchronizes_using_git_commands() {
     let mut synchronized = false;
     let mut read_tree = 0;
     let mut run = |spec: noko_procrun::CommandSpec| {
-        if spec.stdout_limit == Some(4096) {
+        if spec.args.contains(&"rev-parse".into())
+            && spec.args.contains(&"--show-object-format".into())
+        {
             return discovery(spec);
         }
         assert!(!spec.env.iter().any(|(key, _)| key == "GIT_INDEX_FILE"));

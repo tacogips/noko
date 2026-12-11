@@ -3,6 +3,8 @@
 //! Notification helper protocol and discovery. Ad-hoc signing can change the
 //! application's identity and reset previously granted macOS permissions.
 
+pub mod bundle;
+
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +12,10 @@ use serde_json::Value;
 
 /// TCC usage descriptions embedded in the standalone executable's bundle.
 pub const APPLE_INFO_PLIST: &str = include_str!("../assets/NokoAppleInfo.plist.tmpl");
+/// Bundle metadata for the notifier application.
+pub const NOTIFIER_INFO_PLIST: &str = include_str!("../assets/NokoAppleNotifierInfo.plist.tmpl");
+/// Source for the notifier application.
+pub const NOTIFIER_SWIFT_SOURCE: &str = include_str!("../assets/NokoAppleNotifier.swift");
 /// Wire protocol version supported by the notifier helper.
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -86,6 +92,24 @@ pub fn helper_candidates(configured: Option<&Path>, prefix: &Path, home: &Path) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notifier_assets_are_embedded() {
+        for value in [
+            "com.tacogips.noko-apple.notifier",
+            "NokoAppleNotifier",
+            "CFBundleExecutable",
+            "CFBundlePackageType",
+            "APPL",
+            "LSUIElement",
+            "<true/>",
+            "0.1.0",
+        ] {
+            assert!(NOTIFIER_INFO_PLIST.contains(value), "missing {value}");
+        }
+        assert!(!NOTIFIER_INFO_PLIST.to_ascii_lowercase().contains("gateway"));
+        assert!(NOTIFIER_SWIFT_SOURCE.contains("--protocol-check"));
+    }
 
     #[test]
     fn plist_contains_all_required_privacy_keys() {

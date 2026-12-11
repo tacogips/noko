@@ -139,11 +139,7 @@ pub(super) async fn run(
                 "SELECT session_id FROM workflow_execution_owners WHERE owner = 'fixture' ORDER BY rowid DESC LIMIT 1", [], |row| row.get(0)).unwrap())).unwrap();
             let result = control
                 .stop_session(
-                    &ExecutionPrincipal {
-                        id: "fixture".into(),
-                        locally_trusted: true,
-                        scope: Scope::Operate,
-                    },
+                    &ExecutionPrincipal::for_test("fixture", Scope::Operate, true),
                     StopSessionInput {
                         workflow_id: "default".into(),
                         session_id: session,

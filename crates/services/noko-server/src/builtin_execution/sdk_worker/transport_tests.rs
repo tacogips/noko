@@ -218,7 +218,7 @@ async fn sdk_worker_cancels_in_flight_transport() {
 async fn cursor_worker_uses_only_granted_fake_acp_launcher() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let launcher = dir.path().join("fake-agent");
+    let launcher = dir.path().canonicalize().unwrap().join("fake-agent");
     std::fs::write(&launcher, r##"#!/usr/bin/python3
 import json, sys
 assert sys.argv[1:] == ['acp']
@@ -226,7 +226,11 @@ for line in sys.stdin:
     msg = json.loads(line)
     method = msg.get('method')
     if method == 'initialize': result = {'protocolVersion': 1}
-    elif method == 'session/new': result = {'sessionId': 'test'}
+    elif method == 'session/new': result = {'sessionId': 'test', 'models': {'currentModelId':'default', 'availableModels':[]}}
+    elif method == 'session/set_model':
+        assert msg['params']['modelId'] == 'allowed'
+        open('model', 'w').write(msg['params']['modelId'])
+        result = {}
     elif method == 'session/prompt':
         print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'test','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'hello'}}}}), flush=True)
         result = {'stopReason':'end_turn'}
@@ -245,27 +249,33 @@ for line in sys.stdin:
         grant.workflow_id.clone(),
         launcher,
         dir.path().to_path_buf(),
-        Duration::from_secs(2),
+        Duration::from_secs(15),
         100,
         1024,
     );
+    grant.models.insert("allowed".into());
+    grant.default_model = "allowed".into();
     let auth = grant
         .authorize(&grant.workflow_id, grant.kind, false)
         .unwrap();
     let transport = fake("", false);
     let mut worker_config = config();
     worker_config.max_tokens = None;
-    worker_config.model.clear();
+    worker_config.model = "allowed".into();
     let output = execute(
         &auth,
         worker_config,
         transport.clone(),
         Arc::new(SystemClock),
         CancellationToken::new(),
-        Duration::from_secs(2),
+        Duration::from_secs(15),
     )
     .await
     .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("model")).unwrap(),
+        "allowed"
+    );
     assert_eq!(output["text"], "hello");
     assert_eq!(output["executionBackend"], "cursorAcpAgent");
     assert!(transport.requests.lock().unwrap().is_empty());

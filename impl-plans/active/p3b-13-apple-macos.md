@@ -73,3 +73,16 @@ Run in foreground after `p3b-13f-apple-tiers-bins`:
 
 ### Session: 2026-11-29 — `IMPL-03B-CONT` reconciliation & decomposition
 - **Status**: Reconciled with `IMPL-03B-CONT-DREV-02` (`cli-full`-only hidden audio dispatch superseding umbrella `phone::audiocmd`) and `IMPL-03B-CONT-DREV-03` / `PREV-01` (`NokoAppleNotifier.app` staging + `cargo rustc` Mach-O `__TEXT,__info_plist` link + `/usr/bin/otool -P` / `/usr/bin/plutil -lint -` inspection) and partitioned into 6 write-disjoint executable plans (`p3b-13a`..`p3b-13f`).
+
+### Session: 2026-12-03 (P11-FIX-BIN-APPLE review)
+- Linux verification remains a gap: the `noko-verify` Lima guest is aarch64, has no Cargo or mise available, and does not mount this checkout. See `target/IMPL-07/evidence/P11-FIX-BIN-APPLE/linux-guest.log` (exit 1). The required Linux x86_64 tests were not run.
+
+### Session: 2026-12-03 (P11-PLUG-APPLE-CLI-BINS)
+- Implemented tier-aware GraphQL and schema dispatch, production binary composition, and mailbox-safe identifiers and scoped cursors. Reader mutation and hidden-command gates and full fake mutation coverage were exercised.
+- Evidence: `target/IMPL-07/evidence/P11-PLUG-APPLE-CLI-BINS/summary.md`. Formatting, strict clippy, 116 Apple-only tests, architecture, release build, smoke, plist link and inspection passed. The combined suite and plist staging command remain blocked by the `noko-release-units::release::incremental_catalog_and_tier_bindings` workspace catalog assertion; the helper staging test passed and the plist freshness check passed separately.
+- Linux x86_64 verification remains unexecuted; the available Lima guest is aarch64 and lacks the required toolchain and checkout. Completion criteria remain open.
+
+### Session: 2026-12-03 (P11 CLI review repair)
+- Added positional global flag and terminator coverage, GraphQL input cases, reader composition mutation gates, and a full-tier fake data mutation.
+- The Apple-only suite passed 120 tests; formatting, strict clippy, architecture, release, smoke, plist linking and inspection, hygiene and freshness passed. The combined suite and plist-stage still fail the release-unit workspace catalog assertion; helper staging and plist freshness passed separately. See `target/IMPL-07/evidence/P11-PLUG-APPLE-CLI-BINS/summary.md`.
+- Linux x86_64 verification remains unexecuted; the available guest is aarch64 and lacks the toolchain and checkout. Completion criteria remain open.

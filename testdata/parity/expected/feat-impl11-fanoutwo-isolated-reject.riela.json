@@ -1,0 +1,32 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-impl11-fanoutwo-isolated-reject",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "{\"error\":\"invalidWorkflow(\\\"workflow.steps.source.transitions.fanout.writeOwnership: step \\\\'source\\\\' uses fanout writeOwnership isolated-workspace, which this runner does not support yet\\\")\",\"exitCode\":1,\"sessionStore\":\"${case_tmp}\\/sessions\",\"status\":\"failed\",\"target\":\"fanoutwo\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "error": "invalidWorkflow(\"workflow.steps.source.transitions.fanout.writeOwnership: step \\'source\\' uses fanout writeOwnership isolated-workspace, which this runner does not support yet\")",
+            "exitCode": 1,
+            "sessionStore": "${case_tmp}/sessions",
+            "status": "failed",
+            "target": "fanoutwo"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

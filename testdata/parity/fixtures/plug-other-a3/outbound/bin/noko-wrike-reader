@@ -1,0 +1,4 @@
+#!/bin/sh
+export WRIKE_GATEWAY_API_BASE_URL="${mock:wrike}/api/v4"
+export WRIKE_GATEWAY_ACCESS_TOKEN=synthetic-token
+exec "${prebuilt_bin}/noko-wrike-reader" "$@"

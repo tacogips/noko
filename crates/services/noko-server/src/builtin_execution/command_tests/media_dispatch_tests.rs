@@ -59,6 +59,9 @@ impl StepExecutionDriver for Ports {
     }
 }
 impl NativeHost for Ports {
+    fn allow_legacy_unqualified_inputs(&self) -> bool {
+        true
+    }
     fn inputs(&self, _: &NodeId) -> Result<NativeInputs, ExecutionRejection> {
         unreachable!()
     }
@@ -278,6 +281,10 @@ impl ProcessRunner for LocalFake {
         Box::pin(async move {
             assert_eq!(spec.stdin.as_deref(), Some(b"synthetic text".as_slice()));
             assert!(!spec.inherit_env);
+            assert!(spec.env.iter().all(|(key, value)| {
+                !key.contains("unrelated-provider-secret")
+                    && !value.contains("unrelated-provider-secret")
+            }));
             let audio = b"RIFF....WAVEgenerated synthetic waveform bytes for catalog testing";
             if self.apple {
                 assert_eq!(spec.path, std::path::Path::new("/usr/bin/say"));
@@ -355,7 +362,16 @@ async fn catalog_local_providers_publish_synthetic_audio() {
             tools: None,
             artifacts: Default::default(),
             output_root: output_root.clone(),
-            providers: Default::default(),
+            providers: [(
+                noko_ai_agents::utilities::synthesis::Provider::ElevenLabs,
+                MediaProviderGrant {
+                    base_url: "https://example.invalid".into(),
+                    credential: Some("unrelated-provider-secret".into()),
+                    default_model: None,
+                    models: Default::default(),
+                },
+            )]
+            .into(),
             default_provider: None,
             timeout: Duration::from_secs(2),
         });

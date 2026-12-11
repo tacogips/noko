@@ -1,0 +1,25 @@
+# Per-row lifecycle probes; broader behavior remains unverified.
+
+[[mapping]]
+id = "plugin:google-analytics:actions:admin"
+scenarios = ["plug-plugin-google-analytics-actions-admin-607416e6"]
+
+[[mapping]]
+id = "plugin:google-analytics:actions:read"
+scenarios = ["plug-plugin-google-analytics-actions-read-ff7d12c8"]
+
+[[mapping]]
+id = "plugin:google-analytics:actions:write"
+scenarios = ["plug-plugin-google-analytics-actions-write-54afd6f5"]
+
+[[mapping]]
+id = "plugin:google-analytics:commands:google-analytics-admin"
+scenarios = ["plug-plugin-google-analytics-commands-google-analytics-admin-9ffbd6f0"]
+
+[[mapping]]
+id = "plugin:google-analytics:commands:google-analytics-reader"
+scenarios = ["plug-plugin-google-analytics-commands-google-analytics-reader-0625f24a"]
+
+[[mapping]]
+id = "plugin:google-analytics:commands:google-analytics-writer"
+scenarios = ["plug-plugin-google-analytics-commands-google-analytics-writer-666b8391"]

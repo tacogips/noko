@@ -1,0 +1,1 @@
+{"id": "main-worker", "nodeType": "agent", "description": "Synthetic ACP worker", "executionBackend": "codex-agent", "model": "gpt-5", "promptTemplate": "Return the synthetic result."}

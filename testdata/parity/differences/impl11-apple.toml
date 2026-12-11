@@ -1,0 +1,12 @@
+[[difference]]
+id = "DIFF-I11-APPLE-01"
+case_ids = ["feat-impl11-apple-plugin-projection"]
+class = "upstream-absent"
+decision_ref = "D24/D31"
+origin = "apple-container-plugin-projection"
+reason = "Apple Container PluginIpc must fail closed when the virtiofs Unix socket probe fails. The listener fixture does not yet expose that outcome to the parity runner; this contract remains unverified."
+test = "feat-impl11-apple-plugin-projection"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverified-fail-closed"
+stdout_contract = "literal:"

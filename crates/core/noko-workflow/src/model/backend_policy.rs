@@ -26,6 +26,10 @@ fn serialize_models<S: Serializer>(
         Backend::CodexAgent => "codex-agent",
         Backend::ClaudeCodeAgent => "claude-code-agent",
         Backend::CursorCliAgent => "cursor-cli-agent",
+        Backend::KiroAcpAgent => "kiro-acp-agent",
+        Backend::OpenCodeAcpAgent => "opencode-acp-agent",
+        Backend::PiRpcAgent => "pi-rpc-agent",
+        Backend::AntigravityAgent => "antigravity-agent",
         Backend::OpenAi => "official/openai-sdk",
         Backend::Anthropic => "official/anthropic-sdk",
         Backend::Gemini => "official/gemini-sdk",
@@ -95,6 +99,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(policy).unwrap()["modelByBackend"],
             json!(["claude-code-agent", "b", "codex-agent", "a"])
+        );
+    }
+    #[test]
+    fn antigravity_backend_wire_name_sorts_first() {
+        let policy: BackendPolicy = serde_json::from_value(json!({"allowed":["codex-agent", "antigravity-agent"], "preferred":[], "modelByBackend":["codex-agent","a","antigravity-agent","b"]})).unwrap();
+        assert_eq!(
+            serde_json::to_value(policy).unwrap()["modelByBackend"],
+            json!(["antigravity-agent", "b", "codex-agent", "a"])
         );
     }
 }

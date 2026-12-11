@@ -1,0 +1,36 @@
+[[mapping]]
+id = "surface:events.emit"
+scenarios = ["feat-surface-events-emit-43532a85"]
+
+[[mapping]]
+id = "surface:events.list"
+scenarios = ["feat-surface-events-list-a0680dc3"]
+
+[[mapping]]
+id = "surface:events.replay"
+scenarios = ["feat-surface-events-replay-abf7655e"]
+
+[[mapping]]
+id = "surface:events.replies"
+scenarios = ["feat-surface-events-replies-c6f681ae"]
+
+[[mapping]]
+id = "surface:events.schedules-cancel"
+scenarios = ["feat-surface-events-schedules-cancel-470cfe0b"]
+
+[[mapping]]
+id = "surface:events.schedules-inspect"
+scenarios = ["feat-surface-events-schedules-inspect-19e43bc4"]
+
+[[mapping]]
+id = "surface:events.schedules-list"
+scenarios = ["feat-surface-events-schedules-list-0692bb8d"]
+
+[[mapping]]
+id = "surface:events.serve"
+scenarios = ["feat-surface-events-serve-f488b78d"]
+
+[[mapping]]
+id = "surface:events.validate"
+scenarios = ["feat-surface-events-validate-5159f0bd"]
+

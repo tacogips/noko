@@ -1,0 +1,44 @@
+# D-P11-ANTIGRAVITY: both products run executionBackend antigravity-agent against
+# the same synthetic agy. The answer is the command line each product built, and
+# the usage total is the vendor's own (42, not 7 + 3).
+id = "feat-p11-antigravity-run"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/p11-antigravity"
+mocks = []
+normalize = []
+
+[env]
+RIELA_ANTIGRAVITY_AGENT_EXECUTABLE = "${fixture}/agent.sh"
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "validate", "antigravity-run", "--workflow-definition-dir", "${fixture}/shared", "--output", "json"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "antigravity-run", "--workflow-definition-dir", "${fixture}/shared", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 60000
+
+[[steps]]
+kind = "cli"
+args = ["session", "export", "${step:1:/session/sessionId}", "--session-store", "${case_tmp}/sessions", "--output", "json"]
+timeout_ms = 20000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/events/0/rootOutput/text"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0/executions/0/metadata/usage/totalTokens"
+projection_riela = "/steps/2/events/0/executions/0/usage/totalTokens"
+rule = "equivalent"

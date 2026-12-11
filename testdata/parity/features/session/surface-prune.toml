@@ -1,0 +1,34 @@
+id = "feat-surface-session-prune-9827051f"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["sessions/**", "artifacts/**", "memory/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["session", "prune", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--memory-root", "${case_tmp}/memory", "--dry-run", "--output", "json"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["sessions/**", "artifacts/**", "memory/**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/events"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2

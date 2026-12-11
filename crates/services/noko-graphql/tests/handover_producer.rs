@@ -178,6 +178,86 @@ async fn committed_runner_snapshot_is_the_only_accepted_evidence() {
 }
 
 #[tokio::test]
+async fn failed_runner_snapshot_is_published_as_handover_evidence() {
+    struct NextDriver;
+    impl StepExecutionDriver for NextDriver {
+        fn execute_and_validate<'a>(
+            &'a self,
+            step: &'a ValidatedStep,
+            snapshot: &'a SessionSnapshot,
+            execution: &'a ExecutionId,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>>
+        {
+            Driver.execute_and_validate(step, snapshot, execution, cancel)
+        }
+
+        fn publish(
+            &self,
+            _: &ValidatedStep,
+            _: &SessionSnapshot,
+            _: &StepExecution,
+        ) -> Result<Option<StepId>, String> {
+            Ok(Some(StepId::new("next").unwrap()))
+        }
+    }
+
+    let (root, store) = store();
+    store
+        .immediate_transaction(|tx| {
+            work_schema::initialize(tx, &root.join("runtime-message-log.sqlite")).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let host = host();
+    let binding = binding();
+    let attempt = host
+        .register_direct(binding.clone(), Arc::new(NextDriver))
+        .unwrap();
+    let publisher = RuntimeEvidencePublisher::new_direct(attempt, binding.clone(), store.clone());
+    let payloads = NodePayloads::new();
+    let catalog = PluginCatalog::default();
+    let context = ValidationContext {
+        catalog: &catalog,
+        actions: &[],
+    };
+    let definition = WorkflowDefinition::materialize(serde_json::from_value(json!({
+        "id":"demo", "nodes":[{"id":"start","kind":"agent"},{"id":"next","kind":"agent"}],
+        "steps":[{"id":"start","nodeId":"start","transitions":[{"toStepId":"next"}]},{"id":"next","nodeId":"next"}]
+    })).unwrap()).unwrap();
+    let request = PreflightRequest {
+        definition,
+        payloads: &payloads,
+        fresh: true,
+        resume: false,
+        rerun: false,
+        max_steps: Some(1),
+        max_loop_iterations: 0,
+        stall_recovery: None,
+        supports_live_cross_workflow: false,
+    };
+    let snapshot = publisher
+        .run(
+            &WorkflowRunner::default(),
+            request,
+            &context,
+            Arc::new(SystemClock),
+            &NextDriver,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snapshot.status, SessionStatus::Failed);
+    assert_eq!(
+        snapshot.failure_kind,
+        Some(noko_session::FailureKind::MaxStepsExceeded)
+    );
+    assert_eq!(host.verify_report(&actor(), &binding, &snapshot), Ok(()));
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn retired_attempt_cannot_publish_a_completed_run() {
     let (root, store) = store();
     let host = host();

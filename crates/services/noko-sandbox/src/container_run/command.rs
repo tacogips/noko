@@ -57,7 +57,7 @@ pub(crate) fn mounts(policy: &ValidatedPolicy) -> Result<Vec<Mount>, SandboxErro
     Ok(mounts)
 }
 
-fn valid_destination(path: &Path) -> bool {
+pub(super) fn valid_destination(path: &Path) -> bool {
     let Some(text) = path.to_str() else {
         return false;
     };
@@ -112,19 +112,34 @@ pub(super) fn prefix(runtime: ContainerRuntime) -> Vec<String> {
     }
 }
 
+/// The Linux launch paths require an absolute guest executable.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn validate_guest(
     command: &CommandSpec,
     policy: &ValidatedPolicy,
 ) -> Result<(), SandboxError> {
-    if !command.path.is_absolute()
+    if !command.path.is_absolute() {
+        return Err(blocked("OCI executable must be an absolute guest path"));
+    }
+    validate_guest_program(command, policy)
+}
+
+/// The macOS launch paths also accept a name the image resolves, such as `node`.
+pub(crate) fn validate_guest_program(
+    command: &CommandSpec,
+    policy: &ValidatedPolicy,
+) -> Result<(), SandboxError> {
+    let program = command
+        .path
+        .to_str()
+        .ok_or_else(|| blocked("invalid OCI executable path"))?;
+    if program.is_empty()
+        || program.starts_with('-')
         || command
             .path
             .components()
             .any(|part| part == Component::ParentDir)
     {
-        return Err(blocked("OCI executable must be an absolute guest path"));
-    }
-    if command.path.to_str().is_none() {
         return Err(blocked("invalid OCI executable path"));
     }
     if command
@@ -154,6 +169,43 @@ pub(super) struct Launch<'a> {
     pub image_id: &'a str,
 }
 
+fn run_flags(runtime: ContainerRuntime, limits: ContainerLimits, name: &str) -> Vec<String> {
+    let mut args = prefix(runtime);
+    args.extend([
+        "run".into(),
+        "--rm".into(),
+        "--pull=never".into(),
+        "--read-only".into(),
+        "--privileged=false".into(),
+        "--cap-drop=ALL".into(),
+        "--security-opt=no-new-privileges".into(),
+        "--no-healthcheck".into(),
+        "--restart=no".into(),
+        "--log-driver=none".into(),
+        format!("--name={name}"),
+        format!("--cpus={}", limits.cpus),
+        format!("--memory={}m", limits.memory_mib),
+        format!("--memory-swap={}m", limits.memory_mib),
+        format!("--pids-limit={}", limits.pids),
+        "--env-file=/proc/self/fd/3".into(),
+    ]);
+    args
+}
+
+fn podman_flags(args: &mut Vec<String>, runtime: ContainerRuntime, limits: ContainerLimits) {
+    if runtime == ContainerRuntime::Podman {
+        args.extend([
+            "--image-volume=ignore".into(),
+            "--read-only-tmpfs=false".into(),
+            "--http-proxy=false".into(),
+            "--env-host=false".into(),
+            "--systemd=false".into(),
+            "--cgroups=enabled".into(),
+            format!("--timeout={}", limits.timeout.as_secs()),
+        ]);
+    }
+}
+
 pub(super) fn command(
     mut command: CommandSpec,
     launch: Launch<'_>,
@@ -173,24 +225,8 @@ pub(super) fn command(
         .path
         .to_str()
         .ok_or_else(|| blocked("invalid OCI executable path"))?;
-    let mut args = prefix(runtime);
+    let mut args = run_flags(runtime, limits, name);
     args.extend([
-        "run".into(),
-        "--rm".into(),
-        "--pull=never".into(),
-        "--read-only".into(),
-        "--privileged=false".into(),
-        "--cap-drop=ALL".into(),
-        "--security-opt=no-new-privileges".into(),
-        "--no-healthcheck".into(),
-        "--restart=no".into(),
-        "--log-driver=none".into(),
-        format!("--name={name}"),
-        format!("--cpus={}", limits.cpus),
-        format!("--memory={}m", limits.memory_mib),
-        format!("--memory-swap={}m", limits.memory_mib),
-        format!("--pids-limit={}", limits.pids),
-        "--env-file=/proc/self/fd/3".into(),
         format!("--workdir={}", policy.working_dir().display()),
         format!("--entrypoint={guest}"),
     ]);
@@ -208,17 +244,7 @@ pub(super) fn command(
         }
         .into(),
     );
-    if runtime == ContainerRuntime::Podman {
-        args.extend([
-            "--image-volume=ignore".into(),
-            "--read-only-tmpfs=false".into(),
-            "--http-proxy=false".into(),
-            "--env-host=false".into(),
-            "--systemd=false".into(),
-            "--cgroups=enabled".into(),
-            format!("--timeout={}", limits.timeout.as_secs()),
-        ]);
-    }
+    podman_flags(&mut args, runtime, limits);
     for (mount, source) in pinned_mounts {
         let recursion = match runtime {
             ContainerRuntime::Docker => "bind-recursive=disabled",
@@ -230,6 +256,134 @@ pub(super) fn command(
             "--mount=type=bind,src={source},dst={},bind-propagation=private,{recursion}{readonly}",
             mount.path.display(),
         ));
+    }
+    args.extend(["--".into(), image_id.into()]);
+    args.append(&mut command.args);
+    command.path = runner.to_owned();
+    command.args = args;
+    command.dir = None;
+    command.env.clear();
+    command.unset_env.clear();
+    command.inherit_env = false;
+    command.output_limit = Some(
+        command
+            .output_limit
+            .map_or(MAX_OUTPUT_BYTES, |limit| limit.min(MAX_OUTPUT_BYTES)),
+    );
+    command
+        .validate()
+        .map_err(|_| blocked("invalid OCI command"))?;
+    Ok(command)
+}
+
+/// `run` for an engine that cannot be given pinned bind sources: no host path
+/// is shared, and every writable location is an in-memory filesystem.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn unshared_command(
+    mut command: CommandSpec,
+    launch: Launch<'_>,
+    global: Vec<String>,
+    remote: bool,
+    guest: &crate::GuestSettings,
+    bundle_volume: Option<&str>,
+) -> Result<CommandSpec, SandboxError> {
+    let Launch {
+        runtime,
+        runner,
+        policy,
+        limits,
+        name,
+        image_id,
+    } = launch;
+    let program = command
+        .path
+        .to_str()
+        .ok_or_else(|| blocked("invalid OCI executable path"))?
+        .to_owned();
+    let mut args = run_flags(runtime, limits, name);
+    args.splice(..prefix(runtime).len(), global);
+    // macOS has no /proc; the descriptor is reachable under /dev/fd.
+    if cfg!(target_os = "macos") {
+        for arg in &mut args {
+            if arg.starts_with("--env-file=") {
+                *arg = "--env-file=/dev/fd/3".into();
+            }
+        }
+    }
+    if let (Some(dir), Some(bundle)) = (guest.working_dir.as_deref(), guest.bundle.as_ref()) {
+        use noko_workflow::guest_bundle::{GUEST_BUNDLE_ROOT, bundle_relative};
+        // The volume archive only creates directories that hold files, so a
+        // bundle workingDirectory naming an empty directory is refused here.
+        if dir == GUEST_BUNDLE_ROOT || bundle_relative(dir).is_some() {
+            let known = bundle_relative(dir).is_none_or(|rest| {
+                bundle
+                    .files()
+                    .iter()
+                    .any(|file| file.path.starts_with(&format!("{rest}/")))
+            });
+            if !known {
+                return Err(blocked(
+                    "container workingDirectory names a bundle directory that holds no files",
+                ));
+            }
+        }
+    }
+    args.push(match guest.working_dir.as_deref() {
+        Some(dir) => format!("--workdir={dir}"),
+        None => format!("--workdir={}", policy.working_dir().display()),
+    });
+    args.push(format!("--entrypoint={program}"));
+    if command.stdin.is_some() {
+        args.push("--interactive".into());
+    }
+    args.push(
+        match (runtime, policy.network()) {
+            (_, NetworkPolicy::Denied) => "--network=none",
+            (ContainerRuntime::Docker, NetworkPolicy::EgressAllowed) => "--network=bridge",
+            (ContainerRuntime::Podman, NetworkPolicy::EgressAllowed) => "--network=private",
+            (ContainerRuntime::AppleContainer, NetworkPolicy::EgressAllowed) => {
+                return Err(blocked("unsupported OCI runtime"));
+            }
+        }
+        .into(),
+    );
+    podman_flags(&mut args, runtime, limits);
+    // Not offered by the remote Podman client, which passes no host variables.
+    if remote {
+        args.retain(|arg| arg != "--env-host=false");
+    }
+    let mut writable = std::collections::BTreeSet::new();
+    for path in [
+        policy.working_dir(),
+        policy.state_dir(),
+        policy.home_dir(),
+        policy.temp_dir(),
+    ] {
+        writable.insert(
+            path.to_str()
+                .filter(|path| !path.contains([':', ',']))
+                .ok_or_else(|| blocked("container state path cannot be used as a mount point"))?,
+        );
+    }
+    if let Some(scratch) = guest.scratch.as_deref() {
+        writable.insert(scratch);
+    }
+    // The delivered bundle is a read-only engine volume, never a host path.
+    if guest.bundle.is_some() != bundle_volume.is_some() {
+        return Err(blocked("bundle files were not delivered"));
+    }
+    if let Some(volume) = bundle_volume {
+        let root = Path::new(noko_workflow::guest_bundle::GUEST_BUNDLE_ROOT);
+        if writable
+            .iter()
+            .any(|path| Path::new(path).starts_with(root) || root.starts_with(path))
+        {
+            return Err(blocked("writable container paths overlap the bundle"));
+        }
+        args.push(format!("--volume={volume}:{}:ro,nocopy", root.display()));
+    }
+    for path in writable {
+        args.push(format!("--tmpfs={path}:rw,nosuid,nodev,mode=1777"));
     }
     args.extend(["--".into(), image_id.into()]);
     args.append(&mut command.args);
@@ -294,4 +448,52 @@ pub(super) fn local_store(output: &[u8], runtime: ContainerRuntime) -> Option<Pa
         ContainerRuntime::AppleContainer => false,
     };
     supported.then_some(store)
+}
+
+pub(super) fn tool_command(
+    invocation: super::tool::ToolInvocation,
+    runtime: ContainerRuntime,
+    runner: &Path,
+    limits: ContainerLimits,
+    name: &str,
+    image_id: &str,
+    mounts: Vec<(PathBuf, String)>,
+) -> Result<CommandSpec, SandboxError> {
+    super::require_local(runtime, true)?;
+    let mut spec = CommandSpec::new(runner);
+    let mut args = run_flags(runtime, limits, name);
+    args.extend([
+        "--network=none".into(),
+        "--user=65534:65534".into(),
+        "--workdir=/".into(),
+        format!("--entrypoint={}", invocation.program.display()),
+    ]);
+    podman_flags(&mut args, runtime, limits);
+    for (path, source) in mounts {
+        let recursion = if runtime == ContainerRuntime::Docker {
+            "bind-recursive=disabled"
+        } else {
+            "bind-nonrecursive"
+        };
+        args.push(format!(
+            "--mount=type=bind,src={source},dst={},bind-propagation=private,{recursion},readonly",
+            path.display()
+        ));
+    }
+    args.extend(["--".into(), image_id.into()]);
+    args.extend(invocation.args);
+    spec.args = args;
+    spec.inherit_env = false;
+    spec.stdout_limit = Some(invocation.stdout_limit);
+    spec.stderr_limit = Some(invocation.stderr_limit);
+    spec.output_limit = Some(
+        invocation
+            .stdout_limit
+            .saturating_add(invocation.stderr_limit)
+            .min(MAX_OUTPUT_BYTES),
+    );
+    spec.deadline = Some(invocation.deadline.into());
+    spec.validate()
+        .map_err(|_| blocked("invalid OCI command"))?;
+    Ok(spec)
 }

@@ -26,6 +26,8 @@ pub struct CommandSpec {
     pub unset_env: Vec<String>,
     pub dir: Option<PathBuf>,
     pub stdin: Option<Vec<u8>>,
+    /// Optional asynchronous input source, consumed incrementally by the child.
+    pub stdin_stream: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
     #[cfg(unix)]
     pub extra_files: Vec<std::os::fd::OwnedFd>,
     pub termination: TerminationProfile,
@@ -46,6 +48,7 @@ impl CommandSpec {
             unset_env: vec![],
             dir: None,
             stdin: None,
+            stdin_stream: None,
             #[cfg(unix)]
             extra_files: vec![],
             termination: TerminationProfile::default(),
@@ -59,7 +62,8 @@ impl CommandSpec {
     }
     pub fn validate(&self) -> Result<(), ProcrunError> {
         let bad = || ProcrunError::InvalidCommand("invalid path, argument, or environment".into());
-        if !self.path.is_absolute()
+        if (self.stdin.is_some() && self.stdin_stream.is_some())
+            || !self.path.is_absolute()
             || self.path.as_os_str().as_encoded_bytes().contains(&0)
             || self
                 .dir

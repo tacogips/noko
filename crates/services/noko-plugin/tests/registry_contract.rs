@@ -113,7 +113,7 @@ fn owner_storage_and_sorted_records_keep_installed_and_linked_roots_distinct() {
     );
 
     let bytes = fs::read_to_string(scope.join("registry.json")).unwrap();
-    assert!(bytes.starts_with("{\"records\":[{\"enabled\":true,\"id\":\"alpha\","));
+    assert!(bytes.starts_with("{\"records\":[{\"enabled\":true,\"binary_digests\":{},\"trust_tier\":null,\"id\":\"alpha\","));
     assert!(bytes.ends_with("],\"version\":1}\n"));
     fs::write(data.config.join("fixture-settings"), b"fixture settings").unwrap();
     reopened

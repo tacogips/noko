@@ -1,0 +1,32 @@
+{
+  "manager": {
+    "provider": "scenario-mock",
+    "model": "synthetic",
+    "when": {
+      "approved": true
+    },
+    "payload": {
+      "approved": true
+    }
+  },
+  "accepted": {
+    "provider": "scenario-mock",
+    "model": "synthetic",
+    "when": {
+      "always": true
+    },
+    "payload": {
+      "selected": "accepted"
+    }
+  },
+  "rejected": {
+    "provider": "scenario-mock",
+    "model": "synthetic",
+    "when": {
+      "always": true
+    },
+    "payload": {
+      "selected": "rejected"
+    }
+  }
+}

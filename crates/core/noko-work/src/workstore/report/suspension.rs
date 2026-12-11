@@ -450,7 +450,7 @@ pub fn read_takeover_continuation(
         || source.task_id != task.id
         || source.state != AttemptState::Reconciled
         || source.superseded_by_fence != Some(fence.saturating_sub(1))
-        || source.generation.checked_add(1) != Some(attempt.generation)
+        || source.generation >= attempt.generation
         || property("id") != Some(handover_id.as_str())
         || property("fromAttemptId") != Some(source.id.as_str())
         || property("fromSessionId") != Some(source.session_id.as_str())
@@ -479,6 +479,16 @@ pub fn read_takeover_continuation(
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty())
     {
+        return Err(TransitionError::Conflict);
+    }
+    // A retry may skip generations consumed by snapshotless failed takeovers.
+    // Every intervening generation must have durable release evidence.
+    let intervening_released: bool = conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM work_attempts a WHERE a.task_id=?1 AND a.generation>?2 AND a.generation<?3 AND (a.state!='reconciled' OR NOT EXISTS(SELECT 1 FROM work_evidence e WHERE e.id='evidence-takeover-release-'||a.attempt_id AND e.task_id=a.task_id AND e.session_id=a.session_id)))",
+        params![task.id.as_str(), num(source.generation)?, num(attempt.generation)?],
+        |row| row.get(0),
+    ).map_err(backend)?;
+    if !intervening_released {
         return Err(TransitionError::Conflict);
     }
     // A durable suspended snapshot without a current step is a generic handover,

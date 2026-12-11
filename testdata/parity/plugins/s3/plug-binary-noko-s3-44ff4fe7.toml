@@ -1,0 +1,36 @@
+# Direct help observed with the centrally prebuilt binary; argument and credential checks remain pending.
+id = "plug-binary-noko-s3-44ff4fe7"
+products = ["noko", "riela"]
+netguard = "product"
+fixture = "fixtures/plug-other-b1/s3"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[env]
+HOME = "${fixture}/home"
+
+[expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage: noko-s3"
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "exec", "s3", "--", "--help"]
+args_riela = ["--help"]
+difference = "DIFF-P11-OTHER-B1-PRENETWORK"
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/1/stdout"
+rule = "noko-contract"

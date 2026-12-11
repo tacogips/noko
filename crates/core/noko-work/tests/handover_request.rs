@@ -98,3 +98,37 @@ fn immediate_conflict_rolls_back_and_replay_is_stable() {
     assert_eq!(flags, (true, true));
     transaction.commit().unwrap();
 }
+
+#[test]
+fn a_failed_root_retires_its_orphaned_pending_request_and_nothing_else() {
+    let (_dir, mut conn) = fixture();
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let tx = Tx::new(&transaction);
+    request::request(&tx, input("pending", false)).unwrap();
+    assert_eq!(
+        request::cancel_pending_for_session(&tx, "other-session").unwrap(),
+        0
+    );
+    assert_eq!(
+        request::cancel_pending_for_session(&tx, "session").unwrap(),
+        1
+    );
+    // Idempotent: nothing left to retire.
+    assert_eq!(
+        request::cancel_pending_for_session(&tx, "session").unwrap(),
+        0
+    );
+    let (consumed, payload): (i64, String) = tx
+        .connection()
+        .query_row(
+            "SELECT consumed,payload_json FROM work_handover_requests WHERE id='pending'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(consumed, 1);
+    assert!(payload.contains("\"cancelled\":true"), "{payload}");
+    transaction.commit().unwrap();
+}

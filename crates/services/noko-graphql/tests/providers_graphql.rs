@@ -38,9 +38,8 @@ impl ProvidersProvider for Mock {
         &self,
         principal: &BotPrincipal,
         provider_instance_id: Option<String>,
-        remote: Option<String>,
     ) -> Result<ModelCatalogPayload, ProviderError> {
-        assert!(provider_instance_id.is_none() && remote.is_none());
+        assert!(provider_instance_id.is_none());
         self.calls
             .lock()
             .unwrap()
@@ -53,9 +52,7 @@ impl ProvidersProvider for Mock {
     async fn providers(
         &self,
         principal: &BotPrincipal,
-        remote: Option<String>,
     ) -> Result<ProviderListPayload, ProviderError> {
-        assert!(remote.is_none());
         self.calls
             .lock()
             .unwrap()
@@ -69,9 +66,7 @@ impl ProvidersProvider for Mock {
         &self,
         principal: &BotPrincipal,
         instance_id: String,
-        remote: Option<String>,
     ) -> Result<ProviderPayload, ProviderError> {
-        assert!(remote.is_none());
         self.calls
             .lock()
             .unwrap()

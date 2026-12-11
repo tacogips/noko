@@ -159,3 +159,77 @@ async fn resume_settles_inbound_crash_after_commit_before_dispatch() {
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn graphql_resume_imported_riela_reports_typed_diagnostic_without_mutation() {
+    use async_graphql::{EmptySubscription, Request, Schema};
+    use noko_graphql::execution::{ExecutionMutation, ExecutionQuery};
+
+    let root = std::env::temp_dir().join(format!("noko-riela-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.canonicalize().unwrap();
+    let locks = path.join("locks");
+    std::fs::create_dir(&locks).unwrap();
+    let registry = Arc::new(
+        noko_retention::exec_lock::SessionExecutionLockRegistry::new(
+            noko_fsafe::Root::open(&locks, true, None).unwrap(),
+            path.join("runtime-message-log.sqlite"),
+        ),
+    );
+    let store = Arc::new(SqliteStore::from_database(schema::open(&path).unwrap()));
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let factory = Arc::new(Factory {
+        clock: clock.clone(),
+        output: Arc::new(Output(Mutex::new(None))),
+        wait_seconds: 0,
+    });
+    let provider = Arc::new(
+        SqliteExecutionProvider::new(store.clone(), factory, clock).with_execution_locks(registry),
+    );
+    let completed = provider
+        .execute_workflow(&principal("owner"), input())
+        .await
+        .unwrap();
+    let mut snapshot = store
+        .load(&SessionId::new(completed.session_id).unwrap())
+        .unwrap();
+    let id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    snapshot.session_id = id.clone();
+    snapshot.root_session_id = id.clone();
+    snapshot.status = SessionStatus::Suspended;
+    snapshot.metadata["rielaSession"] = json!({"sessionId": id.as_str()});
+    store
+        .create_owned_snapshot(&snapshot, "owner", "trusted")
+        .unwrap();
+    let api = Schema::build(
+        ExecutionQuery(provider.clone()),
+        ExecutionMutation(provider),
+        EmptySubscription,
+    )
+    .finish();
+    let query = format!(
+        "mutation {{ resumeSession(input: {{workflowId: \"fixture\", sessionId: \"{}\"}}) {{ sessionId }} }}",
+        id.as_str()
+    );
+    let result = api
+        .execute(Request::new(query.clone()).data(principal("owner")))
+        .await;
+    assert_eq!(
+        result.errors[0].extensions.as_ref().unwrap().get("code"),
+        Some(&async_graphql::Value::from(
+            "IMPORTED_RIELA_RESUME_UNSUPPORTED"
+        ))
+    );
+    assert_eq!(store.load(&id).unwrap(), snapshot);
+    let other = api
+        .execute(Request::new(query).data(principal("other")))
+        .await;
+    assert_eq!(
+        other.errors[0].extensions.as_ref().unwrap().get("code"),
+        Some(&async_graphql::Value::from("SESSION_CONTROL_UNAVAILABLE"))
+    );
+    drop(api);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}

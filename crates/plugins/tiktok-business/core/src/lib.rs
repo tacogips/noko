@@ -7,3 +7,7 @@ pub mod json;
 pub mod profile;
 pub mod redact;
 pub mod retry;
+
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks;

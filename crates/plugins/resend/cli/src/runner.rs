@@ -29,6 +29,7 @@ fn failure(message: &str) -> Output {
 }
 
 /// Run a tier's command list using an immutable environment snapshot.
+/// An unsafe provider response is suppressed and returns exit code 2.
 pub async fn run(
     args: &[String],
     env: &BTreeMap<String, String>,
@@ -58,7 +59,7 @@ pub async fn run_with_body(
             code: 0,
         };
     }
-    if matches!(args[0].as_str(), "--version" | "version") {
+    if matches!(args[0].as_str(), "--version" | "-V" | "version") {
         return Output {
             stdout: format!("noko-resend {}\n", env!("CARGO_PKG_VERSION")),
             stderr: String::new(),
@@ -114,6 +115,7 @@ pub async fn run_with_body(
     let mut segment = None;
     let mut audience = None;
     let mut body = "{}";
+    let mut seen_json = false;
     let mut index = used;
     while index < args.len() {
         match args[index].as_str() {
@@ -127,6 +129,16 @@ pub async fn run_with_body(
                 let Some(value) = args.get(index) else {
                     return failure("Missing option value");
                 };
+                // An option value that looks like a flag means a value was
+                // omitted; accepting it would let a later token be read
+                // differently here than by the payload validator.
+                if value.starts_with("--") {
+                    return failure("Missing option value");
+                }
+                if flag == "--json" && seen_json {
+                    return failure("Duplicate option");
+                }
+                seen_json |= flag == "--json";
                 match flag {
                     "--api-key" => api_key = Some(value.as_str()),
                     "--api-key-env" => api_key_env = Some(value.as_str()),
@@ -208,9 +220,12 @@ pub async fn run_with_body(
         Ok(key) => key,
         Err(_) => return failure("Unable to resolve API key"),
     };
+    let Some(base) = noko_plugin_resend_core::auth::base_url(env) else {
+        return failure("RESEND_BASE_URL must use https (or http on a loopback address)");
+    };
     let uri = format!(
         "{}/{}",
-        noko_plugin_resend_core::auth::base_url(env).trim_end_matches('/'),
+        base.trim_end_matches('/'),
         path.trim_start_matches('/')
     );
     let (request_body, content_type) =
@@ -244,16 +259,41 @@ pub async fn run_with_body(
         Ok(value) => value,
         Err(_) => return failure("Invalid response"),
     };
-    let result = noko_plugin_resend_core::redact::stdout_json(
-        &raw,
+    // Retain JSON as a RawResponse rather than normalizing provider fields. Keep
+    // the original text when it has surrounding whitespace or is not JSON, so
+    // existing provider responses still reach the redactor unchanged.
+    let parsed = serde_json::from_str::<noko_plugin_resend_model::RawResponse>(&raw).ok();
+    let response_text = parsed
+        .as_deref()
+        .map(serde_json::value::RawValue::get)
+        .filter(|value| *value == raw)
+        .unwrap_or(&raw);
+    let result = match noko_plugin_resend_core::redact::stdout_json(
+        response_text,
         Some(key.expose()),
         op.name,
         true,
         redact_issued,
-    );
+    ) {
+        Ok(result) => result,
+        Err(_) => return failure("Response redaction failed"),
+    };
     Output {
         stdout: format!("{result}\n"),
         stderr: String::new(),
         code: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn short_version_matches_long_version() {
+        let env = std::collections::BTreeMap::new();
+        let short = super::run(&["-V".into()], &env, &[]).await;
+        let long = super::run(&["--version".into()], &env, &[]).await;
+        assert_eq!(short.code, long.code);
+        assert_eq!(short.stdout, long.stdout);
+        assert_eq!(short.stderr, long.stderr);
     }
 }

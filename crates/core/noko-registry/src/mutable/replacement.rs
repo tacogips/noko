@@ -1,5 +1,6 @@
 //! Durable mutable replacement and fail-closed recovery.
 mod recovery;
+mod riela;
 #[cfg(test)]
 mod tests;
 use super::store::{CatalogSession, MutableError, MutableRegistry, Shared, hex, lock, tree_digest};
@@ -558,6 +559,9 @@ impl MutableRegistry {
                 .is_some_and(|expected| expected != &revision)
             {
                 return Err(MutableError::RegistryConflict);
+            }
+            if noko_workflow::inherit::riela::is_derived(&definition) {
+                return Err(MutableError::DerivedUnsupported);
             }
             noko_workflow::validate::validate_authored_bytes(&definition)
                 .map_err(|_| MutableError::Invalid)?;

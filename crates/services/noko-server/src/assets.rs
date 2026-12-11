@@ -57,6 +57,7 @@ pub struct AssetRoutes {
     root: Option<Arc<Root>>,
     successor: Option<Arc<dyn AdditionalRoutes>>,
     slots: Arc<Semaphore>,
+    csrf_token: Option<zeroize::Zeroizing<Vec<u8>>>,
 }
 impl AssetRoutes {
     /// Select the first available directory, rejecting symlink components.
@@ -71,7 +72,15 @@ impl AssetRoutes {
             root,
             successor,
             slots: Arc::new(Semaphore::new(ASSET_SLOTS)),
+            csrf_token: None,
         }
+    }
+
+    /// Add the same-origin browser bootstrap token to the served index.
+    #[must_use]
+    pub fn with_csrf_token(mut self, token: Vec<u8>) -> Self {
+        self.csrf_token = Some(zeroize::Zeroizing::new(token));
+        self
     }
 
     async fn serve(&self, request: &AdditionalRequest<'_>) -> Response {
@@ -110,8 +119,9 @@ impl AssetRoutes {
         };
         let root = Arc::clone(root);
         let head = request.admission.method == RequestMethod::Head;
+        let inject = self.csrf_token.is_some();
         let work = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-            let asset = find_asset(&root, requested, head)?;
+            let asset = find_asset(&root, requested, head && !inject)?;
             Some((asset, permit))
         }));
         let asset = tokio::select! {
@@ -126,15 +136,34 @@ impl AssetRoutes {
             Ok(None) => return response(StatusCode::NOT_FOUND, Body::empty()),
             Err(_) => return response(StatusCode::SERVICE_UNAVAILABLE, Body::empty()),
         };
+        let asset = match (asset, self.csrf_token.as_ref()) {
+            (Asset::Content(mut bytes), Some(token)) if name == "index.html" => {
+                let mut meta =
+                    zeroize::Zeroizing::new(b"<meta name=\"noko-csrf\" content=\"".to_vec());
+                meta.extend_from_slice(token);
+                meta.extend_from_slice(b"\">\n");
+                let position = csrf_insertion_position(&bytes);
+                bytes.splice(position..position, meta.iter().copied());
+                Asset::Content(bytes)
+            }
+            (asset, _) => asset,
+        };
         let (length, body) = match asset {
             Asset::Metadata(length) => (length, Body::empty()),
-            Asset::Content(bytes) => (
-                bytes.len() as u64,
-                Body::from(Bytes::from_owner(AssetBuffer {
-                    bytes,
-                    _permit: permit,
-                })),
-            ),
+            Asset::Content(mut bytes) => {
+                let length = bytes.len() as u64;
+                let body = if head {
+                    use zeroize::Zeroize;
+                    bytes.zeroize();
+                    Body::empty()
+                } else {
+                    Body::from(Bytes::from_owner(AssetBuffer {
+                        bytes,
+                        _permit: permit,
+                    }))
+                };
+                (length, body)
+            }
         };
         let mut result = response(StatusCode::OK, body);
         result
@@ -144,7 +173,11 @@ impl AssetRoutes {
             result.headers_mut().insert(header::CONTENT_LENGTH, value);
         }
         let cache = if name == "index.html" {
-            Some("no-cache")
+            Some(if self.csrf_token.is_some() {
+                "no-store"
+            } else {
+                "no-cache"
+            })
         } else if hashed(&name)
             && !Path::new(&name)
                 .extension()
@@ -187,10 +220,47 @@ struct AssetBuffer {
     _permit: OwnedSemaphorePermit,
 }
 
+impl Drop for AssetBuffer {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.bytes.zeroize();
+    }
+}
+
 impl AsRef<[u8]> for AssetBuffer {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
+}
+
+fn csrf_insertion_position(bytes: &[u8]) -> usize {
+    if let Some(start) = bytes
+        .windows(5)
+        .position(|part| part.eq_ignore_ascii_case(b"<head"))
+    {
+        let suffix = &bytes[start + 5..];
+        if suffix
+            .first()
+            .is_some_and(|byte| *byte == b'>' || byte.is_ascii_whitespace())
+            && let Some(end) = suffix.iter().position(|byte| *byte == b'>')
+        {
+            return start + 5 + end + 1;
+        }
+    }
+    if let Some(end) = bytes
+        .windows(7)
+        .position(|part| part.eq_ignore_ascii_case(b"</head>"))
+    {
+        return end;
+    }
+    if let Some(start) = bytes
+        .windows(9)
+        .position(|part| part.eq_ignore_ascii_case(b"<!doctype"))
+        && let Some(end) = bytes[start..].iter().position(|byte| *byte == b'>')
+    {
+        return start + end + 1;
+    }
+    0
 }
 
 fn find_asset(root: &Root, requested: String, head: bool) -> Option<(String, Asset)> {
@@ -308,6 +378,7 @@ mod tests {
             root: Some(Arc::new(root)),
             successor: None,
             slots: Arc::new(Semaphore::new(1)),
+            csrf_token: None,
         };
         let headers = HeaderMap::new();
         let request = |cancelled| AdditionalRequest {

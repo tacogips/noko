@@ -1,0 +1,40 @@
+{
+  "workflowId": "xwf-addon-callee",
+  "description": "Synthetic cross-workflow fixture",
+  "defaults": {
+    "maxLoopIterations": 2
+  },
+  "entryStepId": "work",
+  "nodes": [
+    {
+      "id": "work",
+      "kind": "plugin",
+      "pluginId": "noko/json-compose",
+      "version": "1",
+      "config": {
+        "payload": {
+          "from": "work"
+        }
+      }
+    },
+    {
+      "id": "finish",
+      "nodeFile": "nodes/node-finish.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "work",
+      "nodeId": "work",
+      "transitions": [
+        {
+          "toStepId": "finish"
+        }
+      ]
+    },
+    {
+      "id": "finish",
+      "nodeId": "finish"
+    }
+  ]
+}

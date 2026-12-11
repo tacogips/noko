@@ -1,0 +1,298 @@
+{
+  "capture": "complete",
+  "exit_status": 0,
+  "generation": 13,
+  "presence": {
+    "shm_bytes": 32768,
+    "shm_present": true,
+    "wal_bytes": 0,
+    "wal_present": true
+  },
+  "progress": {
+    "currentStepId": "worker",
+    "executionCount": 2,
+    "executions": [],
+    "instanceConfiguration": {},
+    "instanceIdentity": "default",
+    "instanceKind": "default",
+    "lastCompletedStepId": "worker",
+    "loopEvidenceRecorded": false,
+    "progress": {
+      "currentStepId": "worker",
+      "effectiveStepBudget": 5,
+      "executionCount": 2,
+      "gateVisitCounts": {},
+      "observedAt": "2026-12-04T23:49:07Z",
+      "rootSessionId": "scheduled-sleep-session-1",
+      "sessionId": "scheduled-sleep-session-1",
+      "status": "completed",
+      "workflowId": "scheduled-sleep"
+    },
+    "reviewFindingCount": 0,
+    "reviewFindings": [],
+    "rollup": {
+      "children": [],
+      "digest": {
+        "currentStepId": "worker",
+        "effectiveStepBudget": 5,
+        "executionCount": 2,
+        "gateVisitCounts": {},
+        "observedAt": "2026-12-04T23:49:07Z",
+        "rootSessionId": "scheduled-sleep-session-1",
+        "sessionId": "scheduled-sleep-session-1",
+        "status": "completed",
+        "workflowId": "scheduled-sleep"
+      }
+    },
+    "rootSessionId": "scheduled-sleep-session-1",
+    "sessionId": "scheduled-sleep-session-1",
+    "status": "completed",
+    "workflowName": "scheduled-sleep"
+  },
+  "session_id": "scheduled-sleep-session-1",
+  "status": {
+    "currentStepId": "worker",
+    "executionCount": 2,
+    "executions": [
+      {
+        "acceptedOutput": {
+          "acceptedAt": "2026-12-04T23:49:07Z",
+          "isRootOutput": false,
+          "payload": {
+            "durationMs": 50,
+            "nodeId": "wait",
+            "provider": "sleep",
+            "status": "completed"
+          },
+          "when": {
+            "always": true
+          }
+        },
+        "adapterOutput": {
+          "completionPassed": true,
+          "model": "",
+          "provider": "sleep",
+          "when": {
+            "always": true
+          }
+        },
+        "attempt": 1,
+        "createdAt": "2026-12-04T23:49:07Z",
+        "executionId": "wait-attempt-1-exec-1",
+        "inputSnapshot": {
+          "_rielaHistoryContract": {
+            "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+            "payloadDigest": "cb88c6dcb378f987167679f51abcbfac7d8cf4aaf1f74c2d6520340ae81676dc",
+            "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "workflowDigest": "3427bd708c18d67e1121ee0552cfdcb2cf2e2804ac7844e3e8cb5c5f4b5dac50"
+          },
+          "arguments": {},
+          "freshPromptText": "Minimal workflow that pauses with a scheduled sleep node before continuing.",
+          "mergedVariables": {
+            "_rielaInput": {
+              "communicationIds": [],
+              "messages": [],
+              "sourceStepIds": [],
+              "stepId": "wait",
+              "workflowExecutionId": "scheduled-sleep-session-1"
+            },
+            "availableMemories": {
+              "node": [],
+              "workflow": []
+            },
+            "memoryCommandHelp": "",
+            "nodeId": "wait",
+            "nodeKind": "worker",
+            "runtimeVariables": {
+              "_rielaInput": {
+                "communicationIds": [],
+                "messages": [],
+                "sourceStepIds": [],
+                "stepId": "wait",
+                "workflowExecutionId": "scheduled-sleep-session-1"
+              }
+            },
+            "workflowDescription": "Minimal workflow that pauses with a scheduled sleep node before continuing.",
+            "workflowId": "scheduled-sleep"
+          },
+          "promptText": "Minimal workflow that pauses with a scheduled sleep node before continuing.",
+          "resumedPromptText": "Minimal workflow that pauses with a scheduled sleep node before continuing.",
+          "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"wait\",\"workflowExecutionId\":\"scheduled-sleep-session-1\"}}"
+        },
+        "nodeId": "wait-node",
+        "status": "completed",
+        "stepId": "wait",
+        "updatedAt": "2026-12-04T23:49:07Z"
+      },
+      {
+        "acceptedOutput": {
+          "acceptedAt": "2026-12-04T23:49:07Z",
+          "isRootOutput": true,
+          "payload": {
+            "summary": "Scheduled sleep completed and worker resumed."
+          },
+          "when": {
+            "always": true
+          }
+        },
+        "adapterOutput": {
+          "completionPassed": true,
+          "model": "gpt-5.4-mini",
+          "provider": "scenario-mock",
+          "when": {
+            "always": true
+          }
+        },
+        "attempt": 1,
+        "backend": "codex-agent",
+        "backendWorkingDirectory": "<TEMP>/workspace",
+        "createdAt": "2026-12-04T23:49:07Z",
+        "executionId": "worker-attempt-1-exec-2",
+        "inputSnapshot": {
+          "_rielaHistoryContract": {
+            "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+            "payloadDigest": "e9ba7f91fc4a1cd581bbbf2cf5e3377c56b99bb277fe2baa29e9dc4d58b64109",
+            "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "workflowDigest": "46e26b955a07da0b0bbae532eeea1d661f8d5259b140d28613b0b27a12279980"
+          },
+          "arguments": {},
+          "freshPromptText": "Report that the scheduled sleep completed.",
+          "mergedVariables": {
+            "_rielaInput": {
+              "communicationIds": [
+                "comm-000001"
+              ],
+              "latest": {
+                "communicationId": "comm-000001",
+                "createdOrder": 1,
+                "deliveryKind": "direct",
+                "fromStepId": "wait",
+                "lifecycleStatus": "delivered",
+                "payload": {
+                  "durationMs": 50,
+                  "nodeId": "wait",
+                  "provider": "sleep",
+                  "status": "completed"
+                },
+                "routingScope": "workflow",
+                "sourceStepExecutionId": "wait-attempt-1-exec-1",
+                "toStepId": "worker",
+                "transitionCondition": "always",
+                "workflowExecutionId": "scheduled-sleep-session-1"
+              },
+              "messages": [
+                {
+                  "communicationId": "comm-000001",
+                  "createdOrder": 1,
+                  "deliveryKind": "direct",
+                  "fromStepId": "wait",
+                  "lifecycleStatus": "delivered",
+                  "payload": {
+                    "durationMs": 50,
+                    "nodeId": "wait",
+                    "provider": "sleep",
+                    "status": "completed"
+                  },
+                  "routingScope": "workflow",
+                  "sourceStepExecutionId": "wait-attempt-1-exec-1",
+                  "toStepId": "worker",
+                  "transitionCondition": "always",
+                  "workflowExecutionId": "scheduled-sleep-session-1"
+                }
+              ],
+              "sourceStepIds": [
+                "wait"
+              ],
+              "stepId": "worker",
+              "workflowExecutionId": "scheduled-sleep-session-1"
+            },
+            "availableMemories": {
+              "node": [],
+              "workflow": []
+            },
+            "durationMs": 50,
+            "memoryCommandHelp": "",
+            "nodeId": "worker",
+            "nodeKind": "worker",
+            "provider": "sleep",
+            "runtimeVariables": {
+              "_rielaInput": {
+                "communicationIds": [
+                  "comm-000001"
+                ],
+                "latest": {
+                  "communicationId": "comm-000001",
+                  "createdOrder": 1,
+                  "deliveryKind": "direct",
+                  "fromStepId": "wait",
+                  "lifecycleStatus": "delivered",
+                  "payload": {
+                    "durationMs": 50,
+                    "nodeId": "wait",
+                    "provider": "sleep",
+                    "status": "completed"
+                  },
+                  "routingScope": "workflow",
+                  "sourceStepExecutionId": "wait-attempt-1-exec-1",
+                  "toStepId": "worker",
+                  "transitionCondition": "always",
+                  "workflowExecutionId": "scheduled-sleep-session-1"
+                },
+                "messages": [
+                  {
+                    "communicationId": "comm-000001",
+                    "createdOrder": 1,
+                    "deliveryKind": "direct",
+                    "fromStepId": "wait",
+                    "lifecycleStatus": "delivered",
+                    "payload": {
+                      "durationMs": 50,
+                      "nodeId": "wait",
+                      "provider": "sleep",
+                      "status": "completed"
+                    },
+                    "routingScope": "workflow",
+                    "sourceStepExecutionId": "wait-attempt-1-exec-1",
+                    "toStepId": "worker",
+                    "transitionCondition": "always",
+                    "workflowExecutionId": "scheduled-sleep-session-1"
+                  }
+                ],
+                "sourceStepIds": [
+                  "wait"
+                ],
+                "stepId": "worker",
+                "workflowExecutionId": "scheduled-sleep-session-1"
+              },
+              "durationMs": 50,
+              "nodeId": "wait",
+              "provider": "sleep",
+              "status": "completed"
+            },
+            "status": "completed",
+            "workflowDescription": "Minimal workflow that pauses with a scheduled sleep node before continuing.",
+            "workflowId": "scheduled-sleep"
+          },
+          "promptText": "Report that the scheduled sleep completed.",
+          "resumedPromptText": "Report that the scheduled sleep completed.",
+          "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[\"comm-000001\"],\"latest\":{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"wait\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaSameAs\":\"/_rielaInput/messages/0/payload\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"wait-attempt-1-exec-1\",\"toStepId\":\"worker\",\"transitionCondition\":\"always\",\"workflowExecutionId\":\"scheduled-sleep-session-1\"},\"messages\":[{\"communicationId\":\"comm-000001\",\"createdOrder\":1,\"deliveryKind\":\"direct\",\"fromStepId\":\"wait\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaElidedKeys\":[\"durationMs\",\"nodeId\",\"provider\",\"status\"]},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"wait-attempt-1-exec-1\",\"toStepId\":\"worker\",\"transitionCondition\":\"always\",\"workflowExecutionId\":\"scheduled-sleep-session-1\"}],\"sourceStepIds\":[\"wait\"],\"stepId\":\"worker\",\"workflowExecutionId\":\"scheduled-sleep-session-1\"},\"durationMs\":50,\"nodeId\":\"wait\",\"provider\":\"sleep\",\"status\":\"completed\"}"
+        },
+        "nodeId": "worker-node",
+        "status": "completed",
+        "stepId": "worker",
+        "updatedAt": "2026-12-04T23:49:07Z"
+      }
+    ],
+    "instanceConfiguration": {},
+    "instanceIdentity": "default",
+    "instanceKind": "default",
+    "lastCompletedStepId": "worker",
+    "loopEvidenceRecorded": false,
+    "reviewFindingCount": 0,
+    "reviewFindings": [],
+    "rootSessionId": "scheduled-sleep-session-1",
+    "sessionId": "scheduled-sleep-session-1",
+    "status": "completed",
+    "workflowName": "scheduled-sleep"
+  }
+}

@@ -18,7 +18,7 @@ use url::Url;
 
 pub(crate) const INDEX_LIMIT: u64 = 16 * 1024 * 1024;
 const RECORD_LIMIT: u64 = 1024 * 1024;
-const PACKAGE_LIMIT: usize = 100_000;
+pub(crate) const PACKAGE_LIMIT: usize = 100_000;
 
 /// Registry index or publication validation failure.
 #[derive(Debug, thiserror::Error)]
@@ -415,9 +415,11 @@ fn expected_digest(
     package: &PackageInspection,
 ) -> Result<String, IndexError> {
     if let Some((_, workflow)) = &package.manifests().workflow {
+        // A bare Riela digest (no format) is not a v1 digest and is never trusted.
         return workflow
             .integrity
             .as_ref()
+            .filter(|integrity| integrity.format.is_some())
             .map(|integrity| integrity.digest.clone())
             .ok_or_else(|| IndexError::DigestMismatch(workflow.name.clone()));
     }

@@ -1,0 +1,33 @@
+{
+  "module": "Plugins.Google.GmailMessages",
+  "seeds": {
+    "applyReplyMetadata": "df07bfa0675e54548cf95bab591c753e",
+    "boundedMimeSize": "6ff07a721923774fa8dc431a2903a5c6",
+    "forwardSubject": "658833fe536f0e3468375e83c2a99c7c",
+    "mimeTotalSize": "c1874d03d004dda4cca1b26860c1f098",
+    "plainMimeSize": "aa0f9cd2d228e8432ce3c171f4677d26",
+    "replyHeaders": "0568297925b049b62691e163540ceaff",
+    "splitMessage": "52ab4ae3d7ded2ebf0c9df551330c683",
+    "validHeader": "a51511591a96b8aeea4137d19eb8d984",
+    "validIdText": "951b2e862041908df83b9017c8236071",
+    "validateAscii": "d520ad2a9c422ab4c6898bcadc5b0f1a"
+  },
+  "counts": {
+    "applyReplyMetadata": 200,
+    "boundedMimeSize": 200,
+    "forwardSubject": 200,
+    "mimeTotalSize": 200,
+    "plainMimeSize": 200,
+    "replyHeaders": 200,
+    "splitMessage": 200,
+    "validHeader": 200,
+    "validIdText": 200,
+    "validateAscii": 200
+  },
+  "vectorsSha256": "7ff6fec8b0bd4be77cd40f234fbffd31d3382403a1a7cdd61c3925ce6c11ec02",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_gp/gmail_messages.rs": "98be1b632223e12cf6b0ca3c75c6f2a5eb4a02177bc0040d52c3d4071c7894e5",
+    "formal/NokoSpec/Plugins/Google/GmailMessages.lean": "3507b5c61902043b6fd4779f3a3599629e8138729de44c1a989b2c1873713660",
+    "formal/Oracle/Groups/PluginsGP/GmailMessages.lean": "8db9833ce026dfb7030880f621943327489fff9d809ba66e4988fc6a0239c26f"
+  }
+}

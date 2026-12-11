@@ -85,13 +85,16 @@ pub enum WebhookyError {
     Transport(String),
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+    /// Unsafe output is suppressed; the Webhooky CLI exits with status 2.
+    #[error(transparent)]
+    Redaction(#[from] noko_redact::RedactionFailure),
     #[error("WebSocket frame exceeds the size limit")]
     FrameTooLarge,
 }
 impl WebhookyError {
     #[must_use]
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::StreamClosedByServer)
+        matches!(self, Self::StreamClosedByServer | Self::Redaction(_))
     }
 }
 #[must_use]

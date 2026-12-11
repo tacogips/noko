@@ -81,6 +81,10 @@ host_scopes = ["read"]
                 path,
                 &["config", "core.hooksPath", "/dev/null"],
             );
+            // A detached maintenance run changes `.git/objects` while the
+            // package is inspected below.
+            git(&executable, path, &["config", "maintenance.auto", "false"]);
+            git(&executable, path, &["config", "gc.auto", "0"]);
             git(&executable, path, &["add", "--", file]);
             git(
                 &executable,

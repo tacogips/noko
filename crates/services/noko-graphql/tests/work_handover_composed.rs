@@ -416,9 +416,8 @@ async fn graphql_request_during_step(immediate: bool) {
         fence: takeover["fence"].as_u64().unwrap(),
         host_id: "host".into(),
     };
-    let token = URL_SAFE_NO_PAD
-        .decode(takeover["heartbeatToken"].as_str().unwrap())
-        .unwrap();
+    let report_token = takeover["heartbeatToken"].as_str().unwrap().to_owned();
+    let token = URL_SAFE_NO_PAD.decode(&report_token).unwrap();
     let capability = host
         .register_direct(successor.clone(), driver.clone())
         .unwrap();
@@ -470,6 +469,48 @@ async fn graphql_request_during_step(immediate: bool) {
     assert_eq!(resumed.executions.len(), 1);
     assert_eq!(resumed.executions[0].step_id.as_str(), "next");
     assert_eq!(driver.start_count.load(Ordering::SeqCst), 1);
+    // A new host has no in-memory registry entry for this successor. Only the
+    // exact durable terminal snapshot is eligible for reconciliation.
+    let fresh_provider = Arc::new(HostTaskHandoverProvider::new(
+        root.clone(),
+        reopened.clone(),
+        Arc::new(crate::host()),
+        clock.clone(),
+        NonZeroUsize::new(2).unwrap(),
+    ));
+    let fresh_schema = Schema::build(
+        HandoverQuery(fresh_provider.clone()),
+        HandoverMutation(fresh_provider),
+        EmptySubscription,
+    )
+    .finish();
+    let report_query = "mutation($input:ReportAttemptInput!) { reportAttempt(input:$input) { taskState errors { code } } }";
+    let mut forged = resumed.clone();
+    forged.variables = json!({"forged": true});
+    let send = |snapshot: &SessionSnapshot| {
+        Request::new(report_query)
+            .variables(async_graphql::Variables::from_json(json!({"input": {
+                "attemptId": takeover["attemptId"], "token": report_token,
+                "snapshot": snapshot, "deliverables": []
+            }})))
+            .data(actor())
+    };
+    let denied = fresh_schema
+        .execute(send(&forged))
+        .await
+        .data
+        .into_json()
+        .unwrap();
+    assert_eq!(denied["reportAttempt"]["errors"][0]["code"], "conflict");
+    let accepted = fresh_schema
+        .execute(send(&resumed))
+        .await
+        .data
+        .into_json()
+        .unwrap();
+    assert_eq!(accepted["reportAttempt"]["errors"], json!([]));
+    assert!(accepted["reportAttempt"]["taskState"].is_string());
+    drop(fresh_schema);
     drop(reopened_schema);
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();

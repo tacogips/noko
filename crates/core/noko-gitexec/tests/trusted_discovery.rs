@@ -46,15 +46,16 @@ fn setup() -> (
     (tmp, paths, git, store)
 }
 fn output(spec: &CommandSpec, paths: &RepositoryPaths) -> RunResult {
-    let value = match spec.args.last().unwrap().as_str() {
-        "--show-toplevel" => paths.top_level.to_str().unwrap(),
-        "--absolute-git-dir" => paths.git_dir.to_str().unwrap(),
-        "--git-common-dir" => paths.common_dir.to_str().unwrap(),
-        "objects" => paths.objects.to_str().unwrap(),
-        "index" => paths.index.to_str().unwrap(),
-        "--show-object-format" => &paths.object_format,
-        _ => panic!("unexpected query"),
-    };
+    assert_eq!(spec.args.last().unwrap(), "--show-object-format");
+    let value = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        paths.top_level.display(),
+        paths.git_dir.display(),
+        paths.common_dir.display(),
+        paths.objects.display(),
+        paths.index.display(),
+        paths.object_format
+    );
     RunResult {
         stdout: format!("{value}\n").into_bytes(),
         ..Default::default()
@@ -68,14 +69,6 @@ fn trusted_discovery_confines_and_revalidates() {
     let hooks = store.empty_hooks().unwrap();
     let mut count = 0;
     let mut run = |spec: CommandSpec| {
-        let queries: [&[&str]; 6] = [
-            &["--show-toplevel"],
-            &["--absolute-git-dir"],
-            &["--git-common-dir"],
-            &["--git-path", "objects"],
-            &["--git-path", "index"],
-            &["--show-object-format"],
-        ];
         let mut expected = vec![
             "--no-replace-objects".to_owned(),
             "--git-dir".into(),
@@ -116,7 +109,20 @@ fn trusted_discovery_confines_and_revalidates() {
             "rev-parse".into(),
             "--path-format=absolute".into(),
         ]);
-        expected.extend(queries[count % 6].iter().map(|s| (*s).to_owned()));
+        expected.extend(
+            [
+                "--show-toplevel",
+                "--absolute-git-dir",
+                "--git-common-dir",
+                "--git-path",
+                "objects",
+                "--git-path",
+                "index",
+                "--show-object-format",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
         count += 1;
         assert!(!spec.inherit_env);
         assert_eq!(spec.dir.as_deref(), Some(paths.top_level.as_path()));
@@ -146,7 +152,7 @@ fn trusted_discovery_confines_and_revalidates() {
         &mut run,
     )
     .unwrap();
-    assert_eq!(count, 12);
+    assert_eq!(count, 2);
     identity.require_current().unwrap();
     fs::write(paths.git_dir.join("config"), "[include]\npath=bad\n").unwrap();
     assert!(identity.require_current().is_err());
@@ -192,12 +198,13 @@ fn trusted_discovery_rejects_drift_and_wrong_results() {
     let config = ConfigBinding::admit(&layout).unwrap();
     let mut wrong = |spec: CommandSpec| {
         let mut result = output(&spec, &paths);
-        if spec.args.last().unwrap() == "--absolute-git-dir" {
-            result.stdout = format!("{}\n", paths.top_level.display()).into_bytes();
-        }
+        let text = String::from_utf8(result.stdout).unwrap();
+        let mut lines: Vec<_> = text.lines().collect();
+        lines[1] = paths.top_level.to_str().unwrap();
+        result.stdout = format!("{}\n", lines.join("\n")).into_bytes();
         Ok(result)
     };
-    assert!(
+    assert!(matches!(
         RepositoryIdentity::discover_trusted(
             &layout,
             &config,
@@ -205,9 +212,9 @@ fn trusted_discovery_rejects_drift_and_wrong_results() {
             &hooks,
             noko_clock::SystemClock.now(),
             &mut wrong
-        )
-        .is_err()
-    );
+        ),
+        Err(noko_fsafe::FsafeError::IdentityChanged)
+    ));
 }
 
 #[test]
@@ -295,7 +302,7 @@ fn bootstrap_discovers_and_binds_regular_and_linked_worktrees() {
         let (identity, store) = bootstrap
             .discover(&git, noko_clock::SystemClock.now(), &mut runner)
             .unwrap();
-        assert_eq!(count, 12);
+        assert_eq!(count, 2);
         assert_eq!(identity.paths, paths);
         assert_eq!(root.store(&identity, &[]).unwrap().path(), store.path());
     }
@@ -326,16 +333,18 @@ fn bootstrap_rejects_foreign_config_cancellation_failures_and_drift() {
     let bootstrap = root.bootstrap(&layout, &config, &[], || false).unwrap();
     let mut wrong = |spec: CommandSpec| {
         let mut result = output(&spec, &paths);
-        if spec.args.last().unwrap() == "--git-common-dir" {
-            result.stdout = format!("{}\n", other.common_dir.display()).into_bytes();
-        }
+        let text = String::from_utf8(result.stdout).unwrap();
+        let mut lines: Vec<_> = text.lines().collect();
+        lines[2] = other.common_dir.to_str().unwrap();
+        result.stdout = format!("{}\n", lines.join("\n")).into_bytes();
         Ok(result)
     };
-    assert!(
-        bootstrap
-            .discover(&git, noko_clock::SystemClock.now(), &mut wrong)
-            .is_err()
-    );
+    assert!(matches!(
+        bootstrap.discover(&git, noko_clock::SystemClock.now(), &mut wrong),
+        Err(noko_gitexec::StoreError::Filesystem(
+            noko_fsafe::FsafeError::IdentityChanged
+        ))
+    ));
     let bootstrap = root.bootstrap(&layout, &config, &[], || false).unwrap();
     let mut drift = |spec: CommandSpec| {
         let graft = spec

@@ -1,0 +1,89 @@
+id = "feat-instance-positive-flow"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/instance"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["instance", "create", "synthetic-instance", "--workflow", "synthetic-worker", "--workflow-definition-dir", "${fixture}/riela", "--output", "json"]
+args_noko = ["instance", "create", "synthetic-instance", "--workflow", "synthetic-worker", "--workflow-definition-dir", "${fixture}/noko", "--output", "json"]
+difference = "DIFF-P11-INSTANCE-FIXTURE"
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["instance", "show", "${step:1:/instance/identity}", "--output", "json"]
+args_noko = ["instance", "show", "${step:1:/identity}", "--output", "json"]
+difference = "DIFF-P11-INSTANCE-FIXTURE"
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["instance", "list", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["instance", "update", "${step:1:/instance/identity}", "--display-name", "Parity instance", "--workflow-definition-dir", "${fixture}/riela", "--output", "json"]
+args_noko = ["instance", "update", "${step:1:/identity}", "--display-name", "Parity instance", "--workflow-definition-dir", "${fixture}/noko", "--output", "json"]
+difference = "DIFF-P11-INSTANCE-FIXTURE"
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["instance", "remove", "${step:1:/instance/identity}", "--output", "json"]
+args_noko = ["instance", "remove", "${step:1:/identity}", "--output", "json"]
+difference = "DIFF-P11-INSTANCE-FIXTURE"
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["instance", "list", "--output", "json"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/2/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/4/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/5/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/3/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/6/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/5/events"
+rule = "equivalent"

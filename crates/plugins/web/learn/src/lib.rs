@@ -31,13 +31,45 @@ pub fn learn<T>(
     Err(LearnError::Exhausted)
 }
 
+/// A caller-supplied provider for structured strategy proposals.
+pub trait ProposalProvider {
+    /// Return a proposed strategy for the prompt.
+    fn propose(&self, prompt: &str) -> Result<serde_json::Value, String>;
+}
+
+/// Ask a provider for a validated proposal, supplying feedback on failed rounds.
+pub fn learn_with_provider(
+    provider: &dyn ProposalProvider,
+    prompt: &str,
+    rounds: usize,
+    mut validate: impl FnMut(&serde_json::Value) -> Result<(), String>,
+) -> Result<serde_json::Value, LearnError> {
+    learn(
+        rounds,
+        |_, feedback| {
+            let request = match feedback {
+                Some(reason) => format!("{prompt}\nPrevious proposal failed: {reason}"),
+                None => prompt.to_owned(),
+            };
+            provider.propose(&request).map_err(LearnError::Provider)
+        },
+        |proposal| validate(proposal),
+    )
+}
+
 /// Find alternate RSS/Atom URLs relative to a page URL, preserving document order.
 pub fn discover_feeds(base: &str, html: &str) -> Result<Vec<Url>, LearnError> {
     let base = Url::parse(base).map_err(|_| LearnError::InvalidUrl)?;
-    let tag = regex::Regex::new(r"(?is)<link\b([^>]*)>").map_err(|_| LearnError::InvalidUrl)?;
-    let attrs =
-        regex::Regex::new(r#"(?i)([a-z_:][a-z0-9_:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
-            .map_err(|_| LearnError::InvalidUrl)?;
+    static TAG: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)<link\b([^>]*)>"));
+    static ATTRS: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r#"(?i)([a-z_:][a-z0-9_:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,
+            )
+        });
+    let tag = TAG.as_ref().map_err(|_| LearnError::InvalidUrl)?;
+    let attrs = ATTRS.as_ref().map_err(|_| LearnError::InvalidUrl)?;
     let mut found = Vec::new();
     for element in tag.captures_iter(html) {
         let Some(fragment) = element.get(1) else {
@@ -98,6 +130,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, 1);
+    }
+    #[test]
+    fn provider_receives_validation_feedback() {
+        struct Provider(std::cell::Cell<usize>);
+        impl ProposalProvider for Provider {
+            fn propose(&self, prompt: &str) -> Result<serde_json::Value, String> {
+                let attempt = self.0.get();
+                self.0.set(attempt + 1);
+                if attempt == 1 {
+                    assert!(prompt.contains("Previous proposal failed: bad candidate"));
+                }
+                Ok(serde_json::json!({"attempt": attempt}))
+            }
+        }
+        let provider = Provider(std::cell::Cell::new(0));
+        let result = learn_with_provider(&provider, "propose", 2, |value| {
+            if value["attempt"] == 0 {
+                Err("bad candidate".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(result["attempt"], 1);
+    }
+    #[test]
+    fn feed_discovery_preserves_first_occurrence_order() {
+        let html = "<link rel='alternate' type='application/rss+xml' href='/first'><link rel='alternate' type='application/atom+xml' href='/second'><link rel='alternate' type='application/rss+xml' href='/first'>";
+        let feeds = discover_feeds("https://example.test/", html).unwrap();
+        assert_eq!(
+            feeds.iter().map(|url| url.path()).collect::<Vec<_>>(),
+            ["/first", "/second"]
+        );
     }
     #[test]
     fn discovers_only_alternate_feeds() {

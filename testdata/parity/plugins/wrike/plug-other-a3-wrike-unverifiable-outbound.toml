@@ -1,0 +1,44 @@
+id = "plug-other-a3-wrike-unverifiable-outbound"
+products = ["noko", "riela"]
+netguard = "product"
+fixture = "fixtures/plug-other-a3/outbound"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+[env]
+HOME = "${fixture}/home"
+[expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:{\"data\":{\"tasks\":{\"nodes\":[]}}}\n"
+[[http_mocks]]
+name = "wrike"
+[[http_mocks.routes]]
+method = "GET"
+path = "/api/v4/tasks"
+responses = [{status = 200, body = '{"data":[]}'}]
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+args_riela = ["--help"]
+difference = "DIFF-P11-A3-WRIKE-CLI"
+timeout_ms = 30000
+[[steps]]
+kind = "cli"
+args = ["plugin", "exec", "wrike-reader", "--", "graphql", "query", "{ tasks { nodes { id } } }"]
+args_riela = ["gateway", "wrike", "--role", "reader", "graphql", "query", "{ tasks { nodes { id } } }"]
+env = { WRIKE_GATEWAY_API_BASE_URL = "${mock:wrike}/api/v4", WRIKE_GATEWAY_ACCESS_TOKEN = "synthetic-token" }
+difference = "DIFF-P11-A3-WRIKE-CLI"
+timeout_ms = 30000
+[[compare]]
+projection = "/steps/0/exit"
+rule = "noko-contract"
+[[compare]]
+projection = "/steps/1/exit"
+rule = "noko-contract"
+[[compare]]
+projection = "/steps/1/stdout"
+rule = "noko-contract"
+[[compare]]
+projection = "/steps/1/mock_trace_delta"
+rule = "noko-contract"

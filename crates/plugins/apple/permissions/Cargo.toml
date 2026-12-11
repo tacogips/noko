@@ -10,6 +10,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+noko-plugin-apple-core = { path = "../core" }
+noko-plugin-apple-config = { path = "../config" }
+noko-plugin-apple-native = { path = "../native" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }

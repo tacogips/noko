@@ -1,0 +1,43 @@
+id = "feat-surface-memory-related-ids-f722f3aa"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = [{ path = "/steps/0/stdout", rule = "path" }]
+
+[[steps]]
+kind = "cli"
+args = ["memory", "save", "demo", "--workflow-id", "wf", "--payload-json", '{"text":"fixture"}', "--tag", "red", "--memory-root", "memory"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["memory", "save", "demo", "--workflow-id", "wf", "--payload-json", '{"text":"linked"}', "--related-id", "1", "--memory-root", "memory"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["memory", "related-ids", "demo", "--workflow-id", "wf", "--memory-root", "memory"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["memory", "related-ids"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/events/0/payload/text"
+projection_riela = "/steps/0/events/0/record/payload/text"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/exit_class"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events/0"
+projection_riela = "/steps/2/events/0/values"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/3/exit_class"
+rule = "equivalent"

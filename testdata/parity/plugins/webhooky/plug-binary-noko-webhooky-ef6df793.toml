@@ -1,0 +1,36 @@
+# PENDING: target/release/noko-webhooky is absent; runner rejects websocket-daemon (unknown variant `websocket-daemon`).
+id = "plug-binary-noko-webhooky-ef6df793"
+products = ["noko", "riela"]
+netguard = "product"
+fixture = "fixtures/plug-other-b1/webhooky-missing"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[env]
+HOME = "${fixture}/home"
+
+[expected_noko]
+exit = 1
+error_class = "stderr-contains:stat failed for noko-webhooky"
+stdout_contract = "literal:"
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+args_riela = ["--help"]
+difference = "DIFF-P11-OTHER-B1-PRENETWORK"
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["webhooky", "--help"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/0/stderr"
+rule = "noko-contract"

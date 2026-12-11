@@ -5,6 +5,19 @@ use crate::model::{NodeKind, StepId, TransitionTarget, WorkflowDefinition};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Agent output referenced by a plugin template must declare a matching schema.
+///
+/// Callers without a resolved bundle may pass partial payloads.
+#[must_use]
+pub fn template_dependency_issues(
+    definition: &WorkflowDefinition,
+    payloads: &NodePayloads,
+) -> Vec<ValidationIssue> {
+    let mut issues = Vec::new();
+    validate_template_dependencies(definition, payloads, &mut issues);
+    issues
+}
+
 pub(super) fn validate_template_dependencies(
     definition: &WorkflowDefinition,
     payloads: &NodePayloads,
@@ -32,6 +45,11 @@ pub(super) fn validate_template_dependencies(
             },
             _ => continue,
         };
+        // json-compose accepts arbitrary JSON inputs, including untyped agent
+        // output, and renders its configuration at execution time.
+        if plugin.plugin_id.as_str() == "noko/json-compose" {
+            continue;
+        }
         let input_keys: BTreeSet<String> = plugin
             .attributes
             .get("inputs")
@@ -66,8 +84,10 @@ pub(super) fn validate_template_dependencies(
             let payload = payloads.get(&producer.id);
             let agent = matches!(producer.kind, NodeKind::Agent(_))
                 || payload.is_some_and(|payload| {
-                    payload.get("nodeType").and_then(Value::as_str) == Some("agent")
-                        || payload.get("executionBackend").is_some()
+                    crate::agent_node::payload_node_type(
+                        payload,
+                        crate::agent_node::default_backend(&source.defaults),
+                    ) == Some("agent")
                 });
             if agent {
                 let (schema, from) = schema_sources(&producer.kind, payload);
@@ -175,6 +195,21 @@ mod tests {
         assert!(issues.is_empty());
     }
     #[test]
+    fn json_compose_accepts_untyped_agent_output_templates() {
+        let source = serde_json::from_value(json!({
+            "id":"demo",
+            "nodes":[
+                {"id":"a", "kind":"agent"},
+                {"id":"c", "kind":"plugin", "pluginId":"noko/json-compose", "config":{"payload":{"value":"{{input.value}}"}}}
+            ],
+            "transitions":[{"fromStepId":"a", "target":{"kind":"local", "toStepId":"c"}}]
+        })).unwrap();
+        let definition = WorkflowDefinition::materialize(source).unwrap();
+        let mut issues = Vec::new();
+        validate_template_dependencies(&definition, &NodePayloads::new(), &mut issues);
+        assert!(issues.is_empty());
+    }
+    #[test]
     fn default_validator_checks_agent_producer_without_payload() {
         use super::super::DefaultValidator;
         use crate::plugin::{PluginCatalog, ValidationContext};
@@ -194,5 +229,73 @@ mod tests {
             .unwrap_err();
         assert!(issues.iter().any(|issue| issue.code == "missingSchema"));
         assert!(DefaultValidator.validate(make(json!({"id":"a", "kind":"agent", "jsonSchema":{"type":"object", "properties":{"token":{"type":"string"}}}})), &context).is_ok());
+    }
+    #[test]
+    fn derived_agent_nodes_require_an_output_schema() {
+        use super::super::DefaultValidator;
+        use crate::plugin::{PluginCatalog, ValidationContext};
+        let catalog = PluginCatalog {
+            allowed: BTreeSet::from([crate::model::PluginId::new("noko/consume").unwrap()]),
+        };
+        let context = ValidationContext {
+            catalog: &catalog,
+            actions: &[],
+        };
+        let missing_schema = |defaults: serde_json::Value, payload: serde_json::Value| {
+            let source = serde_json::from_value(json!({
+                "id":"demo", "defaults":defaults,
+                "nodes":[
+                    {"id":"a", "nodeFile":"a.json"},
+                    {"id":"c", "kind":"plugin", "pluginId":"noko/consume",
+                     "inputs":{"token":"{{ input.token }}"}}
+                ],
+                "transitions":[{"fromStepId":"a",
+                                "target":{"kind":"local", "toStepId":"c", "label":"go"}}]
+            }))
+            .unwrap();
+            let payloads: NodePayloads =
+                [(crate::model::NodeId::new("a").unwrap(), payload)].into();
+            DefaultValidator
+                .validate_with_payloads(
+                    WorkflowDefinition::materialize(source).unwrap(),
+                    &payloads,
+                    &context,
+                )
+                .err()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|issue| issue.code == "missingSchema")
+                .map(|issue| issue.message)
+                .collect::<Vec<_>>()
+        };
+        let both = [
+            "agent node driving a conditional label must declare an output schema",
+            "agent output referenced by a plugin template must declare a schema",
+        ];
+        for (defaults, payload) in [
+            (
+                json!({"backend":"codex-agent"}),
+                json!({"promptTemplate":"p"}),
+            ),
+            (
+                json!({}),
+                json!({"backendPolicy":{"allowed":["codex-agent"],"preferred":[],"modelByBackend":[]}}),
+            ),
+        ] {
+            let messages = missing_schema(defaults, payload.clone());
+            for expected in both {
+                assert!(
+                    messages.iter().any(|m| m == expected),
+                    "{payload}: {messages:?}"
+                );
+            }
+        }
+        for payload in [
+            json!({"nodeType":"command", "executionBackend":"codex-agent"}),
+            json!({"executionBackend":null}),
+        ] {
+            let messages = missing_schema(json!({}), payload.clone());
+            assert!(messages.is_empty(), "{payload}: {messages:?}");
+        }
     }
 }

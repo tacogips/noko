@@ -1,0 +1,8 @@
+{
+  "id": "main-worker",
+  "nodeType": "agent",
+  "description": "Returns a synthetic result.",
+  "executionBackend": "codex-agent",
+  "model": "synthetic",
+  "promptTemplate": "Return the synthetic result."
+}

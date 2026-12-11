@@ -24,10 +24,21 @@ pub(super) fn valid(key: &str, value: &Value) -> Option<bool> {
         "includeRuntimeVariablesInPrompt" => value.is_boolean(),
         "promptMaxBytes" => value.as_i64().is_some(),
         "timeoutMs" => value.as_u64().is_some_and(|n| n > 0),
-        "nodeType" => matches!(
-            value.as_str(),
-            Some("agent" | "command" | "container" | "sleep" | "user-action" | "plugin" | "addon")
-        ),
+        "nodeType" => {
+            value.is_null()
+                || matches!(
+                    value.as_str(),
+                    Some(
+                        "agent"
+                            | "command"
+                            | "container"
+                            | "sleep"
+                            | "user-action"
+                            | "plugin"
+                            | "addon"
+                    )
+                )
+        }
         "executionBackend" => serde_json::from_value::<Backend>(value.clone()).is_ok(),
         "agentSandbox" => serde_json::from_value::<AgentSandbox>(value.clone()).is_ok(),
         "effort" => serde_json::from_value::<Effort>(value.clone()).is_ok(),
@@ -41,6 +52,11 @@ pub(super) fn valid(key: &str, value: &Value) -> Option<bool> {
         >(value.clone())
         .is_ok(),
         "command" => crate::model::decode_command(value.clone()).is_ok(),
+        // Written by the bundle loader; the digest must match the files.
+        crate::guest_bundle::GUEST_BUNDLE_KEY => crate::guest_bundle::GuestBundle::from_payload(
+            &serde_json::json!({ crate::guest_bundle::GUEST_BUNDLE_KEY: value }),
+        )
+        .is_ok(),
         "container" => crate::model::decode_container(value.clone()).is_ok(),
         "sleep" => serde_json::from_value::<crate::model::SleepExecution>(value.clone()).is_ok(),
         "sandbox" => {
@@ -58,7 +74,9 @@ pub(super) fn valid(key: &str, value: &Value) -> Option<bool> {
                 .all(crate::model::EnvironmentBinding::valid)
         }),
         "variables" | "output" | "sessionPolicy" => value.is_object(),
-        "memories" => value.is_array() || value.is_object(),
+        "memories" => {
+            serde_json::from_value::<Vec<crate::model::MemoryDeclaration>>(value.clone()).is_ok()
+        }
         _ => return None,
     })
 }
@@ -76,6 +94,22 @@ mod tests {
         assert_eq!(valid("sandbox", &json!({"readPaths":["/"]})), Some(false));
         assert_eq!(valid("sandbox", &json!({"readPaths":["/tmp"]})), Some(true));
         assert_eq!(valid("unknown", &json!(true)), None);
+    }
+    #[test]
+    fn memory_declarations_require_typed_strict_objects() {
+        assert_eq!(
+            valid("memories", &json!([{"id":"m","scope":"workflow"}])),
+            Some(true)
+        );
+        assert_eq!(valid("memories", &json!([42])), Some(false));
+        assert_eq!(
+            valid("memories", &json!([{"id":"m","extra":true}])),
+            Some(false)
+        );
+        assert_eq!(
+            valid("memories", &json!([{"id":"m","defaultLimit":"wrong"}])),
+            Some(false)
+        );
     }
     #[test]
     fn command_payload_validation_checks_locks() {

@@ -363,3 +363,33 @@ async fn signed_read_write_operations_exchange_synthetic_fixtures() {
         assert!(requests[index].url.query().is_none());
     }
 }
+
+#[test]
+fn upstream_endpoint_rejects_unsafe_origins_before_filesystem_access() {
+    for endpoint in [
+        "http://localhost:9000",
+        "http://storage.example.test",
+        "https://@storage.example.test",
+        "https://user@storage.example.test",
+        "https://storage.example.test?token=x",
+        "https://storage.example.test#fragment",
+    ] {
+        let config = UpstreamBackendConfig {
+            endpoint: endpoint.into(),
+            region: "us-east-1".into(),
+            ca_cert_path: None,
+            staging_dir: "unused".into(),
+        };
+        let credentials = UpstreamCredentials {
+            access_key_id: "test-key".into(),
+            secret_access_key: SecretBytes::new(b"test-secret".to_vec()),
+        };
+        assert!(
+            matches!(
+                UpstreamBackend::new(config, credentials, 1024, 1024),
+                Err(BackendError::InvalidArgument)
+            ),
+            "{endpoint}"
+        );
+    }
+}

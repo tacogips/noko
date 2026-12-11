@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use noko_httpx::{IpGuard, PublicIpGuard};
 use noko_plugin_webhooky_core::{Config, Record, StreamOptions, WebhookyError, reconnect_backoff};
 use ring::{
     digest,
@@ -128,12 +133,9 @@ where
             "invalid fetch identifier".into(),
         ));
     }
-    let mut url = Url::parse(&config.base_url)
+    let mut url = noko_httpx::validate_endpoint(&config.base_url)
         .map_err(|_| WebhookyError::InvalidConfig("invalid base URL".into()))?;
-    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss")
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
+    if !valid_base_url(&url) {
         return Err(WebhookyError::InvalidConfig("invalid base URL".into()));
     }
     let authorization = format!(
@@ -158,11 +160,29 @@ where
     let host = url
         .host_str()
         .ok_or_else(|| WebhookyError::InvalidConfig("missing host".into()))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
         .to_owned();
     let port = url
         .port_or_known_default()
         .unwrap_or(if secure { 443 } else { 80 });
-    let tcp = tokio::time::timeout(config.timeout, TcpStream::connect((host.as_str(), port)))
+    let addresses: Vec<_> = tokio::time::timeout(
+        config.timeout,
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .map_err(transport)?
+    .map_err(transport)?
+    .collect();
+    let loopback_origin = host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    if !loopback_origin {
+        for address in &addresses {
+            PublicIpGuard.validate_ip(address.ip()).map_err(transport)?;
+        }
+    }
+    let tcp = tokio::time::timeout(config.timeout, TcpStream::connect(addresses.as_slice()))
         .await
         .map_err(transport)?
         .map_err(transport)?;
@@ -224,17 +244,22 @@ where
         request.push_str(&format!("{name}: {value}\r\n"));
     }
     request.push_str("\r\n");
-    socket
-        .write_all(request.as_bytes())
-        .await
-        .map_err(transport)?;
-    let mut headers = Vec::new();
-    while !headers.ends_with(b"\r\n\r\n") {
-        if headers.len() >= 16384 {
-            return Err(transport("headers too large"));
+    let headers = tokio::time::timeout(config.timeout, async {
+        socket
+            .write_all(request.as_bytes())
+            .await
+            .map_err(transport)?;
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            if headers.len() >= 16384 {
+                return Err(transport("headers too large"));
+            }
+            headers.push(socket.read_u8().await.map_err(transport)?);
         }
-        headers.push(socket.read_u8().await.map_err(transport)?);
-    }
+        Ok::<_, WebhookyError>(headers)
+    })
+    .await
+    .map_err(transport)??;
     let response = std::str::from_utf8(&headers).map_err(transport)?;
     let mut lines = response.split("\r\n");
     let status = lines.next().unwrap_or("");
@@ -317,7 +342,7 @@ where
                         return Ok(());
                     }
                 } else if let Ok(record) = serde_json::from_slice::<Record>(&fragments) {
-                    on_record(record);
+                    on_record(scrub_record(config, &record)?);
                     *count += 1;
                     if options.max_records.is_some_and(|n| *count >= n) {
                         return Ok(());
@@ -328,6 +353,20 @@ where
         }
     }
 }
+
+fn scrub_record(config: &Config, record: &Record) -> Result<Record, WebhookyError> {
+    let input = serde_json::to_string(record).map_err(|_| noko_redact::RedactionFailure)?;
+    let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
+    redactor.register_exact_secret(config.api_key.as_str());
+    redactor.register_exact_secret(config.api_secret.as_str());
+    let clean = redactor.scrub_json_response(&input)?;
+    serde_json::from_str(&clean).map_err(|_| noko_redact::RedactionFailure.into())
+}
+
+fn valid_base_url(url: &Url) -> bool {
+    noko_httpx::validate_endpoint(url.as_str()).is_ok()
+}
+
 async fn read_frame(socket: &mut Socket) -> Result<(bool, u8, Vec<u8>), WebhookyError> {
     let first = socket.read_u8().await.map_err(transport)?;
     let second = socket.read_u8().await.map_err(transport)?;
@@ -361,4 +400,68 @@ async fn write_frame(socket: &mut Socket, opcode: u8, payload: &[u8]) -> Result<
     frame.extend_from_slice(&mask);
     frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
     socket.write_all(&frame).await.map_err(transport)
+}
+
+#[cfg(test)]
+mod base_url_tests {
+    use super::*;
+
+    #[test]
+    fn credential_endpoint_requires_tls_or_loopback_ip() {
+        for (value, allowed) in [
+            ("https://service.example", true),
+            ("wss://service.example", false),
+            ("http://127.0.0.1:8080", true),
+            ("ws://[::1]:8080", false),
+            ("http://localhost:8080", false),
+            ("ws://192.0.2.1:8080", false),
+            ("https://user@service.example", false),
+            ("https://service.example?key=value", false),
+            ("https://service.example#fragment", false),
+            ("http://2130706433:8080", true),
+            ("http://0x7f.1:8080", true),
+        ] {
+            assert_eq!(
+                valid_base_url(&Url::parse(value).unwrap()),
+                allowed,
+                "{value}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn repeated_overlapping_and_adjacent_credentials_do_not_reappear(secret in "[a-z]{4,12}") {
+            let config = Config::new("https://example.invalid".into(), secret.clone(), format!("{secret}x"));
+            let input = serde_json::json!({"t": 7, "fetched": false, "payload": {"value": format!("prefix {secret}x{secret}{secret} suffix")}});
+            let record: Record = serde_json::from_value(input).unwrap();
+            let text = serde_json::to_string(&scrub_record(&config, &record).unwrap()).unwrap();
+            prop_assert!(!text.contains(&secret));
+            prop_assert!(text.contains("[REDACTED]"));
+        }
+    }
+
+    #[test]
+    fn scalar_credentials_fail_closed() {
+        for (secret, payload) in [("null", "null"), ("0", "0"), ("1", "1")] {
+            let config = Config::new(
+                "https://example.invalid".into(),
+                secret.into(),
+                "synthetic".into(),
+            );
+            let record: Record =
+                serde_json::from_str(&format!(r#"{{"t":7,"fetched":false,"payload":{payload}}}"#))
+                    .unwrap();
+            assert!(matches!(
+                scrub_record(&config, &record),
+                Err(WebhookyError::Redaction(_))
+            ));
+        }
+    }
 }

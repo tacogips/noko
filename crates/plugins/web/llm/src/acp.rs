@@ -52,6 +52,43 @@ pub async fn run(
     prompt: &str,
     cancel: CancellationToken,
 ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    run_with_model(path, args, environment, cwd, prompt, None, cancel).await
+}
+
+/// Run an ACP prompt with an optional session model.
+pub async fn run_with_model(
+    path: &Path,
+    args: &[String],
+    environment: &[(String, String)],
+    cwd: &Path,
+    prompt: &str,
+    model: Option<&str>,
+    cancel: CancellationToken,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    run_with_model_timeout(
+        path,
+        args,
+        environment,
+        cwd,
+        prompt,
+        model,
+        cancel,
+        Duration::from_secs(120),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_with_model_timeout(
+    path: &Path,
+    args: &[String],
+    environment: &[(String, String)],
+    cwd: &Path,
+    prompt: &str,
+    model: Option<&str>,
+    cancel: CancellationToken,
+    deadline: Duration,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
     let mut spec = CommandSpec::new(path);
     spec.args = args.to_vec();
     spec.env = environment.to_vec();
@@ -85,7 +122,7 @@ pub async fn run(
         Arc::new(StreamTransport::new(stdout, writer, 8 * 1024 * 1024)),
         updates.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(120), async {
+    let result = tokio::time::timeout(deadline, async {
         client
             .negotiate(
                 &cancel,
@@ -106,6 +143,17 @@ pub async fn run(
             .get("sessionId")
             .and_then(Value::as_str)
             .ok_or_else(|| std::io::Error::other("missing ACP session ID"))?;
+        if let Some(model) = model {
+            client
+                .connection()
+                .call(
+                    &cancel,
+                    "session/set_model",
+                    json!({"sessionId":id,"modelId":model}),
+                )
+                .await
+                .map_err(protocol_error)?;
+        }
         client
             .connection()
             .call(
@@ -138,4 +186,28 @@ pub async fn run(
     worker.await.map_err(protocol_error)??;
     stderr_worker.await.map_err(protocol_error)?;
     Ok(result?)
+}
+
+#[cfg(all(test, unix))]
+mod deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn acp_deadline_stops_unresponsive_child() {
+        let start = std::time::Instant::now();
+        let error = run_with_model_timeout(
+            Path::new("/bin/sleep"),
+            &["5".into()],
+            &[],
+            Path::new("/"),
+            "prompt",
+            None,
+            CancellationToken::new(),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
 }

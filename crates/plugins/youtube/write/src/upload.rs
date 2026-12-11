@@ -86,17 +86,22 @@ pub async fn upload_video(
             };
         }
         let expected_range = format!("bytes=0-{end}");
-        if status != StatusCode::PERMANENT_REDIRECT
-            || headers
+        if !chunk_can_continue(
+            status.as_u16(),
+            headers
                 .get(http::header::RANGE)
-                .and_then(|v| v.to_str().ok())
-                != Some(expected_range.as_str())
-        {
+                .and_then(|v| v.to_str().ok()),
+            &expected_range,
+        ) {
             return Err(MutationError::Transport);
         }
         offset = end + 1;
     }
     Err(MutationError::InvalidRequest)
+}
+
+pub(crate) fn chunk_can_continue(status: u16, range: Option<&str>, expected_range: &str) -> bool {
+    status == StatusCode::PERMANENT_REDIRECT.as_u16() && range == Some(expected_range)
 }
 
 #[cfg(test)]

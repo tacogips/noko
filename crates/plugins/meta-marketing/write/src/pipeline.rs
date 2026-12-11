@@ -54,10 +54,60 @@ where
     Ok(journal.advance(&plan.digest, event)?)
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+impl sealed::Sealed for BrokeredJournal {}
+
+/// Journal operations authenticated by a trusted head.
+///
+/// This trait is sealed: only implementations provided by this crate can
+/// authenticate a journal for the brokered mutation pipeline.
+#[allow(async_fn_in_trait)]
+pub trait TrustedJournal: sealed::Sealed {
+    /// Prepare an operation.
+    async fn prepare(&self, journal: &DurableJournal, identity: &str) -> Result<(), JournalError>;
+    /// Read an authenticated operation state.
+    async fn state(
+        &self,
+        journal: &DurableJournal,
+        identity: &str,
+    ) -> Result<MutationState, JournalError>;
+    /// Advance an authenticated operation state.
+    async fn advance(
+        &self,
+        journal: &DurableJournal,
+        identity: &str,
+        event: JournalEvent,
+    ) -> Result<MutationState, JournalError>;
+}
+
+impl TrustedJournal for BrokeredJournal {
+    async fn prepare(&self, journal: &DurableJournal, identity: &str) -> Result<(), JournalError> {
+        self.prepare(journal, identity).await
+    }
+    async fn state(
+        &self,
+        journal: &DurableJournal,
+        identity: &str,
+    ) -> Result<MutationState, JournalError> {
+        self.state(journal, identity).await
+    }
+    async fn advance(
+        &self,
+        journal: &DurableJournal,
+        identity: &str,
+        event: JournalEvent,
+    ) -> Result<MutationState, JournalError> {
+        self.advance(journal, identity, event).await
+    }
+}
+
 /// Apply using the authenticated trusted head. A failed broker transition never dispatches.
 /// Confirmation terms and retry permission must come from a trusted descriptor.
 pub async fn apply_brokered<F, Fut>(
-    broker: &BrokeredJournal,
+    broker: &impl TrustedJournal,
     journal: &DurableJournal,
     plan: &MutationPlan,
     confirmation: &Confirmation<'_>,
@@ -89,7 +139,7 @@ where
 
 /// Reconcile only against journal state authenticated by the broker.
 pub async fn reconcile_brokered(
-    broker: &BrokeredJournal,
+    broker: &impl TrustedJournal,
     journal: &DurableJournal,
     plan: &MutationPlan,
     verdict: ReconcileVerdict,
@@ -110,7 +160,7 @@ pub async fn reconcile_brokered(
 
 /// Mark an interrupted dispatch unknown while updating the trusted head.
 pub async fn recover_in_flight_brokered(
-    broker: &BrokeredJournal,
+    broker: &impl TrustedJournal,
     journal: &DurableJournal,
     plan: &MutationPlan,
 ) -> Result<MutationState, JournalError> {
@@ -151,6 +201,24 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    struct FakeBroker;
+    impl sealed::Sealed for FakeBroker {}
+    impl TrustedJournal for FakeBroker {
+        async fn prepare(&self, j: &DurableJournal, id: &str) -> Result<(), JournalError> {
+            j.prepare(id)
+        }
+        async fn state(&self, j: &DurableJournal, id: &str) -> Result<MutationState, JournalError> {
+            j.state(id)
+        }
+        async fn advance(
+            &self,
+            j: &DurableJournal,
+            id: &str,
+            e: JournalEvent,
+        ) -> Result<MutationState, JournalError> {
+            j.advance(id, e)
+        }
+    }
     fn setup() -> (tempfile::TempDir, DurableJournal, MutationPlan) {
         let dir = tempfile::tempdir().unwrap();
         let journal = DurableJournal::open(&dir.path().join("journal")).unwrap();
@@ -168,6 +236,50 @@ mod tests {
             permits_safe_retry: false,
         }
     }
+    #[tokio::test]
+    async fn successful_apply_posts_once_to_mock_graph() {
+        use noko_plugin_meta_core::{ApiVersion, GraphPath};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_bytes, method, path},
+        };
+
+        let server = MockServer::start().await;
+        let body = br#"{"status":"PAUSED"}"#.to_vec();
+        Mock::given(method("POST"))
+            .and(path("/v25.0/act_1/campaigns"))
+            .and(body_bytes(body.clone()))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = DurableJournal::open(&dir.path().join("journal")).unwrap();
+        let plan = MutationPlan::new(
+            "acct".into(),
+            "act_1/campaigns".into(),
+            String::from_utf8(body.clone()).unwrap(),
+            10,
+        );
+        journal.prepare(&plan.digest).unwrap();
+        let version = ApiVersion::parse("v25.0").unwrap();
+        let graph_path = GraphPath::parse(&plan.operation).unwrap();
+        let state = apply_brokered(&FakeBroker, &journal, &plan, &confirm(), || async {
+            crate::transport::post_once_at(
+                &server.uri(),
+                &version,
+                &graph_path,
+                "fixture-token",
+                body,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        assert_eq!(state, MutationState::Succeeded);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn broker_failure_prevents_physical_dispatch() {
         let (dir, journal, mut plan) = setup();

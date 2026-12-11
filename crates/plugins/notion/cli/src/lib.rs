@@ -108,6 +108,7 @@ async fn connection<F, Fut>(
     mut stream: TcpStream,
     token: Option<String>,
     handler: Arc<F>,
+    response_secret: Option<String>,
 ) -> std::io::Result<()>
 where
     F: Fn(serde_json::Value) -> Fut + Send + Sync + 'static,
@@ -148,8 +149,15 @@ where
         return respond(&mut stream, 400, b"{}").await;
     };
     let result = handler(value).await;
-    let body = serde_json::to_vec(&result).unwrap_or_else(|_| b"{}".to_vec());
-    respond(&mut stream, 200, &body).await
+    match scrub_output(&result, response_secret.as_deref()) {
+        Ok(body) => respond(&mut stream, 200, body.as_bytes()).await,
+        Err(_) => {
+            let failure = serde_json::json!({"error": "REDACTION_FAILURE"});
+            let body = scrub_output(&failure, response_secret.as_deref())
+                .map_err(std::io::Error::other)?;
+            respond(&mut stream, 500, body.as_bytes()).await
+        }
+    }
 }
 
 /// Serve the supplied handler on IPv4 loopback, with bounded concurrency and request time.
@@ -158,7 +166,23 @@ where
     F: Fn(serde_json::Value) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = serde_json::Value> + Send,
 {
+    serve_with_secret(port, token, None, handler).await
+}
+
+async fn serve_with_secret<F, Fut>(
+    port: u16,
+    token: Option<String>,
+    response_secret: Option<String>,
+    handler: F,
+) -> std::io::Result<()>
+where
+    F: Fn(serde_json::Value) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = serde_json::Value> + Send,
+{
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    if port == 0 {
+        println!("{}", listener.local_addr()?);
+    }
     let semaphore = Arc::new(Semaphore::new(16));
     let handler = Arc::new(handler);
     loop {
@@ -169,11 +193,14 @@ where
         let (stream, _) = listener.accept().await?;
         let handler = Arc::clone(&handler);
         let token = token.clone();
+        let response_secret = response_secret.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ =
-                tokio::time::timeout(Duration::from_secs(120), connection(stream, token, handler))
-                    .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(120),
+                connection(stream, token, handler, response_secret),
+            )
+            .await;
         });
     }
 }
@@ -347,7 +374,28 @@ where
     .await
 }
 
+fn scrub_output<'a>(
+    value: &serde_json::Value,
+    secrets: impl IntoIterator<Item = &'a str>,
+) -> Result<String, noko_redact::RedactionFailure> {
+    let serialized = serde_json::to_string(value).map_err(|_| noko_redact::RedactionFailure)?;
+    let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
+    for secret in secrets {
+        redactor.register_exact_secret(secret);
+    }
+    redactor.scrub_json_response(&serialized)
+}
+
+fn print_output(
+    value: &serde_json::Value,
+    token: Option<&str>,
+) -> Result<(), noko_redact::RedactionFailure> {
+    println!("{}", scrub_output(value, token)?);
+    Ok(())
+}
+
 /// Run a standalone command using a tier-specific async provider adapter.
+/// Unsafe responses are suppressed and return exit code 2.
 pub async fn run<F, Fut>(
     role: noko_plugin_notion_core::NotionRole,
     args: &[String],
@@ -371,7 +419,10 @@ where
             .get("errors")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|errors| !errors.is_empty());
-        println!("{result}");
+        if print_output(&result, env.get("NOTION_API_KEY").map(String::as_str)).is_err() {
+            eprintln!("response redaction failed");
+            return 2;
+        }
         return if failed { 2 } else { 0 };
     }
     let Some(command) = args.first().map(String::as_str) else {
@@ -386,19 +437,28 @@ where
         println!("{}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
+    if command.starts_with('-') {
+        eprintln!("unknown option: {command}; usage: notion <operation|graphql|serve> [JSON]");
+        return 2;
+    }
     if command == "serve" {
         let port = if args.len() == 1 {
             8787
         } else if args.len() == 3 && args[1] == "--port" {
             match args[2].parse::<u16>() {
                 Ok(p) => p,
-                Err(_) => return 2,
+                Err(_) => {
+                    eprintln!("invalid port value");
+                    return 2;
+                }
             }
         } else {
+            eprintln!("missing or invalid port value");
             return 2;
         };
         let token = env.get("NOTION_GATEWAY_SERVER_TOKEN").cloned();
-        return match serve(port, token, move |request| {
+        let response_secret = env.get("NOTION_API_KEY").cloned();
+        return match serve_with_secret(port, token, response_secret, move |request| {
             let handler = handler.clone();
             async move { graphql(role, request, &handler).await }
         })
@@ -430,13 +490,14 @@ where
         .get("errors")
         .and_then(serde_json::Value::as_array)
         .is_some_and(|errors| !errors.is_empty());
-    if command == "graphql" {
-        println!("{result}");
+    let output = if command == "graphql" {
+        result
     } else {
-        println!(
-            "{}",
-            serde_json::json!({"ok": !failed, "data": result.get("data"), "errors": result.get("errors")})
-        );
+        serde_json::json!({"ok": !failed, "data": result.get("data"), "errors": result.get("errors")})
+    };
+    if print_output(&output, env.get("NOTION_API_KEY").map(String::as_str)).is_err() {
+        eprintln!("response redaction failed");
+        return 2;
     }
     if failed { 2 } else { 0 }
 }
@@ -444,6 +505,73 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    proptest::proptest! {
+        #[test]
+        fn generated_output_overlap_repetition_and_scalars(part in "[qxyz]{2,8}") {
+            let token = format!("q{part}q");
+            let overlapping = format!("{part}qz");
+            let input = serde_json::json!({"value": format!("prefix:{token}z{token}{token}:{overlapping}:suffix")});
+            let output = scrub_output(&input, [token.as_str(), overlapping.as_str()]).expect("safe response");
+            proptest::prop_assert!(!output.contains(&token));
+            proptest::prop_assert!(!output.contains(&overlapping));
+            for scalar in ["null", "0", "1"] {
+                let input = serde_json::json!({"value": format!("prefix:{scalar}{scalar}:suffix")});
+                let output = scrub_output(&input, Some(scalar)).expect("safe scalar string");
+                proptest::prop_assert!(!output.contains(scalar));
+            }
+            let failure = scrub_output(&serde_json::json!({"value":"REDACTED"}), Some("REDACTED"));
+            proptest::prop_assert!(failure.is_err());
+        }
+    }
+    #[test]
+    fn provider_echo_is_scrubbed_or_fails_closed() {
+        for secret in ["abc", "null", "0", "1", "REDACTED"] {
+            let value = serde_json::json!({"value": format!("prefix {secret}{secret} suffix")});
+            match scrub_output(&value, Some(secret)) {
+                Ok(output) => assert!(!output.contains(secret)),
+                Err(error) => assert_eq!(error, noko_redact::RedactionFailure),
+            }
+        }
+        let output = scrub_output(&serde_json::json!({"value":"abcabc"}), Some("abc")).unwrap();
+        assert!(!output.contains("abc"));
+        assert_eq!(
+            scrub_output(&serde_json::json!({"value":null}), Some("null")),
+            Err(noko_redact::RedactionFailure)
+        );
+    }
+
+    #[tokio::test]
+    async fn redaction_failure_returns_a_typed_http_error() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            connection(
+                stream,
+                None,
+                Arc::new(|_: serde_json::Value| async { serde_json::json!({"data": null}) }),
+                Some("null".into()),
+            )
+            .await
+            .unwrap();
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(
+                b"POST /graphql HTTP/1.1\r\nHost: localhost:8787\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        task.await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 500"));
+        assert!(reply.contains("REDACTION_FAILURE"));
+        assert!(!reply.contains("null"));
+    }
+
     #[tokio::test]
     async fn loopback_http_enforces_origin_and_response_headers() {
         async fn exchange(request: &[u8]) -> String {
@@ -457,6 +585,7 @@ mod tests {
                     stream,
                     None,
                     Arc::new(|_: serde_json::Value| async { serde_json::json!({"data":{}}) }),
+                    None,
                 )
                 .await
                 .unwrap();

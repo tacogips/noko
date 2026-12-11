@@ -13,6 +13,16 @@ impl<'a> Tx<'a> {
         Self { conn: tx }
     }
 
+    /// Borrow a connection only while it is inside a caller-owned transaction.
+    pub fn from_connection(conn: &'a Connection) -> Result<Self, noko_session::StoreError> {
+        if conn.is_autocommit() {
+            return Err(noko_session::StoreError::Backend(
+                "transaction required".into(),
+            ));
+        }
+        Ok(Self { conn })
+    }
+
     /// Access the transaction connection for store operations.
     #[must_use]
     pub fn connection(&self) -> &Connection {

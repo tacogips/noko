@@ -7,17 +7,20 @@ use wiremock::{
 
 async fn invoke(server: &MockServer, args: &[&str]) -> Result<String, String> {
     let args: Vec<String> = args.iter().map(|s| (*s).into()).collect();
-    run_with_request_map(
-        &args,
-        &EnvMap::new(),
-        |mut request: Request<bytes::Bytes>| {
-            assert_eq!(request.uri().scheme_str(), Some("https"));
-            assert_eq!(request.uri().host(), Some("graph.threads.com"));
-            let path = request.uri().path_and_query().unwrap().as_str();
-            *request.uri_mut() = format!("{}{path}", server.uri()).parse::<Uri>().unwrap();
-            request
-        },
-    )
+    let mut env = EnvMap::new();
+    if let Some(redirect) = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--redirect-uri="))
+    {
+        env.insert("NOKO_THREADS_REDIRECT_URI".into(), redirect.into());
+    }
+    run_with_request_map(&args, &env, |mut request: Request<bytes::Bytes>| {
+        assert_eq!(request.uri().scheme_str(), Some("https"));
+        assert_eq!(request.uri().host(), Some("graph.threads.com"));
+        let path = request.uri().path_and_query().unwrap().as_str();
+        *request.uri_mut() = format!("{}{path}", server.uri()).parse::<Uri>().unwrap();
+        request
+    })
     .await
 }
 
@@ -113,9 +116,10 @@ async fn token_grants_use_exact_wire_contract_and_return_tokens() {
                 "--client-secret=secret/&",
                 "--redirect-uri=https://example.test/cb?a=1&b=2",
                 "--code=code/+",
+                "--code-verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
             ],
             "",
-            "client_id=app+id&client_secret=secret%2F%26&redirect_uri=https%3A%2F%2Fexample.test%2Fcb%3Fa%3D1%26b%3D2&code=code%2F%2B&grant_type=authorization_code",
+            "client_id=app+id&client_secret=secret%2F%26&redirect_uri=https%3A%2F%2Fexample.test%2Fcb%3Fa%3D1%26b%3D2&code=code%2F%2B&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk&grant_type=authorization_code",
         ),
         (
             &[
@@ -233,4 +237,35 @@ async fn redirect_failure_and_response_limit_are_safe_at_cli_boundary() {
     .unwrap_err();
     assert!(!error.contains("invented"));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn token_response_retains_new_token_and_scrubs_input_credentials() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"access_token":"newly-issued","echo":"before secret\u002fvalue after","encoded":"secret%2Fvalue"}"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = invoke(
+        &server,
+        &[
+            "oauth-exchange",
+            "--client-id=app",
+            "--client-secret=secret/value",
+            "--redirect-uri=https://example.test/cb",
+            "--code=code-value",
+            "--code-verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+        ],
+    )
+    .await
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(value["access_token"], "newly-issued");
+    assert!(!value.to_string().contains("secret/value"));
+    assert!(!value.to_string().contains("secret%2Fvalue"));
+    assert!(value.to_string().contains("[REDACTED]"));
 }

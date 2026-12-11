@@ -19,19 +19,26 @@ unused_dependencies = "allow"
 
 ### BEGIN HAKARI SECTION
 [dependencies]
+aho-corasick = { version = "1" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 bit-set = { version = "0.8" }
 bit-vec = { version = "0.8" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
 bytes = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+cipher = { version = "0.5", default-features = false, features = ["alloc", "block-padding", "stream-wrapper"] }
 const-oid = { version = "0.10", default-features = false, features = ["db"] }
+crc32fast = { version = "1" }
 crypto-common = { version = "0.2", default-features = false, features = ["getrandom"] }
 ctutils = { version = "0.4", default-features = false, features = ["subtle"] }
+deranged = { version = "0.5", features = ["serde"] }
+derive_more = { version = "2", features = ["add", "add_assign", "is_variant"] }
 digest = { version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
 either = { version = "1", default-features = false, features = ["use_std"] }
 fastrand = { version = "2" }
 form_urlencoded = { version = "1" }
+futures = { version = "0.3" }
 futures-channel = { version = "0.3", features = ["sink"] }
 futures-executor = { version = "0.3" }
 futures-io = { version = "0.3" }
@@ -48,7 +55,8 @@ icu_normalizer = { version = "2" }
 icu_properties = { version = "2" }
 icu_provider = { version = "2", default-features = false, features = ["alloc", "baked"] }
 indexmap = { version = "2", features = ["serde"] }
-itertools = { version = "0.15" }
+itertools-3575ec1268b04181 = { package = "itertools", version = "0.15" }
+itertools-582f2526e08bb6a0 = { package = "itertools", version = "0.14" }
 litemap = { version = "0.8", default-features = false, features = ["alloc"] }
 memchr = { version = "2" }
 num-traits = { version = "0.2", features = ["i128"] }
@@ -61,8 +69,8 @@ ppv-lite86 = { version = "0.2", default-features = false, features = ["simd", "s
 rand = { version = "0.9" }
 rand_chacha = { version = "0.9", default-features = false, features = ["std"] }
 rand_core = { version = "0.9", default-features = false, features = ["os_rng", "std"] }
+regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-onepass", "dfa-search", "hybrid", "meta", "nfa", "perf", "std", "unicode"] }
-regex-syntax = { version = "0.8" }
 rustc-hash = { version = "2" }
 rustix = { version = "1", features = ["fs", "net", "process"] }
 rustls-pki-types = { version = "1", features = ["std"] }
@@ -74,16 +82,17 @@ sha2 = { version = "0.11", features = ["zeroize"] }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new"] }
 stable_deref_trait = { version = "1" }
+strum = { version = "0.28", features = ["derive"] }
 subtle = { version = "2", features = ["const-generics"] }
-time = { version = "0.3", features = ["formatting", "large-dates", "local-offset", "macros", "parsing"] }
+time = { version = "0.3", features = ["large-dates", "local-offset", "macros", "serde-well-known"] }
 time-core = { version = "0.1", default-features = false, features = ["large-dates"] }
 tinystr = { version = "0.8", features = ["zerovec"] }
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
-tower = { version = "0.5", default-features = false, features = ["util"] }
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }
+tokio-util = { version = "0.7", features = ["codec", "compat", "io", "rt"] }
+tower = { version = "0.5", default-features = false, features = ["make", "util"] }
 tracing = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
-uuid = { version = "1", features = ["serde", "v4"] }
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
 writeable = { version = "0.6" }
 yoke = { version = "0.8", default-features = false, features = ["alloc", "derive"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
@@ -94,14 +103,17 @@ zerovec = { version = "0.11", default-features = false, features = ["alloc", "de
 
 [build-dependencies]
 bytes = { version = "1", features = ["serde"] }
+derive_more-impl = { version = "2", features = ["add", "add_assign", "is_variant"] }
 displaydoc = { version = "0.2" }
 either = { version = "1", default-features = false, features = ["use_std"] }
 fastrand = { version = "2" }
 hashbrown = { version = "0.17" }
 indexmap = { version = "2", features = ["serde"] }
-itertools = { version = "0.15" }
+itertools-3575ec1268b04181 = { package = "itertools", version = "0.15" }
 memchr = { version = "2" }
 phf_shared = { version = "0.14" }
+proc-macro2 = { version = "1" }
+quote = { version = "1" }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
@@ -109,6 +121,7 @@ serde_json = { version = "1", features = ["float_roundtrip", "raw_value", "unbou
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit", "visit-mut"] }
 time-core = { version = "0.1", default-features = false, features = ["large-dates"] }
+time-macros = { version = "0.2", default-features = false, features = ["formatting", "large-dates", "parsing", "serde"] }
 
 ### END HAKARI SECTION
 

@@ -5,6 +5,8 @@ pub use installed_receipt::{
     AdmissionReceiptPublication, admission_receipt_path, capture_admission_receipt,
 };
 use installed_receipt::{CapturedReceipt, read_receipt};
+#[cfg(unix)]
+pub(crate) use installed_receipt::{StoredReceipt, stored_receipts};
 
 use crate::{
     index::package_filesystem_key,
@@ -15,8 +17,8 @@ use crate::{
 };
 use noko_fsafe::{FsafeError, Identity, Root, StatInfo};
 use noko_registry::catalog::{
-    CatalogError, CatalogPackage, CatalogScope, PackageReader, PluginEntry, PluginScope,
-    ResolveError,
+    CatalogError, CatalogPackage, CatalogScope, PackageReader, ParentPackages, PluginEntry,
+    PluginScope, ResolveError,
 };
 use noko_registry::{IntegrityStatus, PackageKind as RegistryKind, PackageManifestView};
 use std::{
@@ -782,5 +784,23 @@ impl PackageReader for InstalledReader {
         } else {
             Ok(Some(receipt.record.installation.join(&workflow.path)))
         }
+    }
+}
+
+impl ParentPackages for InstalledReader {
+    /// The trusted lockfile's workflow packages that this user store can
+    /// inspect. A missing store or lockfile supplies nothing.
+    fn installed(&self) -> Vec<CatalogPackage> {
+        let Ok(Some(selection)) = self.selected_lock() else {
+            return Vec::new();
+        };
+        let Ok(lock) = LockFile::decode(&selection.data.bytes) else {
+            return Vec::new();
+        };
+        lock.packages
+            .values()
+            .filter(|entry| entry.kind == PackageKind::Workflow)
+            .filter_map(|entry| self.inspect(&entry.name, CatalogScope::User).ok())
+            .collect()
     }
 }

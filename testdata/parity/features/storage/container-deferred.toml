@@ -1,0 +1,15 @@
+# Noko-only contract for the fail-closed behavior; Riela succeeds (DIFF-0043).
+id = "feat-difference-0043"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["storage", "container", "--output", "json"]
+timeout_ms = 3000
+
+[[compare]]
+projection = "/steps/0"
+rule = "deferred"

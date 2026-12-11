@@ -60,6 +60,9 @@ impl StepExecutionDriver for Ports {
     }
 }
 impl NativeHost for Ports {
+    fn allow_legacy_unqualified_inputs(&self) -> bool {
+        true
+    }
     fn inputs(&self, _: &NodeId) -> Result<NativeInputs, ExecutionRejection> {
         unreachable!()
     }

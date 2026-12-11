@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 pub mod caption;
 pub mod privacy;
 pub mod subscriptions;
@@ -95,6 +98,18 @@ mod tests {
 #[cfg(test)]
 tokio::task_local! { static TEST_ORIGIN: String; }
 
+/// Loopback mock origin for the `mock-provider` test build. The binary entry
+/// point reads `NOKO_YOUTUBE_MOCK_ORIGIN` and installs it here, so this library
+/// never reads the process environment.
+#[cfg(feature = "mock-provider")]
+static MOCK_ORIGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Install the loopback mock origin (first call wins).
+#[cfg(feature = "mock-provider")]
+pub fn set_mock_origin(origin: String) {
+    let _ = MOCK_ORIGIN.set(origin);
+}
+
 async fn execute(
     client: &noko_plugin_youtube_core::YouTubeTransport,
     request: http::Request<bytes::Bytes>,
@@ -109,6 +124,37 @@ async fn execute_with_headers(
     request: http::Request<bytes::Bytes>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(http::StatusCode, http::HeaderMap, Vec<u8>), noko_httpx::HttpxError> {
+    #[cfg(feature = "mock-provider")]
+    let request = {
+        let mut request = request;
+        if let Some(origin) = MOCK_ORIGIN.get().cloned() {
+            let endpoint = noko_httpx::validate_endpoint(&origin)
+                .map_err(|_| noko_httpx::HttpxError::Cancelled)?;
+            let loopback = match endpoint.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                _ => false,
+            };
+            if endpoint.scheme() != "http"
+                || !loopback
+                || endpoint.path() != "/"
+                || endpoint.query().is_some()
+                || endpoint.fragment().is_some()
+                || request.uri().authority().map(|a| a.as_str()) != Some("www.googleapis.com")
+                || request.uri().scheme_str() != Some("https")
+            {
+                return Err(noko_httpx::HttpxError::Cancelled);
+            }
+            let suffix = request
+                .uri()
+                .path_and_query()
+                .ok_or(noko_httpx::HttpxError::Cancelled)?;
+            *request.uri_mut() = format!("{}{suffix}", origin.trim_end_matches('/'))
+                .parse()
+                .map_err(|_| noko_httpx::HttpxError::Cancelled)?;
+        }
+        request
+    };
     #[cfg(test)]
     let request = {
         let mut request = request;

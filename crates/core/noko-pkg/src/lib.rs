@@ -4,6 +4,7 @@
 pub mod archive;
 pub mod error;
 pub mod github;
+mod hex;
 pub mod index;
 pub mod install_plan;
 pub mod installed;
@@ -15,15 +16,19 @@ pub mod manifest;
 pub mod materialize;
 #[cfg(unix)]
 pub mod package_store;
+pub mod plugin_catalog;
 pub mod plugin_manifest;
+pub mod plugin_release;
 pub mod pluginverify;
 pub mod publish;
 pub mod registries;
+pub mod release_sign;
 pub mod runner;
 pub mod scanner;
 pub mod search;
 pub mod skills;
 pub mod store_lock;
+pub mod trust_root;
 
 #[cfg(unix)]
 mod checked_file;

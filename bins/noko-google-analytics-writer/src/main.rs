@@ -2,8 +2,13 @@
 use noko_plugin_ganalytics_core::{secret::SecretValue, tiers::Tier};
 use noko_plugin_ganalytics_read::{
     account::{AccountResolver, DataSharingResolver},
-    catalog::account_catalog,
+    gtm_special,
+    lists::register_list_resolvers,
+    reports::register_report_resolvers,
+    singles::register_single_resolvers,
+    unsupported::register_unsupported_resolvers,
 };
+use noko_plugin_ganalytics_write::{register_writer_resolvers, writer_catalog};
 use noko_tool_kit::{EnvMap, catalog::OperationKind, graphql::ResolverMap};
 use std::sync::Arc;
 
@@ -14,7 +19,7 @@ async fn main() {
     let (status, output) = noko_plugin_ganalytics_cli::run(
         &args,
         &env,
-        account_catalog(),
+        writer_catalog(),
         Tier::Writer,
         env!("CARGO_PKG_VERSION"),
         |token| {
@@ -32,6 +37,32 @@ async fn main() {
                     token: SecretValue::new(token.into()),
                     cancel: tokio_util::sync::CancellationToken::new(),
                 }),
+            );
+            register_report_resolvers(
+                &mut resolvers,
+                SecretValue::new(token.into()),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            register_single_resolvers(
+                &mut resolvers,
+                SecretValue::new(token.into()),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            register_list_resolvers(
+                &mut resolvers,
+                SecretValue::new(token.into()),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            gtm_special::register(
+                &mut resolvers,
+                SecretValue::new(token.into()),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            register_unsupported_resolvers(&mut resolvers);
+            register_writer_resolvers(
+                &mut resolvers,
+                SecretValue::new(token.into()),
+                tokio_util::sync::CancellationToken::new(),
             );
             resolvers
         },

@@ -1,0 +1,35 @@
+id = "plug-other-a1-x-disabled"
+products = ["noko"]
+netguard = "product"
+fixture = "fixtures/plug-other-a1/x"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:x\tdisabled"
+
+[env]
+HOME = "${fixture}/home"
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "disable", "x"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+difference = "DIFF-PLUG-OTHER-A1-X-DISABLED"
+args = ["plugin", "list"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/2"
+rule = "upstream-absent"

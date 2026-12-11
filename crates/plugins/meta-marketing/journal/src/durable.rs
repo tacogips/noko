@@ -32,6 +32,7 @@ pub enum JournalError {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[derive(Clone)]
 struct Entry {
     event: Option<JournalEvent>,
     state: MutationState,
@@ -41,6 +42,7 @@ struct Entry {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[derive(Clone)]
 struct Record {
     schema: u8,
     identity: String,
@@ -83,6 +85,15 @@ impl DurableJournal {
     }
 
     pub(crate) fn prepare_locked(&self, identity: &str) -> Result<(), JournalError> {
+        let (name, bytes, _) = self.proposed_prepare_locked(identity)?;
+        self.root.write_atomic(&name, &bytes, 0o600)?;
+        Ok(())
+    }
+
+    pub(crate) fn proposed_prepare_locked(
+        &self,
+        identity: &str,
+    ) -> Result<(String, Vec<u8>, MutationState), JournalError> {
         let name = record_name(&self.namespace_locked()?, identity);
         match self.root.read_file(&name, MAX_RECORD) {
             Ok(_) => return Err(JournalError::AlreadyExists),
@@ -102,7 +113,7 @@ impl DurableJournal {
                 hash,
             }],
         };
-        self.save(&name, &record)
+        Ok((name, serde_json::to_vec(&record)?, MutationState::Prepared))
     }
 
     /// Advance a validated record by one event, persisting before returning.
@@ -120,6 +131,16 @@ impl DurableJournal {
         identity: &str,
         event: JournalEvent,
     ) -> Result<MutationState, JournalError> {
+        let (name, bytes, state) = self.proposed_advance_locked(identity, event)?;
+        self.root.write_atomic(&name, &bytes, 0o600)?;
+        Ok(state)
+    }
+
+    pub(crate) fn proposed_advance_locked(
+        &self,
+        identity: &str,
+        event: JournalEvent,
+    ) -> Result<(String, Vec<u8>, MutationState), JournalError> {
         let name = record_name(&self.namespace_locked()?, identity);
         let mut record = self.load(&name)?;
         let last = record.entries.last().ok_or(JournalError::InvalidRecord)?;
@@ -135,8 +156,11 @@ impl DurableJournal {
             previous,
             hash,
         });
-        self.save(&name, &record)?;
-        Ok(state)
+        let bytes = serde_json::to_vec(&record)?;
+        if bytes.len() as u64 > MAX_RECORD {
+            return Err(JournalError::InvalidRecord);
+        }
+        Ok((name, bytes, state))
     }
 
     /// Verify the complete chain and return its current state.
@@ -327,6 +351,13 @@ impl DurableJournal {
 
     /// Digest the complete validated local namespace and all record snapshots.
     pub(crate) fn state_digest_locked(&self) -> Result<(String, bool), JournalError> {
+        self.digest_override_locked(None)
+    }
+
+    pub(crate) fn digest_override_locked(
+        &self,
+        replacement: Option<(&str, &[u8])>,
+    ) -> Result<(String, bool), JournalError> {
         let namespace = self.namespace_locked()?;
         let retired = serde_json::to_vec(&self.retired_locked()?)?;
         let mut names = Vec::new();
@@ -347,6 +378,11 @@ impl DurableJournal {
                 names.push(name);
             }
         }
+        if let Some((name, _)) = replacement
+            && !names.iter().any(|existing| existing == name)
+        {
+            names.push(name.to_owned());
+        }
         names.sort();
         let mut ctx = ring::digest::Context::new(&SHA256);
         for value in [namespace.as_bytes(), retired.as_slice()] {
@@ -354,8 +390,14 @@ impl DurableJournal {
             ctx.update(value);
         }
         for name in &names {
-            self.load(name)?;
-            let bytes = self.root.read_file(name, MAX_RECORD)?;
+            let bytes = if let Some((_, bytes)) =
+                replacement.filter(|(replacement_name, _)| *replacement_name == name)
+            {
+                bytes.to_vec()
+            } else {
+                self.load(name)?;
+                self.root.read_file(name, MAX_RECORD)?
+            };
             ctx.update(&(name.len() as u64).to_be_bytes());
             ctx.update(name.as_bytes());
             ctx.update(&(bytes.len() as u64).to_be_bytes());
@@ -367,13 +409,13 @@ impl DurableJournal {
         ))
     }
 
-    fn save(&self, name: &str, record: &Record) -> Result<(), JournalError> {
-        let bytes = serde_json::to_vec(record)?;
-        if bytes.len() as u64 > MAX_RECORD {
-            return Err(JournalError::InvalidRecord);
-        }
-        self.root.write_atomic(name, &bytes, 0o600)?;
+    pub(crate) fn write_recovery_file(&self, name: &str, bytes: &[u8]) -> Result<(), JournalError> {
+        self.root.write_atomic(name, bytes, 0o600)?;
         Ok(())
+    }
+
+    pub(crate) fn read_recovery_file(&self, name: &str) -> Result<Vec<u8>, JournalError> {
+        Ok(self.root.read_file(name, MAX_RECORD * 5)?)
     }
 
     fn load(&self, name: &str) -> Result<Record, JournalError> {

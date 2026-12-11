@@ -72,7 +72,7 @@ fn legacy_columns_and_message_fences_work() {
     )
     .unwrap();
     c.execute(
-        "INSERT INTO session_message_retention_tombstones VALUES ('messages','t')",
+        "INSERT INTO session_message_retention_tombstones(session_id,pruned_at) VALUES ('messages','t')",
         [],
     )
     .unwrap();

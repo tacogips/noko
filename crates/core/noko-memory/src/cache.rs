@@ -13,8 +13,13 @@ mod authority;
 mod bound_vfs;
 mod canonical;
 mod exchange;
+mod model;
 pub use authority::BindingStore;
 use canonical::{nfc, swift_json};
+pub use model::{
+    CacheEntry, CacheLookup, CacheMaintenanceResult, CacheProtection, CachePut, CacheReference,
+    CacheResult,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -366,63 +371,6 @@ fn stats(
     })
 }
 
-/// One value to insert. Times use milliseconds since the Unix epoch.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CachePut {
-    pub key: String,
-    pub fetched_at: String,
-    pub payload: serde_json::Value,
-    #[serde(default)]
-    pub protect_from_eviction: bool,
-}
-/// A revision-checked cache key.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CacheReference {
-    pub key: String,
-    pub revision: String,
-}
-/// A revision-checked protection update.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CacheProtection {
-    pub key: String,
-    pub revision: String,
-    pub protect_from_eviction: bool,
-}
-/// Cache entry metadata and optionally its payload.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CacheEntry {
-    pub key: String,
-    pub scope: String,
-    pub revision: String,
-    pub fetched_at: String,
-    pub expires_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub payload: Option<serde_json::Value>,
-    pub byte_count: i64,
-    pub protect_from_eviction: bool,
-}
-/// Per-key operation outcome.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CacheLookup {
-    pub key: String,
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub entry: Option<CacheEntry>,
-}
-/// Atomic operation result.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CacheResult {
-    pub results: Vec<CacheLookup>,
-    pub deleted_count: usize,
-    pub stats: CacheStats,
-}
 fn valid_name(s: &str, max: usize) -> bool {
     !s.is_empty()
         && s.len() <= max
@@ -578,6 +526,19 @@ impl CacheStore {
             if protected - protected_batch + total > policy.max_bytes { return Err(CacheError::ProtectedCapacity); }
             let evicted = evict(tx,policy)?;
             Ok(CacheResult { results, deleted_count: 0, stats: stats(tx,policy,expired,evicted)? })
+        })
+    }
+    /// Enumerate keys in a scope without changing access order.
+    pub fn keys(&self, id: &str, scope: &str, limit: usize) -> Result<Vec<String>, CacheError> {
+        validate(scope, std::iter::empty::<&str>(), true)?;
+        if limit == 0 || limit > 1000 {
+            return Err(CacheError::Invalid("key limit"));
+        }
+        let existing_only = id.starts_with("x-gateway-") || id.starts_with("x-plugin-");
+        self.transaction_inner(id, existing_only, None, |tx| {
+            let mut statement = tx.prepare("SELECT key FROM cache_entries WHERE cache_nfc(scope)=cache_nfc(?1) ORDER BY key LIMIT ?2")?;
+            let keys = statement.query_map(params![scope, limit as i64], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            Ok(keys)
         })
     }
     /// Read a batch and optionally update its LRU order; TTL is never extended.
@@ -848,22 +809,6 @@ fn reconcile_rows(
     Ok(results)
 }
 
-/// Outcome of bounded maintenance over explicitly selected caches.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CacheMaintenanceResult {
-    pub status: String,
-    pub cache_count: usize,
-    pub failed_cache_count: usize,
-    pub failed_cache_ids: Vec<String>,
-    pub deferred_cache_count: usize,
-    pub skipped_cache_count: usize,
-    pub entry_count: i64,
-    pub byte_count: i64,
-    pub protected_byte_count: i64,
-    pub expired_entry_count: usize,
-    pub evicted_entry_count: usize,
-}
 impl CacheStore {
     /// Maintain only existing named owner stores within a monotonic time budget.
     pub fn maintain(

@@ -37,6 +37,7 @@ fn config() -> SessionConfig {
         permissions: PermissionMode::None,
         mcp_servers: vec![],
         vendor_session_id: None,
+        session_reuse: false,
         retry: RetryPolicy {
             max_attempts: 1,
             initial_delay_ms: 0,
@@ -57,6 +58,7 @@ fn host() -> Host {
                 default_vendor: Vendor::Codex,
                 default_config: config(),
                 permission_cancel_grace: Duration::from_millis(250),
+                allowed_tool_kinds: Default::default(),
             },
             pipe_capacity: 32,
             clock: Arc::new(SystemClock),

@@ -224,6 +224,8 @@ fn fence_inner(tx: &Tx<'_>, session_id: &str, now: DateTime<Utc>) -> Result<u64,
     snapshot.updated_at = now;
     session::save(tx, &snapshot).map_err(backend)?;
     attempt_proof::fence_claims_in(tx, &id).map_err(backend)?;
+    // A branch of the lost run must not outlive it.
+    noko_store_sqlite::end_descendants_after_owner_loss(tx, &id, now).map_err(backend)?;
     attempt.outcome = Some(
         crate::evidence::projector::project(&attempt.id, &snapshot, &[])
             .map_err(backend)?

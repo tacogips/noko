@@ -3,8 +3,8 @@
 mod configured;
 pub(crate) use configured::witness::AdmittedSourceWitness;
 pub use configured::{
-    Catalog, CatalogEntry, CatalogError, CatalogPackage, CatalogScope, CatalogSource, DirectSource,
-    PackageReader,
+    Catalog, CatalogEntry, CatalogError, CatalogPackage, CatalogScope, CatalogSource,
+    DerivedParent, DirectSource, PackageReader, ParentPackages,
 };
 
 use crate::{IntegrityStatus, PluginActionBinding};

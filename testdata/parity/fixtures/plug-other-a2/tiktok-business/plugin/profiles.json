@@ -1,0 +1,1 @@
+{"schemaVersion":1,"profiles":[{"id":"test","capability":"reader","apiVersion":"v1.3","accessTokenEnvironmentVariable":"TEST_TOKEN","appId":"app","appSecretEnvironmentVariable":"TEST_SECRET","advertiserIds":["123"],"operations":["advertisers.list"]}]}

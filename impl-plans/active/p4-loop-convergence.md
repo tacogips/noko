@@ -1,5 +1,11 @@
 # Phase 4 Loop Convergence Implementation Plan
 
+> **SUPERSEDED (D-P11-LOOP-FORMAL-ACCEPT, 2026-12-10):** the loop model in this plan is superseded by the
+> ratified Riela loop model (loops are expressed as workflow transitions/steps run by the Riela-compatible
+> runner, with Lean proofs under `formal/NokoSpec/Services/`). Sections below are historical; do not implement
+> from them without re-checking `target/IMPL-07/p7-decisions.md` (D-P11-LOOP-FORMAL-ACCEPT).
+
+
 **Status**: Ready  
 **Design Reference**: [Workflow runner §§2, 6, 8.4, 11–13](../../design-docs/specs/design-workflow-runner.md), [decisions D15, D19, D21](../../design-docs/specs/decisions.md)  
 **Created / Last Updated**: 2026-11-28

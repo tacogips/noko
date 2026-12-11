@@ -71,6 +71,9 @@ struct ChildStore<'a> {
 }
 
 impl SessionStore for ChildStore<'_> {
+    fn is_fanout_child(&self, snapshot: &SessionSnapshot) -> Result<bool, StoreError> {
+        self.store.is_fanout_child(snapshot)
+    }
     fn execution_persistence(&self) -> noko_session::ExecutionPersistence {
         noko_session::ExecutionPersistence::Durable
     }
@@ -177,6 +180,7 @@ impl NestedWorkflowLauncher<'_> {
         definition: WorkflowDefinition,
         payloads: &'a NodePayloads,
     ) -> PreflightRequest<'a> {
+        let max_loop_iterations = definition.effective_loop_limit();
         PreflightRequest {
             definition,
             payloads,
@@ -184,7 +188,7 @@ impl NestedWorkflowLauncher<'_> {
             resume: false,
             rerun: false,
             max_steps: Some(self.max_steps),
-            max_loop_iterations: 0,
+            max_loop_iterations,
             stall_recovery: None,
             supports_live_cross_workflow: false,
         }
@@ -384,3 +388,7 @@ impl NestedWorkflowLauncher<'_> {
         Ok(receipt)
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "nested_tests.rs"]
+mod tests;

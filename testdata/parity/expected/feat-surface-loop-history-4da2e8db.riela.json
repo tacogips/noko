@@ -1,0 +1,332 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-loop-history-4da2e8db",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "noko/synthetic-agent/nodes/node-main-worker.json": "47b110ec884ccdfa093c67b41c092bb283dfc07b3d1d4d1204c90cc75aa24e45",
+          "noko/synthetic-agent/workflow.json": "571c239ed2dba019401ff048e4efbaf33bbb15213e4fed4847ae9a34bde3e7ac",
+          "noko/synthetic-finding/mock-findings.json": "b48ed58639630724c46d625d01219e4d52d0d65485363b7bb949cee740a7ce3b",
+          "noko/synthetic-finding/mock-scenario.json": "9f885bb74279119cd84f96e1290714ed068c46555f8faf8c29ef2a678928e5d6",
+          "noko/synthetic-finding/nodes/node-main-worker.json": "7e2da4e26e326983759356ea7e59f4b1046af591615ef67945311eee39ac5634",
+          "noko/synthetic-finding/workflow.json": "b1d63995be013475e5a9d56b08bd45ed0686b377a41879183096be52ab49efeb",
+          "noko/synthetic-worker/mock-scenario.json": "9f885bb74279119cd84f96e1290714ed068c46555f8faf8c29ef2a678928e5d6",
+          "noko/synthetic-worker/nodes/node-main-worker.json": "7e2da4e26e326983759356ea7e59f4b1046af591615ef67945311eee39ac5634",
+          "noko/synthetic-worker/workflow.json": "274bb8c2be3e2c4730647a0e115e45de77677655e078069a514c5b7e1f0c97a6",
+          "riela/synthetic-agent/nodes/node-main-worker.json": "36643eb448e78f081e9c32831c72f4a5912c6b6dd058992b2c7cc239a9080cca",
+          "riela/synthetic-agent/workflow.json": "267213a74c4378b0e7aeb9149b216790be5616d1977238fa0862069fadd858bc",
+          "riela/synthetic-finding/mock-findings.json": "6d63a281f31d0cc8da4c2fe687e7c75b53f994e9bbbccce3454bbf28795ecd68",
+          "riela/synthetic-finding/mock-scenario.json": "f0e5a38122513082695f9656b7a6a002bd13bc4a2731f92ab242f2ae0fca8905",
+          "riela/synthetic-finding/nodes/node-main-worker.json": "6197f612108943c37fc11731884b5f29912a32fed963f2ea6fcedf8b68e38aa6",
+          "riela/synthetic-finding/workflow.json": "1e7739b202b6ca44c8128bc6d3eeaf258ee3b868029eb3c524fc6a5bf28eeb15",
+          "riela/synthetic-worker/mock-scenario.json": "f0e5a38122513082695f9656b7a6a002bd13bc4a2731f92ab242f2ae0fca8905",
+          "riela/synthetic-worker/nodes/node-main-worker.json": "6197f612108943c37fc11731884b5f29912a32fed963f2ea6fcedf8b68e38aa6",
+          "riela/synthetic-worker/workflow.json": "8ec6ac69908819d80304dab9114d88ee1d8a21a32d430641bb2b27bcbbd2a210"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"panel\":{\"allowedBackends\":[],\"commit\":\"deny\",\"evidenceRequiredSections\":[],\"gates\":[{\"gateId\":\"review\",\"required\":false,\"stepId\":\"main-worker\"}],\"mutationRoots\":[],\"nestedProcessPolicy\":{\"codex\":\"not-declared\",\"riela\":\"not-declared\"},\"push\":\"deny\",\"required\":false,\"workflowId\":\"synthetic-worker\"},\"type\":\"loop_policy\"}\n{\"exitCode\":0,\"loopEvidence\":{\"acceptedGateCount\":0,\"artifactCount\":0,\"blockingFindingCount\":0,\"changedFileCount\":0,\"commandCount\":0,\"cost\":{\"stepsWithUsage\":0,\"stepsWithoutUsage\":1},\"gateCount\":0,\"implementationPlanCount\":0,\"manifestId\":\"loop-evidence-synthetic-worker-session-1\",\"needsWorkGateCount\":0,\"redactionStatus\":\"summary-only\",\"rejectedGateCount\":0,\"residualRiskCount\":0,\"schemaVersion\":1,\"sessionId\":\"synthetic-worker-session-1\",\"skippedGateCount\":0,\"stepCount\":1,\"updatedAt\":\"2026-12-10T05:24:49Z\",\"verificationCount\":0,\"workflowId\":\"synthetic-worker\"},\"nodeExecutions\":1,\"recovery\":{\"attemptNumber\":1,\"childSessionIds\":[],\"entryMode\":\"run\",\"inputReusePolicy\":\"fresh-input\",\"preservedFailureEvidenceRefs\":[],\"reason\":\"initial run\"},\"rootOutput\":{\"result\":\"synthetic result\"},\"session\":{\"createdAt\":\"2026-12-10T05:24:49Z\",\"currentStepId\":\"main-worker\",\"definitionSource\":{\"digest\":\"ffe273597a07dc8fb16a9f10b0d815fe8b6eca83cbd63fe770e4e8943ac3447c\",\"kind\":\"file\",\"sourcePath\":\"${fixture}\\/riela\\/synthetic-worker\",\"sourceScope\":\"direct\",\"workflowName\":\"synthetic-worker\"},\"effectiveStepBudget\":4,\"entryStepId\":\"main-worker\",\"executions\":[{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:24:49Z\",\"isRootOutput\":true,\"payload\":{\"result\":\"synthetic result\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"scenario-mock\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"codex-agent\",\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:24:49Z\",\"executionId\":\"main-worker-attempt-1-exec-1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"da3770e05229e45a195fcc827d5101ff36368a1982aea34a4bdab3ef137d522d\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"355fc32d3dd0b008ac7b8a5264bd761251a6dbca8a670394023063b9799d7a28\"},\"arguments\":{},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"synthetic-worker-session-1\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"main-worker\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"synthetic-worker-session-1\"}},\"workflowDescription\":\"Synthetic single-worker parity fixture.\",\"workflowId\":\"synthetic-worker\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"main-worker\\\",\\\"workflowExecutionId\\\":\\\"synthetic-worker-session-1\\\"}}\"},\"nodeId\":\"main-worker\",\"status\":\"completed\",\"stepId\":\"main-worker\",\"updatedAt\":\"2026-12-10T05:24:49Z\"}],\"instanceConfiguration\":{},\"instanceIdentity\":\"default\",\"instanceKind\":\"default\",\"reviewFindings\":[],\"rootSessionId\":\"synthetic-worker-session-1\",\"sessionId\":\"synthetic-worker-session-1\",\"status\":\"completed\",\"updatedAt\":\"2026-12-10T05:24:49Z\",\"workflowId\":\"synthetic-worker\"},\"status\":\"completed\",\"transitions\":0,\"workflowId\":\"synthetic-worker\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "panel": {
+              "allowedBackends": [],
+              "commit": "deny",
+              "evidenceRequiredSections": [],
+              "gates": [
+                {
+                  "gateId": "review",
+                  "required": false,
+                  "stepId": "main-worker"
+                }
+              ],
+              "mutationRoots": [],
+              "nestedProcessPolicy": {
+                "codex": "not-declared",
+                "riela": "not-declared"
+              },
+              "push": "deny",
+              "required": false,
+              "workflowId": "synthetic-worker"
+            },
+            "type": "loop_policy"
+          },
+          {
+            "exitCode": 0,
+            "loopEvidence": {
+              "acceptedGateCount": 0,
+              "artifactCount": 0,
+              "blockingFindingCount": 0,
+              "changedFileCount": 0,
+              "commandCount": 0,
+              "cost": {
+                "stepsWithUsage": 0,
+                "stepsWithoutUsage": 1
+              },
+              "gateCount": 0,
+              "implementationPlanCount": 0,
+              "manifestId": "loop-evidence-synthetic-worker-session-1",
+              "needsWorkGateCount": 0,
+              "redactionStatus": "summary-only",
+              "rejectedGateCount": 0,
+              "residualRiskCount": 0,
+              "schemaVersion": 1,
+              "sessionId": "synthetic-worker-session-1",
+              "skippedGateCount": 0,
+              "stepCount": 1,
+              "updatedAt": "2026-12-10T05:24:49Z",
+              "verificationCount": 0,
+              "workflowId": "synthetic-worker"
+            },
+            "nodeExecutions": 1,
+            "recovery": {
+              "attemptNumber": 1,
+              "childSessionIds": [],
+              "entryMode": "run",
+              "inputReusePolicy": "fresh-input",
+              "preservedFailureEvidenceRefs": [],
+              "reason": "initial run"
+            },
+            "rootOutput": {
+              "result": "synthetic result"
+            },
+            "session": {
+              "createdAt": "2026-12-10T05:24:49Z",
+              "currentStepId": "main-worker",
+              "definitionSource": {
+                "digest": "ffe273597a07dc8fb16a9f10b0d815fe8b6eca83cbd63fe770e4e8943ac3447c",
+                "kind": "file",
+                "sourcePath": "${fixture}/riela/synthetic-worker",
+                "sourceScope": "direct",
+                "workflowName": "synthetic-worker"
+              },
+              "effectiveStepBudget": 4,
+              "entryStepId": "main-worker",
+              "executions": [
+                {
+                  "acceptedOutput": {
+                    "acceptedAt": "2026-12-10T05:24:49Z",
+                    "isRootOutput": true,
+                    "payload": {
+                      "result": "synthetic result"
+                    },
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "adapterOutput": {
+                    "completionPassed": true,
+                    "model": "synthetic",
+                    "provider": "scenario-mock",
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "attempt": 1,
+                  "backend": "codex-agent",
+                  "backendWorkingDirectory": "${fixture}",
+                  "createdAt": "2026-12-10T05:24:49Z",
+                  "executionId": "main-worker-attempt-1-exec-1",
+                  "inputSnapshot": {
+                    "_rielaHistoryContract": {
+                      "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                      "payloadDigest": "da3770e05229e45a195fcc827d5101ff36368a1982aea34a4bdab3ef137d522d",
+                      "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                      "workflowDigest": "355fc32d3dd0b008ac7b8a5264bd761251a6dbca8a670394023063b9799d7a28"
+                    },
+                    "arguments": {},
+                    "freshPromptText": "Return the synthetic result.",
+                    "mergedVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "main-worker",
+                        "workflowExecutionId": "synthetic-worker-session-1"
+                      },
+                      "availableMemories": {
+                        "node": [],
+                        "workflow": []
+                      },
+                      "memoryCommandHelp": "",
+                      "nodeId": "main-worker",
+                      "nodeKind": "worker",
+                      "runtimeVariables": {
+                        "_rielaInput": {
+                          "communicationIds": [],
+                          "messages": [],
+                          "sourceStepIds": [],
+                          "stepId": "main-worker",
+                          "workflowExecutionId": "synthetic-worker-session-1"
+                        }
+                      },
+                      "workflowDescription": "Synthetic single-worker parity fixture.",
+                      "workflowId": "synthetic-worker"
+                    },
+                    "promptText": "Return the synthetic result.",
+                    "resumedPromptText": "Return the synthetic result.",
+                    "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"synthetic-worker-session-1\"}}"
+                  },
+                  "nodeId": "main-worker",
+                  "status": "completed",
+                  "stepId": "main-worker",
+                  "updatedAt": "2026-12-10T05:24:49Z"
+                }
+              ],
+              "instanceConfiguration": {},
+              "instanceIdentity": "default",
+              "instanceKind": "default",
+              "reviewFindings": [],
+              "rootSessionId": "synthetic-worker-session-1",
+              "sessionId": "synthetic-worker-session-1",
+              "status": "completed",
+              "updatedAt": "2026-12-10T05:24:49Z",
+              "workflowId": "synthetic-worker"
+            },
+            "status": "completed",
+            "transitions": 0,
+            "workflowId": "synthetic-worker"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"sessions\":[{\"blockingFindingCount\":0,\"createdAt\":\"2026-12-10T05:24:49Z\",\"entryMode\":\"run\",\"gateOutcomes\":[],\"gateSummary\":{\"accepted\":0,\"needsWork\":0,\"rejected\":0,\"skipped\":0},\"loopEvidenceRecorded\":true,\"loopRequired\":false,\"possiblyStale\":false,\"sessionId\":\"${step:1:stdout-line:\"sessionId\":\"([^\"]+)\"}\",\"sessionStatus\":\"completed\",\"updatedAt\":\"2026-12-10T05:24:49Z\",\"workflowId\":\"synthetic-worker\"}]}\n",
+        "stderr": "",
+        "events": [
+          {
+            "sessions": [
+              {
+                "blockingFindingCount": 0,
+                "createdAt": "2026-12-10T05:24:49Z",
+                "entryMode": "run",
+                "gateOutcomes": [],
+                "gateSummary": {
+                  "accepted": 0,
+                  "needsWork": 0,
+                  "rejected": 0,
+                  "skipped": 0
+                },
+                "loopEvidenceRecorded": true,
+                "loopRequired": false,
+                "possiblyStale": false,
+                "sessionId": "${step:1:stdout-line:\"sessionId\":\"([^\"]+)\"}",
+                "sessionStatus": "completed",
+                "updatedAt": "2026-12-10T05:24:49Z",
+                "workflowId": "synthetic-worker"
+              }
+            ]
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"loopEvidence\":{\"acceptedGateCount\":0,\"artifactCount\":0,\"blockingFindingCount\":0,\"changedFileCount\":0,\"commandCount\":0,\"cost\":{\"stepsWithUsage\":0,\"stepsWithoutUsage\":1},\"gateCount\":0,\"implementationPlanCount\":0,\"manifestId\":\"loop-evidence-synthetic-worker-session-1\",\"needsWorkGateCount\":0,\"redactionStatus\":\"summary-only\",\"rejectedGateCount\":0,\"residualRiskCount\":0,\"schemaVersion\":1,\"sessionId\":\"${step:1:stdout-line:\"sessionId\":\"([^\"]+)\"}\",\"skippedGateCount\":0,\"stepCount\":1,\"updatedAt\":\"2026-12-10T05:24:49Z\",\"verificationCount\":0,\"workflowId\":\"synthetic-worker\"},\"loopEvidenceRecorded\":true,\"sessionId\":\"${step:1:stdout-line:\"sessionId\":\"([^\"]+)\"}\",\"sessionStatus\":\"completed\",\"workflowName\":\"synthetic-worker\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "loopEvidence": {
+              "acceptedGateCount": 0,
+              "artifactCount": 0,
+              "blockingFindingCount": 0,
+              "changedFileCount": 0,
+              "commandCount": 0,
+              "cost": {
+                "stepsWithUsage": 0,
+                "stepsWithoutUsage": 1
+              },
+              "gateCount": 0,
+              "implementationPlanCount": 0,
+              "manifestId": "loop-evidence-synthetic-worker-session-1",
+              "needsWorkGateCount": 0,
+              "redactionStatus": "summary-only",
+              "rejectedGateCount": 0,
+              "residualRiskCount": 0,
+              "schemaVersion": 1,
+              "sessionId": "${step:1:stdout-line:\"sessionId\":\"([^\"]+)\"}",
+              "skippedGateCount": 0,
+              "stepCount": 1,
+              "updatedAt": "2026-12-10T05:24:49Z",
+              "verificationCount": 0,
+              "workflowId": "synthetic-worker"
+            },
+            "loopEvidenceRecorded": true,
+            "sessionId": "${step:1:stdout-line:\"sessionId\":\"([^\"]+)\"}",
+            "sessionStatus": "completed",
+            "workflowName": "synthetic-worker"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "noko/synthetic-agent/nodes/node-main-worker.json": "47b110ec884ccdfa093c67b41c092bb283dfc07b3d1d4d1204c90cc75aa24e45",
+          "noko/synthetic-agent/workflow.json": "571c239ed2dba019401ff048e4efbaf33bbb15213e4fed4847ae9a34bde3e7ac",
+          "noko/synthetic-finding/mock-findings.json": "b48ed58639630724c46d625d01219e4d52d0d65485363b7bb949cee740a7ce3b",
+          "noko/synthetic-finding/mock-scenario.json": "9f885bb74279119cd84f96e1290714ed068c46555f8faf8c29ef2a678928e5d6",
+          "noko/synthetic-finding/nodes/node-main-worker.json": "7e2da4e26e326983759356ea7e59f4b1046af591615ef67945311eee39ac5634",
+          "noko/synthetic-finding/workflow.json": "b1d63995be013475e5a9d56b08bd45ed0686b377a41879183096be52ab49efeb",
+          "noko/synthetic-worker/mock-scenario.json": "9f885bb74279119cd84f96e1290714ed068c46555f8faf8c29ef2a678928e5d6",
+          "noko/synthetic-worker/nodes/node-main-worker.json": "7e2da4e26e326983759356ea7e59f4b1046af591615ef67945311eee39ac5634",
+          "noko/synthetic-worker/workflow.json": "274bb8c2be3e2c4730647a0e115e45de77677655e078069a514c5b7e1f0c97a6",
+          "riela/synthetic-agent/nodes/node-main-worker.json": "36643eb448e78f081e9c32831c72f4a5912c6b6dd058992b2c7cc239a9080cca",
+          "riela/synthetic-agent/workflow.json": "267213a74c4378b0e7aeb9149b216790be5616d1977238fa0862069fadd858bc",
+          "riela/synthetic-finding/mock-findings.json": "6d63a281f31d0cc8da4c2fe687e7c75b53f994e9bbbccce3454bbf28795ecd68",
+          "riela/synthetic-finding/mock-scenario.json": "f0e5a38122513082695f9656b7a6a002bd13bc4a2731f92ab242f2ae0fca8905",
+          "riela/synthetic-finding/nodes/node-main-worker.json": "6197f612108943c37fc11731884b5f29912a32fed963f2ea6fcedf8b68e38aa6",
+          "riela/synthetic-finding/workflow.json": "1e7739b202b6ca44c8128bc6d3eeaf258ee3b868029eb3c524fc6a5bf28eeb15",
+          "riela/synthetic-worker/mock-scenario.json": "f0e5a38122513082695f9656b7a6a002bd13bc4a2731f92ab242f2ae0fca8905",
+          "riela/synthetic-worker/nodes/node-main-worker.json": "6197f612108943c37fc11731884b5f29912a32fed963f2ea6fcedf8b68e38aa6",
+          "riela/synthetic-worker/workflow.json": "8ec6ac69908819d80304dab9114d88ee1d8a21a32d430641bb2b27bcbbd2a210"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

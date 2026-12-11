@@ -74,3 +74,13 @@ Run in foreground:
 - Production SMB2/3 transport remains absent. Upstream streaming, configurable header bounds, and staging-directory replacement protection remain unresolved. Completion criteria remain open pending corrections and verification.
 - Formal reviews and integration are downstream workflow steps.
 - Scoped offline fmt and clippy passed; nextest passed 5 tests (0 failures). Complete logs: `tmp/impl-03b-cont-s3-apple/p3b-11c-s3-backends-remote/verify-agent-{fmt,clippy,nextest}-03.log`.
+
+### Session: 2026-12-03 — P11-FIX-S3-SMB
+- The existing `Share` adapter now has explicit missing-client failure and fake-share coverage for CRUD, range reads, authentication failure, and path escape rejection.
+- No SMB2/3 client is present in workspace dependencies. Production transport remains blocked pending owner approval of client intake; see `target/IMPL-07/evidence/P11-FIX-S3-SMB/findings.md`. The completion criteria remain open.
+- Scoped locked offline nextest (15 tests), architecture nextest (28 tests), strict clippy, package formatting, and hakari verify passed; complete logs and exit statuses are in `target/IMPL-07/evidence/P11-FIX-S3-SMB/`.
+
+### Session: 2026-12-03 — SMB review repair
+- Passed Samba configuration to the fail-closed production constructor and added a binary `check --config` regression test for its specific diagnostic.
+- Scoped offline nextest passed 16 tests and architecture nextest passed 28; strict clippy, package formatting, and hakari verify passed. Logs with exit statuses are under `target/IMPL-07/evidence/P11-FIX-S3-SMB/`.
+- Production transport and root-prefix confinement testing remain pending approved SMB client intake.

@@ -1,0 +1,7 @@
+{
+  "mode": "strict",
+  "nodes": {
+    "one": [{"output": {"value": 1}, "emitEvent": true}],
+    "two": [{"output": {"value": 2}}]
+  }
+}

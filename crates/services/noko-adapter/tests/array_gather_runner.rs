@@ -124,7 +124,9 @@ impl StepExecutionDriver for Driver {
                     ..Default::default()
                 },
                 target_step_id: StepId::new("work").unwrap(),
-                external: false,
+                external: None,
+                read_only: false,
+                cross_workflow: false,
             }),
         })
     }
@@ -169,6 +171,51 @@ impl ClaimedSessionStore for DefaultClaim {
 
 struct Interrupt<'a>(&'a dyn ClaimedSessionStore, bool);
 impl ClaimedSessionStore for Interrupt<'_> {
+    fn verify_local_fanout_wave(
+        &self,
+        a: &SessionSnapshot,
+        w: &noko_session::LocalFanoutWave,
+    ) -> Result<(), StoreError> {
+        self.0.verify_local_fanout_wave(a, w)
+    }
+    fn read_local_fanout_receipts(
+        &self,
+        a: &SessionSnapshot,
+        w: &noko_session::LocalFanoutWave,
+    ) -> Result<
+        Vec<(
+            noko_session::InvocationKey,
+            noko_session::LocalFanoutReceipt,
+        )>,
+        StoreError,
+    > {
+        self.0.read_local_fanout_receipts(a, w)
+    }
+    fn skip_local_fanout_branch(
+        &self,
+        a: &SessionSnapshot,
+        w: &noko_session::LocalFanoutWave,
+        k: &noko_session::InvocationKey,
+        r: &noko_session::LocalFanoutReceipt,
+    ) -> Result<noko_session::NestedInvocation, StoreError> {
+        self.0.skip_local_fanout_branch(a, w, k, r)
+    }
+    fn fence_local_fanout(
+        &self,
+        a: &SessionSnapshot,
+        w: &noko_session::LocalFanoutWave,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        self.0.fence_local_fanout(a, w, reason)
+    }
+    fn hold_local_fanout(
+        &self,
+        a: &SessionSnapshot,
+        w: &noko_session::LocalFanoutWave,
+    ) -> Result<(), StoreError> {
+        self.0.hold_local_fanout(a, w)
+    }
+
     fn save_claimed(&self, a: &SessionSnapshot, b: &SessionSnapshot) -> Result<(), StoreError> {
         self.0.save_claimed(a, b)
     }
@@ -377,7 +424,18 @@ async fn reopen_scenario(fail_bind: bool, fail_child: bool) {
             let invocation = claim
                 .reserve_local_fanout(&staged, &wave, &branch.reservation.key)
                 .unwrap();
-            assert!(invocation.terminal_receipt_digest.is_none());
+            assert!(invocation.terminal_receipt_digest.is_some());
+            assert!(matches!(
+                store.read_local_fanout_join(
+                    &staged.workflow_id,
+                    &id,
+                    &staged.executions[0].execution_id,
+                    "g",
+                    &StepId::new("join").unwrap(),
+                ),
+                Err(StoreError::InvocationConflict)
+            ));
+            assert_eq!(driver.join.load(Ordering::SeqCst), 0);
             return;
         }
         assert_eq!(

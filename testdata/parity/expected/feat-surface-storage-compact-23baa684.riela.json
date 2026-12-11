@@ -1,0 +1,62 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-storage-compact-23baa684",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          ".noko/logs/expired.log": "c8c6f541c1ddc9c55f0464755577056a995af5ca776d453666680d58cad02bea",
+          ".riela/logs/expired.log": "c8c6f541c1ddc9c55f0464755577056a995af5ca776d453666680d58cad02bea",
+          "cache/reclaimable.sqlite": "31d0d7fa44e438742c26e77470d3244e1138d86aa0abb13646aea28bc9f5e4cd",
+          "sessions/noko/runtime-records/runtime-message-log.sqlite": "ddaa59fc46762ceddfc608368ba98f1d776bf8d9e56d00011c922cdbd8010008",
+          "sessions/riela/runtime-records/runtime-message-log.sqlite": "6dfb24cc53d126e6efe2d9cb0a085ea210d19e6a6ff383dfa91812ece93d74b6"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\n  \"dryRun\" : true,\n  \"skipped\" : [\n\n  ],\n  \"stores\" : [\n    {\n      \"converted\" : {\n        \"cliRecords\" : 0,\n        \"definitionPins\" : 0,\n        \"memoryRecords\" : 0,\n        \"nestedInvocations\" : 0,\n        \"orphanMemoryHistoryRows\" : 0,\n        \"sessions\" : 0\n      },\n      \"convertedBytes\" : 131072,\n      \"kind\" : \"cache\",\n      \"path\" : \"${fixture}\\/cache\\/reclaimable.sqlite\",\n      \"prune\" : {\n        \"state\" : \"notConfigured\"\n      },\n      \"reclamation\" : [\n\n      ],\n      \"reconciled\" : [\n\n      ]\n    }\n  ],\n  \"warnings\" : [\n\n  ],\n  \"workRemaining\" : false\n}\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          ".noko/logs/expired.log": "c8c6f541c1ddc9c55f0464755577056a995af5ca776d453666680d58cad02bea",
+          ".riela/logs/expired.log": "c8c6f541c1ddc9c55f0464755577056a995af5ca776d453666680d58cad02bea",
+          "cache/reclaimable.sqlite": "31d0d7fa44e438742c26e77470d3244e1138d86aa0abb13646aea28bc9f5e4cd",
+          "sessions/noko/runtime-records/runtime-message-log.sqlite": "ddaa59fc46762ceddfc608368ba98f1d776bf8d9e56d00011c922cdbd8010008",
+          "sessions/riela/runtime-records/runtime-message-log.sqlite": "6dfb24cc53d126e6efe2d9cb0a085ea210d19e6a6ff383dfa91812ece93d74b6"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

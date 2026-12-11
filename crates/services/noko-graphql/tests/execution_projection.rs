@@ -1,4 +1,7 @@
 #![cfg(unix)]
+
+type Principal = noko_graphql::execution::ExecutionPrincipal;
+
 use noko_graphql::{
     Scope,
     execution::{ExecutionPrincipal, SqliteExecutionReader},
@@ -82,12 +85,8 @@ fn snapshot(id: &str) -> SessionSnapshot {
         metadata: json!({}),
     }
 }
-fn principal(id: &str) -> ExecutionPrincipal {
-    ExecutionPrincipal {
-        id: id.into(),
-        locally_trusted: false,
-        scope: Scope::Read,
-    }
+fn principal(id: &str) -> Principal {
+    ExecutionPrincipal::for_test(id, Scope::Read, false)
 }
 #[test]
 fn reopened_snapshot_is_owner_scoped_and_preserves_selected_labels() {

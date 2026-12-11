@@ -1,0 +1,14 @@
+{
+  "/steps/0/exit": 0,
+  "/steps/1/exit": 0,
+  "/steps/2/exit": 0,
+  "/steps/3/exit": 0,
+  "/steps/4/exit": 0,
+  "/steps/5/exit": 0,
+  "/steps/6/exit": 0,
+  "/steps/7/exit": 0,
+  "/steps/1/stdout": "[{\"name\":\"standalone-probe\",\"state\":\"enabled\"}]\n",
+  "/steps/3/stdout": "[{\"name\":\"standalone-probe\",\"state\":\"enabled\"}]\n",
+  "/steps/5/stdout": "[{\"name\":\"standalone-probe\",\"state\":\"disabled\"}]\n",
+  "/steps/7/stdout": "[]\n"
+}

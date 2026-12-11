@@ -10,6 +10,11 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+noko-plugin-apple-read = { path = "../read" }
+noko-plugin-apple-gql = { path = "../gql" }
+noko-plugin-apple-schema = { path = "../schema" }
+noko-plugin-apple-config = { path = "../config" }
+noko-plugin-apple-filestore = { path = "../filestore" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
@@ -35,6 +40,12 @@ serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
+
+noko-plugin-apple-cli = { path = "../cli" }
+noko-plugin-apple-core = { path = "../core" }
+noko-tool-kit = { path = "../../../sdk/noko-tool-kit" }
+
+noko-plugin-apple-native = { path = "../native" }
 
 [dev-dependencies]
 proptest = { workspace = true }

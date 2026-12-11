@@ -21,7 +21,7 @@ const BODY_LIMIT: usize = 64 * 1024;
 
 /// An auth handler that can delegate unrelated routes to a successor.
 pub struct PasskeyRoutes {
-    service: Arc<PasskeyService>,
+    service: Option<Arc<PasskeyService>>,
     clock: Arc<dyn Clock>,
     successor: Option<Arc<dyn AdditionalRoutes>>,
     slots: Arc<Semaphore>,
@@ -34,7 +34,20 @@ impl PasskeyRoutes {
         successor: Option<Arc<dyn AdditionalRoutes>>,
     ) -> Self {
         Self {
-            service,
+            service: Some(service),
+            clock,
+            successor,
+            slots: Arc::new(Semaphore::new(8)),
+        }
+    }
+
+    /// Keep auth routes fail-closed when the credential store cannot be opened.
+    pub fn unavailable(
+        clock: Arc<dyn Clock>,
+        successor: Option<Arc<dyn AdditionalRoutes>>,
+    ) -> Self {
+        Self {
+            service: None,
             clock,
             successor,
             slots: Arc::new(Semaphore::new(8)),
@@ -127,6 +140,12 @@ impl AdditionalRoutes for PasskeyRoutes {
         let Some(endpoint) = Endpoint::parse(&request.admission.components) else {
             return Some(failure(StatusCode::NOT_FOUND, "not_found"));
         };
+        let Some(service) = self.service.as_ref() else {
+            return Some(failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+            ));
+        };
         let valid_method = if matches!(endpoint, Endpoint::Status) {
             matches!(request.admission.method, RequestMethod::Get)
         } else {
@@ -148,7 +167,7 @@ impl AdditionalRoutes for PasskeyRoutes {
         if endpoint.native() && request.headers.contains_key(header::ORIGIN)
             || !endpoint.native()
                 && !matches!(endpoint, Endpoint::Status)
-                && origin != Some(self.service.origin())
+                && origin != Some(service.origin())
         {
             return Some(failure(StatusCode::FORBIDDEN, "invalid_origin"));
         }
@@ -171,7 +190,7 @@ impl AdditionalRoutes for PasskeyRoutes {
                 "service_unavailable",
             ));
         };
-        let service = Arc::clone(&self.service);
+        let service = Arc::clone(service);
         let now = self.clock.now();
         let body = request.body;
         let headers = request.headers.clone();

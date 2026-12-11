@@ -278,6 +278,7 @@ mod tests {
             working_dir: work,
             read_paths: vec![],
             write_paths: vec![],
+            deny_write_paths: Vec::new(),
             credential_paths: vec![],
             environment: HashMap::new(),
         };

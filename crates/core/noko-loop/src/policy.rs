@@ -3,27 +3,30 @@ use crate::{Convergence, Metadata, Policies};
 use std::path::{Component, Path};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EffectiveConvergencePolicy {
-    Authored(Convergence),
-    Default(Convergence),
+    /// An authored `loop.convergence` object that is enabled.
+    Declared(Convergence),
+    /// A `loop` block without convergence enforces nothing.
+    AuthoredInactive,
     Disabled,
-    Inactive,
+    /// No `loop` block: the synthesized default guard.
+    Default(Convergence),
 }
-#[derive(Debug, Clone, Default)]
-pub struct PolicyContext {
-    pub has_review_gate: bool,
-}
+
+/// Runtime policy selection (Riela `1ef4e014`). `disable_default` applies only
+/// to a workflow without a `loop` block.
 #[must_use]
 pub fn effective_convergence_policy(
-    metadata: &Metadata,
-    context: &PolicyContext,
+    metadata: Option<&Metadata>,
+    disable_default: bool,
 ) -> EffectiveConvergencePolicy {
-    if !context.has_review_gate {
-        return EffectiveConvergencePolicy::Inactive;
-    }
-    match metadata.convergence.enabled {
+    match metadata {
+        Some(metadata) => match metadata.convergence.enabled {
+            None => EffectiveConvergencePolicy::AuthoredInactive,
+            Some(true) => EffectiveConvergencePolicy::Declared(metadata.convergence.clone()),
+            Some(false) => EffectiveConvergencePolicy::Disabled,
+        },
+        None if disable_default => EffectiveConvergencePolicy::Disabled,
         None => EffectiveConvergencePolicy::Default(Convergence::default()),
-        Some(true) => EffectiveConvergencePolicy::Authored(metadata.convergence.clone()),
-        Some(false) => EffectiveConvergencePolicy::Disabled,
     }
 }
 fn delim(c: char) -> bool {

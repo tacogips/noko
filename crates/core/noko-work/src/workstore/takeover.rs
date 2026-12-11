@@ -1,5 +1,8 @@
 //! Reserve one authorized remote successor to a verified handover.
 
+mod release;
+pub use release::{ReleaseInput, release_snapshotless};
+
 use chrono::{DateTime, TimeDelta, Utc};
 use noko_session::model::SessionId;
 use noko_store_sqlite::Tx;
@@ -115,7 +118,7 @@ fn reserve_inner(
         return Err(TransitionError::Conflict);
     }
     let source_current: bool = conn.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM work_attempts WHERE task_id=?1 AND ((generation>=?2 AND session_id<>?3) OR state IN ('prepared','running'))) AND NOT EXISTS(SELECT 1 FROM work_leases WHERE session_id=?3 AND state='active')",
+        "SELECT NOT EXISTS(SELECT 1 FROM work_attempts WHERE task_id=?1 AND ((generation>=?2 AND session_id<>?3 AND NOT EXISTS (SELECT 1 FROM work_evidence e WHERE e.id='evidence-takeover-release-'||work_attempts.attempt_id)) OR state IN ('prepared','running'))) AND NOT EXISTS(SELECT 1 FROM work_leases WHERE session_id=?3 AND state='active')",
         params![task.id.as_str(), num(source.generation)?, source.session_id], |r| r.get(0),
     ).map_err(backend)?;
     if !source_current {
@@ -155,10 +158,18 @@ fn reserve_inner(
     }
 
     let fence = advance(task.fence)?;
+    let max_generation: i64 = conn
+        .query_row(
+            "SELECT max(generation) FROM work_attempts WHERE task_id=?1",
+            [task.id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(backend)?;
+    let generation = advance(u64::try_from(max_generation).map_err(backend)?)?;
     let attempt = Attempt {
         id: input.attempt_id.clone(),
         task_id: task.id.clone(),
-        generation: advance(source.generation)?,
+        generation,
         session_id: input.session_id.into(),
         entry: AttemptEntry::Takeover {
             from_attempt_id: source.id.clone(),
@@ -222,7 +233,7 @@ fn reserve_inner(
         ],
     )
     .map_err(backend)?;
-    let placement = json!({"kind":"placement", "hostId":input.host_id,"traits":input.traits,"backend":input.backend,"model":input.model});
+    let placement = json!({"kind":"placement", "hostId":input.host_id,"traits":input.traits,"backend":input.backend,"model":input.model,"priorTaskState":task.state});
     conn.execute(
         "INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES(?1,?2,?3,?4)",
         params![
@@ -375,7 +386,7 @@ fn consume_pending(
     if binding_keys.iter().all(|key| value.get(*key).is_none()) {
         let latest: Option<String> = conn
             .query_row(
-                "SELECT id FROM work_decisions WHERE task_id=?1 ORDER BY rowid DESC LIMIT 1",
+                "SELECT d.id FROM work_decisions d WHERE d.task_id=?1 AND NOT EXISTS (SELECT 1 FROM work_evidence e JOIN work_attempts a ON a.session_id=d.session_id WHERE e.id='evidence-takeover-release-'||a.attempt_id) ORDER BY d.rowid DESC LIMIT 1",
                 [task.id.as_str()],
                 |r| r.get(0),
             )

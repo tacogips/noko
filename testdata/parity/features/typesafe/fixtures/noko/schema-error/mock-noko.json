@@ -1,0 +1,17 @@
+{
+  "mode": "strict",
+  "nodes": {
+    "main-worker": [
+      {
+        "output": {
+          "when": {
+            "always": true
+          },
+          "payload": {
+            "value": "not a number"
+          }
+        }
+      }
+    ]
+  }
+}

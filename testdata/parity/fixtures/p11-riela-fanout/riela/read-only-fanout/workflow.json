@@ -1,0 +1,53 @@
+{
+  "workflowId": "read-only-fanout",
+  "description": "Synthetic read-only fanout whose branch node is not read-only.",
+  "entryStepId": "source",
+  "nodes": [
+    {
+      "id": "source",
+      "nodeFile": "nodes/source.json"
+    },
+    {
+      "id": "branch",
+      "nodeFile": "nodes/branch.json"
+    },
+    {
+      "id": "join",
+      "nodeFile": "nodes/join.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "source",
+      "nodeId": "source",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "branch",
+          "fanout": {
+            "groupId": "wave",
+            "itemsFrom": "/items",
+            "joinStepId": "join",
+            "writeOwnership": {
+              "mode": "read-only"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "branch",
+      "nodeId": "branch",
+      "role": "worker"
+    },
+    {
+      "id": "join",
+      "nodeId": "join",
+      "role": "worker"
+    }
+  ],
+  "defaults": {
+    "maxLoopIterations": 3,
+    "nodeTimeoutMs": 120000
+  }
+}

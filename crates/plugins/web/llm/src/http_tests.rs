@@ -78,8 +78,7 @@ async fn invoke_fixture(
 #[tokio::test]
 async fn http_posts_synthetic_json_and_extracts_fenced_response() {
     let server = MockServer::start().await;
-    let response = ResponseTemplate::new(200)
-        .set_body_string("Invented answer: ```json\n{\"id\":9007199254740993,\"width\":42}\n```");
+    let response = ResponseTemplate::new(200).set_body_json(json!({"choices":[{"message":{"content":"Invented answer: ```json\n{\"id\":9007199254740993,\"width\":42}\n```"}}]}));
 
     assert_eq!(
         invoke_fixture(&server, response).await.unwrap(),
@@ -129,4 +128,104 @@ async fn public_http_rejects_a_loopback_endpoint_before_connecting() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn authorized_http_sends_bearer_and_redacts_error_and_debug_output() {
+    use super::http_authorized_with;
+
+    const SECRET: &str = "synthetic-secret-for-redaction";
+    for (response, deadline, expected) in [
+        (
+            ResponseTemplate::new(403).set_body_string(SECRET),
+            Duration::from_secs(2),
+            "LLM HTTP request failed",
+        ),
+        (
+            ResponseTemplate::new(200).set_body_string(SECRET),
+            Duration::from_secs(2),
+            "LLM HTTP response is invalid",
+        ),
+        (
+            ResponseTemplate::new(200).set_delay(Duration::from_millis(300)),
+            Duration::from_millis(100),
+            "LLM HTTP request timed out",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/authorized"))
+            .and(header("authorization", format!("Bearer {SECRET}")))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let endpoint = Url::parse(&format!("{}/authorized", server.uri())).unwrap();
+        assert_eq!(endpoint.host_str(), Some("127.0.0.1"));
+        let error = http_authorized_with(
+            &endpoint,
+            &json!({"model":"fixture"}),
+            Some(SECRET),
+            deadline,
+            |endpoint, request, limit| async move {
+                send_standalone(
+                    endpoint,
+                    request,
+                    limit,
+                    ExecContext::StandaloneCli {
+                        allow_private: true,
+                    },
+                    true,
+                )
+                .await
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert!(!error.to_string().contains(SECRET));
+        assert!(!format!("{error:?}").contains(SECRET));
+        server.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn authenticated_http_redacts_json_content_and_returns_typed_failure() {
+    use super::http_authorized_with;
+    for (secret, content, succeeds) in [
+        (
+            "synthetic-secret",
+            r#"{"value":"synthetic-secretsynthetic-secret"}"#,
+            true,
+        ),
+        ("null", "null", false),
+        ("0", "0", false),
+        ("1", "1", false),
+    ] {
+        let endpoint = url::Url::parse("https://llm.example.invalid/").unwrap();
+        let body = serde_json::json!({});
+        let output = http_authorized_with(
+            &endpoint,
+            &body,
+            Some(secret),
+            std::time::Duration::from_secs(1),
+            |_, _, _| async move {
+                let envelope = serde_json::json!({"choices":[{"message":{"content":content}}]});
+                Ok(http::Response::new(serde_json::to_vec(&envelope).unwrap()))
+            },
+        )
+        .await;
+        if succeeds {
+            let output = output.unwrap().to_string();
+            assert!(!output.contains(secret));
+            assert!(output.contains("[REDACTED]"));
+        } else {
+            assert!(
+                output
+                    .unwrap_err()
+                    .downcast_ref::<noko_redact::RedactionFailure>()
+                    .is_some()
+            );
+        }
+    }
 }

@@ -25,11 +25,22 @@ pub async fn post_once(
 }
 
 fn graph_uri(version: &ApiVersion, path: &GraphPath) -> String {
-    format!(
-        "https://graph.facebook.com/{}/{}",
-        version.as_str(),
-        path.as_str()
-    )
+    graph_uri_at("https://graph.facebook.com", version, path)
+}
+
+fn graph_uri_at(origin: &str, version: &ApiVersion, path: &GraphPath) -> String {
+    format!("{origin}/{}/{}", version.as_str(), path.as_str())
+}
+
+#[cfg(test)]
+pub(crate) async fn post_once_at(
+    origin: &str,
+    version: &ApiVersion,
+    path: &GraphPath,
+    token: &str,
+    body: Vec<u8>,
+) -> Result<u16, TransportError> {
+    post_to(&graph_uri_at(origin, version, path), token, body).await
 }
 
 async fn post_to(uri: &str, token: &str, body: Vec<u8>) -> Result<u16, TransportError> {
@@ -74,15 +85,17 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let production = graph_uri(
-                &ApiVersion::parse("v25.0").unwrap(),
-                &GraphPath::parse("123").unwrap(),
+            assert_eq!(
+                post_once_at(
+                    &server.uri(),
+                    &ApiVersion::parse("v25.0").unwrap(),
+                    &GraphPath::parse("123").unwrap(),
+                    "fixture-token",
+                    body,
+                )
+                .await,
+                Ok(status)
             );
-            let endpoint = production
-                .strip_prefix("https://graph.facebook.com/")
-                .unwrap();
-            let uri = format!("{}/{endpoint}", server.uri());
-            assert_eq!(post_to(&uri, "fixture-token", body).await, Ok(status));
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
         }
     }

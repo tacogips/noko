@@ -1,0 +1,25 @@
+[[difference]]
+id = "DIFF-RETENTION-COMPACT-OUTPUT"
+case_ids = ["feat-retention-compact-populated"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "compact-output-envelope"
+reason = "POST-1.0 COMPAT GAP: Target 1.1: Riela reports conversions, pruning, reconciliation and work remaining; Noko reports SQLite page statistics. See compat-gaps.md for estimate."
+test = "feat-retention-compact-populated"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "Compact emits a dry-run store report."
+
+[[difference]]
+id = "DIFF-RETENTION-GC-STORE-SCOPE"
+case_ids = ["feat-surface-gc-sweep-e4a1afec"]
+class = "d15-rust-native"
+decision_ref = "D-P11-GC-ACCEPT"
+origin = "gc-explicit-store-scope"
+reason = "Data-loss safety: `gc --session-store DIR` without --scope processes only DIR; Riela 0.3.13 also processes the user and project stores. An explicit store also never removes directories from the shared application artifact root and lists them in targets[].skippedArtifacts. The cited case passes --scope all, where target selection still matches Riela; the narrowed selection and kept artifacts are pinned by tests/cli_gc_envelope.rs."
+test = "feat-surface-gc-sweep-e4a1afec"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "With --scope all, GC reports the user and explicit targets."

@@ -10,7 +10,7 @@ where
     pub(super) fn bind_persona(
         &self,
         workflow: &ValidatedWorkflow,
-        owner: Option<&str>,
+        owner: Option<&noko_adapter::workflow_plugin::AuthenticatedOwner>,
     ) -> Result<OwnedWorkflowPluginAdapter, ExecutionRejection> {
         let p = &self.ports;
         let id = workflow.definition.authored().id.clone();
@@ -25,7 +25,7 @@ where
         let grants = grants_for_origin;
         let persona_memory = persona::authorize(
             grants.persona_memory.as_ref(),
-            owner,
+            owner.map(|owner| owner.as_str()),
             origin,
             self.catalog_origins
                 .as_ref()
@@ -33,7 +33,6 @@ where
             &grants.memories,
         )?;
         let owner_root = owner
-            .filter(|value| !value.is_empty())
             .map(|owner| OwnerRoot::new(&p.root, owner))
             .transpose()
             .map_err(|_| invalid())?;
@@ -90,6 +89,8 @@ where
             || grants.speech.is_some()
             || grants.media.is_some()
             || grants.home_assistant.is_some()
+            || grants.typesafe.is_some()
+            || grants.openrouter_decisions.is_some()
             || !grants.sdk_workers.is_empty()
             || web_collect)
             && self
@@ -108,7 +109,7 @@ where
                     let registry = grants.routine_deactivation.clone();
                     let pin = if registry.is_some() {
                         let pin = workflow.definition.source_pin().ok_or_else(invalid)?;
-                        if owner.is_none_or(str::is_empty)
+                        if owner.is_none()
                             || pin.origin_id != *origin
                             || self
                                 .catalog_origins
@@ -185,6 +186,12 @@ where
         let builtins: Arc<dyn noko_adapter::workflow_plugin::BuiltinWorkflow> = if let Some(grant) =
             &grants.media
         {
+            if grant.validate_credentials().is_err() {
+                return Err(ExecutionRejection {
+                    code: "MEDIA_CREDENTIAL_INVALID".into(),
+                    message: "Media provider credential is invalid".into(),
+                });
+            }
             if !grant.valid() || p.timeout.is_zero() {
                 return Err(invalid());
             }
@@ -225,11 +232,11 @@ where
             let tool_pins = grant
                 .tools
                 .as_ref()
-                .map(media::tools::PinnedTools::pin)
+                .map(media::tools::ToolProfile::new)
                 .transpose()
                 .map_err(|_| invalid())?;
             #[cfg(unix)]
-            let tool_identity = tool_pins.as_ref().map(media::tools::PinnedTools::identity);
+            let tool_identity = tool_pins.as_ref().map(media::tools::ToolProfile::identity);
             #[cfg(not(unix))]
             let tool_identity: Option<String> = None;
             let grant_identity = serde_json::json!({"origin": origin, "workflow": id.as_str(),
@@ -241,16 +248,47 @@ where
                 "media:{}",
                 media::grant_credential_fingerprint(&format!("{origin}\0{}", id.as_str()))
             );
+            #[cfg(unix)]
+            let container_lifecycle = Arc::new(media::container::ContainerLifecycle::default());
             Arc::new(media::MediaHost {
                 workflow_id: id.clone(),
                 pinned_root: Arc::new(
                     noko_fsafe::Root::open(&grant.output_root, true, None)
                         .map_err(|_| invalid())?,
                 ),
-                cache: media::Cache::new(&authority_path, scope).map_err(|_| invalid())?,
+                cache: Arc::new(media::Cache::new(&authority_path, scope).map_err(|_| invalid())?),
                 grant_identity,
                 #[cfg(unix)]
                 tools: tool_pins,
+                #[cfg(unix)]
+                container_lifecycle: container_lifecycle.clone(),
+                #[cfg(unix)]
+                container_runner: grant.tools.as_ref().and_then(|tools| {
+                    p.command.as_ref().map(|ports| {
+                        #[cfg(test)]
+                        let inner: Arc<
+                            dyn media::container::MediaContainerRunner,
+                        > = ports.media_runner.clone().unwrap_or_else(|| {
+                            Arc::new(media::container::OciMediaRunner::new(
+                                tools,
+                                ports.runner.clone(),
+                            ))
+                        });
+                        #[cfg(not(test))]
+                        let inner: Arc<
+                            dyn media::container::MediaContainerRunner,
+                        > = Arc::new(media::container::OciMediaRunner::new(
+                            tools,
+                            ports.runner.clone(),
+                        ));
+                        Arc::new(media::container::AdmittedMediaRunner {
+                            inner,
+                            pool: ports.pool.clone(),
+                            lifecycle: container_lifecycle.clone(),
+                        })
+                            as Arc<dyn media::container::MediaContainerRunner>
+                    })
+                }),
                 local: match (&grant.apple, &grant.command, &p.command) {
                     (None, None, _) if grant.tools.is_none() => None,
                     (_, _, Some(c)) => Some(media::local::Ports {
@@ -286,6 +324,21 @@ where
                 builtins
             };
         let builtins: Arc<dyn noko_adapter::workflow_plugin::BuiltinWorkflow> =
+            Arc::new(decision_host::DecisionHost {
+                workflow_id: id.clone(),
+                typesafe: grants.typesafe.clone().map(|mut grant| {
+                    grant.timeout = grant.timeout.min(p.timeout);
+                    grant
+                }),
+                openrouter: grants.openrouter_decisions.clone().map(|mut grant| {
+                    grant.timeout = grant.timeout.min(p.timeout);
+                    grant
+                }),
+                clock: p.clock.clone(),
+                transport: p.sdk_transport.clone(),
+                fallback: builtins,
+            });
+        let builtins: Arc<dyn noko_adapter::workflow_plugin::BuiltinWorkflow> =
             Arc::new(sdk_worker::SdkWorkerHost {
                 workflow_id: id.clone(),
                 grants: grants.sdk_workers.clone(),
@@ -317,7 +370,7 @@ where
                 grant
             }),
             ceiling: grants.caller_ceiling.clone(),
-            owner: owner.map(str::to_owned),
+            owner: owner.map(|owner| owner.as_str().to_owned()),
             origin: self
                 .catalog_origins
                 .as_ref()
@@ -341,7 +394,7 @@ where
                 }),
                 grant: grants.workflow_ops.as_ref(),
                 ceiling: &grants.caller_ceiling,
-                owner,
+                owner: owner.map(|owner| owner.as_str()),
                 origin,
                 catalog_origin: self
                     .catalog_origins
@@ -354,7 +407,7 @@ where
                 crate::workflow_ops::CreatePortContext {
                     grant: grants.workflow_ops.as_ref(),
                     ceiling: &grants.caller_ceiling,
-                    owner,
+                    owner: owner.map(|owner| owner.as_str()),
                     origin,
                     catalog_origin: self
                         .catalog_origins
@@ -367,6 +420,13 @@ where
                 },
             )?,
         });
+        let builtins = local_git::bind_cancellation(
+            grants.local_git.as_ref(),
+            &id,
+            grants.git_commit.is_none(),
+            grants.git_transport.is_none(),
+            builtins,
+        );
         Ok(OwnedWorkflowPluginAdapter {
             workflow_id: id.clone(),
             stores: p.stores.clone(),
@@ -382,7 +442,7 @@ where
             builtins,
             git_commit: git_commit::bind(
                 grants.git_commit.as_ref(),
-                owner,
+                owner.map(|owner| owner.as_str()),
                 origin,
                 self.catalog_origins
                     .as_ref()
@@ -390,10 +450,19 @@ where
                 workflow,
                 self.workflow_catalog.as_ref(),
                 &p.store,
-            ),
+            )
+            .or_else(|| {
+                local_git::bind_commit(
+                    grants.local_git.as_ref(),
+                    owner.map(|owner| owner.as_str()),
+                    origin,
+                    workflow,
+                    &p.store,
+                )
+            }),
             git_transport: git_commit::bind_transport(
                 grants.git_transport.as_ref(),
-                owner,
+                owner.map(|owner| owner.as_str()),
                 origin,
                 self.catalog_origins
                     .as_ref()
@@ -401,7 +470,15 @@ where
                 workflow,
                 self.workflow_catalog.as_ref(),
                 &p.store,
-            ),
+            )
+            .or_else(|| {
+                local_git::bind_push(
+                    grants.local_git.as_ref(),
+                    owner.map(|owner| owner.as_str()),
+                    workflow,
+                    &p.store,
+                )
+            }),
             caller_ceiling: grants.caller_ceiling.clone(),
             timeout: p.timeout,
         })
@@ -420,6 +497,111 @@ impl noko_adapter::workflow_plugin::BuiltinWorkflow for OwnerRequired {
                 "authenticated owner required".into(),
             ))
         })
+    }
+}
+
+/// Authority available to a host-scoped routine activator.
+#[derive(Clone, Copy)]
+pub enum HostRoutineAuthority {
+    /// The in-process CLI operates as the trusted local owner.
+    TrustedLocal,
+    /// Deactivation requires an authenticated request matching the durable owner.
+    /// Legacy ownerless routines cannot complete with deactivation requested;
+    /// an administrator must recreate them or migrate their owner metadata.
+    AuthenticatedOwner,
+    /// Request principal and owner are unavailable; deny deactivation.
+    Deny,
+}
+
+/// Construct a host-scoped routine activator backed by the configured user catalog.
+/// The selected source is pinned and revision checked before deactivation.
+pub fn host_routine_activator(
+    registry: Arc<noko_registry::service::RegistryService>,
+    catalog: Arc<noko_registry::catalog::Catalog>,
+    authority: HostRoutineAuthority,
+) -> Arc<dyn noko_registry::routine::Activator + Send + Sync> {
+    Arc::new(HostRoutineActivator {
+        registry,
+        catalog,
+        authority,
+    })
+}
+
+struct HostRoutineActivator {
+    authority: HostRoutineAuthority,
+    registry: Arc<noko_registry::service::RegistryService>,
+    catalog: Arc<noko_registry::catalog::Catalog>,
+}
+
+impl HostRoutineActivator {
+    fn bound(&self, workflow: &str) -> Result<BoundRoutineActivator, String> {
+        let query = noko_registry::catalog::WorkflowQuery {
+            scope: noko_registry::catalog::WorkflowScope::User,
+            name: workflow.to_owned(),
+            origin_id: None,
+            include_deactivated: false,
+        };
+        let (entry, bundle) = self
+            .catalog
+            .load_resolved(&query)
+            .map_err(|e| e.to_string())?;
+        if entry.workflow_id != workflow || !entry.mutable {
+            return Err("workflow is not a mutable user workflow".into());
+        }
+        let workflow_id = WorkflowId::new(workflow).map_err(|e| e.to_string())?;
+        let pin = bundle.source_pin.ok_or("missing source pin")?;
+        Ok(BoundRoutineActivator {
+            registry: Some(self.registry.clone()),
+            workflow_id,
+            pin: Some(pin),
+        })
+    }
+}
+
+impl noko_registry::routine::Activator for HostRoutineActivator {
+    fn authorize_owned_deactivation(
+        &self,
+        workflow: &str,
+        principal: &str,
+        owner: Option<&str>,
+    ) -> Result<(), String> {
+        if !matches!(self.authority, HostRoutineAuthority::AuthenticatedOwner)
+            || principal.trim().is_empty()
+            || owner != Some(principal)
+        {
+            return Err("routine deactivation requires owner authority".into());
+        }
+        self.bound(workflow)?.authorize_deactivation(workflow)
+    }
+    fn deactivate_owned(
+        &self,
+        workflow: &str,
+        principal: &str,
+        owner: Option<&str>,
+    ) -> Result<(), String> {
+        self.authorize_owned_deactivation(workflow, principal, owner)?;
+        self.bound(workflow)?.deactivate(workflow)
+    }
+    fn validate_deactivation_target(&self, workflow: &str) -> Result<(), String> {
+        self.bound(workflow)?.validate_deactivation_target(workflow)
+    }
+    fn authorize_deactivation(&self, workflow: &str) -> Result<(), String> {
+        match self.authority {
+            HostRoutineAuthority::TrustedLocal => {
+                self.bound(workflow)?.authorize_deactivation(workflow)
+            }
+            HostRoutineAuthority::Deny | HostRoutineAuthority::AuthenticatedOwner => {
+                Err("routine deactivation requires owner authority".into())
+            }
+        }
+    }
+    fn deactivate(&self, workflow: &str) -> Result<(), String> {
+        match self.authority {
+            HostRoutineAuthority::TrustedLocal => self.bound(workflow)?.deactivate(workflow),
+            HostRoutineAuthority::Deny | HostRoutineAuthority::AuthenticatedOwner => {
+                Err("routine deactivation requires owner authority".into())
+            }
+        }
     }
 }
 
@@ -631,10 +813,42 @@ mod routine_activation_tests {
             .open("flow", &|_| true)
             .unwrap()
             .definition_revision;
+        let service = Arc::new(RegistryService::with_shared_catalog(
+            registry,
+            catalog.clone(),
+        ));
+        let host = HostRoutineActivator {
+            authority: HostRoutineAuthority::Deny,
+            registry: service.clone(),
+            catalog: catalog.clone(),
+        };
+        assert!(host.validate_deactivation_target("flow").is_ok());
+        assert!(host.authorize_deactivation("flow").is_err());
+        assert!(host.deactivate("flow").is_err());
+        assert!(catalog.resolve(&query).is_ok());
+        let authenticated = HostRoutineActivator {
+            authority: HostRoutineAuthority::AuthenticatedOwner,
+            registry: service.clone(),
+            catalog: catalog.clone(),
+        };
+        assert!(
+            authenticated
+                .authorize_owned_deactivation("flow", "alice", Some("alice"))
+                .is_ok()
+        );
+        assert!(
+            authenticated
+                .authorize_owned_deactivation("flow", "bob", Some("alice"))
+                .is_err()
+        );
+        assert!(
+            authenticated
+                .authorize_owned_deactivation("flow", "alice", None)
+                .is_err()
+        );
+        assert!(authenticated.deactivate("flow").is_err());
         let activator = BoundRoutineActivator {
-            registry: Some(Arc::new(RegistryService::with_shared_catalog(
-                registry, catalog,
-            ))),
+            registry: Some(service),
             workflow_id: WorkflowId::new("flow").unwrap(),
             pin: Some(noko_workflow::model::WorkflowSourcePin {
                 origin_id: entry.candidate.origin_id,
@@ -643,7 +857,13 @@ mod routine_activation_tests {
             }),
         };
         assert!(activator.deactivate("other").is_err());
-        activator.deactivate("flow").unwrap();
+        let trusted = HostRoutineActivator {
+            authority: HostRoutineAuthority::TrustedLocal,
+            registry: host.registry.clone(),
+            catalog: host.catalog.clone(),
+        };
+        assert!(trusted.authorize_deactivation("flow").is_ok());
+        trusted.deactivate("flow").unwrap();
         let reopened_registry =
             MutableRegistry::new(root.join("temporary-workflows"), root.clone());
         let reopened = Catalog::new(root.join("project"), root.clone(), reopened_registry);

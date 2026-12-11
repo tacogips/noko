@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 use ring::{digest, hmac};
 use subtle::ConstantTimeEq;
 

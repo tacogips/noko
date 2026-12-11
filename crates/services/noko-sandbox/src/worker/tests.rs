@@ -40,6 +40,47 @@ fn capture(stdout: Vec<u8>) -> RunResult {
     }
 }
 
+#[test]
+fn worker_capture_is_bounded_and_rejects_truncated_output() {
+    let mut command = CommandSpec::new("/fixture/noko");
+    command.output_limit = Some(MAX_CAPTURE_BYTES + 1);
+    let command = prepare_worker_command(command, WorkerCommandName::Noko, &request()).unwrap();
+    assert_eq!(command.output_limit, Some(MAX_CAPTURE_BYTES));
+
+    let mut result = framed(&[RESULT]);
+    result.truncated = true;
+    assert!(matches!(
+        collect_worker_output(&result, false),
+        Err(WorkerError::InvalidRecord)
+    ));
+    result.truncated = false;
+    result.stderr = vec![0; MAX_CAPTURE_BYTES as usize + 1];
+    assert!(matches!(
+        collect_worker_output(&result, false),
+        Err(WorkerError::InvalidRecord)
+    ));
+}
+
+#[test]
+fn cancellation_failure_code_round_trips_on_the_wire() {
+    let value = serde_json::to_string(&WorkerFailureCode::Cancelled).unwrap();
+    assert_eq!(value, "\"cancelled\"");
+    assert_eq!(
+        serde_json::from_str::<WorkerFailureCode>(&value).unwrap(),
+        WorkerFailureCode::Cancelled
+    );
+}
+
+#[test]
+fn worker_nonzero_process_exit_rejects_even_valid_terminal_output() {
+    let mut result = framed(&[RESULT]);
+    result.exit_code = 42;
+    assert!(matches!(
+        collect_worker_output(&result, false),
+        Err(WorkerError::ProcessExit(42))
+    ));
+}
+
 fn framed(records: &[&[u8]]) -> RunResult {
     let mut bytes = Vec::new();
     for record in records {

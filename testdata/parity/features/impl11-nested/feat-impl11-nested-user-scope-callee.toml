@@ -1,0 +1,31 @@
+id = "feat-impl11-nested-user-scope-callee"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "features/impl11-nested/fixtures/user-scope-callee"
+mocks = []
+normalize = []
+
+[env]
+HOME = "${home}"
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "register", "${fixture}/${product}/worker", "--mutable", "--output", "json"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "parent", "--workflow-definition-dir", "${fixture}/${product}", "--mock-scenario", "${fixture}/${product}/parent/mock-scenario.json", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/events/0/rootOutput"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
