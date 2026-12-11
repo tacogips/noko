@@ -230,7 +230,7 @@ This is useless because:
 
 ### Verification Scope
 
-Test, lint, and build only the Cargo packages the change touches (`cargo nextest run -p <crate>`, `cargo clippy -p <crate> --all-targets -- -D warnings`). Add direct dependents only when a public API changed. When re-verifying fixes for failing tests, rerun ONLY the previously failing tests (`-E 'test(<name>)'`) and run the full changed-package suite once at the end. Run full-workspace tests ONLY when the caller explicitly requests them. Run release builds ONLY when actually cutting a release (or explicitly requested); e2e and smoke tests use dev-profile binaries. Always report the package scope you tested.
+Run only the tests that exercise the changed logic (`cargo nextest run -p <crate> -E 'test(<module_or_name>)'`), found by the changed code's module path and by searching tests for the changed symbols. Run a whole crate (`cargo nextest run -p <crate>`) only when the change is crate-wide (crate root or module wiring, `Cargo.toml` features/dependencies, a widely used core type or trait, build script, or macro). Lint at crate level (`cargo clippy -p <crate> --all-targets -- -D warnings`). Add dependent-crate tests only for a changed public API, and only those that use the changed item. When re-verifying fixes for failing tests, rerun ONLY the previously failing tests, then the changed-logic set once at the end. Run full-workspace tests ONLY when the caller explicitly requests them. Run release builds ONLY when actually cutting a release (or explicitly requested); e2e and smoke tests use dev-profile binaries. Always report the exact test filters and crates you ran.
 
 ### For Compilation Checks
 
