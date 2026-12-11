@@ -1,4 +1,8 @@
 [advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; owner-approved until 2027-03-07, jiff migration in 1.1 (D-OWNER-1.0-RESOLUTIONS)" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained; owner-approved until 2027-03-07, jiff migration in 1.1 (D-OWNER-1.0-RESOLUTIONS)" },
+]
 
 [licenses]
 allow = [
