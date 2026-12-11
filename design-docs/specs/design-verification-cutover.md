@@ -332,7 +332,7 @@ While the mandatory CI/cutover gate relies on Lean 4 proofs + JSONL oracle + `pr
 
 `noko-audit` runs as part of `mise run check` and enforces the exact completeness predicates formally proved in `formal/NokoSpec/Audit/TraceabilityCompleteness.lean`:
 
-1. **Pinned Source Trees (`testdata/audit/trees.json`) & Independent Required-Set Derivation**:
+1. **Pinned Source Trees (`testdata/audit/trees.json`) & Independent Required-Set Derivation** (superseded by §5.3 `D-AUDIT-NO-UPSTREAM`: the upstream part is now the committed `testdata/audit/frozen-inventory.toml`, and no upstream tree is read; the text below is historical):
    - Records read-only upstream reference commits (`riela` `53f3a229`, `vemna` HEAD, and companion tool revisions) without executing Swift or Go builds in `noko` tests.
    - **`requiredIds` and `requiredDefectIds` are NEVER hand-supplied by the caller of `cutoverReady` and NEVER derived from consolidated summary prose**.
    - **`requiredIds` independent extraction**: `noko-audit` parses pinned upstream inventories directly: `riela/Package.swift` targets, `riela` `CLISurfaceEnumeration` + `command.md` §4–§5 leaf commands (every leaf subcommand including `voice listen`, `voice devices`, etc.), `riela/web/src/routes.ts` + `RielaWebAPIRouteTable` + `DesktopConnection.tsx` + `ServerLoginView.tsx` + `RemoteSwitcher.tsx`, `vemna/design-docs/references/riela-source/*.md`, and every concrete file in `vemna/impl-plans/{active,completed}/*.md` — explicitly including retained desktop host HTTP/GraphQL capability IDs from `p8-app-host-web.md` (`hostweb:loopback-listener`, `hostweb:browser-csrf-profile-auth`, `hostweb:machine-apikey-graphql`, `hostweb:config-graphql-chain`, `hostweb:api-v1-routes`, plus `hostweb:webview-asset-handler` mapped as `replaced`).
@@ -353,7 +353,7 @@ While the mandatory CI/cutover gate relies on Lean 4 proofs + JSONL oracle + `pr
 
 ### 5.2 Noko 0.1.0 Cutover Repair Contract (issue `local:noko-cutover-fix/p10-cutover@55efe24`)
 
-Scope: restore the macOS cutover gates broken on `296390a`/`55efe24`. The `noko-audit`/`noko-parity` failures caused by the missing pinned `vemna` tree are an owner decision and are excluded; those tests are not edited, skipped or faked. `crates/desktop/**` and `bins/noko-app/**` are not edited. Evidence: `target/CUTOVER-FIX/run1/*.log`.
+Scope: restore the macOS cutover gates broken on `296390a`/`55efe24`. The `noko-audit`/`noko-parity` failures caused by the missing pinned `vemna` tree are an owner decision and are excluded; those tests are not edited, skipped or faked. (Superseded by §5.3 `D-AUDIT-NO-UPSTREAM`, which removes the upstream dependency.) `crates/desktop/**` and `bins/noko-app/**` are not edited. Evidence: `target/CUTOVER-FIX/run1/*.log`.
 
 #### 5.2.1 JSON byte stability (`D-CUTOVER-JSON-ORDER`, group A)
 
@@ -469,6 +469,90 @@ Starting hypotheses, to be confirmed by those runs:
 | D | `mise run formal:verify` and `NOKO_FORMAL_ORACLE=1 mise run formal:test` pass; the earlier run stopped with 51 of 260 tests unrun, so later failures are possible |
 | E | Each test is closed under §5.2.5: a fix verified in both lanes, or a load flake with a logged isolated pass in each lane. An open item, or `perf_budgets` without valid binaries, does not satisfy this row |
 | All | `cargo fmt --check` and per-crate `cargo clippy --all-targets --locked -- -D warnings` pass; local commit on `fix/cutover-0.1.0` after the Git Email Privacy Gate; no push |
+
+### 5.3 Upstream-Free Audit (`D-AUDIT-NO-UPSTREAM`, owner, 2026-12-12)
+
+Owner decision: "Noko does not need this; it is enough that Riela's features are ported to Noko and improved." The owner deleted the `vemna` checkout on purpose. This section supersedes §5.1 item 1 (pinned trees, revision pinning, source extraction) and the §5.2 sentence that excluded the `noko-audit`/`noko-parity` upstream failures. §2 and §3 stay as the historical record of the port.
+
+#### 5.3.1 What is removed
+
+- `testdata/audit/trees.json`, `PinnedTrees`/`TreePin`, `resolve_tree_roots`, `verify_pins`, `resolve_git`, `verify_tree_with_git`. Nothing in `noko-audit` or `noko-parity` runs `git` against, or reads files from, `vemna`, `<VEMNA_ROOT>`, `tmp/upstream`, or a pinned `riela` source tree.
+- Upstream source parsers that exist only to read those trees: `inventory.rs` (`partial_vemna_inventory`, `package_targets`, `voice_commands`), the Swift action extractors in `cli.rs` (`enum_cases`, `direct_family_actions`, `nested_family_actions`, `router_names`, `other_family_actions`, `reconcile_router`, `cache_gateway_actions`, `manual_actions`), the `routes.rs` and `connections.rs` upstream parsers, the `vemna` `qa-upstream-findings.md` read, and the `noko-parity` `RielaAddons.swift` read. Parsers of noko's own `design-docs/specs/command.md` (`documented_commands`, `documented_units`, `command_cell`) stay.
+- Tests that only check upstream trees: the `cli.rs` `pinned_*` modules (`manual_tests`, `tests`, `nested_tests`, `other_tests`, `router_tests`, `coverage_tests`) and `io::tests::pinned_sources_yield_all_defect_families`. A parser's non-pinned unit tests go with the parser when it is deleted.
+- CLI flags: `noko-audit check` and `noko-audit skeleton` drop `--trees`, `--vemna-root` and `--search-path` (the search path only resolved `git`). `noko-parity coverage` and `noko-parity baseline verify` drop `--vemna-root`. `emit-inventory` takes `ROOT features|plugins`. The binaries use `.` as the noko root, as the removed `trees.json` `"noko": "."` did. Library code still takes the root as a parameter and reads no `std::env`.
+
+#### 5.3.2 Frozen required inventory (`testdata/audit/frozen-inventory.toml`)
+
+The upstream-derived part of `requiredIds` becomes a committed, reviewed artifact. It is never regenerated from upstream.
+
+```toml
+schema = 1
+decision = "D-AUDIT-NO-UPSTREAM"
+frozen_at = "<noko commit the snapshot was taken from>"
+riela_revision = "53f3a229bb03d7950df28ec8749c1f98c2635b47"
+vemna_revision = "515c89c129a340a0c0ff8cebf3b03c4577e4d6e8"
+ids = ["binary:...", "cli:...", "..."]      # sorted, unique
+addons = ["riela/array-batch", "..."]        # sorted, unique; feeds parity D20 reconcile
+surface_cli = ["cli:...", "..."]             # sorted, unique; every baseline cli: ledger ID (DD-11)
+```
+
+- **One-time content**: `ids` is every `[[row]].id` in `testdata/audit/traceability.toml` and `testdata/audit/traceability/*.toml` at `ea2b038`, minus the IDs the live noko-side extraction derives (documented commands, documented units, `cli:version`). `addons` is every `addon:<name>` ID in `testdata/parity/inventory/plugins.toml`. The original pins move into the header as history only and are not checked against any tree.
+- **Fail-closed loader** (`noko-audit` library): error on a missing file, a TOML parse error, an unknown field, `schema != 1`, `decision != "D-AUDIT-NO-UPSTREAM"`, a revision that is not 40 lowercase hex, an empty `ids` or `surface_cli`, duplicate or unsorted entries in `ids`, `addons` or `surface_cli`, or a `surface_cli` entry that does not start with `cli:`.
+- **Required set**: `requiredIds = frozen.ids ∪ frozen.surface_cli ∪ live noko-side IDs`, sorted and unique. The surface check (DD-11) runs on `frozen.surface_cli` against the live documented commands. Dropping a baseline command or action from `command.md` without an exclusion therefore still fails, and its ledger row stays required.
+- **Independent expected CLI surface (DD-11).** `frozen-inventory.toml` carries one more field, `surface_cli`. It holds every `cli:` ledger row ID at the `ea2b038` baseline, so it includes documented commands and the twelve `cli:workflow definition {history,show,diff,update,update-prompt,restore,undo,redo,import,export,prune,purge-history}` IDs. It is fixed at seed time and does not depend on later `command.md` edits.
+  - `surface_missing` input = `frozen.surface_cli`. The documented side = the `cli:` part of `live_noko_ids` (documented commands from §4 and `cli:version`), with the existing rename map and `LEGACY_CLI_EXCLUSIONS`. A non-empty result fails with `unmapped upstream CLI commands: [...]`, which names each missing ID.
+  - `<action>` rows are covered on the documented side by the existing parser: `cli.rs` `documented_commands` expands `` `workflow definition <action> <workflow>` `` (command.md §4) from the same row's `Actions:` code span and fails closed when that span is missing or malformed. Keep this expansion and its noko-only unit test `document_tests::pinned_command_document_expands_aliases_and_actions` unchanged.
+  - Strictness: removing a valid action (for example `update-prompt`) from the `Actions:` span leaves the span parseable. The ID drops out of the live documented set but stays in `surface_cli`, so extraction fails and names `cli:workflow definition update-prompt`. A `surface_cli` entry that is never documented fails the same way.
+  - The check stays this strict without new `LEGACY_CLI_EXCLUSIONS` entries or a warning mode. A new noko command needs no frozen edit, because the live set covers it.
+  - Seed rule: `surface_cli_expected` = the `cli:` subset of the included `[[row]].id` values in `<B>` (the same fixed export as `expected`). It never reads the candidate. The `ids` and `addons` seed rules are unchanged.
+  - Loader rule: `surface_cli` must be non-empty, sorted and unique, and every entry must start with `cli:`.
+  - Expected seed-time result: `frozen.surface_cli == surface_cli_expected`, and zero unmapped IDs against the baseline and current `command.md`.
+- **Seed equality check** (closes the freeze-omission gap; runs once, at seed time). The zero-missing audit only measures ledger coverage of the required set it receives, so an ID left out of `ids` would not show up there. A separate exact check therefore compares the candidate with a seed computed independently from the fixed `ea2b038` baseline:
+  - **Fixed baseline export.** The seed inputs come from the Git object, never the working tree: `mkdir -p target/CUTOVER-FIX/run3/seed-baseline && git archive --format=tar --output=target/CUTOVER-FIX/run3/seed-baseline.tar ea2b03859149a0cd46abc4326803418ca1968ba8 testdata/audit/traceability.toml testdata/audit/traceability testdata/parity/inventory/plugins.toml design-docs/specs/command.md && tar -xf target/CUTOVER-FIX/run3/seed-baseline.tar -C target/CUTOVER-FIX/run3/seed-baseline && tar -tf target/CUTOVER-FIX/run3/seed-baseline.tar > target/CUTOVER-FIX/run3/seed-baseline.list`. Untracked or modified working-tree fragments cannot enter it. This one-time seeding step reads noko's own history, never an upstream tree. No routine gate reads Git history.
+  - `expected` = the set of `[[row]].id` values in `<B>/testdata/audit/traceability.toml` and `<B>/testdata/audit/traceability/*.toml`, minus `live_noko_ids(<B>)`. Here `<B>` is the extracted export, and `live_noko_ids` parses `<B>/design-docs/specs/command.md` (documented commands, documented units, `cli:version`). `addons_expected` = every `addon:<name>` in `<B>/testdata/parity/inventory/plugins.toml`, with the prefix stripped. Neither set reads the candidate inventory.
+  - Pass only when `frozen.ids == expected`, `frozen.addons == addons_expected` and `frozen.surface_cli == surface_cli_expected` (DD-11). On failure, report `missing_from_frozen` (expected but absent) and `unexpected_in_frozen` (present but not expected), each sorted.
+  - **Seed-time test**: `frozen_inventory_equals_baseline_seed` in `crates/tooling/noko-audit/tests/audit_success.rs`, marked `#[ignore]`. It takes `<B>` from the `NOKO_AUDIT_SEED_BASELINE` env var; test code may read env, library code may not. It fails if the var is unset or `<B>` lacks the four inputs. Command: `NOKO_AUDIT_SEED_BASELINE=$PWD/target/CUTOVER-FIX/run3/seed-baseline CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 TMPDIR=<abs path under target/> mise exec -- cargo nextest run --profile low-mem -p noko-audit --test audit_success --run-ignored only -E 'test(frozen_inventory_equals_baseline_seed)'`. Log: `target/CUTOVER-FIX/run3/frozen-seed.log`, with exit status. The same run is repeated with an untracked `testdata/audit/traceability/zz-seed-probe.toml`, holding one valid row whose ID live extraction does not supply, present in the worktree. It must give the identical pass and empty diffs, which shows that a working-tree-only fragment cannot change the expected seed. The probe file is then deleted. Log: `target/CUTOVER-FIX/run3/frozen-seed-probe.log`.
+  - **Routine tests** (not ignored; part of the `extraction` gate, whose command is unchanged) exercise the same comparison helper on controlled in-memory inputs, never on the real ledgers:
+    - `frozen_seed_check_accepts_intact_seed`: equal sets pass with both diffs empty.
+    - `frozen_seed_check_rejects_one_omitted_cli_id`: removing one `cli:` ID that the live set does not supply fails, with exactly that ID in `missing_from_frozen` and an empty `unexpected_in_frozen`.
+    - `frozen_seed_check_rejects_extra_id`: an extra ID fails and appears in `unexpected_in_frozen`.
+    - `required_workflow_definition_action_missing_from_docs` (DD-11): run `extract_required_ids` with the committed frozen inventory on a temp noko root holding a copy of `design-docs/specs/command.md`. The intact copy is Ok. A copy with only `update-prompt` removed from the `workflow definition` `Actions:` span (the ledger row is untouched) is Err, and the error names `cli:workflow definition update-prompt`. Log: `target/CUTOVER-FIX/run3/ANU-B-workflow-surface.log`.
+  - The comparison helper is test code in that file. It adds nothing to the library API.
+  - **After seeding, no lockstep.** Routine gates do not compare the real ledgers with the frozen inventory. A valid new ledger row needs no edit to `frozen-inventory.toml`, because extra rows are not required IDs. Deleting the ledger row of a frozen ID still fails `audit-check` (`missing_ids`), and `ledger_negative` (`missing_voice_devices`, `missing_machine_apikey`) keeps covering this. The frozen inventory itself changes only through a reviewed edit under this decision.
+  - The existing zero-missing and zero-duplicate `audit-check` gate stays a separate check and is unchanged.
+- **Required defects**: `F1`–`F11` and `P1`–`P17` become constants. The noko design-doc defect sources (eight files and sections, §5.1 item 1) are still parsed live, without change.
+- **`noko-parity`**: `inventory::required_ids(root)` = `noko_audit::extract_required_ids(root, &frozen)` (that is, `ids ∪ surface_cli ∪ live`, the same set it consumed before) filtered by the existing `in_scope`, plus `runtime_ids` and `noko::extract` (unchanged), plus `addon:` IDs from frozen `addons` after `reconcile_d20` against `catalog/data.rs` (unchanged). In baseline `observed()`, the riela `inventory_rev` becomes the frozen `riela_revision`, not a `git rev-parse` on a pinned tree. The riela binary `source_rev` probe (`git -C ../riela`) is runtime-parity provenance for the recorded riela binary. It is not an upstream-source audit, so it is unchanged.
+
+#### 5.3.3 What stays at full strength
+
+Ledger parsing and fragment consistency, duplicate and missing row/defect detection, the "Implemented & Verified" target/plan/test evidence rule, waivers, gaps and drift, gate-log evidence, matrix and signoff validation, and theorem/Lean-vector correspondence all stay. `AuditSnapshot`, `cutover_ready`, `surface_missing` and the Lean model (`SourceOrigin` keeps `vemna` as a ledger label) do not change, so `formal/**`, `testdata/audit/lean-vectors.jsonl` and `theorems.toml` stay unchanged and `formal:verify` is not required.
+
+Test re-fixturing, with no case weakened:
+
+| Test | Disposition |
+|---|---|
+| `tests/support` `Fixture` | Holds the repo root and the frozen inventory instead of `PinnedTrees`; ledger copy and hash guard unchanged |
+| `audit_success` (extraction gate) | Asserts that the frozen inventory plus the live IDs contain `cli:voice listen`, `cli:voice devices`, the five retained `hostweb:*` IDs and `hostweb:webview-asset-handler`, with no duplicates; the synthetic-removal case still fails; adds the three routine seed-comparison tests and the ignored seed-time test (§5.3.2) |
+| `ledger_negative` | Every case kept and still red on its mutation. `missing_source_tree_is_error` becomes `missing_frozen_inventory_is_error`. `malformed_inventory_is_error` targets the frozen file (parse error, duplicate ID, unsorted, wrong `decision`). `baseline_matches_committed_registers` and `nonexistent_ported_target` are unchanged in intent |
+| `ledger_io` (3 tests) | Kept; re-fixtured only |
+| `noko-parity` `coverage_negative`, `coverage_filters` | Re-fixtured on `required_ids(root)`; `coverage_filters` no longer symlinks a riela tree from `vemna/tmp/upstream` |
+
+#### 5.3.4 Gates, scripts and records
+
+- `mise-tasks/p10/cutover`: delete the `vemna_root`/`audit_root_args` block. `audit-check` becomes `"$bin" check --ledgers testdata/audit --nextest-list "$out/nextest-list.json" --matrix testdata/audit/matrix.toml --root "$out" --head "$rev" --decisions target/IMPL-07/p7-decisions.md`, keeping the same `env HOME=... NOKO_STATE_DIR=...` prefix. `testdata/audit/matrix.toml` `audit-check.command` is updated to the byte-identical string. `signoff.toml` is unsigned, so no digest changes. Gate IDs, the `extraction` command and the other gates are unchanged.
+- `scripts/lima/provision.sh` drops `--vemna` and the `vemna` sync, and `scripts/lima/README.md` matches. `scripts/p10/test-data-path-hygiene.py` drops its `trees.json`/`<VEMNA_ROOT>` handling. `crates/tooling/noko-parity/README.md` drops `--vemna-root`.
+- `impl-plans/records/p7-decisions.md` records `D-AUDIT-NO-UPSTREAM` with the owner quote. `--decisions target/IMPL-07/p7-decisions.md` is not changed. It is a gitignored working copy, so standalone gate runs first copy `impl-plans/records/p7-decisions.md` to that path.
+
+#### 5.3.5 Acceptance
+
+| Check | Pass condition |
+|---|---|
+| No upstream reads | `git grep -n -E 'tacogips/vemna|\.\./vemna|VEMNA_ROOT|tmp/upstream|trees\.json' -- crates/tooling scripts mise-tasks mise.toml testdata/audit` has no hits outside the `frozen-inventory.toml` header comment and historical ledger notes |
+| Tests | `CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 TMPDIR=<abs path under target/> mise exec -- cargo nextest run --profile low-mem -p noko-audit -p noko-parity` passes with no `vemna` checkout |
+| Gates | `audit-suite`, `extraction`, `ledger-negative`, `theorem`, `audit-vectors`, `audit-build` and `audit-check` from `mise-tasks/p10/cutover` each exit 0 when run alone; `audit-check` reports zero missing or duplicate IDs |
+| Seed equality (one-time) | The §5.3.2 `git archive` export and listing are produced (`seed-baseline.tar`, `seed-baseline.list`). The ignored `frozen_inventory_equals_baseline_seed` passes against the export with both diff lists empty (`target/CUTOVER-FIX/run3/frozen-seed.log`), and passes identically with the untracked probe fragment present (`frozen-seed-probe.log`). Each log is complete and records its exit status. Routine `-E 'test(frozen_seed_check_)'` tests pass, including the one-omitted-`cli:`-ID rejection. The `audit-check` zero-missing/zero-duplicate result is reported separately |
+| Lint | `mise exec -- cargo fmt --check`; `mise exec -- cargo clippy -p noko-audit -p noko-parity --all-targets --locked -- -D warnings` |
+| Size | Every touched `.rs` stays under 1,000 lines |
 
 ---
 
@@ -624,7 +708,7 @@ Wired via `formal/NokoSpec/Audit.lean` and `formal/NokoSpec.lean`. Compiles clea
 | Plan File (`impl-plans/active/`) | Scope | Lean 4 Spec Reference |
 |---|---|---|
 | `p9-lean-oracle-differential-tests.md` | `formal/Oracle/Main.lean`, `formal/Audit.lean` (promoting `GATE-0`'s Check A `Lean.collectAxioms` + Check B `Lean.Compiler.getImplementedBy?`/`Lean.isExtern`/`Lean.ConstantInfo.isUnsafe` meta-check & source scan to cover `NokoSpec.*` + `Oracle.*` with the `@[implemented_by]` negative regression fixture + Check C `sorry`/`admit` tactic gate), `crates/tooling/noko-formal-harness` (`proptest` + `storediff` + staleness manifest), `testdata/formal/*.jsonl`, optional Aeneas pure-kernel bridge (`mise run formal:aeneas`), `p9-conformance-riela-interop` golden interop fixtures | All `NokoSpec.*` modules (52 total) |
-| `p10-cutover-verification.md` | `crates/tooling/noko-audit`, `testdata/audit/{trees.json,traceability.toml,defects.toml,gaps.toml,drift}.toml`, surface/D12/D16/D20/kaiba/size/unsafe gates, conformance examples, `px-docs` per-binary command docs & live CLI-parse gate, container images, Homebrew 24-unit release check, live verification (`V1`-`V10`), final sign-off | `Audit.TraceabilityCompleteness` |
+| `p10-cutover-verification.md` | `crates/tooling/noko-audit`, `testdata/audit/{frozen-inventory.toml (was trees.json, §5.3),traceability.toml,defects.toml,gaps.toml,drift}.toml`, surface/D12/D16/D20/kaiba/size/unsafe gates, conformance examples, `px-docs` per-binary command docs & live CLI-parse gate, container images, Homebrew 24-unit release check, live verification (`V1`-`V10`), final sign-off | `Audit.TraceabilityCompleteness` |
 
 ---
 

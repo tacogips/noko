@@ -1,0 +1,107 @@
+# ANU-B: Frozen Inventory Seed and noko-audit Integration Tests
+
+**Plan ID**: ANU-B
+**Status**: Ready
+**Wave**: 2 (depends on: ANU-A)
+**Design Reference**: design-docs/specs/design-verification-cutover.md, sections 5.3.2 (seed equality check) and 5.3.3 (re-fixture table)
+**Shared Contract**: impl-plans/active/audit-no-upstream-shared-contract.md (binding)
+
+## Intent and context
+
+Create `testdata/audit/frozen-inventory.toml` from the fixed `ea2b038` baseline, prove it with the seed equality check, and re-fixture the noko-audit integration tests onto the ANU-A API. No surviving negative case may be weakened. The currently failing tests come from `target/CUTOVER-FIX/run2/upstream-failures.txt`: ledger_io (3), audit_success (2) and ledger_negative (15).
+
+## Non-goals
+
+- Do not edit `crates/tooling/noko-audit/src/**` (ANU-A), `noko-parity` (ANU-C), the ledgers, `matrix.toml`, `lean_vectors.rs`, `theorem_correspondence*`, `matrix.rs` (tests) or `live_ledger.rs`.
+- Do not commit any generator script. Helpers stay under `target/CUTOVER-FIX/run3/`.
+
+## Task 1: seed export and frozen file
+
+1. Export the baseline exactly as in design section 5.3.2. Log to `target/CUTOVER-FIX/run3/ANU-B-export.log`:
+   `mkdir -p target/CUTOVER-FIX/run3/seed-baseline && git archive --format=tar --output=target/CUTOVER-FIX/run3/seed-baseline.tar ea2b03859149a0cd46abc4326803418ca1968ba8 testdata/audit/traceability.toml testdata/audit/traceability testdata/parity/inventory/plugins.toml design-docs/specs/command.md && tar -xf target/CUTOVER-FIX/run3/seed-baseline.tar -C target/CUTOVER-FIX/run3/seed-baseline && tar -tf target/CUTOVER-FIX/run3/seed-baseline.tar > target/CUTOVER-FIX/run3/seed-baseline.list`
+2. Draft the candidate with an uncommitted helper, `python3 -I target/CUTOVER-FIX/run3/draft_frozen.py`, using `tomllib`.
+   - Draft `ids` = every `[[row]].id` of the fragments listed in `<B>/testdata/audit/traceability.toml` `include`, sorted and unique.
+   - `addons` = every `[[row]].id` starting with `addon:` in `<B>/testdata/parity/inventory/plugins.toml`, with the prefix stripped, sorted and unique.
+   - `surface_cli` = the `cli:` subset of those included row IDs, sorted and unique. It is final as drafted and is never reduced by live IDs (design DD-11).
+   - Write the header fields from the shared contract, one array entry per line, as TOML basic strings (escape `"` and `\`).
+3. Run the seed-time test (Task 2). Its first failure prints `unexpected_in_frozen` for `ids`, which equals the live noko IDs present in the draft. Remove exactly those IDs from `ids`, then rerun until it passes with all diffs empty. Do not remove anything else, and never edit `surface_cli` to make a test pass.
+4. Expected under design DD-11:
+   - The removed live IDs include the twelve `cli:workflow definition <action>` IDs.
+   - `surface_cli` still contains those twelve IDs.
+   - `extract_required_ids(repo_root, &frozen)` reports zero unmapped IDs.
+   Record all three facts and the `surface_cli` count in the Progress Log. If `extract_required_ids` still reports `unmapped upstream CLI commands`, stop. Log the IDs as a blocker under "Amendment requests" and do not add exclusions.
+
+## Task 2: tests in `crates/tooling/noko-audit/tests/audit_success.rs`
+
+Replace `pinned_trees()` with a helper that loads the frozen inventory from `testdata/audit` through `load_frozen_inventory`.
+
+- Keep `pinned_inventory_contains_voice_and_host_capabilities_without_duplicates`; renaming it to `frozen_inventory_contains_...` is allowed. It asserts that `extract_required_ids(root, &frozen)` contains `cli:voice listen`, `cli:voice devices`, `hostweb:loopback-listener`, `hostweb:browser-csrf-profile-auth`, `hostweb:machine-apikey-graphql`, `hostweb:config-graphql-chain`, `hostweb:api-v1-routes` and `hostweb:webview-asset-handler`, with no duplicates.
+- Keep `audit_detects_removed_voice_and_host_rows_in_synthetic_ledger` with the same assertions on the new API.
+- Add a test-only helper `seed_diff(expected: &BTreeSet<String>, candidate: &BTreeSet<String>) -> (Vec<String> /*missing_from_frozen*/, Vec<String> /*unexpected_in_frozen*/)`. Both outputs are sorted.
+- Add `#[ignore] frozen_inventory_equals_baseline_seed`:
+  - Read `<B>` from `NOKO_AUDIT_SEED_BASELINE`. Panic if it is unset or any of the four inputs is missing.
+  - Assert that the `include` set equals the set of `*.toml` files under `<B>/testdata/audit/traceability`.
+  - `expected` = included row IDs minus `noko_audit::live_noko_ids(<B>)`. `live_noko_ids` reads only `<B>/design-docs/specs/command.md`.
+  - `addons_expected` comes from the export's `plugins.toml`.
+  - Load the candidate from the repository's `testdata/audit/frozen-inventory.toml`.
+  - `surface_cli_expected` = the `cli:` subset of the included row IDs in `<B>`, computed without reading the candidate.
+  - Print both diff lists for `ids`, `addons` and `surface_cli`. Assert all six are empty.
+  - Also assert `noko_audit::extract_required_ids(repo_root, &candidate)` is Ok, which means zero unmapped `surface_cli` IDs (DD-11).
+- Add `required_workflow_definition_action_missing_from_docs` (routine, not ignored; DD-11):
+  - Copy the repo's `design-docs/specs/command.md` into a temp noko root at the same relative path.
+  - Load the committed frozen inventory and assert `extract_required_ids(temp_root, &frozen)` is Ok.
+  - Remove only `update-prompt` from the `workflow definition` `Actions:` span (rewrite `\|update-prompt` to an empty string in that one line; the span stays valid). Do not touch the ledgers.
+  - Assert Err, with the message containing `cli:workflow definition update-prompt` and no other `workflow definition` action.
+  - Log: `target/CUTOVER-FIX/run3/ANU-B-workflow-surface.log`.
+- Add the routine tests (not ignored), using controlled in-memory sets only:
+  - `frozen_seed_check_accepts_intact_seed`: equal sets -> both diffs empty.
+  - `frozen_seed_check_rejects_one_omitted_cli_id`: expected = {`cli:a`, `cli:b`, `unit:x`}, live = {`unit:x`}, candidate = expected minus live minus {`cli:b`} -> missing == [`cli:b`] and unexpected empty.
+  - `frozen_seed_check_rejects_extra_id`: candidate has an extra `cli:z` -> unexpected == [`cli:z`] and missing empty.
+
+## Task 3: re-fixture support, ledger_negative and ledger_io
+
+- `tests/support/mod.rs` `Fixture`:
+  - Drop the `trees` and `path` fields. Add `root: PathBuf` (repo root).
+  - Include `frozen-inventory.toml` in `files()`, so it is copied to the temp dir and covered by the existing hash guard in `Drop`.
+  - `report()` and `cli_report()` call `load_frozen_inventory(self.dir.path())` and the new `audit_with_evidence(&self.root, ...)`.
+  - `cli_report` runs the binary with the contract `check` flags and no `--trees`/`--search-path`. Its current dir must stay the repo root, so `.` is the noko root.
+- `tests/ledger_negative.rs`: keep every case and its assertion.
+  - `missing_source_tree_is_error` -> rename to `missing_frozen_inventory_is_error`: delete the temp copy of `frozen-inventory.toml`, then expect Err from `load_frozen_inventory`/report (and a non-zero exit from the CLI path, if the old test checked it).
+  - `malformed_inventory_is_error`: write malformed variants of the temp frozen file -> each Err: a TOML syntax error, a duplicate ID, unsorted IDs, `decision = "OTHER"`, a missing `surface_cli` key.
+  - All other cases (`baseline_matches_committed_registers`, `missing_voice_devices`, `missing_machine_apikey`, `duplicate_row_across_fragments`, `missing_p2`, `missing_wave2_defect_still_required`, `duplicate_defect`, `invalid_waiver`, `added_open_blocker`, `pending_drift`, `missing_and_failed_gate_logs`, `nonexistent_ported_target`) keep their mutation and expected failure unchanged.
+- `tests/ledger_io.rs`:
+  - Replace `pins()` and `path()` with a synthetic frozen inventory written into the test's temp ledger dir. Its `ids` must cover the synthetic rows the tests expect to be required. Its `surface_cli` must hold only IDs documented in the repo's command.md (for example `["cli:voice devices"]`).
+  - The noko root is the repository root, needed for command.md and the design docs.
+  - `cli_exit_codes_and_gate_logs` uses the new flags. Add an assertion that `check --trees x` exits with the usage error code.
+
+## Pitfalls
+
+- The seed test must never read the working-tree ledgers. Only `<B>` is read for expected; the candidate comes from `testdata/audit`.
+- Do not "fix" a failing negative test by loosening its assertion. If one cannot be expressed without upstream source, log it as an amendment request.
+- `NOKO_AUDIT_SEED_BASELINE` is read only in test code.
+
+## Verification (logs in target/CUTOVER-FIX/run3/, each ends with EXIT_STATUS)
+
+1. Seed (ANU-B-frozen-seed.log, copied to `frozen-seed.log`): `NOKO_AUDIT_SEED_BASELINE="$(cd target/CUTOVER-FIX/run3/seed-baseline && pwd -P)" <prefix> cargo nextest run --profile low-mem -p noko-audit --test audit_success --run-ignored only -E 'test(frozen_inventory_equals_baseline_seed)'` -> pass, with printed diffs empty.
+2. Probe (frozen-seed-probe.log): create an untracked `testdata/audit/traceability/zz-seed-probe.toml` with `schema = 1` and one valid excluded `[[row]]` whose id is `cli:zz-seed-probe`. Rerun command 1 -> identical pass. Then `rm testdata/audit/traceability/zz-seed-probe.toml` and confirm `test ! -e testdata/audit/traceability/zz-seed-probe.toml`. Also confirm `git status --porcelain testdata/audit` lists only `trees.json` (deleted by ANU-A) and `frozen-inventory.toml` (new).
+2b. Surface regression (ANU-B-workflow-surface.log): `<prefix> cargo nextest run --profile low-mem -p noko-audit --test audit_success -E 'test(required_workflow_definition_action_missing_from_docs)'` -> pass. This proves the intact docs are Ok and that removing `update-prompt` gives an error naming `cli:workflow definition update-prompt`.
+3. `<prefix> cargo nextest run --profile low-mem -p noko-audit --test audit_success --test ledger_io --test ledger_negative` -> all pass (ANU-B-tests.log).
+4. `<prefix> cargo nextest run --profile low-mem -p noko-audit` -> all pass (ANU-B-crate.log). The crate-wide run is justified because the public API changed.
+5. `<prefix> cargo clippy --locked -p noko-audit --all-targets -- -D warnings` -> exit 0 (ANU-B-clippy.log).
+6. `mise exec -- rustfmt --check --edition 2024` on each owned test file -> exit 0.
+7. `git grep -n -E 'tacogips/vemna|\.\./vemna|VEMNA_ROOT|tmp/upstream|trees\.json' -- crates/tooling/noko-audit` -> no output.
+
+## Done criteria
+
+- [ ] `testdata/audit/frozen-inventory.toml` is committed-ready, passes the loader, and the seed test passes (logs 1 and 2).
+- [ ] All 20 previously failing noko-audit integration tests are deleted only where the design says so (none here), renamed per design, or green.
+- [ ] Verification steps 3-7 pass.
+- [ ] Progress Log updated with hashes, the removed live-ID count, and the final `ids`/`addons` counts.
+
+## Progress Log
+
+(worker appends entries)
+
+## Amendment requests
+
+(none)
