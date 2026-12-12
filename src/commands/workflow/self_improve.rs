@@ -162,13 +162,13 @@ impl Invocation for SelfImprove {
                 }
             };
 
-            let home = ctx.app_root.join("workflows");
+            let scratch = ctx.app_root.join("tmp/self-improve");
             let registry = MutableRegistry::with_history_home(
-                home.join("temporary-workflows"),
+                scratch.join("temporary-workflows"),
                 ctx.app_root.join("tmp"),
                 ctx.app_root.clone(),
             );
-            let catalog = Arc::new(Catalog::new(ctx.cwd.clone(), home, registry.clone()));
+            let catalog = Arc::new(Catalog::new(ctx.cwd.clone(), scratch, registry.clone()));
             let service = Arc::new(RegistryService::with_shared_catalog(
                 registry.clone(),
                 catalog.clone(),
@@ -178,7 +178,7 @@ impl Invocation for SelfImprove {
             let principal = crate::composition::session_store::local_session_owner();
             let resources = Arc::new(ApplyHostResources {
                 owner: principal.id().to_owned(),
-                origin: snapshot.record.id.clone(),
+                origin: format!("db:{}", snapshot.record.id),
                 workflow,
                 registry,
                 service,

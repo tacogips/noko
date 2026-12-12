@@ -111,7 +111,10 @@ fn workflow_definition_edit_resolves_catalog_parent() {
         output
     };
     for (name, json) in [
-        ("base", r#"{"id":"base","nodes":[]}"#),
+        (
+            "base",
+            r#"{"id":"base","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
+        ),
         ("child", r#"{"id":"child","extends":"base"}"#),
     ] {
         let source = root.join(name);
