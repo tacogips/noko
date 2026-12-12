@@ -58,7 +58,10 @@
   - `crates/app/noko-app-core/src/editor.rs`
   - `crates/app/noko-app-core/tests/paths.rs`
   - `crates/app/noko-app-core/tests/vendor_profiles.rs`
+  - `target/d39-build/d39-03a-sandbox-retention-appcore`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-03a-sandbox-retention-appcore`
 
 ## 1. Intent & Repository Context
 
@@ -109,10 +112,10 @@ Patterns to imitate: `crates/services/noko-sandbox/src/registry.rs:ContainerRegi
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-app-core -E 'test(container) | test(registry) | test(binding) | test(broker) | test(preflight) | test(native) | test(paths) | test(editor) | test(editable_copy)'` — exit `0`.
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-server -E 'test(media) | test(launcher) | test(container_test) | test(grant_validation) | test(native_keys) | test(apple_admission)'` — exit `0`.
-- `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-server -p noko-app-core --all-targets -- -D warnings` — exit `0`.
-- `mise exec -- cargo fmt -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-server -p noko-app-core -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-03a-sandbox-retention-appcore" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-03a-sandbox-retention-appcore/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-app-core -E 'test(container) | test(registry) | test(binding) | test(broker) | test(preflight) | test(native) | test(paths) | test(editor) | test(editable_copy)'` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-03a-sandbox-retention-appcore" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-03a-sandbox-retention-appcore/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-server -E 'test(media) | test(launcher) | test(container_test) | test(grant_validation) | test(native_keys) | test(apple_admission)'` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-03a-sandbox-retention-appcore" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-03a-sandbox-retention-appcore/build" mise exec -- cargo clippy -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-server -p noko-app-core --all-targets -- -D warnings` — exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-server -p noko-app-core -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
@@ -125,6 +128,11 @@ Patterns to imitate: `crates/services/noko-sandbox/src/registry.rs:ContainerRegi
 
 - **Blocker addressed**: `bind_native_node`, `NativeInputs`/`ServerNativeHost`, and `EditableCopies` callers in `noko-app-core`, `noko-adapter`, `noko-graphql`, and `noko-server` lay outside `d39-03a`'s original `writePaths`.
 - **Decision**: Authorized all exact affected caller and test paths in `d39-03a-sandbox-retention-appcore`'s `writePaths`: `crates/app/noko-app-core/tests/{paths.rs,vendor_profiles.rs}`, `crates/services/noko-adapter/src/native/broker/preflight_tests.rs`, `crates/services/noko-graphql/{src/execution/native_dispatch.rs,tests/native_execution.rs}`, and `crates/services/noko-server/{src/builtin_execution.rs,src/builtin_execution/native_host.rs,src/builtin_execution/native_host/apple_tests.rs,src/builtin_execution/media/grant_validation_tests.rs,tests/native_keys.rs,tests/catalog_claimed_launch.rs,tests/phase6_domains_http/inline_builtin/cancellation_test.rs,tests/phase6_domains_http/inline_builtin/container_test.rs,tests/phase6_domains_http/inline_builtin/catalog_handover_test.rs,tests/phase6_domains_http/inline_builtin/work_lifecycle_test.rs}` (disjoint from all other plans). Pinned `NativeInputs.default_container`, `NativeServerConfig.default_container`, `ServerNativeHost::from_*`, and non-filesystem `EditableCopies` signatures, and added `-p noko-graphql` to verification commands.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Blocker addressed**: `artifactRoots` was empty while Cargo verification writes generated outputs under `target/` and `~/.cargo/config.toml`'s configured `build-dir`, and `sccache` stalled in sandboxed sibling runs.
+- **Decision**: Authorized disjoint `target/d39-build/d39-03a-sandbox-retention-appcore` in both `writePaths` and `artifactRoots`. Updated §6 verification commands to pin `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR="$PWD/target/d39-build/d39-03a-sandbox-retention-appcore"`, and `CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-03a-sandbox-retention-appcore/build"` so 100% of Cargo outputs land strictly inside this plan's authorized artifact root without touching shared `target/` or invoking `sccache`.
 
 ## Progress Log
 

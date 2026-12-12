@@ -47,6 +47,7 @@ Author the sorry-free, warning-free Lean 4 formal specifications, proofs, and Or
 
 - Do NOT use `sorry`, `admit`, custom axioms, `unsafe`, `implemented_by`, or `extern` anywhere under `formal/` (enforced by `Audit.lean` and `scripts/scan-sources.py`).
 - Do NOT modify `crates/tooling/noko-formal-harness/` or `testdata/formal/` in this plan (harness adapters & vector snapshots are regenerated in `d39-06-formal-harness-vectors` once both Wave 1 Lean and Wave 1 Rust crates complete).
+- Do NOT run `mise run formal:verify` in this Wave 1 plan: `formal/scripts/verify.sh` invokes Cargo (`noko-formal-harness`) and checks `testdata/formal/` manifest/registry snapshots owned by Wave 2 `d39-06-formal-harness-vectors`. This plan runs ONLY the Lean-only verification commands in §6, which write build outputs exclusively into `formal/.lake` with zero Cargo or `sccache` invocations.
 - Do NOT alter `formal/Audit.lean` or weaken `formal/scripts/verify.sh` / `coverage.sh`.
 
 ## 3. Target Files, Exact Symbols & Signatures
@@ -103,7 +104,9 @@ Patterns to imitate: `formal/NokoSpec/Foundation/CliArgs.lean`, `formal/NokoSpec
 
 ## 6. Verification Commands
 
-- `mise exec -- bash -c 'cd formal && lake build NokoSpec Oracle Oracle.Coverage noko-oracle'` — exit `0`, zero warnings.
+(Lean-only verification — do NOT run `mise run formal:verify` here; full aggregate `mise run formal:verify` runs in Wave 2 `d39-06-formal-harness-vectors` once Rust crates and `testdata/formal/` vectors are updated.)
+
+- `mise exec -- bash -c 'cd formal && lake build NokoSpec Oracle Oracle.Coverage noko-oracle'` — exit `0`, zero warnings (writes build outputs exclusively inside authorized `formal/.lake`).
 - `mise exec -- bash -c 'cd formal && python3 scripts/scan-sources.py && python3 scripts/test-scan-sources.py && bash scripts/coverage.sh all && bash scripts/audit-fixture.sh && lake env lean Audit.lean'` — exit `0`, zero missing coverage, zero audit violations.
 
 ## 7. Completion Criteria
@@ -116,6 +119,11 @@ Patterns to imitate: `formal/NokoSpec/Foundation/CliArgs.lean`, `formal/NokoSpec
 
 - **Blocker addressed**: `lake build` writes generated Lean build outputs to `formal/.lake`, which was absent from `writePaths` and `artifactRoots`.
 - **Decision**: Authorized `formal/.lake` in both `writePaths` and `artifactRoots` for `d39-05-lean-formal-specs` (tracked as a bounded digest/count artifact manifest, never full-content source snapshots; disjoint from all sibling Wave 1 plans). Also explicitly pinned `web_auth_root = <home>/.noko/web-auth` in `ConfigPaths.lean` to match `design-config-db-workflows.md` (§2.1, §2.3, §2.4) and amended `d39-01-config-paths-core`.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Blocker addressed**: Worker interpreted `reviewContext.constraints` as requiring Wave 1 `d39-05-lean-formal-specs` to run `mise run formal:verify`, which invokes Cargo (`noko-formal-harness`) and writes outside `formal/.lake` (and would fail on Wave 2 `testdata/formal/` manifest/registry checks).
+- **Decision**: Clarified explicitly in §2, §6, and `reviewContext.constraints` that `d39-05-lean-formal-specs` verifies ONLY with its two Lean-only commands (`lake build ...` and `scan-sources.py`/`test-scan-sources.py`/`coverage.sh all`/`audit-fixture.sh`/`lake env lean Audit.lean`), producing generated outputs exclusively inside `formal/.lake` with zero Cargo or `sccache` invocations. Full aggregate `mise run formal:verify` (with authorized `formal/.lake`, `target/d39-build/d39-06-formal-harness-vectors`, and `NOKO_SCCACHE=0`) is owned by Wave 2 `d39-06-formal-harness-vectors`.
 
 ## Progress Log
 

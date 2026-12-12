@@ -27,7 +27,10 @@
   - `src/commands/workflow/consolidate.rs`
   - `src/commands/workflow/copy.rs`
   - `src/commands/workflow/manifest.rs`
+  - `target/d39-build/d39-08-cli-workflow-commands`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-08-cli-workflow-commands`
 
 ## 1. Intent & Repository Context
 
@@ -90,9 +93,9 @@ Patterns to imitate: `src/commands/workflow/register.rs`, `src/commands/workflow
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::workflow)'` — exit `0`.
-- `CARGO_TERM_QUIET=true mise exec -- cargo check -p noko --bins` — exit `0`.
-- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-08-cli-workflow-commands" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-08-cli-workflow-commands/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::workflow)'` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-08-cli-workflow-commands" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-08-cli-workflow-commands/build" mise exec -- cargo check -p noko --bins` — exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
@@ -100,6 +103,10 @@ Patterns to imitate: `src/commands/workflow/register.rs`, `src/commands/workflow
 - [ ] All `src/commands/workflow/*` subcommands operate strictly against SQLite via `LocalSessionStore::open_configured(ctx)` with zero filesystem workflow scanning.
 - [ ] `--workflow-definition-dir`, `--session-store`, `--mutable`, and `--exclude-mutable` rejected with exit `2`.
 - [ ] Every touched `.rs` file `< 1000` lines; `cargo check -p noko --bins` and scoped tests pass.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Decision**: Preventively authorized disjoint `target/d39-build/d39-08-cli-workflow-commands` in both `writePaths` and `artifactRoots`, and updated §6 verification commands to set `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` inside that artifact root.
 
 ## Progress Log
 

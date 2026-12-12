@@ -29,7 +29,10 @@
   - `tests/cli_workflow_paths.rs`
   - `tests/cli_workflow_paths/definition.rs`
   - `tests/cli_workflow_paths/self_improve.rs`
+  - `target/d39-build/d39-13a-tests-workflow-package-run`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-13a-tests-workflow-package-run`
 
 ## 1. Intent & Repository Context
 
@@ -63,14 +66,18 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_bundle_container_command --test cli_canonical_plugin --test cli_canonical_symlink --test cli_exec --test cli_exec_overrides --test cli_installed_parent_commands --test cli_nested_cycle --test cli_package_derived --test cli_package_typed_paths --test cli_run_admission_diagnostics --test cli_run_fanout_change_tracking --test cli_run_instance --test cli_run_overrides --test cli_run_remote --test cli_work_package --test cli_work_package_callees --test cli_workflow_derived --test cli_workflow_paths` — all pass, exit `0`.
-- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-13a-tests-workflow-package-run" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-13a-tests-workflow-package-run/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_bundle_container_command --test cli_canonical_plugin --test cli_canonical_symlink --test cli_exec --test cli_exec_overrides --test cli_installed_parent_commands --test cli_nested_cycle --test cli_package_derived --test cli_package_typed_paths --test cli_run_admission_diagnostics --test cli_run_fanout_change_tracking --test cli_run_instance --test cli_run_overrides --test cli_run_remote --test cli_work_package --test cli_work_package_callees --test cli_workflow_derived --test cli_workflow_paths` — all pass, exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
 - [ ] All 20 files migrated to `IsolatedNokoEnv` + DB workflow registration/import.
 - [ ] All 18 integration test targets pass under scoped nextest.
 - [ ] Every touched `.rs` file `< 1000` lines (specifically `tests/cli_workflow_paths.rs < 1000`).
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Decision**: Preventively authorized disjoint `target/d39-build/d39-13a-tests-workflow-package-run` in both `writePaths` and `artifactRoots`, and updated §6 verification commands to set `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` inside that artifact root.
 
 ## Progress Log
 

@@ -24,7 +24,10 @@
   - `tests/run_git_grant.rs`
   - `tests/run_grants.rs`
   - `tests/run_greeting_container.rs`
+  - `target/d39-build/d39-13c-tests-plugin-sandbox-auth-voice`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-13c-tests-plugin-sandbox-auth-voice`
 
 ## 1. Intent & Repository Context
 
@@ -57,14 +60,18 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test chat_end_to_end --test cli_auth --test cli_list_envelopes --test cli_plugin --test cli_plugin_acquire --test cli_sandbox_container --test cli_success_voice --test cli_voice --test examples_conformance --test run_apple_container --test run_direct --test run_git_grant --test run_grants --test run_greeting_container` — all pass, exit `0`.
-- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-13c-tests-plugin-sandbox-auth-voice" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-13c-tests-plugin-sandbox-auth-voice/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test chat_end_to_end --test cli_auth --test cli_list_envelopes --test cli_plugin --test cli_plugin_acquire --test cli_sandbox_container --test cli_success_voice --test cli_voice --test examples_conformance --test run_apple_container --test run_direct --test run_git_grant --test run_grants --test run_greeting_container` — all pass, exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
 - [ ] All 15 files migrated to `IsolatedNokoEnv` and D39 `config.toml` / DB workflow registration.
 - [ ] All 14 integration test targets pass under scoped nextest.
 - [ ] Every touched `.rs` file `< 1000` lines.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Decision**: Preventively authorized disjoint `target/d39-build/d39-13c-tests-plugin-sandbox-auth-voice` in both `writePaths` and `artifactRoots`, and updated §6 verification commands to set `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` inside that artifact root.
 
 ## Progress Log
 

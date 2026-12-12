@@ -43,7 +43,10 @@
   - `crates/tooling/noko-archtest/src/scan.rs`
   - `tests/common/mod.rs`
   - `tests/common/config_db.rs`
+  - `target/d39-build/d39-12-cutover-archtest-and-test-helper`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-12-cutover-archtest-and-test-helper`
 
 ## 1. Intent & Repository Context
 
@@ -90,11 +93,11 @@ Patterns to imitate: `crates/tooling/noko-archtest/src/scan.rs`, `tests/work_tas
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib` — exit `0`.
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-archtest` — exit `0`.
-- `mise run archtest` — exit `0`, zero violations.
-- `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko --lib --bins -p noko-archtest --all-targets -- -D warnings` — exit `0`.
-- `mise exec -- cargo fmt -p noko -p noko-archtest -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-archtest` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper/build" mise run archtest` — exit `0`, zero violations.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper/build" mise exec -- cargo clippy -p noko --lib --bins -p noko-archtest --all-targets -- -D warnings` — exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -p noko-archtest -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
@@ -102,6 +105,10 @@ Patterns to imitate: `crates/tooling/noko-archtest/src/scan.rs`, `tests/work_tas
 - [ ] `RemovedPathEnvVars` and `RemovedCliPathFlags` implemented in `noko-archtest` and `mise run archtest` exits `0`.
 - [ ] `tests/common/config_db.rs` implemented and compiles cleanly.
 - [ ] Every touched `.rs` file `< 1000` lines; clippy and fmt pass.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Decision**: Preventively authorized disjoint `target/d39-build/d39-12-cutover-archtest-and-test-helper` in both `writePaths` and `artifactRoots`, and updated §6 verification commands (including `mise run archtest`) to set `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` inside that artifact root.
 
 ## Progress Log
 

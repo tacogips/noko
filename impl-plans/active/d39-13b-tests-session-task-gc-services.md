@@ -30,7 +30,10 @@
   - `tests/cli_routine.rs`
   - `tests/cli_serve.rs`
   - `tests/cli_serve_monitor.rs`
+  - `target/d39-build/d39-13b-tests-session-task-gc-services`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-13b-tests-session-task-gc-services`
 
 ## 1. Intent & Repository Context
 
@@ -60,14 +63,18 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_work_task --test cli_work_task_cross_workflow --test cli_work_task_remote --test cli_task_takeover --test cli_success_task --test cli_session_loop --test cli_session_prune --test cli_session_reconcile --test cli_session_terminal --test cli_success_loop --test cli_success_coverage --test cli_gc_envelope --test cli_gc_ownership --test cli_gc_retention --test cli_events --test cli_events_parity --test cli_graphql --test cli_routine --test cli_serve --test cli_serve_monitor` — all pass, exit `0`.
-- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-13b-tests-session-task-gc-services" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-13b-tests-session-task-gc-services/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_work_task --test cli_work_task_cross_workflow --test cli_work_task_remote --test cli_task_takeover --test cli_success_task --test cli_session_loop --test cli_session_prune --test cli_session_reconcile --test cli_session_terminal --test cli_success_loop --test cli_success_coverage --test cli_gc_envelope --test cli_gc_ownership --test cli_gc_retention --test cli_events --test cli_events_parity --test cli_graphql --test cli_routine --test cli_serve --test cli_serve_monitor` — all pass, exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
 - [ ] `tests/work_task_support/mod.rs` and all 20 integration test files migrated to `IsolatedNokoEnv`.
 - [ ] All 20 integration test targets pass under scoped nextest.
 - [ ] Every touched `.rs` file `< 1000` lines.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Decision**: Preventively authorized disjoint `target/d39-build/d39-13b-tests-session-task-gc-services` in both `writePaths` and `artifactRoots`, and updated §6 verification commands to set `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` inside that artifact root.
 
 ## Progress Log
 

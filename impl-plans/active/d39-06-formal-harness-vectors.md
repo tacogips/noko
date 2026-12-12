@@ -37,9 +37,11 @@
   - `testdata/formal/Services.ContainerSelection.manifest.json`
   - `testdata/formal/registry.json`
   - `formal/.lake`
+  - `target/d39-build/d39-06-formal-harness-vectors`
 - **Shared Paths**: `[]`
 - **Artifact Roots**:
   - `formal/.lake`
+  - `target/d39-build/d39-06-formal-harness-vectors`
 
 ## 1. Intent & Repository Context
 
@@ -89,10 +91,10 @@ Patterns to imitate: `crates/tooling/noko-formal-harness/src/adapters/foundation
 
 ## 6. Verification Commands
 
-- `mise run formal:verify` — exit `0`, zero warnings, zero `sorry`/`admit`, `coverage_missing_modules=none audit_violations=none manifest_stale=false registry_drift=false`.
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 NOKO_FORMAL_ORACLE=1 NOKO_FORMAL_CASES=256 mise exec -- cargo nextest run -p noko-formal-harness -E 'test(config_paths) | test(workflow_registry_db) | test(session_store) | test(container_selection) | test(media_tool_container) | test(session_migration) | test(interop_session) | test(live_registry_matches_snapshot)'` — exit `0`.
-- `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-formal-harness --all-targets -- -D warnings` — exit `0`.
-- `mise exec -- cargo fmt -p noko-formal-harness -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-06-formal-harness-vectors" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-06-formal-harness-vectors/build" mise run formal:verify` — exit `0`, zero warnings, zero `sorry`/`admit`, `coverage_missing_modules=none audit_violations=none manifest_stale=false registry_drift=false`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-06-formal-harness-vectors" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-06-formal-harness-vectors/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 NOKO_FORMAL_ORACLE=1 NOKO_FORMAL_CASES=256 mise exec -- cargo nextest run -p noko-formal-harness -E 'test(config_paths) | test(workflow_registry_db) | test(session_store) | test(container_selection) | test(media_tool_container) | test(session_migration) | test(interop_session) | test(live_registry_matches_snapshot)'` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-06-formal-harness-vectors" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-06-formal-harness-vectors/build" mise exec -- cargo clippy -p noko-formal-harness --all-targets -- -D warnings` — exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-formal-harness -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
@@ -104,6 +106,10 @@ Patterns to imitate: `crates/tooling/noko-formal-harness/src/adapters/foundation
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 1)
 
 - **Decision**: Authorized `formal/.lake` in `writePaths` and `artifactRoots` for Wave 2 `d39-06-formal-harness-vectors` (sequentially ordered after Wave 1 `d39-05-lean-formal-specs` via `dependsOn`) so `mise run formal:verify` (which invokes `lake build`) is authorized to update generated Lake build outputs without blocking.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Decision**: Preventively authorized disjoint `target/d39-build/d39-06-formal-harness-vectors` in both `writePaths` and `artifactRoots` alongside `formal/.lake`, and updated §6 verification commands (including `mise run formal:verify`) to set `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR="$PWD/target/d39-build/d39-06-formal-harness-vectors"`, and `CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-06-formal-harness-vectors/build"` so all Cargo outputs and Lean outputs stay strictly inside this plan's authorized artifact roots with zero `sccache` stalls.
 
 ## Progress Log
 

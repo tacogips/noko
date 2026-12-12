@@ -11,7 +11,10 @@
 - **Write Paths**:
   - `tests/cli_d39_config_and_flags.rs`
   - `tests/cli_d39_db_workflows_and_packages.rs`
+  - `target/d39-build/d39-14-d39-e2e-regression-suite`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-14-d39-e2e-regression-suite`
 
 ## 1. Intent & Repository Context
 
@@ -53,15 +56,19 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_d39_config_and_flags --test cli_d39_db_workflows_and_packages` — all tests pass, exit `0`.
-- `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko --test cli_d39_config_and_flags --test cli_d39_db_workflows_and_packages -- -D warnings` — exit `0`.
-- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-14-d39-e2e-regression-suite" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-14-d39-e2e-regression-suite/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_d39_config_and_flags --test cli_d39_db_workflows_and_packages` — all tests pass, exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-14-d39-e2e-regression-suite" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-14-d39-e2e-regression-suite/build" mise exec -- cargo clippy -p noko --test cli_d39_config_and_flags --test cli_d39_db_workflows_and_packages -- -D warnings` — exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
 - [ ] Both D39 E2E regression test files implemented with all 14 named test cases.
 - [ ] All tests pass under scoped nextest, clippy `-D warnings`, and `cargo fmt --check`.
 - [ ] Each file `< 1000` lines.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Decision**: Preventively authorized disjoint `target/d39-build/d39-14-d39-e2e-regression-suite` in both `writePaths` and `artifactRoots`, and updated §6 verification commands to set `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` inside that artifact root.
 
 ## Progress Log
 

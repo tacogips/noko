@@ -69,7 +69,10 @@
   - `src/cli/superseded.rs`
   - `src/commands/mod.rs`
   - `src/commands/config.rs`
+  - `target/d39-build/d39-07-composition-config-cli-router`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-07-composition-config-cli-router`
 
 ## 1. Intent & Repository Context
 
@@ -109,7 +112,9 @@ Patterns to imitate: `src/composition/env.rs:capture`, `src/composition/session_
 5. `src/composition/package_sync.rs` (new file):
    - Implement `SqlitePackageDbSyncHook` implementing `noko_pkg::PackageDbSyncHook`:
      - `prepare_intent`: resolves same-store dependencies by reusing the ALREADY-HELD `StoreGuard::exclusive` (NEVER acquiring `StoreGuard::shared` on the same store!), cross-store dependencies via non-blocking `StoreGuard::try_shared` (failing closed on `WouldBlock` or pending journal), materializes & validates all package workflows via `DefaultValidator::validate_with_payloads`, executes operation-specific ownership check + `preflight_claim_and_stage_batch` in one short `BEGIN IMMEDIATE` SQLite tx, and returns `DbSyncIntent { sync_tx_id, target_db_authority_id, target_db_path, intent_digest, store_scope, canonical_store_root, after_lock_digest }`.
-     - `on_roll_forward` & `on_roll_back`: run `verify_recovery_authority_non_mutating` (Stage 1 pre-open canonical path match -> Stage 2 `open_db_file_strict_read_only` gen-15 + `authority_id` check -> Stage 3 `open_existing_gen15_db_file` + in-tx `authority_id` recheck) BEFORE any write or journal retirement!
+     - `verify_recovery_authority`: runs non-mutating Stage 1+2 `verify_recovery_authority_non_mutating(&cfg_db, &binding)` (canonical path match + `open_db_file_strict_read_only` gen-15 & `authority_id` check; zero writes, zero dir/file creation) BEFORE any filesystem rollback or retirement mutation!
+     - `on_roll_forward`: calls `replay_staged_sync_batch` (re-verifies Stage 1+2 -> Stage 3 `open_existing_gen15_db_file` + in-tx `authority_id` recheck -> verbatim promotion & claim/staged cleanup) BEFORE journal retirement!
+     - `on_roll_back`: calls `rollback_staged_sync_batch` (re-verifies Stage 1+2 -> Stage 3 `open_existing_gen15_db_file` + in-tx `authority_id` recheck -> claim/staged cleanup) AFTER filesystem rollback and BEFORE journal retirement!
      - `on_clean_store_startup`: cleans pre-journal orphaned claims for `(store_scope, store_root)` while holding `StoreGuard::exclusive`.
      - Expose `resolve_orphan_claim_outside_tx` helper for non-package catalog writers (ROLLBACK SQLite -> non-blocking `StoreGuard::try_shared` -> delete single `claim_tx_id` ONLY if `.pkg-txn.json` absent -> retry once).
 6. `src/cli/{toplevel.rs,mod.rs,inventory.rs,positional_help.rs,superseded.rs}` & `src/commands/{mod.rs,config.rs}`:
@@ -134,9 +139,9 @@ Patterns to imitate: `src/composition/env.rs:capture`, `src/composition/session_
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(composition::config) | test(composition::package_sync) | test(composition::session_store) | test(composition::execution::container) | test(commands::config)'` — exit `0`.
-- `CARGO_TERM_QUIET=true mise exec -- cargo check -p noko --bins` — exit `0` (verifies transitional shims keep full binary compiling).
-- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-07-composition-config-cli-router" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-07-composition-config-cli-router/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(composition::config) | test(composition::package_sync) | test(composition::session_store) | test(composition::execution::container) | test(commands::config)'` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-07-composition-config-cli-router" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-07-composition-config-cli-router/build" mise exec -- cargo check -p noko --bins` — exit `0` (verifies transitional shims keep full binary compiling).
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
@@ -148,6 +153,10 @@ Patterns to imitate: `src/composition/env.rs:capture`, `src/composition/session_
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 1)
 
 - **Decision**: Aligned Wave 2 `d39-07-composition-config-cli-router` with the Wave 1 `d39-03a` (`ServerNativeHost::from_qualified_host_config` taking `DefaultContainerOverrides`) and `d39-03b` (`GitEnvironment` / `git_executable` taking `configured_git_executable`) contracts by authorizing exact paths `src/composition/native_nodes/tests.rs`, `src/composition/execution/tests/build.rs`, `src/composition/drones/launch_tests.rs`, `src/commands/work/package/local.rs`, and `src/commands/work/package/publish.rs` in `d39-07`'s `writePaths` (all sequentially ordered before Wave 3 `d39-09` and Wave 4 `d39-12`; zero same-wave overlap with sibling Wave 2 plan `d39-06`). Keep edits to `src/composition/execution/tests/build.rs` (`986` lines) strictly line-neutral.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Decision**: Aligned `SqlitePackageDbSyncHook` in `src/composition/package_sync.rs` with `d39-03b`'s additive `PackageDbSyncHook::verify_recovery_authority` method (Stage 1+2 non-mutating check before filesystem rollback, distinct from `on_roll_back`/`on_roll_forward` Stage 3 DB mutation), authorized disjoint `target/d39-build/d39-07-composition-config-cli-router` in both `writePaths` and `artifactRoots`, and updated §6 verification commands to set `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` inside that artifact root.
 
 ## Progress Log
 

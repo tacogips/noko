@@ -36,7 +36,10 @@
   - `src/commands/work/task/run.rs`
   - `src/commands/work/specialist.rs`
   - `src/commands/work/specialist/execution.rs`
+  - `target/d39-build/d39-10-cli-run-session-task-commands`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-10-cli-run-session-task-commands`
 
 ## 1. Intent & Repository Context
 
@@ -79,15 +82,19 @@ Patterns to imitate: `src/commands/run.rs`, `src/commands/session/prune.rs`, `sr
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::run) | test(commands::session) | test(commands::work::task) | test(commands::node)'` — exit `0`.
-- `CARGO_TERM_QUIET=true mise exec -- cargo check -p noko --bins` — exit `0`.
-- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-10-cli-run-session-task-commands" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-10-cli-run-session-task-commands/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::run) | test(commands::session) | test(commands::work::task) | test(commands::node)'` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-10-cli-run-session-task-commands" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-10-cli-run-session-task-commands/build" mise exec -- cargo check -p noko --bins` — exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
 - [ ] Zero `--session-store`, `--artifact-root`, `--workflow-definition-dir`, `--event-root`, `--runtime-environment-file`, or `--from-registry` flags remain in any file listed in `Write Paths`.
 - [ ] All commands open SQLite via `LocalSessionStore::open_configured(ctx)` and resolve workflows from SQLite.
 - [ ] Every touched `.rs` file `< 1000` lines; `cargo check -p noko --bins` passes.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Decision**: Preventively authorized disjoint `target/d39-build/d39-10-cli-run-session-task-commands` in both `writePaths` and `artifactRoots`, and updated §6 verification commands to set `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` inside that artifact root.
 
 ## Progress Log
 

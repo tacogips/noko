@@ -27,7 +27,10 @@
   - `crates/core/noko-store-sqlite/tests/nested_phase4b.rs`
   - `crates/core/noko-store-sqlite/tests/riela_gen13.rs`
   - `crates/core/noko-retention/src/store_layout.rs`
+  - `target/d39-build/d39-02-sqlite-workflows-schema`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-02-sqlite-workflows-schema`
 
 ## 1. Intent & Repository Context
 
@@ -98,11 +101,11 @@ Patterns to imitate: `crates/core/noko-store-sqlite/src/schema/mod.rs:open_stric
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-sqlitex --test cancellation_and_modes` — all pass, exit `0`.
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-store-sqlite -E 'test(workflows) | test(schema) | test(policy) | test(definition) | test(nested_phase4b) | test(riela_gen13)'` — all pass, exit `0`.
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-retention -E 'test(store_layout)'` — all pass, exit `0`.
-- `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-sqlitex -p noko-store-sqlite -p noko-retention --all-targets -- -D warnings` — exit `0`.
-- `mise exec -- cargo fmt -p noko-sqlitex -p noko-store-sqlite -p noko-retention -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-02-sqlite-workflows-schema" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-02-sqlite-workflows-schema/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-sqlitex --test cancellation_and_modes` — all pass, exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-02-sqlite-workflows-schema" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-02-sqlite-workflows-schema/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-store-sqlite -E 'test(workflows) | test(schema) | test(policy) | test(definition) | test(nested_phase4b) | test(riela_gen13)'` — all pass, exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-02-sqlite-workflows-schema" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-02-sqlite-workflows-schema/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-retention -E 'test(store_layout)'` — all pass, exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-02-sqlite-workflows-schema" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-02-sqlite-workflows-schema/build" mise exec -- cargo clippy -p noko-sqlitex -p noko-store-sqlite -p noko-retention --all-targets -- -D warnings` — exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-sqlitex -p noko-store-sqlite -p noko-retention -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
@@ -117,6 +120,11 @@ Patterns to imitate: `crates/core/noko-store-sqlite/src/schema/mod.rs:open_stric
 
 - **Blocker addressed**: `open_existing_gen15_db_file` requires a strictly no-create writable SQLite open mode, but `noko-sqlitex` only exposed `OpenMode::ReadWriteCreate` and its files were outside `d39-02`'s `writePaths`.
 - **Decision**: Authorized exact paths `crates/foundation/noko-sqlitex/src/options.rs`, `crates/foundation/noko-sqlitex/src/conn.rs`, and `crates/foundation/noko-sqlitex/tests/cancellation_and_modes.rs` in `d39-02-sqlite-workflows-schema`'s `writePaths` (disjoint from all other plans). Specified additive `OpenMode::ReadWriteExisting` contract (fail closed `NotFound` if absent, zero `create_dir_all`, no `SQLITE_OPEN_CREATE`, `writable = true`, `new = false`) and added scoped `noko-sqlitex` verification commands.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Blocker addressed**: `artifactRoots` was empty while Cargo verification writes binaries and intermediate artifacts under `target/` and `~/.cargo/config.toml`'s configured `build-dir`, and `sccache` stalled in sandboxed sibling runs.
+- **Decision**: Authorized disjoint `target/d39-build/d39-02-sqlite-workflows-schema` in both `writePaths` and `artifactRoots`. Updated §6 verification commands to pin `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR="$PWD/target/d39-build/d39-02-sqlite-workflows-schema"`, and `CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-02-sqlite-workflows-schema/build"`, overriding both default `target/` and `~/.cargo/config.toml`'s `build-dir` so 100% of Cargo outputs remain strictly inside this plan's authorized artifact root with zero `sccache` or sibling-plan contention.
 
 ## Progress Log
 

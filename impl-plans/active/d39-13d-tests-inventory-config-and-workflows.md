@@ -31,7 +31,10 @@
   - `tests/cli_specialist_tracker.rs`
   - `tests/cli_research.rs`
   - `tests/cli_maintenance.rs`
+  - `target/d39-build/d39-13d-tests-inventory-config-and-workflows`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-13d-tests-inventory-config-and-workflows`
 
 ## 1. Intent & Repository Context
 
@@ -69,8 +72,8 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_inventory --test cli_workflow --test cli_workflow_versions --test cli_validate_template_schema --test cli_template_run --test cli_vendor_resume --test cli_media_attachment --test cli_workflow_attachment --test cli_environment --test cli_instance --test cli_send --test cli_serve_external_fanout --test cli_serve_graphql_views --test cli_standalone_installed --test cli_work_specialist --test orchestration_e2e --test drone_launcher --test cli_plugin_bindir --test cli_specialist_tracker --test cli_research --test cli_maintenance` — all pass, exit `0`.
-- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-13d-tests-inventory-config-and-workflows" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-13d-tests-inventory-config-and-workflows/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_inventory --test cli_workflow --test cli_workflow_versions --test cli_validate_template_schema --test cli_template_run --test cli_vendor_resume --test cli_media_attachment --test cli_workflow_attachment --test cli_environment --test cli_instance --test cli_send --test cli_serve_external_fanout --test cli_serve_graphql_views --test cli_standalone_installed --test cli_work_specialist --test orchestration_e2e --test drone_launcher --test cli_plugin_bindir --test cli_specialist_tracker --test cli_research --test cli_maintenance` — all pass, exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
@@ -78,6 +81,10 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 - [ ] All 21 files migrated to `IsolatedNokoEnv`, `--file` external validation, DB workflow registration, and `XDG_CONFIG_HOME/noko/config.toml`.
 - [ ] All 21 integration test targets pass under scoped nextest.
 - [ ] Every touched `.rs` file `< 1000` lines.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Decision**: Preventively authorized disjoint `target/d39-build/d39-13d-tests-inventory-config-and-workflows` in both `writePaths` and `artifactRoots`, and updated §6 verification commands to set `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` inside that artifact root.
 
 ## Progress Log
 

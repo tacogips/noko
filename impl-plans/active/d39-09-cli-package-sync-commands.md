@@ -16,7 +16,10 @@
   - `src/commands/work/package/execute.rs`
   - `src/commands/work/package/publish.rs`
   - `src/commands/work/package/support.rs`
+  - `target/d39-build/d39-09-cli-package-sync-commands`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-09-cli-package-sync-commands`
 
 ## 1. Intent & Repository Context
 
@@ -73,9 +76,9 @@ Patterns to imitate: `src/commands/work/package/local.rs`, `src/commands/work/pa
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::work::package)'` — exit `0`.
-- `CARGO_TERM_QUIET=true mise exec -- cargo check -p noko --bins` — exit `0`.
-- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-09-cli-package-sync-commands" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-09-cli-package-sync-commands/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::work::package)'` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-09-cli-package-sync-commands" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-09-cli-package-sync-commands/build" mise exec -- cargo check -p noko --bins` — exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
@@ -84,6 +87,10 @@ Patterns to imitate: `src/commands/work/package/local.rs`, `src/commands/work/pa
 - [ ] Direct `package run`/`temp-run` uses `temp.ephemeral_workflows` with zero persistent mutation.
 - [ ] Zero `NOKO_GIT_EXECUTABLE`/`RIELA_GIT_EXECUTABLE`/`--workflow-definition-dir`/`--from-registry` references remain in `src/commands/work/package*`.
 - [ ] Every touched `.rs` file `< 1000` lines; `cargo check -p noko --bins` passes.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Decision**: Preventively authorized disjoint `target/d39-build/d39-09-cli-package-sync-commands` in both `writePaths` and `artifactRoots`, and updated §6 verification commands to set `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` inside that artifact root.
 
 ## Progress Log
 

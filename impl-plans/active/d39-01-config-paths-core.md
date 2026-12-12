@@ -1,7 +1,7 @@
 # Implementation Plan: D39-01 Foundation Config Path Resolution Core
 
 - **Plan ID**: `d39-01-config-paths-core`
-- **Status**: `Ready`
+- **Status**: `In Progress`
 - **Wave**: `1`
 - **Depends On**: `[]`
 - **Design References**:
@@ -10,7 +10,10 @@
 - **Write Paths**:
   - `crates/foundation/noko-cliargs/src/lib.rs`
   - `crates/foundation/noko-cliargs/src/config_paths.rs`
+  - `target/d39-build/d39-01-config-paths-core`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-01-config-paths-core`
 
 ## 1. Intent & Repository Context
 
@@ -76,22 +79,27 @@ Pattern to imitate: `crates/foundation/noko-cliargs/src/lib.rs` (pure `serde` + 
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-cliargs -E 'test(config_paths)'` — all unit tests pass with exit `0`.
-- `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-cliargs --all-targets -- -D warnings` — exit `0`, zero warnings.
-- `mise exec -- cargo fmt -p noko-cliargs -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-01-config-paths-core" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-01-config-paths-core/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-cliargs -E 'test(config_paths)'` — all unit tests pass with exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-01-config-paths-core" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-01-config-paths-core/build" mise exec -- cargo clippy -p noko-cliargs --all-targets -- -D warnings` — exit `0`, zero warnings.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-cliargs -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
-- [ ] `crates/foundation/noko-cliargs/src/config_paths.rs` implemented and exported in `src/lib.rs`.
-- [ ] Zero `std::env` or filesystem calls in `config_paths.rs`.
+- [x] `crates/foundation/noko-cliargs/src/config_paths.rs` implemented and exported in `src/lib.rs`.
+- [x] Zero `std::env` or filesystem calls in `config_paths.rs`.
 - [ ] All unit tests in §5 pass under scoped nextest, clippy `-D warnings`, and `cargo fmt --check`.
-- [ ] File length `< 1000` lines.
+- [x] File length `< 1000` lines.
 
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 1)
 
 - **Blocker addressed**: Reconciled `paths.web_auth_root` default mismatch between `impl-plans/active/d39-01-config-paths-core.md` (`<home>/.noko/nokoapp/web-auth`) and the accepted design `design-docs/specs/design-config-db-workflows.md` (§2.1, §2.3, §2.4: `<home>/.noko/web-auth`).
 - **Decision**: The accepted design is authoritative. Updated §3 and §5 so `resolve_runtime_paths` defaults `web_auth_root` to `<home>/.noko/web-auth` (while `database`, `artifact_root`, and `event_root` default under `<home>/.noko/nokoapp/...`). No write-path changes required; aligned with `d39-05-lean-formal-specs` (`ConfigPaths.lean`).
 
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Blocker addressed**: Scoped `cargo nextest` and `cargo clippy` stalled in sleeping `sccache` clients (`exit 130`), and Cargo generated outputs require an authorized plan-disjoint artifact root.
+- **Decision**: Authorized disjoint `target/d39-build/d39-01-config-paths-core` in both `writePaths` and `artifactRoots`. Updated §6 verification commands to set `NOKO_SCCACHE=0` (using `mise.toml`'s documented `RUSTC_WRAPPER=""` bypass for sandboxed runs), `CARGO_TARGET_DIR="$PWD/target/d39-build/d39-01-config-paths-core"`, and `CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-01-config-paths-core/build"` so compilation runs directly via `rustc` without `sccache` and writes all generated build artifacts strictly inside this plan's authorized artifact root. Keep verification logs under `tmp/d39-config-only-db-workflows/d39-01-config-paths-core/`.
+
 ## Progress Log
 
-- _Pending Wave 1 execution._
+- 2026-12-12: Implemented the pure locator and runtime path resolver, overrides, URL/runtime validation, and unit tests. Scoped nextest and clippy stalled in sccache and were interrupted (exit 130); fmt check passed (exit 0). Behavioral verification remains pending. Review and finalization remain downstream.

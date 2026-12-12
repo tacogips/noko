@@ -33,7 +33,10 @@
   - `src/commands/plugin/acquire.rs`
   - `src/commands/security.rs`
   - `src/commands/voice.rs`
+  - `target/d39-build/d39-11-cli-services-maint-plugin-commands`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `target/d39-build/d39-11-cli-services-maint-plugin-commands`
 
 ## 1. Intent & Repository Context
 
@@ -79,9 +82,9 @@ Patterns to imitate: `src/commands/maintenance/gc/targets.rs`, `src/commands/sec
 
 ## 6. Verification Commands
 
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::maintenance) | test(commands::plugin) | test(commands::security) | test(commands::services)'` — exit `0`.
-- `CARGO_TERM_QUIET=true mise exec -- cargo check -p noko --bins` — exit `0`.
-- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-11-cli-services-maint-plugin-commands" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-11-cli-services-maint-plugin-commands/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::maintenance) | test(commands::plugin) | test(commands::security) | test(commands::services)'` — exit `0`.
+- `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-11-cli-services-maint-plugin-commands" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-11-cli-services-maint-plugin-commands/build" mise exec -- cargo check -p noko --bins` — exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
@@ -89,6 +92,10 @@ Patterns to imitate: `src/commands/maintenance/gc/targets.rs`, `src/commands/sec
 - [ ] `gc` operates directly on the single configured database and artifact root.
 - [ ] `doctor` reports unsynced installed package stores with `run 'noko package sync'`.
 - [ ] Every touched `.rs` file `< 1000` lines; `cargo check -p noko --bins` passes.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+- **Decision**: Preventively authorized disjoint `target/d39-build/d39-11-cli-services-maint-plugin-commands` in both `writePaths` and `artifactRoots`, and updated §6 verification commands to set `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` inside that artifact root.
 
 ## Progress Log
 

@@ -38,8 +38,8 @@
       "Every touched Rust source file must remain strictly under 1000 lines with #![forbid(unsafe_code)].",
       "Composition-root env isolation: zero std::env::var/vars calls in library crates (noko-cliargs, noko-store-sqlite, noko-sandbox, noko-retention, noko-pkg, etc.); XDG_CONFIG_HOME and HOME read only in src/composition/env.rs.",
       "Never touch .gitleaks.toml or testdata/audit/signoff.toml; never push to git remotes.",
-      "Use CARGO_TERM_QUIET=true and scoped -p <crate> nextest/clippy/fmt verification; keep HOME/XDG_CONFIG_HOME isolated in all tests via IsolatedNokoEnv.",
-      "All Lean 4 proofs must compile with zero warnings and zero sorry/admit under mise run formal:verify."
+      "Use CARGO_TERM_QUIET=true, NOKO_SCCACHE=0, and per-plan CARGO_TARGET_DIR/CARGO_BUILD_BUILD_DIR inside each plan's authorized target/d39-build/<planId> artifact root for scoped -p <crate> nextest/clippy/check verification; keep HOME/XDG_CONFIG_HOME isolated in all tests via IsolatedNokoEnv.",
+      "All Lean 4 proofs must compile with zero warnings and zero sorry/admit (verified by Lean-only lake build/scan/coverage/Audit checks in Wave 1 d39-05-lean-formal-specs, and by full mise run formal:verify in Wave 2 d39-06-formal-harness-vectors)."
     ],
     "designDecisionsAndRationale": [
       {
@@ -69,6 +69,10 @@
       {
         "decision": "Amendment 2026-12-12 round 1: Reconcile web-auth default path and expand writePaths/artifactRoots for blocked Wave 1 plans and Wave 2 dependents",
         "rationale": "Resolved blockers for d39-01-config-paths-core (reconciled paths.web_auth_root default to <home>/.noko/web-auth), d39-02-sqlite-workflows-schema (authorized noko-sqlitex OpenMode::ReadWriteExisting files and tests), d39-03a-sandbox-retention-appcore (authorized affected caller and test paths across noko-adapter, noko-graphql, noko-server, and noko-app-core), d39-03b-noko-pkg-sync-txn (authorized noko-pkg lib.rs and package_store operations/recovery test constructors), d39-05-lean-formal-specs (authorized formal/.lake in writePaths and artifactRoots, plus sequential authorization in d39-06-formal-harness-vectors), and preventive Wave 2 caller paths in d39-07-composition-config-cli-router; recorded accepted Wave 1 plan d39-04-surface-inventory in acceptedDependencies."
+      },
+      {
+        "decision": "Amendment 2026-12-12 round 2: Per-plan Cargo artifactRoots with NOKO_SCCACHE=0, Lean-only Wave 1 d39-05 scope, and separated PackageDbSyncHook::verify_recovery_authority preflight",
+        "rationale": "Resolved all five Wave 3 blockers without redesign: (1) d39-01/d39-02/d39-03a/d39-03b (and preventively Wave 2-5 Rust plans d39-06..d39-14) each authorize a disjoint target/d39-build/<planId> entry in both writePaths and artifactRoots and run Cargo commands with NOKO_SCCACHE=0 plus CARGO_TARGET_DIR and CARGO_BUILD_BUILD_DIR pinned inside that artifact root, eliminating both sccache client stalls and unauthorized target/build-dir writes; (2) d39-03b (and Wave 2 d39-07) add PackageDbSyncHook::verify_recovery_authority so recovery runs the non-mutating Stage 1+2 authority check BEFORE filesystem rollback and on_roll_back Stage 3 claim cleanup AFTER filesystem rollback (matching design-config-db-workflows.md \u00a75.2.3 verbatim), and pin on_clean_store_startup to the canonical scope root; (3) d39-05 explicitly restricts Wave 1 verification to Lean-only lake build/scan/coverage/Audit commands writing solely into formal/.lake (reserving Cargo-invoking mise run formal:verify for Wave 2 d39-06 with both formal/.lake and target/d39-build/d39-06-formal-harness-vectors authorized)."
       }
     ],
     "intentionalTradeoffs": [
@@ -130,10 +134,13 @@
       "dependsOn": [],
       "writePaths": [
         "crates/foundation/noko-cliargs/src/lib.rs",
-        "crates/foundation/noko-cliargs/src/config_paths.rs"
+        "crates/foundation/noko-cliargs/src/config_paths.rs",
+        "target/d39-build/d39-01-config-paths-core"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-01-config-paths-core"
+      ],
       "acceptanceCriteria": [
         "`crates/foundation/noko-cliargs/src/config_paths.rs` implemented and exported in `src/lib.rs`.",
         "Zero `std::env` or filesystem calls in `config_paths.rs`.",
@@ -141,9 +148,9 @@
         "File length `< 1000` lines."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-cliargs -E 'test(config_paths)'",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-cliargs --all-targets -- -D warnings",
-        "mise exec -- cargo fmt -p noko-cliargs -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-01-config-paths-core\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-01-config-paths-core/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-cliargs -E 'test(config_paths)'",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-01-config-paths-core\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-01-config-paths-core/build\" mise exec -- cargo clippy -p noko-cliargs --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-cliargs -- --check"
       ]
     },
     {
@@ -168,10 +175,13 @@
         "crates/core/noko-store-sqlite/tests/policy.rs",
         "crates/core/noko-store-sqlite/tests/nested_phase4b.rs",
         "crates/core/noko-store-sqlite/tests/riela_gen13.rs",
-        "crates/core/noko-retention/src/store_layout.rs"
+        "crates/core/noko-retention/src/store_layout.rs",
+        "target/d39-build/d39-02-sqlite-workflows-schema"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-02-sqlite-workflows-schema"
+      ],
       "acceptanceCriteria": [
         "`CURRENT_GENERATION == 15` and `REGISTERED_SOURCES == &[2, 3, 9, 10, 11, 12, 13, 14]`; `tests/{schema,policy,nested_phase4b,riela_gen13}.rs` updated and passing.",
         "`noko-sqlitex::OpenMode::ReadWriteExisting` implemented and tested (never creates parent dirs or DB files when absent).",
@@ -181,11 +191,11 @@
         "Every touched `.rs` file `< 1000` lines; zero `unsafe` code; scoped nextest, clippy, and fmt pass."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-sqlitex --test cancellation_and_modes",
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-store-sqlite -E 'test(workflows) | test(schema) | test(policy) | test(definition) | test(nested_phase4b) | test(riela_gen13)'",
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-retention -E 'test(store_layout)'",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-sqlitex -p noko-store-sqlite -p noko-retention --all-targets -- -D warnings",
-        "mise exec -- cargo fmt -p noko-sqlitex -p noko-store-sqlite -p noko-retention -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-02-sqlite-workflows-schema\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-02-sqlite-workflows-schema/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-sqlitex --test cancellation_and_modes",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-02-sqlite-workflows-schema\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-02-sqlite-workflows-schema/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-store-sqlite -E 'test(workflows) | test(schema) | test(policy) | test(definition) | test(nested_phase4b) | test(riela_gen13)'",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-02-sqlite-workflows-schema\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-02-sqlite-workflows-schema/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-retention -E 'test(store_layout)'",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-02-sqlite-workflows-schema\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-02-sqlite-workflows-schema/build\" mise exec -- cargo clippy -p noko-sqlitex -p noko-store-sqlite -p noko-retention --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-sqlitex -p noko-store-sqlite -p noko-retention -- --check"
       ]
     },
     {
@@ -242,10 +252,13 @@
         "crates/app/noko-app-core/src/paths.rs",
         "crates/app/noko-app-core/src/editor.rs",
         "crates/app/noko-app-core/tests/paths.rs",
-        "crates/app/noko-app-core/tests/vendor_profiles.rs"
+        "crates/app/noko-app-core/tests/vendor_profiles.rs",
+        "target/d39-build/d39-03a-sandbox-retention-appcore"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-03a-sandbox-retention-appcore"
+      ],
       "acceptanceCriteria": [
         "Zero `NOKO_DEFAULT_CONTAINER_{PROFILE,RUNTIME,IMAGE}` reads remain in `noko-sandbox`, `noko-adapter`, `noko-graphql`, or `noko-server`.",
         "Every caller of `ContainerRegistry::resolve`, `resolve_workflow_sandbox`, `resolve_workflow_execution`, `resolve_workflow_selection`, `bind_native_node*`, `NativeInputs`, `NativeServerConfig`, and `ServerNativeHost::from_*` in those four crates uses `DefaultContainerOverrides`.",
@@ -253,10 +266,10 @@
         "All touched `.rs` files `< 1000` lines (specifically `apple_container_admission.rs` and `native_dispatch.rs`); scoped nextest, clippy, and fmt pass across all 5 crates."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-app-core -E 'test(container) | test(registry) | test(binding) | test(broker) | test(preflight) | test(native) | test(paths) | test(editor) | test(editable_copy)'",
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-server -E 'test(media) | test(launcher) | test(container_test) | test(grant_validation) | test(native_keys) | test(apple_admission)'",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-server -p noko-app-core --all-targets -- -D warnings",
-        "mise exec -- cargo fmt -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-server -p noko-app-core -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-03a-sandbox-retention-appcore\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-03a-sandbox-retention-appcore/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-app-core -E 'test(container) | test(registry) | test(binding) | test(broker) | test(preflight) | test(native) | test(paths) | test(editor) | test(editable_copy)'",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-03a-sandbox-retention-appcore\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-03a-sandbox-retention-appcore/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-server -E 'test(media) | test(launcher) | test(container_test) | test(grant_validation) | test(native_keys) | test(apple_admission)'",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-03a-sandbox-retention-appcore\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-03a-sandbox-retention-appcore/build\" mise exec -- cargo clippy -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-server -p noko-app-core --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-server -p noko-app-core -- --check"
       ]
     },
     {
@@ -285,20 +298,24 @@
         "crates/core/noko-pkg/tests/publish_admission_contract.rs",
         "crates/core/noko-pkg/tests/publish_git_ownership_contract.rs",
         "crates/core/noko-pkg/tests/git_cancellation_contract.rs",
-        "crates/core/noko-pkg/tests/installed_integrity.rs"
+        "crates/core/noko-pkg/tests/installed_integrity.rs",
+        "target/d39-build/d39-03b-noko-pkg-sync-txn"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-03b-noko-pkg-sync-txn"
+      ],
       "acceptanceCriteria": [
-        "`StoreGuard::try_shared`, `Phase::SyncingDb`, `DbSyncIntent`, `PackageDbSyncHook`, `PackageStore::with_db_sync_hook`, and `InstalledReader::with_shared_guard_and_lock_digest` implemented and publicly exported.",
+        "`StoreGuard::try_shared`, `Phase::SyncingDb`, `DbSyncIntent`, `PackageDbSyncHook` (with `verify_recovery_authority` preflight separated from `on_roll_back`/`on_roll_forward`), `PackageStore::with_db_sync_hook`, and `InstalledReader::with_shared_guard_and_lock_digest` implemented and publicly exported.",
+        "Recovery `RollBack` invokes `verify_recovery_authority` BEFORE any filesystem rollback and `on_roll_back` AFTER filesystem rollback and BEFORE journal retirement; `on_clean_store_startup` passes the canonical scope root.",
         "`store_txn/flat.rs` split so every file under `crates/core/noko-pkg/src/` is `< 1000` lines.",
         "`GitEnvironment` uses `configured_git_executable` with zero `NOKO_GIT_EXECUTABLE`/`RIELA_GIT_EXECUTABLE` env semantics.",
         "Scoped nextest, clippy, and fmt pass."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-pkg -E 'test(store_txn) | test(pkgtxn) | test(store_lock) | test(installed_integrity) | test(github_contract) | test(publish) | test(recovery)'",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-pkg --all-targets -- -D warnings",
-        "mise exec -- cargo fmt -p noko-pkg -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-pkg -E 'test(store_txn) | test(pkgtxn) | test(store_lock) | test(installed_integrity) | test(github_contract) | test(publish) | test(recovery)'",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn/build\" mise exec -- cargo clippy -p noko-pkg --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-pkg -- --check"
       ]
     },
     {
@@ -382,11 +399,13 @@
         "testdata/formal/Services.ContainerSelection.jsonl",
         "testdata/formal/Services.ContainerSelection.manifest.json",
         "testdata/formal/registry.json",
-        "formal/.lake"
+        "formal/.lake",
+        "target/d39-build/d39-06-formal-harness-vectors"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "formal/.lake"
+        "formal/.lake",
+        "target/d39-build/d39-06-formal-harness-vectors"
       ],
       "acceptanceCriteria": [
         "All 4 harness adapters and generators implemented and passing live oracle differential tests.",
@@ -395,10 +414,10 @@
         "`mise run formal:verify` exits `0` cleanly."
       ],
       "verification": [
-        "mise run formal:verify",
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 NOKO_FORMAL_ORACLE=1 NOKO_FORMAL_CASES=256 mise exec -- cargo nextest run -p noko-formal-harness -E 'test(config_paths) | test(workflow_registry_db) | test(session_store) | test(container_selection) | test(media_tool_container) | test(session_migration) | test(interop_session) | test(live_registry_matches_snapshot)'",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-formal-harness --all-targets -- -D warnings",
-        "mise exec -- cargo fmt -p noko-formal-harness -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-06-formal-harness-vectors\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-06-formal-harness-vectors/build\" mise run formal:verify",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-06-formal-harness-vectors\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-06-formal-harness-vectors/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 NOKO_FORMAL_ORACLE=1 NOKO_FORMAL_CASES=256 mise exec -- cargo nextest run -p noko-formal-harness -E 'test(config_paths) | test(workflow_registry_db) | test(session_store) | test(container_selection) | test(media_tool_container) | test(session_migration) | test(interop_session) | test(live_registry_matches_snapshot)'",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-06-formal-harness-vectors\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-06-formal-harness-vectors/build\" mise exec -- cargo clippy -p noko-formal-harness --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-formal-harness -- --check"
       ]
     },
     {
@@ -466,10 +485,13 @@
         "src/cli/positional_help.rs",
         "src/cli/superseded.rs",
         "src/commands/mod.rs",
-        "src/commands/config.rs"
+        "src/commands/config.rs",
+        "target/d39-build/d39-07-composition-config-cli-router"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-07-composition-config-cli-router"
+      ],
       "acceptanceCriteria": [
         "`src/composition/config.rs`, `src/composition/package_sync.rs`, `src/composition/execution/build/db_stage.rs`, and `src/commands/config.rs` implemented.",
         "`TopLevel::Config` (`42` top-level commands) wired in `src/cli/` and `src/commands/mod.rs`.",
@@ -477,9 +499,9 @@
         "Every touched `.rs` file `< 1000` lines; `cargo check -p noko --bins` and scoped lib tests pass."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(composition::config) | test(composition::package_sync) | test(composition::session_store) | test(composition::execution::container) | test(commands::config)'",
-        "CARGO_TERM_QUIET=true mise exec -- cargo check -p noko --bins",
-        "mise exec -- cargo fmt -p noko -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-07-composition-config-cli-router\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-07-composition-config-cli-router/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(composition::config) | test(composition::package_sync) | test(composition::session_store) | test(composition::execution::container) | test(commands::config)'",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-07-composition-config-cli-router\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-07-composition-config-cli-router/build\" mise exec -- cargo check -p noko --bins",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check"
       ]
     },
     {
@@ -505,10 +527,13 @@
         "src/commands/workflow/self_improve.rs",
         "src/commands/workflow/consolidate.rs",
         "src/commands/workflow/copy.rs",
-        "src/commands/workflow/manifest.rs"
+        "src/commands/workflow/manifest.rs",
+        "target/d39-build/d39-08-cli-workflow-commands"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-08-cli-workflow-commands"
+      ],
       "acceptanceCriteria": [
         "`workflow show`, `workflow import`, `workflow export` implemented and routed in `src/commands/workflow.rs`.",
         "All `src/commands/workflow/*` subcommands operate strictly against SQLite via `LocalSessionStore::open_configured(ctx)` with zero filesystem workflow scanning.",
@@ -516,9 +541,9 @@
         "Every touched `.rs` file `< 1000` lines; `cargo check -p noko --bins` and scoped tests pass."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::workflow)'",
-        "CARGO_TERM_QUIET=true mise exec -- cargo check -p noko --bins",
-        "mise exec -- cargo fmt -p noko -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-08-cli-workflow-commands\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-08-cli-workflow-commands/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::workflow)'",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-08-cli-workflow-commands\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-08-cli-workflow-commands/build\" mise exec -- cargo check -p noko --bins",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check"
       ]
     },
     {
@@ -533,10 +558,13 @@
         "src/commands/work/package/local.rs",
         "src/commands/work/package/execute.rs",
         "src/commands/work/package/publish.rs",
-        "src/commands/work/package/support.rs"
+        "src/commands/work/package/support.rs",
+        "target/d39-build/d39-09-cli-package-sync-commands"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-09-cli-package-sync-commands"
+      ],
       "acceptanceCriteria": [
         "`noko package sync` implemented in `src/commands/work/package/sync.rs`.",
         "All package mutations (`install`, `update`, `ci`, `checkout`, `remove`) pass `SqlitePackageDbSyncHook`.",
@@ -545,9 +573,9 @@
         "Every touched `.rs` file `< 1000` lines; `cargo check -p noko --bins` passes."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::work::package)'",
-        "CARGO_TERM_QUIET=true mise exec -- cargo check -p noko --bins",
-        "mise exec -- cargo fmt -p noko -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-09-cli-package-sync-commands\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-09-cli-package-sync-commands/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::work::package)'",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-09-cli-package-sync-commands\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-09-cli-package-sync-commands/build\" mise exec -- cargo check -p noko --bins",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check"
       ]
     },
     {
@@ -582,19 +610,22 @@
         "src/commands/work/task/remote.rs",
         "src/commands/work/task/run.rs",
         "src/commands/work/specialist.rs",
-        "src/commands/work/specialist/execution.rs"
+        "src/commands/work/specialist/execution.rs",
+        "target/d39-build/d39-10-cli-run-session-task-commands"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-10-cli-run-session-task-commands"
+      ],
       "acceptanceCriteria": [
         "Zero `--session-store`, `--artifact-root`, `--workflow-definition-dir`, `--event-root`, `--runtime-environment-file`, or `--from-registry` flags remain in any file listed in `Write Paths`.",
         "All commands open SQLite via `LocalSessionStore::open_configured(ctx)` and resolve workflows from SQLite.",
         "Every touched `.rs` file `< 1000` lines; `cargo check -p noko --bins` passes."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::run) | test(commands::session) | test(commands::work::task) | test(commands::node)'",
-        "CARGO_TERM_QUIET=true mise exec -- cargo check -p noko --bins",
-        "mise exec -- cargo fmt -p noko -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-10-cli-run-session-task-commands\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-10-cli-run-session-task-commands/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::run) | test(commands::session) | test(commands::work::task) | test(commands::node)'",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-10-cli-run-session-task-commands\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-10-cli-run-session-task-commands/build\" mise exec -- cargo check -p noko --bins",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check"
       ]
     },
     {
@@ -626,10 +657,13 @@
         "src/commands/plugin/exec.rs",
         "src/commands/plugin/acquire.rs",
         "src/commands/security.rs",
-        "src/commands/voice.rs"
+        "src/commands/voice.rs",
+        "target/d39-build/d39-11-cli-services-maint-plugin-commands"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-11-cli-services-maint-plugin-commands"
+      ],
       "acceptanceCriteria": [
         "Zero removed CLI path flags or removed `NOKO_*` env vars remain across `services/`, `maintenance/`, `plugin/`, `security.rs`, `voice.rs`.",
         "`gc` operates directly on the single configured database and artifact root.",
@@ -637,9 +671,9 @@
         "Every touched `.rs` file `< 1000` lines; `cargo check -p noko --bins` passes."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::maintenance) | test(commands::plugin) | test(commands::security) | test(commands::services)'",
-        "CARGO_TERM_QUIET=true mise exec -- cargo check -p noko --bins",
-        "mise exec -- cargo fmt -p noko -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-11-cli-services-maint-plugin-commands\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-11-cli-services-maint-plugin-commands/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(commands::maintenance) | test(commands::plugin) | test(commands::security) | test(commands::services)'",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-11-cli-services-maint-plugin-commands\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-11-cli-services-maint-plugin-commands/build\" mise exec -- cargo check -p noko --bins",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check"
       ]
     },
     {
@@ -682,10 +716,13 @@
         "crates/tooling/noko-archtest/src/lib.rs",
         "crates/tooling/noko-archtest/src/scan.rs",
         "tests/common/mod.rs",
-        "tests/common/config_db.rs"
+        "tests/common/config_db.rs",
+        "target/d39-build/d39-12-cutover-archtest-and-test-helper"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-12-cutover-archtest-and-test-helper"
+      ],
       "acceptanceCriteria": [
         "All transitional shims removed from `src/composition/` and all composition unit tests pass.",
         "`RemovedPathEnvVars` and `RemovedCliPathFlags` implemented in `noko-archtest` and `mise run archtest` exits `0`.",
@@ -693,11 +730,11 @@
         "Every touched `.rs` file `< 1000` lines; clippy and fmt pass."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib",
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-archtest",
-        "mise run archtest",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko --lib --bins -p noko-archtest --all-targets -- -D warnings",
-        "mise exec -- cargo fmt -p noko -p noko-archtest -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-archtest",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper/build\" mise run archtest",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-12-cutover-archtest-and-test-helper/build\" mise exec -- cargo clippy -p noko --lib --bins -p noko-archtest --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -p noko-archtest -- --check"
       ]
     },
     {
@@ -726,18 +763,21 @@
         "tests/cli_workflow_derived.rs",
         "tests/cli_workflow_paths.rs",
         "tests/cli_workflow_paths/definition.rs",
-        "tests/cli_workflow_paths/self_improve.rs"
+        "tests/cli_workflow_paths/self_improve.rs",
+        "target/d39-build/d39-13a-tests-workflow-package-run"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-13a-tests-workflow-package-run"
+      ],
       "acceptanceCriteria": [
         "All 20 files migrated to `IsolatedNokoEnv` + DB workflow registration/import.",
         "All 18 integration test targets pass under scoped nextest.",
         "Every touched `.rs` file `< 1000` lines (specifically `tests/cli_workflow_paths.rs < 1000`)."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_bundle_container_command --test cli_canonical_plugin --test cli_canonical_symlink --test cli_exec --test cli_exec_overrides --test cli_installed_parent_commands --test cli_nested_cycle --test cli_package_derived --test cli_package_typed_paths --test cli_run_admission_diagnostics --test cli_run_fanout_change_tracking --test cli_run_instance --test cli_run_overrides --test cli_run_remote --test cli_work_package --test cli_work_package_callees --test cli_workflow_derived --test cli_workflow_paths",
-        "mise exec -- cargo fmt -p noko -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-13a-tests-workflow-package-run\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-13a-tests-workflow-package-run/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_bundle_container_command --test cli_canonical_plugin --test cli_canonical_symlink --test cli_exec --test cli_exec_overrides --test cli_installed_parent_commands --test cli_nested_cycle --test cli_package_derived --test cli_package_typed_paths --test cli_run_admission_diagnostics --test cli_run_fanout_change_tracking --test cli_run_instance --test cli_run_overrides --test cli_run_remote --test cli_work_package --test cli_work_package_callees --test cli_workflow_derived --test cli_workflow_paths",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check"
       ]
     },
     {
@@ -767,18 +807,21 @@
         "tests/cli_graphql.rs",
         "tests/cli_routine.rs",
         "tests/cli_serve.rs",
-        "tests/cli_serve_monitor.rs"
+        "tests/cli_serve_monitor.rs",
+        "target/d39-build/d39-13b-tests-session-task-gc-services"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-13b-tests-session-task-gc-services"
+      ],
       "acceptanceCriteria": [
         "`tests/work_task_support/mod.rs` and all 20 integration test files migrated to `IsolatedNokoEnv`.",
         "All 20 integration test targets pass under scoped nextest.",
         "Every touched `.rs` file `< 1000` lines."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_work_task --test cli_work_task_cross_workflow --test cli_work_task_remote --test cli_task_takeover --test cli_success_task --test cli_session_loop --test cli_session_prune --test cli_session_reconcile --test cli_session_terminal --test cli_success_loop --test cli_success_coverage --test cli_gc_envelope --test cli_gc_ownership --test cli_gc_retention --test cli_events --test cli_events_parity --test cli_graphql --test cli_routine --test cli_serve --test cli_serve_monitor",
-        "mise exec -- cargo fmt -p noko -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-13b-tests-session-task-gc-services\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-13b-tests-session-task-gc-services/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_work_task --test cli_work_task_cross_workflow --test cli_work_task_remote --test cli_task_takeover --test cli_success_task --test cli_session_loop --test cli_session_prune --test cli_session_reconcile --test cli_session_terminal --test cli_success_loop --test cli_success_coverage --test cli_gc_envelope --test cli_gc_ownership --test cli_gc_retention --test cli_events --test cli_events_parity --test cli_graphql --test cli_routine --test cli_serve --test cli_serve_monitor",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check"
       ]
     },
     {
@@ -802,18 +845,21 @@
         "tests/run_direct.rs",
         "tests/run_git_grant.rs",
         "tests/run_grants.rs",
-        "tests/run_greeting_container.rs"
+        "tests/run_greeting_container.rs",
+        "target/d39-build/d39-13c-tests-plugin-sandbox-auth-voice"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-13c-tests-plugin-sandbox-auth-voice"
+      ],
       "acceptanceCriteria": [
         "All 15 files migrated to `IsolatedNokoEnv` and D39 `config.toml` / DB workflow registration.",
         "All 14 integration test targets pass under scoped nextest.",
         "Every touched `.rs` file `< 1000` lines."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test chat_end_to_end --test cli_auth --test cli_list_envelopes --test cli_plugin --test cli_plugin_acquire --test cli_sandbox_container --test cli_success_voice --test cli_voice --test examples_conformance --test run_apple_container --test run_direct --test run_git_grant --test run_grants --test run_greeting_container",
-        "mise exec -- cargo fmt -p noko -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-13c-tests-plugin-sandbox-auth-voice\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-13c-tests-plugin-sandbox-auth-voice/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test chat_end_to_end --test cli_auth --test cli_list_envelopes --test cli_plugin --test cli_plugin_acquire --test cli_sandbox_container --test cli_success_voice --test cli_voice --test examples_conformance --test run_apple_container --test run_direct --test run_git_grant --test run_grants --test run_greeting_container",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check"
       ]
     },
     {
@@ -843,10 +889,13 @@
         "tests/cli_plugin_bindir.rs",
         "tests/cli_specialist_tracker.rs",
         "tests/cli_research.rs",
-        "tests/cli_maintenance.rs"
+        "tests/cli_maintenance.rs",
+        "target/d39-build/d39-13d-tests-inventory-config-and-workflows"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-13d-tests-inventory-config-and-workflows"
+      ],
       "acceptanceCriteria": [
         "`tests/cli_inventory.rs` updated to `42` commands including `\"config\"`.",
         "All 21 files migrated to `IsolatedNokoEnv`, `--file` external validation, DB workflow registration, and `XDG_CONFIG_HOME/noko/config.toml`.",
@@ -854,8 +903,8 @@
         "Every touched `.rs` file `< 1000` lines."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_inventory --test cli_workflow --test cli_workflow_versions --test cli_validate_template_schema --test cli_template_run --test cli_vendor_resume --test cli_media_attachment --test cli_workflow_attachment --test cli_environment --test cli_instance --test cli_send --test cli_serve_external_fanout --test cli_serve_graphql_views --test cli_standalone_installed --test cli_work_specialist --test orchestration_e2e --test drone_launcher --test cli_plugin_bindir --test cli_specialist_tracker --test cli_research --test cli_maintenance",
-        "mise exec -- cargo fmt -p noko -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-13d-tests-inventory-config-and-workflows\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-13d-tests-inventory-config-and-workflows/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_inventory --test cli_workflow --test cli_workflow_versions --test cli_validate_template_schema --test cli_template_run --test cli_vendor_resume --test cli_media_attachment --test cli_workflow_attachment --test cli_environment --test cli_instance --test cli_send --test cli_serve_external_fanout --test cli_serve_graphql_views --test cli_standalone_installed --test cli_work_specialist --test orchestration_e2e --test drone_launcher --test cli_plugin_bindir --test cli_specialist_tracker --test cli_research --test cli_maintenance",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check"
       ]
     },
     {
@@ -866,19 +915,22 @@
       ],
       "writePaths": [
         "tests/cli_d39_config_and_flags.rs",
-        "tests/cli_d39_db_workflows_and_packages.rs"
+        "tests/cli_d39_db_workflows_and_packages.rs",
+        "target/d39-build/d39-14-d39-e2e-regression-suite"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d39-build/d39-14-d39-e2e-regression-suite"
+      ],
       "acceptanceCriteria": [
         "Both D39 E2E regression test files implemented with all 14 named test cases.",
         "All tests pass under scoped nextest, clippy `-D warnings`, and `cargo fmt --check`.",
         "Each file `< 1000` lines."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_d39_config_and_flags --test cli_d39_db_workflows_and_packages",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko --test cli_d39_config_and_flags --test cli_d39_db_workflows_and_packages -- -D warnings",
-        "mise exec -- cargo fmt -p noko -- --check"
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-14-d39-e2e-regression-suite\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-14-d39-e2e-regression-suite/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_d39_config_and_flags --test cli_d39_db_workflows_and_packages",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR=\"$PWD/target/d39-build/d39-14-d39-e2e-regression-suite\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/d39-build/d39-14-d39-e2e-regression-suite/build\" mise exec -- cargo clippy -p noko --test cli_d39_config_and_flags --test cli_d39_db_workflows_and_packages -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check"
       ]
     }
   ]
