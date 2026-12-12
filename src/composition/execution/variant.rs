@@ -15,6 +15,7 @@ pub(super) struct VariantFactory {
     pub inner: Arc<dyn ExecutionFactory>,
     pub step_id: Option<String>,
     pub variant: String,
+    pub monitored_override: Option<Arc<dyn StepExecutionDriver>>,
 }
 impl ExecutionFactory for VariantFactory {
     fn artifact_binding(
@@ -109,7 +110,11 @@ impl ExecutionFactory for VariantFactory {
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
     ) -> Result<DispatchDriver, ExecutionRejection> {
-        self.inner.driver(workflow, payloads)
+        let dispatch = self.inner.driver(workflow, payloads)?;
+        Ok(match &self.monitored_override {
+            Some(driver) => dispatch.with_monitored_driver(driver.clone()),
+            None => dispatch,
+        })
     }
     fn driver_for_owner(
         &self,
@@ -117,7 +122,11 @@ impl ExecutionFactory for VariantFactory {
         payloads: &NodePayloads,
         owner: &AuthenticatedOwner,
     ) -> Result<DispatchDriver, ExecutionRejection> {
-        self.inner.driver_for_owner(workflow, payloads, owner)
+        let dispatch = self.inner.driver_for_owner(workflow, payloads, owner)?;
+        Ok(match &self.monitored_override {
+            Some(driver) => dispatch.with_monitored_driver(driver.clone()),
+            None => dispatch,
+        })
     }
     fn selects_registered_driver(
         &self,

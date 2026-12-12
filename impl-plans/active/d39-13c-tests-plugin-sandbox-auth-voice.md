@@ -98,3 +98,10 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 - The 14-target run at checkpoint `f310d30` ran 30 of 119 tests: 27 passed and three failed in `cli_list_envelopes`. Updated invalid empty-workflow fixtures to include a validated node and step, and created the private application directory required by the routine test.
 - Focused rerun: routine and specialist tests passed; history update failed with `InvalidInput`. The CLI constructs the definition service without the authored resolver required to update the version 1 document produced by registration. The required repair is outside this plan's write paths (`src/commands/workflow/definition.rs` and `crates/core/noko-registry/src/definition/service.rs`). Preserve the history assertion and resume after the owning plan repairs definition updates, then rerun the focused test and all 14 targets. The completion criteria remain open.
+
+### Session 2026-12-12: fixture admission and aggregate verification
+
+- The checkpoint's authored-resolver fix passes the focused history regression. Updated fanout rejection tests to check database admission and runtime policy without accepting invalid workflows; installed the example plugin before validation. All three focused regression tests pass.
+- The required 14-target nextest command ran 115 of 119 tests: 113 passed and two container image probes failed after approximately five seconds. Both pass when focused. The complete aggregate passes all 119 tests with `NEXTEST_TEST_THREADS=2`, but the unrestricted failures remain unclassified; no completion criterion is marked complete pending disposition of that exact gate.
+- Evidence and complete logs are retained in `tmp/d39-config-only-db-workflows/d39-13c-tests-plugin-sandbox-auth-voice/`. Formal reviews and workflow finalization remain downstream.
+- Final package clippy passed. The package formatting check failed on sibling-owned `tests/cli_d39_db_workflows_and_packages.rs`; its owner must format that file before the required check can pass.

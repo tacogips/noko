@@ -1,23 +1,27 @@
-use std::{
-    collections::BTreeSet,
-    path::Path,
-    process::{Command, Output},
-};
+#![forbid(unsafe_code)]
 
-fn run(home: &Path, args: &[&str]) -> Output {
-    let home = home.canonicalize().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", &home)
-        .current_dir(&home)
-        .args(args)
-        .output()
-        .unwrap()
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
+use std::{collections::BTreeSet, path::Path, process::Output};
+
+fn run(home: &IsolatedNokoEnv, args: &[&str]) -> Output {
+    let app_root = home.home_dir().join(".noko/nokoapp");
+    std::fs::create_dir_all(&app_root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [app_root.parent().unwrap(), app_root.as_path()] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    home.command().args(args).output().unwrap()
 }
 
 #[test]
 fn graphql_schema_has_no_superseded_roots() {
-    let home = tempfile::tempdir().unwrap();
-    let output = run(home.path(), &["graphql", "schema"]);
+    let home = IsolatedNokoEnv::new();
+    let output = run(&home, &["graphql", "schema"]);
     assert!(
         output.status.success(),
         "{}",
@@ -75,7 +79,7 @@ fn graphql_schema_has_no_superseded_roots() {
 
 #[test]
 fn graphql_paths_match_catalog() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     let entries: Vec<_> = noko::cli::inventory::cli_inventory()
         .into_iter()
         .filter(|(path, _)| path.starts_with("noko graphql ") || *path == "noko gql")
@@ -105,7 +109,7 @@ fn graphql_paths_match_catalog() {
     for (path, options) in entries {
         let mut args: Vec<_> = path.split_whitespace().skip(1).collect();
         args.push("--help");
-        let output = run(home.path(), &args);
+        let output = run(&home, &args);
         assert!(
             output.status.success(),
             "{path}: {}",
@@ -120,14 +124,14 @@ fn graphql_paths_match_catalog() {
 
 #[test]
 fn gql_alias_matches_graphql() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     for args in [vec!["schema"], vec!["execute", "--query", "{ __typename }"]] {
         let mut graphql = vec!["graphql"];
         graphql.extend(&args);
         let mut gql = vec!["gql"];
         gql.extend(&args);
-        let first = run(home.path(), &graphql);
-        let second = run(home.path(), &gql);
+        let first = run(&home, &graphql);
+        let second = run(&home, &gql);
         assert_eq!(first.status.code(), second.status.code());
         assert_eq!(first.stdout, second.stdout);
         assert_eq!(first.stderr, second.stderr);
@@ -137,15 +141,15 @@ fn gql_alias_matches_graphql() {
 
 #[test]
 fn graphql_execute_query_file_with_variables() {
-    let home = tempfile::tempdir().unwrap();
-    let query = home.path().join("query.graphql");
+    let home = IsolatedNokoEnv::new();
+    let query = home.root().join("query.graphql");
     std::fs::write(
         &query,
         "query Find($name: String!) { __type(name: $name) { name } }",
     )
     .unwrap();
     let output = run(
-        home.path(),
+        &home,
         &[
             "graphql",
             "execute",
@@ -168,15 +172,12 @@ fn graphql_execute_query_file_with_variables() {
 
 #[test]
 fn graphql_execute_rejects_two_sources_exit_2() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     for command in ["execute", "document"] {
-        assert_eq!(
-            run(home.path(), &["graphql", command]).status.code(),
-            Some(2)
-        );
+        assert_eq!(run(&home, &["graphql", command]).status.code(), Some(2));
         assert_eq!(
             run(
-                home.path(),
+                &home,
                 &[
                     "graphql",
                     command,
@@ -191,7 +192,7 @@ fn graphql_execute_rejects_two_sources_exit_2() {
             Some(2)
         );
         let output = run(
-            home.path(),
+            &home,
             &[
                 "graphql",
                 command,
@@ -204,7 +205,7 @@ fn graphql_execute_rejects_two_sources_exit_2() {
         assert_eq!(output.status.code(), Some(2));
         for variables in ["[]", "null", "invalid"] {
             let output = run(
-                home.path(),
+                &home,
                 &[
                     "graphql",
                     command,
@@ -221,11 +222,8 @@ fn graphql_execute_rejects_two_sources_exit_2() {
 
 #[test]
 fn graphql_execute_errors_exit_1() {
-    let home = tempfile::tempdir().unwrap();
-    let output = run(
-        home.path(),
-        &["graphql", "execute", "--query", "{ noSuchField }"],
-    );
+    let home = IsolatedNokoEnv::new();
+    let output = run(&home, &["graphql", "execute", "--query", "{ noSuchField }"]);
     assert_eq!(output.status.code(), Some(1));
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(!response["errors"].as_array().unwrap().is_empty());
@@ -233,9 +231,9 @@ fn graphql_execute_errors_exit_1() {
 
 #[test]
 fn graphql_execute_rejects_blank_bot_id() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     let output = run(
-        home.path(),
+        &home,
         &[
             "graphql",
             "execute",
@@ -253,21 +251,18 @@ fn graphql_execute_rejects_blank_bot_id() {
 
 #[test]
 fn graphql_session_queries_read_local_store() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    let store = root.join("sessions");
+    let home = IsolatedNokoEnv::new();
+    let root = &home;
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
     let scenario = fixture.join("scenario.json");
-    let store = store.to_str().unwrap();
+    home.register_workflow_path(&fixture);
     let initial = run(
-        &root,
+        root,
         &[
             "run",
-            fixture.to_str().unwrap(),
+            "simple",
             "--mock-scenario",
             scenario.to_str().unwrap(),
-            "--session-store",
-            store,
         ],
     );
     assert!(
@@ -275,17 +270,7 @@ fn graphql_session_queries_read_local_store() {
         "{}",
         String::from_utf8_lossy(&initial.stderr)
     );
-    let listed = run(
-        &root,
-        &[
-            "session",
-            "list",
-            "--session-store",
-            store,
-            "--output",
-            "json",
-        ],
-    );
+    let listed = run(root, &["session", "list", "--output", "json"]);
     assert!(listed.status.success());
     let sessions: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
     let id = sessions[0]["sessionId"].as_str().unwrap();
@@ -296,18 +281,7 @@ fn graphql_session_queries_read_local_store() {
         "session-health",
         "session-progress",
     ] {
-        let output = run(
-            &root,
-            &[
-                "graphql",
-                command,
-                id,
-                "--session-store",
-                store,
-                "--output",
-                "json",
-            ],
-        );
+        let output = run(root, &["graphql", command, id, "--output", "json"]);
         assert!(
             output.status.success(),
             "{command}: stdout={} stderr={}",
@@ -317,18 +291,7 @@ fn graphql_session_queries_read_local_store() {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["sessionId"], id, "{command}: {value}");
         for format in ["text", "jsonl"] {
-            let rendered = run(
-                &root,
-                &[
-                    "graphql",
-                    command,
-                    id,
-                    "--session-store",
-                    store,
-                    "--output",
-                    format,
-                ],
-            );
+            let rendered = run(root, &["graphql", command, id, "--output", format]);
             assert!(
                 rendered.status.success(),
                 "{command} {format}: {}",
@@ -352,16 +315,7 @@ fn graphql_session_queries_read_local_store() {
                 );
             }
         }
-        let missing = run(
-            &root,
-            &[
-                "graphql",
-                command,
-                "missing-session",
-                "--session-store",
-                store,
-            ],
-        );
+        let missing = run(root, &["graphql", command, "missing-session"]);
         assert_eq!(missing.status.code(), Some(1), "{command}");
         let response: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
         assert_eq!(
@@ -370,14 +324,12 @@ fn graphql_session_queries_read_local_store() {
         );
     }
     let progress = run(
-        &root,
+        root,
         &[
             "graphql",
             "session-progress",
             id,
             "--include-children",
-            "--session-store",
-            store,
             "--output",
             "json",
         ],
@@ -391,7 +343,7 @@ fn graphql_session_queries_read_local_store() {
 
 #[test]
 fn graphql_manager_commands_validate_arguments() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     for command in [
         "manager-session",
         "send-manager-message",
@@ -400,7 +352,7 @@ fn graphql_manager_commands_validate_arguments() {
         "retry-communication",
     ] {
         for alias in ["graphql", "gql"] {
-            let output = run(home.path(), &[alias, command]);
+            let output = run(&home, &[alias, command]);
             let compatible_failure = matches!(
                 command,
                 "send-manager-message" | "retry-communication" | "retry-communication-delivery"
@@ -422,7 +374,7 @@ fn graphql_manager_commands_validate_arguments() {
     }
     for alias in ["graphql", "gql"] {
         let output = run(
-            home.path(),
+            &home,
             &[
                 alias,
                 "send-manager-message",
@@ -446,13 +398,13 @@ fn graphql_manager_commands_validate_arguments() {
 
 #[test]
 fn gql_help_uses_invoked_alias() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     for args in [
         vec!["gql", "--help"],
         vec!["gql", "session", "--help"],
         vec!["gql", "manager-session", "--help"],
     ] {
-        let output = run(home.path(), &args);
+        let output = run(&home, &args);
         assert!(output.status.success());
         assert!(
             String::from_utf8(output.stdout)
@@ -460,7 +412,7 @@ fn gql_help_uses_invoked_alias() {
                 .contains("Usage: noko gql ")
         );
     }
-    let output = run(home.path(), &["gql", "manager-session", "--help"]);
+    let output = run(&home, &["gql", "manager-session", "--help"]);
     assert!(
         String::from_utf8(output.stdout)
             .unwrap()
@@ -470,16 +422,17 @@ fn gql_help_uses_invoked_alias() {
 
 #[test]
 fn graphql_execute_runs_catalog_workflow() {
-    let home = tempfile::tempdir().unwrap();
-    let flow = home.path().join(".noko/workflows/fixture");
+    let home = IsolatedNokoEnv::new();
+    let flow = home.root().join(".noko/workflows/fixture");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(
         flow.join("workflow.json"),
         r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
+    home.register_workflow_path(&flow);
     let output = run(
-        home.path(),
+        &home,
         &[
             "graphql",
             "execute",
@@ -523,12 +476,13 @@ fn graphql_manager_commands_read_and_requeue_owned_session() {
             "retry-communication",
             "retry-communication-delivery",
         ] {
-            let home = tempfile::tempdir().unwrap();
-            let flow = home.path().join(".noko/workflows/fixture");
+            let home = IsolatedNokoEnv::new();
+            let flow = home.root().join(".noko/workflows/fixture");
             std::fs::create_dir_all(&flow).unwrap();
             std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"one","kind":"projection"},{"id":"two","kind":"projection"}],"steps":[{"id":"one","nodeId":"one"},{"id":"two","nodeId":"two"}],"transitions":[{"fromStepId":"one","target":{"kind":"local","toStepId":"two"}}]}"#).unwrap();
+            home.register_workflow_path(&flow);
             let launch = run(
-                home.path(),
+                &home,
                 &[
                     "graphql",
                     "execute",
@@ -540,13 +494,8 @@ fn graphql_manager_commands_read_and_requeue_owned_session() {
             let id = launched["data"]["executeWorkflow"]["sessionId"]
                 .as_str()
                 .unwrap();
-            let store_path = home
-                .path()
-                .canonicalize()
-                .unwrap()
-                .join(".noko/nokoapp/sessions");
-            let path = store_path.to_str().unwrap();
-            let store = SqliteStore::from_database(schema::open(&store_path).unwrap());
+            let store_path = home.database_path();
+            let store = SqliteStore::from_database(schema::open_db_file(store_path).unwrap());
             let session_id = SessionId::new(id).unwrap();
             let mut snapshot = store.load(&session_id).unwrap();
             snapshot.status = SessionStatus::Suspended;
@@ -582,10 +531,7 @@ fn graphql_manager_commands_read_and_requeue_owned_session() {
                     message: &message,
                 })
                 .unwrap();
-            let view = run(
-                home.path(),
-                &[alias, "manager-session", "manager", "--session-store", path],
-            );
+            let view = run(&home, &[alias, "manager-session", "manager"]);
             assert!(
                 view.status.success(),
                 "{}",
@@ -593,10 +539,7 @@ fn graphql_manager_commands_read_and_requeue_owned_session() {
             );
             let value: serde_json::Value = serde_json::from_slice(&view.stdout).unwrap();
             assert!(value["session"].is_object());
-            let missing = run(
-                home.path(),
-                &[alias, "manager-session", "missing", "--session-store", path],
-            );
+            let missing = run(&home, &[alias, "manager-session", "missing"]);
             assert_eq!(missing.status.code(), Some(1));
             assert!(String::from_utf8_lossy(&missing.stderr).contains("SESSION_NOT_FOUND:"));
             if command.starts_with("retry") {
@@ -610,7 +553,7 @@ fn graphql_manager_commands_read_and_requeue_owned_session() {
             }
             drop(store);
             let output = run(
-                home.path(),
+                &home,
                 &[
                     alias,
                     command,
@@ -619,8 +562,6 @@ fn graphql_manager_commands_read_and_requeue_owned_session() {
                     "fixture",
                     "--execution",
                     id,
-                    "--session-store",
-                    path,
                 ],
             );
             assert!(
@@ -644,18 +585,14 @@ fn graphql_send_manager_message_wakes_launched_session() {
     use noko_session::{SessionId, SessionStatus, SessionStore};
 
     for alias in ["graphql", "gql"] {
-        let home = tempfile::tempdir().unwrap();
-        let flow = home.path().join(".noko/workflows/fixture");
+        let home = IsolatedNokoEnv::new();
+        let flow = home.root().join(".noko/workflows/fixture");
         std::fs::create_dir_all(&flow).unwrap();
         std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"one","kind":"projection"},{"id":"two","kind":"projection"}],"steps":[{"id":"one","nodeId":"one"},{"id":"two","nodeId":"two"}],"transitions":[{"fromStepId":"one","target":{"kind":"local","toStepId":"two"}}]}"#).unwrap();
-        let store_path = home
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join(".noko/nokoapp/sessions");
-        let path = store_path.to_str().unwrap();
+        home.register_workflow_path(&flow);
+        let store_path = home.database_path();
         let launch = run(
-            home.path(),
+            &home,
             &[
                 "graphql",
                 "execute",
@@ -669,14 +606,14 @@ fn graphql_send_manager_message_wakes_launched_session() {
             .as_str()
             .unwrap();
         let store = noko_store_sqlite::SqliteStore::from_database(
-            noko_store_sqlite::schema::open(&store_path).unwrap(),
+            noko_store_sqlite::schema::open_db_file(store_path).unwrap(),
         );
         let mut snapshot = store.load(&SessionId::new(id).unwrap()).unwrap();
         snapshot.status = SessionStatus::Suspended;
         store.save(&snapshot).unwrap();
         drop(store);
         let output = run(
-            home.path(),
+            &home,
             &[
                 alias,
                 "send-manager-message",
@@ -686,8 +623,6 @@ fn graphql_send_manager_message_wakes_launched_session() {
                 id,
                 "--message",
                 "hello",
-                "--session-store",
-                path,
             ],
         );
         assert!(

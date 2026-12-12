@@ -48,6 +48,7 @@ impl Grants {
 }
 
 /// Load only the private user configuration. The catalog must come from a trusted provider.
+#[cfg(test)]
 pub(crate) fn load(home: &Path, catalog: &BTreeSet<String>) -> Result<Grants, &'static str> {
     load_at(&home.join(".config/noko/config.toml"), catalog)
 }

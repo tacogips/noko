@@ -38,9 +38,11 @@ fn dispatcher(
     cfg: &ValidatedConfig,
     allow_reply: bool,
 ) -> Result<LocalEventDispatcher, String> {
-    let persona_grants =
-        crate::composition::events_dispatch::persona_grants::load(&ctx.home, &Default::default())
-            .map_err(str::to_owned)?;
+    let persona_grants = crate::composition::events_dispatch::persona_grants::load_at(
+        &ctx.config_location().path,
+        &Default::default(),
+    )
+    .map_err(str::to_owned)?;
     let artifact_root = ctx
         .runtime_config()
         .map_err(|e| e.to_string())?

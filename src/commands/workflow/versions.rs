@@ -101,7 +101,7 @@ impl Invocation for Versions {
         _: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
-            let error_status = ExitStatus::Failure;
+            let mut error_status = ExitStatus::Failure;
             let result = (|| -> Result<Value, String> {
                 let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
                 let snapshot = load_visible_db_snapshot(ctx, &store, &self.args[0], None, true)?;
@@ -128,7 +128,15 @@ impl Invocation for Versions {
                     "versions" => {
                         let mut revisions: Vec<_> = state.snapshot.history.iter().rev().collect();
                         if let Some(cursor) = self.before.as_deref() {
+                            if cursor.is_empty()
+                                || cursor.contains('/')
+                                || cursor.contains('\\')
+                                || cursor.contains("..")
+                            {
+                                return Err(format!("invalid snapshot cursor '{cursor}'"));
+                            }
                             let Some(pos) = revisions.iter().position(|r| r.id == cursor) else {
+                                error_status = ExitStatus::Usage;
                                 return Err(format!(
                                     "SNAPSHOT_NOT_FOUND: unknown snapshot cursor '{cursor}'"
                                 ));

@@ -639,8 +639,10 @@ fn capture_dir_tree(
 }
 
 fn relativize_bundle_paths(value: &mut Value, bundle_root: &Path) {
+    let guest_root = Path::new(noko_workflow::guest_bundle::GUEST_BUNDLE_ROOT);
     match value {
         Value::Object(map) => {
+            map.remove(noko_workflow::guest_bundle::GUEST_BUNDLE_KEY);
             for (k, v) in map.iter_mut() {
                 if matches!(
                     k.as_str(),
@@ -651,7 +653,10 @@ fn relativize_bundle_paths(value: &mut Value, bundle_root: &Path) {
                         | "contextPath"
                 ) && let Some(raw) = v.as_str()
                     && Path::new(raw).is_absolute()
-                    && let Ok(rel) = Path::new(raw).strip_prefix(bundle_root)
+                    && let Some(rel) = Path::new(raw)
+                        .strip_prefix(bundle_root)
+                        .ok()
+                        .or_else(|| Path::new(raw).strip_prefix(guest_root).ok())
                 {
                     let rel_str = rel
                         .components()

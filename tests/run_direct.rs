@@ -158,31 +158,44 @@ fn run_unknown_workflow_fails() {
 #[test]
 fn run_unsupported_fanout_rejected_before_session() {
     let h = Harness::new();
-    assert_eq!(
-        h.run_fixture("fanout_write_ownership/rejections/isolated", &[])
-            .status
-            .code(),
-        Some(1)
-    );
+    h.home
+        .register_workflow_path(&h.fixture("fanout_write_ownership/rejections/isolated"));
+    let output = h.run(&["run", "fanout_write_ownership"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(text(&output.stderr).contains("Local publication is not supported"));
     assert!(h.rows().is_empty());
 }
 #[test]
 fn run_invalid_fanout_ownership_fixtures_are_rejected() {
-    for (name, expected) in [
-        ("empty", "Workflow failed validation"),
-        ("overlap", "Workflow failed validation"),
-        ("read-only", "Local publication is not supported"),
-        ("unsafe-path", "Workflow failed validation"),
-    ] {
+    for name in ["empty", "overlap", "unsafe-path"] {
         let h = Harness::new();
-        let output = h.run_fixture(&format!("fanout_write_ownership/rejections/{name}"), &[]);
+        let output = h
+            .command()
+            .args(["workflow", "register"])
+            .arg(h.fixture(&format!("fanout_write_ownership/rejections/{name}")))
+            .output()
+            .unwrap();
         assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
         assert!(
-            text(&output.stderr).contains(expected),
+            text(&output.stderr).to_lowercase().contains("validation"),
             "{name}: {output:?}"
         );
         assert!(h.rows().is_empty(), "{name}: session was created");
+        let db = noko_store_sqlite::schema::open_db_file_strict_read_only(h.home.database_path())
+            .unwrap();
+        let count: i64 = db
+            .connection()
+            .query_row("SELECT count(*) FROM workflows", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "{name}: invalid workflow was registered");
     }
+    let h = Harness::new();
+    h.home
+        .register_workflow_path(&h.fixture("fanout_write_ownership/rejections/read-only"));
+    let output = h.run(&["run", "fanout_write_ownership"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(text(&output.stderr).contains("Local publication is not supported"));
+    assert!(h.rows().is_empty(), "read-only: session was created");
 }
 #[cfg(unix)]
 #[test]

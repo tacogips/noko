@@ -179,6 +179,13 @@ impl DispatchDriver {
             })
     }
 
+    /// Replace the monitored driver used for monitored node routes.
+    #[must_use]
+    pub fn with_monitored_driver(mut self, driver: Arc<dyn StepExecutionDriver>) -> Self {
+        self.monitored = driver;
+        self
+    }
+
     /// Verify that this exact monitored route is selected for this execution.
     #[must_use]
     pub fn selects_monitored_driver(

@@ -519,6 +519,7 @@ fn d39_package_temp_run_uses_ephemeral_sqlite_zero_pollution() {
 #[test]
 fn d39_export_round_trips_blocked_payload_directories() {
     use bundle_command_support::{script, write};
+    use std::os::unix::fs::PermissionsExt;
     let env = IsolatedNokoEnv::new();
     for (id, double_blocked) in [("collision", false), ("blocked", true)] {
         let source = env.root().join(format!("source-{id}"));
@@ -527,9 +528,9 @@ fn d39_export_round_trips_blocked_payload_directories() {
             &source.join("workflow.json"),
             &serde_json::json!({"id":id,"nodes":[
                 {"id":"worker","nodeFile":"worker.json","stallRecovery":{"enabled":true,"stallThresholdSeconds":60}},
-                {"id":"asset","kind":"command","command":{"executable":if double_blocked { "nodes" } else { "nodes/worker.json" },"workingDirectory":"image"}},
-                {"id":"blocker","kind":"command","command":{"scriptPath":if double_blocked { ".noko-exported-payloads" } else { "app..data/input.txt" }}},
-                {"id":"reader","kind":"command","command":{"scriptPath":"app..data/input.txt"}}
+                {"id":"asset","kind":"command","sandbox":{"backend":"container","container":{"runtime":"docker","image":"fixture:local"}},"command":{"executable":if double_blocked { "nodes" } else { "nodes/worker.json" },"workingDirectory":"image"}},
+                {"id":"blocker","kind":"command","sandbox":{"backend":"container","container":{"runtime":"docker","image":"fixture:local"}},"command":{"scriptPath":if double_blocked { ".noko-exported-payloads" } else { "app..data/input.txt" }}},
+                {"id":"reader","kind":"command","sandbox":{"backend":"container","container":{"runtime":"docker","image":"fixture:local"}},"command":{"scriptPath":"app..data/input.txt"}}
             ],"steps":[
                 {"id":"worker","nodeId":"worker","transitions":[{"toStepId":"asset"}]},
                 {"id":"asset","nodeId":"asset","transitions":[{"toStepId":"blocker"}]},
@@ -551,6 +552,21 @@ fn d39_export_round_trips_blocked_payload_directories() {
         fs::create_dir(source.join("image")).unwrap();
         fs::create_dir(source.join("app..data")).unwrap();
         fs::write(source.join("app..data/input.txt"), b"input").unwrap();
+        for path in [
+            if double_blocked {
+                "nodes"
+            } else {
+                "nodes/worker.json"
+            },
+            if double_blocked {
+                ".noko-exported-payloads"
+            } else {
+                "app..data/input.txt"
+            },
+            "app..data/input.txt",
+        ] {
+            fs::set_permissions(source.join(path), fs::Permissions::from_mode(0o700)).unwrap();
+        }
         env.register_workflow_path(&source);
         let snapshot = || {
             let db = noko_store_sqlite::schema::open_db_file_strict_read_only(env.database_path())

@@ -138,6 +138,26 @@ fn every_example_conforms() {
         let home_path = home.home_dir();
         let work = tempfile::tempdir().unwrap();
         let work_path = work.path().canonicalize().unwrap();
+        if bundle.join("noko-plugin.toml").is_file() {
+            let setup = command(&home, &work_path)
+                .args([
+                    "node",
+                    "install",
+                    "fixture-action",
+                    "--scope",
+                    "project",
+                    "--source",
+                ])
+                .arg(&bundle)
+                .output()
+                .unwrap();
+            assert!(
+                setup.status.success(),
+                "{}: plugin setup failed: {}",
+                bundle.display(),
+                String::from_utf8_lossy(&setup.stderr)
+            );
+        }
         let validation = command(&home, &work_path)
             .args(["workflow", "validate", "--file"])
             .arg(&bundle)
@@ -196,23 +216,10 @@ fn every_example_conforms() {
                     .expect("write event fixture");
                 }
                 "local-plugin" => {
-                    let setup = command(&home, &work_path)
-                        .args([
-                            "node",
-                            "install",
-                            "fixture-action",
-                            "--scope",
-                            "project",
-                            "--source",
-                        ])
-                        .arg(&bundle)
-                        .output()
-                        .unwrap();
                     assert!(
-                        setup.status.success(),
-                        "{}: plugin setup failed: {}",
-                        bundle.display(),
-                        String::from_utf8_lossy(&setup.stderr)
+                        bundle.join("noko-plugin.toml").is_file(),
+                        "{}: missing plugin fixture",
+                        bundle.display()
                     );
                 }
                 other => panic!("{}: unsupported mock {other}", bundle.display()),

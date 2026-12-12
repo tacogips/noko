@@ -131,7 +131,7 @@ fn d39_removed_cli_flags_rejected_with_exit_2() {
     let commands: &[&[&str]] = &[
         &["run", "demo"],
         &["rrun", "demo"],
-        &["node", "demo"],
+        &["node", "list"],
         &["call-step", "demo"],
         &["workflow-call", "demo"],
         &["events"],
@@ -141,7 +141,7 @@ fn d39_removed_cli_flags_rejected_with_exit_2() {
         &["session", "monitor"],
         &["task", "list"],
         &["gc"],
-        &["graphql"],
+        &["graphql", "schema"],
         &["workflow", "list"],
         &["workflow", "register", "missing.json"],
         &["package", "run", "demo"],
