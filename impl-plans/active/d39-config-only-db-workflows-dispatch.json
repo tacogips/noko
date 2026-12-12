@@ -65,6 +65,10 @@
       {
         "decision": "Consolidation of legacy ~/.noko/config.toml into ~/.config/noko/config.toml",
         "rationale": "Eliminates split user-config files across apple, media, serve, events, plugin, grants, and container readers while keeping project .noko/config.toml strictly monotonic restriction-only."
+      },
+      {
+        "decision": "Amendment 2026-12-12 round 1: Reconcile web-auth default path and expand writePaths/artifactRoots for blocked Wave 1 plans and Wave 2 dependents",
+        "rationale": "Resolved blockers for d39-01-config-paths-core (reconciled paths.web_auth_root default to <home>/.noko/web-auth), d39-02-sqlite-workflows-schema (authorized noko-sqlitex OpenMode::ReadWriteExisting files and tests), d39-03a-sandbox-retention-appcore (authorized affected caller and test paths across noko-adapter, noko-graphql, noko-server, and noko-app-core), d39-03b-noko-pkg-sync-txn (authorized noko-pkg lib.rs and package_store operations/recovery test constructors), d39-05-lean-formal-specs (authorized formal/.lake in writePaths and artifactRoots, plus sequential authorization in d39-06-formal-harness-vectors), and preventive Wave 2 caller paths in d39-07-composition-config-cli-router; recorded accepted Wave 1 plan d39-04-surface-inventory in acceptedDependencies."
       }
     ],
     "intentionalTradeoffs": [
@@ -112,6 +116,13 @@
       "impl-plans/active/d39-14-d39-e2e-regression-suite.md"
     ]
   },
+  "acceptedDependencies": [
+    {
+      "planId": "d39-04-surface-inventory",
+      "planPath": "impl-plans/active/d39-04-surface-inventory.md",
+      "provides": "Updated noko-surface catalog_rows and inventory/parity tests for D39 commands and retired path flags (accepted in Wave 1)."
+    }
+  ],
   "plans": [
     {
       "planId": "d39-01-config-paths-core",
@@ -140,6 +151,9 @@
       "planPath": "impl-plans/active/d39-02-sqlite-workflows-schema.md",
       "dependsOn": [],
       "writePaths": [
+        "crates/foundation/noko-sqlitex/src/options.rs",
+        "crates/foundation/noko-sqlitex/src/conn.rs",
+        "crates/foundation/noko-sqlitex/tests/cancellation_and_modes.rs",
         "crates/core/noko-store-sqlite/src/lib.rs",
         "crates/core/noko-store-sqlite/src/policy.rs",
         "crates/core/noko-store-sqlite/src/schema/mod.rs",
@@ -160,16 +174,18 @@
       "artifactRoots": [],
       "acceptanceCriteria": [
         "`CURRENT_GENERATION == 15` and `REGISTERED_SOURCES == &[2, 3, 9, 10, 11, 12, 13, 14]`; `tests/{schema,policy,nested_phase4b,riela_gen13}.rs` updated and passing.",
+        "`noko-sqlitex::OpenMode::ReadWriteExisting` implemented and tested (never creates parent dirs or DB files when absent).",
         "`open_db_file`, `open_db_file_strict_read_only`, and `open_existing_gen15_db_file` implemented and tested.",
         "All gen-15 tables, `workflows/` submodules, `temp.ephemeral_*` tables, and unified `definition_history` write seam implemented.",
         "`noko-retention::store_layout::admit_db_file` implemented with zero `--session-store` guidance.",
         "Every touched `.rs` file `< 1000` lines; zero `unsafe` code; scoped nextest, clippy, and fmt pass."
       ],
       "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-sqlitex --test cancellation_and_modes",
         "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-store-sqlite -E 'test(workflows) | test(schema) | test(policy) | test(definition) | test(nested_phase4b) | test(riela_gen13)'",
         "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-retention -E 'test(store_layout)'",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-store-sqlite -p noko-retention --all-targets -- -D warnings",
-        "mise exec -- cargo fmt -p noko-store-sqlite -p noko-retention -- --check"
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-sqlitex -p noko-store-sqlite -p noko-retention --all-targets -- -D warnings",
+        "mise exec -- cargo fmt -p noko-sqlitex -p noko-store-sqlite -p noko-retention -- --check"
       ]
     },
     {
@@ -199,33 +215,48 @@
         "crates/services/noko-adapter/src/native/tests.rs",
         "crates/services/noko-adapter/src/native/tests/binding_tests.rs",
         "crates/services/noko-adapter/src/native/tests/broker_tests.rs",
+        "crates/services/noko-adapter/src/native/broker/preflight_tests.rs",
         "crates/services/noko-adapter/tests/native_apple_container.rs",
         "crates/services/noko-adapter/tests/d22_engine_acceptance.rs",
+        "crates/services/noko-graphql/src/execution/native_dispatch.rs",
+        "crates/services/noko-graphql/tests/native_execution.rs",
+        "crates/services/noko-server/src/builtin_execution.rs",
+        "crates/services/noko-server/src/builtin_execution/native_host.rs",
+        "crates/services/noko-server/src/builtin_execution/native_host/apple_tests.rs",
         "crates/services/noko-server/src/builtin_execution/media/config.rs",
         "crates/services/noko-server/src/builtin_execution/media/container.rs",
         "crates/services/noko-server/src/builtin_execution/media/mod.rs",
         "crates/services/noko-server/src/builtin_execution/media/tool_probe.rs",
+        "crates/services/noko-server/src/builtin_execution/media/grant_validation_tests.rs",
         "crates/services/noko-server/src/builtin_execution/command_tests/media_container_fixture.rs",
         "crates/services/noko-server/src/workflow_ops/private_workflow/launcher.rs",
+        "crates/services/noko-server/tests/native_keys.rs",
+        "crates/services/noko-server/tests/catalog_claimed_launch.rs",
+        "crates/services/noko-server/tests/phase6_domains_http/inline_builtin/cancellation_test.rs",
+        "crates/services/noko-server/tests/phase6_domains_http/inline_builtin/container_test.rs",
         "crates/services/noko-server/tests/phase6_domains_http/inline_builtin/container_test/native.rs",
         "crates/services/noko-server/tests/phase6_domains_http/inline_builtin/container_test/native/interruption.rs",
+        "crates/services/noko-server/tests/phase6_domains_http/inline_builtin/catalog_handover_test.rs",
+        "crates/services/noko-server/tests/phase6_domains_http/inline_builtin/work_lifecycle_test.rs",
         "crates/services/noko-server/tests/support/container_media_tools.rs",
         "crates/app/noko-app-core/src/paths.rs",
-        "crates/app/noko-app-core/src/editor.rs"
+        "crates/app/noko-app-core/src/editor.rs",
+        "crates/app/noko-app-core/tests/paths.rs",
+        "crates/app/noko-app-core/tests/vendor_profiles.rs"
       ],
       "sharedPaths": [],
       "artifactRoots": [],
       "acceptanceCriteria": [
-        "Zero `NOKO_DEFAULT_CONTAINER_{PROFILE,RUNTIME,IMAGE}` reads remain in `noko-sandbox`, `noko-adapter`, or `noko-server`.",
-        "Every caller of `ContainerRegistry::resolve`, `resolve_workflow_sandbox`, `resolve_workflow_execution`, and `resolve_workflow_selection` in those three crates uses `&DefaultContainerOverrides`.",
-        "`noko-app-core` removes `workflows/editable` assumptions.",
-        "All touched `.rs` files `< 1000` lines (specifically `apple_container_admission.rs < 1000`); scoped nextest, clippy, and fmt pass across all 4 crates."
+        "Zero `NOKO_DEFAULT_CONTAINER_{PROFILE,RUNTIME,IMAGE}` reads remain in `noko-sandbox`, `noko-adapter`, `noko-graphql`, or `noko-server`.",
+        "Every caller of `ContainerRegistry::resolve`, `resolve_workflow_sandbox`, `resolve_workflow_execution`, `resolve_workflow_selection`, `bind_native_node*`, `NativeInputs`, `NativeServerConfig`, and `ServerNativeHost::from_*` in those four crates uses `DefaultContainerOverrides`.",
+        "`noko-app-core` removes `workflows/editable` assumptions and `tests/{paths,vendor_profiles}.rs` pass.",
+        "All touched `.rs` files `< 1000` lines (specifically `apple_container_admission.rs` and `native_dispatch.rs`); scoped nextest, clippy, and fmt pass across all 5 crates."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-sandbox -p noko-adapter -p noko-app-core -E 'test(container) | test(registry) | test(binding) | test(broker) | test(paths) | test(editor)'",
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-server -E 'test(media) | test(launcher) | test(container_test)'",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-sandbox -p noko-adapter -p noko-server -p noko-app-core --all-targets -- -D warnings",
-        "mise exec -- cargo fmt -p noko-sandbox -p noko-adapter -p noko-server -p noko-app-core -- --check"
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-app-core -E 'test(container) | test(registry) | test(binding) | test(broker) | test(preflight) | test(native) | test(paths) | test(editor) | test(editable_copy)'",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-server -E 'test(media) | test(launcher) | test(container_test) | test(grant_validation) | test(native_keys) | test(apple_admission)'",
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-server -p noko-app-core --all-targets -- -D warnings",
+        "mise exec -- cargo fmt -p noko-sandbox -p noko-adapter -p noko-graphql -p noko-server -p noko-app-core -- --check"
       ]
     },
     {
@@ -233,6 +264,7 @@
       "planPath": "impl-plans/active/d39-03b-noko-pkg-sync-txn.md",
       "dependsOn": [],
       "writePaths": [
+        "crates/core/noko-pkg/src/lib.rs",
         "crates/core/noko-pkg/src/store_lock.rs",
         "crates/core/noko-pkg/src/pkgtxn.rs",
         "crates/core/noko-pkg/src/pkgtxn_recover.rs",
@@ -245,6 +277,9 @@
         "crates/core/noko-pkg/src/publish/transport.rs",
         "crates/core/noko-pkg/src/publish/local/late_record_tests.rs",
         "crates/core/noko-pkg/src/package_store.rs",
+        "crates/core/noko-pkg/src/package_store/operations.rs",
+        "crates/core/noko-pkg/src/package_store/operations/recovery_tests.rs",
+        "crates/core/noko-pkg/src/package_store/operations/legacy_recovery_tests.rs",
         "crates/core/noko-pkg/tests/github_contract.rs",
         "crates/core/noko-pkg/tests/publish_contract.rs",
         "crates/core/noko-pkg/tests/publish_admission_contract.rs",
@@ -255,37 +290,15 @@
       "sharedPaths": [],
       "artifactRoots": [],
       "acceptanceCriteria": [
-        "`StoreGuard::try_shared`, `Phase::SyncingDb`, `DbSyncIntent`, `PackageDbSyncHook`, and `InstalledReader::with_shared_guard_and_lock_digest` implemented.",
+        "`StoreGuard::try_shared`, `Phase::SyncingDb`, `DbSyncIntent`, `PackageDbSyncHook`, `PackageStore::with_db_sync_hook`, and `InstalledReader::with_shared_guard_and_lock_digest` implemented and publicly exported.",
         "`store_txn/flat.rs` split so every file under `crates/core/noko-pkg/src/` is `< 1000` lines.",
         "`GitEnvironment` uses `configured_git_executable` with zero `NOKO_GIT_EXECUTABLE`/`RIELA_GIT_EXECUTABLE` env semantics.",
         "Scoped nextest, clippy, and fmt pass."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-pkg -E 'test(store_txn) | test(pkgtxn) | test(store_lock) | test(installed_integrity) | test(github_contract) | test(publish)'",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-pkg -E 'test(store_txn) | test(pkgtxn) | test(store_lock) | test(installed_integrity) | test(github_contract) | test(publish) | test(recovery)'",
         "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-pkg --all-targets -- -D warnings",
         "mise exec -- cargo fmt -p noko-pkg -- --check"
-      ]
-    },
-    {
-      "planId": "d39-04-surface-inventory",
-      "planPath": "impl-plans/active/d39-04-surface-inventory.md",
-      "dependsOn": [],
-      "writePaths": [
-        "crates/core/noko-surface/src/catalog_rows.rs",
-        "crates/core/noko-surface/tests/d25_inventory.rs",
-        "crates/core/noko-surface/tests/parity.rs"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "`catalog_rows.rs` updated with new D39 commands and zero retired path flags.",
-        "`d25_inventory.rs` and `parity.rs` updated with positive and negative D39 assertions.",
-        "`cargo nextest run -p noko-surface`, clippy, and fmt pass."
-      ],
-      "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-surface",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-surface --all-targets -- -D warnings",
-        "mise exec -- cargo fmt -p noko-surface -- --check"
       ]
     },
     {
@@ -318,10 +331,13 @@
         "formal/Oracle/Table.lean",
         "formal/Oracle/Coverage.lean",
         "formal/Oracle/Exclusions.lean",
-        "formal/Oracle.lean"
+        "formal/Oracle.lean",
+        "formal/.lake"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "formal/.lake"
+      ],
       "acceptanceCriteria": [
         "`ConfigPaths.lean` (6 theorems) and `WorkflowRegistryDb.lean` (7 theorems) created, imported, and proved sorry-free.",
         "`SessionStore.lean` updated to generation `15` and `ContainerSelection.lean` aligned to config-sourced overrides.",
@@ -365,10 +381,13 @@
         "testdata/formal/Core.SessionStore.manifest.json",
         "testdata/formal/Services.ContainerSelection.jsonl",
         "testdata/formal/Services.ContainerSelection.manifest.json",
-        "testdata/formal/registry.json"
+        "testdata/formal/registry.json",
+        "formal/.lake"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "formal/.lake"
+      ],
       "acceptanceCriteria": [
         "All 4 harness adapters and generators implemented and passing live oracle differential tests.",
         "All 7 mandatory `Core.WorkflowRegistryDb` contract cases explicitly covered in `gen/core/workflow_registry_db.rs`.",
@@ -414,6 +433,7 @@
         "src/composition/bots.rs",
         "src/composition/drones.rs",
         "src/composition/drones/launch.rs",
+        "src/composition/drones/launch_tests.rs",
         "src/composition/drones/turn.rs",
         "src/composition/parents.rs",
         "src/composition/graphql_bundle.rs",
@@ -425,6 +445,7 @@
         "src/composition/execution/resolve.rs",
         "src/composition/execution/build.rs",
         "src/composition/execution/build",
+        "src/composition/execution/tests/build.rs",
         "src/composition/execution/container.rs",
         "src/composition/execution/container/tests.rs",
         "src/composition/execution/external_callee.rs",
@@ -434,6 +455,9 @@
         "src/composition/execution/standalone_policy.rs",
         "src/composition/execution/agent_resume.rs",
         "src/composition/native_nodes.rs",
+        "src/composition/native_nodes/tests.rs",
+        "src/commands/work/package/local.rs",
+        "src/commands/work/package/publish.rs",
         "src/commands/maintenance/storage_container.rs",
         "src/commands/sandbox.rs",
         "src/cli/toplevel.rs",

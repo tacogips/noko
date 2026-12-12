@@ -9,6 +9,7 @@
   - `design-docs/specs/design-work-pkg-registry.md` (Binding Baselines, §1.3)
   - `design-docs/specs/decisions.md` (`D39`)
 - **Write Paths**:
+  - `crates/core/noko-pkg/src/lib.rs`
   - `crates/core/noko-pkg/src/store_lock.rs`
   - `crates/core/noko-pkg/src/pkgtxn.rs`
   - `crates/core/noko-pkg/src/pkgtxn_recover.rs`
@@ -21,6 +22,9 @@
   - `crates/core/noko-pkg/src/publish/transport.rs`
   - `crates/core/noko-pkg/src/publish/local/late_record_tests.rs`
   - `crates/core/noko-pkg/src/package_store.rs`
+  - `crates/core/noko-pkg/src/package_store/operations.rs`
+  - `crates/core/noko-pkg/src/package_store/operations/recovery_tests.rs`
+  - `crates/core/noko-pkg/src/package_store/operations/legacy_recovery_tests.rs`
   - `crates/core/noko-pkg/tests/github_contract.rs`
   - `crates/core/noko-pkg/tests/publish_contract.rs`
   - `crates/core/noko-pkg/tests/publish_admission_contract.rs`
@@ -56,7 +60,9 @@ Patterns to imitate: `crates/core/noko-pkg/src/store_lock.rs:StoreGuard::shared`
      - Legacy journal (`db_sync_intent.is_none()`): existing `RollBack`/`RollForward` unchanged.
      - `lock_changed == true`: `Preparing | ApplyingTrees`, or `CommittingLock` with `observed_lock == before_lock` -> `RollBack`; `observed_lock == after_lock` (`CommittingLock | SyncingDb | Committed`) -> `RollForward`.
      - `lock_changed == false`: `Preparing | ApplyingTrees` -> `RollBack`; `SyncingDb | Committed` -> `RollForward` (zero redundant lockfile rewrite!).
-3. `crates/core/noko-pkg/src/store_txn.rs`, `store_txn/flat.rs` (split into `store_txn/flat/`), and `package_store.rs`:
+3. `crates/core/noko-pkg/src/lib.rs`, `store_txn.rs`, `store_txn/flat.rs` (split into `store_txn/flat/`), `package_store.rs`, and `package_store/operations.rs` (plus `operations/{recovery_tests.rs,legacy_recovery_tests.rs}`):
+   - Re-export `pub use package_store::{DbSyncIntent, PackageDbSyncHook};` in `crates/core/noko-pkg/src/lib.rs` (and re-export them from `package_store.rs`) so Wave 2 (`d39-07`) can import `noko_pkg::{DbSyncIntent, PackageDbSyncHook}` cleanly.
+   - Update the direct `Record { ... }` struct literals in `package_store/operations.rs`, `package_store/operations/recovery_tests.rs`, and `package_store/operations/legacy_recovery_tests.rs` to initialize `db_sync_intent: None`, and add `PackageStore::with_db_sync_hook` in `package_store/operations.rs` threading the optional `&'a dyn PackageDbSyncHook` into `recover(...)` and transaction commit calls.
    - Define `pub trait PackageDbSyncHook`:
      - `fn prepare_intent(&self, guard: &StoreGuard, after_lock_digest: &str) -> Result<Option<DbSyncIntent>, String>;`
      - `fn on_roll_forward(&self, intent: &DbSyncIntent) -> Result<(), String>;`
@@ -103,6 +109,11 @@ Patterns to imitate: `crates/core/noko-pkg/src/store_lock.rs:StoreGuard::shared`
 - [ ] `store_txn/flat.rs` split so every file under `crates/core/noko-pkg/src/` is `< 1000` lines.
 - [ ] `GitEnvironment` uses `configured_git_executable` with zero `NOKO_GIT_EXECUTABLE`/`RIELA_GIT_EXECUTABLE` env semantics.
 - [ ] Scoped nextest, clippy, and fmt pass.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker addressed**: Adding `db_sync_intent: Option<DbSyncIntent>` to `pkgtxn::Record` requires updating three direct `Record { ... }` struct literals outside `d39-03b`'s original `writePaths`, and exposing `PackageDbSyncHook`/`DbSyncIntent` at crate root for Wave 2 (`d39-07`).
+- **Decision**: Authorized exact paths `crates/core/noko-pkg/src/lib.rs`, `crates/core/noko-pkg/src/package_store/operations.rs`, `crates/core/noko-pkg/src/package_store/operations/recovery_tests.rs`, and `crates/core/noko-pkg/src/package_store/operations/legacy_recovery_tests.rs` in `d39-03b-noko-pkg-sync-txn`'s `writePaths` (disjoint from all other plans). Specified `PackageStore::with_db_sync_hook` and crate-root re-exports for `DbSyncIntent` and `PackageDbSyncHook`.
 
 ## Progress Log
 

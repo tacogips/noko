@@ -36,7 +36,10 @@
   - `testdata/formal/Services.ContainerSelection.jsonl`
   - `testdata/formal/Services.ContainerSelection.manifest.json`
   - `testdata/formal/registry.json`
+  - `formal/.lake`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `formal/.lake`
 
 ## 1. Intent & Repository Context
 
@@ -97,6 +100,10 @@ Patterns to imitate: `crates/tooling/noko-formal-harness/src/adapters/foundation
 - [ ] All 7 mandatory `Core.WorkflowRegistryDb` contract cases explicitly covered in `gen/core/workflow_registry_db.rs`.
 - [ ] Only the 4 affected `testdata/formal/*` vector/manifest pairs and `registry.json` updated.
 - [ ] `mise run formal:verify` exits `0` cleanly.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 1)
+
+- **Decision**: Authorized `formal/.lake` in `writePaths` and `artifactRoots` for Wave 2 `d39-06-formal-harness-vectors` (sequentially ordered after Wave 1 `d39-05-lean-formal-specs` via `dependsOn`) so `mise run formal:verify` (which invokes `lake build`) is authorized to update generated Lake build outputs without blocking.
 
 ## Progress Log
 

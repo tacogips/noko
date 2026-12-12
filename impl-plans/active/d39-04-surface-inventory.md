@@ -1,7 +1,7 @@
 # Implementation Plan: D39-04 Surface Catalog Inventory Update (`noko-surface`)
 
 - **Plan ID**: `d39-04-surface-inventory`
-- **Status**: `Ready`
+- **Status**: `In Progress`
 - **Wave**: `1`
 - **Depends On**: `[]`
 - **Design References**:
@@ -65,10 +65,10 @@ Pattern to imitate: `crates/core/noko-surface/src/catalog_rows.rs` (`Operation {
 
 ## 7. Completion Criteria
 
-- [ ] `catalog_rows.rs` updated with new D39 commands and zero retired path flags.
-- [ ] `d25_inventory.rs` and `parity.rs` updated with positive and negative D39 assertions.
-- [ ] `cargo nextest run -p noko-surface`, clippy, and fmt pass.
+- [x] `catalog_rows.rs` updated with new D39 commands and zero retired path flags.
+- [x] `d25_inventory.rs` and `parity.rs` updated with positive and negative D39 assertions.
+- [x] `cargo nextest run -p noko-surface`, clippy, and fmt pass.
 
 ## Progress Log
 
-- _Pending Wave 1 execution._
+- 2026-12-12: Added D39 CLI catalog entries and removed eight retired options; added positive and global negative inventory assertions. Shared-tree nextest passed 24 tests; clippy and fmt passed. Independent review and finalization remain downstream.

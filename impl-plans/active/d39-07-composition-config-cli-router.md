@@ -35,6 +35,7 @@
   - `src/composition/bots.rs`
   - `src/composition/drones.rs`
   - `src/composition/drones/launch.rs`
+  - `src/composition/drones/launch_tests.rs`
   - `src/composition/drones/turn.rs`
   - `src/composition/parents.rs`
   - `src/composition/graphql_bundle.rs`
@@ -46,6 +47,7 @@
   - `src/composition/execution/resolve.rs`
   - `src/composition/execution/build.rs`
   - `src/composition/execution/build`
+  - `src/composition/execution/tests/build.rs`
   - `src/composition/execution/container.rs`
   - `src/composition/execution/container/tests.rs`
   - `src/composition/execution/external_callee.rs`
@@ -55,6 +57,9 @@
   - `src/composition/execution/standalone_policy.rs`
   - `src/composition/execution/agent_resume.rs`
   - `src/composition/native_nodes.rs`
+  - `src/composition/native_nodes/tests.rs`
+  - `src/commands/work/package/local.rs`
+  - `src/commands/work/package/publish.rs`
   - `src/commands/maintenance/storage_container.rs`
   - `src/commands/sandbox.rs`
   - `src/cli/toplevel.rs`
@@ -72,7 +77,7 @@ Wire the D39 composition root, `noko config {path,show,init,validate,set}` CLI s
 
 ## 2. Non-Goals & Forbidden Changes
 
-- Do NOT modify `src/commands/{workflow,work,run,session,services,maintenance/gc*,maintenance/doctor*,maintenance/storage.rs,plugin,node,rrun,call_step,workflow_call,security,voice,exec}*` in this plan (those belong to the 4 parallel Wave 3 plans; ONLY `src/commands/config.rs`, `src/commands/sandbox.rs`, and `src/commands/maintenance/storage_container.rs` are updated here so `cargo check -p noko --bins` compiles cleanly after `d39-03a` replaces `ContainerRegistry::resolve*`).
+- Do NOT modify `src/commands/{workflow,run,session,services,maintenance/gc*,maintenance/doctor*,maintenance/storage.rs,plugin,node,rrun,call_step,workflow_call,security,voice,exec}*` or `src/commands/work/{package.rs,package/sync.rs,package/execute.rs,package/support.rs,task*,specialist*}` in this plan (those belong to the 4 parallel Wave 3 plans; ONLY `src/commands/config.rs`, `src/commands/sandbox.rs`, `src/commands/maintenance/storage_container.rs`, and the `noko_pkg::github::{GitEnvironment,git_executable}` call sites in `src/commands/work/package/{local.rs,publish.rs}` are updated here so `cargo check -p noko --bins` compiles cleanly after Wave 1 `d39-03a`/`d39-03b`).
 - Do NOT delete transitional shims on `LocalSessionStore::open(Option<&Path>, &Composition)` or `resolve::classify/resolve` yet (Wave 4 `d39-12` removes them once all Wave 3 callers migrate).
 - **Mandatory file split**: `src/composition/execution/build.rs` is `952` lines. Extract DB snapshot reconstruction & `0700` `PinnedExecutionRoot` asset staging into a new submodule `src/composition/execution/build/db_stage.rs` so every touched `.rs` file stays strictly `< 1000` lines!
 
@@ -89,8 +94,8 @@ Patterns to imitate: `src/composition/env.rs:capture`, `src/composition/session_
    - `env::capture()` runs Stage A (returning `CaptureError::ConfigLocation` -> CLI exit `2` only on invalid `XDG_CONFIG_HOME` / missing `HOME`) and Stage B (stored in `Composition.config_admission` without aborting capture so `noko config {path,validate,init --force}` are always reachable!).
    - Expose `Composition::config_location(&self) -> &ConfigLocation`, `Composition::config_admission(&self) -> &ConfigAdmission`, `Composition::runtime_config(&self) -> Result<&RuntimeConfig, ConfigAdmissionError>`, `Composition::git_executable(&self) -> Result<Option<PathBuf>, ConfigAdmissionError>`, `Composition::voice_helper_override(&self) -> Option<PathBuf>` (reading `runtime_config().tools.voice_helper_path`, removing `NOKO_VOICE_HELPER_PATH`!).
    - Consolidate all legacy `~/.noko/config.toml` user-scope reads in `src/composition/{apple.rs,media.rs,plugin.rs,events.rs,events_dispatch.rs,events_dispatch/persona_grants.rs,serve.rs,grants.rs,execution/container.rs}` onto `ctx.config_location().path`!
-   - Update `src/composition/execution/container.rs` (and `container/tests.rs`), `src/composition/native_nodes.rs` (`lines 176, 224`), `src/commands/maintenance/storage_container.rs` (`lines 23-28`), and `src/commands/sandbox.rs` (`lines 246, 260`) to pass `DefaultContainerOverrides` from `ctx.runtime_config()?.default_container` to `noko_sandbox::ContainerRegistry::resolve*` / `resolve_workflow_*` (zero `NOKO_DEFAULT_CONTAINER_*` env reads, guaranteeing `cargo check -p noko --bins` compiles cleanly in Wave 2!).
-   - Update `src/composition/bots.rs` & `src/composition/drones/launch.rs` to source `git_executable` from `ctx.git_executable()?` instead of `NOKO_GIT_EXECUTABLE`/`RIELA_GIT_EXECUTABLE`.
+   - Update `src/composition/execution/container.rs` (and `container/tests.rs`, `src/composition/execution/tests/build.rs`), `src/composition/native_nodes.rs` (`lines 176, 224`) and `src/composition/native_nodes/tests.rs` (`line 320`), `src/composition/execution/build.rs` (`line 696`), `src/composition/execution_factory.rs` (`line 347`), `src/commands/maintenance/storage_container.rs` (`lines 23-28`), and `src/commands/sandbox.rs` (`lines 246, 260`) to pass `DefaultContainerOverrides` from `ctx.runtime_config()?.default_container` to `noko_sandbox::ContainerRegistry::resolve*`, `resolve_workflow_*`, and `ServerNativeHost::from_qualified_host_config` (zero `NOKO_DEFAULT_CONTAINER_*` env reads, guaranteeing `cargo check -p noko --bins` and `cargo nextest run -p noko --lib` compile cleanly in Wave 2!).
+   - Update `src/composition/bots.rs`, `src/composition/drones/launch.rs`, `src/composition/drones/launch_tests.rs`, and the `noko_pkg::github::{GitEnvironment,git_executable}` call sites in `src/commands/work/package/{local.rs,publish.rs}` to source `git_executable` from `ctx.git_executable()?` instead of `NOKO_GIT_EXECUTABLE`/`RIELA_GIT_EXECUTABLE`.
 3. `src/composition/session_store.rs` & `src/composition/stores.rs`:
    - Add `LocalSessionStore::open_configured(ctx: &Composition) -> Result<Self, SessionStoreError>` opening `ctx.runtime_config()?.paths.database` via `noko_store_sqlite::schema::open_db_file` (creating private `0700` parent + `<parent>/.noko/session-locks`) and exposing `database_path(&self) -> &Path`.
    - Temporarily keep `LocalSessionStore::open(path: Option<&Path>, ctx: &Composition)` delegating `None` to `open_configured(ctx)` so Wave 3 plans compile cleanly until `d39-12` deletes the old parameter.
@@ -139,6 +144,10 @@ Patterns to imitate: `src/composition/env.rs:capture`, `src/composition/session_
 - [ ] `TopLevel::Config` (`42` top-level commands) wired in `src/cli/` and `src/commands/mod.rs`.
 - [ ] All legacy `~/.noko/config.toml` user reads in `src/composition/` consolidated to `ctx.config_location().path`.
 - [ ] Every touched `.rs` file `< 1000` lines; `cargo check -p noko --bins` and scoped lib tests pass.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 1)
+
+- **Decision**: Aligned Wave 2 `d39-07-composition-config-cli-router` with the Wave 1 `d39-03a` (`ServerNativeHost::from_qualified_host_config` taking `DefaultContainerOverrides`) and `d39-03b` (`GitEnvironment` / `git_executable` taking `configured_git_executable`) contracts by authorizing exact paths `src/composition/native_nodes/tests.rs`, `src/composition/execution/tests/build.rs`, `src/composition/drones/launch_tests.rs`, `src/commands/work/package/local.rs`, and `src/commands/work/package/publish.rs` in `d39-07`'s `writePaths` (all sequentially ordered before Wave 3 `d39-09` and Wave 4 `d39-12`; zero same-wave overlap with sibling Wave 2 plan `d39-06`). Keep edits to `src/composition/execution/tests/build.rs` (`986` lines) strictly line-neutral.
 
 ## Progress Log
 

@@ -34,7 +34,10 @@
   - `formal/Oracle/Coverage.lean`
   - `formal/Oracle/Exclusions.lean`
   - `formal/Oracle.lean`
+  - `formal/.lake`
 - **Shared Paths**: `[]`
+- **Artifact Roots**:
+  - `formal/.lake`
 
 ## 1. Intent & Repository Context
 
@@ -52,7 +55,7 @@ Patterns to imitate: `formal/NokoSpec/Foundation/CliArgs.lean`, `formal/NokoSpec
 
 1. `formal/NokoSpec/Foundation/ConfigPaths.lean` + import in `formal/NokoSpec/Foundation.lean`:
    - Types: `ConfigError`, `ConfigPathSource` (`.xdg | .home`), `ConfigLocation`, `DefaultContainerConfig`, `ConfigFile`, `ResolvedRuntimePaths`.
-   - Executable functions: `isValidAbsPath (p : String) : Bool`, `resolveConfigPath (xdgConfigHome home : Option String) : Except ConfigError ConfigLocation`, `resolveRuntimePaths (home : String) (cfg : Option ConfigFile) : Except ConfigError ResolvedRuntimePaths`.
+   - Executable functions: `isValidAbsPath (p : String) : Bool`, `resolveConfigPath (xdgConfigHome home : Option String) : Except ConfigError ConfigLocation`, `resolveRuntimePaths (home : String) (cfg : Option ConfigFile) : Except ConfigError ResolvedRuntimePaths` (with exact defaults from `design-config-db-workflows.md` §2.1/§2.3/§2.4: `database = <home>/.noko/nokoapp/sessions/runtime-message-log.sqlite`, `artifact_root = <home>/.noko/nokoapp/artifacts`, `event_root = <home>/.noko/nokoapp/events`, `web_auth_root = <home>/.noko/web-auth`).
    - Proved theorems (exact names from §7.1):
      1. `xdg_takes_precedence_over_home`
      2. `empty_or_none_xdg_uses_home`
@@ -108,6 +111,11 @@ Patterns to imitate: `formal/NokoSpec/Foundation/CliArgs.lean`, `formal/NokoSpec
 - [ ] `ConfigPaths.lean` (6 theorems) and `WorkflowRegistryDb.lean` (7 theorems) created, imported, and proved sorry-free.
 - [ ] `SessionStore.lean` updated to generation `15` and `ContainerSelection.lean` aligned to config-sourced overrides.
 - [ ] Oracle groups, table, and coverage updated with zero `MISSING` items and clean `Audit.lean`.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker addressed**: `lake build` writes generated Lean build outputs to `formal/.lake`, which was absent from `writePaths` and `artifactRoots`.
+- **Decision**: Authorized `formal/.lake` in both `writePaths` and `artifactRoots` for `d39-05-lean-formal-specs` (tracked as a bounded digest/count artifact manifest, never full-content source snapshots; disjoint from all sibling Wave 1 plans). Also explicitly pinned `web_auth_root = <home>/.noko/web-auth` in `ConfigPaths.lean` to match `design-config-db-workflows.md` (§2.1, §2.3, §2.4) and amended `d39-01-config-paths-core`.
 
 ## Progress Log
 

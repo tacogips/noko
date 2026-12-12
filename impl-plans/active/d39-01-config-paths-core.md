@@ -50,7 +50,7 @@ Pattern to imitate: `crates/foundation/noko-cliargs/src/lib.rs` (pure `serde` + 
        - `None | Some("")` -> requires `home` to be `Some(h)` with `is_valid_abs_path(h)`, else `Err(MissingOrInvalidHome)`; returns `<home>/.config/noko/config.toml` with `ConfigPathSource::Home`.
      - `pub fn resolve_runtime_paths(home: &str, cfg: Option<&ConfigFile>) -> Result<ResolvedRuntimePaths, ConfigPathError>`:
        - Validates `is_valid_abs_path(home)`.
-       - Computes exact defaults under `<home>/.noko/nokoapp`: `database = <home>/.noko/nokoapp/sessions/runtime-message-log.sqlite`, `artifact_root = <home>/.noko/nokoapp/artifacts`, `event_root = <home>/.noko/nokoapp/events`, `web_auth_root = <home>/.noko/nokoapp/web-auth`, optional tools/url/container `None`.
+       - Computes exact defaults matching `design-docs/specs/design-config-db-workflows.md` (§2.1, §2.3, §2.4): `database = <home>/.noko/nokoapp/sessions/runtime-message-log.sqlite`, `artifact_root = <home>/.noko/nokoapp/artifacts`, `event_root = <home>/.noko/nokoapp/events`, `web_auth_root = <home>/.noko/web-auth`, optional tools/url/container `None`.
        - Validates every present override path via `is_valid_abs_path`, validates `plugin_catalog_url` scheme (`https://` or `http://127.0.0.1` / `http://localhost` / `http://[::1]`), validates `default_container.runtime` if present (`docker | podman | apple-container`).
        - Strictly ignores any ad-hoc environment variables (takes no `EnvMap` parameter).
 
@@ -69,7 +69,7 @@ Pattern to imitate: `crates/foundation/noko-cliargs/src/lib.rs` (pure `serde` + 
 - `xdg = Some("relative/xdg"), home = Some("/Users/alice")` -> `Err(InvalidXdgConfigHome(_))` (no fallback to `HOME`).
 - `xdg = Some("/tmp/../escape"), home = Some("/Users/alice")` -> `Err(InvalidXdgConfigHome(_))`.
 - `xdg = None, home = None` or `home = Some("relative")` -> `Err(MissingOrInvalidHome)`.
-- `resolve_runtime_paths("/Users/alice", None)` -> all four default paths under `/Users/alice/.noko/nokoapp/...`.
+- `resolve_runtime_paths("/Users/alice", None)` -> `database = "/Users/alice/.noko/nokoapp/sessions/runtime-message-log.sqlite"`, `artifact_root = "/Users/alice/.noko/nokoapp/artifacts"`, `event_root = "/Users/alice/.noko/nokoapp/events"`, `web_auth_root = "/Users/alice/.noko/web-auth"`.
 - `resolve_runtime_paths` with relative or `..`-segment path in `database` / `artifact_root` / `event_root` / `web_auth_root` / `git_executable` / `voice_helper_path` -> `Err(InvalidAbsolutePath { .. })`.
 - `resolve_runtime_paths` with `"/tmp/app..data/noko.sqlite"` -> `Ok` (substring `..` allowed).
 - `resolve_runtime_paths` with invalid `default_container.runtime = Some("rkt")` -> `Err(InvalidDefaultContainer(_))`.
@@ -86,6 +86,11 @@ Pattern to imitate: `crates/foundation/noko-cliargs/src/lib.rs` (pure `serde` + 
 - [ ] Zero `std::env` or filesystem calls in `config_paths.rs`.
 - [ ] All unit tests in §5 pass under scoped nextest, clippy `-D warnings`, and `cargo fmt --check`.
 - [ ] File length `< 1000` lines.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker addressed**: Reconciled `paths.web_auth_root` default mismatch between `impl-plans/active/d39-01-config-paths-core.md` (`<home>/.noko/nokoapp/web-auth`) and the accepted design `design-docs/specs/design-config-db-workflows.md` (§2.1, §2.3, §2.4: `<home>/.noko/web-auth`).
+- **Decision**: The accepted design is authoritative. Updated §3 and §5 so `resolve_runtime_paths` defaults `web_auth_root` to `<home>/.noko/web-auth` (while `database`, `artifact_root`, and `event_root` default under `<home>/.noko/nokoapp/...`). No write-path changes required; aligned with `d39-05-lean-formal-specs` (`ConfigPaths.lean`).
 
 ## Progress Log
 

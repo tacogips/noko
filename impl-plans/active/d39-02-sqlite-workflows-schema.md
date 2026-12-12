@@ -1,7 +1,7 @@
 # Implementation Plan: D39-02 SQLite Schema Generation 15 & Compact-JSON Workflow Registry
 
 - **Plan ID**: `d39-02-sqlite-workflows-schema`
-- **Status**: `Ready`
+- **Status**: `In Progress`
 - **Wave**: `1`
 - **Depends On**: `[]`
 - **Design References**:
@@ -9,6 +9,9 @@
   - `design-docs/specs/design-workflow-runner.md` (§5.2)
   - `design-docs/specs/decisions.md` (`D39`)
 - **Write Paths**:
+  - `crates/foundation/noko-sqlitex/src/options.rs`
+  - `crates/foundation/noko-sqlitex/src/conn.rs`
+  - `crates/foundation/noko-sqlitex/tests/cancellation_and_modes.rs`
   - `crates/core/noko-store-sqlite/src/lib.rs`
   - `crates/core/noko-store-sqlite/src/policy.rs`
   - `crates/core/noko-store-sqlite/src/schema/mod.rs`
@@ -41,14 +44,18 @@ Upgrade `noko-store-sqlite` from schema generation `14` to `15`, generalize the 
 
 Patterns to imitate: `crates/core/noko-store-sqlite/src/schema/mod.rs:open_strict_read_only`, `crates/core/noko-store-sqlite/src/schema/preflight.rs:PinnedInspection`, `crates/core/noko-store-sqlite/src/definition_history.rs`.
 
-1. `crates/core/noko-store-sqlite/src/policy.rs`:
+1. `crates/foundation/noko-sqlitex/src/{options.rs,conn.rs}` & `crates/foundation/noko-sqlitex/tests/cancellation_and_modes.rs` (added in round-1 amendment to support strictly no-create writable recovery opens):
+   - Add `OpenMode::ReadWriteExisting` to `pub enum OpenMode` in `options.rs`.
+   - Implement `OpenMode::ReadWriteExisting` in `conn.rs`: fail closed with `SqlitexError::Io(std::io::Error::from(std::io::ErrorKind::NotFound))` when `!existing` BEFORE calling `create_dir_all` or `Connection::open_with_flags`; NEVER call `std::fs::create_dir_all`; open via `Connection::open_with_flags(path, rw)` (WITHOUT `OpenFlags::SQLITE_OPEN_CREATE`); set `writable = matches!(mode, OpenMode::ReadWriteCreate | OpenMode::ReadWriteExisting)` and `new = mode == OpenMode::ReadWriteCreate && !existing` (never treating `ReadWriteExisting` as new); honor `opts.nofollow`, `opts.enable_wal`, and `opts.max_supported_version`.
+   - Add tests in `crates/foundation/noko-sqlitex/tests/cancellation_and_modes.rs` verifying `OpenMode::ReadWriteExisting` fails with `NotFound` and creates zero parent dirs/DB/sidecars when absent, rejects symlinks when `nofollow = true`, and opens an existing DB read-write.
+2. `crates/core/noko-store-sqlite/src/policy.rs`:
    - `pub const CURRENT_GENERATION: u32 = 15;`
    - `pub const REGISTERED_SOURCES: &[u32] = &[2, 3, 9, 10, 11, 12, 13, 14];`
 2. `crates/core/noko-store-sqlite/src/schema/{mod.rs,preflight.rs,staged.rs,discard.rs}`:
    - Generalize `PinnedInspection::open_file(parent_dir: &Path, file_name: &str)` over the 4-entry set `[file_name, <file_name>-wal, <file_name>-shm, <file_name>-journal]`, exposing `main_dev_ino() -> Option<(u64, u64)>` on `ReadOnlyDatabase`.
    - `pub fn open_db_file(db_path: &Path) -> Result<Database, StoreError>`: splits `(parent_dir, file_name)`, keeps schema/session locks under `<parent_dir>/.noko/`, enforces all `0700`/`0600`/`O_NOFOLLOW`/single-link/`ExclusiveRootAuthority` invariants, executes `workflows::SCHEMA` idempotently inside the `BEGIN IMMEDIATE` migration transaction, seeds `catalog_authority(id = 1, authority_id = <uuid-v4>, created_at)` via `INSERT OR IGNORE`, and stamps `PRAGMA user_version = 15`.
    - `pub fn open_db_file_strict_read_only(db_path: &Path) -> Result<ReadOnlyDatabase, StoreError>`: non-mutating strict read-only opener (zero dir/file creation, zero sidecar creation, zero schema lockfile creation, zero WAL switch, zero schema migration); exposes `db.main_dev_ino() -> (u64, u64)`.
-   - `pub fn open_existing_gen15_db_file(db_path: &Path, expected_dev_ino: (u64, u64)) -> Result<Database, StoreError>`: strictly `create = false, migrate = false` writable opener; verifies existing single-link regular file matching `expected_dev_ino` AND `PRAGMA user_version == 15` BEFORE enabling WAL or opening read-write (returns `StoreError::ConcurrentProbeMutation` / `DatabaseAuthorityMismatch` if absent, drifted, or non-gen-15).
+   - `pub fn open_existing_gen15_db_file(db_path: &Path, expected_dev_ino: (u64, u64)) -> Result<Database, StoreError>`: strictly `create = false, migrate = false` writable opener using `OpenMode::ReadWriteExisting` (with `enable_wal: false` until verified, or after verifying pinned `(dev, ino)` and `PRAGMA user_version == 15` via read-only inspection); verifies existing single-link regular file matching `expected_dev_ino` AND `PRAGMA user_version == 15` BEFORE enabling WAL or mutating the database (returns `StoreError::ConcurrentProbeMutation` / `DatabaseAuthorityMismatch` if absent, drifted, or non-gen-15).
    - Keep `pub fn open(root: &Path)` and `pub fn open_strict_read_only(root: &Path)` as thin wrappers targeting `root.join("runtime-message-log.sqlite")`.
 3. `crates/core/noko-store-sqlite/src/workflows.rs` + `crates/core/noko-store-sqlite/src/workflows/`:
    - `schema.rs`: Exact SQLite DDL from `design-config-db-workflows.md` §4.2 (`catalog_authority`, `workflows`, `idx_workflows_package_owner`, `workflow_assets`, `workflow_id_claims`, `staged_sync_batches`, `staged_sync_assets`, `package_sync_state`) with every hardened `CHECK` constraint verbatim (including `length(CAST(... AS BLOB))` ASCII/NUL checks, `instr('/' || relative_path || '/', '/..')` component-wise traversal checks, `asset_kind IN ('file', 'dir')`, 64-hex `digest`/`sha256`/`intent_digest`, and `source_kind` ownership coupling).
@@ -91,19 +98,28 @@ Patterns to imitate: `crates/core/noko-store-sqlite/src/schema/mod.rs:open_stric
 
 ## 6. Verification Commands
 
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-sqlitex --test cancellation_and_modes` — all pass, exit `0`.
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-store-sqlite -E 'test(workflows) | test(schema) | test(policy) | test(definition) | test(nested_phase4b) | test(riela_gen13)'` — all pass, exit `0`.
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-retention -E 'test(store_layout)'` — all pass, exit `0`.
-- `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-store-sqlite -p noko-retention --all-targets -- -D warnings` — exit `0`.
-- `mise exec -- cargo fmt -p noko-store-sqlite -p noko-retention -- --check` — exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-sqlitex -p noko-store-sqlite -p noko-retention --all-targets -- -D warnings` — exit `0`.
+- `mise exec -- cargo fmt -p noko-sqlitex -p noko-store-sqlite -p noko-retention -- --check` — exit `0`.
 
 ## 7. Completion Criteria
 
 - [ ] `CURRENT_GENERATION == 15` and `REGISTERED_SOURCES == &[2, 3, 9, 10, 11, 12, 13, 14]`; `tests/{schema,policy,nested_phase4b,riela_gen13}.rs` updated and passing.
+- [ ] `noko-sqlitex::OpenMode::ReadWriteExisting` implemented and tested (never creates parent dirs or DB files when absent).
 - [ ] `open_db_file`, `open_db_file_strict_read_only`, and `open_existing_gen15_db_file` implemented and tested.
 - [ ] All gen-15 tables, `workflows/` submodules, `temp.ephemeral_*` tables, and unified `definition_history` write seam implemented.
 - [ ] `noko-retention::store_layout::admit_db_file` implemented with zero `--session-store` guidance.
 - [ ] Every touched `.rs` file `< 1000` lines; zero `unsafe` code; scoped nextest, clippy, and fmt pass.
 
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker addressed**: `open_existing_gen15_db_file` requires a strictly no-create writable SQLite open mode, but `noko-sqlitex` only exposed `OpenMode::ReadWriteCreate` and its files were outside `d39-02`'s `writePaths`.
+- **Decision**: Authorized exact paths `crates/foundation/noko-sqlitex/src/options.rs`, `crates/foundation/noko-sqlitex/src/conn.rs`, and `crates/foundation/noko-sqlitex/tests/cancellation_and_modes.rs` in `d39-02-sqlite-workflows-schema`'s `writePaths` (disjoint from all other plans). Specified additive `OpenMode::ReadWriteExisting` contract (fail closed `NotFound` if absent, zero `create_dir_all`, no `SQLITE_OPEN_CREATE`, `writable = true`, `new = false`) and added scoped `noko-sqlitex` verification commands.
+
 ## Progress Log
 
-- _Pending Wave 1 execution._
+- 2026-12-12: Added the design-section 4.2 DDL as an unwired schema constant and generalized pinned inspection, staged copies, and discard for configurable basenames. The DDL was checked in an in-memory SQLite database; Rust verification and all completion criteria remain pending.
+
+- 2026-12-12: Added configured-path read-write and strict read-only opener scaffolding. Blocked: `noko-sqlitex::Database` only exposes `OpenMode::ReadWriteCreate`, which unconditionally permits creation; the required no-create gen-15 opener needs a new API in `crates/foundation/noko-sqlitex/src/{options,conn}.rs`, outside this plan’s write paths. Required Rust verification remains pending.
