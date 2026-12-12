@@ -16,12 +16,14 @@ pub mod start;
 use crate::error::WorkStoreError;
 use noko_session::store::StoreError;
 use noko_store_sqlite::policy::CURRENT_GENERATION;
-use noko_store_sqlite::schema::{ReadOnlyDatabase, open_strict_read_only};
+use noko_store_sqlite::schema::{
+    ReadOnlyDatabase, open_db_file_strict_read_only, open_strict_read_only,
+};
 use std::path::Path;
 
 fn require_work_generation(generation: i64, path: &Path) -> Result<(), WorkStoreError> {
-    // Generation 14 adds Git lineage without changing the generation 13 Work tables.
-    if generation == 13 || generation == i64::from(CURRENT_GENERATION) {
+    // Generations 14 and 15 add Git lineage and workflow catalog tables without changing Work tables.
+    if matches!(generation, 13 | 14) || generation == i64::from(CURRENT_GENERATION) {
         return Ok(());
     }
     Err(WorkStoreError::IncompatibleSchemaGeneration {
@@ -31,12 +33,32 @@ fn require_work_generation(generation: i64, path: &Path) -> Result<(), WorkStore
     })
 }
 
+/// Open an existing compatible database file without creating files or modifying its schema.
+/// Missing databases are reported as `None`.
+pub fn open_read_only_db_file(db_path: &Path) -> Result<Option<ReadOnlyDatabase>, WorkStoreError> {
+    let db = match open_db_file_strict_read_only(db_path) {
+        Ok(db) => db,
+        Err(StoreError::NotFound) => return Ok(None),
+        Err(error) => return Err(WorkStoreError::Backend(error.to_string())),
+    };
+    let generation: i64 = db
+        .connection()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| WorkStoreError::Backend(error.to_string()))?;
+    require_work_generation(generation, db_path)?;
+    Ok(Some(db))
+}
+
 /// Open an existing compatible database without creating files or modifying its schema.
 /// Missing databases are reported as `None`.
 pub fn open_read_only(root: &Path) -> Result<Option<ReadOnlyDatabase>, WorkStoreError> {
-    if matches!(std::fs::symlink_metadata(root), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-    {
-        return Ok(None);
+    let meta = match std::fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(WorkStoreError::Backend(error.to_string())),
+    };
+    if meta.file_type().is_file() {
+        return open_read_only_db_file(root);
     }
     let db = match open_strict_read_only(root) {
         Ok(db) => db,

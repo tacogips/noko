@@ -164,16 +164,16 @@ fn fixture(
         previous_outputs: vec![],
         digest: LaunchDigest("0".repeat(64)),
     };
-    let context = Composition {
-        parity_overrides: overrides,
-        env: [("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()))]
+    let context = Composition::from_parts(
+        overrides,
+        [("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()))]
             .into_iter()
             .collect(),
-        home: root.clone(),
-        cwd: checkout.clone(),
-        app_root: app,
-        executable: root.join("noko"),
-    };
+        root.clone(),
+        checkout.clone(),
+        app,
+        root.join("noko"),
+    );
     (
         temp,
         LocalDroneLauncher::new(context, checkout, None, None),

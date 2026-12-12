@@ -1,12 +1,17 @@
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 struct Harness {
     root: tempfile::TempDir,
-    fixture: PathBuf,
+    env: IsolatedNokoEnv,
     scenario: PathBuf,
     store: PathBuf,
 }
@@ -14,21 +19,22 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
+        let env = IsolatedNokoEnv::new();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
+        env.register_workflow_path(&fixture);
         let scenario = root.path().canonicalize().unwrap().join("scenario.json");
         std::fs::write(&scenario, r#"{"mode":"strict","nodes":{"one":[{"error":"unselected step executed"}],"two":[{"output":{"value":2}}]}}"#).unwrap();
-        let store = root.path().canonicalize().unwrap().join("sessions");
+        let store = env.database_path().to_path_buf();
         Self {
             root,
-            fixture,
+            env,
             scenario,
             store,
         }
     }
     fn command(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .env_clear()
-            .env("HOME", self.root.path().canonicalize().unwrap())
+        self.env
+            .command()
             .current_dir(self.root.path().canonicalize().unwrap())
             .args(args)
             .output()
@@ -37,12 +43,10 @@ impl Harness {
     fn call(&self, command: &str) -> Output {
         self.command(&[
             command,
-            self.fixture.to_str().unwrap(),
+            "simple",
             "two",
             "--mock-scenario",
             self.scenario.to_str().unwrap(),
-            "--session-store",
-            self.store.to_str().unwrap(),
         ])
     }
 }
@@ -78,7 +82,7 @@ fn call_commands_reject_supervisor_mode() {
     let h = Harness::new();
     for command in ["call-step", "workflow-call"] {
         for flag in ["--supervisor-mode", "--supervisor-mode=true"] {
-            let output = h.command(&[command, h.fixture.to_str().unwrap(), "two", flag]);
+            let output = h.command(&[command, "simple", "two", flag]);
             assert_eq!(output.status.code(), Some(2), "{output:?}");
             assert!(
                 String::from_utf8_lossy(&output.stderr)
@@ -95,7 +99,7 @@ fn call_step_rejects_resume_with_mock_scenario() {
     let h = Harness::new();
     let output = h.command(&[
         "call-step",
-        h.fixture.to_str().unwrap(),
+        "simple",
         "two",
         "--mock-scenario",
         h.scenario.to_str().unwrap(),
@@ -114,12 +118,10 @@ fn call_step_unknown_continue_session_is_usage_error() {
     let h = Harness::new();
     let output = h.command(&[
         "call-step",
-        h.fixture.to_str().unwrap(),
+        "simple",
         "two",
         "--continue-session",
         "unknown-session",
-        "--session-store",
-        h.store.to_str().unwrap(),
     ]);
     assert_eq!(
         output.status.code(),
@@ -151,14 +153,13 @@ fn workflow_call_happy_path() {
         r#"{"mode":"strict","nodes":{"two":[{"output":{"value":2}}]}}"#,
     )
     .unwrap();
+    h.env.register_workflow_path(&target);
     let output = h.command(&[
         "workflow-call",
-        h.fixture.to_str().unwrap(),
-        target.to_str().unwrap(),
+        "simple",
+        "target",
         "--mock-scenario",
         scenario.to_str().unwrap(),
-        "--session-store",
-        h.store.to_str().unwrap(),
     ]);
     assert_synthetic_output(&output, json!({"value": 2}));
     let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -168,7 +169,7 @@ fn workflow_call_happy_path() {
     assert_eq!(envelope["output"], json!({"value": 2}));
     use noko_session::SnapshotLoader;
     let store = noko_store_sqlite::SqliteStore::from_database(
-        noko_store_sqlite::schema::open(&h.store).unwrap(),
+        noko_store_sqlite::schema::open_db_file(&h.store).unwrap(),
     );
     let child = store
         .load_snapshot(
@@ -189,15 +190,12 @@ fn workflow_call_happy_path() {
 #[test]
 fn workflow_call_unknown_caller_creates_no_session() {
     let h = Harness::new();
-    let output = h.command(&[
-        "workflow-call",
-        "missing-caller",
-        h.fixture.to_str().unwrap(),
-        "--session-store",
-        h.store.to_str().unwrap(),
-    ]);
+    let output = h.command(&["workflow-call", "missing-caller", "simple"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(!h.store.exists());
+    let list = h.command(&["session", "list", "--output", "json"]);
+    assert!(list.status.success(), "{list:?}");
+    let sessions: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert!(sessions.as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -213,7 +211,7 @@ fn call_step_rejects_non_catalog_options() {
         "--container-image",
         "--output",
     ] {
-        let output = h.command(&["call-step", h.fixture.to_str().unwrap(), "two", flag, "{}"]);
+        let output = h.command(&["call-step", "simple", "two", flag, "{}"]);
         assert_eq!(output.status.code(), Some(2), "{flag}: {output:?}");
     }
 }
@@ -228,16 +226,9 @@ fn rrun_synthetic_ref_is_not_resolvable() {
         r#"{"payload":{"value":42}}"#,
         "--output",
         "json",
-        "--session-store",
-        h.store.to_str().unwrap(),
     ]);
     assert!(output.status.success(), "{output:?}");
-    let output = h.command(&[
-        "run",
-        "noko/json-compose",
-        "--session-store",
-        h.store.to_str().unwrap(),
-    ]);
+    let output = h.command(&["run", "noko/json-compose"]);
     assert!(!output.status.success(), "{output:?}");
 }
 
@@ -387,40 +378,49 @@ fn call_step_prompt_variant_selects_variant() {
         r#"{"mode":"strict","nodes":{"two":[{"output":{"value":2}}]}}"#,
     )
     .unwrap();
-    // The base payload is invalid until the variant supplies a string prompt.
-    // A mock response alone would not establish which payload reached validation.
-    let baseline = h.command(&[
-        "call-step",
-        workflow.to_str().unwrap(),
-        "two",
-        "--mock-scenario",
-        scenario.to_str().unwrap(),
-        "--session-store",
-        h.store.to_str().unwrap(),
-    ]);
+    // Admission rejects an invalid base payload before any variant can be selected.
+    let baseline = h.command(&["workflow", "register", workflow.to_str().unwrap()]);
     assert!(!baseline.status.success(), "{baseline:?}");
-    let result = h.command(&[
-        "call-step",
-        workflow.to_str().unwrap(),
-        "two",
-        "--prompt-variant",
-        "short",
-        "--mock-scenario",
-        scenario.to_str().unwrap(),
-        "--session-store",
-        h.store.to_str().unwrap(),
-    ]);
+    std::fs::write(workflow.join("node.json"), r#"{"nodeType":"agent","executionBackend":"codex-agent","promptTemplate":"base-prompt-marker","promptVariants":{"short":{"promptTemplate":"selected-prompt-marker"}}}"#).unwrap();
+    h.env.register_workflow_path(&workflow);
+    use std::os::unix::fs::PermissionsExt;
+    let agent = h.root.path().join("fake-codex");
+    let turn_file = h.root.path().join("agent-turn");
+    std::fs::write(&agent, r#"#!/bin/sh
+IFS= read -r init || exit 10
+printf '%s\n' '{"id":0,"result":{}}'
+IFS= read -r initialized || exit 11
+IFS= read -r thread || exit 12
+printf '%s\n' '{"id":1,"result":{"thread":{"id":"thread-1"}}}'
+IFS= read -r turn || exit 13
+printf '%s\n' "$turn" > "$TURN_FILE"
+printf '%s\n' '{"id":2,"result":{"turn":{"id":"turn-1"}}}'
+printf '%s\n' '{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"id":"m1","type":"agentMessage","text":"{\"value\":2}"}}}'
+printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}'
+IFS= read -r shutdown || :
+"#).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let result = h
+        .env
+        .command()
+        .current_dir(h.root.path())
+        .env("NOKO_CODEX_AGENT_EXECUTABLE", &agent)
+        .env("TURN_FILE", &turn_file)
+        .args(["call-step", "variant", "two", "--prompt-variant", "short"])
+        .output()
+        .unwrap();
     assert_synthetic_output(&result, json!({"value":2}));
+    let turn = std::fs::read_to_string(&turn_file).unwrap();
+    assert!(turn.contains("selected-prompt-marker"), "{turn}");
+    assert!(!turn.contains("base-prompt-marker"), "{turn}");
     let missing = h.command(&[
         "call-step",
-        workflow.to_str().unwrap(),
+        "variant",
         "two",
         "--prompt-variant",
         "missing",
         "--mock-scenario",
         scenario.to_str().unwrap(),
-        "--session-store",
-        h.store.to_str().unwrap(),
     ]);
     assert_eq!(missing.status.code(), Some(2), "{missing:?}");
 }

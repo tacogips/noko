@@ -79,3 +79,4 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 ## Progress Log
 
 - 2026-12-12: Migrated `cli_session_terminal`, `cli_session_reconcile`, `cli_events_parity`, and `cli_success_loop` to `IsolatedNokoEnv`; scoped behavioral verification remains pending. The remaining migration is blocked by `src/commands/maintenance/gc/targets.rs` selecting a separate project database, contrary to the single-configured-database GC contract. Correct that out-of-scope production behavior before completing GC test migration and the full verification gates.
+- 2026-12-12: Rechecked the prior GC blocker at checkpoint `589c942`; project GC now selects `runtime.paths.database` and `runtime.paths.artifact_root`. The remaining test migrations and scoped behavioral verification are still pending.

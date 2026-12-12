@@ -151,15 +151,7 @@ impl Invocation for TaskCommand {
                     return ExitStatus::Usage;
                 }
             };
-            let Some(root) = runtime_cfg
-                .paths
-                .database
-                .parent()
-                .map(std::path::Path::to_path_buf)
-            else {
-                eprintln!("configured database path has no parent directory");
-                return ExitStatus::Usage;
-            };
+            let root = runtime_cfg.paths.database.clone();
             match self.action.as_str() {
                 "handovers" => match noko_work::workstore::handover::awaiting_handovers(&root) {
                     Ok(rows) => {

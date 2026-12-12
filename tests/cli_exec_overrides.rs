@@ -264,7 +264,8 @@ fn standalone_workflow_runs_installed_plugin_with_scoped_listener() {
     let flow = h.root.path().join("fixture-workflow");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"fixture-action/run","config":{}}],"steps":[{"id":"run","nodeId":"run"}]}"#).unwrap();
-    h.env.register_workflow_path(&flow);
+    let registration = h.command(&["workflow", "register", flow.to_str().unwrap()]);
+    assert!(registration.status.success(), "{registration:?}");
     let output = h.command(&["run", "fixture", "--output", "json"]);
     assert!(output.status.success(), "{output:?}");
     // One-shot hosting is silent: callers parse stderr as the error object.
