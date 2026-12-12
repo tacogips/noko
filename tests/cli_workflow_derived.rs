@@ -169,20 +169,18 @@ fn derived_workflow_definition_show_and_export() {
     );
     let declaration = shown["authoredFiles"]["workflow.json"].as_str().unwrap();
     let stored: serde_json::Value = serde_json::from_str(declaration).unwrap();
-    assert_eq!(stored["id"], "derived");
-    assert_eq!(stored["nodes"][0]["id"], "worker");
-    assert_eq!(stored["steps"][0]["id"], "worker");
-    assert!(stored.get("extends").is_none());
+    assert_eq!(stored["workflowId"], "derived");
+    assert_eq!(stored["extends"]["workflowId"], "base");
+    assert_eq!(stored["extends"]["agentNodePatch"]["model"], "patched");
+    assert_eq!(
+        declaration,
+        fs::read_to_string(root.join("source/derived/workflow.json")).unwrap()
+    );
     assert_eq!(
         serde_json::to_string(&stored).unwrap().len(),
         declaration.len()
     );
-    let node_file = shown["authoredFiles"]["nodes/worker.json"]
-        .as_str()
-        .unwrap();
-    let node: serde_json::Value = serde_json::from_str(node_file).unwrap();
-    assert_eq!(node["model"], "patched");
-    assert_eq!(shown["authoredFiles"].as_object().unwrap().len(), 2);
+    assert_eq!(shown["authoredFiles"].as_object().unwrap().len(), 1);
 
     let (ok, out, err) = definition("history", &[]);
     assert!(ok, "{out}{err}");
@@ -200,11 +198,8 @@ fn derived_workflow_definition_show_and_export() {
         fs::read_to_string(root.join("exported/workflow.json")).unwrap(),
         declaration
     );
-    assert_eq!(
-        fs::read_to_string(root.join("exported/nodes/worker.json")).unwrap(),
-        node_file
-    );
-    assert_eq!(fs::read_dir(root.join("exported")).unwrap().count(), 2);
+    assert!(!root.join("exported/nodes/worker.json").exists());
+    assert_eq!(fs::read_dir(root.join("exported")).unwrap().count(), 1);
 
     let (ok, out, err) = definition("update-prompt", &["--text", "new prompt"]);
     assert!(

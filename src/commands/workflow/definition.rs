@@ -372,6 +372,11 @@ impl Invocation for Definition {
                             ));
                             let workflow_id_for_resolver =
                                 noko_workflow::model::WorkflowId::new(&snapshot.record.id).ok();
+                            let ctx_for_resolver = ctx.clone();
+                            let visibility_for_resolver =
+                                crate::composition::execution::resolve::caller_visibility_for(
+                                    &ctx.cwd, None,
+                                );
                             move |overlay| {
                                 use noko_registry::bundle::resolved::{BundleSource, load_bundle};
                                 let source = BundleSource::overlay(overlay_path.clone(), overlay)
@@ -379,19 +384,23 @@ impl Invocation for Definition {
                                         noko_registry::definition::service::EditError::InvalidInput
                                     })?
                                     .with_definition_capture();
+                                let store_for_resolver = LocalSessionStore::open(&ctx_for_resolver)
+                                    .map_err(|_| {
+                                        noko_registry::definition::service::EditError::InvalidInput
+                                    })?;
                                 load_bundle(
                                     source,
                                     workflow_id_for_resolver.as_ref(),
                                     None,
                                     16 * 1024 * 1024,
                                     &crate::composition::execution::build::db_stage::NoSharedNodes,
-                                    |_| {
-                                        Err(noko_registry::bundle::resolved::BundleError::Shared(
-                                            noko_registry::bundle::noderef::NodeRefError::Source(
-                                                "parent lookup unsupported in inline definition edit"
-                                                    .into(),
-                                            ),
-                                        ))
+                                    |parent_ref| {
+                                        super::db_helpers::resolve_db_parent(
+                                            &ctx_for_resolver,
+                                            &store_for_resolver,
+                                            &visibility_for_resolver,
+                                            parent_ref.as_str(),
+                                        )
                                     },
                                 )
                                 .map_err(|_| {

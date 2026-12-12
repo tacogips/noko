@@ -77,10 +77,10 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## 7. Completion Criteria
 
-- [ ] `tests/cli_inventory.rs` updated to `42` commands including `"config"`.
-- [ ] All 21 files migrated to `IsolatedNokoEnv`, `--file` external validation, DB workflow registration, and `XDG_CONFIG_HOME/noko/config.toml`.
-- [ ] All 21 integration test targets pass under scoped nextest.
-- [ ] Every touched `.rs` file `< 1000` lines.
+- [x] `tests/cli_inventory.rs` updated to `42` commands including `"config"`.
+- [x] All 21 files migrated to `IsolatedNokoEnv`, `--file` external validation, DB workflow registration, and `XDG_CONFIG_HOME/noko/config.toml`.
+- [x] All 21 integration test targets pass under scoped nextest.
+- [x] Every touched `.rs` file `< 1000` lines.
 
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
 
@@ -111,3 +111,5 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 - 2026-12-13 continuation: the previously failing validation diagnostic passes at checkpoint `818a5d05`. Migrated `cli_work_specialist.rs` to isolated HOME/XDG and valid DB registration while retaining its existing catalog-file assertion. Focused nextest ran two tests: one passed and `specialist_catalog_refresh` failed because `src/commands/work/specialist.rs` no longer writes `.noko/specialist-catalog.json`. The plan prohibits dropping behavioral assertions; reconcile the persistence requirement with the production owner before proceeding. The pre-edit aggregate ran 85/142 tests (84 passed, one failed on the former loose fixture). Current crate fmt reports sibling-owned `tests/cli_d39_db_workflows_and_packages.rs`, `tests/cli_run_instance.rs`, and `tests/cli_run_overrides.rs`. Remaining migrations and final gates are incomplete. Evidence: `nextest-recheck-20261213.log`, `nextest-aggregate-checkpoint-818a5d05.log`, `nextest-specialist-repair-02-20261213.log`, and `fmt-specialist-20261213.log` under the plan evidence directory.
 
 - 2026-12-13 continuation: migrated `cli_workflow.rs`, `cli_workflow_attachment.rs`, `cli_media_attachment.rs`, and the catalog fixture in `drone_launcher.rs` to isolated configuration and database registration. Focused workflow and attachment targets passed 6/6 and 2/2. The media target has no runnable tests on macOS (existing Linux-only ignored Docker test). The drone target ran 8 tests: 7 passed and 1 failed because registration rejects the fixture's `tags` field, which the existing catalog assertion requires. Reconcile workflow schema and catalog metadata preservation in production outside this plan's write paths, then rerun the failed test, target, and required aggregate. The pre-migration aggregate ran 119/142 with 118 passed and one attachment failure since fixed. `orchestration_e2e.rs`, final aggregate, and formatting remain pending. Evidence: `nextest-cli-workflow-agent-20261213.log`, `nextest-workflow-attachment-agent-20261213.log`, `nextest-media-attachment-agent-20261213.log`, `nextest-drone-launcher-agent-20261213.log`, and `nextest-aggregate-20261213-c.log` under the plan evidence directory.
+
+- 2026-12-13 continuation: migrated `orchestration_e2e.rs` to isolated HOME/XDG configuration and registered the workflow in SQLite. Previously blocked drone and specialist targets now pass 14/14 and 26/26. The final-source 21-target aggregate passes 142/142 and crate formatting passes; all 21 assigned Rust files are below 1000 lines. Evidence: `nextest-aggregate-final-20261213-d.log` and `fmt-final-20261213-d.log` under the plan evidence directory. Formal reviews and workflow finalization remain downstream.

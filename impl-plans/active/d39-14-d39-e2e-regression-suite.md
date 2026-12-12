@@ -63,7 +63,7 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 ## 7. Completion Criteria
 
 - [x] Both D39 E2E regression test files implemented with all 14 named test cases and their required behavior.
-- [ ] All tests pass under scoped nextest, clippy `-D warnings`, and `cargo fmt --check`.
+- [x] All tests pass under scoped nextest, clippy `-D warnings`, and `cargo fmt --check`.
 - [x] Each file `< 1000` lines.
 
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
@@ -104,3 +104,9 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 - 2026-12-13 continuation 3: Scoped nextest passed 14/14, clippy passed, and fmt passed. Evidence: `continuation-nextest-03.log`, `continuation-clippy-03.log`, and `continuation-fmt-03.log` in the plan evidence directory. The shared tree changed during verification; final stable integration verification and reviews remain downstream.
 
 - 2026-12-13 adversarial revision d39-14-adv-001: Strengthened the auth regression to check the configured credentials file and reject nested and legacy locations. Focused nextest failed 1/1 because `src/commands/security.rs` constructs a nested store. The production file is outside this plan’s write scope; d39-11 or the coordinator must repair it, or authorize a scope amendment. Then rerun the focused test and all three required gates. Evidence: `adv-001-focused.log` in the plan evidence directory.
+
+- 2026-12-13 passkey repair verification: Focused adversarial regression passed 1/1, the scoped suite passed 14/14, and clippy passed. The required format check failed on sibling-owned `tests/orchestration_e2e.rs:93`; its owner or the serial join must format it and rerun the gate. Evidence: `adv-001-current-unique.log`, `nextest-passkey-fix-current.log`, `clippy-passkey-fix-current.log`, and `fmt-passkey-fix-current.log` in the plan evidence directory. These checks ran on the shared tree; formal reviews remain downstream.
+
+- 2026-12-13 continuation after passkey verification: The required fmt check still fails on sibling-owned `tests/orchestration_e2e.rs:93`. The owner or serial join must format the file and rerun the check. Evidence: `tmp/d39-config-only-db-workflows/d39-14-d39-e2e-regression-suite/fmt-continuation-passkey-01.log`.
+
+- 2026-12-13 Step 6 resume: Scoped nextest passed 14/14, scoped clippy passed, and fmt passed on the shared tree. Evidence: `step6-resume-nextest.log`, `step6-resume-clippy.log`, and `step6-resume-fmt.log` in the plan evidence directory. Formal review and serial integration remain downstream.
