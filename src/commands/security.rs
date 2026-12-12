@@ -91,7 +91,7 @@ impl Invocation for Auth {
                     return ExitStatus::Usage;
                 }
             };
-            let result = PasskeyService::new(&web_auth_root, origin)
+            let result = PasskeyService::at_root(&web_auth_root, origin)
                 .and_then(|service| self.run(&service, origin));
             match result {
                 Ok(()) => ExitStatus::Success,
@@ -193,7 +193,8 @@ mod tests {
         let cmd = parse(TopLevel::Auth, &["invite".into(), "alice".into()]).unwrap();
         let status = cmd.execute(&ctx, CancellationToken::new()).await;
         assert_eq!(status, ExitStatus::Success);
-        assert!(configured_auth.join(".noko/web-auth").exists());
+        assert!(configured_auth.join("credentials.json").exists());
+        assert!(!configured_auth.join(".noko/web-auth").exists());
         assert!(!ignored_auth.exists());
     }
 }

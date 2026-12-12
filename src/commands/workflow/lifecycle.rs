@@ -130,9 +130,19 @@ impl Invocation for Lifecycle {
                         update_user_workflow(&store.store, &admitted, self.expected_revision)
                     }) {
                         Ok(rec) => {
-                            if let Err(err) =
-                                record_definition_version(&store, &admitted, "workflow update")
-                            {
+                            let authored_source =
+                                self.source.as_deref().filter(|s| *s != "-").map(|s| {
+                                    super::db_helpers::resolve_input_path(
+                                        &ctx.cwd,
+                                        std::path::Path::new(s),
+                                    )
+                                });
+                            if let Err(err) = record_definition_version(
+                                &store,
+                                &admitted,
+                                "workflow update",
+                                authored_source.as_deref(),
+                            ) {
                                 eprintln!("{err}");
                                 return ExitStatus::Failure;
                             }

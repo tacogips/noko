@@ -102,9 +102,18 @@ impl Invocation for Register {
             });
             match result {
                 Ok(record) => {
-                    if let Err(err) =
-                        record_definition_version(&store, &admitted, "workflow register")
-                    {
+                    let authored_source = (self.source != "-").then(|| {
+                        super::db_helpers::resolve_input_path(
+                            &ctx.cwd,
+                            std::path::Path::new(&self.source),
+                        )
+                    });
+                    if let Err(err) = record_definition_version(
+                        &store,
+                        &admitted,
+                        "workflow register",
+                        authored_source.as_deref(),
+                    ) {
                         eprintln!("{err}");
                         return ExitStatus::Failure;
                     }

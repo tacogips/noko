@@ -177,7 +177,12 @@ fn derived_workflow_definition_show_and_export() {
         serde_json::to_string(&stored).unwrap().len(),
         declaration.len()
     );
-    assert_eq!(shown["authoredFiles"].as_object().unwrap().len(), 1);
+    let node_file = shown["authoredFiles"]["nodes/worker.json"]
+        .as_str()
+        .unwrap();
+    let node: serde_json::Value = serde_json::from_str(node_file).unwrap();
+    assert_eq!(node["model"], "patched");
+    assert_eq!(shown["authoredFiles"].as_object().unwrap().len(), 2);
 
     let (ok, out, err) = definition("history", &[]);
     assert!(ok, "{out}{err}");
@@ -195,7 +200,11 @@ fn derived_workflow_definition_show_and_export() {
         fs::read_to_string(root.join("exported/workflow.json")).unwrap(),
         declaration
     );
-    assert_eq!(fs::read_dir(root.join("exported")).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(root.join("exported/nodes/worker.json")).unwrap(),
+        node_file
+    );
+    assert_eq!(fs::read_dir(root.join("exported")).unwrap().count(), 2);
 
     let (ok, out, err) = definition("update-prompt", &["--text", "new prompt"]);
     assert!(

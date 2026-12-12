@@ -1,30 +1,24 @@
 //! Real-engine regression, run explicitly on the isolated Linux guest.
 #![cfg(target_os = "linux")]
+#![forbid(unsafe_code)]
 
-use std::{os::unix::fs::PermissionsExt, path::Path, process::Command};
+#[path = "common/config_db.rs"]
+mod config_db;
 
-fn run(home: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", home)
-        .env("NOKO_STATE_DIR", home.join("state"))
-        .current_dir(home)
-        .args(args)
-        .output()
-        .unwrap()
+use config_db::IsolatedNokoEnv;
+
+fn run(env: &IsolatedNokoEnv, args: &[&str]) -> std::process::Output {
+    env.command().args(args).output().unwrap()
 }
 
 #[test]
 #[ignore = "requires the admitted local media image and Linux container engine"]
 fn cli_media_workflow_accepts_node_bound_attachment() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().canonicalize().unwrap();
-    let config = home.join(".noko");
-    std::fs::create_dir(&config).unwrap();
-    let config = config.join("config.toml");
-    std::fs::write(&config, "[media.tools]\ncontainer = 'media'\n").unwrap();
-    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.root();
+    env.set_config_with_extra("[media.tools]\ncontainer = 'media'\n");
     let output = run(
-        &home,
+        &env,
         &[
             "sandbox",
             "container",
@@ -46,6 +40,7 @@ fn cli_media_workflow_accepts_node_bound_attachment() {
     let workflow = home.join("workflow");
     std::fs::create_dir(&workflow).unwrap();
     std::fs::write(workflow.join("workflow.json"), br#"{"id":"fixture","nodes":[{"id":"audio","kind":"plugin","pluginId":"noko/audio-segments","version":"1","config":{"segmentSeconds":30}}],"steps":[{"id":"run","nodeId":"audio"}]}"#).unwrap();
+    env.register_workflow_path(&workflow);
     let samples = vec![0_u8; 16000 * 2];
     let mut wav = Vec::new();
     wav.extend_from_slice(b"RIFF");
@@ -63,22 +58,22 @@ fn cli_media_workflow_accepts_node_bound_attachment() {
     wav.extend_from_slice(&samples);
     std::fs::write(home.join("input.wav"), wav).unwrap();
     let denied = run(
-        &home,
+        &env,
         &[
             "workflow",
             "run",
-            "workflow",
+            "fixture",
             "--attach",
             "unbound=input.wav:source",
         ],
     );
     assert!(!denied.status.success());
     let output = run(
-        &home,
+        &env,
         &[
             "workflow",
             "run",
-            "workflow",
+            "fixture",
             "--attach",
             "audio=input.wav:source",
             "--output",

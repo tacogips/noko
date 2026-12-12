@@ -157,6 +157,7 @@ pub fn validate_raw_value(value: &Value) -> Result<(), Vec<ValidationIssue>> {
             "workflowId",
             "metadata",
             "description",
+            "tags",
             "prompts",
             "requiredEnvironment",
             "extends",

@@ -411,13 +411,27 @@ pub(super) fn record_definition_version(
     store: &LocalSessionStore,
     admitted: &AdmittedWorkflow,
     summary: &str,
+    authored_source: Option<&Path>,
 ) -> Result<(), String> {
     use noko_graphql::definition::sqlite::SqliteDefinitionStore;
     use noko_registry::definition::service::{
         DefinitionLifecycleStore, DefinitionService, ImportMode,
     };
 
-    let doc = build_definition_document(&admitted.definition_json, &admitted.payloads_json)?;
+    let mut doc = build_definition_document(&admitted.definition_json, &admitted.payloads_json)?;
+    if let Some(source) = authored_source {
+        let wf_file = if source.is_dir() {
+            source.join("workflow.json")
+        } else {
+            source.to_path_buf()
+        };
+        if let Ok(raw) = std::fs::read_to_string(&wf_file)
+            && noko_workflow::inherit::riela::is_derived(raw.as_bytes())
+        {
+            doc.authored_files.clear();
+            doc.authored_files.insert("workflow.json".into(), raw);
+        }
+    }
     let make_store = |expected_revision| SqliteDefinitionStore {
         store: store.store.clone(),
         name: admitted.id.clone(),

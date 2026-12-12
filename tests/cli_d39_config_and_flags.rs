@@ -344,5 +344,7 @@ fn d39_removed_env_vars_have_zero_effect() {
         .unwrap();
     code(&invite, 0);
     assert!(!legacy_root.exists());
-    assert!(env.web_auth_root().exists());
+    assert!(env.web_auth_root().join("credentials.json").is_file());
+    assert!(!env.web_auth_root().join(".noko").exists());
+    assert!(!env.home_dir().join(".noko/web-auth").exists());
 }

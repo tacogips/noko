@@ -222,8 +222,8 @@ pub(super) fn run_import(
         import_user_workflows_atomic(&store.store, &admitted_batch, overwrite)
     })
     .map_err(|e| format_catalog_error(&e))?;
-    for admitted in &admitted_batch {
-        record_definition_version(store, admitted, "workflow import")?;
+    for (admitted, source_path) in admitted_batch.iter().zip(sources.iter()) {
+        record_definition_version(store, admitted, "workflow import", Some(source_path))?;
     }
     Ok(records)
 }
