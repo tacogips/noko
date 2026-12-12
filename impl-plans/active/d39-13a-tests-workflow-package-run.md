@@ -1,0 +1,77 @@
+# Implementation Plan: D39-13A Integration Test Migration — Workflow, Package, and Run Suites
+
+- **Plan ID**: `d39-13a-tests-workflow-package-run`
+- **Status**: `Ready`
+- **Wave**: `5`
+- **Depends On**:
+  - `d39-12-cutover-archtest-and-test-helper`
+- **Design References**:
+  - `design-docs/specs/design-config-db-workflows.md` (§5.1, §5.2, §5.3, §5.4, §8)
+  - `design-docs/specs/decisions.md` (`D39`)
+- **Write Paths**:
+  - `tests/cli_bundle_container_command.rs`
+  - `tests/cli_canonical_plugin.rs`
+  - `tests/cli_canonical_symlink.rs`
+  - `tests/cli_exec.rs`
+  - `tests/cli_exec_overrides.rs`
+  - `tests/cli_installed_parent_commands.rs`
+  - `tests/cli_nested_cycle.rs`
+  - `tests/cli_package_derived.rs`
+  - `tests/cli_package_typed_paths.rs`
+  - `tests/cli_run_admission_diagnostics.rs`
+  - `tests/cli_run_fanout_change_tracking.rs`
+  - `tests/cli_run_instance.rs`
+  - `tests/cli_run_overrides.rs`
+  - `tests/cli_run_remote.rs`
+  - `tests/cli_work_package.rs`
+  - `tests/cli_work_package_callees.rs`
+  - `tests/cli_workflow_derived.rs`
+  - `tests/cli_workflow_paths.rs`
+  - `tests/cli_workflow_paths/definition.rs`
+  - `tests/cli_workflow_paths/self_improve.rs`
+- **Shared Paths**: `[]`
+
+## 1. Intent & Repository Context
+
+Migrate the 20 workflow, package, and run CLI integration test files (including `tests/cli_workflow_paths/{definition.rs,self_improve.rs}`) to the D39 isolation contract (`tests/common/config_db.rs`: `IsolatedNokoEnv` with per-test `XDG_CONFIG_HOME/noko/config.toml` and SQLite workflow registration/import), replacing all removed CLI path flags (`--session-store`, `--artifact-root`, `--workflow-definition-dir`, `--runtime-environment-file`, `--from-registry`, `--mutable`), loose `.noko/workflows` / `temporary-workflows` fixtures, and removed `NOKO_*` env vars while preserving every underlying behavioral assertion.
+
+## 2. Non-Goals & Forbidden Changes
+
+- Do NOT modify `tests/common/*`, `src/`, `crates/`, or any test file outside `Write Paths`.
+- Do NOT delete behavioral test assertions when migrating tests: convert setup to `IsolatedNokoEnv` + `noko workflow register`/`import` or `noko package install`/`temp-run`, and convert tests that specifically tested removed flags (like `--from-registry` or `--workflow-definition-dir`) to assert exit code `2` (usage error) or D39's DB-backed equivalent.
+- Keep every touched `.rs` file strictly under `1000` lines.
+
+## 3. Target Files, Exact Symbols & Signatures
+
+Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
+
+- In each of the 20 files listed in `Write Paths`:
+  - Add `mod common;` and use `common::config_db::IsolatedNokoEnv`.
+  - Replace `--session-store`, `--artifact-root`, `--workflow-definition-dir`, `--runtime-environment-file`, `--from-registry`, `--mutable`, `NOKO_GIT_EXECUTABLE`, `NOKO_DEFAULT_CONTAINER_*`, and loose `.noko/workflows` / `temporary-workflows` directories with `[paths]`, `[tools].git_executable`, `[sandbox.default_container]` in the isolated `config.toml` and explicit `noko workflow register` / `noko workflow import` / `noko package install` / `noko package temp-run`.
+  - In `cli_package_derived.rs`, verify user-scope packages remain independent of working directory while resolving through SQLite + guarded reader fence.
+  - In `cli_workflow_paths.rs`, `cli_workflow_paths/definition.rs`, and `cli_workflow_paths/self_improve.rs`, verify DB-only workflow lookup and `workflow definition` / `self-improve` publications through the shared claim-aware gate.
+
+## 4. Key Pitfalls & What Not To Do
+
+- Do NOT weaken test assertions or skip tests with `#[ignore]`.
+- **Near-1000-line file cap (`F-D39-PLAN-07`)**: `tests/cli_workflow_paths.rs` is already `984` lines. Keep edits strictly line-neutral or shorter (or move helper functions into `tests/cli_workflow_paths/definition.rs`) so it remains strictly `< 1000` lines!
+- Ensure test fixtures with `nodeFile` or bundle-local scripts are registered as bundle directories via `noko workflow register <dir>` so `workflow_assets` are captured cleanly before running `noko run <id>`.
+
+## 5. Test Cases
+
+- All 18 integration test binaries (covering all 20 files including `cli_workflow_paths/{definition.rs,self_improve.rs}`) compile and pass with zero references to removed CLI path flags or removed `NOKO_*` env vars.
+
+## 6. Verification Commands
+
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_bundle_container_command --test cli_canonical_plugin --test cli_canonical_symlink --test cli_exec --test cli_exec_overrides --test cli_installed_parent_commands --test cli_nested_cycle --test cli_package_derived --test cli_package_typed_paths --test cli_run_admission_diagnostics --test cli_run_fanout_change_tracking --test cli_run_instance --test cli_run_overrides --test cli_run_remote --test cli_work_package --test cli_work_package_callees --test cli_workflow_derived --test cli_workflow_paths` — all pass, exit `0`.
+- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+
+## 7. Completion Criteria
+
+- [ ] All 20 files migrated to `IsolatedNokoEnv` + DB workflow registration/import.
+- [ ] All 18 integration test targets pass under scoped nextest.
+- [ ] Every touched `.rs` file `< 1000` lines (specifically `tests/cli_workflow_paths.rs < 1000`).
+
+## Progress Log
+
+- _Pending Wave 5 execution._

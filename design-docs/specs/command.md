@@ -1,6 +1,8 @@
 # Command Design
 
-This document specifies the command-line interface, exit codes, environment variables, desktop launch flags, and Homebrew distribution units for **noko** (`D12`, `D14`, `D15`, `D16`, `D18`, `D19`, `D20`, `D21`).
+This document specifies the command-line interface, exit codes, environment variables, desktop launch flags, and Homebrew distribution units for **noko** (`D12`, `D14`, `D15`, `D16`, `D18`, `D19`, `D20`, `D21`, `D39`).
+
+> **D39 Supersession Notice ([design-config-db-workflows.md](design-config-db-workflows.md))**: Under binding decision `D39`, all per-command runtime path override flags (`--session-store`, `--artifact-root`, `--workflow-definition-dir`, `--event-root`, `--runtime-environment-file`), `--from-registry`, multi-store `gc --session-store`, and ad-hoc path environment variables (`NOKO_WEB_AUTH_ROOT`, `NOKO_PLUGIN_REGISTRY_URL`, `NOKO_GIT_EXECUTABLE`/`RIELA_GIT_EXECUTABLE`, `NOKO_VOICE_HELPER_PATH`, `NOKO_DEFAULT_CONTAINER_PROFILE`, `NOKO_DEFAULT_CONTAINER_RUNTIME`, `NOKO_DEFAULT_CONTAINER_IMAGE`) are removed and rejected with exit code `2` (or ignored for env vars). All storage/runtime paths come solely from `~/.config/noko/config.toml` (`$XDG_CONFIG_HOME/noko/config.toml` or `$HOME/.config/noko/config.toml`) managed by `noko config {path,show,init,validate,set}`, and all workflows are stored exclusively in SQLite as validated compact JSON. Historical per-command option tables below retain context only where not superseded by `D39`.
 
 ---
 
@@ -16,12 +18,12 @@ This document specifies the command-line interface, exit codes, environment vari
 
 `noko` uses typed parsers over `noko_cliargs::Scanner` (AMB-04 ratified); every route is registered in `noko-surface`.
 
-**Top-level subcommands (40; EXT-01 supersedes the AMB-22 count):**
+**Top-level subcommands (42; adds `tui` per `D28` and `config` per `D39`):**
 
 - Workflow (11): `run`, `workflow`, `package`, `node`, `rrun`, `session`, `loop`, `task`, `specialist`, `call-step`, `workflow-call`
-- Services (9): `plugin`, `serve`, `graphql`, `gql`, `events`, `routine`, `hook`, `instance`, `environment`
+- Services (10): `plugin`, `serve`, `tui`, `graphql`, `gql`, `events`, `routine`, `hook`, `instance`, `environment`
 - Catalog (2): `model`, `provider`
-- Maintenance (7): `memory`, `cache`, `doctor`, `storage`, `gc`, `setup`, `voice`
+- Maintenance & Config (8): `config`, `memory`, `cache`, `doctor`, `storage`, `gc`, `setup`, `voice`
 - Security and metadata (3): `auth`, `sandbox`, `version`
 - Extension (8): `send`, `research`, `topic`, `drone`, `mesh`, `board`, `knowledge`, `search`
 
@@ -39,6 +41,7 @@ Leaf commands (no nested subcommands): `gql`, `rrun`, `gc`, `version`, `call-ste
 | Apple built-in workflow plugins (`noko/apple-*`) | Excluded per `D16`: `noko-apple` and `noko-apple-reader` are standalone macOS CLI tools only. |
 | `package registry sync`, `workflow run --workflow-json`, `workflow run --workflow-json-file` | Stale upstream doc artifacts absent from runtime behavior; use `package temp-run` or `workflow register --mutable`. |
 | Deprecated alias binaries (`google-documents`, `google-marketing` reader alias) | Not carried over (`D14`, `D15`). |
+| Per-command path override flags (`--session-store`, `--artifact-root`, `--workflow-definition-dir`, `--event-root`, `--runtime-environment-file`), `--from-registry`, `workflow register --mutable` | Removed per `D39` ([design-config-db-workflows.md](design-config-db-workflows.md)); rejected with exit code `2`. Configure paths in `~/.config/noko/config.toml` via `noko config` and manage workflows in SQLite via `noko workflow`. |
 
 ---
 
@@ -136,7 +139,10 @@ noko search <query> [--scope all|knowledge|tasks] [--topic <slug>] [--class <tag
 |---------|---------------------|
 | `workflow validate <workflow>` | `--scope`, `--output jsonl\|json\|text`, `--workflow-definition-dir <dir>`, `--executable`, `--structure`, `--host <host>`, `--strict-host`, `--working-dir` |
 | `workflow inspect\|usage <workflow>` | Same shared options as `validate` (`usage` is an alias of `inspect`) |
-| `workflow list [query]` | `--scope`, `--exclude-mutable`, `--activation active\|deactivated`, `--provenance mutable\|immutable`, `--description <text>`, `--output ...\|table` |
+| `workflow list [query]` | `--source user\|package`, `--package <name>`, `--scope auto\|user\|project`, `--activation active\|deactivated`, `--description <text>`, `--output ...\|table` (D39: DB-only caller-visible listing; `--exclude-mutable` removed) |
+| `workflow show <id>` | `--compact`, `--scope auto\|user\|project`, `--output text\|json` (D39: pretty-prints stored compact JSON by default; `--compact` prints verbatim minified JSON) |
+| `workflow import <path>...` | `--overwrite`, `--output text\|json` (D39: atomic file/bundle-to-DB user workflow import via `DefaultValidator::validate_with_payloads`) |
+| `workflow export <id>` | `--file <path>`, `--dir <dir>`, `--compact`, `--scope auto\|user\|project`, `--output text\|json` (D39: `--dir <dir>` required whenever payloads or file/directory assets are present; selects a top-level payload directory disjoint from all occupied asset roots — `nodes`, `.noko-exported-payloads`, `.noko-exported-payloads-1`, ... — explicitly wires `nodeFile` references in `workflow.json`, preserves execution metadata including `requiredEnvironment` and `stallRecovery`, and reconstructs file/directory assets for lossless re-import) |
 | `workflow status <workflow>` | `--output ...\|table` |
 | `workflow register <path> --mutable` | `--overwrite`, `--working-dir`, `--output` |
 | `workflow update <workflow> <path>` | `--scope auto\|project\|user`, `--origin-id <id>`, `--output` |
@@ -192,7 +198,8 @@ Remote runs require a workflow name and an authentication token. They reject `--
 | `package update <name\|github-tree-url>` | `--dry-run` |
 | `package remove <name>` | `--scope` |
 | `package checkout <github-dir-url>` | `--scope`, `--overwrite`, `--pre-install-check*` |
-| `package run\|temp-run <name\|dir\|archive>` | `--mock-scenario <path>`, workflow run options |
+| `package run\|temp-run <name\|dir\|archive>` | `--mock-scenario <path>`, workflow run options (D39: installed `<name>` runs from persistent SQLite `main.workflows` under scoped package owner; direct `<dir\|archive>` validates via `DefaultValidator::validate_with_payloads` and runs via connection-scoped SQLite `temp.ephemeral_workflows` with zero persistent catalog mutation; `--workflow-definition-dir` removed) |
+| `package sync` | `--scope user\|project\|all` (default `all`), `--output text\|json` (D39: idempotent reconciliation of verified installed packages from trusted lockfiles into SQLite `workflows` under scoped package owners) |
 | `package publish <workflow-dir>` | `--package-id <id>`, `--registry <id\|url>`, `--registry-local-path <path>`, `--branch <branch>`, `--create-pr`, `--pr-base <branch>`, `--yes`, `--dry-run` |
 | `package registry add\|list\|index` | `index <registry-root>`: `--destination`, `--registry <id>`, `--registry-url <url>`, `--check` |
 
@@ -433,6 +440,18 @@ The CLI exposes manager-session and manager-control operations through the Graph
 | `provider add` | `--id <id>` and `--driver <driver>` (required), `--custom-model <model-id>` (repeat), `--label`, `--account`, `--provider-name`, `--provider-proxy`, `--api-key-env <NAME>`, options |
 | `provider update <instance-id>` | `--custom-model <model-id>` or `--clear-custom-models` (mutually exclusive), `--label`, `--account`, `--provider-name`, `--provider-proxy`, `--api-key-env <NAME>`, options |
 
+### 4.18 `config` (`D39`)
+
+Manages the single user configuration file (`$XDG_CONFIG_HOME/noko/config.toml` or `$HOME/.config/noko/config.toml`, mode `0600`), the sole source of truth for storage and runtime paths (`[paths]`, `[plugin.catalog]`, `[tools]`, `[sandbox.default_container]`). Composition capture resolves the config path first (Stage A; invalid `XDG_CONFIG_HOME` or missing `HOME` fails closed with exit `2` for all commands) and then admits the file (Stage B; invalid file content/permissions fail operational commands with exit `2` while keeping `config path`, `config validate`, and `config init --force` reachable). Full schema, precedence table, and validation rules live in [design-config-db-workflows.md](design-config-db-workflows.md).
+
+| Command | Flags | Behavior |
+|---------|-------|----------|
+| `config path` | `--output text\|json` | Print resolved config file path, resolution source (`xdg` or `home`), and existence (exit `0` even if file content is invalid). |
+| `config show` | `--effective`, `--output toml\|json` | Display persisted config or fully resolved effective config with defaults (exit `1` if file is invalid). |
+| `config init` | `--force`, `--output text\|json` | Create `0700` dir and `0600` default `config.toml` atomically (`--force` atomically replaces a recoverable regular file under a safe parent with exit `0`, and refuses symlinks, non-regular leaves, or unsafe parents with exit `1` leaving targets untouched). |
+| `config validate` | `--output text\|json` | Validate permissions, TOML syntax, path invariants, URLs, and default container settings; exits `0` when valid/absent, `1` with structured diagnostics when invalid, `2` on usage/locator error. |
+| `config set <key> <value>` | `--output text\|json` | Set an allowlisted typed dotted key, validate the full resulting config in memory, and write atomically (`0600`); exits `2` on unknown key/invalid value and `1` if existing file is corrupt. |
+
 ---
 
 ## 5. Standalone Tool Binaries, Official Plugins, and Homebrew Units
@@ -562,9 +581,10 @@ The following PDF exit codes refine the standalone convention in [section 3.2](#
 
 ### 6.1 Lookup and Child Export Rule
 
-1. Primary variables use the `NOKO_` prefix. When `NOKO_<X>` is unset, owning composition-root adapters optionally check the legacy `RIELA_<X>` fallback where listed below. `NOKO_<X>` always takes precedence.
-2. Node and plugin execution contracts exported to child processes emit `NOKO_*` (plus optional legacy `RIELA_*` workflow node aliases where compatibility mode is enabled) through a single `EnvMap` builder.
-3. No library crate calls `std::env::var` directly; `noko-archtest` enforces environment isolation in composition roots (`bins/*`).
+1. Under `D39` ([design-config-db-workflows.md](design-config-db-workflows.md)), **only** `XDG_CONFIG_HOME` and `HOME` locate the single configuration file (`config.toml`) at the composition root. Operator path-override variables (`NOKO_WEB_AUTH_ROOT`, `NOKO_PLUGIN_REGISTRY_URL`, `NOKO_GIT_EXECUTABLE`/`RIELA_GIT_EXECUTABLE`, `NOKO_VOICE_HELPER_PATH`, `NOKO_DEFAULT_CONTAINER_PROFILE`, `NOKO_DEFAULT_CONTAINER_RUNTIME`, `NOKO_DEFAULT_CONTAINER_IMAGE`) are removed and never read by production code.
+2. Primary non-path runtime variables use the `NOKO_` prefix. When `NOKO_<X>` is unset, owning composition-root adapters optionally check the legacy `RIELA_<X>` fallback where listed below. `NOKO_<X>` always takes precedence.
+3. Node and plugin execution contracts exported to child processes emit `NOKO_*` (plus optional legacy `RIELA_*` workflow node aliases where compatibility mode is enabled) through a single `EnvMap` builder.
+4. No library crate calls `std::env::var` directly; `noko-archtest` enforces environment isolation in composition roots (`bins/*`) and forbids references to removed `D39` path override env vars.
 
 ### 6.2 Core Runtime and Plugin Variables
 

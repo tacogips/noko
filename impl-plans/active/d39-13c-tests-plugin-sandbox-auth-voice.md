@@ -1,0 +1,71 @@
+# Implementation Plan: D39-13C Integration Test Migration — Plugin, Sandbox, Auth, Voice, and Direct Run Suites
+
+- **Plan ID**: `d39-13c-tests-plugin-sandbox-auth-voice`
+- **Status**: `Ready`
+- **Wave**: `5`
+- **Depends On**:
+  - `d39-12-cutover-archtest-and-test-helper`
+- **Design References**:
+  - `design-docs/specs/design-config-db-workflows.md` (§2.3, §6.2, §8)
+  - `design-docs/specs/decisions.md` (`D39`)
+- **Write Paths**:
+  - `tests/chat_end_to_end.rs`
+  - `tests/cli_auth.rs`
+  - `tests/cli_list_envelopes.rs`
+  - `tests/cli_plugin.rs`
+  - `tests/cli_plugin_acquire.rs`
+  - `tests/cli_sandbox_container.rs`
+  - `tests/cli_success_voice.rs`
+  - `tests/cli_voice.rs`
+  - `tests/examples_conformance.rs`
+  - `tests/run_apple_container.rs`
+  - `tests/run_apple_container/positive.rs`
+  - `tests/run_direct.rs`
+  - `tests/run_git_grant.rs`
+  - `tests/run_grants.rs`
+  - `tests/run_greeting_container.rs`
+- **Shared Paths**: `[]`
+
+## 1. Intent & Repository Context
+
+Migrate the 15 CLI integration test files (auth, plugin, sandbox, voice, chat, examples conformance, and direct run tests including `tests/run_apple_container/positive.rs`) to `tests/common/config_db.rs` (`IsolatedNokoEnv`), replacing `NOKO_WEB_AUTH_ROOT`, `NOKO_PLUGIN_REGISTRY_URL`, `NOKO_VOICE_HELPER_PATH`, `NOKO_DEFAULT_CONTAINER_*`, legacy `HOME/.noko/config.toml` user config writes, and removed CLI path flags with isolated `XDG_CONFIG_HOME/noko/config.toml` settings and DB-registered workflows.
+
+## 2. Non-Goals & Forbidden Changes
+
+- Do NOT modify `tests/common/*`, `src/`, `crates/`, or any test file outside `Write Paths`.
+- Do NOT skip tests with `#[ignore]` or remove security/conformance assertions.
+- Keep every touched `.rs` file strictly under `1000` lines.
+
+## 3. Target Files, Exact Symbols & Signatures
+
+Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
+
+- `tests/cli_auth.rs`: configure `[paths].web_auth_root` in `config.toml` instead of `NOKO_WEB_AUTH_ROOT` (and verify `NOKO_WEB_AUTH_ROOT` is ignored).
+- `tests/cli_plugin.rs`, `tests/cli_plugin_acquire.rs`, `tests/cli_list_envelopes.rs`: configure `[plugin.catalog].url` and user-scope `[plugin.exec]` in `XDG_CONFIG_HOME/noko/config.toml` instead of `NOKO_PLUGIN_REGISTRY_URL` / `~/.noko/config.toml`.
+- `tests/cli_voice.rs`, `tests/cli_success_voice.rs`: configure `[tools].voice_helper_path` instead of `NOKO_VOICE_HELPER_PATH`.
+- `tests/cli_sandbox_container.rs`, `tests/run_greeting_container.rs`, `tests/run_apple_container.rs`, and `tests/run_apple_container/positive.rs` (`line 77`): configure `[sandbox.default_container]` and Apple container settings in `IsolatedNokoEnv`'s `0600` `XDG_CONFIG_HOME/noko/config.toml` instead of `NOKO_DEFAULT_CONTAINER_*` or `HOME/.noko/config.toml`.
+- `tests/examples_conformance.rs`, `tests/chat_end_to_end.rs`, `tests/run_direct.rs`, `tests/run_git_grant.rs`, `tests/run_grants.rs`: register fixture workflows in SQLite via `IsolatedNokoEnv` instead of passing `--workflow-definition-dir` / `--session-store` / `--artifact-root`.
+
+## 4. Key Pitfalls & What Not To Do
+
+- Ensure `tests/cli_plugin.rs` and `tests/cli_plugin_acquire.rs` keep `0600` permissions on `XDG_CONFIG_HOME/noko/config.toml` and `0700` on parent dirs when writing `[plugin.exec]` / `[plugin.catalog]` settings.
+- In `tests/examples_conformance.rs`, import/register each example bundle into the isolated DB via `noko workflow register` / `import` and run by workflow ID.
+
+## 5. Test Cases
+
+- All 14 integration test binaries pass cleanly against the D39 binary.
+
+## 6. Verification Commands
+
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test chat_end_to_end --test cli_auth --test cli_list_envelopes --test cli_plugin --test cli_plugin_acquire --test cli_sandbox_container --test cli_success_voice --test cli_voice --test examples_conformance --test run_apple_container --test run_direct --test run_git_grant --test run_grants --test run_greeting_container` — all pass, exit `0`.
+- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+
+## 7. Completion Criteria
+
+- [ ] All 15 files migrated to `IsolatedNokoEnv` and D39 `config.toml` / DB workflow registration.
+- [ ] All 14 integration test targets pass under scoped nextest.
+- [ ] Every touched `.rs` file `< 1000` lines.
+
+## Progress Log
+
+- _Pending Wave 5 execution._

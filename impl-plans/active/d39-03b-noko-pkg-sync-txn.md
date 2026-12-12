@@ -1,0 +1,109 @@
+# Implementation Plan: D39-03B Package Store Non-Blocking Guards, Journal Sync Phase, and Config-Sourced Git
+
+- **Plan ID**: `d39-03b-noko-pkg-sync-txn`
+- **Status**: `Ready`
+- **Wave**: `1`
+- **Depends On**: `[]`
+- **Design References**:
+  - `design-docs/specs/design-config-db-workflows.md` (§2.3, §5.2.1, §5.2.2, §5.2.3, §5.2.4, §5.3)
+  - `design-docs/specs/design-work-pkg-registry.md` (Binding Baselines, §1.3)
+  - `design-docs/specs/decisions.md` (`D39`)
+- **Write Paths**:
+  - `crates/core/noko-pkg/src/store_lock.rs`
+  - `crates/core/noko-pkg/src/pkgtxn.rs`
+  - `crates/core/noko-pkg/src/pkgtxn_recover.rs`
+  - `crates/core/noko-pkg/src/store_txn.rs`
+  - `crates/core/noko-pkg/src/store_txn/flat.rs`
+  - `crates/core/noko-pkg/src/store_txn/flat`
+  - `crates/core/noko-pkg/src/installed.rs`
+  - `crates/core/noko-pkg/src/github.rs`
+  - `crates/core/noko-pkg/src/publish/local_git.rs`
+  - `crates/core/noko-pkg/src/publish/transport.rs`
+  - `crates/core/noko-pkg/src/publish/local/late_record_tests.rs`
+  - `crates/core/noko-pkg/src/package_store.rs`
+  - `crates/core/noko-pkg/tests/github_contract.rs`
+  - `crates/core/noko-pkg/tests/publish_contract.rs`
+  - `crates/core/noko-pkg/tests/publish_admission_contract.rs`
+  - `crates/core/noko-pkg/tests/publish_git_ownership_contract.rs`
+  - `crates/core/noko-pkg/tests/git_cancellation_contract.rs`
+  - `crates/core/noko-pkg/tests/installed_integrity.rs`
+- **Shared Paths**: `[]`
+
+## 1. Intent & Repository Context
+
+Extend `noko-pkg` with the non-SQL package-side primitives needed by D39's atomic journal-bound package-to-DB sync and reader fence: (1) non-blocking `StoreGuard::try_shared` (`LOCK_SH | LOCK_NB`), (2) `Phase::SyncingDb` + optional `DbSyncIntent` persisted in `.pkg-txn.json`, (3) an injectable `PackageDbSyncHook` trait invoked across both changed-lock (`lock_changed == true`) and unchanged-lock (`lock_changed == false`) commit/recovery paths without adding any SQL dependency to `noko-pkg`, (4) `InstalledReader` helpers exposing trusted lockfile digest under the held shared guard, and (5) config-sourced `configured_git_executable` replacing `NOKO_GIT_EXECUTABLE` / `RIELA_GIT_EXECUTABLE`.
+
+## 2. Non-Goals & Forbidden Changes
+
+- Do NOT add `rusqlite`, `noko-sqlitex`, or `noko-store-sqlite` to `noko-pkg` (forbidden by `noko-archtest`!). SQLite execution is injected via `PackageDbSyncHook` from `src/composition/package_sync.rs` in Wave 2.
+- Do NOT break backward compatibility with legacy pending journals lacking `db_sync_intent` (`#[serde(default, skip_serializing_if = "Option::is_none")]`).
+- **Mandatory file split**: `crates/core/noko-pkg/src/store_txn/flat.rs` is currently `973` lines and `store_txn.rs` is `910` lines. Split `flat.rs` into focused submodules under `crates/core/noko-pkg/src/store_txn/flat/` (e.g., `commit.rs`, `db_sync.rs`) BEFORE adding `Phase::SyncingDb` logic so every touched `.rs` file stays strictly `< 1000` lines!
+
+## 3. Target Files, Exact Symbols & Signatures
+
+Patterns to imitate: `crates/core/noko-pkg/src/store_lock.rs:StoreGuard::shared`, `crates/core/noko-pkg/src/store_txn/flat.rs:948-967`, `crates/core/noko-pkg/src/installed.rs:InstalledReader`.
+
+1. `crates/core/noko-pkg/src/store_lock.rs`:
+   - Add `StoreLockError::WouldBlock` variant.
+   - Add `pub fn try_shared(root: Root) -> Result<Self, StoreLockError>` using `LockFile::try_lock(LockMode::Shared)` (`LOCK_SH | LOCK_NB`), verifying regular single-link `.packages.lock` and `require_current_lock()`, returning `Err(StoreLockError::WouldBlock)` on contention without blocking.
+   - Add `pub fn has_pending_journal(&self) -> Result<bool, StoreLockError>` checking whether `.pkg-txn.json` exists inside the pinned root.
+2. `crates/core/noko-pkg/src/pkgtxn.rs` & `pkgtxn_recover.rs`:
+   - Add `Phase::SyncingDb` between `CommittingLock` and `Committed`.
+   - Define `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase", deny_unknown_fields)] pub struct DbSyncIntent`:
+     - `pub sync_tx_id: String`, `pub target_db_authority_id: String`, `pub target_db_path: String`, `pub intent_digest: String`, `pub store_scope: String`, `pub canonical_store_root: String`, `pub after_lock_digest: String`.
+   - Add `#[serde(default, skip_serializing_if = "Option::is_none")] pub db_sync_intent: Option<DbSyncIntent>` to the journal record struct.
+   - Update `pkgtxn_recover::classify`:
+     - Legacy journal (`db_sync_intent.is_none()`): existing `RollBack`/`RollForward` unchanged.
+     - `lock_changed == true`: `Preparing | ApplyingTrees`, or `CommittingLock` with `observed_lock == before_lock` -> `RollBack`; `observed_lock == after_lock` (`CommittingLock | SyncingDb | Committed`) -> `RollForward`.
+     - `lock_changed == false`: `Preparing | ApplyingTrees` -> `RollBack`; `SyncingDb | Committed` -> `RollForward` (zero redundant lockfile rewrite!).
+3. `crates/core/noko-pkg/src/store_txn.rs`, `store_txn/flat.rs` (split into `store_txn/flat/`), and `package_store.rs`:
+   - Define `pub trait PackageDbSyncHook`:
+     - `fn prepare_intent(&self, guard: &StoreGuard, after_lock_digest: &str) -> Result<Option<DbSyncIntent>, String>;`
+     - `fn on_roll_forward(&self, intent: &DbSyncIntent) -> Result<(), String>;`
+     - `fn on_roll_back(&self, intent: &DbSyncIntent) -> Result<(), String>;`
+     - `fn on_clean_store_startup(&self, canonical_store_root: &Path) -> Result<(), String>;` (cleans pre-journal orphaned claims while holding `StoreGuard::exclusive` after confirming no pending `.pkg-txn.json` exists).
+   - Commit sequence in `store_txn/flat/`:
+     1. After `recover(...)` confirms clean store under `StoreGuard::exclusive`, invoke `hook.on_clean_store_startup`.
+     2. In `Preparing`, call `hook.prepare_intent(guard, after_lock_digest)` and persist `record.db_sync_intent` in `.pkg-txn.json` BEFORE `ApplyingTrees`.
+     3. After `ApplyingTrees` verifies live trees:
+        - If `record.lock_changed`: transition to `CommittingLock`, persist journal, atomic rename `stage_lock -> lock` + `sync_dir(FullBarrier)`.
+        - If `record.db_sync_intent.is_some()`: transition to `Phase::SyncingDb` and persist journal (this is the durable commit decision point when `lock_changed == false`!), then call `hook.on_roll_forward(intent)`. If `on_roll_forward` fails, return error leaving `.pkg-txn.json` on disk in `Phase::SyncingDb` so readers remain fenced!
+        - Only after `on_roll_forward` succeeds: advance `record.phase = Phase::Committed`, persist journal, and call `retire(...)`.
+     4. On recovery `RollBack` when `record.db_sync_intent.is_some()`: call `hook.on_roll_back(intent)` BEFORE retiring journal; if `on_roll_back` returns error (e.g., `DatabaseAuthorityMismatch`), abort WITHOUT retiring journal!
+     5. On recovery `RollForward` when `record.db_sync_intent.is_some()`: call `hook.on_roll_forward(intent)` BEFORE advancing to `Phase::Committed` and retiring journal; if it fails, abort WITHOUT retiring journal!
+4. `crates/core/noko-pkg/src/installed.rs`:
+   - Expose `pub fn with_shared_guard_and_lock_digest<T>(&self, f: impl FnOnce(&StoreGuard, Option<&str>) -> Result<T, InstalledError>) -> Result<T, InstalledError>` so the DB reader fence (`src/composition/execution/resolve.rs`) can hold `StoreGuard::shared`, verify `.pkg-txn.json` absence + `guard.require_current_lock()?`, obtain the trusted SHA-256 lockfile digest, and read SQLite while holding the guard.
+5. `crates/core/noko-pkg/src/github.rs` & `src/publish/{local_git.rs,transport.rs}`:
+   - Replace `noko_git_executable` + `riela_git_executable` dual env-var fields on `GitEnvironment` with `pub configured_git_executable: Option<PathBuf>` (populated from `[tools].git_executable` in `config.toml`), simplifying `git_executable(configured: Option<&Path>, path_env: Option<OsString>, root: &Path)` and updating the 5 `noko-pkg` git/publish tests.
+
+## 4. Key Pitfalls & What Not To Do
+
+- Do NOT retire `.pkg-txn.json` if `on_roll_forward` or `on_roll_back` returns `Err`: leaving the journal in place keeps readers fenced and preserves Database A's claims until the operator restores the matching database!
+- Do NOT rewrite the lockfile on the `lock_changed == false` path: transitioning `ApplyingTrees -> SyncingDb` in `.pkg-txn.json` is the exact durable commit decision point.
+- Do NOT let `flat.rs`, `store_txn.rs`, or `tests/publish_contract.rs` (currently `958` lines) reach `1000` lines; keep `publish_contract.rs` edits strictly line-neutral.
+
+## 5. Test Cases
+
+- `StoreGuard::try_shared` succeeds when uncontended and returns `Err(StoreLockError::WouldBlock)` immediately while `StoreGuard::exclusive` is held.
+- Changed-lock `RollForward` after crash in `Phase::SyncingDb` replays `on_roll_forward` and retires only after hook returns `Ok`; hook `Err` leaves `.pkg-txn.json` in `Phase::SyncingDb` and `InstalledReader` continues failing closed.
+- Unchanged-lock (`lock_changed == false`): crash in `ApplyingTrees` classifies as `RollBack` (calls `on_roll_back`), crash in `SyncingDb` classifies as `RollForward` (calls `on_roll_forward`), zero lockfile rewrite.
+- `RollBack` hook failure leaves `.pkg-txn.json` pending on disk (never retires prematurely).
+- Legacy pending journal without `db_sync_intent` recovers identically to pre-D39 behavior.
+- `git_executable` uses `configured_git_executable` when provided and falls back to `PATH` lookup when `None` (zero `RIELA_GIT_EXECUTABLE` fallback).
+
+## 6. Verification Commands
+
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-pkg -E 'test(store_txn) | test(pkgtxn) | test(store_lock) | test(installed_integrity) | test(github_contract) | test(publish)'` — exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-pkg --all-targets -- -D warnings` — exit `0`.
+- `mise exec -- cargo fmt -p noko-pkg -- --check` — exit `0`.
+
+## 7. Completion Criteria
+
+- [ ] `StoreGuard::try_shared`, `Phase::SyncingDb`, `DbSyncIntent`, `PackageDbSyncHook`, and `InstalledReader::with_shared_guard_and_lock_digest` implemented.
+- [ ] `store_txn/flat.rs` split so every file under `crates/core/noko-pkg/src/` is `< 1000` lines.
+- [ ] `GitEnvironment` uses `configured_git_executable` with zero `NOKO_GIT_EXECUTABLE`/`RIELA_GIT_EXECUTABLE` env semantics.
+- [ ] Scoped nextest, clippy, and fmt pass.
+
+## Progress Log
+
+- _Pending Wave 1 execution._

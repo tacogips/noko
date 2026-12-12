@@ -1,0 +1,84 @@
+# Implementation Plan: D39-13D Integration Test Migration — Inventory, User-Config, and Loose-Workflow Suites
+
+- **Plan ID**: `d39-13d-tests-inventory-config-and-workflows`
+- **Status**: `Ready`
+- **Wave**: `5`
+- **Depends On**:
+  - `d39-12-cutover-archtest-and-test-helper`
+- **Design References**:
+  - `design-docs/specs/design-config-db-workflows.md` (§2.3, §3, §4.4, §5.1, §6.2, §8)
+  - `design-docs/specs/command.md` (§2, §4.1, §4.18)
+  - `design-docs/specs/decisions.md` (`D39`)
+- **Write Paths**:
+  - `tests/cli_inventory.rs`
+  - `tests/cli_workflow.rs`
+  - `tests/cli_workflow_versions.rs`
+  - `tests/cli_validate_template_schema.rs`
+  - `tests/cli_template_run.rs`
+  - `tests/cli_vendor_resume.rs`
+  - `tests/cli_media_attachment.rs`
+  - `tests/cli_workflow_attachment.rs`
+  - `tests/cli_environment.rs`
+  - `tests/cli_instance.rs`
+  - `tests/cli_send.rs`
+  - `tests/cli_serve_external_fanout.rs`
+  - `tests/cli_serve_graphql_views.rs`
+  - `tests/cli_standalone_installed.rs`
+  - `tests/cli_work_specialist.rs`
+  - `tests/orchestration_e2e.rs`
+  - `tests/drone_launcher.rs`
+  - `tests/cli_plugin_bindir.rs`
+  - `tests/cli_specialist_tracker.rs`
+  - `tests/cli_research.rs`
+  - `tests/cli_maintenance.rs`
+- **Shared Paths**: `[]`
+
+## 1. Intent & Repository Context
+
+Migrate the remaining 21 existing integration test files affected by D39's top-level command addition (`TopLevel::Config`, 41 -> 42 commands), retirement of loose `.noko/workflows` / `temporary-workflows` / direct path-based `run` & `workflow validate` invocations, and consolidation of user-scope `HOME/.noko/config.toml` onto `XDG_CONFIG_HOME/noko/config.toml`, using `tests/common/config_db.rs` (`IsolatedNokoEnv`).
+
+## 2. Non-Goals & Forbidden Changes
+
+- Do NOT modify `tests/common/*`, `src/`, `crates/`, or any test file owned by `d39-13a`, `d39-13b`, `d39-13c`, or `d39-14`.
+- Do NOT remove project-scope `.noko/config.toml` policy assertions in `tests/cli_maintenance.rs` (only migrate user-scope `HOME/.noko/config.toml` writes to `IsolatedNokoEnv`'s `0600` `XDG_CONFIG_HOME/noko/config.toml`).
+- Do NOT skip tests with `#[ignore]` or drop behavioral assertions.
+- Keep every touched `.rs` file strictly under `1000` lines.
+
+## 3. Target Files, Exact Symbols & Signatures
+
+Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
+
+1. **Command inventory (1 file)**:
+   - `tests/cli_inventory.rs` (`line 70`): add `"config"` to the expected top-level command set and update `assert_eq!(expected.len(), 42)` to match `TopLevel::ALL` (`42` commands).
+2. **Loose `.noko/workflows` / `temporary-workflows` / direct path-based `workflow validate` & `run` (16 files)**:
+   - `tests/cli_validate_template_schema.rs`: pass `--file <path>` when validating an external workflow file via `noko workflow validate --file <path>` (per D39 §5.1).
+   - `tests/cli_template_run.rs`: register/import template workflows into the isolated SQLite DB via `IsolatedNokoEnv` before invoking `noko run <id>`.
+   - `tests/cli_workflow.rs`, `tests/cli_workflow_versions.rs`, `tests/cli_vendor_resume.rs`, `tests/cli_media_attachment.rs`, `tests/cli_workflow_attachment.rs`, `tests/cli_environment.rs`, `tests/cli_instance.rs`, `tests/cli_send.rs`, `tests/cli_serve_external_fanout.rs`, `tests/cli_serve_graphql_views.rs`, `tests/cli_standalone_installed.rs`, `tests/cli_work_specialist.rs`, `tests/orchestration_e2e.rs`, `tests/drone_launcher.rs`: replace loose `.noko/workflows`, `temporary-workflows`, and direct path-based `noko run <dir>` / `noko workflow run <dir>` fixtures with `IsolatedNokoEnv` + explicit SQLite workflow registration/import (`noko workflow register` / `import`) or `noko package install` / `sync`, running by registered workflow ID.
+3. **Legacy user-scope `HOME/.noko/config.toml` (4 files)**:
+   - `tests/cli_plugin_bindir.rs` (`line 49`), `tests/cli_specialist_tracker.rs` (`line 28`), `tests/cli_research.rs` (`line 64`), and `tests/cli_maintenance.rs` (`line 767`): migrate user-scope `HOME/.noko/config.toml` writes to `IsolatedNokoEnv`'s `0600` `XDG_CONFIG_HOME/noko/config.toml` while preserving any project-scope `<workspace>/.noko/config.toml` assertions in `tests/cli_maintenance.rs`.
+
+## 4. Key Pitfalls & What Not To Do
+
+- Do NOT alter project-scope `.noko/config.toml` checks in `tests/cli_maintenance.rs` when migrating user-scope `HOME/.noko/config.toml` (`line 767`).
+- Ensure every workflow bundle containing `nodeFile` or media/prompt assets is registered as a directory via `noko workflow register <dir>` so `workflow_assets` are persisted in SQLite before running.
+
+## 5. Test Cases
+
+- `tests/cli_inventory.rs` verifies all `42` `TopLevel` commands including `"config"`.
+- All 21 integration test binaries compile and pass cleanly against the D39 binary with zero legacy `HOME/.noko/config.toml` user writes or loose `.noko/workflows` discovery assumptions.
+
+## 6. Verification Commands
+
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_inventory --test cli_workflow --test cli_workflow_versions --test cli_validate_template_schema --test cli_template_run --test cli_vendor_resume --test cli_media_attachment --test cli_workflow_attachment --test cli_environment --test cli_instance --test cli_send --test cli_serve_external_fanout --test cli_serve_graphql_views --test cli_standalone_installed --test cli_work_specialist --test orchestration_e2e --test drone_launcher --test cli_plugin_bindir --test cli_specialist_tracker --test cli_research --test cli_maintenance` — all pass, exit `0`.
+- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+
+## 7. Completion Criteria
+
+- [ ] `tests/cli_inventory.rs` updated to `42` commands including `"config"`.
+- [ ] All 21 files migrated to `IsolatedNokoEnv`, `--file` external validation, DB workflow registration, and `XDG_CONFIG_HOME/noko/config.toml`.
+- [ ] All 21 integration test targets pass under scoped nextest.
+- [ ] Every touched `.rs` file `< 1000` lines.
+
+## Progress Log
+
+- _Pending Wave 5 execution._

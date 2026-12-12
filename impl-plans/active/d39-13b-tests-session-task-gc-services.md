@@ -1,0 +1,74 @@
+# Implementation Plan: D39-13B Integration Test Migration — Session, Task, GC, and Services Suites
+
+- **Plan ID**: `d39-13b-tests-session-task-gc-services`
+- **Status**: `Ready`
+- **Wave**: `5`
+- **Depends On**:
+  - `d39-12-cutover-archtest-and-test-helper`
+- **Design References**:
+  - `design-docs/specs/design-config-db-workflows.md` (§2.3, §6.2, §8)
+  - `design-docs/specs/decisions.md` (`D39`)
+- **Write Paths**:
+  - `tests/work_task_support/mod.rs`
+  - `tests/cli_work_task.rs`
+  - `tests/cli_work_task_cross_workflow.rs`
+  - `tests/cli_work_task_remote.rs`
+  - `tests/cli_task_takeover.rs`
+  - `tests/cli_success_task.rs`
+  - `tests/cli_session_loop.rs`
+  - `tests/cli_session_prune.rs`
+  - `tests/cli_session_reconcile.rs`
+  - `tests/cli_session_terminal.rs`
+  - `tests/cli_success_loop.rs`
+  - `tests/cli_success_coverage.rs`
+  - `tests/cli_gc_envelope.rs`
+  - `tests/cli_gc_ownership.rs`
+  - `tests/cli_gc_retention.rs`
+  - `tests/cli_events.rs`
+  - `tests/cli_events_parity.rs`
+  - `tests/cli_graphql.rs`
+  - `tests/cli_routine.rs`
+  - `tests/cli_serve.rs`
+  - `tests/cli_serve_monitor.rs`
+- **Shared Paths**: `[]`
+
+## 1. Intent & Repository Context
+
+Migrate `tests/work_task_support/mod.rs` and the 20 session, task, loop, GC, events, GraphQL, routine, and serve CLI integration test files to `tests/common/config_db.rs` (`IsolatedNokoEnv`), removing all `--session-store`, `--artifact-root`, `--workflow-definition-dir`, `--event-root`, `--runtime-environment-file`, and `--from-registry` CLI arguments and updating GC tests to reflect single-configured-database GC semantics.
+
+## 2. Non-Goals & Forbidden Changes
+
+- Do NOT modify `tests/common/*`, `src/`, `crates/`, or any test file outside `Write Paths`.
+- Do NOT skip tests with `#[ignore]`; convert multi-store `gc --session-store` flag tests in `cli_gc_envelope.rs`/`cli_gc_ownership.rs`/`cli_gc_retention.rs` to verify single-configured-DB GC plus exit-`2` rejection of `--session-store`.
+- Keep every touched `.rs` file strictly under `1000` lines.
+
+## 3. Target Files, Exact Symbols & Signatures
+
+Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
+
+- `tests/work_task_support/mod.rs`: replace `--session-store` / `--workflow-definition-dir` plumbing with `IsolatedNokoEnv` + DB workflow seeding so all 5 task integration tests (`cli_work_task`, `cli_work_task_cross_workflow`, `cli_work_task_remote`, `cli_task_takeover`, `cli_success_task`) share clean config-only isolation.
+- Session, loop, coverage, GC, events, GraphQL, routine, serve tests: wire `IsolatedNokoEnv` (`[paths].{database,artifact_root,event_root}`) and seed fixture workflows in SQLite.
+
+## 4. Key Pitfalls & What Not To Do
+
+- Remember that `cli_events.rs`, `cli_events_parity.rs`, `cli_routine.rs`, and `cli_serve_monitor.rs` previously passed `--event-root` and `--runtime-environment-file`: point `[paths].event_root` in the isolated `config.toml` instead and verify those flags fail with exit `2` where explicitly tested.
+- Preserve `package_status_remove_success` in `tests/cli_success_coverage.rs` verifying full DB-synced package remove.
+
+## 5. Test Cases
+
+- All 20 integration test binaries pass with zero removed CLI path flags in test invocations (except explicit exit-`2` rejection assertions).
+
+## 6. Verification Commands
+
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_work_task --test cli_work_task_cross_workflow --test cli_work_task_remote --test cli_task_takeover --test cli_success_task --test cli_session_loop --test cli_session_prune --test cli_session_reconcile --test cli_session_terminal --test cli_success_loop --test cli_success_coverage --test cli_gc_envelope --test cli_gc_ownership --test cli_gc_retention --test cli_events --test cli_events_parity --test cli_graphql --test cli_routine --test cli_serve --test cli_serve_monitor` — all pass, exit `0`.
+- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+
+## 7. Completion Criteria
+
+- [ ] `tests/work_task_support/mod.rs` and all 20 integration test files migrated to `IsolatedNokoEnv`.
+- [ ] All 20 integration test targets pass under scoped nextest.
+- [ ] Every touched `.rs` file `< 1000` lines.
+
+## Progress Log
+
+- _Pending Wave 5 execution._

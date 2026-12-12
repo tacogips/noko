@@ -1,0 +1,114 @@
+# Implementation Plan: D39-05 Lean 4 Formal Specifications, Proofs, and Oracle Wiring
+
+- **Plan ID**: `d39-05-lean-formal-specs`
+- **Status**: `Ready`
+- **Wave**: `1`
+- **Depends On**: `[]`
+- **Design References**:
+  - `design-docs/specs/design-config-db-workflows.md` (§7.1, §7.2, §7.3)
+  - `design-docs/specs/decisions.md` (`D39`)
+- **Write Paths**:
+  - `formal/NokoSpec/Foundation/ConfigPaths.lean`
+  - `formal/NokoSpec/Foundation.lean`
+  - `formal/NokoSpec/Core/WorkflowRegistryDb.lean`
+  - `formal/NokoSpec/Core/SessionStore.lean`
+  - `formal/NokoSpec/Core.lean`
+  - `formal/NokoSpec/Services/ContainerSelection.lean`
+  - `formal/Oracle/Groups/Foundation/Codecs/ConfigPaths.lean`
+  - `formal/Oracle/Groups/Foundation/Codecs.lean`
+  - `formal/Oracle/Groups/Foundation/ConfigPaths.lean`
+  - `formal/Oracle/Groups/Foundation/Eval.lean`
+  - `formal/Oracle/Groups/Foundation/Registry.lean`
+  - `formal/Oracle/Groups/Core/Codecs/WorkflowRegistryDb.lean`
+  - `formal/Oracle/Groups/Core/Codecs/SessionStore.lean`
+  - `formal/Oracle/Groups/Core/Codecs.lean`
+  - `formal/Oracle/Groups/Core/WorkflowRegistryDb.lean`
+  - `formal/Oracle/Groups/Core/SessionStore.lean`
+  - `formal/Oracle/Groups/Core/Eval.lean`
+  - `formal/Oracle/Groups/Core/Registry.lean`
+  - `formal/Oracle/Groups/ServicesPlatform/Codecs/ContainerSelection.lean`
+  - `formal/Oracle/Groups/ServicesPlatform/ContainerSelection.lean`
+  - `formal/Oracle/Groups/ServicesPlatform/Eval.lean`
+  - `formal/Oracle/Groups/ServicesPlatform/Registry.lean`
+  - `formal/Oracle/Table.lean`
+  - `formal/Oracle/Coverage.lean`
+  - `formal/Oracle/Exclusions.lean`
+  - `formal/Oracle.lean`
+- **Shared Paths**: `[]`
+
+## 1. Intent & Repository Context
+
+Author the sorry-free, warning-free Lean 4 formal specifications, proofs, and Oracle handlers under `formal/` for D39: (1) `NokoSpec.Foundation.ConfigPaths` (config-only path resolution and ad-hoc env non-interference), (2) `NokoSpec.Core.WorkflowRegistryDb` (concrete parsed JSON AST, compact serializer, joint `semanticValidWithPayloads`, `AdmittedRow` invariant, scoped package ownership isolation, caller project visibility, and atomic rejection), (3) `NokoSpec.Core.SessionStore` generation `15`, and (4) `NokoSpec.Services.ContainerSelection` config-sourced default container overrides.
+
+## 2. Non-Goals & Forbidden Changes
+
+- Do NOT use `sorry`, `admit`, custom axioms, `unsafe`, `implemented_by`, or `extern` anywhere under `formal/` (enforced by `Audit.lean` and `scripts/scan-sources.py`).
+- Do NOT modify `crates/tooling/noko-formal-harness/` or `testdata/formal/` in this plan (harness adapters & vector snapshots are regenerated in `d39-06-formal-harness-vectors` once both Wave 1 Lean and Wave 1 Rust crates complete).
+- Do NOT alter `formal/Audit.lean` or weaken `formal/scripts/verify.sh` / `coverage.sh`.
+
+## 3. Target Files, Exact Symbols & Signatures
+
+Patterns to imitate: `formal/NokoSpec/Foundation/CliArgs.lean`, `formal/NokoSpec/Core/SessionStore.lean`, `formal/Oracle/Groups/Foundation/`, `formal/Oracle/Groups/Core/`.
+
+1. `formal/NokoSpec/Foundation/ConfigPaths.lean` + import in `formal/NokoSpec/Foundation.lean`:
+   - Types: `ConfigError`, `ConfigPathSource` (`.xdg | .home`), `ConfigLocation`, `DefaultContainerConfig`, `ConfigFile`, `ResolvedRuntimePaths`.
+   - Executable functions: `isValidAbsPath (p : String) : Bool`, `resolveConfigPath (xdgConfigHome home : Option String) : Except ConfigError ConfigLocation`, `resolveRuntimePaths (home : String) (cfg : Option ConfigFile) : Except ConfigError ResolvedRuntimePaths`.
+   - Proved theorems (exact names from §7.1):
+     1. `xdg_takes_precedence_over_home`
+     2. `empty_or_none_xdg_uses_home`
+     3. `relative_xdg_fails_closed`
+     4. `missing_home_fails_closed`
+     5. `relative_config_path_rejected`
+     6. `adhoc_env_noninterference`
+2. `formal/NokoSpec/Core/WorkflowRegistryDb.lean` + import in `formal/NokoSpec/Core.lean`:
+   - Concrete JSON AST `JsonVal` (`null | bool | num | str | arr | obj`), executable `parseJson (raw : String) : Option JsonVal`, `renderCompact (v : JsonVal) : String`.
+   - `WorkflowDoc`, `decodeWorkflow (v : JsonVal) : Option WorkflowDoc`, `semanticValidWithPayloads (doc : WorkflowDoc) (payloads : List (String × JsonVal)) : Bool` (enforcing workflow ID validity, non-empty steps, unique IDs, valid step->node refs, concrete node kinds, AND joint payload validation: every payload node exists in `doc.nodes`, payload is `.obj`, optional `"id"` matches nodeId, NO `"provider"` / `"providerProxy"` key, valid field schema).
+   - `PackageScope` (`.user | .project`), `WorkflowOwner` (`.user | .package scope storeRoot pkg`), `WorkflowRow`, `WorkflowDb := List WorkflowRow`, `RegistryError`.
+   - Executable functions: `validWorkflowId`, `isHex64`, `isCompactJson`, `admitWorkflow`, `ownerValid`, `isVisibleTo`, `registerUserWorkflow`, `updateUserWorkflow`, `deleteUserWorkflow`, `syncPackageInstall`, `syncPackageUpdate`, `syncPackageRemove`, `lookupActiveWorkflow`.
+   - Proved theorems (exact names from §7.2):
+     1. `renderCompact_preserves_and_compacts`
+     2. `malformed_and_invalid_rejected_atomically`
+     3. `mutations_preserve_admitted_row_invariant` (over joint `AdmittedRow r` binding BOTH `definitionJson` and `payloadsJson` through `parseJson`, `renderCompact`, `decodeWorkflow`, and `semanticValidWithPayloads`)
+     4. `package_install_all_or_nothing`
+     5. `package_scope_isolation`
+     6. `project_visibility_enforced`
+     7. `user_delete_cannot_delete_package_workflow`
+3. `formal/NokoSpec/Core/SessionStore.lean`:
+   - `def currentGeneration : Nat := 15`
+   - `def registeredSources : List Nat := [2, 3, 9, 10, 11, 12, 13, 14]`
+   - Extend `migratable_gens_complete` to include `hasCompletePath 15 currentGeneration registeredSources = true` (and verify `14` is in `registeredSources`).
+4. `formal/NokoSpec/Services/ContainerSelection.lean`:
+   - Align override input struct naming/doc comments to config-sourced `[sandbox.default_container]` (`ConfigOverrides` / keep wire field names `profile`, `runtime`, `image` clean and preserve all existing fail-closed theorems!).
+5. `formal/Oracle/`:
+   - Add `formal/Oracle/Groups/Foundation/{Codecs/ConfigPaths.lean,ConfigPaths.lean}` and wire them in `Foundation/{Codecs.lean,Eval.lean,Registry.lean}`.
+   - Add `formal/Oracle/Groups/Core/{Codecs/WorkflowRegistryDb.lean,WorkflowRegistryDb.lean}` and wire them in `Core/{Codecs.lean,Eval.lean,Registry.lean}`, updating `Core/{Codecs/SessionStore.lean,SessionStore.lean}` for gen 15.
+   - Update `ServicesPlatform/{Codecs/ContainerSelection.lean,ContainerSelection.lean,Eval.lean,Registry.lean}` if `ContainerSelection` struct/function signatures change.
+   - Update `Oracle/Table.lean`, `Oracle/Coverage.lean`, `Oracle/Exclusions.lean` (pure model helpers only), and `Oracle.lean` so `bash scripts/coverage.sh all` reports ZERO missing modules or uncovered functions.
+
+## 4. Key Pitfalls & What Not To Do
+
+- Do NOT model `isCompactJson` with a naive whitespace check on raw strings: `"x"` would pass and `"{\"msg\":\"hello  world\"}"` would fail! It MUST parse via `parseJson` and compare `s == renderCompact v`.
+- Do NOT make `parseJson` partial (Lean's `partial def` blocks theorem proving and fails `Audit.lean` or prevents structural induction!): write a total, fuel-bounded or well-founded recursive `parseJson` so `renderCompact_preserves_and_compacts` and `mutations_preserve_admitted_row_invariant` prove cleanly with zero `sorry` and zero `partial`.
+- Do NOT forget `-DwarningAsError=true` (check `lakefile.toml` — unused variables or linter warnings fail the build).
+
+## 5. Test Cases
+
+- `lake build NokoSpec Oracle Oracle.Coverage noko-oracle` compiles with zero warnings and zero errors.
+- `scripts/scan-sources.py` and `scripts/test-scan-sources.py` pass with zero `sorry`/`admit`.
+- `bash scripts/coverage.sh all` reports zero `MISSING` modules or uncovered functions.
+- `lake env lean Audit.lean` reports zero disallowed axioms, custom axioms, `implemented_by`, `unsafe`, or `extern`.
+
+## 6. Verification Commands
+
+- `mise exec -- bash -c 'cd formal && lake build NokoSpec Oracle Oracle.Coverage noko-oracle'` — exit `0`, zero warnings.
+- `mise exec -- bash -c 'cd formal && python3 scripts/scan-sources.py && python3 scripts/test-scan-sources.py && bash scripts/coverage.sh all && bash scripts/audit-fixture.sh && lake env lean Audit.lean'` — exit `0`, zero missing coverage, zero audit violations.
+
+## 7. Completion Criteria
+
+- [ ] `ConfigPaths.lean` (6 theorems) and `WorkflowRegistryDb.lean` (7 theorems) created, imported, and proved sorry-free.
+- [ ] `SessionStore.lean` updated to generation `15` and `ContainerSelection.lean` aligned to config-sourced overrides.
+- [ ] Oracle groups, table, and coverage updated with zero `MISSING` items and clean `Audit.lean`.
+
+## Progress Log
+
+- _Pending Wave 1 execution._

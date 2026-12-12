@@ -1,0 +1,68 @@
+# Implementation Plan: D39-14 Dedicated D39 End-to-End Regression Suite
+
+- **Plan ID**: `d39-14-d39-e2e-regression-suite`
+- **Status**: `Ready`
+- **Wave**: `5`
+- **Depends On**:
+  - `d39-12-cutover-archtest-and-test-helper`
+- **Design References**:
+  - `design-docs/specs/design-config-db-workflows.md` (§2, §3, §4, §5, §6, §7, §8)
+  - `design-docs/specs/decisions.md` (`D39`)
+- **Write Paths**:
+  - `tests/cli_d39_config_and_flags.rs`
+  - `tests/cli_d39_db_workflows_and_packages.rs`
+- **Shared Paths**: `[]`
+
+## 1. Intent & Repository Context
+
+Add a dedicated, high-signal D39 end-to-end CLI regression suite proving every acceptance criterion and every security/recovery invariant specified during D39 design review (`D39-CONFIG-VALIDATE`, `D39-PACKAGE-SCOPE`, `D39-PACKAGE-COMMIT`, `D39-BUNDLE-ADMISSION`, `D39-INSTALLED-UPGRADE`, `D39-TEMP-EXECUTION`), using `tests/common/config_db.rs`.
+
+## 2. Non-Goals & Forbidden Changes
+
+- Do NOT modify `src/`, `crates/`, `tests/common/*`, or any existing test files.
+- Keep each new test file strictly under `1000` lines.
+
+## 3. Target Files, Exact Symbols & Signatures
+
+Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
+
+1. `tests/cli_d39_config_and_flags.rs` (new):
+   - `d39_config_path_and_validate_reachable_on_invalid_file`: malformed TOML and mode-`0644` file -> `noko config path` exits `0`, `noko config validate` exits `1` with structured diagnostics, `noko config init --force` repairs regular file cleanly (`exit 0`, mode `0600`), operational commands (`noko workflow list`, `noko run demo`) exit `1` without touching DB.
+   - `d39_config_init_force_refuses_symlink`: symlink at config path -> `noko config init --force` exits `1` leaving symlink and target untouched.
+   - `d39_config_locator_rejects_relative_xdg`: relative `XDG_CONFIG_HOME` -> `noko config path` and `noko config validate` exit `2` without falling back to `HOME`.
+   - `d39_config_set_and_show_effective`: `noko config set paths.database ...` preserves unrelated sections, writes `0600`, clears optional key on `""`, rejects unknown key or relative path with exit `2`.
+   - `d39_removed_cli_flags_rejected_with_exit_2`: systematically asserts exit `2` for `--session-store`, `--artifact-root`, `--workflow-definition-dir`, `--event-root`, `--runtime-environment-file`, `--from-registry`, `--mutable`, `--exclude-mutable` across `run`, `rrun`, `node`, `call-step`, `workflow-call`, `events`, `serve`, `session list`, `session prune`, `session monitor`, `task list`, `gc`, `graphql`, `workflow list`, `workflow register`, `package run`.
+   - `d39_removed_env_vars_have_zero_effect`: setting all 7 removed `NOKO_*` env vars + `RIELA_GIT_EXECUTABLE` does NOT override `config.toml` paths (`auth`, `plugin`, `sandbox`, `voice`, `package`).
+2. `tests/cli_d39_db_workflows_and_packages.rs` (new):
+   - `d39_compact_json_persisted_and_pretty_shown`: registers pretty-printed JSON -> verifies raw `workflows.definition_json` in SQLite equals `serde_json::to_string` (minified, zero formatting whitespace outside string literals), `noko workflow show <id>` pretty-prints by default, `noko workflow show <id> --compact` outputs exact minified JSON verbatim.
+   - `d39_default_validator_rejects_invalid_payload_atomically`: registers/updates workflow with `nodeFile` containing unsupported `"provider"` field -> rejected atomically, prior DB row & history untouched.
+   - `d39_bundle_runs_after_import_dir_deleted`: imports workflow with `nodeFile`, bundle-local executable script, and empty `image/` dir -> deletes source import directory -> `noko run <id>` succeeds strictly from SQLite!
+   - `d39_export_round_trips_blocked_payload_directories`: exports workflow having BOTH (a) a colliding asset at `nodes/worker.json` and (b) a second workflow with top-level regular-file assets at BOTH `nodes` AND `.noko-exported-payloads` (forcing `.noko-exported-payloads-1/worker.json`), plus `requiredEnvironment: ["TOKEN"]`, `stallRecovery`, empty `image/` dir, and `app..data/input.txt` -> verifies exporting without `--dir` fails closed, exporting with `--dir` succeeds without clobbering assets, and re-importing restores equivalent `(definition_json, payloads_json, workflow_assets)` and environment requirements!
+   - `d39_package_scope_isolation_two_projects`: single configured DB shared by Project A and Project B; installs distinct same-named package `demo` defining `wf-a` in A and `wf-b` in B -> `noko package remove demo` in B removes ONLY `wf-b` (`wf-a` untouched); resolving `wf-a` from Project B fails closed while user-scope package workflows remain visible from both.
+   - `d39_package_recovery_non_mutating_authority_gate`: interrupts a package transaction with pending `.pkg-txn.json` (`Phase::SyncingDb`) bound to Database A -> (1) repointing config to unused missing path B fails `DatabaseAuthorityMismatch` and path B stays absent on disk; (2) repointing to same-UUID backup at path B fails before opening SQLite; (3) replacing A with a gen-14 DB at A's exact path fails leaving gen-14 DB byte-for-byte untouched with zero `-wal`/`-shm` sidecars; (4) restoring genuine Database A rolls forward cleanly and retires the journal!
+   - `d39_package_sync_idempotent_gen14_upgrade`: pre-installed verified package store against empty gen-15 DB -> `noko package run <name>` fails with `run 'noko package sync'` hint; `noko package sync` populates scoped rows; second `noko package sync` is a zero-revision-bump no-op.
+   - `d39_package_temp_run_uses_ephemeral_sqlite_zero_pollution`: runs `noko package temp-run <dir>` and direct `noko package run <dir>` -> executes via `temp.ephemeral_workflows`, leaves ZERO rows in `main.workflows`; invalid secondary workflow in temp package aborts with exit `1`.
+
+## 4. Key Pitfalls & What Not To Do
+
+- Verify raw SQLite bytes in `d39_compact_json_persisted_and_pretty_shown` and `d39_package_recovery_non_mutating_authority_gate` using `rusqlite` / `noko_store_sqlite::schema::open_db_file_strict_read_only` (not just CLI text output!).
+
+## 5. Test Cases
+
+- All 14 named regression tests above pass cleanly with exit `0`.
+
+## 6. Verification Commands
+
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test cli_d39_config_and_flags --test cli_d39_db_workflows_and_packages` — all tests pass, exit `0`.
+- `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko --test cli_d39_config_and_flags --test cli_d39_db_workflows_and_packages -- -D warnings` — exit `0`.
+- `mise exec -- cargo fmt -p noko -- --check` — exit `0`.
+
+## 7. Completion Criteria
+
+- [ ] Both D39 E2E regression test files implemented with all 14 named test cases.
+- [ ] All tests pass under scoped nextest, clippy `-D warnings`, and `cargo fmt --check`.
+- [ ] Each file `< 1000` lines.
+
+## Progress Log
+
+- _Pending Wave 5 execution._
