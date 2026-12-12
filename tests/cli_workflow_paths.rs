@@ -1,3 +1,7 @@
+#![forbid(unsafe_code)]
+
+mod common;
+
 use noko_surface::{Availability, Binding, SurfaceKind, catalog};
 use std::process::Command;
 fn boolean_option(option: &str) -> bool {

@@ -1,30 +1,21 @@
+#![forbid(unsafe_code)]
+
+use crate::common::config_db::IsolatedNokoEnv;
 use std::process::Command;
 
 #[test]
 fn self_improve_option_contract() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root().to_path_buf();
     let source = root.join("source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodes":[{"id":"one","kind":"agent"}],"steps":[{"id":"one","nodeId":"one"}]}"#,
     )
     .unwrap();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &root)
-            .current_dir(&root)
-            .output()
-            .unwrap()
-    };
-    let registration = run(&[
-        "workflow",
-        "register",
-        source.to_str().unwrap(),
-        "--mutable",
-    ]);
+    let run = |args: &[&str]| env.command().args(args).output().unwrap();
+    let registration = run(&["workflow", "register", source.to_str().unwrap()]);
     assert!(
         registration.status.success(),
         "{}",

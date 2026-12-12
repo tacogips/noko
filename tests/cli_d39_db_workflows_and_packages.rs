@@ -395,12 +395,17 @@ fn d39_bundle_runs_after_import_dir_deleted() {
     let source = host.root.join("bundle");
     write(
         &source.join("workflow.json"),
-        &serde_json::json!({"id":"flow", "nodes":[{"id":"work","nodeFile":"nodes/work.json"}], "steps":[{"id":"work","nodeId":"work"}]}),
+        &serde_json::json!({"id":"flow", "nodes":[{"id":"work","nodeFile":"nodes/work.json"},{"id":"context","nodeFile":"nodes/context.json"}], "steps":[{"id":"work","nodeId":"work","transitions":[{"toStepId":"context"}]},{"id":"context","nodeId":"context"}]}),
     );
     write(
         &source.join("nodes/work.json"),
         &serde_json::json!({"id":"work","nodeType":"command","variables":{},"sandbox":host.sandbox(),"command":{"scriptPath":"scripts/run.sh","workingDirectory":"scripts"}}),
     );
+    let mut context_node = host.image_node("context");
+    context_node["container"]["build"] =
+        serde_json::json!({"contextPath":"image","containerfilePath":"Containerfile"});
+    write(&source.join("nodes/context.json"), &context_node);
+    fs::write(source.join("Containerfile"), "FROM scratch\n").unwrap();
     script(
         &source.join("scripts/run.sh"),
         "#!/bin/sh\nIFS= read -r envelope\nprintf '{\"marker\":\"db-bundle-executed\"}\\n'\n",
@@ -437,6 +442,13 @@ fn d39_bundle_runs_after_import_dir_deleted() {
         assert_eq!(count, 1);
     };
     assert_scripts_dir_asset();
+    let db = noko_store_sqlite::schema::open_db_file_strict_read_only(env.database_path()).unwrap();
+    let count: i64 = db.connection().query_row(
+        "SELECT count(*) FROM workflow_assets WHERE workflow_id = 'flow' AND ((relative_path = 'image' AND asset_kind = 'dir') OR (relative_path = 'Containerfile' AND asset_kind = 'file'))",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(count, 2);
+    drop(db);
     success(&command(&["run", "flow"]));
     assert_scripts_dir_asset();
     let db = noko_store_sqlite::schema::open_db_file_strict_read_only(env.database_path()).unwrap();
@@ -453,6 +465,16 @@ fn d39_bundle_runs_after_import_dir_deleted() {
         payloads
             .iter()
             .any(|p| String::from_utf8_lossy(p).contains("db-bundle-executed"))
+    );
+    assert!(
+        payloads
+            .iter()
+            .any(|p| String::from_utf8_lossy(p).contains("\"context\""))
+    );
+    assert!(
+        host.calls()
+            .iter()
+            .any(|call| call.contains("image inspect") && call.contains("noko-build:"))
     );
 }
 

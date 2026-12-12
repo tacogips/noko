@@ -62,7 +62,7 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## 7. Completion Criteria
 
-- [x] Both D39 E2E regression test files implemented with all 14 named test cases.
+- [x] Both D39 E2E regression test files implemented with all 14 named test cases and their required behavior.
 - [ ] All tests pass under scoped nextest, clippy `-D warnings`, and `cargo fmt --check`.
 - [x] Each file `< 1000` lines.
 
@@ -92,3 +92,9 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 - 2026-12-13 coordinator ruling on ti-002: `crates/services/noko-sandbox/src/container_run/desktop/tests.rs:446` intentionally asserts that container `workingDirectory` pointing to an empty bundle directory is refused (`holds no files`). Updated `d39_bundle_runs_after_import_dir_deleted` to preserve that sandbox invariant while verifying `scripts` directory asset persistence in `workflow_assets` and execution after deleting the import directory (empty-directory DB persistence & round-trip remain verified by `d39_export_round_trips_blocked_payload_directories` and `db_stage::tests::reconstruct_stages_empty_dir_and_executable_file_after_source_removed`). All 14 tests in `cli_d39_config_and_flags` + `cli_d39_db_workflows_and_packages` pass.
 
 - 2026-12-13 current Step 6: Scoped nextest passed 14/14 and clippy passed. The required format check failed on sibling-owned `tests/cli_package_derived.rs:221` and `:242`; the owner or serial join must format it and rerun the check. Evidence: `tmp/d39-config-only-db-workflows/d39-14-d39-e2e-regression-suite/nextest-step6-current-04.log`, `clippy-step6-current-03.log`, and `fmt-step6-current-03.log`. Checks ran on a shared tree; formal reviews remain downstream.
+
+- 2026-12-13 current self-check: Scoped nextest passed 14/14, clippy passed, and fmt passed on the shared tree (`nextest-current-15.log`, `clippy-current-15.log`, `fmt-current-15.log` in the plan evidence directory). The bundle execution test creates an empty `image/` but does not reference it, so it does not prove empty `contextPath` capture and execution after source deletion as required by design §5. The earlier ruling concerns an empty `workingDirectory`, a distinct case. This coverage gap remains open; formal reviews remain downstream.
+
+- 2026-12-13 continuation: The bundle test now references an empty build context, asserts its SQLite asset and separate Containerfile, deletes the import source, and verifies the context node output and image inspection. Focused nextest passed 1/1, scoped nextest passed 14/14, and clippy passed. Required fmt failed on sibling-owned `tests/cli_run_instance.rs` and `tests/cli_run_overrides.rs`; their owner or the serial join must format them and rerun the gate. Evidence: `contextpath-focused-02.log`, `nextest-contextpath-final-01.log`, `clippy-contextpath-final-01.log`, and `fmt-contextpath-final-01.log` in the plan evidence directory. Verification ran on the shared tree; formal review remains downstream.
+
+- 2026-12-13 continuation 2: The required fmt gate still fails on sibling-owned `tests/cli_run_instance.rs`, `tests/cli_run_overrides.rs`, and `tests/cli_workflow_paths/self_improve.rs`. The owner or serial join must reconcile these files and rerun the gate. Evidence: `tmp/d39-config-only-db-workflows/d39-14-d39-e2e-regression-suite/fmt-continuation-02.log`.

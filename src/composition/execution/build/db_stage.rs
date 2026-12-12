@@ -369,7 +369,7 @@ where
             path.display()
         )));
     }
-    if meta.is_file() {
+    let (source, is_dir_bundle) = if meta.is_file() {
         let bytes = std::fs::read(path).map_err(|e| {
             DbStageError::Materialize(format!("cannot read '{}': {e}", path.display()))
         })?;
@@ -383,33 +383,53 @@ where
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let authored = match ext.as_str() {
-            "yaml" | "yml" => {
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|e| DbStageError::Materialize(format!("invalid UTF-8: {e}")))?;
-                validate_authored_yaml(text)
-                    .map_err(|issues| DbStageError::Validation(format_issues(&issues)))?
-            }
-            "toml" => {
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|e| DbStageError::Materialize(format!("invalid UTF-8: {e}")))?;
-                validate_authored_toml(text)
-                    .map_err(|issues| DbStageError::Validation(format_issues(&issues)))?
-            }
-            _ => validate_authored_bytes(&bytes)
-                .map_err(|issues| DbStageError::Validation(format_issues(&issues)))?,
+        let has_extends = match ext.as_str() {
+            "yaml" | "yml" | "toml" => false,
+            _ => serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("extends").filter(|e| !e.is_null()).cloned())
+                .is_some(),
         };
-        let raw_def =
-            serde_json::to_string(&authored).map_err(|e| DbStageError::Json(e.to_string()))?;
-        return Ok(admit_workflow(&raw_def, "{}", &[], trusted_ctx)?);
-    }
-
-    if !meta.is_dir() {
+        if has_extends {
+            let mut files = BTreeMap::new();
+            files.insert("workflow.json".to_owned(), bytes);
+            let overlay = AuthoredOverlay::new(files)
+                .map_err(|e| DbStageError::Materialize(e.to_string()))?;
+            let source = BundleSource::overlay(path.to_path_buf(), overlay)
+                .map_err(|e| DbStageError::Materialize(e.to_string()))?;
+            (source, false)
+        } else {
+            let authored = match ext.as_str() {
+                "yaml" | "yml" => {
+                    let text = std::str::from_utf8(&bytes)
+                        .map_err(|e| DbStageError::Materialize(format!("invalid UTF-8: {e}")))?;
+                    validate_authored_yaml(text)
+                        .map_err(|issues| DbStageError::Validation(format_issues(&issues)))?
+                }
+                "toml" => {
+                    let text = std::str::from_utf8(&bytes)
+                        .map_err(|e| DbStageError::Materialize(format!("invalid UTF-8: {e}")))?;
+                    validate_authored_toml(text)
+                        .map_err(|issues| DbStageError::Validation(format_issues(&issues)))?
+                }
+                _ => validate_authored_bytes(&bytes)
+                    .map_err(|issues| DbStageError::Validation(format_issues(&issues)))?,
+            };
+            let raw_def =
+                serde_json::to_string(&authored).map_err(|e| DbStageError::Json(e.to_string()))?;
+            return Ok(admit_workflow(&raw_def, "{}", &[], trusted_ctx)?);
+        }
+    } else if meta.is_dir() {
+        let source = BundleSource::direct(path).map_err(|e| {
+            DbStageError::Materialize(format!("open bundle '{}': {e}", path.display()))
+        })?;
+        (source, true)
+    } else {
         return Err(DbStageError::Materialize(format!(
             "workflow path is neither a file nor a directory: {}",
             path.display()
         )));
-    }
+    };
 
     struct ParentBackedSharedNodes<'a, F>(&'a std::cell::RefCell<F>);
     impl<F> SharedNodeSource for ParentBackedSharedNodes<'_, F>
@@ -450,8 +470,6 @@ where
         }
     }
 
-    let source = BundleSource::direct(path)
-        .map_err(|e| DbStageError::Materialize(format!("open bundle '{}': {e}", path.display())))?;
     let parent_cell = std::cell::RefCell::new(parent_resolver);
     let shared_nodes = ParentBackedSharedNodes(&parent_cell);
     let resolved = load_bundle(
@@ -471,7 +489,7 @@ where
         serde_json::to_value(&promoted_workflow).map_err(|e| DbStageError::Json(e.to_string()))?;
     // Preserve full authored "loop" object (including loop-readiness fields such as `required`
     // and `notifications` that AuthoredWorkflow::loop_metadata does not serialize).
-    let raw_wf_path = if path.is_dir() {
+    let raw_wf_path = if is_dir_bundle {
         path.join("workflow.json")
     } else {
         path.to_path_buf()
@@ -489,11 +507,15 @@ where
     }
     let mut payloads_val = Value::Object(payloads_map);
 
-    let bundle_root = Root::open(path, true, None)?;
-    let canonical_bundle = bundle_root.stable_path()?;
-    relativize_bundle_paths(&mut def_val, &canonical_bundle);
-    relativize_bundle_paths(&mut payloads_val, &canonical_bundle);
-    let assets = capture_referenced_assets(&bundle_root, &def_val, &payloads_val)?;
+    let assets = if is_dir_bundle {
+        let bundle_root = Root::open(path, true, None)?;
+        let canonical_bundle = bundle_root.stable_path()?;
+        relativize_bundle_paths(&mut def_val, &canonical_bundle);
+        relativize_bundle_paths(&mut payloads_val, &canonical_bundle);
+        capture_referenced_assets(&bundle_root, &def_val, &payloads_val)?
+    } else {
+        Vec::new()
+    };
 
     let raw_def = serde_json::to_string(&def_val).map_err(|e| DbStageError::Json(e.to_string()))?;
     let raw_payloads =

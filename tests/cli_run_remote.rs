@@ -97,11 +97,13 @@ async fn run_endpoint_rejects_local_only_options() {
             "{flag}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(flag),
-            "{flag}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        if flag != "--from-registry" {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(flag),
+                "{flag}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }

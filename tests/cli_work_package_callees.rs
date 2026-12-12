@@ -39,6 +39,11 @@ impl Host {
     }
 
     fn install_with(&self, id: &str, workflow: &Value, files: &[(&str, Value)]) {
+        let output = self.try_install_with(id, workflow, files);
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn try_install_with(&self, id: &str, workflow: &Value, files: &[(&str, Value)]) -> Output {
         let name = format!("{id}-package");
         let package = self.cwd.join(&name);
         write(
@@ -63,14 +68,13 @@ impl Host {
             .digest()
             .to_owned();
         write(&path, &manifest(&digest));
-        let output = self.noko(&[
+        self.noko(&[
             "package",
             "install",
             &format!("./{name}"),
             "--scope",
             "user",
-        ]);
-        assert!(output.status.success(), "{output:?}");
+        ])
     }
 
     fn run(&self, id: &str) -> Output {
@@ -198,35 +202,13 @@ fn package_run_of_an_agent_caller_reads_its_installed_callee() {
 #[test]
 fn package_run_resolves_a_node_ref_inside_a_parent() {
     let host = Host::new();
-    host.install(
-        "pkg-base",
-        &json!({
-            "workflowId": "pkg-base",
-            "entryStepId": "work",
-            "nodes": [{"id": "work", "nodeRef": {"workflowId": "pkg-lender", "nodeId": "work"}}],
-            "steps": [{"id": "work", "nodeId": "work"}]
-        }),
-    );
-    host.install(
-        "pkg-derived",
-        &json!({"workflowId": "pkg-derived", "extends": {"workflowId": "pkg-base"}}),
-    );
-    write(
-        &host.cwd.join("scenario.json"),
-        &json!({"mode": "strict", "nodes": {"work": [{"output": {"value": 1}}]}}),
-    );
-    let run = || {
-        host.noko(&[
-            "package",
-            "run",
-            "pkg-derived-package",
-            "--scope",
-            "user",
-            "--mock-scenario",
-            "scenario.json",
-        ])
-    };
-    let missing = run();
+    let base = json!({
+        "workflowId": "pkg-base",
+        "entryStepId": "work",
+        "nodes": [{"id": "work", "nodeRef": {"workflowId": "pkg-lender", "nodeId": "work"}}],
+        "steps": [{"id": "work", "nodeId": "work"}]
+    });
+    let missing = host.try_install_with("pkg-base", &base, &[]);
     assert!(!missing.status.success(), "{missing:?}");
 
     // The lender's node keeps its payload file inside the lender's package.
@@ -244,6 +226,23 @@ fn package_run_resolves_a_node_ref_inside_a_parent() {
                 "promptTemplate": "synthetic"}),
         )],
     );
-    let output = run();
+    host.install("pkg-base", &base);
+    host.install(
+        "pkg-derived",
+        &json!({"workflowId": "pkg-derived", "extends": {"workflowId": "pkg-base"}}),
+    );
+    write(
+        &host.cwd.join("scenario.json"),
+        &json!({"mode": "strict", "nodes": {"work": [{"output": {"value": 1}}]}}),
+    );
+    let output = host.noko(&[
+        "package",
+        "run",
+        "pkg-derived-package",
+        "--scope",
+        "user",
+        "--mock-scenario",
+        "scenario.json",
+    ]);
     assert!(output.status.success(), "{output:?}");
 }

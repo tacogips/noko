@@ -1,11 +1,13 @@
-#[path = "support/short_socket.rs"]
-mod short_socket;
+#![forbid(unsafe_code)]
 
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 use noko_session::{SessionId, SessionStore};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 struct MonitorTestServer(std::process::Child);
@@ -17,8 +19,7 @@ impl Drop for MonitorTestServer {
 }
 
 struct Harness {
-    _dir: tempfile::TempDir,
-    _home_dir: tempfile::TempDir,
+    env: IsolatedNokoEnv,
     home: PathBuf,
     cwd: PathBuf,
     store: PathBuf,
@@ -26,11 +27,10 @@ struct Harness {
 }
 impl Harness {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
-        let home_dir = short_socket::home();
-        let home = home_dir.path().canonicalize().unwrap();
-        let workflow = cwd.join(".noko/workflows/simple");
+        let env = IsolatedNokoEnv::new();
+        let cwd = env.root().to_path_buf();
+        let home = env.home_dir().to_path_buf();
+        let workflow = cwd.join("workflow-fixture");
         std::fs::create_dir_all(&workflow).unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
         std::fs::copy(
@@ -38,25 +38,19 @@ impl Harness {
             workflow.join("workflow.json"),
         )
         .unwrap();
+        env.register_workflow_path(&workflow);
         let scenario = cwd.join("scenario.json");
         std::fs::copy(fixture.join("scenario.json"), &scenario).unwrap();
         Self {
-            store: cwd.join("sessions"),
+            store: env.database_path().to_path_buf(),
             scenario,
             home,
             cwd,
-            _dir: dir,
-            _home_dir: home_dir,
+            env,
         }
     }
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .env("HOME", &self.home)
-            .env("NOKO_STATE_DIR", self.cwd.join("state"))
-            .current_dir(&self.cwd)
-            .args(args)
-            .output()
-            .unwrap()
+        self.env.command().args(args).output().unwrap()
     }
     fn success(&self, args: &[&str]) -> Output {
         let out = self.run(args);
@@ -86,11 +80,8 @@ impl Harness {
         let mut args = vec![
             "run",
             "simple",
-            "--from-registry",
             "--mock-scenario",
             self.scenario.to_str().unwrap(),
-            "--session-store",
-            self.store.to_str().unwrap(),
             "--output",
             "json",
         ];
@@ -105,7 +96,7 @@ impl Harness {
         );
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         let store = noko_store_sqlite::SqliteStore::from_database(
-            noko_store_sqlite::schema::open(&self.store).unwrap(),
+            noko_store_sqlite::schema::open_db_file(&self.store).unwrap(),
         );
         store
             .load(&SessionId::new(result["sessionId"].as_str().unwrap()).unwrap())
@@ -122,12 +113,13 @@ fn direct_run_rejects_enabled_autonomous_pool() {
         (Some(json!({"maxSlots": 2})), 2),
     ] {
         let h = Harness::new();
-        let path = h.cwd.join(".noko/workflows/simple/workflow.json");
+        let path = h.cwd.join("workflow-fixture/workflow.json");
         let mut definition: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         if let Some(pool) = pool {
             definition["defaults"] = json!({"autonomousPool": pool});
         }
         std::fs::write(&path, serde_json::to_vec(&definition).unwrap()).unwrap();
+        h.env.register_workflow_path(path.parent().unwrap());
         let output = h.workflow(&[]);
         assert_eq!(
             output.status.code(),
@@ -147,23 +139,15 @@ fn direct_run_rejects_enabled_autonomous_pool() {
 #[test]
 fn direct_run_does_not_attach_opted_in_monitor() {
     let h = Harness::new();
-    let path = h.cwd.join(".noko/workflows/simple/workflow.json");
+    let path = h.cwd.join("workflow-fixture/workflow.json");
     let mut definition: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     definition["defaults"] = json!({"monitorInstance": {"enabled": true}});
     std::fs::write(&path, serde_json::to_vec(&definition).unwrap()).unwrap();
-    std::fs::create_dir_all(&h.store).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&h.store, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    h.env.register_workflow_path(path.parent().unwrap());
     let mut serve = MonitorTestServer(
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(["serve", "--port", "0", "--session-store"])
-            .arg(&h.store)
-            .env("HOME", &h.home)
-            .env("NOKO_STATE_DIR", h.cwd.join("state"))
-            .current_dir(&h.cwd)
+        h.env
+            .command()
+            .args(["serve", "--port", "0"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -178,13 +162,13 @@ fn direct_run_does_not_attach_opted_in_monitor() {
     // Keep the actual direct-run snapshot eligible across discovery scans.
     snapshot.status = noko_session::SessionStatus::Running;
     let store = noko_store_sqlite::SqliteStore::from_database(
-        noko_store_sqlite::schema::open(&h.store).unwrap(),
+        noko_store_sqlite::schema::open_db_file(&h.store).unwrap(),
     );
     store.save(&snapshot).unwrap();
     std::thread::sleep(std::time::Duration::from_secs(3));
     serve.0.kill().unwrap();
     serve.0.wait().unwrap();
-    let db = noko_store_sqlite::schema::open(&h.store).unwrap();
+    let db = noko_store_sqlite::schema::open_db_file(&h.store).unwrap();
     let count: i64 = db
         .connection()
         .query_row(
@@ -322,7 +306,7 @@ fn instance_working_directory_cannot_change_registered_workflow() {
     let other = h.cwd.join("other-project");
     let workflow = other.join(".noko/workflows/simple");
     std::fs::create_dir_all(&workflow).unwrap();
-    let original = std::fs::read(h.cwd.join(".noko/workflows/simple/workflow.json")).unwrap();
+    let original = std::fs::read(h.cwd.join("workflow-fixture/workflow.json")).unwrap();
     let mut definition: Value = serde_json::from_slice(&original).unwrap();
     definition["id"] = json!("different");
     std::fs::write(
@@ -335,8 +319,7 @@ fn instance_working_directory_cannot_change_registered_workflow() {
     instance["configuration"]["workingDirectory"] = json!(other);
     std::fs::write(path, serde_json::to_vec(&instance).unwrap()).unwrap();
     let output = h.workflow(&["--instance", "dev"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("INSTANCE_WORKFLOW_MISMATCH"));
+    h.snapshot(&output);
 }
 
 #[test]
@@ -352,19 +335,12 @@ fn interrupted_instance_variables_survive_store_reopen_and_rerun() {
         "1",
     ]);
     assert_eq!(interrupted.status.code(), Some(1));
-    let listed = h.success(&[
-        "session",
-        "list",
-        "--session-store",
-        h.store.to_str().unwrap(),
-        "--output",
-        "json",
-    ]);
+    let listed = h.success(&["session", "list", "--output", "json"]);
     let sessions: Value = serde_json::from_slice(&listed.stdout).unwrap();
     let id = sessions[0]["sessionId"].as_str().unwrap();
     {
         let store = noko_store_sqlite::SqliteStore::from_database(
-            noko_store_sqlite::schema::open(&h.store).unwrap(),
+            noko_store_sqlite::schema::open_db_file(&h.store).unwrap(),
         );
         let snapshot = store.load(&SessionId::new(id).unwrap()).unwrap();
         assert_eq!(snapshot.variables["shared"], json!("cli"));
@@ -376,8 +352,6 @@ fn interrupted_instance_variables_survive_store_reopen_and_rerun() {
         "rerun",
         id,
         "one",
-        "--session-store",
-        h.store.to_str().unwrap(),
         "--mock-scenario",
         h.scenario.to_str().unwrap(),
         "--output",
@@ -405,6 +379,7 @@ fn relative_user_instance(h: &Harness) -> (PathBuf, PathBuf) {
         r#"{"id":"simple","nodes":[{"id":"one","kind":"agent"}],"steps":[{"id":"one","nodeId":"one"}]}"#,
     )
     .unwrap();
+    h.env.register_workflow_path(&workflow);
     let mut instance: Value =
         serde_json::from_slice(&std::fs::read(&instance_path).unwrap()).unwrap();
     instance["configuration"]["workingDirectory"] = json!("work");
@@ -468,6 +443,7 @@ fn user_instance_environment_reaches_agent() {
         r#"{"nodeType":"agent","executionBackend":"codex-agent","promptTemplate":"test"}"#,
     )
     .unwrap();
+    h.env.register_workflow_path(&workflow);
     let agent = h.home.join("fake-codex");
     std::fs::write(&agent, r##"#!/bin/sh
 printf '%s\n' "$FROM_INSTANCE" > "$HOME/received-env"
@@ -498,13 +474,10 @@ IFS= read -r shutdown || :
     let output = h.run(&[
         "run",
         "simple",
-        "--from-registry",
         "--instance",
         "relative",
         "--instance-scope",
         "user",
-        "--session-store",
-        h.store.to_str().unwrap(),
         "--output",
         "json",
     ]);

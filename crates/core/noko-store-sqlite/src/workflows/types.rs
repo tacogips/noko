@@ -385,9 +385,14 @@ impl fmt::Display for WorkflowCatalogError {
             Self::InvalidJson(msg) => write!(f, "invalid workflow json: {msg}"),
             Self::NotCompactJson(msg) => write!(f, "workflow json is not compact: {msg}"),
             Self::ValidationFailed(issues) => {
+                let details = issues
+                    .iter()
+                    .map(|issue| format!("{} ({}): {}", issue.code, issue.path, issue.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
                 write!(
                     f,
-                    "workflow validation failed with {} issue(s)",
+                    "workflow validation failed with {} issue(s): {details}",
                     issues.len()
                 )
             }

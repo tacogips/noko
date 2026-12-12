@@ -213,7 +213,18 @@ impl Command {
                 let _ = open_store(&cwd.join(root))?;
             }
             let cards = specialist_cards_from_db(ctx, &cwd)?;
-            return Ok(serde_json::json!({"cards": cards}));
+            let reply = serde_json::json!({"cards": cards});
+            if self.action == "catalog-refresh" {
+                let noko_dir = cwd.join(".noko");
+                noko_fsafe::ensure_private_dir(&noko_dir, &Default::default())
+                    .map_err(|e| e.to_string())?;
+                let payload = serde_json::to_vec_pretty(&reply).map_err(|e| e.to_string())?;
+                noko_fsafe::Root::open(&noko_dir, true, None)
+                    .map_err(|e| e.to_string())?
+                    .write_atomic("specialist-catalog.json", &payload, 0o600)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(reply);
         }
         let root = self
             .options
