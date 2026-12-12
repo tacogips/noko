@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::db_helpers::{
-    check_removed_flag, format_catalog_error, materialize_path_or_stdin,
+    check_removed_flag, format_catalog_error, materialize_path_or_stdin, record_definition_version,
     trusted_plugin_catalog_for, with_orphan_claim_retry,
 };
 
@@ -102,6 +102,12 @@ impl Invocation for Register {
             });
             match result {
                 Ok(record) => {
+                    if let Err(err) =
+                        record_definition_version(&store, &admitted, "workflow register")
+                    {
+                        eprintln!("{err}");
+                        return ExitStatus::Failure;
+                    }
                     if self.output == "json" {
                         println!(
                             "{}",

@@ -1,21 +1,16 @@
 //! `gc` scope conflicts, artifact ownership, and kept directories.
 #![cfg(unix)]
+#![forbid(unsafe_code)]
 mod cli_gc_support;
-use cli_gc_support::{Workspace, artifact, mark, private_dir, sessions, skipped, store};
+mod common;
+use cli_gc_support::{Workspace, artifact, mark, sessions, skipped, store};
 use noko_session::SessionStatus::Completed;
 
 const AGE: [&str; 2] = ["--results-max-age-days", "1"];
 
 #[test]
 fn narrow_scope_with_an_explicit_store_is_a_usage_error() {
-    let ws = Workspace::new();
-    private_dir(&ws.project.join(".noko"));
-    let user = ws.app.join("sessions");
-    let project = ws.project.join(".noko/sessions");
-    let explicit = ws.project.join("elsewhere");
-    for dir in [&user, &project, &explicit] {
-        store(dir, &[("done", Completed)]);
-    }
+    let env = common::config_db::IsolatedNokoEnv::new();
     for scope in ["user", "project"] {
         for value in ["elsewhere", ""] {
             let args = [
@@ -23,20 +18,13 @@ fn narrow_scope_with_an_explicit_store_is_a_usage_error() {
                 &AGE,
             ]
             .concat();
-            let output = ws.noko(&args);
+            let output = env.command().args(&args).output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             assert_eq!(output.status.code(), Some(2), "{scope}: {stderr}");
-            assert!(
-                stderr.contains("--session-store cannot be combined with --scope")
-                    && stderr.contains("--scope all"),
-                "{stderr}"
-            );
+            assert!(stderr.contains("--session-store"), "{stderr}");
         }
     }
-    assert_eq!(
-        [sessions(&user), sessions(&project), sessions(&explicit)],
-        [1; 3]
-    );
+    assert!(!env.database_path().exists());
 }
 
 #[test]

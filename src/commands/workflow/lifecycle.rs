@@ -21,7 +21,7 @@ use crate::{
 
 use super::db_helpers::{
     check_removed_flag, format_catalog_error, materialize_path_or_stdin, parse_package_scope,
-    trusted_plugin_catalog_for, with_orphan_claim_retry,
+    record_definition_version, trusted_plugin_catalog_for, with_orphan_claim_retry,
 };
 
 struct Lifecycle {
@@ -130,6 +130,12 @@ impl Invocation for Lifecycle {
                         update_user_workflow(&store.store, &admitted, self.expected_revision)
                     }) {
                         Ok(rec) => {
+                            if let Err(err) =
+                                record_definition_version(&store, &admitted, "workflow update")
+                            {
+                                eprintln!("{err}");
+                                return ExitStatus::Failure;
+                            }
                             if self.output == "json" {
                                 println!(
                                     "{}",

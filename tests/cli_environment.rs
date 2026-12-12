@@ -1,34 +1,20 @@
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
+
+use config_db::IsolatedNokoEnv;
 use std::{
     collections::BTreeSet,
     io::Read,
-    path::Path,
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
-
-fn test_home() -> TempDir {
-    #[cfg(target_os = "macos")]
-    let base = Path::new("/private/tmp");
-    #[cfg(not(target_os = "macos"))]
-    let base = &std::env::temp_dir();
-    tempfile::Builder::new()
-        .prefix("noko-")
-        .tempdir_in(base)
-        .unwrap()
+fn run(home: &IsolatedNokoEnv, args: &[&str]) -> Output {
+    home.command().args(args).output().unwrap()
 }
-
-fn run(home: &Path, args: &[&str]) -> Output {
-    let home = home.canonicalize().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_noko"))
-        .args(args)
-        .env("HOME", &home)
-        .current_dir(&home)
-        .output()
-        .unwrap()
-}
-fn success(home: &Path, args: &[&str]) -> String {
+fn success(home: &IsolatedNokoEnv, args: &[&str]) -> String {
     let output = run(home, args);
     assert!(
         output.status.success(),
@@ -40,18 +26,16 @@ fn success(home: &Path, args: &[&str]) -> String {
 }
 struct Server(Child);
 impl Server {
-    fn start(home: &Path) -> Self {
-        let home = home.canonicalize().unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
+    fn start(home: &IsolatedNokoEnv) -> Self {
+        let mut child = home
+            .command()
             .args(["serve", "--port", "0"])
-            .env("HOME", &home)
-            .current_dir(&home)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(90);
-        while !home.join(".noko/nokoapp/control.sock").exists() {
+        while !home.home_dir().join(".noko/nokoapp/control.sock").exists() {
             if let Some(status) = child.try_wait().unwrap() {
                 let mut error = String::new();
                 child
@@ -74,10 +58,8 @@ impl Drop for Server {
         let _ = self.0.wait();
     }
 }
-fn fixture(home: &Path) {
-    let flow = home.join(".noko/workflows/fixture");
-    std::fs::create_dir_all(&flow).unwrap();
-    std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#).unwrap();
+fn fixture(home: &IsolatedNokoEnv) {
+    home.register_workflow_json("fixture", r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#);
     success(
         home,
         &[
@@ -93,7 +75,7 @@ fn fixture(home: &Path) {
 }
 #[test]
 fn environment_paths_match_catalog() {
-    let home = test_home();
+    let home = IsolatedNokoEnv::new();
     let entries: Vec<_> = noko::cli::inventory::cli_inventory()
         .into_iter()
         .filter(|(p, _)| p.starts_with("noko environment "))
@@ -108,7 +90,7 @@ fn environment_paths_match_catalog() {
     for (path, options) in entries {
         let mut args: Vec<_> = path.split_whitespace().skip(1).collect();
         args.push("--help");
-        let help = success(home.path(), &args);
+        let help = success(&home, &args);
         for option in options {
             assert!(help.contains(option), "{path}: missing {option}");
         }
@@ -116,11 +98,11 @@ fn environment_paths_match_catalog() {
 }
 #[test]
 fn environment_status_via_control_socket() {
-    let home = test_home();
-    fixture(home.path());
-    let _server = Server::start(home.path());
+    let home = IsolatedNokoEnv::new();
+    fixture(&home);
+    let _server = Server::start(&home);
     let output = success(
-        home.path(),
+        &home,
         &[
             "environment",
             "status",
@@ -136,11 +118,11 @@ fn environment_status_via_control_socket() {
 }
 #[test]
 fn environment_reload_bumps_generation() {
-    let home = test_home();
-    fixture(home.path());
-    let _server = Server::start(home.path());
+    let home = IsolatedNokoEnv::new();
+    fixture(&home);
+    let _server = Server::start(&home);
     let status = success(
-        home.path(),
+        &home,
         &[
             "environment",
             "status",
@@ -151,7 +133,7 @@ fn environment_reload_bumps_generation() {
         ],
     );
     let reload = success(
-        home.path(),
+        &home,
         &[
             "environment",
             "reload",
@@ -171,9 +153,9 @@ fn environment_reload_bumps_generation() {
 }
 #[test]
 fn environment_without_app_returns_app_not_running() {
-    let home = test_home();
+    let home = IsolatedNokoEnv::new();
     for op in ["status", "reload"] {
-        let output = run(home.path(), &["environment", op, "--instance", "alpha"]);
+        let output = run(&home, &["environment", op, "--instance", "alpha"]);
         assert_eq!(output.status.code(), Some(1));
         assert!(
             format!(
@@ -188,22 +170,22 @@ fn environment_without_app_returns_app_not_running() {
 
 #[test]
 fn invalid_profiles_are_rejected_with_usage_exit() {
-    let home = test_home();
+    let home = IsolatedNokoEnv::new();
     for args in [
         ["environment", "status", "--profile", "bad/name"],
         ["environment", "reload", "--profile", "bad/name"],
         ["instance", "list", "--profile", "bad/name"],
     ] {
-        let output = run(home.path(), &args);
+        let output = run(&home, &args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
     }
 }
 
 #[test]
 fn environment_rejects_non_loopback_http_server() {
-    let home = test_home();
+    let home = IsolatedNokoEnv::new();
     let output = run(
-        home.path(),
+        &home,
         &["environment", "status", "--server", "http://example.test"],
     );
     assert_eq!(output.status.code(), Some(2));

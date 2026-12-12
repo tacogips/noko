@@ -30,7 +30,7 @@ Add a dedicated, high-signal D39 end-to-end CLI regression suite proving every a
 Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 1. `tests/cli_d39_config_and_flags.rs` (new):
-   - `d39_config_path_and_validate_reachable_on_invalid_file`: malformed TOML and mode-`0644` file -> `noko config path` exits `0`, `noko config validate` exits `1` with structured diagnostics, `noko config init --force` repairs regular file cleanly (`exit 0`, mode `0600`), operational commands (`noko workflow list`, `noko run demo`) exit `1` without touching DB.
+   - `d39_config_path_and_validate_reachable_on_invalid_file`: malformed TOML and mode-`0644` file -> `noko config path` exits `0`, `noko config validate` exits `1` with structured diagnostics, `noko config init --force` repairs regular file cleanly (`exit 0`, mode `0600`), operational commands (`noko workflow list`, `noko run demo`) exit `2` (`ExitStatus::Usage`, matching `design-config-db-workflows.md` §2.2) without touching DB.
    - `d39_config_init_force_refuses_symlink`: symlink at config path -> `noko config init --force` exits `1` leaving symlink and target untouched.
    - `d39_config_locator_rejects_relative_xdg`: relative `XDG_CONFIG_HOME` -> `noko config path` and `noko config validate` exit `2` without falling back to `HOME`.
    - `d39_config_set_and_show_effective`: `noko config set paths.database ...` preserves unrelated sections, writes `0600`, clears optional key on `""`, rejects unknown key or relative path with exit `2`.

@@ -307,6 +307,75 @@ pub(super) fn resolve_input_path(cwd: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// Record a `SqliteDefinitionStore` version snapshot after a successful catalog register/update/import
+/// so `noko workflow versions|version|restore` tracks every user workflow revision.
+pub(super) fn record_definition_version(
+    store: &LocalSessionStore,
+    admitted: &AdmittedWorkflow,
+    summary: &str,
+) -> Result<(), String> {
+    use noko_graphql::definition::sqlite::SqliteDefinitionStore;
+    use noko_registry::definition::{
+        Document, Runtime,
+        service::{DefinitionLifecycleStore, DefinitionService, ImportMode},
+    };
+    use noko_workflow::{model::NodeId, validate::NodePayloads};
+    use std::collections::BTreeMap;
+
+    let workflow = validate_authored_bytes(admitted.definition_json.as_bytes())
+        .map_err(|issues| format_issues(&issues))?;
+    let payloads_val: Value =
+        serde_json::from_str(&admitted.payloads_json).map_err(|e| e.to_string())?;
+    let mut node_payloads = NodePayloads::new();
+    if let Some(obj) = payloads_val.as_object() {
+        for (k, v) in obj {
+            let id = NodeId::new(k).map_err(|e| e.to_string())?;
+            node_payloads.insert(id, v.clone());
+        }
+    }
+    let mut authored_files = BTreeMap::new();
+    authored_files.insert("workflow.json".into(), admitted.definition_json.clone());
+    let doc = Document {
+        format_version: 1,
+        runtime: Runtime {
+            workflow,
+            node_payloads,
+            package_manifest: None,
+        },
+        authored_files,
+    };
+    let make_store = |expected_revision| SqliteDefinitionStore {
+        store: store.store.clone(),
+        name: admitted.id.clone(),
+        actor: "cli".into(),
+        expected_revision,
+        history_retention: None,
+        result_revision: None,
+    };
+    let existing = make_store(None)
+        .load_state()
+        .map_err(|e| format!("{e:?}"))?;
+    match existing {
+        None => {
+            let service = DefinitionService::new(make_store(None));
+            service
+                .import_definition(&doc, ImportMode::Check, "cli")
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        Some(state) => {
+            let service = DefinitionService::new(make_store(None));
+            let mode = ImportMode::Force {
+                expected_version_id: state.snapshot.current.id.as_str(),
+                reason: summary,
+            };
+            service
+                .import_definition(&doc, mode, "cli")
+                .map_err(|e| format!("{e:?}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Format a `WorkflowCatalogError` with detailed validation diagnostics when present.
 pub(super) fn format_catalog_error(err: &WorkflowCatalogError) -> String {
     match err {

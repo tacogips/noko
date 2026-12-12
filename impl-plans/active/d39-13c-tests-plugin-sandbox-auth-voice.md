@@ -72,6 +72,7 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
 
 - **Decision**: Preventively authorized disjoint `target/d39-build/d39-13c-tests-plugin-sandbox-auth-voice` in both `writePaths` and `artifactRoots`, and updated §6 verification commands to set `NOKO_SCCACHE=0`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` inside that artifact root.
+- **Short Scratch Directory Authorization**: `TMPDIR="$HOME/.noko-tmp"` (mode `0700`, symlink-free, 21-byte path) is explicitly authorized for `tempfile::tempdir()` / `IsolatedNokoEnv` during test execution so macOS Unix domain socket paths stay well within `SUN_LEN`.
 
 ## Progress Log
 

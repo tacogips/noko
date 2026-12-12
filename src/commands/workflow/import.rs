@@ -32,8 +32,8 @@ use crate::{
 };
 
 use super::db_helpers::{
-    check_removed_flag, format_catalog_error, resolve_db_parent, resolve_input_path,
-    trusted_plugin_catalog_for, with_orphan_claim_retry,
+    check_removed_flag, format_catalog_error, record_definition_version, resolve_db_parent,
+    resolve_input_path, trusted_plugin_catalog_for, with_orphan_claim_retry,
 };
 
 struct Import {
@@ -218,10 +218,14 @@ pub(super) fn run_import(
         admitted_batch.push(admitted);
     }
 
-    with_orphan_claim_retry(&store.store, || {
+    let records = with_orphan_claim_retry(&store.store, || {
         import_user_workflows_atomic(&store.store, &admitted_batch, overwrite)
     })
-    .map_err(|e| format_catalog_error(&e))
+    .map_err(|e| format_catalog_error(&e))?;
+    for admitted in &admitted_batch {
+        record_definition_version(store, admitted, "workflow import")?;
+    }
+    Ok(records)
 }
 
 impl Invocation for Import {

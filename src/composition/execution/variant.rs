@@ -126,6 +126,7 @@ fn apply_variant(payload: &mut serde_json::Value, variant: &str) -> Result<(), E
     let object = payload
         .as_object_mut()
         .ok_or_else(|| invalid("invalid node payload"))?;
+    object.remove("promptVariants");
     object.extend(selected);
     Ok(())
 }

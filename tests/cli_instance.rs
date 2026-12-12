@@ -1,3 +1,9 @@
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
+
+use config_db::IsolatedNokoEnv;
 use std::{
     collections::BTreeSet,
     io::Read,
@@ -6,27 +12,41 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
+struct TestHome(IsolatedNokoEnv);
+impl TestHome {
+    fn path(&self) -> &Path {
+        self.0.home_dir()
+    }
+}
 
-fn test_home() -> TempDir {
-    #[cfg(target_os = "macos")]
-    let base = Path::new("/private/tmp");
-    #[cfg(not(target_os = "macos"))]
-    let base = &std::env::temp_dir();
-    tempfile::Builder::new()
-        .prefix("noko-")
-        .tempdir_in(base)
-        .unwrap()
+fn test_home() -> TestHome {
+    TestHome(IsolatedNokoEnv::new())
+}
+
+fn xdg(home: &Path) -> std::path::PathBuf {
+    home.parent().unwrap().join("xdg")
+}
+
+fn command(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_noko"));
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|name| name.starts_with("NOKO_") || name == "RIELA_GIT_EXECUTABLE")
+        {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", xdg(home))
+        .current_dir(home);
+    command
 }
 
 fn run(home: &Path, args: &[&str]) -> Output {
     let home = home.canonicalize().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_noko"))
-        .args(args)
-        .env("HOME", &home)
-        .current_dir(&home)
-        .output()
-        .unwrap()
+    command(&home).args(args).output().unwrap()
 }
 fn success(home: &Path, args: &[&str]) -> String {
     let output = run(home, args);
@@ -42,6 +62,7 @@ fn fixture(home: &Path) {
     let flow = home.join(".noko/workflows/fixture");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#).unwrap();
+    success(home, &["workflow", "register", flow.to_str().unwrap()]);
 }
 fn create(home: &Path, name: &str) {
     success(home, &["instance", "create", name, "--workflow", "fixture"]);
@@ -75,6 +96,7 @@ while IFS= read -r ignored; do :; done
         r#"{"nodeType":"agent","executionBackend":"codex-agent","promptTemplate":"test"}"#,
     )
     .unwrap();
+    success(home, &["workflow", "register", flow.to_str().unwrap()]);
 }
 struct Server(Child);
 impl Server {
@@ -83,12 +105,10 @@ impl Server {
     }
     fn start_profile(home: &Path, profile: &str) -> Self {
         let home = home.canonicalize().unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let mut child = command(&home)
             .args(["serve", "--port", "0"])
             .args(["--profile", profile])
-            .env("HOME", &home)
             .env("NOKO_CODEX_AGENT_EXECUTABLE", home.join("slow-codex"))
-            .current_dir(&home)
             .stdout(Stdio::null())
             .stderr(Stdio::from(
                 std::fs::File::create(home.join("test-server.stderr")).unwrap(),
@@ -355,6 +375,10 @@ fn instance_run_executes_installed_plugin_action() {
     let flow = home.path().join(".noko/workflows/fixture");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"fixture-action/run","config":{}}],"steps":[{"id":"run","nodeId":"run"}]}"#).unwrap();
+    success(
+        home.path(),
+        &["workflow", "register", flow.to_str().unwrap()],
+    );
     create(home.path(), "alpha");
     let _server = Server::start(home.path());
     let output = success(home.path(), &["instance", "run", "alpha", "--wait"]);
@@ -362,9 +386,8 @@ fn instance_run_executes_installed_plugin_action() {
     assert_eq!(output["status"], "completed", "{output}");
     use noko_session::{SessionId, SessionStore};
     let session = SessionId::new(output["sessionId"].as_str().unwrap()).unwrap();
-    let store_path = home.path().join(".noko/nokoapp/sessions");
     let store = noko_store_sqlite::SqliteStore::from_database(
-        noko_store_sqlite::schema::open(&store_path).unwrap(),
+        noko_store_sqlite::schema::open_db_file(home.0.database_path()).unwrap(),
     );
     let snapshot = store.load(&session).unwrap();
     assert_eq!(
@@ -380,10 +403,8 @@ fn instance_wait_ends_when_server_shuts_down() {
     create(home.path(), "alpha");
     let mut server = Server::start(home.path());
     let mut client = Server(
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        command(home.path())
             .args(["instance", "run", "alpha", "--wait"])
-            .env("HOME", home.path())
-            .current_dir(home.path())
             .stdout(Stdio::from(
                 std::fs::File::create(home.path().join("test-client.stdout")).unwrap(),
             ))
@@ -439,10 +460,8 @@ fn disconnected_wait_does_not_block_server_shutdown() {
     create(home.path(), "alpha");
     let mut server = Server::start(home.path());
     let mut client = Server(
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        command(home.path())
             .args(["instance", "run", "alpha", "--wait"])
-            .env("HOME", home.path())
-            .current_dir(home.path())
             .stdout(Stdio::from(
                 std::fs::File::create(home.path().join("test-client.stdout")).unwrap(),
             ))
