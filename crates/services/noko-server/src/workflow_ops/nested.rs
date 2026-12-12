@@ -380,7 +380,7 @@ impl NestedWorkflowLauncher<'_> {
             return Err(failure());
         }
         let receipt = json!({"sessionId":result.session_id,"status":result.status,"executions":result.executions});
-        let bytes = serde_json::to_vec(&receipt).map_err(|_| failure())?;
+        let bytes = terminal_receipt_bytes(receipt.clone()).map_err(|_| failure())?;
         self.store
             .record_child_terminal(&key, &result.root_session_id, &bytes)
             .map_err(|_| failure())?;
@@ -389,6 +389,23 @@ impl NestedWorkflowLauncher<'_> {
     }
 }
 
+fn terminal_receipt_bytes(mut receipt: Value) -> Result<Vec<u8>, serde_json::Error> {
+    receipt.sort_all_objects();
+    serde_json::to_vec(&receipt)
+}
+
 #[cfg(all(test, unix))]
 #[path = "nested_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod terminal_receipt_tests {
+    #[test]
+    fn terminal_receipt_bytes_are_sorted() {
+        let value = serde_json::from_str(r#"{"z":3,"a":{"z":2,"a":1}}"#).unwrap();
+        assert_eq!(
+            super::terminal_receipt_bytes(value).unwrap(),
+            br#"{"a":{"a":1,"z":2},"z":3}"#
+        );
+    }
+}

@@ -346,6 +346,8 @@ pub(super) fn precomposed(payload: &Map<String, Value>) -> Result<Composed, Adap
         .and_then(|output| output.get("jsonSchema"))
     {
         prompt.push_str("\nReturn only a JSON value matching this schema: ");
+        let mut schema = schema.clone();
+        schema.sort_all_objects();
         prompt.push_str(&schema.to_string());
     }
     let system = match text(payload, "systemPrompt")? {
@@ -450,6 +452,14 @@ mod tests {
         let payload = json!({"prompt": "{{name}} {{nodeKind}}", "variables": {"name": "n"}});
         let composed = precomposed(payload.as_object().unwrap()).unwrap();
         assert_eq!(composed.prompt, "n task");
+        let schema = json!({
+            "prompt": "p",
+            "output": {"jsonSchema": {"type": "object", "properties": {"z": {}, "a": {"minimum": 2.0}}}}
+        });
+        assert_eq!(
+            precomposed(schema.as_object().unwrap()).unwrap().prompt,
+            "p\nReturn only a JSON value matching this schema: {\"properties\":{\"a\":{\"minimum\":2.0},\"z\":{}},\"type\":\"object\"}"
+        );
         let unresolved = json!({"prompt": "{{runtimeVariables}}"});
         assert!(precomposed(unresolved.as_object().unwrap()).is_err());
     }

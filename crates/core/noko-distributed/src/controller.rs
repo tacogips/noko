@@ -17,6 +17,12 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+fn canonical_event(event: &JobEvent) -> Result<Vec<u8>, serde_json::Error> {
+    let mut canonical = event.clone();
+    canonical.payload.sort_all_objects();
+    serde_json::to_vec(&canonical)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ControllerError {
     #[error("stale worker")]
@@ -550,7 +556,7 @@ impl FileJobController {
             let mut digests = s.event_digests.get(id).cloned().unwrap_or_default();
             let job = active(s, id, c, now)?;
             for event in events {
-                let bytes = serde_json::to_vec(event).map_err(|_| ControllerError::InvalidJob)?;
+                let bytes = canonical_event(event).map_err(|_| ControllerError::InvalidJob)?;
                 let digest = sha256(&bytes);
                 if event.seq < job.event_count {
                     if digests.get(&event.seq) != Some(&digest)
@@ -673,4 +679,24 @@ fn sha256(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    #[test]
+    fn event_preserves_struct_order_and_sorts_payload() {
+        let event = JobEvent {
+            seq: 1,
+            kind: "k".into(),
+            payload: serde_json::from_str(r#"{"z":1,"a":2}"#).unwrap(),
+            timestamp: chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+                .unwrap()
+                .into(),
+        };
+        assert_eq!(
+            canonical_event(&event).unwrap(),
+            br#"{"seq":1,"kind":"k","payload":{"a":2,"z":1},"timestamp":"2020-01-01T00:00:00Z"}"#
+        );
+    }
 }

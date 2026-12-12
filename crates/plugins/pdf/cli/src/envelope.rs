@@ -31,7 +31,8 @@ pub fn error(error: PdfError, pretty: bool) -> Response {
     }
     render(value, code, pretty)
 }
-pub fn render(value: Value, exit_code: u8, pretty: bool) -> Response {
+pub fn render(mut value: Value, exit_code: u8, pretty: bool) -> Response {
+    value.sort_all_objects();
     let output = if pretty {
         serde_json::to_string_pretty(&value)
     } else {
@@ -42,5 +43,21 @@ pub fn render(value: Value, exit_code: u8, pretty: bool) -> Response {
         output,
         exit_code,
         suppressed: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn success_sorts_nested_objects_before_serialization() {
+        let result: Value = serde_json::from_str(r#"{"z":{"y":1,"a":2},"a":3}"#).unwrap();
+        let outputs: Value = serde_json::from_str(r#"{"z":1,"a":2}"#).unwrap();
+        let response = success("pdf", "extract", result, outputs, false);
+        assert_eq!(
+            response.output,
+            r#"{"operation":"extract","outputs":{"a":2,"z":1},"result":{"a":3,"z":{"a":2,"y":1}},"status":"ok","tool":"pdf"}"#
+        );
     }
 }

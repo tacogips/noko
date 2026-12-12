@@ -244,7 +244,9 @@ impl LocalDroneLauncher {
             Some(&plan.params),
         )
         .map_err(LaunchError)?;
-        serde_json::to_writer(&mut file, &definition).map_err(|e| LaunchError(e.to_string()))?;
+        let bytes =
+            super::sorted_json_bytes(&definition).map_err(|e| LaunchError(e.to_string()))?;
+        std::io::Write::write_all(&mut file, &bytes).map_err(|e| LaunchError(e.to_string()))?;
         if !plan.previous_outputs.is_empty() {
             let outputs = self
                 .outputs
@@ -544,7 +546,7 @@ impl DroneLauncher for LocalDroneLauncher {
             let path = root.join("output.json");
             std::fs::write(
                 &path,
-                serde_json::to_vec(&output).map_err(|e| LaunchError(e.to_string()))?,
+                super::sorted_json_bytes(&output).map_err(|e| LaunchError(e.to_string()))?,
             )
             .map_err(|e| LaunchError(e.to_string()))?;
             Ok(LaunchOutcome {

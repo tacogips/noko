@@ -16,10 +16,9 @@ pub async fn set_privacy(
     cancel: &CancellationToken,
 ) -> Result<(StatusCode, Vec<u8>), MutationError> {
     verify_video_owner(client, token, scope, expected_channel, video_id, cancel).await?;
-    let payload = serde_json::to_vec(
-        &serde_json::json!({"id": video_id, "status": {"privacyStatus": privacy}}),
-    )
-    .map_err(|_| MutationError::InvalidRequest)?;
+    let mut value = serde_json::json!({"id": video_id, "status": {"privacyStatus": privacy}});
+    value.sort_all_objects();
+    let payload = serde_json::to_vec(&value).map_err(|_| MutationError::InvalidRequest)?;
     let request = Request::put("https://www.googleapis.com/youtube/v3/videos?part=status")
         .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
         .header(http::header::CONTENT_TYPE, "application/json")

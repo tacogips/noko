@@ -437,7 +437,7 @@ fn origin_name(origin: WorkflowOrigin) -> &'static str {
 /// Confirm that the executable definition and its mechanical capabilities are unchanged.
 fn verify_definition(plan: &ResolvedLaunchPlan) -> Result<(), ApprovalError> {
     use std::fmt::Write;
-    let bytes = serde_json::to_vec(&plan.definition)?;
+    let bytes = crate::resolver::canonical_definition_bytes(&plan.definition)?;
     let hash = ring::digest::digest(&ring::digest::SHA256, &bytes);
     let mut expected = String::with_capacity(64);
     for byte in hash.as_ref() {

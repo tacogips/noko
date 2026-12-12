@@ -211,15 +211,14 @@ impl Invocation for SelfImprove {
             .await;
             match result {
                 Ok(Ok(outcome)) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": outcome.status, "reason": outcome.reason,
-                            "changeSetId": outcome.change_set_id, "expectedDigest": outcome.expected_digest,
-                            "baseRevision": outcome.base_revision, "proposalId": outcome.proposal_id,
-                            "sourceSessionId": output_source_id, "operatorReason": operator_reason, "replayed": outcome.replayed,
-                        })
-                    );
+                    let mut output = serde_json::json!({
+                        "status": outcome.status, "reason": outcome.reason,
+                        "changeSetId": outcome.change_set_id, "expectedDigest": outcome.expected_digest,
+                        "baseRevision": outcome.base_revision, "proposalId": outcome.proposal_id,
+                        "sourceSessionId": output_source_id, "operatorReason": operator_reason, "replayed": outcome.replayed,
+                    });
+                    output.sort_all_objects();
+                    println!("{output}");
                     if matches!(
                         outcome.status.as_str(),
                         "proposed" | "applied" | "noChange" | "unchanged"

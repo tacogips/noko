@@ -185,7 +185,9 @@ pub async fn evaluate(
         return Err(invalid("request too large"));
     }
     let assets: BTreeMap<_, _> = req.assets.iter().map(|(id, asset)| (id, serde_json::json!({"type":"image", "format":asset.format, "data_base64":STANDARD.encode(&asset.bytes)}))).collect();
-    let body = serde_json::to_vec(&serde_json::json!({"model":req.model, "state":req.state, "questions":req.questions, "assets":assets})).map_err(|_| invalid("invalid request"))?;
+    let mut value = serde_json::json!({"model":req.model, "state":req.state, "questions":req.questions, "assets":assets});
+    value.sort_all_objects();
+    let body = serde_json::to_vec(&value).map_err(|_| invalid("invalid request"))?;
     if body.len() > MAX_REQUEST {
         return Err(invalid("request too large"));
     }

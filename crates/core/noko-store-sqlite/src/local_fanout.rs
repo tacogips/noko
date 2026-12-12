@@ -2,8 +2,8 @@
 use crate::{SqliteStore, Tx, attempt_proof, journal, session};
 use noko_session::{
     ExecutionStatus, InvocationKey, LocalFanoutReceipt, LocalFanoutStatus, LocalFanoutWave,
-    NestedInvocation, NestedInvocationKind, PinnedCallee, SessionSnapshot, SessionStatus,
-    StoreError,
+    NestedInvocation, NestedInvocationKind, NestedReservation, PinnedCallee, SessionSnapshot,
+    SessionStatus, StoreError,
 };
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashSet;
@@ -13,6 +13,20 @@ fn invalid() -> StoreError {
 }
 fn backend(e: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(e.to_string())
+}
+
+fn reservation_bytes(reservation: &NestedReservation) -> Result<Vec<u8>, StoreError> {
+    let mut reservation = reservation.clone();
+    reservation.metadata.sort_all_objects();
+    serde_json::to_vec(&reservation).map_err(backend)
+}
+
+fn receipt_bytes(receipt: &LocalFanoutReceipt) -> Result<Vec<u8>, StoreError> {
+    let mut receipt = receipt.clone();
+    if let Some(output) = &mut receipt.output {
+        output.sort_all_objects();
+    }
+    serde_json::to_vec(&receipt).map_err(backend)
 }
 
 pub(crate) fn guard(
@@ -162,7 +176,7 @@ pub(crate) fn verify_prepared_wave(
         if entry.reservation != branch.reservation || entry.is_fenced() {
             return Err(invalid());
         }
-        let reservation = serde_json::to_vec(&branch.reservation).map_err(backend)?;
+        let reservation = reservation_bytes(&branch.reservation)?;
         if journal::hydrate(tx, &branch.reservation.key, "reservation")? != reservation
             || journal::hydrate(tx, &branch.reservation.key, "callee")? != callee
         {
@@ -304,7 +318,7 @@ impl SqliteStore {
             let callee_bytes = noko_session::callee_journal_bytes(callee.as_ref(), &wave.entry, &wave.join)?;
             // P2: pin both payload roles for every branch under this transaction.
             for branch in &wave.branches {
-                let reservation = serde_json::to_vec(&branch.reservation).map_err(backend)?;
+                let reservation = reservation_bytes(&branch.reservation)?;
                 journal::attach(tx, &branch.reservation.key, &expected.root_session_id, "reservation", &reservation)?;
                 journal::attach(tx, &branch.reservation.key, &expected.root_session_id, "callee", &callee_bytes)?;
                 tx.connection().execute("INSERT INTO workflow_local_fanout_branches VALUES (?1,?2)", params![branch.reservation.key.0, expected.session_id.as_str()]).map_err(backend)?;
@@ -471,7 +485,7 @@ impl SqliteStore {
                 }
                 _ => return Err(invalid()),
             }
-            let bytes = serde_json::to_vec(receipt).map_err(backend)?;
+            let bytes = receipt_bytes(receipt)?;
             journal::record_child_terminal(tx, key, &expected.root_session_id, &bytes).map(Some)
         })?
         .ok_or_else(invalid)
@@ -489,4 +503,39 @@ pub(crate) fn reject_generic(tx: &Tx<'_>, key: &InvocationKey) -> Result<(), Sto
         )
         .map_err(backend)?;
     if exists { Err(invalid()) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_fanout_integrity_bytes_sort_embedded_values() {
+        let mut object = serde_json::Map::new();
+        object.insert("z".into(), 2.into());
+        object.insert("a".into(), 1.into());
+        let reservation = NestedReservation {
+            key: InvocationKey("key".into()),
+            parent_session_id: noko_session::SessionId::new("parent").unwrap(),
+            source_step_execution_id: noko_session::ExecutionId::new("execution").unwrap(),
+            branch_id: "branch".into(),
+            kind: NestedInvocationKind::Fanout,
+            child_session_id: noko_session::SessionId::new("child").unwrap(),
+            metadata: object.clone().into(),
+        };
+        assert_eq!(
+            String::from_utf8(reservation_bytes(&reservation).unwrap()).unwrap(),
+            r#"{"key":"key","parentSessionId":"parent","sourceStepExecutionId":"execution","branchId":"branch","kind":"fanout","childSessionId":"child","metadata":{"a":1,"z":2}}"#
+        );
+        let receipt = LocalFanoutReceipt {
+            status: LocalFanoutStatus::Completed,
+            output: Some(object.into()),
+            failure_kind: None,
+            blocked_by: Vec::new(),
+        };
+        assert_eq!(
+            String::from_utf8(receipt_bytes(&receipt).unwrap()).unwrap(),
+            r#"{"status":"completed","output":{"a":1,"z":2}}"#
+        );
+    }
 }

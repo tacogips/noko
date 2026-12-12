@@ -12,24 +12,9 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 fn commitment(value: &serde_json::Value) -> String {
-    fn sorted(value: &serde_json::Value) -> serde_json::Value {
-        match value {
-            serde_json::Value::Array(values) => {
-                serde_json::Value::Array(values.iter().map(sorted).collect())
-            }
-            serde_json::Value::Object(values) => {
-                let mut keys: Vec<_> = values.keys().collect();
-                keys.sort_unstable();
-                let mut result = serde_json::Map::new();
-                for key in keys {
-                    result.insert(key.clone(), sorted(&values[key]));
-                }
-                serde_json::Value::Object(result)
-            }
-            other => other.clone(),
-        }
-    }
-    hash(&serde_json::to_vec(&sorted(value)).unwrap_or_default())
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    hash(&serde_json::to_vec(&sorted).unwrap_or_default())
 }
 
 fn validate_local_binding(i: &DefinitionApplyIntent) -> Result<(), StoreError> {
@@ -106,8 +91,8 @@ fn authenticate_local_operator(
     let proposal_index = verify_message(proposal).ok_or_else(conflict)?;
     if context_index >= proposal_index
         || proposal_index >= snapshot.executions.len() - 1
-        || hash(&serde_json::to_vec(&context.payload).map_err(backend)?) != i.context_sha256
-        || hash(&serde_json::to_vec(&proposal.payload).map_err(backend)?) != i.proposal_sha256
+        || commitment(&context.payload) != i.context_sha256
+        || commitment(&proposal.payload) != i.proposal_sha256
     {
         return Err(conflict());
     }
@@ -242,5 +227,22 @@ impl SqliteStore {
             }
             settle(tx, i, result)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn definition_apply_unsorted_payload_has_feature_off_digest() {
+        let mut outer = serde_json::Map::new();
+        let mut inner = serde_json::Map::new();
+        inner.insert("z".into(), 3.into());
+        inner.insert("a".into(), 2.into());
+        outer.insert("z".into(), inner.into());
+        outer.insert("a".into(), 1.into());
+        assert_eq!(
+            super::commitment(&outer.into()),
+            "cb9163a17ca81a5d86f86799007adb6ec43121747f0f0380baf19ca8a18d2b1e"
+        );
     }
 }

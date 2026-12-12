@@ -178,7 +178,9 @@ pub(super) fn answer(
             )
             .map_err(|e| e.to_string())
         })?;
-        Ok(serde_json::json!({"taskId": id, "state": "scheduled"}))
+        Ok(super::sorted(
+            serde_json::json!({"taskId": id, "state": "scheduled"}),
+        ))
     })();
     result(output)
 }
@@ -295,7 +297,9 @@ pub(super) fn decide(
                 }
                 .map_err(|e| e.to_string())?;
             }
-            Ok(serde_json::json!({"taskId":id,"decision":choices[0]}))
+            Ok(super::sorted(
+                serde_json::json!({"taskId":id,"decision":choices[0]}),
+            ))
         })
     })();
     result(output)

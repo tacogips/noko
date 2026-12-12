@@ -378,7 +378,9 @@ fn scrub_output<'a>(
     value: &serde_json::Value,
     secrets: impl IntoIterator<Item = &'a str>,
 ) -> Result<String, noko_redact::RedactionFailure> {
-    let serialized = serde_json::to_string(value).map_err(|_| noko_redact::RedactionFailure)?;
+    let mut value = value.clone();
+    value.sort_all_objects();
+    let serialized = serde_json::to_string(&value).map_err(|_| noko_redact::RedactionFailure)?;
     let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
     for secret in secrets {
         redactor.register_exact_secret(secret);

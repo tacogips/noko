@@ -64,8 +64,16 @@ fn live_catalog_has_expected_counts() {
             counts.bins_dirs,
             counts.plugin_manifests
         ),
-        (25, 61, 60, 1, 59, 21)
+        (25, 61, 60, 1, 60, 21)
     );
+}
+
+#[test]
+fn absent_exempt_binary_directory_is_allowed() {
+    let temp = fixture();
+    fs::remove_dir(temp.path().join("bins/noko-app")).unwrap();
+    let counts = reconcile_live_catalog(temp.path()).unwrap();
+    assert_eq!(counts.bins_dirs, 59);
 }
 
 #[test]

@@ -3,6 +3,11 @@ use crate::{cli::exit::ExitStatus, composition::session_store::LocalSessionStore
 use noko_loop::supporting::{RegressionVerdict, regression_verdict};
 use noko_session::{SessionId, SessionStore};
 
+fn sorted(mut value: serde_json::Value) -> serde_json::Value {
+    value.sort_all_objects();
+    value
+}
+
 fn baseline(store: &LocalSessionStore) -> Result<Option<(String, Option<String>)>, String> {
     let entries = store
         .store
@@ -28,7 +33,10 @@ pub(super) fn run(command: &Command, store: &LocalSessionStore) -> Result<ExitSt
         }
         "baseline show" => {
             let (session, note) = existing.ok_or("no loop baseline set")?;
-            println!("{}", serde_json::json!({"session": session, "note": note}));
+            println!(
+                "{}",
+                sorted(serde_json::json!({"session": session, "note": note}))
+            );
             Ok(ExitStatus::Success)
         }
         "baseline clear" => {
@@ -91,7 +99,7 @@ pub(super) fn run(command: &Command, store: &LocalSessionStore) -> Result<ExitSt
                 .into_iter()
                 .flat_map(|gate| gate.blocking_findings)
                 .collect();
-            println!("{}", serde_json::json!({"findings": findings}));
+            println!("{}", sorted(serde_json::json!({"findings": findings})));
             Ok(ExitStatus::Success)
         }
         "diff" => {
@@ -118,7 +126,8 @@ pub(super) fn run(command: &Command, store: &LocalSessionStore) -> Result<ExitSt
             let changes: Vec<_> = noko_loop::supporting::structural_diff(&before, &after).into_iter().map(|change| serde_json::json!({"path":change.path,"before":change.before,"after":change.after})).collect();
             println!(
                 "{}",
-                serde_json::to_string(&changes).map_err(|e| e.to_string())?
+                serde_json::to_string(&sorted(serde_json::Value::Array(changes)))
+                    .map_err(|e| e.to_string())?
             );
             Ok(ExitStatus::Success)
         }
@@ -160,7 +169,9 @@ pub(super) fn run(command: &Command, store: &LocalSessionStore) -> Result<ExitSt
                 }
                 println!(
                     "{}",
-                    serde_json::json!({"baseline": before.session_id, "session": after.session_id, "compared": compared, "regressed": regressed})
+                    sorted(
+                        serde_json::json!({"baseline": before.session_id, "session": after.session_id, "compared": compared, "regressed": regressed})
+                    )
                 );
                 return Ok(if regressed {
                     ExitStatus::LoopGate

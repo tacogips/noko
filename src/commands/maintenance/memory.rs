@@ -3,8 +3,8 @@ use super::Command;
 use crate::composition::Composition;
 use noko_clock::SystemClock;
 use noko_memory::store::{
-    MemoryId, MemoryStore, RetirementScope,
-    records::{RecordInput, RecordQuery, RecordQueryLimits},
+    MemoryId, MemoryStore, RecordVersion, RetirementScope,
+    records::{MemoryRecord, RecordInput, RecordQuery, RecordQueryLimits},
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::PathBuf};
@@ -40,6 +40,24 @@ fn emit(value: &impl serde::Serialize) -> Result<(), String> {
         serde_json::to_string(value).map_err(super::runtime_error)?
     );
     Ok(())
+}
+fn emit_json(mut value: Value) -> Result<(), String> {
+    value.sort_all_objects();
+    emit(&value)
+}
+fn sort_record(record: &mut MemoryRecord) {
+    record.payload.sort_all_objects();
+    for file in &mut record.files {
+        file.sort_all_objects();
+    }
+}
+fn emit_record(mut record: MemoryRecord) -> Result<(), String> {
+    sort_record(&mut record);
+    emit(&record)
+}
+fn emit_version(mut version: RecordVersion) -> Result<(), String> {
+    sort_record(&mut version.record);
+    emit(&version)
 }
 pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
     let id = MemoryId::new(cmd.positional.first().ok_or("memory ID required")?)
@@ -100,10 +118,10 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
                 )
             }
             .map_err(super::runtime_error)?;
-            emit(&record)
+            emit_record(record)
         }
-        "metadata" => emit(
-            &json!({"memoryId": id.as_str(), "databasePath": root.join(format!("{}.sqlite", id.as_str()))}),
+        "metadata" => emit_json(
+            json!({"memoryId": id.as_str(), "databasePath": root.join(format!("{}.sqlite", id.as_str()))}),
         ),
         "load" | "search" | "tags" | "related-ids" => {
             if cmd.value("payload-json").is_some() || cmd.value("payload-file").is_some() {
@@ -139,15 +157,15 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
             }
             .map_err(super::runtime_error)?;
             match cmd.operation.as_str() {
-                "tags" => emit(&json!({"tags": records
+                "tags" => emit_json(json!({"tags": records
                         .into_iter()
                         .flat_map(|r| r.tags)
                         .collect::<BTreeSet<_>>()})),
-                "related-ids" => emit(&json!({"relatedIds": records
+                "related-ids" => emit_json(json!({"relatedIds": records
                         .into_iter()
                         .flat_map(|r| r.related_record_ids)
                         .collect::<BTreeSet<_>>()})),
-                _ => emit(&json!({"records": records})),
+                _ => emit_json(json!({"records": records})),
             }
         }
         "retire-history" => {
@@ -187,7 +205,7 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
             let count = store
                 .retire_scoped(&id, &scope, cmd.options.contains_key("dry-run"))
                 .map_err(super::runtime_error)?;
-            emit(&json!({"retired": count}))
+            emit_json(json!({"retired": count}))
         }
         "history" | "show-version" | "restore-version" | "undo" | "redo" => {
             for key in [
@@ -222,10 +240,10 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
                     let versions = store
                         .list_history_before(&id, record_id, limit, before)
                         .map_err(super::runtime_error)?;
-                    emit(&json!({"versions": versions}))
+                    emit_json(json!({"versions": versions}))
                 }
-                "show-version" => emit(
-                    &store
+                "show-version" => emit_version(
+                    store
                         .show_version(
                             &id,
                             record_id,
@@ -235,8 +253,8 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
                         )
                         .map_err(super::runtime_error)?,
                 ),
-                "restore-version" => emit(
-                    &store
+                "restore-version" => emit_version(
+                    store
                         .restore_version(
                             &id,
                             record_id,
@@ -249,8 +267,8 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
                         )
                         .map_err(super::runtime_error)?,
                 ),
-                "undo" => emit(
-                    &store
+                "undo" => emit_version(
+                    store
                         .undo(
                             &id,
                             record_id,
@@ -260,8 +278,8 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
                         )
                         .map_err(super::runtime_error)?,
                 ),
-                "redo" => emit(
-                    &store
+                "redo" => emit_version(
+                    store
                         .redo(
                             &id,
                             record_id,

@@ -645,7 +645,10 @@ pub async fn execute_request(
         .map_err(|_| XErrorCode::ValidationError)?;
     let has_body = request.body.is_some();
     let body = match request.body {
-        Some(value) => serde_json::to_vec(&value).map_err(|_| XErrorCode::InternalError)?,
+        Some(mut value) => {
+            value.sort_all_objects();
+            serde_json::to_vec(&value).map_err(|_| XErrorCode::InternalError)?
+        }
         None => Vec::new(),
     };
     let mut builder = http::Request::builder()
@@ -701,6 +704,34 @@ pub async fn execute_request(
 mod decoder_tests {
     use super::decode_mutation;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn execute_request_sorts_nested_wire_body() {
+        use crate::mutations::MutationRequest;
+        use std::time::Duration;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/2/tweets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        let request = MutationRequest {
+            method: "POST",
+            path: "/2/tweets".into(),
+            body: Some(serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":3}"#).unwrap()),
+        };
+        super::execute_request(request, &server.uri(), "token", Duration::from_secs(5))
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body, br#"{"a":3,"z":{"a":2,"z":1}}"#);
+    }
 
     #[test]
     fn decodes_attachment_literals_and_variables() {

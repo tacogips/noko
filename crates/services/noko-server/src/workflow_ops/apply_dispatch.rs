@@ -27,8 +27,10 @@ pub(super) fn hash(bytes: &[u8]) -> String {
     value
 }
 pub(super) fn value_hash(value: &Value) -> Result<String, AdapterError> {
+    let mut value = value.clone();
+    value.sort_all_objects();
     Ok(hash(
-        &serde_json::to_vec(value).map_err(|_| unauthorized())?,
+        &serde_json::to_vec(&value).map_err(|_| unauthorized())?,
     ))
 }
 pub(super) fn operation(intent: &DefinitionApplyIntent) -> PinOperation {
@@ -379,3 +381,16 @@ pub(super) fn publish_fenced(
 #[cfg(all(test, unix))]
 #[path = "apply_dispatch_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod value_hash_tests {
+    #[test]
+    fn value_hash_sorts_nested_objects() {
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"z":3,"a":{"z":2,"a":1}}"#).unwrap();
+        assert_eq!(
+            super::value_hash(&value).unwrap(),
+            "d524029d89432adb98aea483212f81086e76e79bd54bb0d43a821a15acc5884e"
+        );
+    }
+}

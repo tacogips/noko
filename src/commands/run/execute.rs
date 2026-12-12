@@ -140,10 +140,37 @@ fn output(snapshot: &SessionSnapshot) -> Value {
         .find_map(|e| e.accepted_output.clone())
         .unwrap_or(Value::Null)
 }
+fn sort_execution_values(execution: &mut noko_session::StepExecution) {
+    execution.input_snapshot.sort_all_objects();
+    if let Some(output) = &mut execution.accepted_output {
+        output.sort_all_objects();
+    }
+    execution.metadata.sort_all_objects();
+}
+
+fn frame_json(mut frame: frames::Frame) -> String {
+    match &mut frame {
+        frames::Frame::SessionStarted { snapshot }
+        | frames::Frame::SessionFinished { snapshot } => {
+            for execution in &mut snapshot.executions {
+                sort_execution_values(execution);
+            }
+            for message in &mut snapshot.messages {
+                message.payload.sort_all_objects();
+            }
+            snapshot.variables.sort_all_objects();
+            snapshot.metadata.sort_all_objects();
+        }
+        frames::Frame::StepCompleted { execution } => sort_execution_values(execution),
+        frames::Frame::AgentSilenceWarning { .. } | frames::Frame::Loop(_) => {}
+    }
+    serde_json::to_string(&frame).unwrap_or_default()
+}
+
 fn emit(mode: &str, before: Option<&SessionSnapshot>, snapshot: &SessionSnapshot) {
     for frame in frames::diff(before, snapshot) {
         match mode {
-            "jsonl" => println!("{}", serde_json::to_string(&frame).unwrap_or_default()),
+            "jsonl" => println!("{}", frame_json(frame)),
             "text" => match frame {
                 frames::Frame::AgentSilenceWarning { .. } => {}
                 frames::Frame::Loop(noko_session::RunEvent::LoopStall(event)) => eprintln!(
@@ -691,14 +718,18 @@ pub(super) async fn run(args: RunArgs, ctx: &Composition, cancel: CancellationTo
             if let Some(grants) = &host_grants {
                 envelope["hostGrants"] = grants.value().clone();
             }
+            envelope.sort_all_objects();
             println!("{envelope}");
         }
         "text" => match result {
             Value::String(s) => println!("{s}"),
-            other => println!(
-                "{}",
-                serde_json::to_string_pretty(&other).unwrap_or_default()
-            ),
+            mut other => {
+                other.sort_all_objects();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&other).unwrap_or_default()
+                );
+            }
         },
         _ => {}
     }
@@ -714,4 +745,40 @@ fn grants_error(e: std::io::Error) -> ExitStatus {
         format!("cannot record host grants: {e}"),
         ExitStatus::Failure,
     )
+}
+
+#[cfg(test)]
+mod frame_json_tests {
+    use super::*;
+
+    #[test]
+    fn frame_json_sorts_embedded_values_and_keeps_typed_order() {
+        let snapshot: SessionSnapshot = serde_json::from_str(r#"{
+            "sessionId":"s", "rootSessionId":"s", "parentSessionId":null,
+            "workflowId":"w", "status":"completed", "failureKind":null,
+            "currentStepId":null, "createdAt":"2026-01-01T00:00:00Z", "updatedAt":"2026-01-01T00:00:00Z",
+            "executions":[{"executionId":"e", "stepId":"a", "nodeId":"a", "attempt":1,
+              "status":"completed", "failureKind":null, "failureReason":null,
+              "inputSnapshot":{"z":1,"a":{"z":1,"a":2}}, "acceptedOutput":{"z":1,"a":2},
+              "outputDigest":null, "startedAt":"2026-01-01T00:00:00Z", "completedAt":null,
+              "tokens":0, "cost":0, "durationMs":0, "backend":null, "metadata":{"z":1,"a":2}}],
+            "messages":[], "variables":{"z":1,"a":2}, "recoveryLineage":null, "metadata":{"z":1,"a":2}
+        }"#).unwrap();
+        let execution = frame_json(frames::Frame::StepCompleted {
+            execution: snapshot.executions[0].clone(),
+        });
+        assert!(
+            execution.starts_with(
+                r#"{"type":"step.completed","execution":{"executionId":"e","stepId":"a"#
+            )
+        );
+        assert!(execution.contains(r#""inputSnapshot":{"a":{"a":2,"z":1},"z":1}"#));
+        assert!(execution.contains(r#""acceptedOutput":{"a":2,"z":1}"#));
+        assert!(execution.contains(r#""metadata":{"a":2,"z":1}"#));
+        let session = frame_json(frames::Frame::SessionFinished { snapshot });
+        assert!(session.starts_with(
+            r#"{"type":"session.finished","snapshot":{"sessionId":"s","rootSessionId":"s"#
+        ));
+        assert!(session.contains(r#""variables":{"a":2,"z":1}"#));
+    }
 }

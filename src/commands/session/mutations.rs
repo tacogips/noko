@@ -100,10 +100,9 @@ pub(super) async fn run(command: &Command, ctx: &Composition) -> Result<ExitStat
             )
             .await
             .map_err(|e| format!("{}: {}", e.code, e.message))?;
-        println!(
-            "{}",
-            serde_json::json!({"accepted": result.result.accepted, "status": result.result.status, "sessionId": result.session_id, "diagnostics": result.result.diagnostics})
-        );
+        let mut output = serde_json::json!({"accepted": result.result.accepted, "status": result.result.status, "sessionId": result.session_id, "diagnostics": result.result.diagnostics});
+        output.sort_all_objects();
+        println!("{output}");
         Ok(if result.result.accepted {
             ExitStatus::Success
         } else {
@@ -146,10 +145,9 @@ pub(super) async fn run(command: &Command, ctx: &Composition) -> Result<ExitStat
                 );
             }
         };
-        println!(
-            "{}",
-            serde_json::json!({"accepted": result.accepted, "status": result.status, "diagnostics": result.diagnostics})
-        );
+        let mut output = serde_json::json!({"accepted": result.accepted, "status": result.status, "diagnostics": result.diagnostics});
+        output.sort_all_objects();
+        println!("{output}");
         Ok(if result.accepted {
             ExitStatus::Success
         } else {

@@ -137,7 +137,8 @@ pub(super) async fn run(
         _=>return 2,
     };
     match result {
-        Ok(value) => {
+        Ok(mut value) => {
+            value.sort_all_objects();
             let _ = io.stdout.write_all(format!("{value}\n").as_bytes()).await;
             0
         }

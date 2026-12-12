@@ -187,7 +187,9 @@ impl CalendarReader {
         if !validate_free_busy(query) {
             return Err(ReadError::Request);
         }
-        let body = serde_json::to_vec(query).map_err(|_| ReadError::Request)?;
+        let mut query = query.clone();
+        query.sort_all_objects();
+        let body = serde_json::to_vec(&query).map_err(|_| ReadError::Request)?;
         self.request(
             Method::POST,
             endpoint(&self.base, &["freeBusy"])?,
@@ -213,7 +215,11 @@ impl CalendarReader {
         let method = Method::from_bytes(method.as_bytes()).map_err(|_| ReadError::Request)?;
         let url = raw_endpoint(&self.base, path).ok_or(ReadError::Request)?;
         let body = body
-            .map(serde_json::to_vec)
+            .map(|value| {
+                let mut value = value.clone();
+                value.sort_all_objects();
+                serde_json::to_vec(&value)
+            })
             .transpose()
             .map_err(|_| ReadError::Request)?
             .unwrap_or_default();
@@ -310,5 +316,29 @@ mod tests {
         .unwrap();
         assert_eq!(url.path(), "/calendar/v3/calendars/a%2Fb/events/x%3Fy");
         assert!(endpoint(&Url::parse(BASE).unwrap(), &["calendars", "..", "events"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod json_order_tests {
+    use super::*;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    #[tokio::test]
+    async fn free_busy_sorts_nested_wire_bytes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let reader =
+            CalendarReader::with_loopback_base_url(&format!("{}/calendar/v3/", server.uri()))
+                .unwrap();
+        let query = serde_json::json!({"timeMin":"2026-01-01T00:00:00Z","timeMax":"2026-01-02T00:00:00Z","items":[{"z":1,"id":"test","a":2}]});
+        reader
+            .free_busy(&query, "synthetic-token", &CancellationToken::new())
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests[0].body, br#"{"items":[{"a":2,"id":"test","z":1}],"timeMax":"2026-01-02T00:00:00Z","timeMin":"2026-01-01T00:00:00Z"}"#);
     }
 }

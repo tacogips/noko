@@ -32,13 +32,15 @@ struct Options {
 }
 
 fn error(kind: ErrorKind, code: i32) -> Outcome {
+    let mut value =
+        json!({"status":"error","error":{"kind":kind_name(kind),"message":format!("{kind:?}")}});
+    value.sort_all_objects();
     Outcome {
         code,
-        output:
-            json!({"status":"error","error":{"kind":kind_name(kind),"message":format!("{kind:?}")}})
-                .to_string(),
+        output: value.to_string(),
     }
 }
+
 fn kind_name(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::Unsupported => "unsupported",
@@ -339,13 +341,50 @@ pub async fn run(args: &[String], context: &Context) -> Outcome {
         documents,
         opts.binary.is_some() || context.operator_bin.is_some(),
     );
-    let output = if workflow {
+    let mut output = if workflow {
         result
     } else {
         json!({"status":"ok", "documents":result["fileMarkdown"]["documents"], "markdown":result["markdown"], "documentCount":result["documentCount"], "convertedCount":result["convertedCount"], "failedCount":result["failedCount"]})
     };
+    output.sort_all_objects();
     Outcome {
         code: 0,
         output: output.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod serialization_tests {
+    use super::*;
+
+    #[test]
+    fn error_uses_feature_off_json_order() {
+        assert_eq!(
+            error(ErrorKind::InvalidArgument, 2).output,
+            r#"{"error":{"kind":"invalidArgument","message":"InvalidArgument"},"status":"error"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn generated_output_sorts_nested_document_objects() {
+        let context = Context {
+            working_directory: PathBuf::from("."),
+            temporary_directory: PathBuf::from("."),
+            operator_bin: None,
+            plugin_mode: false,
+            input: String::new(),
+        };
+        let args = [
+            "convert",
+            "missing-document-for-order-test.pdf",
+            "--continue-on-error",
+        ]
+        .map(String::from);
+        let outcome = run(&args, &context).await;
+        assert_eq!(outcome.code, 0);
+        let mut value: Value = serde_json::from_str(&outcome.output).unwrap();
+        assert_eq!(value["failedCount"], 1);
+        value.sort_all_objects();
+        assert_eq!(outcome.output, value.to_string());
     }
 }

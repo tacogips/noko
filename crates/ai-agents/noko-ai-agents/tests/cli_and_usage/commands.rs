@@ -119,6 +119,7 @@ async fn utility_commands_use_injected_http_transport() {
         serde_json::from_str::<serde_json::Value>(&out).unwrap()[0]["id"],
         "example"
     );
+    assert!(out.starts_with(r#"[{"contextWindow":"#), "{out}");
     let (code, out, err) = run(
         &["transcribe", "--vendor", "openai", "--audio", audio],
         env.clone(),

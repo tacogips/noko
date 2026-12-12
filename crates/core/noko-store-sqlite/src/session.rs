@@ -4,6 +4,7 @@ mod budget;
 mod continuation;
 mod rerun;
 mod rerun_commit;
+mod review_stage;
 use crate::{
     journal,
     policy::{SnapshotMeta, TerminalWriteInput, decide_terminal_write},
@@ -412,10 +413,10 @@ impl noko_session::ReviewPublisher for SqliteStore {
         if matches.len() != 1 {
             return Ok(false);
         }
-        let expected = serde_json::to_string(matches[0]).map_err(backend)?;
+        let expected = review_stage::encode(matches[0]).map_err(backend)?;
         self.transaction(|tx| {
             let actual: Option<String> = tx.connection().query_row("SELECT execution_json FROM workflow_review_stages WHERE session_id=?1 AND execution_id=?2", params![snapshot.session_id.as_str(), execution.as_str()], |row| row.get(0)).optional().map_err(backend)?;
-            Ok(actual.as_deref() == Some(expected.as_str()))
+            Ok(actual.as_deref().is_some_and(|actual| review_stage::matches(actual, &expected)))
         })
     }
     fn save_published_review(
@@ -766,10 +767,10 @@ pub(crate) fn save_claimed_authorized(
                 .iter()
                 .find(|e| e.execution_id == *execution)
                 .ok_or(StoreError::InvocationConflict)?;
-            let json = serde_json::to_string(stage).map_err(backend)?;
+            let json = review_stage::encode(stage).map_err(backend)?;
             conn.execute("INSERT INTO workflow_review_stages VALUES(?1,?2,?3) ON CONFLICT(session_id,execution_id) DO UPDATE SET execution_json=excluded.execution_json WHERE execution_json=excluded.execution_json", params![snap.session_id.as_str(), execution.as_str(), json]).map_err(backend)?;
             let existing: String = conn.query_row("SELECT execution_json FROM workflow_review_stages WHERE session_id=?1 AND execution_id=?2", params![snap.session_id.as_str(), execution.as_str()], |row| row.get(0)).map_err(backend)?;
-            if existing != json {
+            if !review_stage::matches(&existing, &json) {
                 return Err(StoreError::InvocationConflict);
             }
             return Ok(());

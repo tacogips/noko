@@ -69,6 +69,8 @@ impl WorkflowCommand for WebCollectCommand {
                 payload.insert(key.into(), value.clone());
             }
         }
+        let mut payload = Value::Object(payload);
+        payload.sort_all_objects();
         let mut bytes = Limited(Vec::new());
         serde_json::to_writer(&mut bytes, &payload).map_err(|_| invalid())?;
         Ok(WorkflowCommandRequest {
@@ -147,5 +149,44 @@ impl WorkflowCommand for WebCollectRouter {
         } else {
             self.0.output(target, stdout)
         }
+    }
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::*;
+
+    #[test]
+    fn web_collect_sorts_nested_wire_payload() {
+        let target = AuthorizedPluginTarget::ManifestAction {
+            package_id: "web".into(),
+            action_name: "collect".into(),
+            version: "0.1.0".into(),
+            integrity_digest: "0".repeat(64),
+        };
+        let request = PluginExecutionRequest {
+            operation_id: "op".into(),
+            input: serde_json::json!({}),
+            attachments: vec![],
+            cancel: tokio_util::sync::CancellationToken::new(),
+        };
+        let config: Value = serde_json::from_str(
+            r#"{"options":{"z":1,"a":{"z":2,"a":3}},"context":{"z":1,"a":2}}"#,
+        )
+        .unwrap();
+        let result = WebCollectCommand
+            .project(
+                &target,
+                &request,
+                PluginAuthoredContext {
+                    version: Some("1"),
+                    config: config.as_object(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            result.stdin.as_deref(),
+            Some(&br#"{"context":{"a":2,"z":1},"options":{"a":{"a":3,"z":2},"z":1}}"#[..])
+        );
     }
 }

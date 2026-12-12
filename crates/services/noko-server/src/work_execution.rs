@@ -118,8 +118,7 @@ impl ClaimedWorkExecutor {
                 claimed_only: false,
             });
         }
-        let handover = |fallback| {
-            handover_request::WorkHandoverExecutor {
+        let handover = |fallback| handover_request::WorkHandoverExecutor {
             fallback,
             store: self.store.clone(),
             clock: self.clock.clone(),
@@ -128,8 +127,9 @@ impl ClaimedWorkExecutor {
             generation: attempt.generation.clone(),
             credential_digest: noko_work::workstore::lease::credential_digest(&attempt.credential),
             workflow: validated.workflow.definition.authored().id.clone(),
-            evidence: serde_json::json!({"workflow": workflow.definition.authored(), "payloads": workflow.payloads}).to_string(),
-        }
+            evidence: sorted_evidence(
+                serde_json::json!({"workflow": workflow.definition.authored(), "payloads": workflow.payloads}),
+            ),
         };
         // Called workflows record their requests against the same attempt.
         let root_handover = Arc::new(handover(
@@ -409,6 +409,23 @@ impl WorkIngress {
     }
 }
 
+fn sorted_evidence(mut value: serde_json::Value) -> String {
+    value.sort_all_objects();
+    value.to_string()
+}
+
 #[cfg(all(test, unix))]
 #[path = "work_execution_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod sorted_evidence_tests {
+    #[test]
+    fn sorted_evidence_uses_feature_off_bytes() {
+        let value = serde_json::from_str(r#"{"z":3,"a":{"z":2,"a":1}}"#).unwrap();
+        assert_eq!(
+            super::sorted_evidence(value),
+            r#"{"a":{"a":1,"z":2},"z":3}"#
+        );
+    }
+}

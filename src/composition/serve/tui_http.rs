@@ -59,7 +59,8 @@ impl TuiRoutes {
     }
 }
 
-fn response(status: StatusCode, body: Value) -> Response {
+fn response(status: StatusCode, mut body: Value) -> Response {
+    body.sort_all_objects();
     let mut response = Response::new(Body::from(body.to_string()));
     *response.status_mut() = status;
     response.headers_mut().insert(

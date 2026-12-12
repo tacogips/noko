@@ -85,10 +85,12 @@ impl noko_adapter::workflow_plugin::WorkflowCommand for StandaloneCommand {
         _: noko_session::PluginAuthoredContext<'_>,
     ) -> Result<noko_adapter::workflow_plugin::WorkflowCommandRequest, noko_session::AdapterError>
     {
+        let mut input = request.input.clone();
+        input.sort_all_objects();
         Ok(noko_adapter::workflow_plugin::WorkflowCommandRequest {
             arguments: vec![],
             stdin: Some(
-                serde_json::to_vec(&request.input)
+                serde_json::to_vec(&input)
                     .map_err(|_| noko_session::AdapterError("invalid action input".into()))?,
             ),
         })
@@ -193,7 +195,9 @@ impl noko_session::PluginExecutor for StandaloneAdapter {
                 executable: action.pinned_executable(),
                 resolved: &action,
             };
-            let input = serde_json::to_vec(&request.input).map_err(|_| error())?;
+            let mut input = request.input.clone();
+            input.sort_all_objects();
+            let input = serde_json::to_vec(&input).map_err(|_| error())?;
             let policy = noko_adapter::workflow_plugin::pinned_policy::PinnedLaunchPolicy::new(
                 &self.inner.host.app_root,
                 &stores,

@@ -154,6 +154,27 @@ mod tests {
         assert!(scrub_plan(output, "R", "fixture-plan-key").is_err());
     }
 
+    #[test]
+    fn billing_plan_scrubs_escaped_credential_without_reordering_fields() {
+        let token = "fixture\nsecret";
+        let plan = noko_plugin_gservice_admin::BillingPlan {
+            plan_id: "id".into(),
+            project: token.into(),
+            billing_account: "account".into(),
+            fingerprint: "fingerprint".into(),
+            issued_at: 1,
+            expires_at: 2,
+            digest: "digest".into(),
+            signature: "signature".into(),
+        };
+        let output = noko_plugin_gservice_cli::serde_json::to_string(&plan).unwrap();
+        let clean = scrub_plan(&output, token, "fixture-key").unwrap();
+        assert_eq!(
+            clean,
+            r#"{"plan_id":"id","project":"[REDACTED]","billing_account":"account","fingerprint":"fingerprint","issued_at":1,"expires_at":2,"digest":"digest","signature":"signature"}"#
+        );
+    }
+
     #[tokio::test]
     async fn every_admin_command_reaches_the_concrete_handler() {
         let commands = [

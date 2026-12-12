@@ -145,7 +145,8 @@ impl Invocation for Command {
                 return ExitStatus::Success;
             }
             match operations::run(&self, ctx, cancel).await {
-                Ok((value, success)) => {
+                Ok((mut value, success)) => {
+                    value.sort_all_objects();
                     if self.option("output") == Some("jsonl") && value.is_array() {
                         for item in value.as_array().into_iter().flatten() {
                             println!("{item}");

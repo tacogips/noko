@@ -343,6 +343,8 @@ async fn learn_feed_with_fetch(
     .map_err(|_| "strategy learning failed")??;
     prepare_store(path)?;
     let mut store = noko_plugin_web_store::StrategyStore::open(path).map_err(|e| e.to_string())?;
+    let mut rules = rules;
+    rules.sort_all_objects();
     let version = store
         .save(source, &rules.to_string())
         .map_err(|e| e.to_string())?;
@@ -353,6 +355,46 @@ async fn learn_feed_with_fetch(
 
 #[cfg(test)]
 mod strategy_tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn learned_rules_are_stored_in_feature_off_order() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("llm");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nIFS= read -r prompt\ncase \"$prompt\" in\n  'Propose '*) printf '%s' '{\"z\":{\"z\":1,\"a\":2},\"kind\":\"llm\"}' ;;\n  *) printf '%s' '[{\"url\":\"https://example.test/article\",\"title\":\"News\"}]' ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = dir.path().join("config.json");
+        std::fs::write(
+            &config,
+            serde_json::to_vec(&serde_json::json!({"llm":{"mode":"command", "command":[script]}}))
+                .unwrap(),
+        )
+        .unwrap();
+        let source = "https://example.test/";
+        let args = vec![
+            source.into(),
+            "--config".into(),
+            config.to_string_lossy().into_owned(),
+        ];
+        let path = dir.path().canonicalize().unwrap().join("strategies.db");
+        let fetch =
+            |url: url::Url| async move { Ok((http::Response::new(b"<p>news</p>".to_vec()), url)) };
+        super::learn_feed_with_fetch(&args, &path, &Default::default(), fetch)
+            .await
+            .unwrap();
+        let store = noko_plugin_web_store::StrategyStore::open(&path).unwrap();
+        let rules = store.get(source).unwrap().unwrap().rules;
+        assert_eq!(
+            rules,
+            r#"{"kind":"llm","source_url":"https://example.test/","z":{"a":2,"z":1}}"#
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn discovery_finishes_before_llm_receives_learning_request() {

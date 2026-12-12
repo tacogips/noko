@@ -272,7 +272,7 @@ impl MemoryStore<'_> {
                 result.snapshot = retained(label, false)?;
             }
             SnapshotAction::Commit { expected, value } => {
-                let data = serde_json::to_string(value)?;
+                let data = super::records::canonical_payload(value)?;
                 if data.len() > limit {
                     return Err(invalid());
                 }
@@ -501,5 +501,52 @@ impl MemoryStore<'_> {
         drop(stmt);
         tx.commit()?;
         Ok(SnapshotScanResult { pages, has_more })
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_commit_persists_feature_off_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let clock = noko_clock::SystemClock;
+        let store = MemoryStore::new(&root, &clock);
+        let id = MemoryId::new("memory").unwrap();
+        let value: Value = serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":3}"#).unwrap();
+        let snapshot = store
+            .snapshot(
+                &id,
+                "flow",
+                None,
+                "tag",
+                1000,
+                SnapshotAction::Commit {
+                    expected: None,
+                    value: &value,
+                },
+            )
+            .unwrap()
+            .snapshot
+            .unwrap();
+        let conn = store.open(&id, false).unwrap().unwrap();
+        let data: String = conn
+            .query_row(
+                "SELECT data FROM memory_entries WHERE id=?1",
+                [snapshot.head.record_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let version_data: String = conn
+            .query_row(
+                "SELECT data FROM snapshot_versions WHERE record_id=?1 AND version=?2",
+                params![snapshot.head.record_id, snapshot.head.version],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(data, r#"{"a":3,"z":{"a":2,"z":1}}"#);
+        assert_eq!(version_data, data);
     }
 }

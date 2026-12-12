@@ -193,7 +193,7 @@ impl Invocation for Inspect {
                     }
                 }
             }
-            let result = if self.status {
+            let mut result = if self.status {
                 serde_json::json!({"id":entry.workflow_id,"name":entry.candidate.workflow_name,"active":entry.candidate.active,"originId":entry.candidate.origin_id})
             } else if self.structure {
                 serde_json::json!({"id": bundle.workflow.id, "nodes": bundle.workflow.nodes, "steps": bundle.workflow.steps})
@@ -202,6 +202,7 @@ impl Invocation for Inspect {
             } else {
                 serde_json::json!(bundle.workflow)
             };
+            result.sort_all_objects();
             if self.output == "json" || self.output == "jsonl" {
                 println!("{result}");
             } else {

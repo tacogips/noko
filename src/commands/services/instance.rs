@@ -486,7 +486,10 @@ impl Invocation for Command {
                 }
             };
             match result {
-                Ok(value) => {
+                Ok(mut value) => {
+                    if !matches!(self.option("output"), Some("text" | "table")) {
+                        value.sort_all_objects();
+                    }
                     if self.option("output") == Some("jsonl") {
                         if let Some(values) = value.as_array() {
                             for v in values {

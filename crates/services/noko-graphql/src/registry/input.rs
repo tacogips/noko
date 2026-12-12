@@ -208,7 +208,7 @@ impl ScalarType for WorkflowJsonObject {
 pub struct WorkflowDefinition(Vec<u8>);
 
 impl WorkflowDefinition {
-    fn new(value: Value) -> Result<Self, WorkflowRegistryErrorCode> {
+    fn new(mut value: Value) -> Result<Self, WorkflowRegistryErrorCode> {
         fn fits(value: &Value, depth: usize) -> bool {
             depth <= MAX_DEFINITION_DEPTH
                 && match value {
@@ -222,6 +222,7 @@ impl WorkflowDefinition {
         if !value.is_object() || !fits(&value, 1) {
             return Err(error);
         }
+        value.sort_all_objects();
         let encoded = serde_json::to_vec(&value).map_err(|_| error)?;
         if encoded.len() > MAX_DEFINITION_BYTES {
             return Err(error);
@@ -257,4 +258,14 @@ pub enum UpdateWorkflow {
         target: WorkflowTargetInput,
         bundle: WorkflowBundleReferenceInput,
     },
+}
+
+#[cfg(test)]
+mod definition_order_tests {
+    #[test]
+    fn nested_inline_definition_uses_feature_off_bytes() {
+        let value = serde_json::from_str(r#"{"z":3,"a":{"z":1,"b":2}}"#).unwrap();
+        let definition = super::WorkflowDefinition::new(value).unwrap();
+        assert_eq!(definition.as_bytes(), br#"{"a":{"b":2,"z":1},"z":3}"#);
+    }
 }

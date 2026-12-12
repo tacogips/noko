@@ -87,7 +87,9 @@ fn outbox_projection(
         "delivered" => "delivered",
         "uncertain" => "uncertain",
         "delivering" => {
-            return Ok(json!({"kind":"delivering","fields":{"gen":generation.to_string()}}));
+            let mut value = json!({"kind":"delivering","fields":{"gen":generation.to_string()}});
+            value.sort_all_objects();
+            return Ok(value);
         }
         "retryable_failure" => {
             let deadline = DateTime::parse_from_rfc3339(
@@ -103,7 +105,9 @@ fn outbox_projection(
         }
         other => return Err(format!("store: unsupported outbox state {other}")),
     };
-    Ok(json!({"kind":kind,"fields":{}}))
+    let mut value = json!({"kind":kind,"fields":{}});
+    value.sort_all_objects();
+    Ok(value)
 }
 
 /// SQLite requires adjacent launch phases, while Lean accepts any increase.
@@ -412,7 +416,7 @@ fn append_dispatch(root: &Path, oracle: &Path) -> Result<(), String> {
         dir.join("specialist.manifest.json"),
         format!(
             "{}\n",
-            serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
+            crate::storediff::transcript::manifest_json(manifest).map_err(|e| e.to_string())?
         ),
     )
     .map_err(|e| e.to_string())?;
@@ -433,7 +437,10 @@ pub enum DeliveryOp {
 fn delivery_snapshot(status: &Value) -> super::LogicalSnapshot {
     let mut state = super::LogicalSnapshot::default();
     let mut row = super::LogicalRow::new();
-    row.insert("status".into(), super::CanonValue::Text(status.to_string()));
+    row.insert(
+        "status".into(),
+        super::CanonValue::Text(crate::canon::canonical_json(status)),
+    );
     state.tables.insert("outbox".into(), vec![row]);
     let mut task = super::LogicalRow::new();
     task.insert("version".into(), super::CanonValue::Int("0".into()));
@@ -700,7 +707,7 @@ fn append_delivery(root: &Path, oracle: &Path) -> Result<(), String> {
         dir.join("specialist.manifest.json"),
         format!(
             "{}\n",
-            serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
+            crate::storediff::transcript::manifest_json(manifest).map_err(|e| e.to_string())?
         ),
     )
     .map_err(|e| e.to_string())?;
@@ -745,7 +752,10 @@ fn task_snapshot(row: &Value, outbox: &[Value]) -> super::LogicalSnapshot {
             .iter()
             .map(|status| {
                 let mut row = super::LogicalRow::new();
-                row.insert("status".into(), super::CanonValue::Text(status.to_string()));
+                row.insert(
+                    "status".into(),
+                    super::CanonValue::Text(crate::canon::canonical_json(status)),
+                );
                 row
             })
             .collect(),
@@ -927,9 +937,25 @@ fn append_task(root: &Path, oracle: &Path) -> Result<(), String> {
         dir.join("specialist.manifest.json"),
         format!(
             "{}\n",
-            serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
+            crate::storediff::transcript::manifest_json(manifest).map_err(|e| e.to_string())?
         ),
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::super::CanonValue;
+    use super::delivery_snapshot;
+
+    #[test]
+    fn delivery_snapshot_stores_sorted_status_text() {
+        let status = serde_json::json!({"kind":"delivering","fields":{"z":2,"a":1}});
+        let snapshot = delivery_snapshot(&status);
+        assert_eq!(
+            snapshot.tables["outbox"][0]["status"],
+            CanonValue::Text(r#"{"fields":{"a":1,"z":2},"kind":"delivering"}"#.into())
+        );
+    }
 }

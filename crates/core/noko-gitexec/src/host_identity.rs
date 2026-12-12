@@ -63,8 +63,9 @@ impl HostCommitIdentity {
         {
             return Err(CommitError::InvalidInput);
         }
-        let value = serde_json::json!({"domain": "noko/git-commit-host-identity-v1", "base": base,
+        let mut value = serde_json::json!({"domain": "noko/git-commit-host-identity-v1", "base": base,
             "name": self.name, "email": self.email, "unix_seconds": self.unix_seconds});
+        value.sort_all_objects();
         Ok(commit::digest(&serde_json::to_vec(&value)?))
     }
 
@@ -80,5 +81,19 @@ impl HostCommitIdentity {
                 ]
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_matches_feature_off_digest() {
+        let identity = HostCommitIdentity::new("Alice", None, 1).unwrap();
+        assert_eq!(
+            identity.bind_capability_digest(&"0".repeat(64)).unwrap(),
+            "028c0592a64d37a888ca3c1144ce48604dea020cf9aabcd5eb5417688d6e9d6b"
+        );
     }
 }

@@ -44,7 +44,7 @@ pub fn execute(
         .enable_all()
         .build()
         .map_err(|_| "Unable to start runtime")?;
-    let result = tokio.block_on(runtime.execute(&document, vars));
+    let mut result = tokio.block_on(runtime.execute(&document, vars));
     if result
         .errors
         .iter()
@@ -53,14 +53,24 @@ pub fn execute(
         eprintln!("response redaction failed");
         return Ok(2);
     }
-    let output = if options.contains_key("--pretty") {
-        serde_json::to_string_pretty(&result)
-    } else {
-        serde_json::to_string(&result)
-    }
-    .map_err(|_| "Unable to serialize result")?;
+    let output = serialize_result(&mut result, options.contains_key("--pretty"))?;
     println!("{output}");
     Ok(result.exit_code)
+}
+
+fn serialize_result(
+    result: &mut noko_tool_kit::envelope::Envelope,
+    pretty: bool,
+) -> Result<String, String> {
+    if let Some(data) = &mut result.data {
+        data.sort_all_objects();
+    }
+    if pretty {
+        serde_json::to_string_pretty(&*result)
+    } else {
+        serde_json::to_string(&*result)
+    }
+    .map_err(|_| "Unable to serialize result".to_string())
 }
 fn read(path: &str) -> Result<String, String> {
     use std::io::Read;
@@ -74,4 +84,29 @@ fn read(path: &str) -> Result<String, String> {
         return Err("File exceeds size limit".into());
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::serialize_result;
+    use noko_tool_kit::envelope::Envelope;
+
+    #[test]
+    fn result_serialization_sorts_nested_data_and_keeps_envelope_order() {
+        let mut result = Envelope {
+            data: Some(serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":3}"#).unwrap()),
+            errors: Vec::new(),
+            request_id: None,
+            exit_code: 0,
+            raw_output: String::new(),
+        };
+        assert_eq!(
+            serialize_result(&mut result, false).unwrap(),
+            r#"{"data":{"a":3,"z":{"a":2,"z":1}},"errors":[],"request_id":null,"exit_code":0,"raw_output":""}"#
+        );
+        assert_eq!(
+            serialize_result(&mut result, true).unwrap(),
+            "{\n  \"data\": {\n    \"a\": 3,\n    \"z\": {\n      \"a\": 2,\n      \"z\": 1\n    }\n  },\n  \"errors\": [],\n  \"request_id\": null,\n  \"exit_code\": 0,\n  \"raw_output\": \"\"\n}"
+        );
+    }
 }

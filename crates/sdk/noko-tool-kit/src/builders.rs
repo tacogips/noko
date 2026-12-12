@@ -289,15 +289,61 @@ pub fn build_argv(catalog: &Catalog, req: &OperationRequest) -> Result<Vec<Strin
                     Value::Bool(true) => argv.push(flag.clone()),
                     _ => {
                         argv.push(flag.clone());
-                        argv.push(
-                            value
-                                .as_str()
-                                .map_or_else(|| value.to_string(), str::to_owned),
-                        );
+                        argv.push(value.as_str().map_or_else(
+                            || {
+                                let mut value = value.clone();
+                                value.sort_all_objects();
+                                value.to_string()
+                            },
+                            str::to_owned,
+                        ));
                     }
                 }
             }
         }
     }
     Ok(argv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{ArgDef, TypeRef};
+
+    #[test]
+    fn argv_json_argument_sorts_nested_objects() {
+        let catalog = Catalog {
+            provider: "test".into(),
+            tier: "test".into(),
+            operations: vec![Operation {
+                name: "send".into(),
+                kind: OperationKind::Command,
+                description: None,
+                args: vec![ArgDef {
+                    name: "payload".into(),
+                    description: None,
+                    ty: TypeRef::Named("JSON".into()),
+                    default_value: None,
+                }],
+                result_type: None,
+            }],
+            types: Vec::new(),
+        };
+        let value: Value =
+            serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":[{"z":3,"a":4},{"z":5,"a":6}]}"#)
+                .unwrap();
+        let request = OperationRequest {
+            operation: "send".into(),
+            variables: BTreeMap::from([("payload".into(), value)]),
+            selection: Selection::Default,
+        };
+        assert_eq!(
+            build_argv(&catalog, &request).unwrap(),
+            [
+                "send",
+                "--payload",
+                r#"{"a":[{"a":4,"z":3},{"a":6,"z":5}],"z":{"a":2,"z":1}}"#,
+            ]
+        );
+    }
 }

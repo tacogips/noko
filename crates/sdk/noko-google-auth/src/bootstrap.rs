@@ -818,7 +818,8 @@ fn metadata(
     state: &str,
 ) -> noko_tool_kit::RunResult {
     let product_name = format!("{product:?}").to_ascii_lowercase();
-    let output = serde_json::json!({"provider":"gcloud", "product":product_name, "role":role, "profile":profile, "state":state});
+    let mut output = serde_json::json!({"provider":"gcloud", "product":product_name, "role":role, "profile":profile, "state":state});
+    output.sort_all_objects();
     noko_tool_kit::RunResult {
         stdout: format!("{output}\n").into_bytes(),
         stderr: vec![],

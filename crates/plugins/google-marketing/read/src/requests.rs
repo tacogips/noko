@@ -323,8 +323,9 @@ pub fn build_request(
         );
     }
     let payload = match body {
-        Some(value) => {
+        Some(mut value) => {
             builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+            value.sort_all_objects();
             serde_json::to_vec(&value).map_err(|_| RequestError::Build)?
         }
         None => Vec::new(),
@@ -434,5 +435,21 @@ mod tests {
     #[test]
     fn ads_require_developer_token() {
         assert!(build_request(ReadOperation::AdsAccessibleCustomers, "token", None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod json_order_tests {
+    use super::*;
+    #[test]
+    fn marketing_request_sorts_nested_wire_bytes() {
+        let body = serde_json::json!({"z":[{"z":1,"a":2}],"a":3});
+        let request = build_request(
+            ReadOperation::SearchConsoleInspect { body },
+            "synthetic",
+            None,
+        )
+        .unwrap();
+        assert_eq!(request.body().as_ref(), br#"{"a":3,"z":[{"a":2,"z":1}]}"#);
     }
 }

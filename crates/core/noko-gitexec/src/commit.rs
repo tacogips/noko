@@ -210,14 +210,14 @@ pub(crate) fn validate(
     Ok(())
 }
 pub(crate) fn input_digest(input: &CommitInput) -> Result<String, CommitError> {
-    Ok(digest(&encoded(
-        &serde_json::json!({"files": input.files, "message": input.message, "operation": "noko/git-commit"}),
-    )?))
+    let mut value = serde_json::json!({"files": input.files, "message": input.message, "operation": "noko/git-commit"});
+    value.sort_all_objects();
+    Ok(digest(&encoded(&value)?))
 }
-fn key(binding: &CommitBinding, input_digest: &str) -> Result<String, CommitError> {
-    Ok(digest(&encoded(
-        &serde_json::json!({"repository": binding.repository, "workflowExecutionId": binding.workflow_execution_id, "stepExecutionId": binding.step_execution_id, "attempt": binding.attempt, "renderedInputDigest": input_digest}),
-    )?))
+pub(crate) fn key(binding: &CommitBinding, input_digest: &str) -> Result<String, CommitError> {
+    let mut value = serde_json::json!({"repository": binding.repository, "workflowExecutionId": binding.workflow_execution_id, "stepExecutionId": binding.step_execution_id, "attempt": binding.attempt, "renderedInputDigest": input_digest});
+    value.sort_all_objects();
+    Ok(digest(&encoded(&value)?))
 }
 fn validate_journal(
     j: &CommitJournal,
@@ -565,4 +565,40 @@ fn finalize_commit_inner(
         ),
         journal,
     })
+}
+
+#[cfg(test)]
+mod canonical_digest_tests {
+    use super::*;
+
+    #[test]
+    fn input_digest_matches_feature_off_digest() {
+        let input = CommitInput {
+            files: vec!["z.txt".into(), "a.txt".into()],
+            message: "record change".into(),
+        };
+        assert_eq!(
+            input_digest(&input).unwrap(),
+            "ccca9554badaba17847a43cc25b66e0ae56cbd47438c143e00ce5913dcfdc6d5"
+        );
+    }
+
+    #[test]
+    fn journal_key_matches_feature_off_digest() {
+        let binding = CommitBinding {
+            repository: "repo".into(),
+            workflow_id: "flow".into(),
+            step_id: "step".into(),
+            route: "route".into(),
+            chain_id: "chain".into(),
+            workflow_execution_id: "session".into(),
+            step_execution_id: "execution".into(),
+            attempt: 1,
+            capability_digest: "capability".into(),
+        };
+        assert_eq!(
+            key(&binding, "abc").unwrap(),
+            "101ca0deca3621e51c8133c9717a36b649549e99cdf7b53287a647ac5c92357e"
+        );
+    }
 }

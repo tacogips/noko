@@ -194,6 +194,7 @@ pub async fn synthesize(
             if let Some(instructions) = &req.instructions {
                 body["instructions"] = instructions.as_str().into();
             }
+            body.sort_all_objects();
             (
                 endpoint(&req.base_url, &["audio", "speech"])?,
                 serde_json::to_vec(&body).map_err(|_| SynthesisError)?,
@@ -215,6 +216,7 @@ pub async fn synthesize(
             if let Some(language) = &req.language {
                 body["language_code"] = language.as_str().into();
             }
+            body.sort_all_objects();
             (url, serde_json::to_vec(&body).map_err(|_| SynthesisError)?)
         }
         Provider::Voicevox => {

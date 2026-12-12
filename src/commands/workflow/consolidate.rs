@@ -126,7 +126,9 @@ impl Invocation for Consolidate {
             match result {
                 Ok(value) => {
                     if self.output == "json" {
-                        println!("{}", serde_json::json!(value));
+                        let mut output = serde_json::json!(value);
+                        output.sort_all_objects();
+                        println!("{output}");
                     } else {
                         println!("{}", value.workflow_id.as_str());
                     }

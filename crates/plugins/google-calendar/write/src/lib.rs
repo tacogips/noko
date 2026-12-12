@@ -221,7 +221,11 @@ impl CalendarWriter {
         let method = Method::from_bytes(method.as_bytes()).map_err(|_| WriteError::Request)?;
         let url = raw_endpoint(&self.base, path).ok_or(WriteError::Request)?;
         let body = body
-            .map(serde_json::to_vec)
+            .map(|value| {
+                let mut value = value.clone();
+                value.sort_all_objects();
+                serde_json::to_vec(&value)
+            })
             .transpose()
             .map_err(|_| WriteError::Request)?
             .unwrap_or_default();
@@ -245,6 +249,7 @@ impl CalendarWriter {
                 Value::String(uuid::Uuid::new_v4().to_string()),
             );
         }
+        event.sort_all_objects();
         let body = serde_json::to_vec(&event).map_err(|_| WriteError::Request)?;
         self.mutate(
             Method::POST,
@@ -264,7 +269,9 @@ impl CalendarWriter {
         token: &str,
         cancel: &CancellationToken,
     ) -> Result<Value, WriteError> {
-        let body = serde_json::to_vec(event).map_err(|_| WriteError::Request)?;
+        let mut event = event.clone();
+        event.sort_all_objects();
+        let body = serde_json::to_vec(&event).map_err(|_| WriteError::Request)?;
         self.mutate(
             Method::PATCH,
             endpoint(&self.base, calendar, Some(id))?,
@@ -335,5 +342,35 @@ mod tests {
             .path()
             .ends_with("a%2Fb")
         );
+    }
+}
+
+#[cfg(test)]
+mod json_order_tests {
+    use super::*;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    #[tokio::test]
+    async fn update_sorts_nested_wire_bytes() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let writer =
+            CalendarWriter::with_loopback_base_url(0, &format!("{}/calendar/v3/", server.uri()))
+                .unwrap();
+        let event = serde_json::json!({"z":[{"z":1,"a":2}],"a":3});
+        writer
+            .update(
+                "calendar",
+                "event",
+                &event,
+                "synthetic-token",
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests[0].body, br#"{"a":3,"z":[{"a":2,"z":1}]}"#);
     }
 }

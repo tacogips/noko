@@ -12,7 +12,7 @@ name = "Ledgers"
 
 [[area.gate]]
 id = "audit-check"
-command = 'env HOME="$task_home" NOKO_STATE_DIR="$task_home/state" "$bin" check --trees testdata/audit/trees.json --ledgers testdata/audit --search-path "$PATH" --nextest-list "$out/nextest-list.json" --matrix testdata/audit/matrix.toml --root "$out" --head "$rev" --decisions target/IMPL-07/p7-decisions.md'
+command = 'env HOME="$task_home" NOKO_STATE_DIR="$task_home/state" "$bin" check --ledgers testdata/audit --nextest-list "$out/nextest-list.json" --matrix testdata/audit/matrix.toml --root "$out" --head "$rev" --decisions target/IMPL-07/p7-decisions.md'
 evidence = ["audit-check.log"]
 required = true
 

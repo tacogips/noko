@@ -171,3 +171,34 @@ fn list_item_wire_enum_and_model_restrictions() {
     value["fields"]["items"]["items"] = json!({"type":"text"});
     assert!(serde_json::from_value::<ExtractionRequest>(value).is_err());
 }
+
+#[tokio::test]
+async fn embedded_instructions_are_sent_with_sorted_keys() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(fixture("extraction")))
+        .mount(&server)
+        .await;
+    let mut config = ClientConfig::new(SecretString::new("synthetic-credential"));
+    config.base_url = format!("{}/api", server.uri());
+    config.allow_loopback_http = true;
+    let mut req = request();
+    for field in req.fields.values_mut() {
+        let (api::Field::Text { instructions } | api::Field::List { instructions, .. }) = field;
+        *instructions = Some(json!({"z": 1, "a": [{"y": 2, "b": 3}]}));
+    }
+    // Only the sent bytes matter here, not how the response decodes.
+    let _ = api::extract(
+        req,
+        &config,
+        &HttpxTransport::new(),
+        &SystemClock,
+        &CancellationToken::new(),
+    )
+    .await;
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(
+        std::str::from_utf8(&sent[0].body).unwrap(),
+        r#"{"model":"perplexity/pplx-decider-v1.3","state":"a東京😀!abcdef","fields":{"items":{"type":"list","items":"text","instructions":{"a":[{"b":3,"y":2}],"z":1}},"place":{"type":"text","instructions":{"a":[{"b":3,"y":2}],"z":1}}}}"#
+    );
+}

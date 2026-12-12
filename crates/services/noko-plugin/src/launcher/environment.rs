@@ -180,7 +180,9 @@ pub(super) fn command_environment(
 }
 
 pub(super) fn event_payload(value: &serde_json::Value) -> Result<String, PluginLaunchError> {
-    let payload = serde_json::to_string(value).map_err(|_| PluginLaunchError::InvalidInput)?;
+    let mut value = value.clone();
+    value.sort_all_objects();
+    let payload = serde_json::to_string(&value).map_err(|_| PluginLaunchError::InvalidInput)?;
     bounded(&payload)?;
     Ok(payload)
 }
@@ -235,4 +237,18 @@ pub(super) fn grants_disjoint(
     grants
         .iter()
         .all(|(name, _)| variables.iter().all(|(host_name, _)| host_name != name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::event_payload;
+
+    #[test]
+    fn event_payload_uses_feature_off_json_bytes() {
+        let value = serde_json::from_str(r#"{"z":{"y":1,"a":2},"a":0}"#).unwrap();
+        assert_eq!(
+            event_payload(&value).unwrap(),
+            r#"{"a":0,"z":{"a":2,"y":1}}"#
+        );
+    }
 }

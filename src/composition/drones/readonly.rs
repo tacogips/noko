@@ -63,7 +63,7 @@ pub fn plan(
     if caps.is_mutating() {
         return Err("read-only role resolved to mutating workflow".into());
     }
-    let bytes = serde_json::to_vec(&bound.definition).map_err(|e| e.to_string())?;
+    let bytes = super::sorted_json_bytes(&bound.definition).map_err(|e| e.to_string())?;
     let hash = ring::digest::digest(&ring::digest::SHA256, &bytes);
     let mut sha = String::with_capacity(64);
     for byte in hash.as_ref() {

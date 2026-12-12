@@ -156,6 +156,7 @@ pub fn stdout_json(
     let mut changed = false;
     scrub_value(&mut value, active_key, operation, permit, &mut changed)?;
     let output = if changed {
+        value.sort_all_objects();
         serde_json::to_string(&value).map_err(|_| noko_redact::RedactionFailure)?
     } else {
         safe_input
@@ -218,6 +219,21 @@ fn scrub_value(
 #[cfg(test)]
 mod output_tests {
     use super::*;
+    #[test]
+    fn changed_output_uses_feature_off_order() {
+        let raw = r#"{"object":"webhook","id":"wh_1","signing_secret":"whsec_x","events":[]}"#;
+        assert_eq!(
+            stdout_json(raw, None, "webhooks get", true, false).unwrap(),
+            r#"{"events":[],"id":"wh_1","object":"webhook","signing_secret":"[REDACTED]"}"#
+        );
+
+        let unchanged = r#"{"z":1, "a":2}"#;
+        assert_eq!(
+            stdout_json(unchanged, None, "emails get", true, false).unwrap(),
+            unchanged
+        );
+    }
+
     #[test]
     fn serialized_output_does_not_reconstruct_punctuation() {
         for secret in ["\"", ":", "0", "null", "REDACTED"] {

@@ -133,7 +133,9 @@ impl Invocation for Register {
             match result {
                 Ok(result) => {
                     if self.output == "json" {
-                        println!("{}", serde_json::json!(result));
+                        let mut output = serde_json::json!(result);
+                        output.sort_all_objects();
+                        println!("{output}");
                     } else {
                         println!("{}", result.workflow_id.as_str());
                     }

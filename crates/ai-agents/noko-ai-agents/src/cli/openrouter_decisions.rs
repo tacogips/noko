@@ -13,6 +13,15 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_INPUT: u64 = 32 * 1024 * 1024;
 
+fn sort_usage(usage: &mut openrouter_decisions::Usage) {
+    if let Some(value) = &mut usage.input_tokens_details {
+        value.sort_all_objects();
+    }
+    if let Some(value) = &mut usage.cost_details {
+        value.sort_all_objects();
+    }
+}
+
 pub(super) async fn run(
     values: &HashMap<String, String>,
     env: EnvMap,
@@ -117,7 +126,19 @@ pub(super) async fn run(
         };
         openrouter_decisions::evaluate(request, &config, transport.as_ref(), &SystemClock, &cancel)
             .await
-            .and_then(|v| {
+            .and_then(|mut v| {
+                for answer in v.answers.values_mut() {
+                    if let openrouter_decisions::Answer::Score {
+                        legend: Some(legend),
+                        ..
+                    } = answer
+                    {
+                        for value in legend.values_mut() {
+                            value.sort_all_objects();
+                        }
+                    }
+                }
+                sort_usage(&mut v.usage);
                 serde_json::to_string(&v).map_err(|_| {
                     DecisionsError::Protocol(openrouter_decisions::AnswerViolation::Decode)
                 })
@@ -132,7 +153,8 @@ pub(super) async fn run(
         };
         openrouter_decisions::extract(request, &config, transport.as_ref(), &SystemClock, &cancel)
             .await
-            .and_then(|v| {
+            .and_then(|mut v| {
+                sort_usage(&mut v.usage);
                 serde_json::to_string(&v).map_err(|_| {
                     DecisionsError::Protocol(openrouter_decisions::AnswerViolation::Decode)
                 })

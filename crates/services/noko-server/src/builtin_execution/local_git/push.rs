@@ -38,6 +38,13 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+fn capability_value_digest(mut value: Value) -> Result<String, AdapterError> {
+    value.sort_all_objects();
+    serde_json::to_vec(&value)
+        .map(|bytes| hex(&bytes))
+        .map_err(|_| AdapterError("Git transport unavailable".into()))
+}
+
 fn outcome(disposition: GitDisposition) -> GitFinalizeOutcome {
     GitFinalizeOutcome {
         output: json!({}),
@@ -254,9 +261,7 @@ impl GitTransportPort for LocalPushPort {
             "repository": self.grant.repository,
             "allowLocalRemotes": self.grant.allow_local_remotes,
         });
-        serde_json::to_vec(&value)
-            .map(|bytes| hex(&bytes))
-            .map_err(|_| AdapterError("Git transport unavailable".into()))
+        capability_value_digest(value)
     }
 
     fn finalize<'a>(
@@ -713,5 +718,17 @@ mod tests {
             GitDisposition::NoEffect
         ));
         assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), base);
+    }
+}
+
+#[cfg(test)]
+mod capability_value_digest_tests {
+    #[test]
+    fn capability_value_digest_sorts_objects() {
+        let value = serde_json::from_str(r#"{"z":3,"a":{"z":2,"a":1}}"#).unwrap();
+        assert_eq!(
+            super::capability_value_digest(value).unwrap(),
+            "d524029d89432adb98aea483212f81086e76e79bd54bb0d43a821a15acc5884e"
+        );
     }
 }

@@ -233,7 +233,9 @@ impl ReadOperation {
         }
         let bytes = match body {
             Some(value) => {
-                Bytes::from(serde_json::to_vec(value).map_err(|_| ReadError::InvalidRequest)?)
+                let mut value = value.clone();
+                value.sort_all_objects();
+                Bytes::from(serde_json::to_vec(&value).map_err(|_| ReadError::InvalidRequest)?)
             }
             None => Bytes::new(),
         };
@@ -460,5 +462,18 @@ mod tests {
         );
         let result = ReadOperation::FilesDownload.request(&["file"], &[], None);
         assert!(result.is_ok_and(|(_, url, _)| url.query() == Some("alt=media")));
+    }
+}
+
+#[cfg(test)]
+mod json_order_tests {
+    use super::*;
+    #[test]
+    fn read_request_sorts_nested_wire_bytes() {
+        let body = serde_json::json!({"z":[{"z":1,"a":2}],"a":3});
+        let (_, _, bytes) = ReadOperation::SpreadsheetGetByDataFilter
+            .request(&["sheet"], &[], Some(&body))
+            .unwrap();
+        assert_eq!(bytes.as_ref(), br#"{"a":3,"z":[{"a":2,"z":1}]}"#);
     }
 }

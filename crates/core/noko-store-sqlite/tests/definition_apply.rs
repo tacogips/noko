@@ -511,28 +511,21 @@ fn local_operator_binding_and_running_session_regression() {
         SqliteStore::from_database(schema::open(&dir2.path().canonicalize().unwrap()).unwrap());
     snap.status = SessionStatus::Failed;
     snap.executions[0].status = ExecutionStatus::Failed;
-    let make_execution = |name: &str, payload: serde_json::Value| {
+    let make_execution = |name: &str, payload: serde_json::Value, digest: &str| {
         let mut e = snap.executions[0].clone();
         e.execution_id = ExecutionId::new(name).unwrap();
         e.step_id = StepId::new(name).unwrap();
         e.status = ExecutionStatus::Completed;
-        e.output_digest = Some(
-            ring::digest::digest(
-                &ring::digest::SHA256,
-                &serde_json::to_vec(&payload).unwrap(),
-            )
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-        );
+        e.output_digest = Some(digest.to_owned());
         e.accepted_output = Some(payload);
         e
     };
-    let context = serde_json::json!({"context": true});
-    let proposal = serde_json::json!({"proposal": true});
-    let ctx_exec = make_execution("context", context.clone());
-    let prop_exec = make_execution("proposer", proposal.clone());
+    let context = serde_json::json!({"context": {"y": 2, "b": 1}, "a": 0});
+    let proposal = serde_json::json!({"proposal": {"y": 2, "b": 1}, "a": 0});
+    let context_digest = "537337e8af71cf48a46a26b39be26d501bd17bff48eac4a680e5ae26bad57497";
+    let proposal_digest = "79cd9641a6fa7e02fdb06f12982f0786c5c3485942e2e87ec4c055726fdd3ce3";
+    let ctx_exec = make_execution("context", context.clone(), context_digest);
+    let prop_exec = make_execution("proposer", proposal.clone(), proposal_digest);
     snap.executions.insert(0, prop_exec);
     snap.executions.insert(0, ctx_exec);
     let message = |id: &str, from: &str, to: &str, payload| WorkflowMessage {
@@ -558,8 +551,8 @@ fn local_operator_binding_and_running_session_regression() {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     };
-    intent.context_sha256 = hash(&context);
-    intent.proposal_sha256 = hash(&proposal);
+    intent.context_sha256 = context_digest.to_owned();
+    intent.proposal_sha256 = proposal_digest.to_owned();
     let derived = hash(&serde_json::json!([
         intent.session_id,
         "proposer",

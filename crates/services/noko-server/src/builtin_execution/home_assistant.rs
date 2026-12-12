@@ -283,7 +283,8 @@ impl BuiltinWorkflow for HomeAssistantHost {
                     .map_err(|_| invalid())?,
             );
             headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
-            let bytes = if let Some(body) = body {
+            let bytes = if let Some(mut body) = body {
+                body.sort_all_objects();
                 headers.insert(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/json"),

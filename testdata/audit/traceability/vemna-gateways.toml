@@ -376,7 +376,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["crates/sdk/noko-tool-kit"]
 plan_ref = "impl-plans/active/p1-03-noko-tool-kit.md"
-test_evidence = ["noko-tool-kit::catalog_search_builders search_rejects_unsafe_constructs"]
+test_evidence = ["noko-tool-kit::catalog_search_builders search_rejects_unsupported_malformed_and_oversized_patterns"]
 
 [[row]]
 id = "vemna-feature:gateways-a.md:Service Usage, operations, IAM, projects"

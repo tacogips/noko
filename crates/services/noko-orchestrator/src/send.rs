@@ -831,7 +831,9 @@ impl MainBot<'_> {
         if !epoch_should_rotate(transcript, self.persona.context_window_tokens) {
             return Ok(false);
         }
-        let handover = handover_digest(receipts, decisions).to_string();
+        let mut handover = handover_digest(receipts, decisions);
+        handover.sort_all_objects();
+        let handover = handover.to_string();
         let receipt_json =
             serde_json::to_string(&receipts.iter().rev().take(64).rev().collect::<Vec<_>>())
                 .map_err(|e| SendError::Other(e.to_string()))?;

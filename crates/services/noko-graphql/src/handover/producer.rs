@@ -467,7 +467,10 @@ impl RuntimeEvidencePublisher {
                         .map_err(SequentialRunError::Store)?;
                     let admitted = self.store.transaction(|tx| {
                         let credential_digest = noko_work::workstore::lease::credential_digest(credential);
-                        let evidence = workflow_evidence.to_string();
+                        // Admissions are stored with sorted keys; compare the same bytes.
+                        let mut evidence = workflow_evidence.clone();
+                        evidence.sort_all_objects();
+                        let evidence = evidence.to_string();
                         let fence = observer.binding.fence.to_string();
                         let now = clock.now().to_rfc3339();
                         let valid: bool = tx.connection().query_row(

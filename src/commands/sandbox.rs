@@ -441,10 +441,9 @@ impl Command {
         } else if self.has("yes") {
             return Err("no pinned installation steps are available for this platform; use --open-installer".into());
         } else if self.value("output") == Some("json") && !self.has("print-script") {
-            println!(
-                "{}",
-                serde_json::json!({"runtime":runtime,"installer":url,"script":plan})
-            );
+            let mut output = serde_json::json!({"runtime":runtime,"installer":url,"script":plan});
+            output.sort_all_objects();
+            println!("{output}");
         } else {
             print!("{plan}");
         }

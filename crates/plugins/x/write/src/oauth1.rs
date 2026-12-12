@@ -199,8 +199,9 @@ pub async fn upload_posts(
         )
         .await?;
         if let Some(alt) = &input.alt_text {
-            let data = serde_json::to_vec(&json!({"media_id":id,"alt_text":{"text":alt}}))
-                .map_err(|_| XErrorCode::InternalError)?;
+            let mut value = json!({"media_id":id,"alt_text":{"text":alt}});
+            value.sort_all_objects();
+            let data = serde_json::to_vec(&value).map_err(|_| XErrorCode::InternalError)?;
             request(
                 base,
                 creds,

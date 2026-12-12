@@ -89,6 +89,12 @@ pub(super) async fn run(
     if command.value("output") == Some("text") {
         println!("{}", render_text(&report));
     } else {
+        if let Some(usage) = &mut report.usage {
+            usage.sort_all_objects();
+        }
+        if let Some(reclaim) = &mut report.reclaim {
+            reclaim.sort_all_objects();
+        }
         println!(
             "{}",
             serde_json::to_string(&report).map_err(super::super::runtime_error)?

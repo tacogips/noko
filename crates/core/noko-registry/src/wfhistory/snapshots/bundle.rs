@@ -32,7 +32,9 @@ pub struct BundleSnapshotManifest {
 }
 
 fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, SnapshotError> {
-    Ok(serde_json::to_vec(&serde_json::to_value(value)?)?)
+    let mut value = serde_json::to_value(value)?;
+    value.sort_all_objects();
+    Ok(serde_json::to_vec(&value)?)
 }
 
 fn check_manifest(

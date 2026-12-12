@@ -175,7 +175,7 @@ impl RegistryService {
                         payload.insert("model".into(), Value::String(model.into()));
                     }
                 }
-                let data = serde_json::to_vec(&asset.payload)?;
+                let data = canonical_bytes(&mut asset.payload)?;
                 if data.len() as u64 > LIMIT {
                     return Err(MutableError::Invalid);
                 }
@@ -195,8 +195,25 @@ impl RegistryService {
                     .and_then(Value::as_object_mut)
                     .ok_or(MutableError::Invalid)?;
                 node.insert("nodeFile".into(), Value::String(name));
-                Ok(serde_json::to_vec(&asset.definition)?)
+                Ok(canonical_bytes(&mut asset.definition)?)
             },
         )
+    }
+}
+
+fn canonical_bytes(value: &mut Value) -> Result<Vec<u8>, serde_json::Error> {
+    value.sort_all_objects();
+    serde_json::to_vec(value)
+}
+
+#[cfg(test)]
+mod canonical_editor_tests {
+    #[test]
+    fn sorts_nested_editor_objects() {
+        let mut value = serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":0}"#).unwrap();
+        assert_eq!(
+            super::canonical_bytes(&mut value).unwrap(),
+            br#"{"a":0,"z":{"a":2,"z":1}}"#
+        );
     }
 }

@@ -16,6 +16,8 @@ impl GmailCallContext {
             return Err(GmailCallError::InvalidArgument);
         }
         let url = self.url(path, &[])?;
+        let mut metadata = metadata;
+        metadata.sort_all_objects();
         let body = serde_json::to_vec(&metadata).map_err(|_| GmailCallError::InvalidArgument)?;
         let mut request = Request::post(url.as_str())
             .header("X-Upload-Content-Type", "message/rfc822")

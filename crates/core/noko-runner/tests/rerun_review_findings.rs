@@ -343,6 +343,29 @@ async fn checked_publisher_receipt_survives_sqlite_reopen_and_replays() {
             .is_err()
     );
     let genuine_stage = store.load(&interrupted).unwrap();
+    store
+        .transaction(|tx| {
+            let canonical: String = tx
+                .connection()
+                .query_row(
+                    "SELECT execution_json FROM workflow_review_stages WHERE session_id=?1",
+                    [interrupted.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(|error| StoreError::Backend(error.to_string()))?;
+            let sorted = r#"{"message":"fix it","severity":"high","targetStepId":"review"}"#;
+            let legacy = r#"{"targetStepId":"review","severity":"high","message":"fix it"}"#;
+            assert!(canonical.contains(sorted));
+            let legacy_text = canonical.replace(sorted, legacy);
+            tx.connection()
+                .execute(
+                    "UPDATE workflow_review_stages SET execution_json=?1 WHERE session_id=?2",
+                    (&legacy_text, interrupted.as_str()),
+                )
+                .map_err(|error| StoreError::Backend(error.to_string()))?;
+            Ok(())
+        })
+        .unwrap();
     let mut foreign_stage = genuine_stage.clone();
     foreign_stage.session_id = SessionId::new("foreign-review").unwrap();
     foreign_stage.root_session_id = foreign_stage.session_id.clone();

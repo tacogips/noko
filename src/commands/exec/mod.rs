@@ -230,10 +230,9 @@ async fn run(
         .rev()
         .find_map(|e| e.accepted_output.clone())
         .unwrap_or(serde_json::Value::Null);
-    println!(
-        "{}",
-        serde_json::json!({"sessionId": result.session_id, "status": result.status, "output": output})
-    );
+    let mut output = serde_json::json!({"sessionId": result.session_id, "status": result.status, "output": output});
+    output.sort_all_objects();
+    println!("{output}");
     if result.exit_code != 0 {
         return Err("workflow execution failed".into());
     }

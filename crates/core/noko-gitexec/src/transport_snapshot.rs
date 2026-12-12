@@ -120,9 +120,11 @@ where
     let link: serde_json::Value =
         serde_json::from_slice(&link).map_err(|_| TransportError::Admission)?;
     if crate::commit::digest(&bytes) != evidence.journal_digest
-        || crate::commit::digest(&serde_json::to_vec(&serde_json::json!({"repository": journal.binding.repository, "workflowExecutionId": journal.binding.workflow_execution_id, "stepExecutionId": journal.binding.step_execution_id, "attempt": journal.binding.attempt, "renderedInputDigest": journal.input_digest})).map_err(|_| TransportError::Admission)?)
+        || crate::commit::key(&journal.binding, &journal.input_digest)
+            .map_err(|_| TransportError::Admission)?
             != evidence.journal_key
-        || crate::commit::input_digest(&journal.input).map_err(|_| TransportError::Admission)? != journal.input_digest
+        || crate::commit::input_digest(&journal.input).map_err(|_| TransportError::Admission)?
+            != journal.input_digest
         || journal.schema_version != 2
         || journal.binding.repository
             != locked

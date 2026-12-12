@@ -73,10 +73,9 @@ fn hosted_request(options: &HostedOptions<'_>) -> Result<(Url, Request<Bytes>), 
                     format!("Bearer {}", options.api_key),
                 )
                 .header(http::header::CONTENT_TYPE, "application/json");
-            serde_json::to_vec(
-                &serde_json::json!({"url": options.target.as_str(), "formats": ["html"]}),
-            )
-            .map_err(|_| invalid_hosted())?
+            let mut body = serde_json::json!({"url": options.target.as_str(), "formats": ["html"]});
+            body.sort_all_objects();
+            serde_json::to_vec(&body).map_err(|_| invalid_hosted())?
         }
         Backend::Zenrows => {
             endpoint

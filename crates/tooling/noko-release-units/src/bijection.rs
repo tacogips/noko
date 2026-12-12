@@ -109,6 +109,7 @@ pub fn reconcile_live_catalog(root: &Path) -> Result<CatalogCounts, Vec<Validati
                 + usize::from(binary == "noko" && root_bin)
                 + usize::from(
                     binary == PHASE_8_EXEMPT_BINARY
+                        && !bins_dirs.contains(binary)
                         && unit.name == PHASE_8_EXEMPT_BINARY
                         && unit.kind == UnitKind::Cask,
                 );

@@ -46,7 +46,11 @@ pub fn notion_request(
         return Err(RequestError);
     }
     let bytes = body
-        .map(serde_json::to_vec)
+        .map(|value| {
+            let mut value = value.clone();
+            value.sort_all_objects();
+            serde_json::to_vec(&value)
+        })
         .transpose()
         .map_err(|_| RequestError)?
         .unwrap_or_default();

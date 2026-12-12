@@ -241,12 +241,8 @@ pub fn run_with_opener(
                         matches.truncate(limit);
                     }
                 }
-                let output = if options.contains_key("--pretty") {
-                    serde_json::to_string_pretty(&matches)
-                } else {
-                    serde_json::to_string(&matches)
-                }
-                .map_err(|_| "Unable to serialize results")?;
+                let output = render_matches(matches, options.contains_key("--pretty"))
+                    .map_err(|_| "Unable to serialize results")?;
                 println!("{output}");
                 Ok(0)
             }
@@ -341,9 +337,36 @@ pub fn search(
         .collect())
 }
 
+/// Render search results with sorted keys.
+fn render_matches(
+    mut matches: Vec<serde_json::Value>,
+    pretty: bool,
+) -> Result<String, serde_json::Error> {
+    for value in &mut matches {
+        value.sort_all_objects();
+    }
+    if pretty {
+        serde_json::to_string_pretty(&matches)
+    } else {
+        serde_json::to_string(&matches)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_results_are_rendered_with_sorted_keys() {
+        let matches = || vec![serde_json::json!({"z":1,"a":{"y":2,"b":3}})];
+        assert_eq!(
+            render_matches(matches(), false).unwrap(),
+            r#"[{"a":{"b":3,"y":2},"z":1}]"#
+        );
+        assert_eq!(
+            render_matches(matches(), true).unwrap(),
+            "[\n  {\n    \"a\": {\n      \"b\": 3,\n      \"y\": 2\n    },\n    \"z\": 1\n  }\n]"
+        );
+    }
     #[test]
     fn preflight_validates_queries_and_bounds_files() {
         assert!(preflight("query", "{ tasks { id } }").is_ok());

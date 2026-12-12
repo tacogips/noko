@@ -1,10 +1,9 @@
 use noko_audit::{
-    AuditReport, EvidenceInputs, GateEvidence, Ledgers, PinnedTrees, audit_with_evidence,
-    ledger::load_ledgers,
+    AuditReport, EvidenceInputs, GateEvidence, Ledgers, audit_with_evidence, ledger::load_ledgers,
+    load_frozen_inventory,
 };
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -13,13 +12,13 @@ use tempfile::TempDir;
 
 pub struct Fixture {
     pub dir: TempDir,
-    pub trees: PinnedTrees,
-    pub path: OsString,
+    pub root: PathBuf,
     hashes: BTreeMap<PathBuf, Vec<u8>>,
 }
 
 fn files(root: &Path) -> Vec<PathBuf> {
     let mut paths = vec![
+        root.join("frozen-inventory.toml"),
         root.join("traceability.toml"),
         root.join("defects.toml"),
         root.join("gaps.toml"),
@@ -60,21 +59,7 @@ impl Fixture {
             hashes.insert(file.clone(), hash(&file));
             fs::copy(&file, dir.path().join(relative)).expect("copy ledger");
         }
-        let mut trees: PinnedTrees =
-            serde_json::from_slice(&fs::read(source.join("trees.json")).expect("tree pins"))
-                .expect("parse pins");
-        trees
-            .resolve_tree_roots(Some(
-                &root.join("../vemna").canonicalize().expect("upstream root"),
-            ))
-            .expect("resolve pins");
-        trees.noko = root;
-        let fixture = Self {
-            dir,
-            trees,
-            path: std::env::var_os("PATH").unwrap_or_default(),
-            hashes,
-        };
+        let fixture = Self { dir, root, hashes };
         fixture.write_evidence();
         fixture
     }
@@ -112,14 +97,14 @@ impl Fixture {
     }
     pub fn report(&self) -> AuditReport {
         audit_with_evidence(
-            &self.trees,
+            &self.root,
+            &load_frozen_inventory(self.dir.path()).expect("frozen inventory"),
             &self.ledgers(),
             &GateEvidence {
                 formal_clean: true,
                 archtest_clean: true,
                 supply_chain_clean: true,
             },
-            &self.path,
             &EvidenceInputs {
                 nextest_list: self.dir.path().join("list.json"),
             },
@@ -151,20 +136,15 @@ impl Fixture {
             .into_owned()
     }
     pub fn cli_report(&self) -> serde_json::Value {
-        let trees = self.dir.path().join("trees.json");
-        fs::write(&trees, serde_json::to_vec(&self.trees).expect("trees")).expect("write pins");
         let report = self.dir.path().join("report.json");
         let mut command = Command::new(env!("CARGO_BIN_EXE_noko-audit"));
         command
+            .current_dir(&self.root)
             .env("HOME", self.dir.path())
             .env("NOKO_STATE_DIR", self.dir.path().join("state"))
             .arg("check")
-            .arg("--trees")
-            .arg(trees)
             .arg("--ledgers")
             .arg(self.dir.path())
-            .arg("--search-path")
-            .arg(&self.path)
             .arg("--nextest-list")
             .arg(self.dir.path().join("list.json"))
             .arg("--report")

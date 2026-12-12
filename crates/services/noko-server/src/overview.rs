@@ -67,11 +67,18 @@ impl AdditionalRoutes for OverviewRoutes {
                 }
             }
         };
-        let (status, body) = match counts {
-            Ok((instances, active)) => (StatusCode::OK, serde_json::json!({"serviceName":"noko", "instances": instances, "activeInstances": active}).to_string()),
-            Err(()) => (StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({"serviceName":"noko", "error":"unavailable"}).to_string()),
+        let (status, mut body) = match counts {
+            Ok((instances, active)) => (
+                StatusCode::OK,
+                serde_json::json!({"serviceName":"noko", "instances": instances, "activeInstances": active}),
+            ),
+            Err(()) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"serviceName":"noko", "error":"unavailable"}),
+            ),
         };
-        let mut response = Response::new(Body::from(body));
+        body.sort_all_objects();
+        let mut response = Response::new(Body::from(body.to_string()));
         *response.status_mut() = status;
         response.headers_mut().insert(
             header::CONTENT_TYPE,

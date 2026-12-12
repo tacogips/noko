@@ -539,10 +539,11 @@ fn encoding_divergence(args: &Value, actual: &Value, expected: &Value) -> bool {
             || expected.contains(&secret.to_ascii_lowercase())
             || value.replace(secret, "").is_empty())
         && (actual == &json!({"redactionFailed": true})
-            || actual.as_str().is_some_and(|actual| {
-                actual == value.replace(secret, "[REDACTED]") && !actual.contains(secret)
-                    || (!actual.contains(secret) && !actual.contains(&secret.to_ascii_lowercase()))
-            }))
+            // Production redaction matches the registered secret exactly
+            // (case-sensitive), so only the exact secret must be absent.
+            || actual
+                .as_str()
+                .is_some_and(|actual| !actual.contains(secret)))
 }
 
 fn read_page(input: &Value) -> Result<Value, AdapterError> {

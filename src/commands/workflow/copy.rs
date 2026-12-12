@@ -156,6 +156,7 @@ impl Invocation for CopyWorkflow {
                     let mut value: serde_json::Value =
                         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
                     rename_definition(&mut value, &self.name)?;
+                    value.sort_all_objects();
                     std::fs::write(
                         &definition,
                         serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?,

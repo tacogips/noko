@@ -1,0 +1,229 @@
+{
+  "taskId": "cutover-10-p10-repair",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "fix/cutover-0.1.0",
+  "baseBranch": "fix/cutover-0.1.0",
+  "remote": "origin",
+  "originalHead": "55efe24dea2a1fcf31f5662388fc95a9ca44dd44",
+  "designDocPaths": [
+    "design-docs/specs/design-verification-cutover.md",
+    "design-docs/specs/dependencies.md",
+    "design-docs/user-qa/pending-cutover-performance-evidence.md"
+  ],
+  "evidenceRoot": "tmp/cutover-10-p10-repair",
+  "reviewContext": {
+    "issueReference": "local:noko-cutover-fix/p10-cutover@55efe24",
+    "userProblem": "The Noko p10:cutover gates fail on main 296390a (now 55efe24). Root-cause groups: (A) gpui turns on serde_json/preserve_order, so encoders relying on a key-sorted Map change bytes; (B) the release-catalog exemption for noko-app double-counts now that bins/noko-app exists; (C) p10:supply-chain fails on two advisories without triage rows; (D) testdata/formal/registry.json is stale after 296390a; (E) residual failures that are either real or load flakes.",
+    "requiredOutcomes": [
+      "A: every listed group A test, and every group E test reclassified as A, passes in both lanes (-p <crate>, and -p <crate> -p noko-desktop) with goldens unchanged.",
+      "B: cargo nextest run -p noko-release-units --test cutover_bijection passes; the noko-app exemption applies only when bins/noko-app does not exist.",
+      "C: mise run p10:supply-chain exits 0 with .cargo/audit.toml and deny.toml unchanged and two triage rows with reason and expiry.",
+      "D: mise run formal:verify and NOKO_FORMAL_ORACLE=1 mise run formal:test pass, or any residual failure is proven vemna-dependent.",
+      "E: each test is closed under design section 5.2.5 (deterministic fix, or load flake with a logged isolated pass in each lane) or explicitly reported open.",
+      "cargo fmt --check and per-crate cargo clippy --all-targets --locked -- -D warnings pass.",
+      "D-CUTOVER-JSON-ORDER is recorded in impl-plans/records/p7-decisions.md.",
+      "Changes are committed locally on fix/cutover-0.1.0 after the Git Email Privacy Gate; no push."
+    ],
+    "nonGoals": [
+      "The noko-audit and noko-parity tests that fail because the pinned vemna tree is missing (owner decision): do not edit, weaken, skip or fake them.",
+      "Edits to crates/desktop or bins/noko-app, or removing or excluding the GPUI prototype crates.",
+      "Schema, migration, receipt, ownership, public API, route, protocol or digest-algorithm changes.",
+      "Building a release binary for perf_budgets."
+    ],
+    "constraints": [
+      "impl-plans/active/cutover-10-shared-contract.md is binding for every plan; workers read it and never edit it.",
+      "Workers edit only their plan's writePaths and make no git writes; needed edits elsewhere are logged as amendment requests for serial reconciliation.",
+      "Run cargo through mise exec -- with CARGO_TERM_QUIET=true, CARGO_BUILD_JOBS=4 and --profile low-mem. Never --workspace tests, never --release. Do not set CARGO_HOME, CARGO_TARGET_DIR or CARGO_BUILD_BUILD_DIR.",
+      "Run only tests of changed logic; fix rounds rerun only the previously failing tests.",
+      "Workers do not run cargo fmt or rustfmt with a file argument; broad format belongs to serial reconciliation.",
+      "Never edit Cargo.lock, any Cargo.toml, .cargo/audit.toml, deny.toml or impl-plans/README.md from a plan.",
+      "Every .rs file stays under 1,000 lines; library code never reads std::env; no secrets, private email addresses or AI attribution.",
+      "Foreground commands only; keep exit status and a complete log under target/CUTOVER-FIX/impl/<planId>.",
+      "gitPush is false. Do not touch other worktrees or the owner's own sessions."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "D-CUTOVER-JSON-ORDER: canonical, digest and wire JSON bytes are identical with and without serde_json/preserve_order and equal today's feature-off bytes, by explicit sort_all_objects before serializing.",
+        "rationale": "Any build that includes noko-desktop unifies preserve_order. Feature-off bytes are the only shipped ones, so goldens and stored data stay valid."
+      },
+      {
+        "decision": "Typed structs keep declaration order; only their embedded Value or Map fields are sorted.",
+        "rationale": "A directly serialized struct is not key-sorted today, so sorting it would change shipped bytes."
+      },
+      {
+        "decision": "The review-stage comparison alone also accepts legacy member order inside its three embedded values, decided on raw JSON structure.",
+        "rationale": "The row has no digest and must resume without redispatch. StepExecution or Value equality would hide duplicate keys and extra or omitted fields."
+      },
+      {
+        "decision": "Run the supply-chain triage scan from an empty directory without audit suppressions and fail on a non-empty settings.ignore.",
+        "rationale": ".cargo/audit.toml hides the same two advisories, so triage rows alone would fail as unreferenced. Owner-edited suppression files stay unchanged."
+      },
+      {
+        "decision": "The only accepted registry.json change is resolveWorkflow examples 4 to 5, via update-registry then update-manifest.",
+        "rationale": "Commit 296390a added a fifth example; any other difference is unexplained and stops the repair."
+      },
+      {
+        "decision": "IMPL-10L runs as a second wave and owns tier1 and formal:test.",
+        "rationale": "Timing-sensitive triage needs a settled tree with no sibling cargo jobs."
+      },
+      {
+        "decision": "Amendment 2026-12-12 round 1: authorize formal/.lake as an IMPL-10L write path and artifact root for generated formal:oracle-build output; mise.toml stays read-only; record IMPL-10A..IMPL-10K as acceptedDependencies so only IMPL-10L is redispatched.",
+        "rationale": "Blocked plan IMPL-10L (blocked-wave-scope-or-contract): formal:test depends on formal:oracle-build, which runs lake build and writes formal/.lake/, previously owned only by IMPL-10J. IMPL-10J completed in wave 1 and IMPL-10L depends on it, so no two plans in the same wave own formal/.lake. The plan amendment (impl-plans/active/cutover-10l-residual-triage.md, Amendment 2026-12-12) forbids deleting, cleaning or hand-editing formal/.lake or authored formal/ files, forbids editing mise.toml or bypassing formal:oracle-build, and requires recording the noko-oracle SHA-256 (or rebuilt/unchanged) in the progress log before resuming."
+      },
+      {
+        "decision": "Amendment 2026-12-12 round 2: keep the x-riela-csrf and x-riela-profile alias acceptance in crates/services/noko-server/src/lib.rs (read-only, no production change) under D-P11-RIELA-COMPAT; IMPL-10L corrects the stale test legacy_riela_headers_are_not_honored in crates/services/noko-server/src/tests.rs to assert the pinned accept and reject cases recorded in the plan amendment.",
+        "rationale": "Blocked plan IMPL-10L (blocked-wave-scope-or-contract): design-docs/specs/design-server-cli-bots-ask.md:162 and impl-plans/records/p7-decisions.md D-P11-RIELA-COMPAT require the legacy aliases, and merge 1ff8369 deliberately kept them in lib.rs while retaining the clean-break test added by ca00bd8, so the test contradicts the ratified decision rather than exposing a regression. design-docs/specs/design-riela-cleanbreak-audit-checklist.md:99 is stale and is left as an owner document correction. tests.rs is already an IMPL-10L write path; manifest ownership, plan IDs and acceptedDependencies (IMPL-10A..IMPL-10K) are unchanged. This is the final amendment round (2 of 2); see impl-plans/active/cutover-10l-residual-triage.md, Amendment 2026-12-12 round 2."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Rows sealed by a feature-on development build keep failing closed; no migration.",
+      "The unsuppressed scan may surface RUSTSEC-2023-0071; IMPL-10K then stops for an owner decision instead of restoring suppression.",
+      "perf_budgets stays open pending design-docs/user-qa/pending-cutover-performance-evidence.md, so group E cannot fully close in this run.",
+      "Candidate lists come from source searches; emitters outside writePaths, such as crates/services/noko-adapter/src/agent_routes/prompt.rs:320, become amendment requests."
+    ],
+    "supportedEdgeCases": [
+      "Legacy review-stage row with unsorted embedded keys: owned after reopen, no conflict on retry, stored text never rewritten.",
+      "Review-stage row that is absent, malformed, has duplicate keys, extra or missing fields, reordered top-level fields, or different whitespace, number or escape spelling: rejected.",
+      "Release catalog with bins/noko-app present (25, 61, 60, 1, 60, 21), and an isolated fixture with it removed (59 directories).",
+      "AuditFixture and AuditFixturePrivate errors in the verify log are expected output.",
+      "A group E pass in one lane never closes the other lane."
+    ],
+    "outOfScopeEdgeCases": [
+      "Order of provider response bodies passed through verbatim.",
+      "Diagnostics, size checks, and bytes only re-parsed by Noko and never compared.",
+      "Linux-only runtime behavior and release-profile builds."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/design-verification-cutover.md",
+      "design-docs/specs/dependencies.md",
+      "design-docs/user-qa/pending-cutover-performance-evidence.md",
+      "impl-plans/active/cutover-10-shared-contract.md"
+    ]
+  },
+  "acceptedDependencies": [
+    {
+      "planId": "IMPL-10A",
+      "planPath": "impl-plans/active/cutover-10a-store-review-stage.md",
+      "commit": "981d43bc793708b4e6698a15c26b20ff80de85cc",
+      "provides": "Plan accepted at checkpoint 981d43b; wave-1 implementation completed and held as uncommitted working-tree changes pending serial reconciliation (store review-stage JSON order, write ownership as declared in the manifest at 981d43b)."
+    },
+    {
+      "planId": "IMPL-10B",
+      "planPath": "impl-plans/active/cutover-10b-pkg-registry.md",
+      "commit": "981d43bc793708b4e6698a15c26b20ff80de85cc",
+      "provides": "Plan accepted at checkpoint 981d43b; wave-1 implementation completed and held as uncommitted working-tree changes pending serial reconciliation (noko-pkg and noko-registry encoders, write ownership as declared in the manifest at 981d43b)."
+    },
+    {
+      "planId": "IMPL-10C",
+      "planPath": "impl-plans/active/cutover-10c-core-encoders.md",
+      "commit": "981d43bc793708b4e6698a15c26b20ff80de85cc",
+      "provides": "Plan accepted at checkpoint 981d43b; wave-1 implementation completed and held as uncommitted working-tree changes pending serial reconciliation (core crate encoders, write ownership as declared in the manifest at 981d43b)."
+    },
+    {
+      "planId": "IMPL-10D",
+      "planPath": "impl-plans/active/cutover-10d-sdk-agents.md",
+      "commit": "981d43bc793708b4e6698a15c26b20ff80de85cc",
+      "provides": "Plan accepted at checkpoint 981d43b; wave-1 implementation completed and held as uncommitted working-tree changes pending serial reconciliation (SDK and ai-agents encoders, write ownership as declared in the manifest at 981d43b)."
+    },
+    {
+      "planId": "IMPL-10E",
+      "planPath": "impl-plans/active/cutover-10e-server-adapter.md",
+      "commit": "981d43bc793708b4e6698a15c26b20ff80de85cc",
+      "provides": "Plan accepted at checkpoint 981d43b; wave-1 implementation completed and held as uncommitted working-tree changes pending serial reconciliation (server, adapter and graphql encoders, write ownership as declared in the manifest at 981d43b)."
+    },
+    {
+      "planId": "IMPL-10F",
+      "planPath": "impl-plans/active/cutover-10f-services.md",
+      "commit": "981d43bc793708b4e6698a15c26b20ff80de85cc",
+      "provides": "Plan accepted at checkpoint 981d43b; wave-1 implementation completed and held as uncommitted working-tree changes pending serial reconciliation (service crate encoders, write ownership as declared in the manifest at 981d43b)."
+    },
+    {
+      "planId": "IMPL-10G",
+      "planPath": "impl-plans/active/cutover-10g-plugins-general.md",
+      "commit": "981d43bc793708b4e6698a15c26b20ff80de85cc",
+      "provides": "Plan accepted at checkpoint 981d43b; wave-1 implementation completed and held as uncommitted working-tree changes pending serial reconciliation (general plugin encoders, write ownership as declared in the manifest at 981d43b)."
+    },
+    {
+      "planId": "IMPL-10H",
+      "planPath": "impl-plans/active/cutover-10h-plugins-google-bins.md",
+      "commit": "981d43bc793708b4e6698a15c26b20ff80de85cc",
+      "provides": "Plan accepted at checkpoint 981d43b; wave-1 implementation completed and held as uncommitted working-tree changes pending serial reconciliation (Google plugin and bin encoders, write ownership as declared in the manifest at 981d43b)."
+    },
+    {
+      "planId": "IMPL-10I",
+      "planPath": "impl-plans/active/cutover-10i-noko-cli.md",
+      "commit": "981d43bc793708b4e6698a15c26b20ff80de85cc",
+      "provides": "Plan accepted at checkpoint 981d43b; wave-1 implementation completed and held as uncommitted working-tree changes pending serial reconciliation (noko CLI encoders, write ownership as declared in the manifest at 981d43b)."
+    },
+    {
+      "planId": "IMPL-10J",
+      "planPath": "impl-plans/active/cutover-10j-formal.md",
+      "commit": "981d43bc793708b4e6698a15c26b20ff80de85cc",
+      "provides": "Plan accepted at checkpoint 981d43b; wave-1 implementation completed and held as uncommitted working-tree changes pending serial reconciliation (formal harness, registry.json refresh, formal:verify; formal/.lake ownership passes to IMPL-10L in wave 2)."
+    },
+    {
+      "planId": "IMPL-10K",
+      "planPath": "impl-plans/active/cutover-10k-release-gates.md",
+      "commit": "981d43bc793708b4e6698a15c26b20ff80de85cc",
+      "provides": "Plan accepted at checkpoint 981d43b; wave-1 implementation completed and held as uncommitted working-tree changes pending serial reconciliation (release bijection, supply-chain triage, design-docs/specs/dependencies.md and impl-plans/records/p7-decisions.md)."
+    }
+  ],
+  "plans": [
+    {
+      "planId": "IMPL-10L",
+      "planPath": "impl-plans/active/cutover-10l-residual-triage.md",
+      "dependsOn": [
+        "IMPL-10A",
+        "IMPL-10B",
+        "IMPL-10C",
+        "IMPL-10D",
+        "IMPL-10E",
+        "IMPL-10F",
+        "IMPL-10G",
+        "IMPL-10H",
+        "IMPL-10I",
+        "IMPL-10J",
+        "IMPL-10K"
+      ],
+      "writePaths": [
+        "impl-plans/active/cutover-10l-residual-triage.md",
+        "crates/services/noko-adapter/tests/web_authored_launch.rs",
+        "crates/services/noko-adapter/src/git_commit_host_tests.rs",
+        "crates/services/noko-server/src/tests.rs",
+        "crates/services/noko-server/src/builtin_execution/command_tests/speech_dispatch_tests/web_collect_tests.rs",
+        "crates/services/noko-orchestrator/tests/task_pool.rs",
+        "crates/services/noko-mesh/tests/transport.rs",
+        "crates/services/noko-publicweb/src/parser/page.rs",
+        "crates/ai-agents/noko-ai-agents/tests/proc_lineexchange.rs",
+        "crates/ai-agents/noko-ai-agents/tests/codex_driver/session.rs",
+        "bins/noko-notion-reader/src/main.rs",
+        "bins/noko-notion-reader/src/wire_tests.rs",
+        "src/composition/serve/autonomy_serve_tests.rs",
+        "src/composition/execution/tests/cross_workflow/coverage.rs",
+        "tests/bot_host.rs",
+        "tests/run_apple_container/positive.rs",
+        "formal/.lake"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "formal/.lake"
+      ],
+      "acceptanceCriteria": [
+        "Disposition table complete with logs for both lanes",
+        "Every test closed or explicitly open; perf_budgets recorded open",
+        "formal:test exits 0, or every failing test has a logged disposition"
+      ],
+      "verification": [
+        "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo nextest run --profile low-mem --locked --offline -p <crate> -E 'test(<listed test>)'",
+        "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo nextest run --profile low-mem --locked --offline -p <crate> -p noko-desktop -E 'package(<crate>) & test(<listed test>)'",
+        "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo nextest run --profile low-mem --locked --offline -p noko-formal-harness -E 'binary(tier1) & test(replay_available_vectors)'",
+        "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo nextest run --profile low-mem --locked --offline -p noko-formal-harness -p noko-desktop -E 'package(noko-formal-harness) & binary(tier1) & test(replay_available_vectors)'",
+        "NOKO_FORMAL_ORACLE=1 mise run formal:test",
+        "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo clippy --locked --offline -p <edited crate> --all-targets -- -D warnings",
+        "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo nextest run --profile low-mem --locked --offline -p noko-server -E 'test(legacy_riela_headers_are_accepted_as_aliases) | test(duplicate_security_headers_rejected)'",
+        "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo nextest run --profile low-mem --locked --offline -p noko-server -p noko-desktop -E 'package(noko-server) & (test(legacy_riela_headers_are_accepted_as_aliases) | test(duplicate_security_headers_rejected))'",
+        "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo clippy --locked --offline -p noko-server --all-targets -- -D warnings"
+      ]
+    }
+  ]
+}

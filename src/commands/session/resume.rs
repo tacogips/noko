@@ -99,10 +99,9 @@ fn cancel_interrupted(
         .cancel_orphaned_run(id, owner, chrono::Utc::now())
         .map_err(|_| "cannot cancel session: it is not an interrupted running run".to_owned())?;
     if output == Some("json") {
-        println!(
-            "{}",
-            serde_json::json!({"sessionId": id.as_str(), "status": "cancelled"})
-        );
+        let mut output = serde_json::json!({"sessionId": id.as_str(), "status": "cancelled"});
+        output.sort_all_objects();
+        println!("{output}");
     } else {
         println!("session {} is cancelled", id.as_str());
     }

@@ -146,7 +146,7 @@ impl DefinitionProvider {
                 version: DefinitionVersion {
                     version_id: result.current.id,
                     revision: *result_revision.get().ok_or("definition_unavailable")?,
-                    document_json: serde_json::to_string(&projected).map_err(internal)?,
+                    document_json: super::sorted_json(&projected).map_err(internal)?,
                 },
             });
         }
@@ -202,7 +202,7 @@ impl DefinitionProvider {
                 version: DefinitionVersion {
                     version_id: edited.current.id,
                     revision: *result_revision.get().ok_or("definition_unavailable")?,
-                    document_json: serde_json::to_string(&value).map_err(internal)?,
+                    document_json: super::sorted_json(&value).map_err(internal)?,
                 },
             });
         }
@@ -259,7 +259,7 @@ impl DefinitionProvider {
             version: DefinitionVersion {
                 version_id: id.to_string(),
                 revision: i32::try_from(revision).map_err(|_| "revision_out_of_range")?,
-                document_json: serde_json::to_string(&projected).map_err(internal)?,
+                document_json: super::sorted_json(&projected).map_err(internal)?,
             },
         })
     }

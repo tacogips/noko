@@ -23,6 +23,12 @@ use serde_json::Value;
 
 use crate::Scope;
 
+pub(super) fn sorted_json(value: &Value) -> serde_json::Result<String> {
+    let mut value = value.clone();
+    value.sort_all_objects();
+    serde_json::to_string(&value)
+}
+
 /// Authenticated identity and authority, inserted by the host into request data.
 #[derive(Clone)]
 pub struct DefinitionPrincipal {
@@ -116,7 +122,7 @@ impl DefinitionProvider {
         Ok(DefinitionVersion {
             version_id: version.to_string(),
             revision: i32::try_from(revision).map_err(|_| "revision_out_of_range")?,
-            document_json: serde_json::to_string(&value).map_err(|_| "projection_failed")?,
+            document_json: sorted_json(&value).map_err(|_| "projection_failed")?,
         })
     }
 }
@@ -328,14 +334,8 @@ fn diff_values(
                 "replace"
             }
             .into(),
-            before: before
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(internal)?,
-            after: after
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(internal)?,
+            before: before.map(sorted_json).transpose().map_err(internal)?,
+            after: after.map(sorted_json).transpose().map_err(internal)?,
         });
     }
     Ok(())

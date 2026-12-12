@@ -472,7 +472,9 @@ impl noko_mesh::node::DelegateRequestBuilder for MainRequestBuilder {
             .payloads
             .iter()
             .map(|(id, value)| {
-                serde_json::to_string(value)
+                let mut value = value.clone();
+                value.sort_all_objects();
+                serde_json::to_string(&value)
                     .map(|serialized| (id.to_string(), serialized))
                     .map_err(std::io::Error::other)
             })

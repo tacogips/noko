@@ -82,8 +82,9 @@ impl BillingHttpClient {
         let body = self
             .request(::http::Method::GET, project, token, Bytes::new(), cancel)
             .await?;
-        let value: serde_json::Value =
+        let mut value: serde_json::Value =
             serde_json::from_slice(&body).map_err(|_| BillingError::Provider)?;
+        value.sort_all_objects();
         let canonical = serde_json::to_vec(&value).map_err(|_| BillingError::Provider)?;
         Ok(URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, &canonical).as_ref()))
     }
@@ -146,6 +147,28 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
     };
+
+    #[tokio::test]
+    async fn fingerprint_uses_sorted_json_at_every_depth() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/projects/p/billingInfo"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(r#"{"z":0,"a":{"z":1,"b":2}}"#, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let client = BillingHttpClient {
+            origin: server.uri(),
+            ..BillingHttpClient::new()
+        };
+        let fingerprint = client
+            .fingerprint("projects/p", "token", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(fingerprint, "q9Hm8LYj3R5wYcS8tVh5UnZ7afjp-lEVEzEBAkL21UA");
+    }
 
     #[tokio::test]
     async fn real_http_apply_sends_one_put_and_rejects_replay() {

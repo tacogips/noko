@@ -44,17 +44,49 @@ impl HostGrants {
         let record = json!({"sessionId": id.as_str(), "hostGrants": self.grants});
         std::fs::write(
             self.root.join(format!("{}.json", id.as_str())),
-            record.to_string(),
+            sorted(record),
         )?;
         self.recorded = true;
         match mode {
             "jsonl" => println!(
                 "{}",
-                json!({"type":"host_grants", "hostGrants": self.grants})
+                sorted(json!({"type":"host_grants", "hostGrants": self.grants}))
             ),
             "text" => eprintln!("host grants: {}", self.grants),
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// JSON text with sorted keys.
+fn sorted(mut value: Value) -> String {
+    value.sort_all_objects();
+    value.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_and_event_keys_are_sorted() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut grants = HostGrants {
+            grants: json!({"git": {"push": false, "commit": true, "repository": "/r"}}),
+            root: directory.path().to_owned(),
+            recorded: false,
+        };
+        grants
+            .record(&SessionId::new("s").unwrap(), "quiet")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("s.json")).unwrap(),
+            r#"{"hostGrants":{"git":{"commit":true,"push":false,"repository":"/r"}},"sessionId":"s"}"#
+        );
+        assert_eq!(
+            sorted(json!({"type":"host_grants", "hostGrants": grants.grants})),
+            r#"{"hostGrants":{"git":{"commit":true,"push":false,"repository":"/r"}},"type":"host_grants"}"#
+        );
     }
 }

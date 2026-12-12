@@ -84,6 +84,8 @@ impl AdsTransport for AdsHttpTransport {
                 Some(_) => return Err(AdsError::InvalidRequest),
                 None => url,
             };
+            let mut body = body;
+            body.sort_all_objects();
             let payload = serde_json::to_vec(&body).map_err(|_| AdsError::InvalidRequest)?;
             let request = http::Request::post(url)
                 .header(
@@ -110,3 +112,30 @@ impl AdsTransport for AdsHttpTransport {
 #[cfg(test)]
 #[path = "ads_wire_tests.rs"]
 mod wire_tests;
+
+#[cfg(test)]
+mod json_order_tests {
+    use super::*;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    #[tokio::test]
+    async fn ads_request_sorts_nested_wire_bytes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let mut transport = AdsHttpTransport::new(
+            SecretString::new("synthetic"),
+            SecretString::new("synthetic"),
+            CancellationToken::new(),
+        );
+        transport.loopback_addr = Some(*server.address());
+        let body = serde_json::json!({"z":[{"z":1,"a":2}],"a":3});
+        transport
+            .post("123", "campaigns:mutate", body)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests[0].body, br#"{"a":3,"z":[{"a":2,"z":1}]}"#);
+    }
+}

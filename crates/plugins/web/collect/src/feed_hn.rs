@@ -164,6 +164,8 @@ fn scope(options: &Value) -> Result<String, String> {
     ] {
         value.remove(key);
     }
+    let mut value = Value::Object(value);
+    value.sort_all_objects();
     let encoded = serde_json::to_vec(&value).map_err(|_| "invalid options")?;
     let hash = ring::digest::digest(&ring::digest::SHA256, &encoded);
     Ok(hash
@@ -512,6 +514,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scope_uses_feature_off_digest() {
+        let options = json!({"z":{"y":1,"a":2},"a":3});
+        assert_eq!(
+            scope(&options).unwrap(),
+            "add01fd4fd57f50da80fc6292d72abb84a1436a3e1182ee736d3b765050a35d3"
+        );
+    }
     fn options() -> Value {
         json!({"start":"2024-01-01T00:00:00Z", "end":"2024-02-01T00:00:00Z"})
     }

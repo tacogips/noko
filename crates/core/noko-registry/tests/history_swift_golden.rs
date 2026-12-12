@@ -24,7 +24,9 @@ fn history_swift_golden_manifests() {
     ];
     for (name, bytes, sidecar) in fixtures {
         let manifest: BundleSnapshotManifest = serde_json::from_str(bytes).unwrap();
-        let canonical = serde_json::to_vec(&serde_json::to_value(&manifest).unwrap()).unwrap();
+        let mut value = serde_json::to_value(&manifest).unwrap();
+        value.sort_all_objects();
+        let canonical = serde_json::to_vec(&value).unwrap();
         assert_eq!(canonical, bytes.as_bytes(), "{name}");
         assert_eq!(sha256(bytes.as_bytes()), sidecar, "{name}");
         assert_eq!(

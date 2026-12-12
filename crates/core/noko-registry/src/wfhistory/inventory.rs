@@ -198,6 +198,7 @@ pub fn bundle_digest(
             obj.insert(key.to_owned(), json!(value));
         }
     }
+    input.sort_all_objects();
     Ok(sha256(&serde_json::to_vec(&input)?))
 }
 

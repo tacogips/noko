@@ -95,6 +95,7 @@ impl Encoder {
     }
     fn encode(&self, mut value: Value) -> Result<String, serde_json::Error> {
         scrub(&mut value, &self.redactor);
+        value.sort_all_objects();
         if self.pretty {
             serde_json::to_string_pretty(&value)
         } else {
@@ -115,6 +116,7 @@ impl Encoder {
         // Sensitive field policy is applied first. The final serialized output
         // is checked with every configured secret, including field names.
         scrub(&mut value, &noko_redact::Redactor::new());
+        value.sort_all_objects();
         let rendered = if self.pretty {
             serde_json::to_string_pretty(&value)?
         } else {

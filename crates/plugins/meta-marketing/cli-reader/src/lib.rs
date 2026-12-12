@@ -19,7 +19,8 @@ fn error(code: i32, message: &str) -> RunResult {
         exit_code: code,
     }
 }
-fn output(value: serde_json::Value) -> RunResult {
+fn output(mut value: serde_json::Value) -> RunResult {
+    value.sort_all_objects();
     RunResult {
         stdout: format!("{value}\n").into_bytes(),
         stderr: Vec::new(),
@@ -240,6 +241,11 @@ impl Runner for Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn output_keys_are_sorted() {
+        let result = output(serde_json::json!({"ok": true, "a": {"y": 2, "b": 3}}));
+        assert_eq!(result.stdout, b"{\"a\":{\"b\":3,\"y\":2},\"ok\":true}\n");
+    }
     #[tokio::test]
     async fn collection_limits_are_validated_before_credentials() {
         let cli = Cli;

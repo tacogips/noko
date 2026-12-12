@@ -106,9 +106,16 @@ pub(super) fn command(
         .duration_since(epoch)
         .map_err(|_| WorkerFailure::Transport)?
         .as_secs_f64();
+    let mut plan = request.plan.clone();
+    for map in [&mut plan.variables, &mut plan.output_schema] {
+        for value in map.values_mut() {
+            value.sort_all_objects();
+        }
+        map.sort_keys();
+    }
     let wire = Request {
         version: 3,
-        plan: request.plan.clone(),
+        plan,
         deadline: seconds,
         environment: request.environment.clone(),
         capabilities: capabilities.to_vec(),
@@ -248,6 +255,29 @@ mod tests {
             json!([{"homePath":".config/token","value":"synthetic"}])
         );
         assert_eq!(value["environment"], json!({"SAFE":"value"}));
+    }
+
+    #[test]
+    fn command_sorts_embedded_plan_maps() {
+        let mut request = request();
+        request.plan.variables = serde_json::from_str(r#"{"z":0,"a":{"z":2,"a":1}}"#).unwrap();
+        request.plan.output_schema = serde_json::from_str(
+            r#"{"type":"object","properties":{"z":{},"a":{"type":"string"}}}"#,
+        )
+        .unwrap();
+        let command = command(
+            std::path::Path::new("/opt/noko/noko"),
+            &request,
+            Instant::now() + Duration::from_secs(20),
+            &capabilities(),
+        )
+        .unwrap();
+        let stdin = String::from_utf8(command.stdin.unwrap()).unwrap();
+        assert!(stdin.starts_with(concat!(
+            r#"{"version":3,"plan":{"workflowId":"child","definitionRoot":"/app/workflows","#,
+            r#""variables":{"a":{"a":1,"z":2},"z":0},"#,
+            r#""outputSchema":{"properties":{"a":{"type":"string"},"z":{}},"type":"object"}"#,
+        )));
     }
 
     #[test]

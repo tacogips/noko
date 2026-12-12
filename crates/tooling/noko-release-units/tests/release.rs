@@ -242,8 +242,12 @@ fn audit_triage() {
     assert!(evaluate_audit("{", &[], today, &[], true).is_err());
     let source = std::fs::read_to_string("../../../design-docs/specs/dependencies.md").unwrap();
     let rows = parse_triage_table(&source).unwrap();
-    assert!(rows.is_empty());
-    assert!(evaluate_audit(empty, &rows, today, &[], true).is_ok());
+    // The design table carries the owner-approved chrono/chrono-tz accept rows
+    // (D-OWNER-1.0-RESOLUTIONS item 6); each must be an accept row.
+    let advisories: Vec<_> = rows.iter().map(|row| row.advisory.as_str()).collect();
+    assert_eq!(advisories, ["RUSTSEC-2026-0543", "RUSTSEC-2026-0555"]);
+    assert!(rows.iter().all(|row| row.action == "accept"));
+    assert!(evaluate_audit(empty, &[], today, &[], true).is_ok());
 }
 
 #[test]

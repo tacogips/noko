@@ -36,7 +36,12 @@ pub async fn mutate_subscription(
     let (method, payload) = match mutation {
         SubscriptionMutation::Insert { channel_id } if !channel_id.is_empty() => {
             url.query_pairs_mut().append_pair("part", "snippet");
-            (Method::POST, serde_json::to_vec(&serde_json::json!({"snippet": {"resourceId": {"kind": "youtube#channel", "channelId": channel_id}}})).map_err(|_| MutationError::InvalidRequest)?)
+            let mut value = serde_json::json!({"snippet": {"resourceId": {"kind": "youtube#channel", "channelId": channel_id}}});
+            value.sort_all_objects();
+            (
+                Method::POST,
+                serde_json::to_vec(&value).map_err(|_| MutationError::InvalidRequest)?,
+            )
         }
         SubscriptionMutation::Delete { subscription_id } if !subscription_id.is_empty() => {
             url.query_pairs_mut().append_pair("id", subscription_id);

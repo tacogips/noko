@@ -36,6 +36,7 @@ pub(super) fn environment(
     if let Some(model) = model.filter(|model| Some(*model) != default_model) {
         config["model"] = json!(model);
     }
+    config.sort_all_objects();
     let mut env = ChildEnvironment::new();
     env.insert("OPENCODE_CONFIG_CONTENT", config.to_string());
     for (key, value) in supplied.iter_exposed() {
@@ -122,4 +123,21 @@ pub(super) async fn permission(
         _ => None,
     };
     permission_outcome(&params, allowed, selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configuration_keys_are_sorted() {
+        let env = environment(Some("m"), Some("d"), &ChildEnvironment::new());
+        assert_eq!(
+            env.iter_exposed().collect::<Vec<_>>(),
+            [(
+                "OPENCODE_CONFIG_CONTENT",
+                r#"{"autoupdate":false,"model":"m","permission":{"*":"ask","bash":"ask","edit":"ask","webfetch":"ask"},"share":"disabled","small_model":"m"}"#
+            )]
+        );
+    }
 }

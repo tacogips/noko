@@ -231,10 +231,11 @@ impl RunNode {
             .map(String::as_str)
             .unwrap_or("text")
         {
-            "json" => println!(
-                "{}",
-                serde_json::json!({"sessionId": result.session_id, "status": result.status, "output": output})
-            ),
+            "json" => {
+                let mut output = serde_json::json!({"sessionId": result.session_id, "status": result.status, "output": output});
+                output.sort_all_objects();
+                println!("{output}");
+            }
             "table" => println!("OUTPUT\n{output}"),
             _ => println!("{output}"),
         }

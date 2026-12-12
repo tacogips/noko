@@ -80,7 +80,9 @@ fn read_body(file: Option<&str>) -> Result<String, Error> {
     Ok(String::from_utf8(bytes)?)
 }
 fn note_json(note: &NoteRecord) -> serde_json::Value {
-    serde_json::json!({"id": note.id.0.to_string(), "library": note.library, "notebook": note.notebook, "title": note.title, "body_markdown": note.body_markdown, "provenance": note.provenance, "read_only": note.read_only, "category": match note.category { NoteCategory::Knowledge => "knowledge", NoteCategory::ChatLog => "chat-log" }, "revision": note.revision, "topic": note.topic, "tags": note.tags})
+    let mut value = serde_json::json!({"id": note.id.0.to_string(), "library": note.library, "notebook": note.notebook, "title": note.title, "body_markdown": note.body_markdown, "provenance": note.provenance, "read_only": note.read_only, "category": match note.category { NoteCategory::Knowledge => "knowledge", NoteCategory::ChatLog => "chat-log" }, "revision": note.revision, "topic": note.topic, "tags": note.tags});
+    value.sort_all_objects();
+    value
 }
 fn display_note(note: &NoteRecord, json: bool, body: bool) {
     if json {
@@ -213,7 +215,9 @@ impl Command {
                         .iter()
                         .map(|h| serde_json::json!({"id":h.doc_key, "score":h.score}))
                         .collect();
-                    println!("{}", serde_json::json!({"results": values}));
+                    let mut output = serde_json::json!({"results": values});
+                    output.sort_all_objects();
+                    println!("{output}");
                 } else {
                     for hit in hits {
                         println!("{} {}", hit.doc_key, hit.score);

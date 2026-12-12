@@ -157,7 +157,9 @@ impl Command {
                 };
                 let records = control.list_drones(&filter).map_err(|e| e.to_string())?;
                 if value("output") == Some("json") {
-                    println!("{}", serde_json::json!({"drones": records}));
+                    let mut json = serde_json::json!({"drones": records});
+                    json.sort_all_objects();
+                    println!("{json}");
                 } else {
                     for r in records {
                         println!("{} {:?} {}", r.id, r.state, r.topic);
@@ -197,7 +199,8 @@ impl Command {
                     }
                     if value("follow").is_none() {
                         if value("output") == Some("json") {
-                            let json = serde_json::json!({"record": status.record, "latest_progress": status.latest_progress.map(|p| serde_json::json!({"seq":p.seq,"step":p.step,"elapsed_ms":p.elapsed_ms})), "pending_escalations": status.pending_escalations, "receipt": status.receipt, "output_ref": status.output_ref});
+                            let mut json = serde_json::json!({"record": status.record, "latest_progress": status.latest_progress.map(|p| serde_json::json!({"seq":p.seq,"step":p.step,"elapsed_ms":p.elapsed_ms})), "pending_escalations": status.pending_escalations, "receipt": status.receipt, "output_ref": status.output_ref});
+                            json.sort_all_objects();
                             println!("{json}");
                         } else {
                             println!("Drone: {}", status.record.id);

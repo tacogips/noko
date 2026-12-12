@@ -34,6 +34,8 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 pub(super) fn fingerprint(value: &serde_json::Value) -> String {
+    let mut value = value.clone();
+    value.sort_all_objects();
     digest(value.to_string().as_bytes())
 }
 
@@ -338,6 +340,16 @@ fn publish_with_expiry(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn fingerprint_uses_feature_off_object_order() {
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"z":3,"a":{"z":1,"b":2}}"#).unwrap();
+        assert_eq!(
+            fingerprint(&value),
+            "b830d4414101ae0534a8e4a703676d1729fb1d0f20b36fd7f51e13ffa0a58acd"
+        );
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn contended_custody_lookup_does_not_block_executor() {

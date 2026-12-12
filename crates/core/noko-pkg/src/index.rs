@@ -794,8 +794,7 @@ pub fn update_index(
     let pinned = PinnedRoot::open_from_slash(registry_root, false, None)?;
     let root = pinned.root();
     let index = generate_pinned(root, registry_id, registry_url)?;
-    let mut bytes = serde_json::to_vec_pretty(&serde_json::to_value(&index)?)?;
-    bytes.push(b'\n');
+    let bytes = canonical_index_bytes(serde_json::to_value(&index)?)?;
     if bytes.len() as u64 > INDEX_LIMIT {
         return Err(IndexError::TooLarge);
     }
@@ -819,4 +818,23 @@ pub fn update_index(
         pinned.require_configured_path_identity()?;
     }
     Ok(IndexUpdate { index, up_to_date })
+}
+
+fn canonical_index_bytes(mut value: Value) -> Result<Vec<u8>, serde_json::Error> {
+    value.sort_all_objects();
+    let mut bytes = serde_json::to_vec_pretty(&value)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod canonical_index_tests {
+    #[test]
+    fn sorts_nested_objects_and_retains_newline() {
+        let value = serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":0}"#).unwrap();
+        assert_eq!(
+            super::canonical_index_bytes(value).unwrap(),
+            b"{\n  \"a\": 0,\n  \"z\": {\n    \"a\": 2,\n    \"z\": 1\n  }\n}\n"
+        );
+    }
 }

@@ -445,7 +445,9 @@ fn scalar(v: &Value) -> Result<String, ExecutorError> {
         Value::String(s) => Ok(s.clone()),
         Value::Bool(_) | Value::Number(_) => Ok(v.to_string()),
         Value::Array(_) | Value::Object(_) => {
-            serde_json::to_string(v).map_err(|_| ExecutorError::InvalidArguments)
+            let mut value = v.clone();
+            value.sort_all_objects();
+            serde_json::to_string(&value).map_err(|_| ExecutorError::InvalidArguments)
         }
         _ => Err(ExecutorError::InvalidArguments),
     }
@@ -493,6 +495,8 @@ fn bind(
             "path" => *path = path.replace(&format!("{{{target}}}"), &path_value(value)?),
             "query" | "queryJSON" | "queryList" => query.push((target.into(), scalar(value)?)),
             "bodyForm" | "bodyJSON" if target.starts_with("project.") => {
+                let mut value = value.clone();
+                value.sort_all_objects();
                 form.push((target.into(), value.to_string()));
             }
             "bodyForm" | "bodyJSON" => form.push((target.into(), scalar(value)?)),
@@ -576,7 +580,9 @@ pub(crate) fn build_request(
         }
         form = ordinary;
         if id == "projects.create" || !project.is_empty() {
-            form.push(("project".into(), Value::Object(project).to_string()));
+            let mut value = Value::Object(project);
+            value.sort_all_objects();
+            form.push(("project".into(), value.to_string()));
         }
     }
     if path.is_empty() || path.contains('{') || path.contains('}') {

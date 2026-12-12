@@ -36,6 +36,8 @@ pub fn scrub_envelope(
     for secret in secrets {
         redactor.add((*secret).to_owned());
     }
+    let mut value = value.clone();
+    value.sort_all_objects();
     let clean = redactor.scrub_json(&value.to_string())?;
     serde_json::from_str(&clean).map_err(|_| noko_redact::RedactionFailure)
 }

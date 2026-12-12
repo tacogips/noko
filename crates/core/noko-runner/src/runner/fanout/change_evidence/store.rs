@@ -158,6 +158,7 @@ impl EvidenceStore {
         });
         self.persist_new(RECORD_PREFIX, branch_index, |path| {
             record["artifactPath"] = path.to_string_lossy().into_owned().into();
+            record.sort_all_objects();
             serde_json::to_vec(&record)
         })
         .map_err(|error| {
@@ -235,5 +236,30 @@ fn directory_error(error: FsafeError, path: &str) -> SnapshotFailure {
         SnapshotFailure::policy("fanout change tracking refuses symlink ancestry").path(path)
     } else {
         provider("fanout evidence directory is unavailable", error).path(path)
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+
+    #[test]
+    fn capture_persists_sorted_nested_summary() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("input"), b"x").unwrap();
+        let store = EvidenceStore::open(workspace.path(), "0123abcd").unwrap();
+        let selection = Selection {
+            paths: vec!["input".into()],
+            artifact_roots: vec![],
+        };
+        let path = store
+            .capture(0, "branch", &selection, "before:work")
+            .unwrap();
+        let data = std::fs::read_to_string(path).unwrap();
+        assert!(data.contains(concat!(
+            r#""summary":{"artifactRoots":0,"limits":{"artifactRoots":64,"#,
+            r#""artifactScanEntries":200000,"sourceEntries":512,"sourceFileBytes":8000000,"#,
+            r#""sourcePaths":512,"sourceTotalBytes":64000000},"sourceBytes":1,"sourceEntries":1}"#,
+        )));
     }
 }

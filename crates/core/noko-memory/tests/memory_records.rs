@@ -1,6 +1,6 @@
 use noko_clock::SystemClock;
 use noko_memory::store::{
-    MemoryEntry, MemoryId, MemoryQuery, MemoryStore,
+    MemoryEntry, MemoryId, MemoryQuery, MemoryStore, SearchQuery,
     records::{RecordInput, RecordQuery},
 };
 use serde_json::json;
@@ -247,4 +247,27 @@ fn pre_index_records_are_backfilled_and_scoped_in_timestamp_id_order() {
         )
         .unwrap_err();
     assert!(error.to_string().contains("record lookup is inconsistent"));
+}
+
+#[test]
+fn search_text_uses_sorted_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let clock = SystemClock;
+    let id = MemoryId::new("ordered").unwrap();
+    let store = MemoryStore::new(&root, &clock);
+    let data = json!({"z": 1, "a": {"y": 2, "b": 3}});
+    store
+        .save(
+            &id,
+            &MemoryEntry {
+                workflow_id: "flow".into(),
+                data: data.clone(),
+            },
+        )
+        .unwrap();
+    let text = r#"{"a":{"b":3,"y":2},"z":1}"#.to_owned();
+    let found = store.search(&id, &SearchQuery { text }).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].data, data);
 }

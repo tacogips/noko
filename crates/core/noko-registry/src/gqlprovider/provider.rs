@@ -329,9 +329,9 @@ impl GraphqlRegistryProvider for WebRegistryProvider<'_> {
         self.service
             .update_definition_for_origin(query, expected_revision, &|id| active(id), &|bytes| {
                 let current = decode_definition(bytes).map_err(|_| MutableError::Invalid)?;
-                let expanded = projection::expand(self.key, &context, &current, &submitted)
+                let mut expanded = projection::expand(self.key, &context, &current, &submitted)
                     .map_err(|_| MutableError::Invalid)?;
-                let replacement = serde_json::to_vec(&expanded)?;
+                let replacement = canonical_bytes(&mut expanded)?;
                 if replacement.len() > DEFINITION_LIMIT {
                     return Err(MutableError::Invalid);
                 }
@@ -380,5 +380,22 @@ impl GraphqlRegistryProvider for WebRegistryProvider<'_> {
         _request: RegistryConsolidation<'_>,
     ) -> Result<MutableRegistration, ProviderError> {
         Err(ProviderError::Invalid)
+    }
+}
+
+fn canonical_bytes(value: &mut Value) -> Result<Vec<u8>, serde_json::Error> {
+    value.sort_all_objects();
+    serde_json::to_vec(value)
+}
+
+#[cfg(test)]
+mod canonical_provider_tests {
+    #[test]
+    fn sorts_nested_definition_objects() {
+        let mut value = serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":0}"#).unwrap();
+        assert_eq!(
+            super::canonical_bytes(&mut value).unwrap(),
+            br#"{"a":0,"z":{"a":2,"z":1}}"#
+        );
     }
 }

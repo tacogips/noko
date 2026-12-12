@@ -7,6 +7,12 @@ use crate::rpc::AnswerResult;
 use noko_sqlitex::SqlitexError;
 use rusqlite::TransactionBehavior;
 
+pub(super) fn answer_json(value: &serde_json::Value) -> Result<String, serde_json::Error> {
+    let mut value = value.clone();
+    value.sort_all_objects();
+    serde_json::to_string(&value)
+}
+
 pub(super) async fn forward_answer(
     store: &Mutex<SubTaskStore>,
     delivery_gate: &Mutex<()>,
@@ -103,7 +109,7 @@ pub async fn forward_answer_once(
         store.db.with_transaction(TransactionBehavior::Immediate, |tx| {
                 tx.connection().execute(
                     "UPDATE sub_requests SET answer_json=NULL WHERE task_id=?1 AND attempt_id=?2 AND request_id=?3 AND answer_json=?4",
-                    params![task, i64::try_from(attempt).map_err(|_| rusqlite::Error::InvalidQuery)?, request, serde_json::to_string(&value).map_err(|_| rusqlite::Error::InvalidQuery)?],
+                    params![task, i64::try_from(attempt).map_err(|_| rusqlite::Error::InvalidQuery)?, request, answer_json(&value).map_err(|_| rusqlite::Error::InvalidQuery)?],
                 )?;
                 Ok::<_, SqlitexError>(())
             })?;
@@ -152,4 +158,167 @@ pub async fn reconcile_answers(
         .await?;
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod canonical_answer_tests {
+    #[test]
+    fn answer_bytes_match_feature_off_order() {
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":0}"#).unwrap();
+        assert_eq!(
+            super::answer_json(&value).unwrap(),
+            r#"{"a":0,"z":{"a":2,"z":1}}"#
+        );
+    }
+
+    fn store() -> (tempfile::TempDir, super::SubTaskStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(
+            &dir.path()
+                .canonicalize()
+                .unwrap()
+                .join("private")
+                .join("mesh.sqlite"),
+            &noko_clock::SystemClock,
+        )
+        .unwrap();
+        (dir, super::SubTaskStore::new(db).unwrap())
+    }
+
+    #[test]
+    fn answer_persistence_and_retry_use_sorted_bytes() {
+        let (_dir, mut store) = store();
+        store.admit("a", 1, 1).unwrap();
+        store.record_request("a", 1, "r").unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":0}"#).unwrap();
+        assert_eq!(
+            store.answer("a", 1, "r", &value).unwrap(),
+            crate::rpc::AnswerResult::Resolved
+        );
+        let persisted: String = store.db.connection().query_row(
+            "SELECT answer_json FROM sub_requests WHERE task_id='a' AND attempt_id=1 AND request_id='r'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(persisted, r#"{"a":0,"z":{"a":2,"z":1}}"#);
+        let reordered: serde_json::Value =
+            serde_json::from_str(r#"{"a":0,"z":{"a":2,"z":1}}"#).unwrap();
+        assert_eq!(
+            store.answer("a", 1, "r", &reordered).unwrap(),
+            crate::rpc::AnswerResult::AlreadyResolved
+        );
+    }
+
+    #[tokio::test]
+    async fn escalation_outbox_preserves_typed_order_and_sorts_kind() {
+        use noko_orchestrator::{launcher::DroneSignal, state::EscalationKind};
+        let (_dir, mut store) = store();
+        store.admit("a", 1, 1).unwrap();
+        let redactor = noko_redact::Redactor::new();
+        let ctx = super::super::SubSignalContext {
+            task: "a",
+            attempt: 1,
+            target: "main",
+            epoch: 1,
+            now_ms: 0,
+            outbox_capacity: 1,
+            wait_user_timeout_ms: 100,
+            redactor: &redactor,
+            progress: None,
+        };
+        super::super::handle_sub_signal(
+            &mut store,
+            &ctx,
+            DroneSignal::Escalation {
+                request_id: "r".parse().unwrap(),
+                kind: EscalationKind::Question {
+                    prompt: "p".into(),
+                    options: vec!["x".into()],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let payload: String = store
+            .db
+            .connection()
+            .query_row(
+                "SELECT payload_json FROM outbox WHERE task_id='a' AND request_id='r'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            payload,
+            r#"{"task_id":"a","attempt_id":1,"request_id":"r","kind":{"Question":{"options":["x"],"prompt":"p"}},"epoch":1}"#
+        );
+    }
+
+    struct FailingAnswerLauncher;
+
+    impl noko_orchestrator::launcher::DroneLauncher for FailingAnswerLauncher {
+        fn launch<'a>(
+            &'a self,
+            _plan: &'a noko_orchestrator::caps::ResolvedLaunchPlan,
+            _sink: noko_orchestrator::launcher::DroneEventSink,
+            _cancellation: tokio_util::sync::CancellationToken,
+        ) -> noko_orchestrator::launcher::BoxFuture<
+            'a,
+            Result<
+                noko_orchestrator::launcher::LaunchOutcome,
+                noko_orchestrator::launcher::LaunchError,
+            >,
+        > {
+            Box::pin(async { Err(noko_orchestrator::launcher::LaunchError("unused".into())) })
+        }
+
+        fn answer<'a>(
+            &'a self,
+            _drone: noko_orchestrator::ids::DroneId,
+            _attempt: noko_orchestrator::ids::AttemptId,
+            _request: noko_orchestrator::ids::EscalationRequestId,
+            _answer: noko_orchestrator::state::EscalationAnswer,
+        ) -> noko_orchestrator::launcher::BoxFuture<
+            'a,
+            Result<(), noko_orchestrator::launcher::LaunchError>,
+        > {
+            Box::pin(async { Err(noko_orchestrator::launcher::LaunchError("injected".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn forward_answer_failure_rolls_back_for_retry() {
+        use noko_orchestrator::{launcher::testing::ScriptedLauncher, state::EscalationAnswer};
+        let (_dir, mut store) = store();
+        let task = format!("main/{}", uuid::Uuid::now_v7());
+        store.admit(&task, 1, 1).unwrap();
+        store.record_request(&task, 1, "request").unwrap();
+        let answer = EscalationAnswer::Text("yes".into());
+        assert!(
+            super::forward_answer_once(
+                &mut store,
+                &FailingAnswerLauncher,
+                &task,
+                1,
+                "request",
+                answer.clone()
+            )
+            .await
+            .is_err()
+        );
+        let saved: Option<String> = store.db.connection().query_row(
+            "SELECT answer_json FROM sub_requests WHERE task_id=?1 AND attempt_id=1 AND request_id='request'",
+            [&task], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(saved, None);
+        let launcher = ScriptedLauncher::default();
+        assert_eq!(
+            super::forward_answer_once(&mut store, &launcher, &task, 1, "request", answer)
+                .await
+                .unwrap(),
+            crate::rpc::AnswerResult::Resolved
+        );
+        assert_eq!(launcher.answers.lock().unwrap().len(), 1);
+    }
 }

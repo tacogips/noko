@@ -212,7 +212,8 @@ impl Invocation for Versions {
                 }
             })();
             match result {
-                Ok(v) => {
+                Ok(mut v) => {
+                    v.sort_all_objects();
                     if self.output == "json" {
                         if self.action == "versions" {
                             println!("{}", serde_json::json!({"snapshots": v}));

@@ -374,14 +374,8 @@ fn checked_in_inventory_covers_independent_required_ids() {
         row: Vec<InventoryRow>,
     }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let required = noko_parity::inventory::required_ids(
-        &root,
-        &root.join("testdata/audit/trees.json"),
-        Some(&root.join("../vemna").canonicalize().unwrap()),
-        &path,
-    )
-    .expect("independent inventory must reconcile");
+    let required =
+        noko_parity::inventory::required_ids(&root).expect("independent inventory must reconcile");
     let mut covered = BTreeSet::new();
     for file in ["features.toml", "plugins.toml"] {
         let text = fs::read_to_string(root.join("testdata/parity/inventory").join(file)).unwrap();
@@ -429,14 +423,8 @@ fn checked_in_ledgers_report_invalid_exits_and_pending_baseline_validation() {
     }
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let required = noko_parity::inventory::required_ids(
-        &root,
-        &root.join("testdata/audit/trees.json"),
-        Some(&root.join("../vemna").canonicalize().unwrap()),
-        &path,
-    )
-    .expect("independent inventory must reconcile");
+    let required =
+        noko_parity::inventory::required_ids(&root).expect("independent inventory must reconcile");
     let inventory = root.join("testdata/parity/inventory");
     let rows: Vec<InventoryRow> = ["features.toml", "plugins.toml"]
         .into_iter()

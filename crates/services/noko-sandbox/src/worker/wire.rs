@@ -3,7 +3,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::Error as _};
 use serde_json::{Map, Value};
 use zeroize::Zeroize;
 
@@ -14,6 +14,14 @@ pub const WORKER_RECORD_VERSION: u32 = 2;
 pub(super) const MAX_REJECTION_BYTES: usize = 4096;
 pub(super) const PRIVATE_REJECTION: &str = "ephemeral agent output contract rejected";
 const APPLE_EPOCH: Duration = Duration::from_secs(978_307_200);
+
+/// Serialize an embedded JSON value with sorted keys, so frames do not depend
+/// on `serde_json/preserve_order`. Typed fields keep their declaration order.
+fn sorted<T: Serialize, S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut value = serde_json::to_value(value).map_err(S::Error::custom)?;
+    value.sort_all_objects();
+    value.serialize(serializer)
+}
 
 /// Capabilities negotiated explicitly in a version 4 request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -166,11 +174,13 @@ pub struct WorkerInput {
     pub session_policy: Option<WorkerSessionPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_identity: Option<WorkerExecutionIdentity>,
+    #[serde(serialize_with = "sorted")]
     pub arguments: Map<String, Value>,
+    #[serde(serialize_with = "sorted")]
     pub merged_variables: Map<String, Value>,
     pub agent_environment: BTreeMap<String, String>,
     pub execution_index: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "sorted")]
     pub output: Option<Map<String, Value>>,
     #[serde(default)]
     pub mcp_servers: Vec<WorkerMcpServer>,
@@ -187,7 +197,7 @@ pub struct WorkerNode {
     pub output: Option<WorkerOutputContract>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_policy: Option<WorkerSessionPolicy>,
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "sorted")]
     pub backend_fields: Map<String, Value>,
 }
 
@@ -196,9 +206,9 @@ pub struct WorkerNode {
 pub struct WorkerOutputContract {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_structured_output: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "sorted")]
     pub json_schema: Option<Value>,
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "sorted")]
     pub fields: Map<String, Value>,
 }
 
@@ -262,9 +272,9 @@ pub struct WorkerEvent {
     pub content_snapshot: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "sorted")]
     pub usage: Option<Map<String, Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "sorted")]
     pub metadata: Option<Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sequence: Option<i64>,
@@ -272,7 +282,7 @@ pub struct WorkerEvent {
     pub at: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend_session_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "sorted")]
     pub activity: Option<Map<String, Value>>,
 }
 
@@ -285,6 +295,7 @@ pub struct WorkerOutput {
     pub completion_passed: bool,
     #[serde(default = "always")]
     pub when: BTreeMap<String, bool>,
+    #[serde(serialize_with = "sorted")]
     pub payload: Map<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<WorkerUsage>,
@@ -307,6 +318,7 @@ pub struct WorkerUsage {
     pub cache_read_input_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<u64>,
+    #[serde(serialize_with = "sorted")]
     pub provider_raw: Map<String, Value>,
 }
 

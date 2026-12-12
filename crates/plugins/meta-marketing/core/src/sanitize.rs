@@ -6,8 +6,9 @@ pub fn sanitize_json(
 ) -> Result<serde_json::Value, noko_redact::RedactionFailure> {
     let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
     redactor.register_exact_secret(credential);
-    let input = serde_json::to_string(&scrub_meta_keys(value))
-        .map_err(|_| noko_redact::RedactionFailure)?;
+    let mut value = scrub_meta_keys(value);
+    value.sort_all_objects();
+    let input = serde_json::to_string(&value).map_err(|_| noko_redact::RedactionFailure)?;
     let output = redactor.scrub_json_response(&input)?;
     serde_json::from_str(&output).map_err(|_| noko_redact::RedactionFailure)
 }

@@ -94,12 +94,15 @@ This document defines the Rust crate selection for the **noko** workspace (`D15`
   - Concrete, non-empty justification
   - Explicit finite ISO-8601 review/expiry date (`YYYY-MM-DD`)
 - Only an `accept` row suppresses an active advisory, and ONLY while `Review Date >= current UTC date` with a non-empty reason and exact advisory ID. Expired or malformed rows, active `upgrade`/`replace` rows, or scanner errors fail the gate.
+- The accepted rows must equal the `deny.toml` ignore set, and each must match an advisory in a scan that does not apply `.cargo/audit.toml`, so no tool-level ignore can hide an untriaged finding ([design-verification-cutover.md](design-verification-cutover.md) §5.2.3).
+- `D-OWNER-1.0-RESOLUTIONS` item 6 approves two rows until `2027-03-07`, to replace the placeholder row below together with that gate change: `RUSTSEC-2026-0543` (`chrono` 0.4.45) and `RUSTSEC-2026-0555` (`chrono-tz` 0.10.4). Both: reachable `yes`, action `accept`, reason "unmaintained notice with no upgrade; `jiff` migration in 1.1".
 
 ### 3.3 Active Vulnerability Triage Table
 
 | Crate | Advisory | Reachable | Action | Reason | Review Date |
 |-------|----------|-----------|--------|--------|-------------|
-| (none recorded yet; populated once Phase 0 workspace crates and `Cargo.lock` are audited via `mise run audit`) | - | - | - | - | - |
+| chrono 0.4.45 | RUSTSEC-2026-0543 | yes | accept | unmaintained notice with no upgrade; `jiff` migration in 1.1 | 2027-03-07 |
+| chrono-tz 0.10.4 | RUSTSEC-2026-0555 | yes | accept | unmaintained notice with no upgrade; `jiff` migration in 1.1 | 2027-03-07 |
 
 ---
 

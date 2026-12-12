@@ -64,6 +64,8 @@ pub fn build_request(
         }
         _ => {}
     }
+    let mut body = Value::Object(body);
+    body.sort_all_objects();
     let bytes = serde_json::to_vec(&body).map_err(|_| MutationError("invalid body"))?;
     if bytes.len() > MAX_JSON_BODY {
         return Err(MutationError("body exceeds limit"));

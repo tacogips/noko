@@ -538,3 +538,64 @@ fn suspended_claim_release_is_atomic_and_survives_reopen() {
     )
     .unwrap();
 }
+
+#[test]
+fn review_stage_legacy_order_survives_reopen_and_retry() {
+    use noko_session::ReviewPublisher;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let store = open(&path);
+    let base = snapshot();
+    let id = ExecutionId::new("legacy-review").unwrap();
+    let mut stage = running(&base, &id);
+    stage.executions[0].started_at = "2020-01-01T00:00:00Z".parse().unwrap();
+    stage.executions[0].input_snapshot = json!({"label": "alpha", "b": 2, "a": 1});
+    stage.executions[0].accepted_output = Some(json!({"ok": true}));
+    stage.executions[0].set_pending_route_publication(json!({"route": "next"}));
+    assert!(!store.check_review_stage(&stage, &id).unwrap());
+    store.save_review_stage(&stage, &id).unwrap();
+    let canonical = store.transaction(|tx| {
+        tx.connection().query_row("SELECT execution_json FROM workflow_review_stages WHERE session_id=?1 AND execution_id=?2", rusqlite::params![base.session_id.as_str(), id.as_str()], |row| row.get::<_, String>(0)).map_err(|e| noko_session::StoreError::Backend(e.to_string()))
+    }).unwrap();
+    assert!(canonical.contains(r#""inputSnapshot":{"a":1,"b":2,"label":"alpha"}"#));
+    let expected = r#"{"executionId":"legacy-review","stepId":"step","nodeId":"node","attempt":1,"status":"running","failureKind":null,"failureReason":null,"inputSnapshot":{"a":1,"b":2,"label":"alpha"},"acceptedOutput":{"ok":true},"outputDigest":null,"startedAt":"2020-01-01T00:00:00Z","completedAt":null,"tokens":0,"cost":0,"durationMs":0,"backend":null,"metadata":{"pendingRoutePublication":{"route":"next"}}}"#;
+    let legacy = r#"{"executionId":"legacy-review","stepId":"step","nodeId":"node","attempt":1,"status":"running","failureKind":null,"failureReason":null,"inputSnapshot":{"b":2,"a":1,"label":"alpha"},"acceptedOutput":{"ok":true},"outputDigest":null,"startedAt":"2020-01-01T00:00:00Z","completedAt":null,"tokens":0,"cost":0,"durationMs":0,"backend":null,"metadata":{"pendingRoutePublication":{"route":"next"}}}"#;
+    assert_eq!(canonical, expected);
+    let replace_row = |store: &SqliteStore, text: &str| {
+        store.transaction(|tx| {
+            tx.connection().execute("UPDATE workflow_review_stages SET execution_json=?3 WHERE session_id=?1 AND execution_id=?2", rusqlite::params![base.session_id.as_str(), id.as_str(), text]).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
+            Ok(())
+        }).unwrap();
+    };
+    replace_row(&store, legacy);
+    drop(store);
+    let reopened = open(&path);
+    assert!(reopened.check_review_stage(&stage, &id).unwrap());
+    reopened.save_review_stage(&stage, &id).unwrap();
+    let actual = reopened.transaction(|tx| {
+        tx.connection().query_row("SELECT execution_json FROM workflow_review_stages WHERE session_id=?1 AND execution_id=?2", rusqlite::params![base.session_id.as_str(), id.as_str()], |row| row.get::<_, String>(0)).map_err(|e| noko_session::StoreError::Backend(e.to_string()))
+    }).unwrap();
+    assert_eq!(actual, legacy);
+    for bad in [
+        "invalid".to_owned(),
+        canonical.replace(r#""executionId":"legacy-review","#, ""),
+        canonical.replacen('{', r#"{"extra":0,"#, 1),
+        canonical.replacen('{', r#"{"executionId":"legacy-review","#, 1),
+        canonical.replace(r#""a":1"#, r#""a":1,"a":1"#),
+        canonical.replace(
+            r#""executionId":"legacy-review","stepId":"step"#,
+            r#""stepId":"step","executionId":"legacy-review"#,
+        ),
+        canonical.replace(r#""a":1"#, r#""a":3"#),
+        canonical.replace(r#""inputSnapshot":{"#, r#""inputSnapshot": {"#),
+        canonical.replace(r#""a":1"#, r#""a":1.0"#),
+        canonical.replace(r#""label":"alpha"#, r#""label":"\u0061lpha"#),
+    ] {
+        assert_ne!(bad, canonical);
+        replace_row(&reopened, &bad);
+        assert!(!reopened.check_review_stage(&stage, &id).unwrap());
+        assert!(reopened.save_review_stage(&stage, &id).is_err());
+    }
+}

@@ -156,9 +156,12 @@ impl<'a> MemoryStore<'a> {
     /// Append an entry and return its identifier.
     pub fn save(&self, id: &MemoryId, entry: &MemoryEntry) -> Result<EntryId, MemoryError> {
         let conn = self.open(id, true)?.ok_or(MemoryError::InvalidId)?;
+        // `search` matches this text literally, so its key order is observable.
+        let mut data = entry.data.clone();
+        data.sort_all_objects();
         conn.execute(
             "INSERT INTO memory_entries(workflow_id,data) VALUES(?1,?2)",
-            params![entry.workflow_id, serde_json::to_string(&entry.data)?],
+            params![entry.workflow_id, serde_json::to_string(&data)?],
         )?;
         Ok(conn.last_insert_rowid())
     }

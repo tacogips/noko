@@ -29,12 +29,14 @@ impl Remote {
     }
 
     async fn request(&self, op: &str, args: Value) -> Result<Value, String> {
+        let mut body = json!({"op": op, "args": args});
+        body.sort_all_objects();
         let request = http::Request::builder()
             .method("POST")
             .uri(self.endpoint.as_str())
             .header("authorization", format!("Bearer {}", self.token))
             .header("content-type", "application/json")
-            .body(Bytes::from(json!({"op": op, "args": args}).to_string()))
+            .body(Bytes::from(body.to_string()))
             .map_err(|_| "invalid remote request")?;
         let response = self
             .client

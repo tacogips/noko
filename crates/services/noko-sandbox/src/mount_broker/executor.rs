@@ -22,6 +22,11 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid engine response")
 }
 
+fn serialize_create_body(mut body: Value) -> io::Result<Vec<u8>> {
+    body.sort_all_objects();
+    serde_json::to_vec(&body).map_err(|_| invalid())
+}
+
 /// An authenticated, host-configured local Docker API endpoint.
 /// Each request opens and authenticates a fresh connection.
 pub struct DockerEngine<'a> {
@@ -523,8 +528,7 @@ impl<'a> ScopedAttempt<'a> {
             let (name, nonce) = self
                 .intent
                 .record_typed_create_request(spec.clone(), engine.profile())?;
-            let body = serde_json::to_vec(&spec.body(self.intent.attempt(), &nonce))
-                .map_err(|_| invalid())?;
+            let body = serialize_create_body(spec.body(self.intent.attempt(), &nonce))?;
             let (status, body) = engine.request(
                 "POST",
                 &format!("/v1.41/containers/create?name={name}"),
@@ -786,3 +790,14 @@ mod principal_tests;
 
 #[cfg(test)]
 mod synthetic_engine_tests;
+
+#[cfg(test)]
+mod create_body_order_tests {
+    #[test]
+    fn nested_create_body_uses_feature_off_bytes() {
+        let body: serde_json::Value =
+            serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":[{"z":3,"a":4}]}"#).unwrap();
+        let bytes = super::serialize_create_body(body).unwrap();
+        assert_eq!(bytes, br#"{"a":[{"a":4,"z":3}],"z":{"a":2,"z":1}}"#);
+    }
+}

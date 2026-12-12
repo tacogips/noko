@@ -49,7 +49,11 @@ fn base_digest(
     route: GitRoute,
     authored: PluginAuthoredContext<'_>,
 ) -> Result<String, AdapterError> {
-    let config = serde_json::to_vec(&authored.config)
+    let mut config = authored.config.cloned().map(serde_json::Value::Object);
+    if let Some(value) = &mut config {
+        value.sort_all_objects();
+    }
+    let config = serde_json::to_vec(&config)
         .map_err(|_| AdapterError("Git transport unavailable".into()))?;
     let version = serde_json::to_vec(&authored.version)
         .map_err(|_| AdapterError("Git transport unavailable".into()))?;
@@ -69,6 +73,7 @@ fn base_digest(
         .map(|b| format!("{b:02x}"))
         .collect())
 }
+
 impl GitTransportPort for SupervisedGitTransportPort {
     fn capability_digest(&self, base: &str) -> Result<String, AdapterError> {
         self.grant.capability_digest(base)
@@ -157,5 +162,24 @@ impl GitTransportPort for SupervisedGitTransportPort {
                 disposition,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::*;
+
+    #[test]
+    fn transport_base_digest_sorts_nested_config() {
+        let config: serde_json::Value =
+            serde_json::from_str(r#"{"z":3,"a":{"z":1,"a":2}}"#).unwrap();
+        let authored = PluginAuthoredContext {
+            version: Some("1"),
+            config: config.as_object(),
+        };
+        assert_eq!(
+            base_digest(GitRoute::Push, authored).unwrap(),
+            "d9f6157771933430391a1a219cbac194c026dcafd9540909de64779b28893898"
+        );
     }
 }

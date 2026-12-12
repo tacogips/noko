@@ -277,8 +277,10 @@ pub async fn run_with_inspector(
             let exit = if error == "INVALID_ARGUMENT" { 2 } else { 5 };
             return fail(&error, exit);
         }
+        let mut output = serde_json::json!({"dryRun": true, "command": command});
+        output.sort_all_objects();
         return Response {
-            output: serde_json::json!({"dryRun": true, "command": command}).to_string(),
+            output: output.to_string(),
             exit_code: 0,
         };
     }
@@ -544,6 +546,41 @@ mod tests {
         assert_eq!(response.output, "FORBIDDEN_COMMAND");
         assert_eq!(response.exit_code, 2);
     }
+    #[tokio::test]
+    async fn dry_run_serializes_feature_off_key_order() {
+        struct ValidatingHandler;
+        impl CommandHandler for ValidatingHandler {
+            fn validate(
+                &self,
+                _: &str,
+                _: &BTreeMap<String, Option<String>>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn handle<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a BTreeMap<String, Option<String>>,
+                _: &'a str,
+                _: &'a EnvMap,
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + 'a>> {
+                panic!("dry run must not dispatch")
+            }
+        }
+        let args = vec!["files".into(), "list".into(), "--dry-run".into()];
+        let response = run_with_env(
+            DocProduct::Drive,
+            DocRole::Reader,
+            &args,
+            &EnvMap::new(),
+            &ValidatingHandler,
+        )
+        .await;
+        assert_eq!(response.exit_code, 0);
+        assert_eq!(response.output, r#"{"command":"files list","dryRun":true}"#);
+    }
+
     #[test]
     fn dry_run_is_local_and_checks_flags() {
         let args = vec!["files".into(), "list".into(), "--dry-run".into()];

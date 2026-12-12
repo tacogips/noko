@@ -84,7 +84,7 @@ impl Invocation for List {
                     return ExitStatus::Failure;
                 }
             };
-            let items: Vec<_> = entries.into_iter().filter(|e| {
+            let mut items: Vec<_> = entries.into_iter().filter(|e| {
                 self.query.as_ref().is_none_or(|q| e.candidate.workflow_name.contains(q))
                     && match self.scope.as_str() { "project" => e.scope == CatalogScope::Project, "user" => e.scope == CatalogScope::User, _ => true }
                     && self.activation.as_ref().is_none_or(|v| e.candidate.active == (v == "active"))
@@ -95,6 +95,9 @@ impl Invocation for List {
                         catalog.load_resolved(&query).ok().and_then(|(_, bundle)| bundle.workflow.description).is_some_and(|description| description.contains(needle))
                     })
             }).map(|e| serde_json::json!({"id":e.workflow_id,"name":e.candidate.workflow_name,"originId":e.candidate.origin_id,"active":e.candidate.active,"mutable":e.mutable,"scope":e.scope,"source":e.source})).collect();
+            for item in &mut items {
+                item.sort_all_objects();
+            }
             if self.output == "json" {
                 println!("{}", serde_json::json!({"workflows": items}));
             } else if self.output == "jsonl" {

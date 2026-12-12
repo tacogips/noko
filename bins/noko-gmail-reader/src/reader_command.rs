@@ -8,9 +8,10 @@ pub async fn execute(
     client: &impl MessageTransport,
     cancel: &CancellationToken,
 ) -> Result<String, MessageError> {
-    let output = noko_plugin_gmail_core::message::run_reader(args, token, client, cancel)
-        .await?
-        .to_string();
+    let mut output =
+        noko_plugin_gmail_core::message::run_reader(args, token, client, cancel).await?;
+    output.sort_all_objects();
+    let output = output.to_string();
     let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
     redactor.register_exact_secret(token);
     Ok(redactor.scrub_json_response(&output)?)
@@ -56,6 +57,11 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert!(!value.to_string().contains("a/b"));
         assert!(value.to_string().contains("[REDACTED]"));
+        let plain = super::execute(&args, "zz", &MockProvider("text"), &cancel)
+            .await
+            .unwrap();
+        assert!(plain.starts_with(r#"{"data":{"#), "{plain}");
+        assert!(plain.ends_with(r#""ok":true}"#), "{plain}");
         let result = super::execute(&args, "REDACTED", &MockProvider("REDACTED"), &cancel).await;
         assert!(matches!(result, Err(MessageError::Redaction(_))));
     }

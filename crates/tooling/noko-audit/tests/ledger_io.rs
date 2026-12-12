@@ -1,11 +1,10 @@
 use noko_audit::ledger::load_ledgers;
 use noko_audit::{
-    AuditCategory, DefectRow, DefectStatus, Disposition, EvidenceInputs, GateEvidence, Ledgers,
-    PinnedTrees, SourceOrigin, TraceRow, audit_with_evidence, extract_required_defect_ids,
-    extract_required_ids,
+    AuditCategory, DefectRow, DefectStatus, Disposition, EvidenceInputs, FrozenInventory,
+    GateEvidence, Ledgers, SourceOrigin, TraceRow, audit_with_evidence,
+    extract_required_defect_ids, extract_required_ids, load_frozen_inventory,
 };
 use std::{
-    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -25,24 +24,22 @@ fn setup() -> TempDir {
         "schema = 1\ninclude = [\"a.toml\"]\n",
     );
     write(dir.path().join("a.toml"), "schema = 1\n");
+    write(
+        dir.path().join("frozen-inventory.toml"),
+        r#"schema = 1
+decision = "D-AUDIT-NO-UPSTREAM"
+frozen_at = "ea2b03859149a0cd46abc4326803418ca1968ba8"
+riela_revision = "53f3a229bb03d7950df28ec8749c1f98c2635b47"
+vemna_revision = "515c89c129a340a0c0ff8cebf3b03c4577e4d6e8"
+ids = ["synthetic:required"]
+addons = []
+surface_cli = ["cli:voice devices"]
+"#,
+    );
     dir
 }
-fn pins() -> PinnedTrees {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let mut trees: PinnedTrees = serde_json::from_str(
-        &fs::read_to_string(root.join("testdata/audit/trees.json")).expect("pins"),
-    )
-    .expect("parse pins");
-    trees
-        .resolve_tree_roots(Some(
-            &root.join("../vemna").canonicalize().expect("upstream root"),
-        ))
-        .expect("resolve pins");
-    trees.noko = root;
-    trees
-}
-fn path() -> OsString {
-    std::env::var_os("PATH").unwrap_or_default()
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 fn gates() -> GateEvidence {
     GateEvidence {
@@ -64,14 +61,14 @@ fn fixture_row(id: &str) -> TraceRow {
         lean_spec: None,
     }
 }
-fn ledger(trees: &PinnedTrees) -> Ledgers {
+fn ledger(frozen: &FrozenInventory) -> Ledgers {
     Ledgers {
-        rows: extract_required_ids(trees, &path())
+        rows: extract_required_ids(&root(), frozen)
             .expect("IDs")
             .iter()
             .map(|id| fixture_row(id))
             .collect(),
-        defects: extract_required_defect_ids(trees, &path())
+        defects: extract_required_defect_ids(&root())
             .expect("defect IDs")
             .into_iter()
             .map(|id| DefectRow {
@@ -163,20 +160,21 @@ fn duplicate_rows_across_fragments_are_reported() {
         "schema = 1\ninclude = [\"a.toml\", \"b.toml\"]\n",
     );
     let loaded = load_ledgers(dir.path()).expect("load");
-    let report = noko_audit::audit(&pins(), &loaded, &gates(), &path()).expect("audit");
+    let frozen = load_frozen_inventory(dir.path()).expect("frozen");
+    let report = noko_audit::audit(&root(), &frozen, &loaded, &gates()).expect("audit");
     assert_eq!(report.duplicate_row_ids, ["duplicate"]);
 }
 
 #[test]
 fn missing_evidence_and_invalid_waivers_fail_closed() {
     let dir = setup();
-    let trees = pins();
+    let frozen = load_frozen_inventory(dir.path()).expect("frozen");
     let evidence = EvidenceInputs {
         nextest_list: test_list(dir.path()),
     };
-    let mut ledger = ledger(&trees);
+    let mut ledger = ledger(&frozen);
     assert!(
-        audit_with_evidence(&trees, &ledger, &gates(), &path(), &evidence)
+        audit_with_evidence(&root(), &frozen, &ledger, &gates(), &evidence)
             .expect("audit")
             .ready
     );
@@ -188,7 +186,7 @@ fn missing_evidence_and_invalid_waivers_fail_closed() {
         ledger.defects[0].status = DefectStatus::WaivedByOwner;
         ledger.defects[0].remediation_ref = reference.into();
         let report =
-            audit_with_evidence(&trees, &ledger, &gates(), &path(), &evidence).expect("audit");
+            audit_with_evidence(&root(), &frozen, &ledger, &gates(), &evidence).expect("audit");
         assert!(!report.ready);
         assert_eq!(report.unverified_target_ids, std::slice::from_ref(&id));
         assert_eq!(report.unverified_plan_ids, std::slice::from_ref(&id));
@@ -211,8 +209,8 @@ struct Defects {
 #[test]
 fn cli_exit_codes_and_gate_logs() {
     let dir = setup();
-    let trees = pins();
-    let complete = ledger(&trees);
+    let frozen = load_frozen_inventory(dir.path()).expect("frozen");
+    let complete = ledger(&frozen);
     let rows = complete.rows.into_iter().map(Into::into).collect();
     let defects = complete.defects.into_iter().map(Into::into).collect();
     write(
@@ -231,8 +229,6 @@ fn cli_exit_codes_and_gate_logs() {
         })
         .expect("defects"),
     );
-    let tree_file = dir.path().join("trees.json");
-    write(&tree_file, &serde_json::to_string(&trees).expect("trees"));
     let list = test_list(dir.path());
     let gate = dir.path().join("gate.log");
     write(&gate, "cargo test\nREVISION=abc\nEXIT_STATUS=0\n");
@@ -242,19 +238,15 @@ fn cli_exit_codes_and_gate_logs() {
     );
     write(dir.path().join("decisions.md"), "");
     let run = |_gate_file: &Path| {
-        let path = path();
         let mut command = Command::new(env!("CARGO_BIN_EXE_noko-audit"));
         command
+            .current_dir(root())
             .env("HOME", dir.path())
             .env("NOKO_STATE_DIR", dir.path().join("state"));
         command
             .arg("check")
-            .arg("--trees")
-            .arg(&tree_file)
             .arg("--ledgers")
             .arg(dir.path())
-            .arg("--search-path")
-            .arg(path)
             .arg("--nextest-list")
             .arg(&list);
         command
@@ -291,6 +283,12 @@ fn cli_exit_codes_and_gate_logs() {
         .output()
         .expect("CLI");
     assert_eq!(usage.status.code(), Some(2));
+    let removed_option = Command::new(env!("CARGO_BIN_EXE_noko-audit"))
+        .current_dir(root())
+        .args(["check", "--trees", "x"])
+        .output()
+        .expect("CLI");
+    assert_eq!(removed_option.status.code(), Some(2));
     fs::remove_file(dir.path().join("a.toml")).expect("remove fragment");
     assert_eq!(run(&gate).status.code(), Some(3));
 }

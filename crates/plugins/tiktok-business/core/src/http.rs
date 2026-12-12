@@ -152,7 +152,11 @@ impl TikTokExecutor {
         let body = request
             .body
             .as_ref()
-            .map(serde_json::to_vec)
+            .map(|value| {
+                let mut value = value.clone();
+                value.sort_all_objects();
+                serde_json::to_vec(&value)
+            })
             .transpose()
             .map_err(|_| TikTokError::InvalidArgument("invalid request body".into()))?
             .unwrap_or_default();
@@ -327,7 +331,8 @@ impl TikTokExecutor {
     }
 }
 
-fn scrub_value(value: Value, redact: &Redactor) -> Result<Value, TikTokError> {
+fn scrub_value(mut value: Value, redact: &Redactor) -> Result<Value, TikTokError> {
+    value.sort_all_objects();
     let serialized = serde_json::to_string(&value)
         .map_err(|_| TikTokError::InvalidResponse("invalid JSON".into()))?;
     let output = redact.scrub_json(&serialized)?;
