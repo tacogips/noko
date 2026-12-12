@@ -20,7 +20,7 @@ use crate::{
 
 use super::db_helpers::{
     check_removed_flag, format_issues, load_visible_db_snapshot, parse_package_scope,
-    trusted_plugin_catalog,
+    trusted_plugin_catalog_for,
 };
 
 struct Inspect {
@@ -222,7 +222,7 @@ impl Invocation for Inspect {
                     return ExitStatus::Failure;
                 }
                 if self.executable {
-                    let catalog = trusted_plugin_catalog();
+                    let catalog = trusted_plugin_catalog_for(ctx);
                     let context = ValidationContext {
                         catalog: &catalog,
                         actions: &[],

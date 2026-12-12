@@ -21,10 +21,9 @@ use noko_store_sqlite::workflows::{
     AdmittedWorkflow, CallerVisibility, PackageOwner, PackageScope as DbPackageScope,
     WorkflowCatalogError, read_package_sync_state, reconcile_verified_store_sync,
 };
-use noko_workflow::{
-    model::PluginId,
-    validate::{PluginCatalog, ValidationContext},
-};
+#[cfg(test)]
+use noko_workflow::model::PluginId;
+use noko_workflow::validate::{PluginCatalog, ValidationContext};
 use ring::digest::{Context, SHA256};
 use serde::Serialize;
 
@@ -143,7 +142,15 @@ struct ScopeSyncReport {
     pruned: usize,
 }
 
-/// Build the default builtin plugin catalog used for workflow validation at admission time.
+/// Build the trusted plugin catalog for workflow validation at admission time,
+/// including built-ins and enabled admitted linked/installed plugins.
+#[must_use]
+pub(super) fn default_plugin_catalog_for(ctx: &Composition) -> PluginCatalog {
+    crate::commands::workflow::db_helpers::trusted_plugin_catalog_for(ctx)
+}
+
+/// Build the default builtin plugin catalog used for unit tests without a `Composition`.
+#[cfg(test)]
 #[must_use]
 pub(super) fn default_plugin_catalog() -> PluginCatalog {
     let allowed = noko_server::builtin_execution::LOCAL_DATA_BUILTINS
@@ -224,7 +231,7 @@ pub(super) fn build_sync_hook(
     Ok(NormalizedPackageDbSyncHook(SqlitePackageDbSyncHook::new(
         db_path,
         scope,
-        default_plugin_catalog(),
+        default_plugin_catalog_for(ctx),
     )))
 }
 
@@ -282,7 +289,7 @@ pub(super) fn run_sync(
     output_json: bool,
 ) -> Result<ExitStatus, String> {
     let session_store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
-    let plugin_catalog = default_plugin_catalog();
+    let plugin_catalog = default_plugin_catalog_for(ctx);
     let validation_ctx = ValidationContext {
         catalog: &plugin_catalog,
         actions: &[],

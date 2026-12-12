@@ -22,7 +22,7 @@ use crate::{
 
 use super::db_helpers::{
     check_removed_flag, format_catalog_error, load_visible_db_snapshot, require_user_owned,
-    trusted_plugin_catalog, with_orphan_claim_retry,
+    trusted_plugin_catalog_for, with_orphan_claim_retry,
 };
 
 struct Versions {
@@ -200,7 +200,7 @@ impl Invocation for Versions {
                             .map_err(|e| e.to_string())?;
                         let raw_payloads = serde_json::to_string(&doc.runtime.node_payloads)
                             .map_err(|e| e.to_string())?;
-                        let catalog = trusted_plugin_catalog();
+                        let catalog = trusted_plugin_catalog_for(ctx);
                         let vctx = ValidationContext {
                             catalog: &catalog,
                             actions: &[],

@@ -16,8 +16,8 @@ use crate::{
 };
 
 use super::db_helpers::{
-    check_removed_flag, format_catalog_error, materialize_path_or_stdin, trusted_plugin_catalog,
-    with_orphan_claim_retry,
+    check_removed_flag, format_catalog_error, materialize_path_or_stdin,
+    trusted_plugin_catalog_for, with_orphan_claim_retry,
 };
 
 struct Register {
@@ -79,7 +79,7 @@ impl Invocation for Register {
                     return ExitStatus::Failure;
                 }
             };
-            let catalog = trusted_plugin_catalog();
+            let catalog = trusted_plugin_catalog_for(ctx);
             let validation_ctx = ValidationContext {
                 catalog: &catalog,
                 actions: &[],

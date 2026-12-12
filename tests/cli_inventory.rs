@@ -1,17 +1,16 @@
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
+
 use std::collections::BTreeSet;
-use std::process::Command;
 
 use noko::cli::{inventory::cli_inventory, toplevel::TopLevel};
 
 #[test]
 fn retained_top_level_commands_exact() {
-    let home = tempfile::tempdir().expect("temporary home");
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .arg("--help")
-        .env("HOME", home.path())
-        .env("NOKO_STATE_DIR", home.path().join("state"))
-        .output()
-        .expect("run noko");
+    let env = config_db::IsolatedNokoEnv::new();
+    let output = env.command().arg("--help").output().expect("run noko");
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let help = String::from_utf8(output.stdout).expect("UTF-8 help");
@@ -64,10 +63,11 @@ fn retained_top_level_commands_exact() {
         "knowledge",
         "search",
         "tui",
+        "config",
     ]
     .into_iter()
     .collect();
-    assert_eq!(expected.len(), 41);
+    assert_eq!(expected.len(), 42);
     assert_eq!(listed, expected);
 }
 

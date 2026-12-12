@@ -1,19 +1,16 @@
-use std::{path::Path, process::Command};
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
+use std::path::Path;
 
 #[test]
 fn linked_custom_id_runs_in_workflow() {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
-    let home_path = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("testdata/parity/fixtures/impl11-canonical/custom");
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .env("HOME", &home_path)
-            .current_dir(&home_path)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| env.command().args(args).output().unwrap();
     let plugin = fixture.join("plugin");
     let linked = run(&["plugin", "link", plugin.to_str().unwrap()]);
     assert!(
@@ -21,19 +18,8 @@ fn linked_custom_id_runs_in_workflow() {
         "{}",
         String::from_utf8_lossy(&linked.stderr)
     );
-    let workflows = fixture.join("noko/workflow");
-    let sessions = home_path.join("sessions");
-    let output = run(&[
-        "workflow",
-        "run",
-        "fixture",
-        "--workflow-definition-dir",
-        workflows.to_str().unwrap(),
-        "--session-store",
-        sessions.to_str().unwrap(),
-        "--output",
-        "json",
-    ]);
+    env.register_workflow_path(&fixture.join("noko/workflow/fixture"));
+    let output = run(&["workflow", "run", "fixture", "--output", "json"]);
     assert!(
         output.status.success(),
         "stdout: {}\nstderr: {}",
@@ -48,7 +34,7 @@ fn linked_custom_id_runs_in_workflow() {
         "{result}"
     );
     assert!(
-        !home_path
+        !env.home_dir()
             .join(".noko/nokoapp/plugin/plugin-api.sock")
             .exists()
     );
@@ -56,12 +42,11 @@ fn linked_custom_id_runs_in_workflow() {
 
 #[test]
 fn non_plugin_workflow_runs_with_plugin_socket_in_use() {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.home_dir();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let link = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", &root)
-        .current_dir(&root)
+    let link = env
+        .command()
         .args(["plugin", "link"])
         .arg(fixture.join("testdata/parity/fixtures/impl11-canonical/custom/plugin"))
         .output()
@@ -85,15 +70,12 @@ fn non_plugin_workflow_runs_with_plugin_socket_in_use() {
     )
     .unwrap();
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let plugin_workflows =
-        fixture.join("testdata/parity/fixtures/impl11-canonical/custom/noko/workflow");
-    let blocked = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", &root)
-        .current_dir(&root)
-        .args(["workflow", "run", "fixture", "--workflow-definition-dir"])
-        .arg(&plugin_workflows)
-        .arg("--session-store")
-        .arg(root.join("plugin-sessions"))
+    env.register_workflow_path(
+        &fixture.join("testdata/parity/fixtures/impl11-canonical/custom/noko/workflow/fixture"),
+    );
+    let blocked = env
+        .command()
+        .args(["workflow", "run", "fixture"])
         .output()
         .unwrap();
     assert!(!blocked.status.success());
@@ -105,15 +87,13 @@ fn non_plugin_workflow_runs_with_plugin_socket_in_use() {
     assert!(diagnostic.contains("plugin socket in use"), "{diagnostic}");
     assert!(diagnostic.contains("--endpoint"), "{diagnostic}");
     let workflow = fixture.join("tests/fixtures/run/overrides");
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", &root)
-        .current_dir(&root)
+    env.register_workflow_path(&workflow);
+    let output = env
+        .command()
         .arg("run")
-        .arg(&workflow)
+        .arg("overrides")
         .arg("--mock-scenario")
         .arg(workflow.join("scenario.json"))
-        .arg("--session-store")
-        .arg(root.join("sessions"))
         .args(["--output", "json"])
         .output()
         .unwrap();

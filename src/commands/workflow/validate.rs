@@ -30,7 +30,7 @@ use crate::{
 
 use super::db_helpers::{
     check_removed_flag, load_visible_db_snapshot, parse_package_scope, resolve_db_parent,
-    resolve_input_path, trusted_plugin_catalog,
+    resolve_input_path, trusted_plugin_catalog_for,
 };
 
 struct Validate {
@@ -142,7 +142,7 @@ impl Invocation for Validate {
                 .working_dir
                 .as_ref()
                 .map_or_else(|| ctx.cwd.clone(), |path| ctx.cwd.join(path));
-            let catalog = trusted_plugin_catalog();
+            let catalog = trusted_plugin_catalog_for(ctx);
             let validation_ctx = ValidationContext {
                 catalog: &catalog,
                 actions: &[],

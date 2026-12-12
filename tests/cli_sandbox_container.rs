@@ -1,18 +1,17 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
-use std::{
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
-    process::{Command, Output},
-};
-use tempfile::TempDir;
+
+mod common;
+use common::config_db::IsolatedNokoEnv;
+use std::{os::unix::fs::PermissionsExt, path::PathBuf, process::Output};
 struct Fixture {
-    home: TempDir,
+    home: IsolatedNokoEnv,
     home_path: PathBuf,
 }
 impl Fixture {
     fn new() -> Self {
-        let home = tempfile::tempdir().unwrap();
-        let home_path = home.path().canonicalize().unwrap();
+        let home = IsolatedNokoEnv::new();
+        let home_path = home.home_dir().to_path_buf();
         let bin = home_path.join("bin");
         std::fs::create_dir(&bin).unwrap();
         // Offline engine fixtures report the synthetic images as locally available.
@@ -25,19 +24,32 @@ impl Fixture {
         Self { home, home_path }
     }
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_noko"));
-        cmd.args(args)
-            .env("HOME", &self.home_path)
-            .env("NOKO_STATE_DIR", self.home_path.join("state"))
-            .env("PATH", self.home_path.join("bin"));
-        for key in [
-            "NOKO_DEFAULT_CONTAINER_RUNTIME",
-            "NOKO_DEFAULT_CONTAINER_IMAGE",
-            "NOKO_DEFAULT_CONTAINER_PROFILE",
-        ] {
-            cmd.env_remove(key);
+        let original = std::fs::read_to_string(self.home.config_path()).unwrap();
+        if !env.is_empty() {
+            let mut config = original.clone();
+            config.push_str("\n[sandbox.default_container]\n");
+            for (key, value) in env {
+                let name = match *key {
+                    "NOKO_DEFAULT_CONTAINER_RUNTIME" => "runtime",
+                    "NOKO_DEFAULT_CONTAINER_IMAGE" => "image",
+                    "NOKO_DEFAULT_CONTAINER_PROFILE" => "profile",
+                    _ => panic!("unknown container setting: {key}"),
+                };
+                config.push_str(&format!("{name} = {value:?}\n"));
+            }
+            self.home.set_config(&config);
         }
-        cmd.envs(env.iter().copied()).output().unwrap()
+        let output = self
+            .home
+            .command()
+            .args(args)
+            .env("PATH", self.home_path.join("bin"))
+            .output()
+            .unwrap();
+        if !env.is_empty() {
+            self.home.set_config(&original);
+        }
+        output
     }
     fn register(&self) {
         let output = self.run(
@@ -229,7 +241,7 @@ fn setup_container_dry_run_executes_nothing() {
     let o = f.run(&["setup", "container", "--dry-run"], &[]);
     assert_status(&o, 0);
     assert!(String::from_utf8_lossy(&o.stdout).contains("Install"));
-    assert!(!f.home.path().join(".noko").exists());
+    assert!(!f.home.home_dir().join(".noko").exists());
 }
 #[test]
 fn setup_container_print_script_stdout() {

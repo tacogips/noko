@@ -6,7 +6,7 @@ use crate::cli::toplevel::TopLevel;
 
 mod consolidate;
 mod copy;
-mod db_helpers;
+pub(crate) mod db_helpers;
 mod definition;
 mod export;
 mod import;

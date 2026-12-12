@@ -1,13 +1,18 @@
 //! A derived package whose parent lives only in another installed user package.
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 struct Fixture {
-    _temp: tempfile::TempDir,
+    env: IsolatedNokoEnv,
     home: PathBuf,
     work: PathBuf,
     /// A second working directory, at another depth than `work`.
@@ -21,15 +26,15 @@ const DERIVED: &str = "derived-package";
 
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let (home, work) = (root.join("home"), root.join("work"));
+        let env = IsolatedNokoEnv::new();
+        let root = env.root().to_path_buf();
+        let (home, work) = (env.home_dir().to_path_buf(), root.join("work"));
         let elsewhere = root.join("elsewhere/nested");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(work.join("registry")).unwrap();
         fs::create_dir_all(&elsewhere).unwrap();
         let fixture = Self {
-            _temp: temp,
+            env,
             home,
             work,
             elsewhere,
@@ -48,10 +53,9 @@ impl Fixture {
     }
 
     fn run_in(&self, directory: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        self.env
+            .command()
             .args(args)
-            .env("HOME", &self.home)
-            .env("NOKO_STATE_DIR", self.home.join("state"))
             .current_dir(directory)
             .output()
             .unwrap()
@@ -132,8 +136,6 @@ impl Fixture {
             source,
             "--mock-scenario",
             "scenario.json",
-            "--session-store",
-            "sessions",
         ];
         args.extend_from_slice(extra);
         self.run(&args)

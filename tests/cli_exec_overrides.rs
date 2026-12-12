@@ -1,25 +1,28 @@
 #![cfg(unix)]
+#![forbid(unsafe_code)]
+
+mod common;
+
 #[path = "support/short_socket.rs"]
 mod short_socket;
+use common::config_db::IsolatedNokoEnv;
 use serde_json::Value;
-use std::{
-    path::Path,
-    process::{Command, Output},
-};
+use std::{path::Path, process::Output};
 
 struct Harness {
     root: tempfile::TempDir,
+    env: IsolatedNokoEnv,
 }
 impl Harness {
     fn new() -> Self {
         Self {
             root: short_socket::home(),
+            env: IsolatedNokoEnv::new(),
         }
     }
     fn command(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .env_clear()
-            .env("HOME", self.root.path().canonicalize().unwrap())
+        self.env
+            .command()
             .current_dir(self.root.path().canonicalize().unwrap())
             .args(args)
             .output()
@@ -258,9 +261,10 @@ fn installed_plugin_action_runs_end_to_end() {
 fn standalone_workflow_runs_installed_plugin_with_scoped_listener() {
     let h = Harness::new();
     h.install();
-    let flow = h.root.path().join(".noko/workflows/fixture");
+    let flow = h.root.path().join("fixture-workflow");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"fixture-action/run","config":{}}],"steps":[{"id":"run","nodeId":"run"}]}"#).unwrap();
+    h.env.register_workflow_path(&flow);
     let output = h.command(&["run", "fixture", "--output", "json"]);
     assert!(output.status.success(), "{output:?}");
     // One-shot hosting is silent: callers parse stderr as the error object.
@@ -270,6 +274,7 @@ fn standalone_workflow_runs_installed_plugin_with_scoped_listener() {
 }
 
 mod registry_tests {
+    use super::IsolatedNokoEnv;
     use noko_pkg::archive::{ArchiveMethod, pack_package_archive};
     use ring::{
         digest,
@@ -277,12 +282,7 @@ mod registry_tests {
         signature::{Ed25519KeyPair, KeyPair},
     };
     use serde_json::json;
-    use std::{
-        fs,
-        os::unix::fs::PermissionsExt,
-        path::Path,
-        process::{Command, Output},
-    };
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Output};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
@@ -305,7 +305,7 @@ mod registry_tests {
     }
 
     struct RegistryFixture {
-        _root: tempfile::TempDir,
+        env: IsolatedNokoEnv,
         home: std::path::PathBuf,
         work: std::path::PathBuf,
         index: serde_json::Value,
@@ -318,10 +318,11 @@ mod registry_tests {
             archive_manifest_differs: bool,
             bad_archive: bool,
             trusted: bool,
+            _server: &MockServer,
         ) -> Self {
-            let root = tempfile::tempdir().unwrap();
-            let base = root.path().canonicalize().unwrap();
-            let home = base.join("home");
+            let env = IsolatedNokoEnv::new();
+            let base = env.root().to_path_buf();
+            let home = env.home_dir().to_path_buf();
             let work = base.join("work");
             let source = base.join("source");
             fs::create_dir_all(&home).unwrap();
@@ -368,7 +369,7 @@ mod registry_tests {
                 "ab".repeat(32)
             };
             Self {
-                _root: root,
+                env,
                 home,
                 work,
                 index,
@@ -376,7 +377,7 @@ mod registry_tests {
                 key,
             }
         }
-        fn config(&self, suffix: &str) {
+        fn config(&self, suffix: &str, server: &MockServer) {
             let registry = self.work.join("registry");
             fs::create_dir_all(&registry).unwrap();
             fs::write(registry.join("registry-index.json"), self.index.to_string()).unwrap();
@@ -385,23 +386,16 @@ mod registry_tests {
                 &self.work.join(".noko/workflow-packages/registries.json"),
                 &config,
             );
-            private_file(
-                &self.home.join(".noko/config.toml"),
-                &format!(
-                    "[plugin.catalog]\nregistry_id='main'\nurl='https://catalog.example/index.json'\nkeys=['ed25519:{}']\n{suffix}",
-                    self.key
-                ),
-            );
+            self.env.set_config_with_extra(&format!(
+                "[plugin.catalog]\nregistry_id='main'\nurl='{}/index.json'\nkeys=['ed25519:{}']\n{suffix}",
+                server.uri(), self.key
+            ));
         }
         fn run(&self, server: &MockServer, args: &[&str]) -> Output {
-            Command::new(env!("CARGO_BIN_EXE_noko"))
+            self.env
+                .command()
                 .args(args)
-                .env("HOME", &self.home)
                 .env("NOKO_TEST_REGISTRY_RAW_ORIGIN", server.uri())
-                .env(
-                    "NOKO_PLUGIN_REGISTRY_URL",
-                    format!("{}/index.json", server.uri()),
-                )
                 .current_dir(&self.work)
                 .output()
                 .unwrap()
@@ -434,8 +428,9 @@ mod registry_tests {
             false,
             false,
             true,
+            &server,
         );
-        f.config("");
+        f.config("", &server);
         f.mocks(&server, 1, 1).await;
         let result = f.run(
             &server,
@@ -462,9 +457,9 @@ mod registry_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn node_search_list_cached_registry() {
         let server = MockServer::start().await;
-        let mut fixture = RegistryFixture::new("", false, false, true);
+        let mut fixture = RegistryFixture::new("", false, false, true, &server);
         fixture.index["packages"][0]["workflowIds"] = json!(["noko/fixture-read"]);
-        fixture.config("");
+        fixture.config("", &server);
         fixture.mocks(&server, 0, 0).await;
         for action in ["search", "list"] {
             let output = fixture.run(
@@ -488,9 +483,9 @@ mod registry_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn node_search_list_registry_refresh_mock() {
         let server = MockServer::start().await;
-        let mut fixture = RegistryFixture::new("", false, false, true);
+        let mut fixture = RegistryFixture::new("", false, false, true, &server);
         fixture.index["packages"][0]["workflowIds"] = json!(["noko/fixture-read"]);
-        fixture.config("");
+        fixture.config("", &server);
         Mock::given(method("GET"))
             .and(path("/example/fixture/main/registry-index.json"))
             .respond_with(ResponseTemplate::new(200).set_body_json(&fixture.index))

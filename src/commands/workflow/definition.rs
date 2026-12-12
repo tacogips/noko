@@ -43,7 +43,7 @@ use crate::{
 
 use super::db_helpers::{
     check_removed_flag, format_catalog_error, format_issues, load_visible_db_snapshot,
-    require_user_owned, trusted_plugin_catalog, with_orphan_claim_retry,
+    require_user_owned, trusted_plugin_catalog_for, with_orphan_claim_retry,
 };
 
 struct Definition {
@@ -244,6 +244,7 @@ fn document_from_snapshot(snapshot: &AdmittedDbSnapshot) -> Result<Document, Str
 }
 
 fn publish_document_to_catalog(
+    ctx: &Composition,
     store: &LocalSessionStore,
     snapshot: &AdmittedDbSnapshot,
     document: &Document,
@@ -252,7 +253,7 @@ fn publish_document_to_catalog(
     let raw_def = serde_json::to_string(&document.runtime.workflow).map_err(|e| e.to_string())?;
     let raw_payloads =
         serde_json::to_string(&document.runtime.node_payloads).map_err(|e| e.to_string())?;
-    let catalog = trusted_plugin_catalog();
+    let catalog = trusted_plugin_catalog_for(ctx);
     let vctx = ValidationContext {
         catalog: &catalog,
         actions: &[],
@@ -493,7 +494,12 @@ impl Invocation for Definition {
                                 if dry_run {
                                     return Ok(json!({"version": preview_res.current.id}));
                                 }
-                                publish_document_to_catalog(&store, &snapshot, &candidate_doc)?;
+                                publish_document_to_catalog(
+                                    ctx,
+                                    &store,
+                                    &snapshot,
+                                    &candidate_doc,
+                                )?;
                                 let result = service
                                     .update(expected, reason, &operations)
                                     .map_err(|e| format!("{e:?}"))?;
@@ -532,7 +538,12 @@ impl Invocation for Definition {
                                 if dry_run {
                                     return Ok(json!({"version": preview_res.current.id}));
                                 }
-                                publish_document_to_catalog(&store, &snapshot, &candidate_doc)?;
+                                publish_document_to_catalog(
+                                    ctx,
+                                    &store,
+                                    &snapshot,
+                                    &candidate_doc,
+                                )?;
                                 let result = if let Some(node) = self.values.get("node") {
                                     service.update_node_prompt(expected, reason, node, &text)
                                 } else {
@@ -638,7 +649,9 @@ impl Invocation for Definition {
                                     .transpose()?;
                                 let target_doc = imported.as_ref().unwrap_or(&source);
                                 if !dry_run {
-                                    publish_document_to_catalog(&store, &snapshot, target_doc)?;
+                                    publish_document_to_catalog(
+                                        ctx, &store, &snapshot, target_doc,
+                                    )?;
                                 }
                                 let r = service
                                     .import_definition(target_doc, mode, actor)
@@ -669,7 +682,12 @@ impl Invocation for Definition {
                                 if dry_run {
                                     return Ok(json!({"version": preview_res.current.id}));
                                 }
-                                publish_document_to_catalog(&store, &snapshot, &candidate_doc)?;
+                                publish_document_to_catalog(
+                                    ctx,
+                                    &store,
+                                    &snapshot,
+                                    &candidate_doc,
+                                )?;
                                 let r = match self.action.as_str() {
                                     "restore" => service.restore(
                                         expected,
@@ -860,7 +878,7 @@ mod tests {
             from_ephemeral: false,
         };
         let doc = document_from_snapshot(&snapshot).unwrap();
-        let err = publish_document_to_catalog(&store, &snapshot, &doc).unwrap_err();
+        let err = publish_document_to_catalog(&ctx, &store, &snapshot, &doc).unwrap_err();
         assert!(
             err.contains("ownership conflict"),
             "expected ownership conflict, got: {err}"

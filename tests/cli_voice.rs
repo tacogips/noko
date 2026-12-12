@@ -1,23 +1,18 @@
-use std::process::Command;
+#![forbid(unsafe_code)]
 
-fn command(home: &std::path::Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_noko"));
-    command
-        .env("HOME", home)
-        .env("NOKO_STATE_DIR", home.join("state"))
-        .current_dir(home);
-    command
-}
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 
 #[test]
 fn voice_help_stdout() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     for args in [
         &["voice", "--help"][..],
         &["voice", "listen", "--help"],
         &["voice", "devices", "--help"],
     ] {
-        let output = command(home.path()).args(args).output().unwrap();
+        let output = home.command().args(args).output().unwrap();
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
         assert!(String::from_utf8_lossy(&output.stdout).contains("voice"));
@@ -26,12 +21,12 @@ fn voice_help_stdout() {
 #[cfg(target_os = "linux")]
 #[test]
 fn voice_linux_unavailable() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     for args in [
         &["voice", "listen", "--inbox", "voice-inbox"][..],
         &["voice", "devices"][..],
     ] {
-        let output = command(home.path()).args(args).output().unwrap();
+        let output = home.command().args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&output.stderr).contains("unavailable"));
     }
@@ -39,7 +34,7 @@ fn voice_linux_unavailable() {
 
 #[test]
 fn voice_listen_validates_options() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     #[cfg(not(target_os = "macos"))]
     for args in [
         vec![
@@ -67,7 +62,7 @@ fn voice_listen_validates_options() {
             "--threshold-db=-40",
         ],
     ] {
-        let output = command(home.path()).args(args).output().unwrap();
+        let output = home.command().args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&output.stderr).contains("unavailable"));
     }
@@ -76,18 +71,15 @@ fn voice_listen_validates_options() {
         vec!["voice", "listen", "--max-utterance-ms", "0"],
         vec!["voice", "listen", "--silence-ms", "bad"],
     ] {
-        let output = command(home.path()).args(args).output().unwrap();
+        let output = home.command().args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{output:?}");
     }
 }
 
 #[test]
 fn voice_listen_requires_inbox() {
-    let home = tempfile::tempdir().unwrap();
-    let output = command(home.path())
-        .args(["voice", "listen"])
-        .output()
-        .unwrap();
+    let home = IsolatedNokoEnv::new();
+    let output = home.command().args(["voice", "listen"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("--inbox"));
 }
@@ -97,7 +89,7 @@ mod helper_integration {
     use std::{
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
-        process::{Command, Output},
+        process::Output,
     };
 
     fn fixture(dir: &Path, protocol: u8) -> PathBuf {
@@ -124,12 +116,12 @@ mod helper_integration {
     }
 
     fn run(helper: &Path, inbox: &Path, device: &str) -> Output {
-        let home = helper.parent().unwrap().canonicalize().unwrap();
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .env("HOME", &home)
-            .env("NOKO_STATE_DIR", home.join("state"))
-            .current_dir(&home)
-            .env("NOKO_VOICE_HELPER_PATH", helper)
+        let env = super::IsolatedNokoEnv::new();
+        env.set_config_with_extra(&format!(
+            "[tools]\nvoice_helper_path = {:?}\n",
+            helper.to_string_lossy()
+        ));
+        env.command()
             .args(["voice", "listen", "--inbox"])
             .arg(inbox)
             .args(["--device", device, "--retain-seconds", "0"])

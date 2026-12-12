@@ -66,12 +66,67 @@ pub(super) fn parse_package_scope(value: &str) -> Result<Option<PackageScope>, U
     }
 }
 
-/// Build the host's trusted `PluginCatalog` for `DefaultValidator::validate_with_payloads`.
-pub(super) fn trusted_plugin_catalog() -> PluginCatalog {
-    let allowed: BTreeSet<PluginId> = noko_server::builtin_execution::LOCAL_DATA_BUILTINS
+/// Build the host's trusted `PluginCatalog` for `DefaultValidator::validate_with_payloads`,
+/// including all built-in plugins and enabled admitted linked/installed plugins.
+pub(crate) fn trusted_plugin_catalog_for(ctx: &Composition) -> PluginCatalog {
+    let mut allowed: BTreeSet<PluginId> = noko_server::builtin_execution::LOCAL_DATA_BUILTINS
         .iter()
+        .chain(
+            [
+                "noko/audio-segments",
+                "noko/video-frames",
+                "noko/typesafe-decision",
+                "noko/handover-request",
+                "noko/chat-reply-worker",
+                "noko/cursor-sdk-worker",
+                "noko/kiro-sdk-worker",
+                "noko/opencode-sdk-worker",
+                "noko/pi-sdk-worker",
+                "noko/git-commit",
+                "noko/git-push",
+                "noko/git-pull",
+                "noko/git-checkout",
+                "noko/git-branch",
+                "noko/git-merge",
+                "noko/git-status",
+                "noko/git-diff",
+                "noko/git-tag",
+            ]
+            .iter(),
+        )
         .filter_map(|id| PluginId::new(*id).ok())
         .collect();
+    if let (Ok(stores), Ok(admission)) = (
+        crate::composition::execution::host::plugin_stores(ctx, &ctx.cwd),
+        crate::composition::execution::host::plugin_admission(&ctx.home),
+    ) {
+        for store in &stores {
+            let Ok(snapshot) = store.read() else {
+                continue;
+            };
+            let lifecycle = noko_plugin::lifecycle::PluginLifecycle::new(store, &admission);
+            for record in snapshot.records().filter(|record| record.enabled()) {
+                let Ok(admitted) = lifecycle.admit_enabled(record.id()) else {
+                    continue;
+                };
+                for action in admitted.manifest().actions() {
+                    for workflow_id in &action.workflow_ids {
+                        if let Ok(pid) = PluginId::new(workflow_id) {
+                            allowed.insert(pid);
+                        }
+                    }
+                    if let Ok(pid) =
+                        PluginId::new(format!("{}/{}", record.id().as_str(), action.name))
+                    {
+                        allowed.insert(pid);
+                    }
+                    if let Ok(pid) = PluginId::new(&action.name) {
+                        allowed.insert(pid);
+                    }
+                }
+            }
+        }
+    }
     PluginCatalog { allowed }
 }
 

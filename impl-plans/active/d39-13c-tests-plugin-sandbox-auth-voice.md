@@ -75,4 +75,5 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## Progress Log
 
-- _Pending Wave 5 execution._
+- Partial migration: `cli_auth`, `cli_voice`, `cli_success_voice`, `cli_sandbox_container`, and `run_direct` have initial changes; their behavior remains unverified. The remaining ten files still need migration.
+- Blocked: the helper uses `TMPDIR`, currently outside the authorized artifact root; the authorized root is too long for macOS Unix sockets. Authorize a short external scratch directory and its verification environment before resuming. Per-edit evidence is under `tmp/d39-config-only-db-workflows/d39-13c-tests-plugin-sandbox-auth-voice/`.

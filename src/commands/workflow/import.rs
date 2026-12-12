@@ -33,7 +33,7 @@ use crate::{
 
 use super::db_helpers::{
     check_removed_flag, format_catalog_error, resolve_db_parent, resolve_input_path,
-    trusted_plugin_catalog, with_orphan_claim_retry,
+    trusted_plugin_catalog_for, with_orphan_claim_retry,
 };
 
 struct Import {
@@ -174,7 +174,7 @@ pub(super) fn run_import(
     overwrite: bool,
 ) -> Result<Vec<WorkflowRecord>, String> {
     let sources = discover_import_sources(&ctx.cwd, inputs)?;
-    let catalog = trusted_plugin_catalog();
+    let catalog = trusted_plugin_catalog_for(ctx);
     let validation_ctx = ValidationContext {
         catalog: &catalog,
         actions: &[],

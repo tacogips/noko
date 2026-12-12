@@ -270,7 +270,7 @@ fn prepare_ephemeral_package_run(
         in_batch_workflows.insert(wf_entry.id.clone(), wf_path);
     }
 
-    let plugin_catalog = sync::default_plugin_catalog();
+    let plugin_catalog = sync::default_plugin_catalog_for(ctx);
     let validation_ctx = ValidationContext {
         catalog: &plugin_catalog,
         actions: &[],
@@ -491,7 +491,7 @@ async fn execute_db_workflow(
 ) -> Result<ExitStatus, String> {
     let runtime_cfg = ctx.runtime_config().map_err(|e| e.to_string())?;
     let staging_parent = runtime_cfg.paths.artifact_root.join("db-workflow-staging");
-    let plugin_catalog = sync::default_plugin_catalog();
+    let plugin_catalog = sync::default_plugin_catalog_for(ctx);
     let validation_ctx = ValidationContext {
         catalog: &plugin_catalog,
         actions: &[],

@@ -78,4 +78,4 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## Progress Log
 
-- _Pending Wave 5 execution._
+- 2026-12-12: Migrated `cli_session_terminal`, `cli_session_reconcile`, `cli_events_parity`, and `cli_success_loop` to `IsolatedNokoEnv`; scoped behavioral verification remains pending. The remaining migration is blocked by `src/commands/maintenance/gc/targets.rs` selecting a separate project database, contrary to the single-configured-database GC contract. Correct that out-of-scope production behavior before completing GC test migration and the full verification gates.

@@ -81,4 +81,4 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## Progress Log
 
-- _Pending Wave 5 execution._
+- 2026-12-12: Partially migrated 11 test files to isolated configuration and DB registration. A moving-tree focused `cli_nested_cycle` run passed (1 test); a nine-target focused run failed (7 passed, 5 failed, 34 not run). Linked custom-plugin workflows cannot be registered because `src/commands/workflow/db_helpers.rs::trusted_plugin_catalog` admits only built-ins; production admission repair is outside this plan's write paths. Several plugin tests also encountered overlong Unix socket paths. Complete logs and edit intentions are under `tmp/d39-config-only-db-workflows/d39-13a-tests-workflow-package-run/`. Remaining migrations, failure repairs, formatting, and the required 18-target verification are pending.

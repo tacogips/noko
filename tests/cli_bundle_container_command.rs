@@ -1,12 +1,15 @@
 //! D-P11-BUNDLE-CMD: container command nodes of on-disk bundles and installed
 //! packages, run by the `noko` binary.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+#![forbid(unsafe_code)]
 
 mod bundle_command_support;
+mod common;
 
 use bundle_command_support::{
-    CALLEE_SESSIONS, Engine, Host, assert_greeted, bundle, script, scripts, text, write,
+    CALLEE_SESSIONS, Engine, Host as ContainerHost, bundle, script, scripts, text, write,
 };
+use common::config_db::IsolatedNokoEnv;
 use noko_work::{
     enums::TaskState,
     ids::{IntentId, TaskId},
@@ -15,22 +18,113 @@ use noko_work::{
     workstore::schema,
 };
 use serde_json::{Value, json};
-use std::{os::unix::fs::PermissionsExt, path::Path};
+use std::{ops::Deref, os::unix::fs::PermissionsExt, path::Path, process::Output};
+
+struct Host {
+    container: ContainerHost,
+    env: IsolatedNokoEnv,
+}
+
+impl Deref for Host {
+    type Target = ContainerHost;
+    fn deref(&self) -> &Self::Target {
+        &self.container
+    }
+}
+
+impl Host {
+    fn new(engine: Engine) -> Self {
+        Self {
+            container: ContainerHost::new(engine),
+            env: IsolatedNokoEnv::new(),
+        }
+    }
+
+    fn noko(&self, args: &[&str]) -> Output {
+        let isolated = self.env.command();
+        let mut command = self.container.command();
+        for (key, value) in isolated.get_envs() {
+            if let Some(value) = value {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
+            }
+        }
+        command
+            .env_remove("NOKO_STATE_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn outputs(&self, _store: &str) -> String {
+        let database = noko_store_sqlite::schema::open_db_file(self.env.database_path()).unwrap();
+        let mut statement = database
+            .connection()
+            .prepare("SELECT payload FROM workflow_runtime_payloads ORDER BY rowid")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .unwrap();
+        rows.map(|row| String::from_utf8_lossy(&row.unwrap()).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn count(&self, _store: &str, query: &str) -> i64 {
+        noko_store_sqlite::schema::open_db_file(self.env.database_path())
+            .unwrap()
+            .connection()
+            .query_row(query, [], |row| row.get(0))
+            .unwrap()
+    }
+}
+
+fn assert_greeted(host: &Host, store: &str, nodes: &[&str]) {
+    let outputs = host.outputs(store);
+    for node in nodes {
+        assert!(
+            outputs.contains(&format!("\"node\":\"{node}\"")),
+            "{node}: {outputs}"
+        );
+    }
+    assert!(outputs.contains("bundle-marker"), "{outputs}");
+    assert!(outputs.contains("\"name\":\"Ada\""), "{outputs}");
+    if host.fake() {
+        assert!(
+            !host
+                .calls()
+                .iter()
+                .any(|call| call.contains("--mount") || call.contains("--volume=/")),
+            "{:#?}",
+            host.calls()
+        );
+    } else {
+        assert!(
+            outputs.contains("\"directory\":\"/noko/bundle/scripts\""),
+            "{outputs}"
+        );
+        assert!(!outputs.contains("\"writable\":\"yes\""), "{outputs}");
+    }
+}
 
 const VARIABLES: &str = r#"{"name":"Ada"}"#;
 const CALLEE: &str = ".noko/nokoapp/workflows/workflows/callee";
 
 fn run_directory(host: &Host, directory: &str) -> std::process::Output {
-    host.noko(&[
-        "run",
+    let registered = host.noko(&[
+        "workflow",
+        "register",
+        "--overwrite",
         host.root.join(directory).to_str().unwrap(),
-        "--variables",
-        VARIABLES,
-        "--output",
-        "json",
-        "--session-store",
-        "sessions",
-    ])
+    ]);
+    if !registered.status.success() {
+        return registered;
+    }
+    let id = String::from_utf8_lossy(&registered.stdout)
+        .trim()
+        .to_owned();
+    host.noko(&["run", &id, "--variables", VARIABLES, "--output", "json"])
 }
 
 fn bundle_directory(engine: Engine) {
@@ -77,8 +171,6 @@ fn installed_package(engine: Engine) {
         "user",
         "--variables",
         VARIABLES,
-        "--session-store",
-        "sessions",
     ]);
     assert!(
         output.status.success(),
@@ -189,6 +281,7 @@ fn caller(host: &Host) {
     write(&path.join("nodes/work.json"), &host.greet("work"));
     write(&path.join("nodes/image.json"), &host.image_node("image"));
     scripts(&path);
+    host.env.register_workflow_path(&path);
 }
 
 fn call_and_rerun(engine: Engine) {
@@ -207,16 +300,7 @@ fn call_and_rerun(engine: Engine) {
     let session = report["sessionId"]
         .as_str()
         .unwrap_or_else(|| panic!("{report:#}"));
-    let rerun = host.noko(&[
-        "session",
-        "rerun",
-        session,
-        "first",
-        "--workflow-definition-dir",
-        host.root.to_str().unwrap(),
-        "--session-store",
-        "sessions",
-    ]);
+    let rerun = host.noko(&["session", "rerun", session, "first"]);
     assert!(
         rerun.status.success(),
         "{}\n{:#?}",
@@ -230,10 +314,9 @@ fn call_and_rerun(engine: Engine) {
 fn claimed_task(engine: Engine) {
     let host = Host::new(engine);
     caller(&host);
-    let store = host.root.join("store");
-    std::fs::create_dir(&store).unwrap();
-    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut database = noko_store_sqlite::schema::open(&store).unwrap();
+    host.env.register_workflow_path(&host.root.join("fixture"));
+    let store = host.env.database_path().parent().unwrap();
+    let mut database = noko_store_sqlite::schema::open_db_file(host.env.database_path()).unwrap();
     let transaction = database.connection_mut().transaction().unwrap();
     schema::initialize(
         &noko_store_sqlite::Tx::new(&transaction),
@@ -251,7 +334,7 @@ fn claimed_task(engine: Engine) {
         workflow: WorkflowReference {
             name: "fixture".into(),
             scope: None,
-            workflow_definition_dir: Some(host.root.join("fixture").to_str().unwrap().to_owned()),
+            workflow_definition_dir: None,
         },
     });
     transaction
@@ -266,7 +349,7 @@ fn claimed_task(engine: Engine) {
     transaction.commit().unwrap();
     drop(database);
     // Task runs take no variables, so the argument renders empty.
-    let output = host.noko(&["task", "run", "task-1", "--session-store", "store"]);
+    let output = host.noko(&["task", "run", "task-1"]);
     assert_eq!(
         output.status.code(),
         Some(0),

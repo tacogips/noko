@@ -88,4 +88,4 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## Progress Log
 
-- _Pending Wave 5 execution._
+- Partial implementation: `cli_inventory.rs` now expects 42 commands and uses `IsolatedNokoEnv`; `cli_validate_template_schema.rs` uses isolated configuration and `workflow validate --file`. `cli_template_run.rs` registers the bundle and runs its ID. The remaining integration test migrations and required full scoped verification are pending. The crate formatting check found formatting differences in concurrent sibling-owned test files; serial reconciliation is required. Selected-file rustfmt passed. The focused two-target nextest build was interrupted after the shared formatting blocker was established; no behavioral results were obtained.

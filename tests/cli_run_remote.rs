@@ -1,14 +1,13 @@
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 use std::process::{Command, Output};
 
 fn run(args: &[&str]) -> Output {
-    let root = tempfile::tempdir().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", root.path().canonicalize().unwrap())
-        .env("NOKO_STATE_DIR", root.path().join("state"))
-        .current_dir(root.path().canonicalize().unwrap())
-        .args(args)
-        .output()
-        .unwrap()
+    let env = IsolatedNokoEnv::new();
+    env.command().args(args).output().unwrap()
 }
 #[test]
 fn run_endpoint_requires_auth_token() {
@@ -407,11 +406,9 @@ async fn run_endpoint_cancels_in_flight_request_without_timeout() {
         .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
         .mount(&server)
         .await;
-    let root = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", root.path().canonicalize().unwrap())
-        .env("NOKO_STATE_DIR", root.path().join("state"))
-        .current_dir(root.path())
+    let env = IsolatedNokoEnv::new();
+    let mut child = env
+        .command()
         .args([
             "run",
             "workflow",
