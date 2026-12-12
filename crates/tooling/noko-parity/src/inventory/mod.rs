@@ -188,34 +188,20 @@ pub fn draft(ids: impl IntoIterator<Item = String>) -> Vec<InventoryRow> {
         .collect()
 }
 
-/// Reconstruct the independent required ID set from pinned sources and project manifests.
+/// Reconstruct the independent required ID set from the frozen inventory and project manifests.
 pub fn required_ids(
     root: &std::path::Path,
-    trees_path: &std::path::Path,
-    vemna_root: Option<&std::path::Path>,
-    path: &std::ffi::OsStr,
 ) -> Result<std::collections::BTreeSet<String>, ParityError> {
-    let mut trees: noko_audit::PinnedTrees = serde_json::from_slice(&std::fs::read(trees_path)?)?;
-    trees
-        .resolve_tree_roots(vemna_root)
+    let frozen = noko_audit::load_frozen_inventory(&root.join("testdata/audit"))
         .map_err(|e| ParityError::Invalid(e.to_string()))?;
-    if trees.noko.is_relative() {
-        trees.noko = root.join(&trees.noko);
-    }
-    let mut ids: std::collections::BTreeSet<String> = upstream::extract_from_trees(&trees, path)?
+    let mut ids: std::collections::BTreeSet<String> = upstream::frozen_in_scope(root, &frozen)?
         .into_iter()
         .collect();
     ids.extend(upstream::runtime_ids(&std::fs::read_to_string(
         root.join("design-docs/specs/design-verification-cutover.md"),
     )?)?);
     ids.extend(noko::extract(root)?);
-    let swift = std::fs::read_to_string(
-        trees
-            .riela
-            .path
-            .join("Sources/RielaAddons/RielaAddons.swift"),
-    )?;
-    let names = riela_addons::parse(&swift)?;
+    let names: std::collections::BTreeSet<_> = frozen.addons.into_iter().collect();
     let data =
         std::fs::read_to_string(root.join("crates/services/noko-plugin/src/catalog/data.rs"))?;
     riela_addons::reconcile_d20(&names, &data)?;

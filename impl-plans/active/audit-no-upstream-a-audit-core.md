@@ -85,6 +85,23 @@ Remove every upstream-tree read from `crates/tooling/noko-audit/src`. Add the fr
 
 (worker appends: timestamp, file, pre/post sha256, intent, command, exit status, log path)
 
+
+### Session: 2026-12-12 ANU-A implementation
+- Implemented the accepted shared contract; strict surface mapping, documentation parsing and surviving audit checks remain in place.
+- File SHA-256 preimage -> final and intent:
+  - `crates/tooling/noko-audit/src/cli.rs`: `5d5531f74404be4ed6fe0eb0f0929ab0a0a2257695652c40a26e721bc3b8dc97` -> `2c6db7207762e6f784b42c37d7034fb9a3deb8b1d6c0f2481270f7f21ce29562`; Retain Noko documentation parsers and tests; remove upstream-only parsers and tests.
+  - `crates/tooling/noko-audit/src/connections.rs`: `7fd07fb83b4adbe0d9cdea8015b647589ec2f762169fca16b85b3bb90a79c8a5` -> `deleted`; Delete upstream-only source or tree pins.
+  - `crates/tooling/noko-audit/src/frozen.rs`: `7193b2071acf65005da622e8323ab68fe7c4dd878952214eac4b88db6e2f2b0c` -> `613625f00afdbe18d7618f48aed6dffcb5fbe1b4b59e1cad859bbfcf65b09ff6`; Distinguish duplicate from unsorted inventory errors
+  - `crates/tooling/noko-audit/src/inventory.rs`: `b5d25230976a8392ac3b51cd9ce70346951b6c925a65a2eed1d20e51a8935231` -> `deleted`; Delete upstream-only source or tree pins.
+  - `crates/tooling/noko-audit/src/io.rs`: `4071b5ea6fc20b1771bcf55a1b002138a351a02d6ec174c962ee31ebbb87a143` -> `1f7a543edec428795937338cceff41a6423a225bd39be3e2e904c3e5d61087fe`; Replace pinned tree extraction with frozen and live inventories while preserving evidence and defect checks.
+  - `crates/tooling/noko-audit/src/lib.rs`: `f49eee4967a02de50252d4688129752243ffd4165c194244d664a88985095885` -> `b1c4cc0459c5d5998bd2849ea6bf58e45083eb3edfa3c4f3988c50641336cae3`; Expose frozen API and remove upstream parser modules.
+  - `crates/tooling/noko-audit/src/bin/noko-audit.rs`: `25e88075bd7eee2655b8cb9475a3b08d05b52097c775273c97110a923d1775d7` -> `6bf67006ae36d8b54851115cbfd469f0a6909528ed0efaa4967c21c2c24c10e6`; Remove obsolete flags and load the frozen inventory for audit commands.
+  - `crates/tooling/noko-audit/src/routes.rs`: `dc612a1e09cd765886e0a2a1a0715c384a4b7b856528766f6ad490b1f82fbb1b` -> `deleted`; Delete upstream-only source or tree pins.
+  - `testdata/audit/trees.json`: `2231ae9eb5e3aa70cc37f9e7cf6039184845e7a62ca5c8399dd4c87fe8c02565` -> `deleted`; Delete upstream-only source or tree pins.
+  - `crates/tooling/noko-audit/src/frozen.rs`: absent -> `613625f00afdbe18d7618f48aed6dffcb5fbe1b4b59e1cad859bbfcf65b09ff6`; add validated frozen inventory and tests.
+- Verification on shared moving tree: scoped nextest 20 passed; binary build, clippy and rustfmt passed; upstream-reference search had no matches (exit 1); all source files under 1,000 lines. Complete logs: `tmp/anu-audit-no-upstream/ANU-A/`.
+- ANU-B owns the frozen inventory data and integration fixtures. Formal review and final integration remain downstream.
+
 ## Amendment requests
 
 (none)

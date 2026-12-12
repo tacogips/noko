@@ -93,14 +93,20 @@ Replace `pinned_trees()` with a helper that loads the frozen inventory from `tes
 
 ## Done criteria
 
-- [ ] `testdata/audit/frozen-inventory.toml` is committed-ready, passes the loader, and the seed test passes (logs 1 and 2).
-- [ ] All 20 previously failing noko-audit integration tests are deleted only where the design says so (none here), renamed per design, or green.
-- [ ] Verification steps 3-7 pass.
-- [ ] Progress Log updated with hashes, the removed live-ID count, and the final `ids`/`addons` counts.
+- [x] `testdata/audit/frozen-inventory.toml` is committed-ready, passes the loader, and the seed test passes (logs 1 and 2).
+- [x] All 20 previously failing noko-audit integration tests are deleted only where the design says so (none here), renamed per design, or green.
+- [x] Verification steps 3-7 pass.
+- [x] Progress Log updated with hashes, the removed live-ID count, and the final `ids`/`addons` counts.
 
 ## Progress Log
 
-(worker appends entries)
+### Session: 2026-12-12 — ANU-B implementation
+
+- Baseline archive SHA-256 `dcd675b08fdfd1dec3b18fe04363bf3db2d6441ddb0a36ef194cc707cbb8a52f`. Candidate inventory: absent → `74ab38c8b4c63142fac19fcdc089588d24e38b6432dde40fc30061cc58e820c6`.
+- Removed exactly 308 live IDs from the draft; final counts: ids 1375, addons 153, surface_cli 292. All twelve workflow definition action IDs remain in surface_cli; seed extraction reported zero unmapped IDs.
+- Seed and probe each passed with six empty diffs; the transient probe was removed. Workflow action regression passed. Selected integration tests: 25 passed. Full audit crate: 74 passed, one ignored seed test. Clippy and owned-file rustfmt passed. Upstream reference scan had no matches (git grep exit 1). The expected ANU-D matrix change remains present.
+- Test file SHA-256 before → after: `audit_success.rs` `3afca63d530148f2c7d879ea2b74b4d7ae0a1e96e90aaaab3c0ef34416149f70` → `c90cb013319bc0fa6f575fcb54f2cc7a434008e0705f5dfdba20465839f0a7c1`; `support/mod.rs` `a750ee6abfe158894cf942e6f45b3a95bdc757397f7c571efd0dc93b9a953df6` → `d660b645c9f8fc2086280921a7d3c812f01dec0c84906108f1cd74cd0da66b15`; `ledger_negative.rs` `05160c6c9572ee3feaea26979eb0a71a85569023ff26d200bf543c124e8a6a28` → `40ec4dddf33aaa70a36b737758d42c89d1481e115dc9368a5fb653b24f0c04f0`; `ledger_io.rs` `6980e52a49bcb5d6f26ed673303e851f2235565dc8825a706a46c400a1d37fea` → `679420f33a5348d7201657293d50a4974581dca8c35ee1d7a82dce0c905f5ebe`.
+- Per-edit intentions, snapshots, and complete logs: `tmp/anu-audit-no-upstream/ANU-B/`. Formal review and downstream ANU-C integration follow in later workflow steps.
 
 ## Amendment requests
 

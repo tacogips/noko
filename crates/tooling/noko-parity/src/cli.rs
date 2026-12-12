@@ -153,23 +153,10 @@ fn source_revision() -> Result<(String, String)> {
         .collect();
     Ok((format!("{revision}-dirty+{suffix}"), revision))
 }
-fn observed(
-    base: &Baseline,
-    vemna_root: Option<&Path>,
-) -> BTreeMap<String, (String, String, String)> {
+fn observed(base: &Baseline) -> BTreeMap<String, (String, String, String)> {
     let rev = command_output("git", &["rev-parse", "HEAD"]).unwrap_or_default();
-    let audit_inventory = fs::read("testdata/audit/trees.json")
-        .ok()
-        .and_then(|b| serde_json::from_slice::<noko_audit::PinnedTrees>(&b).ok())
-        .and_then(|mut trees| {
-            trees.resolve_tree_roots(vemna_root).ok()?;
-            let head = command_output(
-                "git",
-                &["-C", trees.riela.path.to_str()?, "rev-parse", "HEAD"],
-            )
-            .ok()?;
-            (head == trees.riela.revision).then_some(head)
-        })
+    let audit_inventory = noko_audit::load_frozen_inventory(Path::new("testdata/audit"))
+        .map(|frozen| frozen.riela_revision)
         .unwrap_or_default();
     let mut map = BTreeMap::new();
     for p in [&base.noko, &base.riela]
@@ -205,8 +192,8 @@ fn observed(
     }
     map
 }
-fn verify_baseline(base: &Baseline, vemna_root: Option<&Path>) -> Result<()> {
-    let actual = observed(base, vemna_root);
+fn verify_baseline(base: &Baseline) -> Result<()> {
+    let actual = observed(base);
     let mut errors = Vec::new();
     for p in [&base.noko, &base.riela]
         .into_iter()
@@ -305,13 +292,8 @@ fn load_differences(base: &Path, overlays: &Path) -> Result<Vec<Difference>> {
     }
     Ok(result)
 }
-fn required(path: &std::ffi::OsStr, vemna_root: Option<&Path>) -> Result<BTreeSet<String>> {
-    Ok(inventory::required_ids(
-        Path::new("."),
-        Path::new("testdata/audit/trees.json"),
-        vemna_root,
-        path,
-    )?)
+fn required() -> Result<BTreeSet<String>> {
+    Ok(inventory::required_ids(Path::new("."))?)
 }
 fn files(root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     if !root.exists() {
@@ -682,47 +664,33 @@ fn validate_args(args: &[String], allowed: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-pub fn run(home: Option<OsString>, path: OsString, args: Vec<String>) -> Result<()> {
+pub fn run(home: Option<OsString>, _path: OsString, args: Vec<String>) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("baseline") if args.len() >= 2 => {
-            validate_args(&args[2..], &["--vemna-root"])?;
-            let root = option(&args[2..], "--vemna-root")?;
+            validate_args(&args[2..], &[])?;
             match args[1].as_str() {
-                "verify" => verify_baseline(&baseline()?, root.as_deref().map(Path::new)),
-                "update" if root.is_none() => update_baseline(),
-                _ => Err(invalid(
-                    "expected baseline verify [--vemna-root DIR]|update",
-                )),
+                "verify" => verify_baseline(&baseline()?),
+                "update" => update_baseline(),
+                _ => Err(invalid("expected baseline verify|update")),
             }
         }
         Some("inventory") if args.len() >= 2 && args[1] == "emit" => {
-            validate_args(&args[2..], &["--vemna-root"])?;
-            let root = option(&args[2..], "--vemna-root")?;
-            print!(
-                "{}",
-                inventory::emit(&inventory::draft(required(
-                    &path,
-                    root.as_deref().map(Path::new)
-                )?))?
-            );
+            validate_args(&args[2..], &[])?;
+            print!("{}", inventory::emit(&inventory::draft(required()?))?);
             Ok(())
         }
         Some("coverage") if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") => {
             println!(
-                "usage: noko-parity coverage [--run DIR] [--rows GLOB[,GLOB...]] [--area NAME[,NAME...]] [--vemna-root DIR]"
+                "usage: noko-parity coverage [--run DIR] [--rows GLOB[,GLOB...]] [--area NAME[,NAME...]]"
             );
             Ok(())
         }
         Some("coverage") => {
-            validate_args(&args[1..], &["--run", "--rows", "--area", "--vemna-root"])?;
+            validate_args(&args[1..], &["--run", "--rows", "--area"])?;
             coverage_cmd::run(
                 option(&args[1..], "--run")?.as_deref(),
                 option(&args[1..], "--rows")?.as_deref(),
                 option(&args[1..], "--area")?.as_deref(),
-                option(&args[1..], "--vemna-root")?
-                    .as_deref()
-                    .map(Path::new),
-                &path,
             )
         }
         Some("record") => {
@@ -766,7 +734,7 @@ pub fn run(home: Option<OsString>, path: OsString, args: Vec<String>) -> Result<
             Ok(())
         }
         _ => Err(invalid(
-            "usage: noko-parity baseline verify|update | inventory emit | coverage [--run DIR] [--rows GLOB[,GLOB...]] [--area NAME[,NAME...]] [--vemna-root DIR] | record --product riela [--case GLOB[,GLOB...]] | run [--case GLOB[,GLOB...]] [--platform PLATFORM] [--jobs N] | report DIR",
+            "usage: noko-parity baseline verify|update | inventory emit | coverage [--run DIR] [--rows GLOB[,GLOB...]] [--area NAME[,NAME...]] | record --product riela [--case GLOB[,GLOB...]] | run [--case GLOB[,GLOB...]] [--platform PLATFORM] [--jobs N] | report DIR",
         )),
     }
 }

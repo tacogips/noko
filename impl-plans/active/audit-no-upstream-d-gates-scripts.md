@@ -53,12 +53,26 @@ Callers outside the crates still pass `--trees`/`--vemna-root` or depend on `tre
 
 ## Done criteria
 
-- [ ] Tasks 1-5 are applied, and verification 1-6 passes with complete logs.
-- [ ] The Progress Log is updated with pre/post hashes.
+- [x] Tasks 1-5 are applied, and verification 1-6 passes with complete logs.
+- [x] The Progress Log is updated with pre/post hashes.
 
 ## Progress Log
 
-(worker appends entries)
+
+### Session: 2026-12-12 — implementation
+
+Tasks 1–5 implemented. Verification passed: shell syntax, 3 hygiene tests, zero removed-reference matches, exact gate string counts, TOML parsing with Homebrew Python, and unknown option exit 2. The system Python lacks tomllib; its failed attempt and the successful retry are logged. Verification logs are recorded under `tmp/anu-audit-no-upstream/ANU-D/`; integration review and commit are downstream.
+
+| File | Intent | Pre SHA-256 | Post SHA-256 |
+|---|---|---|---|
+| `mise-tasks/p10/cutover` | Use contract gate; remove upstream arguments | `649568772e2dda397b145fb086b093f4446c2c2adf8300ae2f40c7c3ea3cd9b0` | `17fc666267951f1dba3e6d48819ffa5764501f5d7b47b615e5190b03a2aed766` |
+| `testdata/audit/matrix.toml` | Match contract gate | `ea76cc3e0670e8cce727b7eb654d6307ee7d4fa7daa4def02bf14d8a03629bde` | `1104e831fa9196a5a40fb6c8abe6fa91adb74ad2d98c58de21658a6ae53430a2` |
+| `scripts/lima/provision.sh` | Remove upstream option and mount | `2a0fe7e95cd0b804dbb02d000844cd2909df3e1ae14b8435a07cc88fbbed27f0` | `277bab0241b3174cb9598fea8b77f540bbb8b70da2ebc88218c6e1e22dc88f45` |
+| `scripts/lima/README.md` | Document mounts and owner decision | `fc43f5daf934b809b2ad8064fb44292d2bcb2f6ebc962c66b7511138921ccfb2` | `0edd1b307ba804315a8bffa33f84c690395e4960c20994841a4721171a3d93e5` |
+| `scripts/p10/test-data-path-hygiene.py` | Remove obsolete allowed test value | `9d05135041e860b8fbc88274fefccbb213464586154436b7904671d2688e89bb` | `970f1d41a48f6dd5271669c448f8c1c7dab7bb53bc630a1fd5cb9abfdb6deee4` |
+
+Plan progress log pre-edit SHA-256: `db8d9db25e3fa531d6a1be6827bdc45a58d5c07e4066e387a09e27acae638b33`; post-edit hash is recorded in `tmp/anu-audit-no-upstream/ANU-D/edit-6-result.json` to avoid a self-referential hash.
+
 
 ## Amendment requests
 

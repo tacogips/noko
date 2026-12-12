@@ -17,20 +17,16 @@ fn area_selection_scopes_overlay_errors_and_counts_all_rows() {
         symlink(source.join(path), root.join(path)).unwrap();
     }
     symlink(source.join("testdata/audit"), root.join("testdata/audit")).unwrap();
-    let trees: serde_json::Value =
-        serde_json::from_slice(&fs::read(source.join("testdata/audit/trees.json")).unwrap())
-            .unwrap();
-    let vemna = source.join("../vemna").canonicalize().unwrap();
-    let riela = vemna.join("tmp/upstream/riela-53f3a229");
-    symlink(riela, home.path("riela")).unwrap();
-    let revision = trees["riela"]["revision"].as_str().unwrap();
+    let revision = noko_audit::load_frozen_inventory(&source.join("testdata/audit"))
+        .unwrap()
+        .riela_revision;
     let fake = source.join("crates/tooling/noko-parity/tests/fixtures/fake-product.sh");
     let hash = ring::digest::digest(&ring::digest::SHA256, &fs::read(&fake).unwrap());
     let digest: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     let binary = serde_json::to_string(&fake.to_string_lossy()).unwrap();
     let product = |name: &str, sha: &str| {
         format!(
-            "[{name}]\nname='{name}'\nversion='test'\nsource_rev='{revision}'\ninventory_rev='{revision}'\nbinary_path={binary}\nsha256='{sha}'\nplatform='test'\n"
+            "[{name}]\nname='{name}'\nversion='test'\nsource_rev=''\ninventory_rev='{revision}'\nbinary_path={binary}\nsha256='{sha}'\nplatform='test'\n"
         )
     };
     fs::write(
@@ -83,11 +79,13 @@ fn area_selection_scopes_overlay_errors_and_counts_all_rows() {
         Command::new(env!("CARGO_BIN_EXE_noko-parity"))
             .current_dir(&root)
             .args(args)
-            .arg("--vemna-root")
-            .arg(&vemna)
             .output()
             .unwrap()
     };
+    let removed_option = ["--vemna", "-root"].concat();
+    let rejected = run(&["coverage", &removed_option, "x"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("unexpected argument"));
     let good = run(&["coverage", "--area", "good"]);
     let stdout = String::from_utf8_lossy(&good.stdout);
     let stderr = String::from_utf8_lossy(&good.stderr);

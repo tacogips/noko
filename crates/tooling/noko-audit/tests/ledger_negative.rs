@@ -1,10 +1,10 @@
 mod support;
 
 use noko_audit::{
-    Disposition, DriftStatus, EvidenceInputs, GapSeverity, GapStatus, GateEvidence,
-    audit_with_evidence, extract_required_defect_ids,
+    Disposition, DriftStatus, GapSeverity, GapStatus, extract_required_defect_ids,
+    load_frozen_inventory,
 };
-use std::{fs, process::Command};
+use std::fs;
 use support::Fixture;
 
 fn remove_row(f: &Fixture, id: &str) {
@@ -124,7 +124,7 @@ fn missing_wave2_defect_still_required() {
     let f = Fixture::new();
     let id = "W2-D21-08";
     assert!(
-        extract_required_defect_ids(&f.trees, &f.path)
+        extract_required_defect_ids(&f.root)
             .expect("defect inventory")
             .iter()
             .any(|v| v == id)
@@ -218,67 +218,50 @@ fn missing_and_failed_gate_logs() {
     }
 }
 #[test]
-fn missing_source_tree_is_error() {
-    let mut f = Fixture::new();
-    f.trees.riela.path = f.dir.path().join("missing-tree");
-    let result = audit_with_evidence(
-        &f.trees,
-        &f.ledgers(),
-        &GateEvidence::default(),
-        &f.path,
-        &EvidenceInputs {
-            nextest_list: f.dir.path().join("list.json"),
-        },
-    );
-    let message = result
-        .expect_err("missing tree must be an error")
+fn missing_frozen_inventory_is_error() {
+    let f = Fixture::new();
+    let missing = f.dir.path().join("frozen-inventory.toml");
+    fs::remove_file(&missing).expect("remove frozen inventory");
+    let error = load_frozen_inventory(f.dir.path())
+        .expect_err("missing frozen inventory")
         .to_string();
-    let missing = f.dir.path().join("missing-tree");
-    assert!(
-        message.contains(&missing.display().to_string()),
-        "error must name the missing path {}: {message}",
-        missing.display()
-    );
+    assert!(error.contains(&missing.display().to_string()), "{error}");
 }
 #[test]
 fn malformed_inventory_is_error() {
-    let mut f = Fixture::new();
-    let clone = f.dir.path().join("riela");
-    let output = Command::new("git")
-        .args(["clone", "--quiet", "--shared", "--no-hardlinks"])
-        .arg(&f.trees.riela.path)
-        .arg(&clone)
-        .output()
-        .expect("clone");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(&clone)
-        .args(["update-index", "--skip-worktree", "Package.swift"])
-        .output()
-        .expect("skip worktree");
-    assert!(output.status.success());
-    fs::remove_file(clone.join("Package.swift")).expect("remove package");
-    f.trees.riela.path = clone;
-    let result = audit_with_evidence(
-        &f.trees,
-        &f.ledgers(),
-        &GateEvidence::default(),
-        &f.path,
-        &EvidenceInputs {
-            nextest_list: f.dir.path().join("list.json"),
-        },
-    );
-    assert!(
-        result
-            .expect_err("missing package")
-            .to_string()
-            .contains("Package.swift")
-    );
+    let f = Fixture::new();
+    let path = f.dir.path().join("frozen-inventory.toml");
+    let original = fs::read_to_string(&path).expect("frozen inventory");
+    let mut value: toml::Value = toml::from_str(&original).expect("valid TOML");
+    let ids = value["ids"].as_array().expect("ids").clone();
+    for (label, text) in [
+        ("syntax", "not toml = [".to_owned()),
+        ("duplicate", {
+            let mut v = value.clone();
+            v["ids"] = toml::Value::Array(vec![ids[0].clone(), ids[0].clone()]);
+            toml::to_string(&v).unwrap()
+        }),
+        ("unsorted", {
+            let mut v = value.clone();
+            v["ids"] = toml::Value::Array(vec![ids[1].clone(), ids[0].clone()]);
+            toml::to_string(&v).unwrap()
+        }),
+        ("decision", {
+            let mut v = value.clone();
+            v["decision"] = "OTHER".into();
+            toml::to_string(&v).unwrap()
+        }),
+        ("surface_cli", {
+            value.as_table_mut().unwrap().remove("surface_cli");
+            toml::to_string(&value).unwrap()
+        }),
+    ] {
+        fs::write(&path, text).expect("write malformed inventory");
+        assert!(
+            load_frozen_inventory(f.dir.path()).is_err(),
+            "{label} must fail"
+        );
+    }
 }
 #[test]
 fn nonexistent_ported_target() {

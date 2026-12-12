@@ -21,7 +21,7 @@ class HygieneTests(unittest.TestCase):
                 path = root / 'fixture.json'
                 path.write_text(value)
                 self.assertEqual(list(hygiene.violations(root)), [path])
-            for value in ('<VEMNA_ROOT>/tmp/x', 'target/tmp/x'):
+            for value in ('target/tmp/x',):
                 path.write_text(value)
                 self.assertEqual(list(hygiene.violations(root)), [])
             for value in ('"/tmp/x"', ' /private/tmp/x', 'file:///Users/example/project', r'\/Users\/example\/project', r'\/private\/var\/folders\/ab\/c', r'\/tmp\/noko-parity-123\/project', '[ /tmp/x', '[/tmp/x'):

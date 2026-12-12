@@ -126,8 +126,6 @@ pub(super) fn run(
     run: Option<&str>,
     row_filter: Option<&str>,
     area_filter: Option<&str>,
-    vemna_root: Option<&Path>,
-    path: &std::ffi::OsStr,
 ) -> Result<()> {
     let row_patterns = patterns(row_filter)?;
     let areas = patterns(area_filter)?;
@@ -277,7 +275,7 @@ pub(super) fn run(
         &mut errors,
     )?;
     let differences = all_differences;
-    let all_required = required(path, vemna_root)?;
+    let all_required = required()?;
     let required: BTreeSet<_> = if filtered {
         all_required
             .iter()
@@ -299,7 +297,7 @@ pub(super) fn run(
         all_required.clone()
     };
     let known = inventory::known_ids(Path::new("."))?;
-    let observed = observed(&base, vemna_root);
+    let observed = observed(&base);
     let matrix = run
         .map(|r| {
             fs::read(Path::new(r).join("matrix.json"))

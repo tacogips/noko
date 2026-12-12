@@ -96,7 +96,7 @@ pub fn extract(root: &Path) -> Result<BTreeSet<String>, ParityError> {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if entry.file_type()?.is_dir() && name.starts_with("noko-") {
+        if entry.file_type()?.is_dir() && name.starts_with("noko-") && name != "noko-app" {
             ids.insert(format!("tool:{name}"));
         }
     }

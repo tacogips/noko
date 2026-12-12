@@ -1,28 +1,14 @@
-//! Audit source extraction and Phase 8 filtering.
+//! Frozen audit inventory and Phase 8 filtering.
 use crate::ParityError;
-use std::{ffi::OsStr, path::Path};
+use std::path::Path;
 
 /// Keep concrete CLI, runtime and plugin targets, daemon HTTP routes, and host
-/// capabilities. Exclude Phase 8 desktop views and the webview asset handler.
-/// Vemna documents specify the Go port rather than Phase 11 runtime parity;
-/// their traceability is covered by Phase 10 C2.
-pub fn extract(
-    trees_path: &Path,
-    vemna_root: Option<&Path>,
-    path: &OsStr,
+/// capabilities from the independently derived audit inventory.
+pub(crate) fn frozen_in_scope(
+    root: &Path,
+    frozen: &noko_audit::FrozenInventory,
 ) -> Result<Vec<String>, ParityError> {
-    let mut trees: noko_audit::PinnedTrees = serde_json::from_slice(&std::fs::read(trees_path)?)?;
-    trees
-        .resolve_tree_roots(vemna_root)
-        .map_err(|e| ParityError::Invalid(e.to_string()))?;
-    extract_from_trees(&trees, path)
-}
-
-pub(crate) fn extract_from_trees(
-    trees: &noko_audit::PinnedTrees,
-    path: &OsStr,
-) -> Result<Vec<String>, ParityError> {
-    let ids = noko_audit::extract_required_ids(trees, path)
+    let ids = noko_audit::extract_required_ids(root, frozen)
         .map_err(|e| ParityError::Invalid(format!("audit extraction: {e}")))?;
     ids.into_iter().try_fold(Vec::new(), |mut kept, id| {
         if in_scope(&id)? {

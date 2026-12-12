@@ -56,12 +56,7 @@ if [[ $(tail -n 1 "$out/audit-build.log") != EXIT_STATUS=0 ]]; then
   printf '%s\n' 'Audit build failed; refusing to run a stale binary.' >&2
   exit 1
 fi
-audit_root_args=()
-# trees.json stores portable <VEMNA_ROOT> paths; default to the sibling checkout of the pinned vemna tree.
-vemna_root=${NOKO_AUDIT_VEMNA_ROOT:-}
-if [[ -z $vemna_root && -d $PWD/../vemna ]]; then vemna_root=$(cd "$PWD/../vemna" && pwd -P); fi
-if [[ -n $vemna_root ]]; then audit_root_args=(--vemna-root "$vemna_root"); fi
-run_gate audit-check 'env HOME="$task_home" NOKO_STATE_DIR="$task_home/state" "$bin" check --trees testdata/audit/trees.json --ledgers testdata/audit --search-path "$PATH" --nextest-list "$out/nextest-list.json" --matrix testdata/audit/matrix.toml --root "$out" --head "$rev" --decisions target/IMPL-07/p7-decisions.md' env HOME="$task_home" NOKO_STATE_DIR="$task_home/state" "$bin" check --trees testdata/audit/trees.json --ledgers testdata/audit --search-path "$PATH" --nextest-list "$out/nextest-list.json" --matrix testdata/audit/matrix.toml --root "$out" --head "$rev" --decisions target/IMPL-07/p7-decisions.md ${audit_root_args[@]+"${audit_root_args[@]}"}
+run_gate audit-check 'env HOME="$task_home" NOKO_STATE_DIR="$task_home/state" "$bin" check --ledgers testdata/audit --nextest-list "$out/nextest-list.json" --matrix testdata/audit/matrix.toml --root "$out" --head "$rev" --decisions target/IMPL-07/p7-decisions.md' env HOME="$task_home" NOKO_STATE_DIR="$task_home/state" "$bin" check --ledgers testdata/audit --nextest-list "$out/nextest-list.json" --matrix testdata/audit/matrix.toml --root "$out" --head "$rev" --decisions target/IMPL-07/p7-decisions.md
 run_gate live 'env HOME="$task_home" NOKO_STATE_DIR="$task_home/state" "$bin" live --ledger testdata/audit/live-evidence.toml --decisions target/IMPL-07/p7-decisions.md --root .' env HOME="$task_home" NOKO_STATE_DIR="$task_home/state" "$bin" live --ledger testdata/audit/live-evidence.toml --decisions target/IMPL-07/p7-decisions.md --root .
 run_gate matrix 'noko-audit matrix' env HOME="$task_home" NOKO_STATE_DIR="$task_home/state" "$bin" matrix --matrix testdata/audit/matrix.toml --root "$out" --head "$rev" --decisions target/IMPL-07/p7-decisions.md --signoff testdata/audit/signoff.toml
 exit "$failed"

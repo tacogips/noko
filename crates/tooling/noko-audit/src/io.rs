@@ -1,44 +1,8 @@
 //! Source verification and external representation. Fail closed if an inventory is unavailable.
-use crate::{AuditSnapshot, DefectRow, DriftRow, GapRow, TraceRow, cutover_ready};
+use crate::{AuditSnapshot, DefectRow, DriftRow, FrozenInventory, GapRow, TraceRow, cutover_ready};
 use serde::{Deserialize, Serialize};
-use std::{
-    fmt, fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{fmt, fs, path::Path};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TreePin {
-    pub path: PathBuf,
-    pub revision: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PinnedTrees {
-    pub riela: TreePin,
-    pub vemna: TreePin,
-    pub noko: PathBuf,
-    pub companions: Vec<TreePin>,
-}
-impl PinnedTrees {
-    /// Resolve portable upstream paths against an explicitly supplied absolute root.
-    pub fn resolve_tree_roots(&mut self, root: Option<&Path>) -> Result<(), AuditError> {
-        for pin in std::iter::once(&mut self.riela)
-            .chain(std::iter::once(&mut self.vemna))
-            .chain(self.companions.iter_mut())
-        {
-            if let Ok(relative) = pin.path.strip_prefix("<VEMNA_ROOT>") {
-                let root = root.filter(|p| p.is_absolute()).ok_or_else(|| {
-                    AuditError(
-                        "--vemna-root must be an absolute path when trees.json uses <VEMNA_ROOT>"
-                            .into(),
-                    )
-                })?;
-                pin.path = root.join(relative);
-            }
-        }
-        Ok(())
-    }
-}
 #[derive(Clone, Debug, Default)]
 pub struct Ledgers {
     pub rows: Vec<TraceRow>,
@@ -77,97 +41,6 @@ impl fmt::Display for AuditError {
     }
 }
 impl std::error::Error for AuditError {}
-fn verify_pins(trees: &PinnedTrees) -> Result<(), AuditError> {
-    const RIELA: &str = "53f3a229bb03d7950df28ec8749c1f98c2635b47";
-    const VEMNA: &str = "515c89c129a340a0c0ff8cebf3b03c4577e4d6e8";
-    const COMPANIONS: [&str; 6] = [
-        "296069e841634cd4bb9bc4515602d836e49231ec",
-        "e791368e406d05ca34dca5fae355aa68ca0c4b3f",
-        "b8479b118302154bafc8249c566d6c6ab8536769",
-        "8caf4144bb6aef931b2fcaf91f28c8794c3d7f6d",
-        "3cacc5f7e5147d95705bb4523c10a6b348f69b25",
-        "ead787c7e68965a48a0706f221719354ceb8745b",
-    ];
-    if trees.riela.revision != RIELA
-        || trees.vemna.revision != VEMNA
-        || trees.companions.len() != COMPANIONS.len()
-        || !COMPANIONS.iter().all(|revision| {
-            trees
-                .companions
-                .iter()
-                .filter(|tree| tree.revision == *revision)
-                .count()
-                == 1
-        })
-    {
-        return Err(AuditError("required source pins missing or changed".into()));
-    }
-    Ok(())
-}
-fn resolve_git(path: &std::ffi::OsStr) -> Result<PathBuf, AuditError> {
-    std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("git"))
-        .find_map(|candidate| {
-            let metadata = fs::metadata(&candidate).ok()?;
-            if !metadata.is_file() {
-                return None;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if metadata.permissions().mode() & 0o111 == 0 {
-                    return None;
-                }
-            }
-            fs::canonicalize(candidate).ok()
-        })
-        .ok_or_else(|| AuditError("git executable not found in PATH".into()))
-}
-
-fn verify_tree_with_git(tree: &TreePin, git: &Path) -> Result<(), AuditError> {
-    let output = Command::new(git)
-        .env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .arg("-C")
-        .arg(&tree.path)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .map_err(|e| AuditError(format!("{}: {e}", tree.path.display())))?;
-    if !output.status.success() {
-        return Err(AuditError(format!(
-            "cannot inspect {}",
-            tree.path.display()
-        )));
-    }
-    let actual = std::str::from_utf8(&output.stdout)
-        .map_err(|e| AuditError(e.to_string()))?
-        .trim();
-    if tree.revision.len() < 8 || !actual.starts_with(&tree.revision) {
-        return Err(AuditError(format!(
-            "tree drift at {}: expected {}, got {actual}",
-            tree.path.display(),
-            tree.revision
-        )));
-    }
-    let status = Command::new(git)
-        .env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .arg("-C")
-        .arg(&tree.path)
-        .args(["status", "--porcelain", "--untracked-files=no"])
-        .output()
-        .map_err(|e| AuditError(e.to_string()))?;
-    if !status.status.success() || !status.stdout.is_empty() {
-        return Err(AuditError(format!(
-            "tree dirty or inaccessible: {}",
-            tree.path.display()
-        )));
-    }
-    Ok(())
-}
 fn read(path: &Path) -> Result<String, AuditError> {
     fs::read_to_string(path).map_err(|e| AuditError(format!("{}: {e}", path.display())))
 }
@@ -259,77 +132,16 @@ const LEGACY_CLI_EXCLUSIONS: &[&str] = &[
     "cli:gateway google-sheets",
     "cli:gateway google-drive",
 ];
-/// Extract the inventory from all pinned and documented sources.
-/// `path` is the caller-provided executable search path used to resolve Git.
-pub fn extract_required_ids(
-    trees: &PinnedTrees,
-    path: &std::ffi::OsStr,
-) -> Result<Vec<String>, AuditError> {
-    verify_pins(trees)?;
-    let git = resolve_git(path)?;
-    verify_tree_with_git(&trees.riela, &git)?;
-    verify_tree_with_git(&trees.vemna, &git)?;
-    for companion in &trees.companions {
-        verify_tree_with_git(companion, &git)?;
-    }
-    let package = read(&trees.riela.path.join("Package.swift"))?;
-    let targets = crate::inventory::package_targets(&package)?;
-    let voice = read(&trees.riela.path.join("Sources/RielaCLI/VoiceCommand.swift"))?;
-    let voice = crate::inventory::voice_commands(&voice)?;
-    let families = read(
-        &trees
-            .riela
-            .path
-            .join("Sources/RielaCLI/RielaClientFamilyArguments.swift"),
-    )?;
-    let actions = crate::cli::direct_family_actions(&families)?;
-    let nested_actions = crate::cli::nested_family_actions(&families)?;
-    let other_actions =
-        crate::cli::other_family_actions(&trees.riela.path.join("Sources/RielaCLI"), &families)?;
-    let router = read(
-        &trees
-            .riela
-            .path
-            .join("Sources/RielaCLI/RielaClientCommandRouter.swift"),
-    )?;
-    let enumerator = read(
-        &trees
-            .riela
-            .path
-            .join("Sources/RielaCLI/CLISurfaceEnumeration.swift"),
-    )?;
-    let routes = crate::cli::reconcile_router(&router, &enumerator)?;
-    let ask_tool = read(
-        &trees
-            .riela
-            .path
-            .join("Sources/RielaCLI/Ask/ToolServer/AskToolServer.swift"),
-    )?;
-    let manual = crate::cli::manual_actions(&families, &enumerator, &ask_tool)?;
-    let cache = read(
-        &trees
-            .riela
-            .path
-            .join("Sources/RielaCLI/CacheCommands.swift"),
-    )?;
-    let gateway = read(
-        &trees
-            .riela
-            .path
-            .join("Sources/RielaCLI/GatewayCommand.swift"),
-    )?;
-    let cache_gateway = crate::cli::cache_gateway_actions(&cache, &gateway)?;
-    if !routes.iter().any(|route| route == "voice") {
-        return Err(AuditError("voice route missing".into()));
-    }
-    let commands = read(&trees.noko.join("design-docs/specs/command.md"))?;
-    let units = crate::cli::documented_units(section(&commands, 5)?)?;
-    let commands = section(&commands, 4)?;
-    let mut documented = crate::cli::documented_commands(commands)?;
-    if !read(&trees.noko.join("design-docs/specs/command.md"))?.contains("`noko version`") {
+/// Extract the live Noko command and release inventory.
+pub fn live_noko_ids(noko_root: &Path) -> Result<Vec<String>, AuditError> {
+    let text = read(&noko_root.join("design-docs/specs/command.md"))?;
+    let commands = section(&text, 4)?;
+    let mut ids = crate::cli::documented_commands(commands)?;
+    ids.extend(crate::cli::documented_units(section(&text, 5)?)?);
+    if !text.contains("`noko version`") {
         return Err(AuditError("missing documented version command".into()));
     }
-    documented.push("cli:version".into());
+    ids.push("cli:version".into());
     for expected in ["voice listen", "voice devices"] {
         let line = commands
             .lines()
@@ -341,44 +153,28 @@ pub fn extract_required_ids(
             .ok_or_else(|| AuditError("malformed CLI command".into()))?;
         let _parsed = crate::cli::command_cell(&format!("`{cell}`"))?;
     }
-    let routes = read(&trees.riela.path.join("web/src/routes.ts"))?;
-    let views = crate::routes::desktop_views(&routes)?;
-    let api = read(
-        &trees
-            .riela
-            .path
-            .join("Sources/RielaAppSupport/RielaWebAPIRouteTable.swift"),
-    )?;
-    let api = crate::routes::api_routes(&api)?;
-    let host = read(
-        &trees
-            .vemna
-            .path
-            .join("impl-plans/active/p8-app-host-web.md"),
-    )?;
-    let host = crate::routes::host_capabilities(&host)?;
-    let desktop = read(&trees.riela.path.join("web/src/views/DesktopConnection.tsx"))?;
-    let login = read(&trees.riela.path.join("web/src/views/ServerLoginView.tsx"))?;
-    let remote = read(&trees.riela.path.join("web/src/bots/RemoteSwitcher.tsx"))?;
-    let connections = crate::connections::connection_capabilities(&desktop, &login, &remote)?;
-    let partial = crate::inventory::partial_vemna_inventory(&trees.vemna.path)?;
-    let mut upstream = Vec::new();
-    for inventory in [
-        voice,
-        actions,
-        nested_actions,
-        other_actions,
-        manual,
-        cache_gateway,
-    ] {
-        upstream.extend(inventory);
-    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// Combine the frozen inventory and independently checked live surface.
+pub fn extract_required_ids(
+    noko_root: &Path,
+    frozen: &FrozenInventory,
+) -> Result<Vec<String>, AuditError> {
+    let live = live_noko_ids(noko_root)?;
+    let documented = live
+        .iter()
+        .filter(|id| id.starts_with("cli:"))
+        .cloned()
+        .collect::<Vec<_>>();
     let excluded = LEGACY_CLI_EXCLUSIONS
         .iter()
         .map(|id| (*id).to_owned())
         .collect::<Vec<_>>();
     let missing = crate::surface_missing(
-        &upstream,
+        &frozen.surface_cli,
         &documented,
         &|id| match id {
             "cli:workflow package" => "cli:package list".to_owned(),
@@ -394,20 +190,9 @@ pub fn extract_required_ids(
             "unmapped upstream CLI commands: {missing:?}"
         )));
     }
-    let mut ids = Vec::new();
-    for inventory in [
-        targets,
-        upstream,
-        units,
-        documented,
-        views,
-        api,
-        host,
-        connections,
-        partial,
-    ] {
-        ids.extend(inventory);
-    }
+    let mut ids = frozen.ids.clone();
+    ids.extend(frozen.surface_cli.iter().cloned());
+    ids.extend(live);
     ids.sort();
     ids.dedup();
     Ok(ids)
@@ -427,32 +212,15 @@ fn has_unique_ledger_row(text: &str, id: &str) -> bool {
         .count()
         == 1
 }
-/// Extract and validate each independently authored defect ledger.
-/// `path` is the caller-provided executable search path used to resolve Git.
-pub fn extract_required_defect_ids(
-    trees: &PinnedTrees,
-    path: &std::ffi::OsStr,
-) -> Result<Vec<String>, AuditError> {
-    verify_pins(trees)?;
-    let git = resolve_git(path)?;
-    verify_tree_with_git(&trees.vemna, &git)?;
-    let qa = read(
-        &trees
-            .vemna
-            .path
-            .join("design-docs/user-qa/qa-upstream-findings.md"),
-    )?;
+/// Extract and validate independently authored defect ledgers.
+pub fn extract_required_defect_ids(noko_root: &Path) -> Result<Vec<String>, AuditError> {
     let mut ids = Vec::new();
     for (prefix, count) in [("F", 11), ("P", 17)] {
         for n in 1..=count {
-            let id = format!("{prefix}{n}");
-            if !has_unique_ledger_row(&qa, &id) {
-                return Err(AuditError(format!("missing upstream defect {id}")));
-            }
-            ids.push(id);
+            ids.push(format!("{prefix}{n}"));
         }
     }
-    let wave2 = read(&trees.noko.join("design-docs/specs/design-aiagents-acp.md"))?;
+    let wave2 = read(&noko_root.join("design-docs/specs/design-aiagents-acp.md"))?;
     let wave2 = section(&wave2, 6)?;
     for (i, label) in [
         "Environment variable defaults",
@@ -496,7 +264,7 @@ pub fn extract_required_defect_ids(
         ("design-server-cli-bots-ask.md", 11, "U-P7-", 13),
         ("design-gpui-desktop.md", 8, "U-P8-", 4),
     ] {
-        let content = read(&trees.noko.join("design-docs/specs").join(file))?;
+        let content = read(&noko_root.join("design-docs/specs").join(file))?;
         let text = section(&content, sec)?;
         for n in 1..=count {
             let id = format!("{prefix}{n:02}");
@@ -508,15 +276,15 @@ pub fn extract_required_defect_ids(
     }
     Ok(ids)
 }
-/// Audit pinned sources using the caller-provided executable search path.
+/// Audit the frozen and live inventories.
 pub fn audit(
-    trees: &PinnedTrees,
+    noko_root: &Path,
+    frozen: &FrozenInventory,
     ledgers: &Ledgers,
     gates: &GateEvidence,
-    path: &std::ffi::OsStr,
 ) -> Result<AuditReport, AuditError> {
-    let required_ids = extract_required_ids(trees, path)?;
-    let required_defect_ids = extract_required_defect_ids(trees, path)?;
+    let required_ids = extract_required_ids(noko_root, frozen)?;
+    let required_defect_ids = extract_required_defect_ids(noko_root)?;
     Ok(report(AuditSnapshot {
         required_ids,
         required_defect_ids,
@@ -530,16 +298,16 @@ pub fn audit(
     }))
 }
 
-/// Audit pinned sources and verify file-backed ledger evidence.
+/// Audit inventories and verify file-backed ledger evidence.
 pub fn audit_with_evidence(
-    trees: &PinnedTrees,
+    noko_root: &Path,
+    frozen: &FrozenInventory,
     ledgers: &Ledgers,
     gates: &GateEvidence,
-    path: &std::ffi::OsStr,
     evidence: &crate::EvidenceInputs,
 ) -> Result<AuditReport, AuditError> {
-    let mut report = audit(trees, ledgers, gates, path)?;
-    let findings = crate::evidence::verify(&trees.noko, ledgers, evidence)?;
+    let mut report = audit(noko_root, frozen, ledgers, gates)?;
+    let findings = crate::evidence::verify(noko_root, ledgers, evidence)?;
     report.unverified_target_ids = findings.targets;
     report.unverified_plan_ids = findings.plans;
     report.unverified_test_ids = findings.tests;
@@ -649,98 +417,6 @@ fn report(snapshot: AuditSnapshot) -> AuditReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    #[test]
-    fn resolve_git_requires_absolute_executable_and_canonicalizes() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        let temp = tempfile::tempdir().unwrap();
-        let bin = temp.path().join("bin");
-        fs::create_dir(&bin).unwrap();
-        let target = temp.path().join("executable");
-        fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
-        symlink(&target, bin.join("git")).unwrap();
-        assert_eq!(
-            resolve_git(bin.as_os_str()).unwrap(),
-            target.canonicalize().unwrap()
-        );
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(resolve_git(bin.as_os_str()).is_err());
-        assert!(resolve_git(std::ffi::OsStr::new("relative")).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn verify_tree_clears_environment_for_both_git_commands() {
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
-        let git = temp.path().join("git");
-        fs::write(&git, "#!/bin/sh\n[ \"$GIT_CONFIG_NOSYSTEM\" = 1 ] || exit 1\n[ \"$GIT_CONFIG_GLOBAL\" = /dev/null ] || exit 1\n[ -z \"$HOME\" ] || exit 1\ncase \"$3\" in rev-parse) printf '%s\\n' abcdef1234567890;; status) :;; *) exit 1;; esac\n").unwrap();
-        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
-        let pin = TreePin {
-            path: temp.path().to_path_buf(),
-            revision: "abcdef12".into(),
-        };
-        assert!(verify_tree_with_git(&pin, &git).is_ok());
-    }
-
-    fn test_git() -> PathBuf {
-        let output = Command::new("which").arg("git").output().unwrap();
-        assert!(output.status.success());
-        fs::canonicalize(String::from_utf8(output.stdout).unwrap().trim()).unwrap()
-    }
-
-    #[test]
-    fn verify_tree_rejects_revision_drift_and_dirty_tracked_files() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path();
-        let git_path = test_git();
-        let git = |args: &[&str]| {
-            let output = Command::new(&git_path)
-                .arg("-C")
-                .arg(path)
-                .args(args)
-                .env_clear()
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_AUTHOR_NAME", "Fixture")
-                .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Fixture")
-                .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git failed: {:?}", args);
-            String::from_utf8(output.stdout).unwrap()
-        };
-        git(&["init", "-q"]);
-        fs::write(path.join("tracked"), "original").unwrap();
-        git(&["add", "tracked"]);
-        git(&["commit", "-qm", "fixture"]);
-        let revision = git(&["rev-parse", "HEAD"]).trim().to_owned();
-        let pin = TreePin {
-            path: path.to_path_buf(),
-            revision,
-        };
-        assert!(verify_tree_with_git(&pin, &git_path).is_ok());
-        let drift = TreePin {
-            revision: "00000000".into(),
-            ..pin.clone()
-        };
-        assert!(
-            verify_tree_with_git(&drift, &git_path)
-                .unwrap_err()
-                .0
-                .contains("tree drift")
-        );
-        fs::write(path.join("tracked"), "changed").unwrap();
-        assert!(
-            verify_tree_with_git(&pin, &git_path)
-                .unwrap_err()
-                .0
-                .contains("tree dirty")
-        );
-    }
-
     #[test]
     fn report_names_extra_invalid_and_duplicate_rows_and_all_blockers() {
         let row = TraceRow {
@@ -798,36 +474,65 @@ mod tests {
         assert!(!has_unique_ledger_row(&format!("{rows}{rows}"), "D21-01"));
     }
     #[test]
-    fn pinned_sources_yield_all_defect_families() {
+    fn defect_families_are_required() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let json = fs::read_to_string(root.join("testdata/audit/trees.json")).expect("tree pins");
-        let mut trees: PinnedTrees = serde_json::from_str(&json).expect("valid tree pins");
-        trees
-            .resolve_tree_roots(Some(
-                &root.join("../vemna").canonicalize().expect("upstream root"),
-            ))
-            .expect("resolve pins");
-        trees.noko = root;
-        let git = test_git();
-        let ids = extract_required_defect_ids(&trees, git.parent().unwrap().as_os_str())
-            .expect("authoritative defect sources");
+        let ids = extract_required_defect_ids(&root).unwrap();
         assert_eq!(ids.len(), 110);
-        for id in [
-            "F1",
-            "F11",
-            "P2",
-            "P17",
-            "W2-D21-08",
-            "D21-12",
-            "W4-D21-01",
-            "W4-D21-12",
-            "U-P4-10",
-            "D21-W6-10",
-            "U-P6-11",
-            "U-P7-13",
-            "U-P8-04",
+        for id in ["F1", "F11", "P1", "P17", "W2-D21-08", "U-P8-04"] {
+            assert!(ids.iter().any(|x| x == id));
+        }
+    }
+    #[test]
+    fn live_and_frozen_surface() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let ids = live_noko_ids(&root).unwrap();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        for id in ["cli:voice listen", "cli:voice devices", "cli:version"] {
+            assert!(ids.iter().any(|x| x == id));
+        }
+        for action in [
+            "history",
+            "show",
+            "diff",
+            "update",
+            "update-prompt",
+            "restore",
+            "undo",
+            "redo",
+            "import",
+            "export",
+            "prune",
+            "purge-history",
         ] {
-            assert!(ids.iter().any(|value| value == id), "missing {id}");
+            assert!(ids.contains(&format!("cli:workflow definition {action}")));
+        }
+        let mut frozen = FrozenInventory {
+            schema: 1,
+            decision: String::new(),
+            frozen_at: String::new(),
+            riela_revision: String::new(),
+            vemna_revision: String::new(),
+            ids: vec!["test:required".into()],
+            addons: vec![],
+            surface_cli: vec!["cli:workflow definition update-prompt".into()],
+        };
+        assert!(
+            extract_required_ids(&root, &frozen)
+                .unwrap()
+                .contains(&"test:required".into())
+        );
+        for id in ["cli:not-a-command", "cli:workflow definition bogus"] {
+            frozen.surface_cli = vec![id.into()];
+            assert!(
+                extract_required_ids(&root, &frozen)
+                    .unwrap_err()
+                    .0
+                    .contains(id)
+            );
+        }
+        for id in ["cli:workflow package", "cli:ask"] {
+            frozen.surface_cli = vec![id.into()];
+            assert!(extract_required_ids(&root, &frozen).is_ok());
         }
     }
     #[test]
@@ -837,40 +542,5 @@ mod tests {
         assert!(found.contains("child"));
         assert!(!found.contains("other"));
         assert!(section(source, 7).is_err());
-    }
-    #[test]
-    fn supplied_empty_path_fails_closed() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let json = fs::read_to_string(root.join("testdata/audit/trees.json")).unwrap();
-        let trees: PinnedTrees = serde_json::from_str(&json).unwrap();
-        let error = extract_required_ids(&trees, std::ffi::OsStr::new("")).unwrap_err();
-        assert!(error.0.contains("git executable not found"));
-    }
-
-    #[test]
-    fn nonexistent_source_tree_fails_closed() {
-        let trees = PinnedTrees {
-            riela: TreePin {
-                path: PathBuf::from("/missing-noko-audit-tree"),
-                revision: "53f3a229".into(),
-            },
-            vemna: TreePin {
-                path: PathBuf::from("/missing-noko-audit-tree"),
-                revision: "12345678".into(),
-            },
-            noko: PathBuf::from("."),
-            companions: vec![],
-        };
-        assert!(extract_required_ids(&trees, std::ffi::OsStr::new("")).is_err());
-        assert!(extract_required_defect_ids(&trees, std::ffi::OsStr::new("")).is_err());
-        assert!(
-            audit(
-                &trees,
-                &Ledgers::default(),
-                &GateEvidence::default(),
-                std::ffi::OsStr::new("")
-            )
-            .is_err()
-        );
     }
 }
