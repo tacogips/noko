@@ -561,7 +561,12 @@ pub fn reconstruct(tx: &Tx<'_>, version: VersionId) -> Result<Value, StoreError>
 pub fn commit(tx: &Tx<'_>, name: &str, value: &Value) -> Result<VersionId, StoreError> {
     atomic(tx, || commit_inner(tx, name, value))
 }
+pub use crate::workflows::history_bridge::{
+    commit_with_catalog, redo_with_catalog, restore_with_catalog, undo_with_catalog,
+};
+
 fn commit_inner(tx: &Tx<'_>, name: &str, value: &Value) -> Result<VersionId, StoreError> {
+    crate::workflows::history_bridge::enforce_catalog_write_guard(tx, name)?;
     associate_existing(tx, name)?;
     let old = head(tx, name)?;
     let parent_digest = old
@@ -588,6 +593,7 @@ pub fn undo(tx: &Tx<'_>, name: &str) -> Result<Option<VersionId>, StoreError> {
     atomic(tx, || undo_inner(tx, name))
 }
 fn undo_inner(tx: &Tx<'_>, name: &str) -> Result<Option<VersionId>, StoreError> {
+    crate::workflows::history_bridge::enforce_catalog_write_guard(tx, name)?;
     let Some(id) = head(tx, name)? else {
         return Ok(None);
     };
@@ -619,6 +625,7 @@ pub fn redo(tx: &Tx<'_>, name: &str) -> Result<Option<VersionId>, StoreError> {
     atomic(tx, || redo_inner(tx, name))
 }
 fn redo_inner(tx: &Tx<'_>, name: &str) -> Result<Option<VersionId>, StoreError> {
+    crate::workflows::history_bridge::enforce_catalog_write_guard(tx, name)?;
     let row: Option<(i64,i64)> = tx.connection().query_row("SELECT position,version_id FROM definition_redo WHERE name=?1 ORDER BY position DESC LIMIT 1", [name], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)?;
     let Some((position, id)) = row else {
         return Ok(None);

@@ -87,8 +87,8 @@ pub fn open_existing_gen15_db_file(
         .as_ref()
         .ok_or(StoreError::ConcurrentProbeMutation)?;
     let root_stat = fs::fstat(&pinned.dir).map_err(backend)?;
-    let stat = fs::statat(&pinned.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(backend)?;
+    let stat =
+        fs::statat(&pinned.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).map_err(backend)?;
     if (entry.device, entry.inode) != expected_dev_ino
         || (stat.st_dev as u64, stat.st_ino as u64) != expected_dev_ino
         || stat.st_uid != rustix::process::geteuid().as_raw()
@@ -114,10 +114,15 @@ pub fn open_existing_gen15_db_file(
         require_fts5: false,
         ..SqliteOptions::default()
     };
-    let db = Database::open(path, OpenMode::ReadWriteExisting, &options, CancellationToken::new())
-        .map_err(backend)?;
-    let after = fs::statat(&pinned.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(backend)?;
+    let db = Database::open(
+        path,
+        OpenMode::ReadWriteExisting,
+        &options,
+        CancellationToken::new(),
+    )
+    .map_err(backend)?;
+    let after =
+        fs::statat(&pinned.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).map_err(backend)?;
     if (after.st_dev as u64, after.st_ino as u64) != expected_dev_ino
         || db.user_version().map_err(backend)? != 15
     {
@@ -493,16 +498,24 @@ fn open_file_with_authority(
     tx.execute_batch(crate::routine::SCHEMA).map_err(backend)?;
     tx.execute_batch(crate::backend_events::SCHEMA)
         .map_err(backend)?;
-    tx.execute_batch(crate::workflows::SCHEMA).map_err(backend)?;
+    tx.execute_batch(crate::workflows::SCHEMA)
+        .map_err(backend)?;
     let mut uuid = [0_u8; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut uuid)
         .map_err(|_| backend("cannot generate catalog authority"))?;
     uuid[6] = (uuid[6] & 0x0f) | 0x40;
     uuid[8] = (uuid[8] & 0x3f) | 0x80;
-    let hex = uuid.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let hex = uuid
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     let authority = format!(
         "{}-{}-{}-{}-{}",
-        &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
     );
     tx.execute(
         "INSERT OR IGNORE INTO catalog_authority(id,authority_id,created_at) VALUES(1,?1,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",

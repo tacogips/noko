@@ -147,6 +147,8 @@ fn authenticate(tx: &Tx<'_>, intent: &DefinitionApplyIntent) -> Result<(), Store
     {
         return Err(conflict());
     }
+    crate::workflows::history_bridge::enforce_catalog_write_guard(tx, &intent.origin_id)
+        .map_err(|_| conflict())?;
     Ok(())
 }
 impl SqliteStore {
