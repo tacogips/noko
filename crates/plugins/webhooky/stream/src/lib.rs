@@ -11,7 +11,10 @@ use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -24,6 +27,19 @@ const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 type Socket = Box<dyn Io + Send + Unpin>;
 trait Io: AsyncRead + AsyncWrite {}
 impl<T: AsyncRead + AsyncWrite> Io for T {}
+/// Returns the shared default TLS configuration, built once from the bundled web PKI roots.
+fn default_tls_config() -> Arc<rustls::ClientConfig> {
+    static DEFAULT: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    Arc::clone(DEFAULT.get_or_init(|| {
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    }))
+}
 fn transport(_: impl std::fmt::Display) -> WebhookyError {
     WebhookyError::Transport("websocket transport failure".into())
 }
@@ -187,15 +203,7 @@ where
         .map_err(transport)?
         .map_err(transport)?;
     let mut socket: Socket = if secure {
-        let tls = tls.unwrap_or_else(|| {
-            let roots =
-                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            Arc::new(
-                rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
-            )
-        });
+        let tls = tls.unwrap_or_else(default_tls_config);
         let name = rustls_pki_types::ServerName::try_from(host.clone()).map_err(transport)?;
         Box::new(
             tokio::time::timeout(

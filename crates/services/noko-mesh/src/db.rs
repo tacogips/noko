@@ -137,7 +137,6 @@ const MIGRATIONS: &[Migration] = &[
 
 #[cfg(test)]
 mod tests {
-    use ring::digest::{SHA256, digest};
 
     #[test]
     fn released_migration_sql_is_pinned() {
@@ -181,11 +180,7 @@ mod tests {
         {
             assert_eq!(migration.from_version, index as u32);
             assert_eq!(migration.to_version, index as u32 + 1);
-            let actual: String = digest(&SHA256, sql.as_bytes())
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let actual = crate::util::sha256_hex(sql.as_bytes());
             assert_eq!(actual, *expected);
         }
     }

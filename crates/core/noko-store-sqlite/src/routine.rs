@@ -6,6 +6,7 @@ use noko_routine::{
 use noko_session::store::StoreError;
 use rusqlite::{OptionalExtension, params};
 
+use crate::error::backend;
 use crate::{SqliteStore, tx::Tx};
 
 pub(crate) const SCHEMA: &str = r"
@@ -16,10 +17,6 @@ CREATE TABLE IF NOT EXISTS routines (
 CREATE INDEX IF NOT EXISTS routines_status_id ON routines (json_extract(record, '$.status'), id);
 CREATE INDEX IF NOT EXISTS routines_workflow_id ON routines (json_extract(record, '$.workflow'), id);
 ";
-
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 
 fn validate(record: &RoutineRecord) -> Result<(), StoreError> {
     if record.id.trim().is_empty() {

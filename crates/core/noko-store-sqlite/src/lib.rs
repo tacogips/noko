@@ -7,6 +7,7 @@ pub mod backend_events;
 pub mod compact;
 pub mod definition_apply;
 pub mod definition_history;
+mod error;
 mod execution_route;
 pub mod fanout;
 pub mod inbound_receipts;

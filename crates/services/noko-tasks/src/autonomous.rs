@@ -5,6 +5,7 @@ use crate::{
 };
 use noko_sqlitex::TransactionBehavior;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 pub(crate) fn invalid(message: &str) -> TaskError {
@@ -109,7 +110,31 @@ fn candidates(c: &Connection, topic: &TopicId) -> Result<Vec<Candidate>, TaskErr
     })
     .collect()
 }
-fn eligible(c: &Connection, candidate: &Candidate) -> Result<bool, TaskError> {
+/// Conflict zones of in-flight tasks per repo. Each entry is the stored zones of one
+/// active task: parsed when valid, otherwise the raw text so the original parse error
+/// is reproduced only when the entry is reached.
+type ActiveZones = HashMap<String, Vec<Result<Vec<String>, String>>>;
+
+fn load_active_zones(
+    c: &Connection,
+    repo: &str,
+) -> Result<Vec<Result<Vec<String>, String>>, TaskError> {
+    let mut stmt=c.prepare("SELECT a.zones FROM autonomous_tasks a JOIN work_items w ON w.id=a.item_id WHERE a.repo_id=?1 AND w.status IN ('\"InProgress\"','\"PendingReview\"','\"ApprovedForMerge\"','\"VerifyingIntegration\"')")?;
+    let rows = stmt.query_map([repo], |r| r.get::<_, String>(0))?;
+    let mut zones = Vec::new();
+    for row in rows {
+        let raw = row?;
+        zones.push(serde_json::from_str::<Vec<String>>(&raw).map_err(|_| raw));
+    }
+    Ok(zones)
+}
+/// `active` caches the in-flight zones per repo for one transaction. A claim returns
+/// immediately after changing the active set, so the cache never outlives a change.
+fn eligible(
+    c: &Connection,
+    candidate: &Candidate,
+    active: &mut ActiveZones,
+) -> Result<bool, TaskError> {
     for dep in &candidate.deps {
         if tree::fetch(c, dep)
             .map(|i| i.status != KanbanStatus::Done)
@@ -118,12 +143,17 @@ fn eligible(c: &Connection, candidate: &Candidate) -> Result<bool, TaskError> {
             return Ok(false);
         }
     }
-    let mut stmt=c.prepare("SELECT a.zones FROM autonomous_tasks a JOIN work_items w ON w.id=a.item_id WHERE a.repo_id=?1 AND w.status IN ('\"InProgress\"','\"PendingReview\"','\"ApprovedForMerge\"','\"VerifyingIntegration\"')")?;
-    let rows = stmt.query_map([&candidate.repo], |r| r.get::<_, String>(0))?;
-    for row in rows {
-        let zones: Vec<String> = serde_json::from_str(&row?)?;
-        if overlap(&candidate.zones, &zones) {
-            return Ok(false);
+    if !active.contains_key(&candidate.repo) {
+        let zones = load_active_zones(c, &candidate.repo)?;
+        active.insert(candidate.repo.clone(), zones);
+    }
+    for entry in &active[&candidate.repo] {
+        match entry {
+            Ok(zones) if overlap(&candidate.zones, zones) => return Ok(false),
+            Ok(_) => {}
+            Err(raw) => {
+                serde_json::from_str::<Vec<String>>(raw)?;
+            }
         }
     }
     Ok(true)
@@ -156,8 +186,9 @@ pub(crate) fn discovery_task_snapshot(
         let integration_red: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM integration_state WHERE topic=?1 AND red=1)", [topic.as_str()], |row| row.get(0))?;
         let mut claimable = 0_u32;
         if !integration_red {
+            let mut active_zones = ActiveZones::new();
             for candidate in candidates(c, topic)? {
-                if eligible(c, &candidate)? {
+                if eligible(c, &candidate, &mut active_zones)? {
                     claimable = claimable.checked_add(1).ok_or_else(|| invalid("too many claimable tasks"))?;
                 }
             }
@@ -181,9 +212,10 @@ pub(crate) fn claim(
         let active:u32=c.query_row("SELECT COUNT(*) FROM autonomous_tasks a JOIN work_items w ON w.id=a.item_id WHERE a.topic=?1 AND w.status='\"InProgress\"'", [req.topic.as_str()], |r|r.get(0))?;
         if active>=req.current_slots { return Ok(None); }
         let options=candidates(c,&req.topic)?;
+        let mut active_zones=ActiveZones::new();
         for (fallback,categories) in [(false,&req.primary_categories),(true,&req.fallback_categories)] {
             for candidate in &options {
-                if !categories.contains(&candidate.category) || !eligible(c,candidate)? { continue; }
+                if !categories.contains(&candidate.category) || !eligible(c,candidate,&mut active_zones)? { continue; }
                 c.execute("UPDATE autonomous_tasks SET epoch=epoch+1,attempts=attempts+1,drone=?1,leased_until=?2,dispatch_state='claimed' WHERE item_id=?3",params![req.drone_id,req.leased_until_ms,candidate.id.0.to_string()])?;
                 status(c,&candidate.id,KanbanStatus::InProgress,&now)?;
                 let epoch:i64=c.query_row("SELECT epoch FROM autonomous_tasks WHERE item_id=?1",[candidate.id.0.to_string()],|r|r.get(0))?;

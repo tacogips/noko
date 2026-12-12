@@ -391,9 +391,10 @@ fn settle_inner(
         if changed != 1 {
             return Err(Error::InvocationConflict);
         }
-        session::save_claimed_authorized(
+        session::save_claimed_authorized_with_stored(
             tx,
             next,
+            Some(expected),
             next.status == noko_session::SessionStatus::Cancelled,
             None,
         )?;

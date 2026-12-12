@@ -1,4 +1,5 @@
 //! Nested invocation journal operations within caller-owned transactions.
+use crate::error::backend;
 use crate::tx::Tx;
 use noko_memory::digest::sha256_hex;
 use noko_session::{
@@ -51,10 +52,6 @@ CREATE TABLE IF NOT EXISTS workflow_nested_invocation_refs (
 );
 CREATE INDEX IF NOT EXISTS workflow_nested_invocation_refs_by_payload ON workflow_nested_invocation_refs(root_session_id, payload_sha256);
 ";
-
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 
 /// Return a persisted reservation if present.
 pub fn load(tx: &Tx<'_>, key: &InvocationKey) -> Result<Option<NestedInvocation>, StoreError> {

@@ -3,7 +3,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use noko_store_sqlite::Tx;
 
 use super::lease::credential_digest;
-use crate::error::WorkStoreError;
+use crate::error::{WorkStoreError, backend};
 
 /// Authorize a reserved attempt and replace its launch token with a report credential.
 /// The caller owns the outer transaction. A savepoint prevents partial changes when
@@ -123,8 +123,4 @@ fn reject_pending(tx: &Tx<'_>, session_id: &str) -> Result<(), WorkStoreError> {
     } else {
         Ok(())
     }
-}
-
-fn backend(error: impl std::fmt::Display) -> WorkStoreError {
-    WorkStoreError::Backend(error.to_string())
 }

@@ -1,4 +1,5 @@
 //! Bounds for user-facing web queries.
+use crate::error::backend;
 use noko_session::store::StoreError;
 
 /// Validate a bounded summary page size.
@@ -38,9 +39,6 @@ END;
 INSERT OR IGNORE INTO workflow_startup_identities SELECT session_id,root_session_id,parent_session_id FROM workflow_runtime_snapshots;
 ";
 
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 /// Session identity fields required on startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupIdentity {

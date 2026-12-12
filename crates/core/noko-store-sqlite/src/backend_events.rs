@@ -1,5 +1,6 @@
 //! Bounded, attempt-scoped backend event receipts.
 use crate::Tx;
+use crate::error::backend;
 use noko_session::{ExecutionId, SessionId, StoreError};
 use rusqlite::params;
 
@@ -13,10 +14,6 @@ CREATE TRIGGER IF NOT EXISTS workflow_backend_event_receipt_delete
  DELETE FROM workflow_backend_event_receipts WHERE session_id=OLD.session_id;
 END;
 ";
-
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 
 /// Append one receipt and retain the most recent `keep` receipts for the attempt.
 pub fn append_backend_event_in(

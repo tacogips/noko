@@ -15,6 +15,8 @@ pub mod artifact_staging;
 mod artifact_wait;
 #[path = "node_sub_events.rs"]
 mod sub_events;
+mod telemetry_sink;
+use telemetry_sink::TelemetrySink;
 
 use tokio::{
     net::TcpListener,
@@ -170,13 +172,7 @@ impl MainDelegateAdapter {
     }
 }
 
-fn now_ms() -> i64 {
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    i64::try_from(millis).unwrap_or(i64::MAX)
-}
+use crate::util::now_ms;
 
 impl MainNodeLifecycle for MainDelegateAdapter {
     fn startup(&self) {
@@ -473,33 +469,8 @@ impl InboundHandler for SubRouter {
 }
 struct MainRouter {
     inner: Arc<dyn InboundHandler>,
-    app_root: PathBuf,
+    sink: TelemetrySink,
     telemetry: Arc<RwLock<BTreeMap<String, serde_json::Value>>>,
-}
-
-fn cache_telemetry(
-    root: &std::path::Path,
-    env: &str,
-    epoch: u64,
-    value: &serde_json::Value,
-) -> io::Result<()> {
-    let snapshot: crate::rpc::NodeTelemetry =
-        serde_json::from_value(value.clone()).map_err(io::Error::other)?;
-    if snapshot.node_id != env || snapshot.epoch != epoch || snapshot.role != NodeRole::Sub {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "telemetry identity mismatch",
-        ));
-    }
-    let db = crate::db::open(&root.join("mesh/mesh.sqlite"), &noko_clock::SystemClock)
-        .map_err(io::Error::other)?;
-    let cache = crate::telemetry::TelemetryCache::new(db).map_err(io::Error::other)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64;
-    cache.put(env, &snapshot, now).map_err(io::Error::other)
 }
 
 impl InboundHandler for MainRouter {
@@ -512,13 +483,13 @@ impl InboundHandler for MainRouter {
                     ..
                 } = &ctx.session
             {
-                cache_telemetry(&self.app_root, peer_env, *peer_epoch, &ctx.params).map_err(
-                    |_| RpcError {
+                self.sink
+                    .record(peer_env, *peer_epoch, &ctx.params)
+                    .map_err(|_| RpcError {
                         code: ErrorCode::InvalidParams.as_i64(),
                         message: "invalid telemetry".into(),
                         data: None,
-                    },
-                )?;
+                    })?;
                 self.telemetry
                     .write()
                     .await
@@ -804,7 +775,7 @@ impl NodeBot {
                                                     if let (Some((target, id)), Some((outbox, _)), Some(transport), Some(progress)) = (target, &sub_outbox, &transport, &sub_progress) {
                                                         let mut outbox = outbox.lock().await;
                                                         if !progress.is_current(&target, id).await { continue; }
-                                                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(i64::MAX as u128) as i64;
+                                                        let now = now_ms();
                                                         let _ = crate::delegate_sub::flush_sub_outbox(&mut outbox, transport.as_ref(), &target, now, 64).await;
                                                     }
                                                 }
@@ -831,16 +802,17 @@ impl NodeBot {
                 });
             }
             NodeRole::Main => {
+                let sink = TelemetrySink::new(&self.config.app_root);
                 for peer in self.config.peers.clone() {
                     let resolver = self.resolver.clone();
                     let store = self.store.clone();
                     let sessions = self.sessions.clone();
                     let telemetry = self.telemetry.clone();
-                    let app_root = self.config.app_root.clone();
+                    let sink = sink.clone();
                     let lifecycle = self.main_lifecycle.clone();
                     let handler = Arc::new(Router(Arc::new(MainRouter {
                         inner: self.handler.clone(),
-                        app_root: self.config.app_root.clone(),
+                        sink: sink.clone(),
                         telemetry: telemetry.clone(),
                     })));
                     let mut receiver = receiver.clone();
@@ -870,9 +842,8 @@ impl NodeBot {
                                 if let Some(lifecycle) = &lifecycle { lifecycle.connected(&peer.env_id, connection.clone(), None); }
                                 let mut peer_telemetry = None;
                                 if let Ok(snapshot) = connection.request(WireMethod::NodeTelemetry, serde_json::json!({"epoch":hello.epoch})).await {
-                                    if let Some(peer_epoch) = reply.get("epoch").and_then(serde_json::Value::as_u64)
-                                        && cache_telemetry(&app_root, &peer.env_id, peer_epoch, &snapshot).is_ok() {
-                                            peer_telemetry = serde_json::from_value(snapshot.clone()).ok();
+                                    if let Some(peer_epoch) = reply.get("epoch").and_then(serde_json::Value::as_u64) {
+                                        peer_telemetry = sink.record(&peer.env_id, peer_epoch, &snapshot).ok();
                                     }
                                     telemetry.write().await.insert(peer.env_id.clone(), snapshot);
                                 }
@@ -889,8 +860,7 @@ impl NodeBot {
                                             if telemetry_pending
                                                 && let Ok(Ok(snapshot)) = tokio::time::timeout(Duration::from_secs(5), connection.request(WireMethod::NodeTelemetry, serde_json::json!({"epoch":hello.epoch}))).await
                                                 && let Some(peer_epoch) = reply.get("epoch").and_then(serde_json::Value::as_u64)
-                                                && cache_telemetry(&app_root, &peer.env_id, peer_epoch, &snapshot).is_ok()
-                                                && let Ok(parsed) = serde_json::from_value(snapshot.clone())
+                                                && let Ok(parsed) = sink.record(&peer.env_id, peer_epoch, &snapshot)
                                             {
                                                 telemetry.write().await.insert(peer.env_id.clone(), snapshot);
                                                 if let Some(lifecycle) = &lifecycle { lifecycle.connected(&peer.env_id, connection.clone(), Some(parsed)); }

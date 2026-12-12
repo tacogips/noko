@@ -19,4 +19,5 @@ pub mod sync;
 pub mod telemetry;
 pub mod transport;
 
+mod util;
 mod workspace_transport;

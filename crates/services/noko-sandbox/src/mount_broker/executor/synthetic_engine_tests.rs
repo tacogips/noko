@@ -98,7 +98,8 @@ fn attach_exact_input_eof_and_bad_handshakes() {
     drop(stream);
     assert!(engine.attach_stdin(&id).is_err());
     assert!(engine.attach_stdin(&id).is_err());
-    let mut output = super::super::output::OutputStream::new(2, 2, 3);
+    let mut output =
+        super::super::output::OutputStream::new(2, 2, 3, super::super::output::READ_CHUNK_BYTES);
     output.attach(engine.attach(&id, false).unwrap());
     assert_eq!(
         output.poll().unwrap(),

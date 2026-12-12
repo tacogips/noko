@@ -1,4 +1,5 @@
 //! Pinned, non-mutating inspection of the database and its three sidecars.
+use crate::error::backend;
 use noko_session::store::StoreError;
 use ring::digest::{Context, SHA256};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
@@ -27,10 +28,6 @@ pub(crate) struct EntryFingerprint {
 pub(crate) struct PinnedInspection {
     pub(crate) dir: OwnedFd,
     pub(crate) entries: [Option<EntryFingerprint>; 4],
-}
-
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
 }
 
 impl PinnedInspection {

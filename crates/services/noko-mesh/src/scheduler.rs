@@ -1,10 +1,6 @@
 //! Deterministic placement and expiring slot reservations.
 
-use std::{
-    collections::BTreeMap,
-    sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, sync::Mutex};
 
 use noko_orchestrator::launcher::{PlacementDecision, PlacementPort, PlacementRequest};
 use noko_tasks::{TopicKind, WorkspaceSyncMode};
@@ -148,14 +144,10 @@ impl MeshScheduler {
 
 impl PlacementPort for MeshScheduler {
     fn place(&self, request: &PlacementRequest) -> PlacementDecision {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
         self.select_and_reserve_at(
             request,
             &request.drone_id.to_string(),
-            i64::try_from(now).unwrap_or(i64::MAX),
+            crate::util::now_ms(),
         )
         .unwrap_or_else(|_| unavailable())
     }

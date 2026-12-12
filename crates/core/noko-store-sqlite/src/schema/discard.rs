@@ -1,5 +1,6 @@
 //! Attestation-gated destructive cleanup over verified directory entries.
 use super::preflight::PinnedInspection;
+use crate::error::backend;
 use crate::policy::ExclusiveRootAuthority;
 use noko_flock::{LockFile, LockMode};
 use noko_session::store::StoreError;
@@ -12,9 +13,6 @@ const ENTRIES: [&str; 4] = [
     "runtime-message-log.sqlite-shm",
     "runtime-message-log.sqlite-journal",
 ];
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 
 fn verify_entries(pinned: &PinnedInspection) -> Result<(), StoreError> {
     pinned.verify_unchanged()?;

@@ -11,8 +11,11 @@ pub use answer_delivery::{AnswerForwardError, forward_answer_once};
 mod executor;
 mod outbox_transport;
 mod prepare_failure;
+mod result_commit;
 pub use executor::{MeshProgress, SubExecutor, flush_while_ready};
 pub use outbox_transport::MeshSubOutboxTransport;
+use result_commit::commit_empty_result;
+pub use result_commit::{SubResultContext, commit_launch_result};
 
 use noko_sqlitex::{Database, SqlitexError};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -617,6 +620,31 @@ pub struct SubSignalContext<'a> {
     pub progress: Option<&'a dyn SubProgress>,
 }
 
+/// Best-effort progress notification. It never touches the durable store, so
+/// callers can run it without holding the store lock.
+async fn notify_progress(
+    ctx: &SubSignalContext<'_>,
+    seq: u64,
+    step: Option<String>,
+    elapsed_ms: u64,
+) {
+    if let Some(progress) = ctx.progress {
+        let payload = ctx
+            .redactor
+            .redact_json(&serde_json::json!({"step": step, "elapsed_ms": elapsed_ms}));
+        let _ = progress
+            .notify(crate::rpc::ProgressNotification {
+                task_id: ctx.task.into(),
+                attempt_id: ctx.attempt,
+                seq,
+                status: "running".into(),
+                payload,
+                epoch: ctx.epoch,
+            })
+            .await;
+    }
+}
+
 /// Handle a launcher signal. Escalations are persisted and redacted; progress
 /// is best effort and never enters the durable queue.
 pub async fn handle_sub_signal(
@@ -631,23 +659,7 @@ pub async fn handle_sub_signal(
             seq,
             step,
             elapsed_ms,
-        } => {
-            if let Some(progress) = ctx.progress {
-                let payload = ctx
-                    .redactor
-                    .redact_json(&serde_json::json!({"step": step, "elapsed_ms": elapsed_ms}));
-                let _ = progress
-                    .notify(crate::rpc::ProgressNotification {
-                        task_id: ctx.task.into(),
-                        attempt_id: ctx.attempt,
-                        seq,
-                        status: "running".into(),
-                        payload,
-                        epoch: ctx.epoch,
-                    })
-                    .await;
-            }
-        }
+        } => notify_progress(ctx, seq, step, elapsed_ms).await,
         DroneSignal::Escalation { request_id, kind } => {
             let mut kind = ctx
                 .redactor
@@ -690,93 +702,6 @@ pub async fn handle_sub_signal(
         }
     }
     Ok(())
-}
-
-/// Routing and capacity for a committed result.
-pub struct SubResultContext<'a> {
-    pub task: &'a str,
-    pub target: &'a str,
-    pub epoch: u64,
-    pub now_ms: i64,
-    pub outbox_capacity: usize,
-}
-
-/// Commit launcher output locally, then queue its receipt and release the slot.
-/// If queueing fails, retry with the same outcome; OutputStore deduplicates by
-/// drone and attempt. The workspace patch, when present, must already be durable.
-pub fn commit_launch_result(
-    store: &mut SubTaskStore,
-    outputs: &mut noko_orchestrator::output_ref::OutputStore,
-    plan: &noko_orchestrator::caps::ResolvedLaunchPlan,
-    outcome: &noko_orchestrator::launcher::LaunchOutcome,
-    patch: Option<ArtifactHeader>,
-    ctx: &SubResultContext<'_>,
-) -> io::Result<crate::outbox::EnqueueOutcome> {
-    use noko_orchestrator::{
-        ids::OutputRefId, output_ref::AllowedTopics, receipt::DroneCompletionReceipt,
-    };
-    let task_id: crate::ids::MeshTaskId = ctx.task.parse().map_err(io::Error::other)?;
-    if task_id.drone != plan.drone_id {
-        return Err(io::Error::other("result identity mismatch"));
-    }
-    let attempt = u64::from(plan.attempt);
-    let receipt = DroneCompletionReceipt {
-        drone_id: plan.drone_id,
-        topic: plan.topic.clone(),
-        status: outcome.terminal,
-        exit_code: outcome.exit_code,
-        steps_completed: outcome.steps_completed,
-        artifact_count: u32::try_from(outcome.artifacts.len()).map_err(io::Error::other)?,
-        output_ref: OutputRefId::try_from(uuid::Uuid::nil()).map_err(io::Error::other)?,
-    };
-    let output_ref = outputs
-        .commit_default(
-            plan.drone_id,
-            plan.attempt,
-            &plan.topic,
-            &outcome.output.media_type,
-            std::fs::File::open(&outcome.output.path)?,
-            receipt,
-        )
-        .map_err(io::Error::other)?;
-    let output = outputs
-        .resolve_authorized(&AllowedTopics::Only(vec![plan.topic.clone()]), output_ref)
-        .map_err(io::Error::other)?
-        .ok_or_else(|| io::Error::other("committed output missing"))?;
-    let params = crate::rpc::ResultParams {
-        task_id: ctx.task.into(),
-        attempt_id: attempt,
-        receipt: crate::rpc::DelegatedReceipt {
-            status: format!("{:?}", outcome.terminal),
-            exit_code: outcome.exit_code,
-            steps_completed: outcome.steps_completed.into(),
-            artifact_count: u64::try_from(outcome.artifacts.len()).map_err(io::Error::other)?,
-        },
-        output: ArtifactHeader {
-            purpose: crate::framing::ArtifactPurpose::Output,
-            task_id: ctx.task.into(),
-            attempt_id: attempt,
-            sha256: output.sha256,
-            byte_len: output.byte_len,
-            media_type: output.media_type,
-        },
-        patch,
-        epoch: ctx.epoch,
-    };
-    let entry = crate::outbox::Entry::new(
-        crate::outbox::OutboxKey {
-            target_env: ctx.target.into(),
-            task_id: ctx.task.into(),
-            attempt_id: attempt.to_string(),
-            op: crate::outbox::OutboxOp::DroneResult,
-            request_id: String::new(),
-        },
-        serde_json::to_string(&params).map_err(io::Error::other)?,
-        ctx.now_ms,
-    );
-    store
-        .stage_result(&entry, ctx.outbox_capacity)
-        .map_err(io::Error::other)
 }
 
 /// Dependencies for supervising one already-admitted attempt. The caller owns
@@ -837,9 +762,10 @@ pub async fn supervise_admitted(
             result = &mut launch => break result,
             signal = signals.recv(), if signals_open => if let Some(signal) = signal {
                 let context = SubSignalContext { task: ctx.task, attempt, target: ctx.target, epoch: ctx.epoch, now_ms: current_ms(), outbox_capacity: ctx.outbox_capacity, wait_user_timeout_ms: ctx.wait_user_timeout_ms, redactor: ctx.redactor, progress: ctx.progress };
-                if matches!(signal, DroneSignal::Progress { .. }) {
-                    // Progress can be dropped if delivery stalls or the peer is offline.
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), async { handle_sub_signal(&mut *ctx.store.lock().await, &context, signal).await }).await;
+                if let DroneSignal::Progress { seq, step, elapsed_ms } = signal {
+                    // Progress never touches the store, so it runs without the store lock.
+                    // It can be dropped if delivery stalls or the peer is offline.
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), notify_progress(&context, seq, step, elapsed_ms)).await;
                 } else if let Err(error) = handle_sub_signal(&mut *ctx.store.lock().await, &context, signal).await {
                     signal_error = Some(error); cancellation.cancel();
                 }
@@ -866,7 +792,16 @@ pub async fn supervise_admitted(
             redactor: ctx.redactor,
             progress: ctx.progress,
         };
-        handle_sub_signal(&mut *ctx.store.lock().await, &context, signal).await?;
+        if let DroneSignal::Progress {
+            seq,
+            step,
+            elapsed_ms,
+        } = signal
+        {
+            notify_progress(&context, seq, step, elapsed_ms).await;
+        } else {
+            handle_sub_signal(&mut *ctx.store.lock().await, &context, signal).await?;
+        }
     }
     let result_ctx = SubResultContext {
         task: ctx.task,
@@ -908,81 +843,4 @@ pub async fn supervise_admitted(
         return Err(io::Error::other("result outbox full"));
     }
     Ok(())
-}
-
-fn commit_empty_result(
-    store: &mut SubTaskStore,
-    outputs: &mut noko_orchestrator::output_ref::OutputStore,
-    plan: &noko_orchestrator::caps::ResolvedLaunchPlan,
-    ctx: &SubResultContext<'_>,
-    status: &str,
-) -> io::Result<crate::outbox::EnqueueOutcome> {
-    use noko_orchestrator::{
-        ids::OutputRefId,
-        output_ref::AllowedTopics,
-        receipt::{DroneCompletionReceipt, DroneTerminalStatus},
-    };
-    let terminal = if status == "Cancelled" {
-        DroneTerminalStatus::Cancelled
-    } else {
-        DroneTerminalStatus::FailedError
-    };
-    let receipt = DroneCompletionReceipt {
-        drone_id: plan.drone_id,
-        topic: plan.topic.clone(),
-        status: terminal,
-        exit_code: None,
-        steps_completed: 0,
-        artifact_count: 0,
-        output_ref: OutputRefId::try_from(uuid::Uuid::nil()).map_err(io::Error::other)?,
-    };
-    let output_ref = outputs
-        .commit_default(
-            plan.drone_id,
-            plan.attempt,
-            &plan.topic,
-            "application/octet-stream",
-            &[][..],
-            receipt,
-        )
-        .map_err(io::Error::other)?;
-    let output = outputs
-        .resolve_authorized(&AllowedTopics::Only(vec![plan.topic.clone()]), output_ref)
-        .map_err(io::Error::other)?
-        .ok_or_else(|| io::Error::other("committed output missing"))?;
-    let attempt = u64::from(plan.attempt);
-    let params = crate::rpc::ResultParams {
-        task_id: ctx.task.into(),
-        attempt_id: attempt,
-        receipt: crate::rpc::DelegatedReceipt {
-            status: status.into(),
-            exit_code: None,
-            steps_completed: 0,
-            artifact_count: 0,
-        },
-        output: ArtifactHeader {
-            purpose: crate::framing::ArtifactPurpose::Output,
-            task_id: ctx.task.into(),
-            attempt_id: attempt,
-            sha256: output.sha256,
-            byte_len: output.byte_len,
-            media_type: output.media_type,
-        },
-        patch: None,
-        epoch: ctx.epoch,
-    };
-    let entry = crate::outbox::Entry::new(
-        crate::outbox::OutboxKey {
-            target_env: ctx.target.into(),
-            task_id: ctx.task.into(),
-            attempt_id: attempt.to_string(),
-            op: crate::outbox::OutboxOp::DroneResult,
-            request_id: String::new(),
-        },
-        serde_json::to_string(&params).map_err(io::Error::other)?,
-        ctx.now_ms,
-    );
-    store
-        .stage_result(&entry, ctx.outbox_capacity)
-        .map_err(io::Error::other)
 }

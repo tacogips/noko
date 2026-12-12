@@ -11,6 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Poll step while waiting for new events (milliseconds).
+const POLL_STEP_MS: i64 = 50;
+
 pub(crate) const MIGRATION_SQL: &str = "CREATE TABLE activity_sequences (bot_id TEXT PRIMARY KEY, seq INTEGER NOT NULL); CREATE TABLE activity_events (bot_id TEXT NOT NULL, seq INTEGER NOT NULL, epoch INTEGER NOT NULL, kind_json TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, state_json TEXT NOT NULL, PRIMARY KEY(bot_id,seq)); CREATE INDEX activity_epoch ON activity_events(bot_id,epoch,seq); CREATE TABLE activity_tool_calls (bot_id TEXT NOT NULL, epoch INTEGER NOT NULL, call_id TEXT NOT NULL, terminal INTEGER NOT NULL, PRIMARY KEY(bot_id,epoch,call_id));";
 /// Journal event type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,28 +215,74 @@ impl SqliteActivityStore {
         let wait = query.wait_ms.clamp(0, 25_000);
         let started = self.clock.now();
         let wall_started = Instant::now();
+        let events = self.read_once(query.bot_id, after, limit)?;
+        if self.poll_finished(&events, started, wait, wall_started) {
+            return Ok(events);
+        }
+        let poll =
+            || self.poll_until_ready(query.bot_id, after, limit, wait, started, wall_started);
+        // A nested runtime cannot be driven on a runtime thread, so poll on a
+        // separate thread when called from inside one.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(poll)
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        } else {
+            poll()
+        }
+    }
+    fn poll_finished(
+        &self,
+        events: &[ActivityEvent],
+        started: noko_clock::InstantUtc,
+        wait: i64,
+        wall_started: Instant,
+    ) -> bool {
+        !events.is_empty()
+            || self
+                .clock
+                .now()
+                .signed_duration_since(started)
+                .num_milliseconds()
+                >= wait
+            || wall_started.elapsed() >= Duration::from_millis(u64::try_from(wait).unwrap_or(0))
+    }
+    /// Sleep in short steps and re-read until events arrive or the wait elapses.
+    /// The helper runtime is built once per call rather than once per step.
+    fn poll_until_ready(
+        &self,
+        bot_id: BotId,
+        after: i64,
+        limit: i64,
+        wait: i64,
+        started: noko_clock::InstantUtc,
+        wall_started: Instant,
+    ) -> Result<Vec<ActivityEvent>, ActivityError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .ok();
         loop {
-            let events = self.read_once(query.bot_id, after, limit)?;
-            if !events.is_empty()
-                || self
-                    .clock
-                    .now()
-                    .signed_duration_since(started)
-                    .num_milliseconds()
-                    >= wait
-                || wall_started.elapsed() >= Duration::from_millis(u64::try_from(wait).unwrap_or(0))
-            {
-                return Ok(events);
-            }
             let elapsed = self
                 .clock
                 .now()
                 .signed_duration_since(started)
                 .num_milliseconds()
                 .max(0);
-            let duration =
-                Duration::from_millis(u64::try_from((wait - elapsed).min(50)).unwrap_or(0));
-            wait_clock(self.clock.as_ref(), duration);
+            let duration = Duration::from_millis(
+                u64::try_from((wait - elapsed).min(POLL_STEP_MS)).unwrap_or(0),
+            );
+            match &runtime {
+                Some(runtime) => runtime.block_on(async { self.clock.sleep(duration).await }),
+                None => std::thread::sleep(duration),
+            }
+            let events = self.read_once(bot_id, after, limit)?;
+            if self.poll_finished(&events, started, wait, wall_started) {
+                return Ok(events);
+            }
         }
     }
     fn read_once(
@@ -243,7 +292,7 @@ impl SqliteActivityStore {
         limit: i64,
     ) -> Result<Vec<ActivityEvent>, ActivityError> {
         let db = self.db.lock().map_err(|_| ActivityError::Lock)?;
-        let mut stmt = db.connection().prepare("SELECT seq,epoch,kind_json,text,at FROM activity_events WHERE bot_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3").map_err(SqlitexError::from)?;
+        let mut stmt = db.connection().prepare_cached("SELECT seq,epoch,kind_json,text,at FROM activity_events WHERE bot_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3").map_err(SqlitexError::from)?;
         let rows = stmt
             .query_map(params![bot_id.to_string(), after, limit], |r| {
                 Ok((
@@ -270,26 +319,5 @@ impl SqliteActivityStore {
             })
         })
         .collect()
-    }
-}
-
-// A nested runtime cannot be entered on a runtime thread, so run it separately.
-fn wait_clock(clock: &dyn Clock, duration: Duration) {
-    let wait = || {
-        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-        {
-            runtime.block_on(async { clock.sleep(duration).await });
-        } else {
-            std::thread::sleep(duration);
-        }
-    };
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::scope(|scope| {
-            scope.spawn(wait).join().ok();
-        });
-    } else {
-        wait();
     }
 }

@@ -1,5 +1,6 @@
 //! Durable, fenced authority for a target session's monitor.
 use crate::SqliteStore;
+use crate::error::backend;
 use noko_session::{model::SessionId, store::StoreError};
 use rusqlite::{OptionalExtension, params};
 
@@ -9,10 +10,6 @@ pub struct MonitorAuthority {
     pub epoch: i64,
     pub intervention_count: i64,
     pub restart_count: i64,
-}
-
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
 }
 
 impl SqliteStore {

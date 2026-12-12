@@ -7,6 +7,7 @@ pub mod formal_hooks;
 pub mod articles;
 pub mod attachments;
 pub mod direct_messages;
+mod http_send;
 pub mod lists;
 pub mod media;
 pub mod mutations;

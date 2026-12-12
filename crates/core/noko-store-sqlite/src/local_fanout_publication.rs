@@ -1,4 +1,5 @@
 //! Atomic publication of fully successful claimed local waves.
+use crate::error::backend;
 use crate::{SqliteStore, journal, local_fanout, session};
 use noko_memory::digest::sha256_hex;
 use noko_session::{
@@ -11,9 +12,6 @@ use serde_json::json;
 
 fn invalid() -> StoreError {
     StoreError::InvocationConflict
-}
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
 }
 
 /// Build the canonical join entry shared by publication and replay validation.

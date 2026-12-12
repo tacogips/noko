@@ -166,24 +166,30 @@ impl FileJobController {
             }
             Err(error) => return Err(error),
         };
-        for job in state.jobs.values().filter(|j| j.status.is_terminal()) {
-            if !before.contains(&job.id) || !state.terminal_order.contains(&job.id) {
-                state.terminal_order.push(job.id.clone());
-            }
-        }
+        let newly_ordered: Vec<String> = {
+            let ordered: std::collections::HashSet<&str> =
+                state.terminal_order.iter().map(String::as_str).collect();
+            state
+                .jobs
+                .values()
+                .filter(|j| j.status.is_terminal())
+                .filter(|job| !before.contains(&job.id) || !ordered.contains(job.id.as_str()))
+                .map(|job| job.id.clone())
+                .collect()
+        };
+        state.terminal_order.extend(newly_ordered);
         let jobs: Vec<Job> = state.jobs.values().cloned().collect();
         validate_capacity(&jobs, state.workers.len())
             .map_err(|_| ControllerError::StoreCapacityExceeded)?;
         self.archive(&mut state)?;
-        let snapshot_size = serde_json::to_vec(&state)
-            .map_err(|e| ControllerError::Store(e.to_string()))?
-            .len();
-        if snapshot_size > crate::store::MAX_SNAPSHOT_BYTES {
+        let encoded =
+            SnapshotStore::encode(&state).map_err(|e| ControllerError::Store(e.to_string()))?;
+        if encoded.len() > crate::store::MAX_SNAPSHOT_BYTES {
             return Err(ControllerError::StoreCapacityExceeded);
         }
         before_save(&result)?;
         store
-            .save(&state)
+            .save_encoded(&encoded)
             .map_err(|e| ControllerError::Store(e.to_string()))?;
         Ok(result)
     }
@@ -633,6 +639,17 @@ impl FileJobController {
                 job.stopped_at = Some(now)
             }
             Ok(())
+        })
+        .await
+    }
+    /// Return one job by id after the same expiry pass `list_jobs` applies.
+    pub async fn get_job(&self, id: &str) -> Result<Option<Job>, ControllerError> {
+        self.transaction(|s| {
+            let now = self.clock.now();
+            for job in s.jobs.values_mut() {
+                fence::expire(job, now)
+            }
+            Ok(s.jobs.get(id).cloned())
         })
         .await
     }

@@ -227,10 +227,15 @@ impl BuiltinWorkflow for KvBuiltinWorkflow<'_> {
                 }
                 "get" => {
                     let key = key()?;
-                    let record = self
-                        .store
-                        .get_entry_bounded(scope, key, MAX_VALUE_BYTES)
-                        .map_err(|_| invalid())?;
+                    let store = self.store.clone();
+                    let owned_scope = scope.to_owned();
+                    let owned_key = key.to_owned();
+                    let record = tokio::task::spawn_blocking(move || {
+                        store.get_entry_bounded(&owned_scope, &owned_key, MAX_VALUE_BYTES)
+                    })
+                    .await
+                    .map_err(|_| invalid())?
+                    .map_err(|_| invalid())?;
                     let value = record
                         .as_ref()
                         .map(|r| &r.value)

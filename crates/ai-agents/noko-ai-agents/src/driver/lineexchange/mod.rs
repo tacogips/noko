@@ -22,6 +22,7 @@ pub struct LineExchange {
     frame: BoundedLineFramer,
     lines: VecDeque<Vec<u8>>,
     eof: bool,
+    read_buf: Vec<u8>,
     errors: mpsc::UnboundedReceiver<ProcessError>,
     stderr: JoinHandle<Result<String, ProcessError>>,
     clock: Arc<dyn Clock>,
@@ -105,6 +106,7 @@ impl LineExchange {
             frame: BoundedLineFramer::new(req.max_stdout_line_bytes),
             lines: VecDeque::new(),
             eof: false,
+            read_buf: vec![0; READ_CHUNK_BYTES],
             errors,
             stderr,
             clock,
@@ -160,8 +162,7 @@ impl LineExchange {
             if self.eof {
                 return Ok(None);
             }
-            let mut buf = vec![0; READ_CHUNK_BYTES];
-            let result = tokio::select! { biased; _ = cancel.cancelled() => Err(ProcessError::Cancelled), Some(err) = self.errors.recv() => Err(err), result = self.stdout.read(&mut buf) => result.map_err(|e| ProcessError::Io(e.to_string())) };
+            let result = tokio::select! { biased; _ = cancel.cancelled() => Err(ProcessError::Cancelled), Some(err) = self.errors.recv() => Err(err), result = self.stdout.read(&mut self.read_buf) => result.map_err(|e| ProcessError::Io(e.to_string())) };
             let n = match result {
                 Ok(n) => n,
                 Err(err) => {
@@ -182,7 +183,7 @@ impl LineExchange {
                     self.lines.push_back(line);
                 }
             } else {
-                match self.frame.push_chunk(&buf[..n]) {
+                match self.frame.push_chunk(&self.read_buf[..n]) {
                     Ok(lines) => self.lines.extend(lines),
                     Err(limit) => {
                         self.stop().await;

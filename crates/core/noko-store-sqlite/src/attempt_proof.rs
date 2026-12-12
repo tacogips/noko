@@ -1,11 +1,8 @@
 //! Durable attempt fences, independent of mutable snapshots and launch options.
+use crate::error::backend;
 use crate::{SqliteStore, Tx};
 use noko_session::{ExecutionId, SessionId, store::StoreError};
 use rusqlite::params;
-
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 
 /// Reserve an attempt in the caller's immediate transaction before dispatch.
 /// A session can have only one unsettled attempt and attempt identifiers cannot be reused.
@@ -237,7 +234,7 @@ pub fn transfer(
         let changed = tx.connection().execute("UPDATE workflow_session_claims SET phase='active', execution_id=?4 WHERE session_id=?1 AND owner=?2 AND generation=?3 AND phase='reserved'", params![expected.session_id.as_str(), owner, generation, execution.as_str()]).map_err(backend)?;
         if changed != 1 { return Err(StoreError::InvocationConflict); }
         reserve_inner(tx, &expected.session_id, owner, execution, Some(generation))?;
-        crate::session::save_claimed_authorized(tx, running, false, None)
+        crate::session::save_claimed_authorized_with_stored(tx, running, Some(expected), false, None)
     })
 }
 
@@ -274,7 +271,7 @@ pub fn save_claimed(
         if next.session_id != expected.session_id {
             return Err(StoreError::InvocationConflict);
         }
-        crate::session::save_claimed_authorized(tx, next, false, None)
+        crate::session::save_claimed_authorized_with_stored(tx, next, Some(expected), false, None)
     })
 }
 
@@ -354,9 +351,9 @@ fn settle_claimed_inner(
         }
         if review {
             let publication = crate::session::ReviewPublication::Stage { snapshot: next, execution };
-            crate::session::save_claimed_authorized(tx, next, false, Some(&publication))
+            crate::session::save_claimed_authorized_with_stored(tx, next, Some(expected), false, Some(&publication))
         } else {
-            crate::session::save_claimed_authorized(tx, next, next.status == noko_session::SessionStatus::Cancelled, None)
+            crate::session::save_claimed_authorized_with_stored(tx, next, Some(expected), next.status == noko_session::SessionStatus::Cancelled, None)
         }
     })
 }
@@ -430,9 +427,9 @@ fn finish_claimed_inner(
         }
         if let Some(receipt) = receipt {
             let publication = crate::session::ReviewPublication::Receipt { snapshot: next, execution, receipt };
-            crate::session::save_claimed_authorized(tx, next, false, Some(&publication))
+            crate::session::save_claimed_authorized_with_stored(tx, next, Some(expected), false, Some(&publication))
         } else {
-            crate::session::save_claimed_authorized(tx, next, next.status == noko_session::SessionStatus::Cancelled, None)
+            crate::session::save_claimed_authorized_with_stored(tx, next, Some(expected), next.status == noko_session::SessionStatus::Cancelled, None)
         }
     })
 }
@@ -462,9 +459,10 @@ pub fn release_claimed_in_transaction(
     if changed != 1 {
         return Err(StoreError::InvocationConflict);
     }
-    crate::session::save_claimed_authorized(
+    crate::session::save_claimed_authorized_with_stored(
         tx,
         next,
+        Some(expected),
         next.status == noko_session::SessionStatus::Cancelled,
         None,
     )

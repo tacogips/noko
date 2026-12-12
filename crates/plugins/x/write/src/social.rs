@@ -2,11 +2,9 @@
 
 use crate::{mutations::Mutation, runtime};
 use bytes::Bytes;
-use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, RedirectPolicy, read_body};
 use noko_plugin_x_core::error::XErrorCode;
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio_util::sync::CancellationToken;
 
 /// A validated social operation. The acting user is resolved from the credential.
 #[derive(Debug, Clone)]
@@ -161,29 +159,12 @@ pub(crate) async fn resolve_user(
         .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Bytes::new())
         .map_err(|_| XErrorCode::ValidationError)?;
-    let client = HttpxClient::new(ClientOptions {
-        timeout: Some(timeout),
-        header_timeout: Some(timeout),
-        redirect: RedirectPolicy::RefuseRedirects,
-        ..ClientOptions::default()
-    });
-    let response = client
-        .execute(request, &CancellationToken::new())
-        .await
-        .map_err(|_| XErrorCode::NetworkFailure)?;
-    if !response.status().is_success() {
-        return Err(match response.status().as_u16() {
-            401 => XErrorCode::AuthInvalid,
-            403 => XErrorCode::PermissionDenied,
-            404 => XErrorCode::ResourceNotFound,
-            409 => XErrorCode::Conflict,
-            429 => XErrorCode::RateLimited,
-            _ => XErrorCode::UpstreamFailure,
-        });
-    }
-    let body = read_body(response, 1024 * 1024)
-        .await
-        .map_err(|_| XErrorCode::UpstreamFailure)?;
+    let body = crate::http_send::send_for_body(
+        request,
+        timeout,
+        crate::http_send::OuterTimeout::ClientOnly,
+    )
+    .await?;
     let body: Value = serde_json::from_slice(&body).map_err(|_| XErrorCode::UpstreamFailure)?;
     let id = body
         .get("data")

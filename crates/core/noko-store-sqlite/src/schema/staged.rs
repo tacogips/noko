@@ -1,5 +1,6 @@
 //! Isolated copy used for WAL and rollback-journal admission probes.
 use super::preflight::PinnedInspection;
+use crate::error::backend;
 use noko_session::store::StoreError;
 use ring::{
     digest::{Context, SHA256},
@@ -17,9 +18,6 @@ const ENTRIES: [&str; 4] = [
     "runtime-message-log.sqlite-shm",
     "runtime-message-log.sqlite-journal",
 ];
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 
 /// Owns a private SQLite recovery workspace outside the live store.
 pub(crate) struct StagedCopy {

@@ -384,12 +384,7 @@ mod tests {
         for _ in 0..1024 {
             digest.update(&chunk);
         }
-        let sha256: String = digest
-            .finish()
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let sha256 = crate::util::hex_lower(digest.finish().as_ref());
         let header = ArtifactHeader {
             purpose: ArtifactPurpose::Output,
             task_id: "task".into(),

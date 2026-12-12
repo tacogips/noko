@@ -101,13 +101,7 @@ impl WorkflowBundle {
         Ok(digest(&self.canonical_bytes()?))
     }
 }
-fn digest(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+use crate::util::sha256_hex as digest;
 
 /// Task identity associated with a transfer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -4,7 +4,6 @@ use crate::{
     social::SocialOperation,
 };
 use bytes::Bytes;
-use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, RedirectPolicy, read_body};
 use noko_plugin_x_core::error::XErrorCode;
 use serde_json::Value;
 use std::{
@@ -12,7 +11,6 @@ use std::{
     io,
     time::Duration,
 };
-use tokio_util::sync::CancellationToken;
 
 fn invalid() -> io::Error {
     io::Error::new(
@@ -664,40 +662,7 @@ pub async fn execute_request(
     let outbound = builder
         .body(Bytes::from(body))
         .map_err(|_| XErrorCode::ValidationError)?;
-    let client = HttpxClient::new(ClientOptions {
-        timeout: Some(timeout),
-        header_timeout: Some(timeout),
-        redirect: RedirectPolicy::RefuseRedirects,
-        ..ClientOptions::default()
-    });
-    let operation = async {
-        let response = client
-            .execute(outbound, &CancellationToken::new())
-            .await
-            .map_err(|_| XErrorCode::NetworkFailure)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(match status.as_u16() {
-                401 => XErrorCode::AuthInvalid,
-                403 => XErrorCode::PermissionDenied,
-                404 => XErrorCode::ResourceNotFound,
-                409 => XErrorCode::Conflict,
-                429 => XErrorCode::RateLimited,
-                _ => XErrorCode::UpstreamFailure,
-            });
-        }
-        let bytes = read_body(response, 1024 * 1024)
-            .await
-            .map_err(|_| XErrorCode::UpstreamFailure)?;
-        if bytes.is_empty() {
-            Ok(serde_json::json!({}))
-        } else {
-            serde_json::from_slice(&bytes).map_err(|_| XErrorCode::UpstreamFailure)
-        }
-    };
-    tokio::time::timeout(timeout, operation)
-        .await
-        .map_err(|_| XErrorCode::NetworkFailure)?
+    crate::http_send::send_json(outbound, timeout).await
 }
 
 #[cfg(test)]

@@ -9,6 +9,9 @@ use noko_knowledge::{KnowledgeStore, NoteId, TagClass};
 use std::path::{Path, PathBuf};
 use tantivy::{Index, IndexWriter, TantivyDocument, Term, directory::MmapDirectory, schema::Facet};
 
+/// Heap budget for the per-sync index writer.
+const WRITER_HEAP_BYTES: usize = 50_000_000;
+
 /// A complete searchable record supplied by a task adapter.
 #[derive(Debug, Clone)]
 pub struct SearchDocument {
@@ -225,8 +228,28 @@ impl SearchIndex {
         lock_with_deadline(&sync_lock, true, std::time::Duration::from_secs(5))?;
         let mut task_seq = self.applied_seq("tasks")?;
         let mut knowledge_seq = self.applied_seq("knowledge")?;
-        let mut writer = self.index.writer(50_000_000)?;
-        for change in tasks.changes_since(task_seq)? {
+        let task_changes = tasks.changes_since(task_seq)?;
+        // Nothing to apply: skip the writer allocation, commit and reload. The
+        // watermark write is kept so its state is exactly what a no-op commit left.
+        let mut pending_knowledge = None;
+        if task_changes.is_empty() {
+            let first = knowledge.changes_since(knowledge_seq, 512)?;
+            if first.is_empty() {
+                before_commit()?;
+                self.watermark.set_many(
+                    &[("tasks", task_seq), ("knowledge", knowledge_seq)],
+                    SCHEMA_VERSION,
+                    &self.analyzer_identity,
+                )?;
+                // Another handle on the same path may have committed since this
+                // reader last loaded; keep the reload the full path always did.
+                self.reader.reload()?;
+                return Ok(());
+            }
+            pending_knowledge = Some(first);
+        }
+        let mut writer = self.index.writer(WRITER_HEAP_BYTES)?;
+        for change in task_changes {
             if change.seq <= task_seq {
                 return Err(SearchError::Invalid("unordered task change"));
             }
@@ -242,7 +265,10 @@ impl SearchIndex {
             task_seq = change.seq;
         }
         loop {
-            let changes = knowledge.changes_since(knowledge_seq, 512)?;
+            let changes = match pending_knowledge.take() {
+                Some(changes) => changes,
+                None => knowledge.changes_since(knowledge_seq, 512)?,
+            };
             if changes.is_empty() {
                 break;
             }

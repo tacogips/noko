@@ -410,6 +410,233 @@ fn stream_framer_tracks_state_and_short_values() {
     assert!(!state.sink_stopped);
 }
 
+/// Observable result of feeding chunks through the stdout framer.
+#[derive(Debug, PartialEq, Eq)]
+struct FramerOutcome {
+    lines: Vec<Vec<u8>>,
+    delivered: u64,
+    discarded: u64,
+    oversized: bool,
+    pending: Vec<u8>,
+    sink_stopped: bool,
+}
+
+fn run_framer(
+    max_line_bytes: usize,
+    secrets: &[&[u8]],
+    chunks: &[&[u8]],
+    stop_after: Option<usize>,
+) -> FramerOutcome {
+    use noko_procrun::StreamKind;
+    use std::sync::{Arc, Mutex};
+    use zeroize::Zeroizing;
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let captured = lines.clone();
+    let (state, callback) = stream::framer(
+        stream::PluginStreamOutput {
+            sink: Arc::new(move |line| {
+                let mut lines = captured.lock().unwrap();
+                lines.push(line.to_vec());
+                stop_after.is_none_or(|limit| lines.len() < limit)
+            }),
+            max_line_bytes,
+        },
+        secrets
+            .iter()
+            .map(|secret| Zeroizing::new(secret.to_vec()))
+            .collect(),
+        CancellationToken::new(),
+    );
+    for chunk in chunks {
+        callback(StreamKind::Stdout, chunk);
+    }
+    let state = state.lock().unwrap();
+    let lines = lines.lock().unwrap().clone();
+    FramerOutcome {
+        lines,
+        delivered: state.delivered_lines,
+        discarded: state.discarded_oversized_lines,
+        oversized: state.oversized,
+        pending: state.pending.to_vec(),
+        sink_stopped: state.sink_stopped,
+    }
+}
+
+fn split_every_way(input: &[u8]) -> Vec<Vec<&[u8]>> {
+    let mut splits = vec![vec![input]];
+    for at in 0..=input.len() {
+        splits.push(vec![&input[..at], &input[at..]]);
+    }
+    splits.push(input.chunks(1).collect());
+    splits
+}
+
+#[test]
+fn stream_framer_line_limit_boundaries_are_exact() {
+    for chunks in split_every_way(b"12345678\n") {
+        let outcome = run_framer(8, &[], &chunks, None);
+        assert_eq!(outcome.lines, vec![b"12345678".to_vec()]);
+        assert_eq!((outcome.delivered, outcome.discarded), (1, 0));
+        assert!(!outcome.oversized && outcome.pending.is_empty());
+    }
+    for chunks in split_every_way(b"123456789\nok\n") {
+        let outcome = run_framer(8, &[], &chunks, None);
+        assert_eq!(outcome.lines, vec![b"ok".to_vec()]);
+        assert_eq!((outcome.delivered, outcome.discarded), (1, 1));
+        assert!(!outcome.oversized && outcome.pending.is_empty());
+    }
+    // Exactly at the limit without a terminator stays pending, one more byte
+    // discards the line and marks the tail oversized.
+    let at_limit = run_framer(8, &[], &[b"1234", b"5678"], None);
+    assert_eq!(at_limit.pending, b"12345678");
+    assert_eq!((at_limit.delivered, at_limit.discarded), (0, 0));
+    assert!(!at_limit.oversized);
+    let over = run_framer(8, &[], &[b"1234", b"5678", b"9"], None);
+    assert!(over.pending.is_empty() && over.oversized);
+    assert_eq!((over.delivered, over.discarded), (0, 1));
+    // More bytes of an oversized line neither re-count nor deliver.
+    let more = run_framer(8, &[], &[b"123456789", b"abcdef", b"ghi\nnext\nz"], None);
+    assert_eq!(more.lines, vec![b"next".to_vec()]);
+    assert_eq!((more.delivered, more.discarded), (1, 1));
+    assert_eq!(more.pending, b"z");
+    assert!(!more.oversized);
+    // Two oversized lines in one chunk count twice.
+    let twice = run_framer(2, &[], &[b"abc\ndef\nxy\n"], None);
+    assert_eq!(twice.lines, vec![b"xy".to_vec()]);
+    assert_eq!((twice.delivered, twice.discarded), (1, 2));
+}
+
+#[test]
+fn stream_framer_chunking_never_changes_the_result() {
+    let input: &[u8] =
+        b"alpha secret-one beta\n\nlong-line-over-the-limit-of-thirty-bytes\nsecret-two\n\xff\x00bin\nlast";
+    let secrets: [&[u8]; 2] = [b"secret-one", b"secret-two"];
+    let whole = run_framer(30, &secrets, &[input], None);
+    assert_eq!(
+        whole.lines,
+        vec![
+            b"alpha [REDACTED] beta".to_vec(),
+            b"".to_vec(),
+            b"[REDACTED]".to_vec(),
+            b"\xff\x00bin".to_vec(),
+        ]
+    );
+    assert_eq!((whole.delivered, whole.discarded), (4, 1));
+    assert_eq!(whole.pending, b"last");
+    for chunks in split_every_way(input) {
+        assert_eq!(run_framer(30, &secrets, &chunks, None), whole);
+    }
+}
+
+#[test]
+fn stream_framer_redacts_secrets_split_across_chunks() {
+    let secrets: [&[u8]; 1] = [b"s3cr3t-value"];
+    for chunks in split_every_way(b"a s3cr3t-value b s3cr3t-value\n") {
+        let outcome = run_framer(64, &secrets, &chunks, None);
+        assert_eq!(outcome.lines, vec![b"a [REDACTED] b [REDACTED]".to_vec()]);
+    }
+    // A prefix of a secret that never completes passes through.
+    let partial = run_framer(
+        64,
+        &secrets,
+        &[b"s3cr3t-val", b"ue-not\n", b"s3cr3t-val\n"],
+        None,
+    );
+    assert_eq!(
+        partial.lines,
+        vec![b"[REDACTED]-not".to_vec(), b"s3cr3t-val".to_vec()]
+    );
+}
+
+#[test]
+fn stream_framer_longest_match_and_overlaps() {
+    // The longest secret starting at an offset wins regardless of order.
+    for secrets in [[&b"abc"[..], &b"abcdef"[..]], [&b"abcdef"[..], &b"abc"[..]]] {
+        let outcome = run_framer(64, &secrets, &[b"xabcdefabcz\n"], None);
+        assert_eq!(outcome.lines, vec![b"x[REDACTED][REDACTED]z".to_vec()]);
+    }
+    // Matching restarts after the matched secret, never inside it.
+    let outcome = run_framer(64, &[b"abcd", b"bcde"], &[b"abcde\n"], None);
+    assert_eq!(outcome.lines, vec![b"[REDACTED]e".to_vec()]);
+    let outcome = run_framer(64, &[b"aa"], &[b"aaa\naaaa\n"], None);
+    assert_eq!(
+        outcome.lines,
+        vec![b"[REDACTED]a".to_vec(), b"[REDACTED][REDACTED]".to_vec()]
+    );
+    // Secrets at line start and end, and a line made of one secret.
+    let outcome = run_framer(10, &[b"0123456789"], &[b"0123456789\n"], None);
+    assert_eq!(outcome.lines, vec![b"[REDACTED]".to_vec()]);
+    // The limit applies to the line before redaction.
+    let outcome = run_framer(10, &[b"0123456789"], &[b"0123456789x\n"], None);
+    assert!(outcome.lines.is_empty());
+    assert_eq!(outcome.discarded, 1);
+    // A secret holding a newline can never match across lines.
+    let outcome = run_framer(64, &[b"ab\ncd"], &[b"ab\ncd\n"], None);
+    assert_eq!(outcome.lines, vec![b"ab".to_vec(), b"cd".to_vec()]);
+}
+
+#[test]
+fn stream_framer_without_secrets_or_with_empty_ones_passes_lines_through() {
+    for secrets in [&[][..], &[&b""[..]][..], &[&b""[..], &b"zz"[..]][..]] {
+        let outcome = run_framer(
+            32,
+            secrets,
+            &[b"plain\n", b"\n", b"[REDACTED]\nq\xffz\n"],
+            None,
+        );
+        assert_eq!(
+            outcome.lines,
+            vec![
+                b"plain".to_vec(),
+                b"".to_vec(),
+                b"[REDACTED]".to_vec(),
+                b"q\xffz".to_vec()
+            ]
+        );
+        assert_eq!(outcome.delivered, 4);
+        assert!(outcome.pending.is_empty());
+    }
+}
+
+#[test]
+fn stream_framer_stops_mid_chunk_and_wipes_pending() {
+    use noko_procrun::StreamKind;
+    use std::sync::{Arc, Mutex};
+    let outcome = run_framer(32, &[], &[b"one\ntwo\nthree", b"four\n"], Some(2));
+    assert_eq!(outcome.lines, vec![b"one".to_vec(), b"two".to_vec()]);
+    assert_eq!(outcome.delivered, 2);
+    assert!(outcome.sink_stopped);
+    // Bytes after the stopping line, even in the same chunk, are ignored.
+    assert!(outcome.pending.is_empty());
+    // Partial content is held in the zeroizing buffer and wiped on delivery.
+    let outcome = run_framer(32, &[], &[b"abc", b"def"], None);
+    assert_eq!(outcome.pending, b"abcdef");
+    let outcome = run_framer(32, &[], &[b"abc", b"def\n"], None);
+    assert!(outcome.pending.is_empty());
+    // Stopping cancels the child token and later stdout is ignored.
+    let cancel = CancellationToken::new();
+    let seen = Arc::new(Mutex::new(0usize));
+    let counter = seen.clone();
+    let (state, callback) = stream::framer(
+        stream::PluginStreamOutput {
+            sink: Arc::new(move |_| {
+                *counter.lock().unwrap() += 1;
+                false
+            }),
+            max_line_bytes: 8,
+        },
+        vec![zeroize::Zeroizing::new(b"secret".to_vec())],
+        cancel.clone(),
+    );
+    callback(StreamKind::Stdout, b"secret\nmore\n");
+    callback(StreamKind::Stdout, b"again\n");
+    assert!(cancel.is_cancelled());
+    assert_eq!(*seen.lock().unwrap(), 1);
+    let state = state.lock().unwrap();
+    assert_eq!(state.delivered_lines, 1);
+    assert!(state.pending.is_empty());
+}
+
 #[tokio::test]
 async fn streaming_run_validates_caps_and_reports_stops_and_discarded_tails() {
     use noko_procrun::StreamKind;

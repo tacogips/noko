@@ -230,3 +230,46 @@ fn pagerank_caps_authorized_matches_before_unauthorized_noise() {
             .all(|hit| hit.doc_key.starts_with("item:public:"))
     );
 }
+
+fn keys(hits: &[noko_search::retrieve::SearchHit]) -> Vec<&str> {
+    hits.iter().map(|h| h.doc_key.as_str()).collect()
+}
+
+#[test]
+fn expand_graph_toggle_keeps_lexical_hits_and_adds_authorized_neighbors() {
+    let (_dir, search) = fixture(&[
+        ("item:a", "item", "public", "alpha"),
+        ("item:b", "item", "public", "other"),
+        ("item:c", "item", "public", "alpha alpha"),
+        ("item:d", "item", "secret", "other"),
+    ]);
+    let edges = vec![
+        ("item:a".to_string(), "item:b".to_string()),
+        ("item:a".to_string(), "item:d".to_string()),
+    ];
+    let mut q = query("alpha");
+    // Without graph expansion the hits are the lexical matches only, and the
+    // edge list is irrelevant.
+    let plain = search.retrieve(&q, &edges).unwrap();
+    assert_eq!(keys(&plain), ["item:c", "item:a"]);
+    assert_eq!(plain, search.retrieve(&q, &[]).unwrap());
+    // Reciprocal-rank fusion scores for the two lexical hits.
+    assert_eq!(plain[0].score, 1.0 / 61.0);
+    assert_eq!(plain[1].score, 1.0 / 62.0);
+
+    q.expand_graph = true;
+    let expanded = search.retrieve(&q, &edges).unwrap();
+    // The unauthorized neighbor never appears; the authorized neighbor does.
+    assert!(keys(&expanded).contains(&"item:b"));
+    assert!(!keys(&expanded).contains(&"item:d"));
+    // Lexical hits are all kept and expansion only adds score.
+    for hit in &plain {
+        let boosted = expanded.iter().find(|h| h.doc_key == hit.doc_key).unwrap();
+        assert!(boosted.score > hit.score);
+    }
+    assert_eq!(expanded, search.retrieve(&q, &edges).unwrap());
+    // No lexical match: expansion has no seeds and yields nothing.
+    let mut none = query("zzzz");
+    none.expand_graph = true;
+    assert!(search.retrieve(&none, &edges).unwrap().is_empty());
+}

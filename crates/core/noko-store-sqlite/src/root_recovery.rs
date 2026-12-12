@@ -1,5 +1,6 @@
 //! Recovery of a claimed root run whose process is gone: reclaiming its stale
 //! claim and settling the one step it left with an unknown effect.
+use crate::error::backend;
 use crate::{SqliteStore, attempt_proof, local_fanout_admission, session};
 use chrono::{DateTime, Utc};
 use noko_session::{
@@ -7,10 +8,6 @@ use noko_session::{
     SessionSnapshot, SessionStatus, StoreError,
 };
 use rusqlite::{OptionalExtension, params};
-
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 
 /// A Work attempt ends only through its own lease and report lifecycle, never
 /// through run recovery, so recovery refuses it before touching any claim.

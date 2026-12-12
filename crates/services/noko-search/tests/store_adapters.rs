@@ -122,3 +122,67 @@ fn real_store_tasks_follow_primary_topic_and_paging_and_graph() {
             .any(|(src, _)| src == &format!("item:{}", task.0))
     );
 }
+
+#[test]
+fn repeated_changes_to_one_item_yield_one_change_with_last_seq() {
+    use noko_search::{TaskChangeFeed, adapters::StoreTaskChangeFeed};
+    let root = tempfile::tempdir().unwrap();
+    let task_path = root.path().canonicalize().unwrap().join("tasks.sqlite");
+    let store = SqliteTaskStore::open(&task_path, Arc::new(noko_clock::SystemClock)).unwrap();
+    let first = create(&store, WorkItemKind::Task, None, "first needle");
+    let second = create(&store, WorkItemKind::Task, None, "second needle");
+    for i in 0..5 {
+        store.set_status(&first, KanbanStatus::Todo, i).unwrap();
+    }
+    let all = store.changes_since(0, 10_000).unwrap();
+    let last_first = all
+        .iter()
+        .filter(|c| c.entity_id == first.0.to_string())
+        .map(|c| c.seq)
+        .max()
+        .unwrap();
+    let last_overall = all.iter().map(|c| c.seq).max().unwrap();
+    assert!(
+        all.iter()
+            .filter(|c| c.entity_id == first.0.to_string())
+            .count()
+            > 1
+    );
+
+    let feed = StoreTaskChangeFeed { store: &store };
+    let changes = feed.changes_since(0).unwrap();
+    // One change per item, ascending by seq, ending at the final emitted seq.
+    assert_eq!(changes.len(), 2);
+    assert!(changes.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert_eq!(changes.last().unwrap().seq, last_overall);
+    let first_change = changes
+        .iter()
+        .find(|c| c.doc_key == format!("item:{}", first.0))
+        .unwrap();
+    assert_eq!(first_change.seq, last_first);
+    assert_eq!(
+        first_change.document.as_ref().unwrap().title,
+        "first needle"
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.doc_key == format!("item:{}", second.0))
+    );
+
+    // Final index state and watermark match the unique items.
+    let (_knowledge_dir, knowledge) = common::knowledge_store();
+    let mut index = SearchIndex::open(&root.path().canonicalize().unwrap()).unwrap();
+    index.sync_from_stores(&store, &knowledge).unwrap();
+    assert_eq!(index.applied_seq("tasks").unwrap(), last_overall);
+    let query = RetrievalQuery {
+        text: "needle".into(),
+        topic: None,
+        allowed_topics: vec!["owner:local".into()],
+        classes: vec![],
+        limit: 50,
+        expand_graph: false,
+        scope: SearchScope::Tasks,
+    };
+    assert_eq!(index.retrieve(&query, &[]).unwrap().len(), 2);
+}

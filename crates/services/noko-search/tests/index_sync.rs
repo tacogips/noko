@@ -552,3 +552,51 @@ fn concurrent_sync_indexes_changes_arriving_during_another_sync() {
     };
     assert_eq!(index.retrieve(&query, &[]).unwrap().len(), 2);
 }
+
+#[test]
+fn empty_feeds_sync_is_a_noop_that_keeps_watermark_and_documents() {
+    let root = tempfile::tempdir().unwrap();
+    let feed = Feed::new();
+    let mut index = SearchIndex::open(&root.path().canonicalize().unwrap()).unwrap();
+    // Nothing to apply on a fresh index.
+    index.sync(&NoChanges, &EmptyKnowledge).unwrap();
+    assert_eq!(index.applied_seq("tasks").unwrap(), 0);
+    assert_eq!(index.applied_seq("knowledge").unwrap(), 0);
+    index.sync(&feed, &EmptyKnowledge).unwrap();
+    assert_eq!(index.applied_seq("tasks").unwrap(), 1);
+    // Nothing new: watermark and persisted state are unchanged across reopen.
+    index.sync(&NoChanges, &EmptyKnowledge).unwrap();
+    assert_eq!(index.applied_seq("tasks").unwrap(), 1);
+    drop(index);
+    let reopened = SearchIndex::open(&root.path().canonicalize().unwrap()).unwrap();
+    assert!(!reopened.was_rebuilt());
+    assert_eq!(reopened.applied_seq("tasks").unwrap(), 1);
+}
+
+struct NoChanges;
+impl TaskChangeFeed for NoChanges {
+    fn changes_since(&self, _: u64) -> noko_search::Result<Vec<TaskChange>> {
+        Ok(vec![])
+    }
+}
+
+#[test]
+fn empty_feed_sync_reloads_reader_to_see_other_handle_commits() {
+    use noko_search::retrieve::{RetrievalQuery, SearchScope};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let mut a = SearchIndex::open(&path).unwrap();
+    let mut b = SearchIndex::open(&path).unwrap();
+    a.sync(&Feed::new(), &EmptyKnowledge).unwrap();
+    b.sync(&NoChanges, &EmptyKnowledge).unwrap();
+    let query = RetrievalQuery {
+        text: "Example".into(),
+        topic: None,
+        allowed_topics: vec!["alpha".into()],
+        classes: vec![],
+        limit: 10,
+        expand_graph: false,
+        scope: SearchScope::Tasks,
+    };
+    assert_eq!(b.retrieve(&query, &[]).unwrap().len(), 1);
+}

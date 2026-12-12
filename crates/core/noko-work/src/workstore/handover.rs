@@ -1,4 +1,5 @@
 //! Handover reads and atomic answer persistence.
+use std::collections::HashMap;
 use std::path::Path;
 
 use noko_store_sqlite::Tx;
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::enums::TaskState;
-use crate::error::WorkStoreError;
+use crate::error::{WorkStoreError, backend};
 use crate::handover::answer_schema::{ValidatorOptions, validate_handover_answer};
 use crate::handover::model::HandoverPacket;
 use crate::records::{Decision, DecisionKind};
@@ -220,12 +221,36 @@ pub fn latest_answer(
     handover_id: &str,
     question_id: &str,
 ) -> Result<Option<Value>, WorkStoreError> {
+    Ok(latest_answers(root, &[(handover_id, question_id)])?
+        .into_iter()
+        .next()
+        .flatten())
+}
+
+/// Read the newest typed answer for each `(handover_id, question_id)` pair with one
+/// database open and one newest-first scan. The result is aligned with `pairs`; for
+/// every pair the newest matching decision (highest rowid) wins.
+pub fn latest_answers(
+    root: &Path,
+    pairs: &[(&str, &str)],
+) -> Result<Vec<Option<Value>>, WorkStoreError> {
+    let mut answers: Vec<Option<Value>> = vec![None; pairs.len()];
+    if pairs.is_empty() {
+        return Ok(answers);
+    }
     let Some(db) = super::open_read_only(root)? else {
-        return Ok(None);
+        return Ok(answers);
     };
     let conn = db.connection();
     if !table_exists(conn, "work_decisions")? {
-        return Ok(None);
+        return Ok(answers);
+    }
+    let mut pending: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (index, pair) in pairs.iter().enumerate() {
+        pending
+            .entry((pair.0.to_owned(), pair.1.to_owned()))
+            .or_default()
+            .push(index);
     }
     let mut statement = conn
         .prepare("SELECT payload_json FROM work_decisions ORDER BY rowid DESC")
@@ -241,13 +266,17 @@ pub fn latest_answer(
             question_id: question,
             answer,
         } = decision.kind
-            && id.as_str() == handover_id
-            && question == question_id
+            && let Some(indexes) = pending.remove(&(id.as_str().to_owned(), question))
         {
-            return Ok(Some(answer));
+            for index in indexes {
+                answers[index] = Some(answer.clone());
+            }
+            if pending.is_empty() {
+                break;
+            }
         }
     }
-    Ok(None)
+    Ok(answers)
 }
 
 /// Identifiers supplied by the caller's injected identifier generator.
@@ -424,8 +453,4 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, WorkStoreError> {
         |row| row.get(0),
     )
     .map_err(backend)
-}
-
-fn backend(error: impl std::fmt::Display) -> WorkStoreError {
-    WorkStoreError::Backend(error.to_string())
 }

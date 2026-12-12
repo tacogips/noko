@@ -12,6 +12,7 @@ pub(crate) fn initialize(c: &Connection) -> Result<()> {
  CREATE INDEX IF NOT EXISTS notes_lookup_key ON notes(library,notebook,topic,slug,category);
  CREATE TABLE IF NOT EXISTS note_tags(note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, class TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(note_id,class,value));
  CREATE TABLE IF NOT EXISTS note_links(src TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, dst TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK(kind IN ('link','derived-from')), PRIMARY KEY(src,dst,kind));
+ CREATE INDEX IF NOT EXISTS note_links_by_dst ON note_links(dst);
  CREATE TABLE IF NOT EXISTS attachments(sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, media_type TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS note_attachments(note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, sha256 TEXT NOT NULL REFERENCES attachments(sha256), PRIMARY KEY(note_id,sha256));
  CREATE TABLE IF NOT EXISTS change_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, entity_kind TEXT NOT NULL, entity_id TEXT NOT NULL, op TEXT NOT NULL, at TEXT NOT NULL);

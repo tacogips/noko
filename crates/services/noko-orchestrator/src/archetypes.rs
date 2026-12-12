@@ -3,6 +3,7 @@ use crate::ids::DroneId;
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -149,7 +150,17 @@ const SOURCES: [&str; 8] = [
     include_str!("../archetypes/turn-distill.json"),
 ];
 impl Archetypes {
-    pub fn load() -> Result<Self, String> {
+    /// Return the process-wide validated archetype collection. The embedded
+    /// definitions are parsed and validated once; later calls reuse the result
+    /// (including a validation failure, which is reported identically each time).
+    pub fn load() -> Result<&'static Self, String> {
+        static LOADED: OnceLock<Result<Archetypes, String>> = OnceLock::new();
+        LOADED
+            .get_or_init(Self::load_uncached)
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+    fn load_uncached() -> Result<Self, String> {
         let mut definitions = Vec::with_capacity(SOURCES.len());
         for source in SOURCES {
             validate_definition(source.as_bytes())?;

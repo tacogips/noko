@@ -13,6 +13,13 @@ use crate::indexer::SearchIndex;
 use crate::pagerank::personalized_pagerank;
 use crate::schema::topic_facet;
 
+/// Maximum lexical candidates and graph nodes considered per query.
+const MAX_CANDIDATES: usize = 4096;
+/// Reciprocal-rank-fusion damping constant.
+const RRF_K: usize = 61;
+/// Maximum number of hits returned per query.
+const MAX_HITS: usize = 50;
+
 /// Search scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SearchScope {
@@ -132,23 +139,7 @@ impl SearchIndex {
             ));
         }
         let searcher = self.reader.searcher();
-        // Collect authorized candidates before applying the graph cap.
-        let max_docs = (searcher.num_docs() as usize).max(1);
         let authorized_query = BooleanQuery::new(clauses);
-        let authorized_docs = searcher.search(
-            &authorized_query,
-            &TopDocs::with_limit(max_docs).order_by_score(),
-        )?;
-        let mut authorized = BTreeSet::new();
-        for (_, addr) in authorized_docs {
-            let doc: TantivyDocument = searcher.doc(addr)?;
-            if let Some(key) = doc
-                .get_first(self.fields.doc_key)
-                .and_then(|value| value.as_str())
-            {
-                authorized.insert(key.to_owned());
-            }
-        }
         let text_query: Box<dyn Query> = if query.text.trim().is_empty() {
             Box::new(AllQuery)
         } else {
@@ -157,14 +148,14 @@ impl SearchIndex {
                 .0
         };
         let clauses: Vec<(Occur, Box<dyn Query>)> = vec![
-            (Occur::Must, Box::new(authorized_query)),
+            (Occur::Must, Box::new(authorized_query.clone())),
             (Occur::Must, text_query),
         ];
         let found = searcher.search(
             &BooleanQuery::new(clauses),
             &crate::candidates::Candidates {
                 key_field: self.fields.doc_key,
-                limit: 4096,
+                limit: MAX_CANDIDATES,
             },
         )?;
         // Compute ranking from each authorized document only. Tantivy BM25's
@@ -205,31 +196,44 @@ impl SearchIndex {
             }
         }
         lexical.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        // Keep lexical seeds in the authorized graph before filling remaining slots.
-        let mut graph_nodes: BTreeSet<String> = lexical
-            .iter()
-            .take(4096)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in authorized {
-            if graph_nodes.len() >= 4096 {
-                break;
-            }
-            graph_nodes.insert(key);
-        }
-        lexical.truncate(4096);
+        lexical.truncate(MAX_CANDIDATES);
         let mut fused: BTreeMap<String, f64> = BTreeMap::new();
         for (rank, (key, _)) in lexical.iter().enumerate() {
-            *fused.entry(key.clone()).or_default() += 1.0 / (61 + rank) as f64;
+            *fused.entry(key.clone()).or_default() += 1.0 / (RRF_K + rank) as f64;
         }
         if query.expand_graph && !lexical.is_empty() {
+            // The authorized key set is only needed for graph expansion.
+            let max_docs = (searcher.num_docs() as usize).max(1);
+            let authorized_docs = searcher.search(
+                &authorized_query,
+                &TopDocs::with_limit(max_docs).order_by_score(),
+            )?;
+            let mut authorized = BTreeSet::new();
+            for (_, addr) in authorized_docs {
+                let doc: TantivyDocument = searcher.doc(addr)?;
+                if let Some(key) = doc
+                    .get_first(self.fields.doc_key)
+                    .and_then(|value| value.as_str())
+                {
+                    authorized.insert(key.to_owned());
+                }
+            }
+            // Keep lexical seeds in the authorized graph before filling remaining slots.
+            let mut graph_nodes: BTreeSet<String> =
+                lexical.iter().map(|(key, _)| key.clone()).collect();
+            for key in authorized {
+                if graph_nodes.len() >= MAX_CANDIDATES {
+                    break;
+                }
+                graph_nodes.insert(key);
+            }
             let seeds: Vec<_> = lexical.iter().map(|(key, _)| key.clone()).collect();
             let mut graph: Vec<_> = personalized_pagerank(&graph_nodes, edges, &seeds, 2)
                 .into_iter()
                 .collect();
             graph.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             for (rank, (key, _)) in graph.into_iter().enumerate() {
-                *fused.entry(key).or_default() += 1.0 / (61 + rank) as f64;
+                *fused.entry(key).or_default() += 1.0 / (RRF_K + rank) as f64;
             }
         }
         let mut hits: Vec<_> = fused
@@ -241,7 +245,7 @@ impl SearchIndex {
                 .total_cmp(&a.score)
                 .then_with(|| a.doc_key.cmp(&b.doc_key))
         });
-        hits.truncate(query.limit.clamp(1, 50));
+        hits.truncate(query.limit.clamp(1, MAX_HITS));
         Ok(hits)
     }
 }

@@ -663,16 +663,8 @@ impl noko_orchestrator::launcher::PlacementPort for MainDelegator {
         &self,
         request: &noko_orchestrator::launcher::PlacementRequest,
     ) -> noko_orchestrator::launcher::PlacementDecision {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
         self.scheduler
-            .select_and_reserve_at(
-                request,
-                &self.task(request.drone_id),
-                i64::try_from(now).unwrap_or(i64::MAX),
-            )
+            .select_and_reserve_at(request, &self.task(request.drone_id), crate::util::now_ms())
             .unwrap_or_else(|_| {
                 noko_orchestrator::launcher::PlacementDecision::NoEligibleNode(
                     "no eligible node".into(),

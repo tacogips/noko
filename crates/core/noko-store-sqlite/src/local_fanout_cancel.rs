@@ -1,5 +1,6 @@
 //! Ending a run together with every session its pinned waves admitted, and the
 //! operator acknowledgement of a branch step whose effect is unknown.
+use crate::error::backend;
 use crate::{
     SqliteStore, Tx, attempt_proof, journal, local_fanout_admission, local_fanout_publication,
     session,
@@ -18,9 +19,6 @@ const CALLER_CANCELLED: &str = "caller_cancelled";
 fn invalid() -> StoreError {
     StoreError::InvocationConflict
 }
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 
 impl SqliteStore {
     /// Persist the cancelled `next` and end every session its waves admitted in
@@ -37,7 +35,7 @@ impl SqliteStore {
             if next.session_id != expected.session_id || next.status != SessionStatus::Cancelled {
                 return Err(invalid());
             }
-            session::save_claimed_authorized(tx, next, true, None)?;
+            session::save_claimed_authorized_with_stored(tx, next, Some(expected), true, None)?;
             cancel_descendants(tx, &next.session_id, next.updated_at)?;
             let changed = tx
                 .connection()

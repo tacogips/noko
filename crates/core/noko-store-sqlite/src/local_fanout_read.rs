@@ -1,4 +1,5 @@
 //! Read the exact published join of a runner-owned local fanout wave.
+use crate::error::backend;
 use crate::{SqliteStore, journal, local_fanout, session};
 use noko_memory::digest::sha256_hex;
 use noko_session::{
@@ -11,9 +12,6 @@ use serde_json::Value;
 
 fn invalid() -> StoreError {
     StoreError::InvocationConflict
-}
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
 }
 
 impl SqliteStore {

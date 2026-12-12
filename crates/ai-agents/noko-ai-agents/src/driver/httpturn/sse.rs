@@ -56,21 +56,23 @@ where
             flush(&mut event, &mut data, &mut on_event);
             return Ok(());
         };
-        for byte in chunk {
-            if byte == b'\n' {
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                process_line(&line, &mut event, &mut data, &mut on_event);
-                line.clear();
-            } else {
-                if line.len() >= max_line_bytes {
-                    return Err(TransportFailure::BodyTooLarge {
-                        limit: max_line_bytes as u64,
-                    });
-                }
-                line.push(byte);
+        let mut rest: &[u8] = &chunk;
+        while !rest.is_empty() {
+            let newline = rest.iter().position(|&byte| byte == b'\n');
+            let segment = &rest[..newline.unwrap_or(rest.len())];
+            if line.len() + segment.len() > max_line_bytes {
+                return Err(TransportFailure::BodyTooLarge {
+                    limit: max_line_bytes as u64,
+                });
             }
+            line.extend_from_slice(segment);
+            let Some(index) = newline else { break };
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            process_line(&line, &mut event, &mut data, &mut on_event);
+            line.clear();
+            rest = &rest[index + 1..];
         }
     }
 }

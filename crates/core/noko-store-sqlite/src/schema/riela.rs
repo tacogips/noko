@@ -1,5 +1,6 @@
 //! Read authenticated Riela generation-13 execution payload graphs.
 
+use crate::error::backend;
 use noko_memory::digest::sha256_hex;
 use noko_session::{
     model::StepExecution,
@@ -9,10 +10,6 @@ use noko_session::{
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::collections::HashMap;
-
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 
 /// Read and validate a session's execution records from a Riela 0.3.13 store.
 ///

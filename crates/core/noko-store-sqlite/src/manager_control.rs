@@ -7,6 +7,7 @@ use noko_session::{SessionId, SessionSnapshot, StoreError, WorkflowMessage};
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
+use crate::error::backend;
 use crate::session::{SqliteStore, load_owned, save};
 
 pub(crate) const SCHEMA: &str = "
@@ -78,10 +79,6 @@ pub struct ManagerPublication<'a> {
 pub struct ManagerReceipt {
     pub communication_id: String,
     pub replayed: bool,
-}
-
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
 }
 
 impl SqliteStore {
@@ -274,9 +271,11 @@ impl SqliteStore {
             crate::attempt_proof::require_settled(tx, &snapshot.session_id, owner)?;
             if current != *snapshot { return Err(StoreError::InvocationConflict); }
             let mut merged = snapshot.clone();
+            let mut last_order = merged.messages.iter().map(|entry| entry.created_order).max().unwrap_or(0);
             for json in messages {
                 let mut message: WorkflowMessage = serde_json::from_str(&json).map_err(backend)?;
-                message.created_order = merged.messages.iter().map(|entry| entry.created_order).max().unwrap_or(0).saturating_add(1);
+                last_order = last_order.saturating_add(1);
+                message.created_order = last_order;
                 merged.messages.push(message);
             }
             save(tx, &merged)?;

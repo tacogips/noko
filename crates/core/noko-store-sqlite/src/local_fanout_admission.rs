@@ -1,4 +1,5 @@
 //! Atomic admission and generation linkage for a pinned local child.
+use crate::error::backend;
 use crate::{SqliteStore, Tx, attempt_proof, journal, local_fanout, session};
 use noko_session::{
     InvocationKey, LocalFanoutWave, NestedInvocationPhase, SessionId, SessionSnapshot,
@@ -9,9 +10,6 @@ use std::collections::HashSet;
 
 fn invalid() -> StoreError {
     StoreError::InvocationConflict
-}
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
 }
 
 /// Follow every ancestor link, failing closed on stale generations or cycles.

@@ -5,6 +5,7 @@ mod continuation;
 mod rerun;
 mod rerun_commit;
 mod review_stage;
+use crate::error::backend;
 use crate::{
     journal,
     policy::{SnapshotMeta, TerminalWriteInput, decide_terminal_write},
@@ -126,9 +127,6 @@ impl<'a> ReviewPublication<'a> {
             } => (snapshot, execution, Some(receipt)),
         }
     }
-}
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
 }
 
 /// An owner-authorized session and the immutable record written at admission.
@@ -613,6 +611,19 @@ pub(crate) fn save_claimed_authorized(
     is_cancellation: bool,
     publication: Option<&ReviewPublication<'_>>,
 ) -> Result<(), StoreError> {
+    save_claimed_authorized_with_stored(tx, snap, None, is_cancellation, publication)
+}
+
+/// [`save_claimed_authorized`] for a caller that already holds the verified stored
+/// snapshot of `snap.session_id` in this transaction and has written nothing to that
+/// session since reading it. `known_stored` of `None` loads it here.
+pub(crate) fn save_claimed_authorized_with_stored(
+    tx: &Tx<'_>,
+    snap: &SessionSnapshot,
+    known_stored: Option<&SessionSnapshot>,
+    is_cancellation: bool,
+    publication: Option<&ReviewPublication<'_>>,
+) -> Result<(), StoreError> {
     if let Some(publication) = publication {
         let (original, execution, receipt) = publication.parts();
         if original.status == noko_session::SessionStatus::Cancelled
@@ -664,14 +675,24 @@ pub(crate) fn save_claimed_authorized(
         .unwrap_or((false, false));
     // Only an absent session may be written fresh. A stored session that fails
     // verification is evidence of corruption and must never be overwritten.
-    let stored = match load(tx, &snap.session_id) {
-        Ok(s) => Some(s),
-        Err(StoreError::NotFound) => None,
-        Err(e) => return Err(e),
+    let loaded;
+    let stored: Option<&SessionSnapshot> = match known_stored {
+        Some(known) => {
+            debug_assert_eq!(known.session_id, snap.session_id);
+            Some(known)
+        }
+        None => {
+            loaded = match load(tx, &snap.session_id) {
+                Ok(s) => Some(s),
+                Err(StoreError::NotFound) => None,
+                Err(e) => return Err(e),
+            };
+            loaded.as_ref()
+        }
     };
     decide_terminal_write(&TerminalWriteInput {
         has_attempt,
-        stored: stored.as_ref().map(meta),
+        stored: stored.map(meta),
         incoming: meta(snap),
         pending_cancel,
         pending_handover,
@@ -710,7 +731,7 @@ pub(crate) fn save_claimed_authorized(
     }
     // Write only the ordinals that differ. A verified stored snapshot owns
     // exactly ordinals 0..len; without one, orphan rows may still exist.
-    match &stored {
+    match stored {
         None => {
             conn.execute(
                 "DELETE FROM workflow_runtime_executions WHERE session_id=?1",
@@ -729,7 +750,6 @@ pub(crate) fn save_claimed_authorized(
     }
     // A changed root moves every row to a different payload namespace.
     let reusable = stored
-        .as_ref()
         .filter(|old| old.root_session_id == snap.root_session_id)
         .map_or(&[][..], |old| old.executions.as_slice());
     for (ordinal, execution) in snap.executions.iter().enumerate() {

@@ -1,5 +1,6 @@
 //! Supported JSON Schema validation.
-use super::{OutputSchemaError, ValidationStatus, ValidatorOptions, grapheme, regex_engine};
+use super::regex_engine::{self, PatternCache};
+use super::{OutputSchemaError, ValidationStatus, ValidatorOptions, grapheme};
 use serde_json::Value;
 
 /// Validate a completed output against its declared schema.
@@ -18,11 +19,13 @@ pub fn validate_output(
             "top-level schema must admit object".into(),
         ));
     }
-    Ok(if validate(schema, value, "$", options)? {
-        ValidationStatus::Accepted
-    } else {
-        ValidationStatus::Rejected
-    })
+    Ok(
+        if validate(schema, value, "$", options, &mut PatternCache::default())? {
+            ValidationStatus::Accepted
+        } else {
+            ValidationStatus::Rejected
+        },
+    )
 }
 fn admits_object(schema: &Value) -> bool {
     let Some(object) = schema.as_object() else {
@@ -265,6 +268,7 @@ fn validate(
     value: &Value,
     path: &str,
     options: &ValidatorOptions,
+    cache: &mut PatternCache,
 ) -> Result<bool, OutputSchemaError> {
     let schema = schema.as_object().ok_or_else(|| invalid("schema"))?;
     if let Some(kind) = schema.get("type") {
@@ -324,7 +328,13 @@ fn validate(
                 Some(Value::Bool(false)) if child.is_none() => return Ok(false),
                 Some(Value::Bool(true)) if child.is_none() => {}
                 Some(child_schema)
-                    if !validate(child_schema, entry, &format!("{path}.{key}"), options)? =>
+                    if !validate(
+                        child_schema,
+                        entry,
+                        &format!("{path}.{key}"),
+                        options,
+                        cache,
+                    )? =>
                 {
                     return Ok(false);
                 }
@@ -351,7 +361,7 @@ fn validate(
         }
         if let Some(items) = schema.get("items") {
             for (i, item) in array.iter().enumerate() {
-                if !validate(items, item, &format!("{path}[{i}]"), options)? {
+                if !validate(items, item, &format!("{path}[{i}]"), options, cache)? {
                     return Ok(false);
                 }
             }
@@ -369,7 +379,7 @@ fn validate(
         }
         if let Some(pattern) = schema.get("pattern") {
             let pattern = pattern.as_str().ok_or_else(|| invalid("pattern"))?;
-            if !regex_engine::matches(pattern, text, path, options)? {
+            if !regex_engine::matches_cached(cache, pattern, text, path, options)? {
                 return Ok(false);
             }
         }
@@ -407,7 +417,7 @@ fn validate(
             let clauses = clauses.as_array().ok_or_else(|| invalid(name))?;
             let mut count = 0;
             for clause in clauses {
-                if validate(clause, value, path, options)? {
+                if validate(clause, value, path, options, cache)? {
                     count += 1;
                 }
             }

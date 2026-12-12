@@ -9,7 +9,7 @@ use super::cancel::{self, CancellationKind};
 use super::transition::{TransitionError, load_attempt, load_task};
 use crate::{
     enums::{AttemptState, LaunchPhase, TaskState},
-    error::WorkStoreError,
+    error::{WorkStoreError, backend},
     model::TaskPlan,
     task::HandoverSinkKind,
 };
@@ -253,10 +253,6 @@ pub fn cancel_pending_for_session(tx: &Tx<'_>, session_id: &str) -> Result<usize
             [session_id],
         )
         .map_err(backend)
-}
-
-fn backend(error: impl std::fmt::Display) -> WorkStoreError {
-    WorkStoreError::Backend(error.to_string())
 }
 
 /// Attach a validated authored envelope only to a newly admitted request.

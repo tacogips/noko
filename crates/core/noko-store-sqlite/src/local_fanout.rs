@@ -1,4 +1,5 @@
 //! Claim-fenced local branch journal, separate from legacy Array Batch waves.
+use crate::error::backend;
 use crate::{SqliteStore, Tx, attempt_proof, journal, session};
 use noko_session::{
     ExecutionStatus, InvocationKey, LocalFanoutReceipt, LocalFanoutStatus, LocalFanoutWave,
@@ -10,9 +11,6 @@ use std::collections::HashSet;
 
 fn invalid() -> StoreError {
     StoreError::InvocationConflict
-}
-fn backend(e: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(e.to_string())
 }
 
 fn reservation_bytes(reservation: &NestedReservation) -> Result<Vec<u8>, StoreError> {

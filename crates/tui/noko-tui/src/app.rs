@@ -17,6 +17,12 @@ use std::{
 };
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// Index of the needs-you view, whose countdowns depend on wall-clock time.
+const NEEDS_YOU_VIEW: usize = 2;
+/// Idle redraw period. The terminal lives on the draw worker, so the loop cannot
+/// observe a size change that arrives without a resize event; a periodic frame
+/// lets the backend notice it.
+const IDLE_REDRAW_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Run the application on the current terminal, restoring it on exit.
 pub fn run_terminal(
@@ -45,6 +51,7 @@ pub struct App {
     status: HostEvent,
     shell: Shell,
     quit: bool,
+    idle_redraw: Duration,
 }
 
 impl App {
@@ -60,6 +67,7 @@ impl App {
             status: HostEvent::Connecting,
             shell,
             quit: false,
+            idle_redraw: IDLE_REDRAW_INTERVAL,
         }
     }
 
@@ -326,12 +334,17 @@ impl App {
             }
             let _ = done_tx.send(());
         });
+        let mut dirty = true;
+        let mut first_frame = true;
+        let mut last_draw = Instant::now();
         let result = (|| {
             while !self.quit && !cancel.is_cancelled() {
                 let start = Instant::now();
                 loop {
                     match rx.try_recv() {
                         Ok(event) => {
+                            // Keys, mouse, focus, and resize all force a redraw.
+                            dirty = true;
                             self.handle_event(event?);
                             if self.quit {
                                 break;
@@ -349,14 +362,34 @@ impl App {
                 if let Ok(error) = errors.try_recv() {
                     return Err(error);
                 }
-                self.update_host_snapshot();
-                match frames.try_send((self.status.clone(), self.shell.clone())) {
-                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        return Err(errors
-                            .try_recv()
-                            .unwrap_or_else(|_| io::Error::other("terminal output stopped")));
+                // The first pass always re-derives so state set before `run`
+                // is reconciled exactly as a per-frame derivation would.
+                if first_frame || self.bridge.has_changed() {
+                    self.update_host_snapshot();
+                    dirty = true;
+                }
+                // The needs-you view renders a wall-clock countdown and shared
+                // card state that can change without any event.
+                dirty |= self.shell.view == NEEDS_YOU_VIEW;
+                first_frame = false;
+                dirty |= last_draw.elapsed() >= self.idle_redraw;
+                if dirty {
+                    match frames.try_send((self.status.clone(), self.shell.clone())) {
+                        Ok(()) => {
+                            dirty = false;
+                            last_draw = Instant::now();
+                        }
+                        Err(mpsc::TrySendError::Full(_)) => {}
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            return Err(errors
+                                .try_recv()
+                                .unwrap_or_else(|_| io::Error::other("terminal output stopped")));
+                        }
                     }
+                } else if output.is_finished() {
+                    return Err(errors
+                        .try_recv()
+                        .unwrap_or_else(|_| io::Error::other("terminal output stopped")));
                 }
                 if let Some(delay) = FRAME_INTERVAL.checked_sub(start.elapsed()) {
                     thread::sleep(delay);

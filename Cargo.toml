@@ -93,6 +93,7 @@ httpdate = { version = "=1.0.3" }
 boa_engine = { version = "=0.22.0" }
 chrono-tz = { version = "=0.10.4" }
 fancy-regex = { version = "=0.20.2" }
+memchr = { version = "=2.8.3" }
 regex = { version = "=1.13.2" }
 regex-syntax = { version = "=0.8.12" }
 ring = { version = "=0.17.14" }
@@ -169,6 +170,26 @@ split-debuginfo = "unpacked"
 [profile.dev.package."*"]
 # Skip debug info for third-party dependencies in dev builds to accelerate codegen and linking.
 debug = 0
+
+# The bundled SQLite amalgamation and the hashing/regex cores dominate test runtime when
+# built at opt-level 0. They compile once and are cached, so optimize them in dev builds.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.ring]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.aho-corasick]
+opt-level = 3
+
+[profile.dev.package.memchr]
+opt-level = 3
 
 [profile.release]
 lto = true

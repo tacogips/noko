@@ -123,9 +123,14 @@ pub async fn read_rate_limits(
         &ChildEnvironment::new(),
     )
     .map_err(|error| AgentError::Process(error.to_string()))?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stdin = child.stdin.take().expect("piped stdin");
-    let mut stderr = child.stderr.take().expect("piped stderr");
+    let missing = |what: &str| AgentError::Transport {
+        code: -32012,
+        message: format!("missing {what}"),
+        unknown_outcome: true,
+    };
+    let stdout = child.stdout.take().ok_or_else(|| missing("stdout"))?;
+    let stdin = child.stdin.take().ok_or_else(|| missing("stdin"))?;
+    let mut stderr = child.stderr.take().ok_or_else(|| missing("stderr"))?;
     let overflow = Arc::new(AtomicBool::new(false));
     let transport = Arc::new(CodexIngressFilterTransport::from_streams(
         stdout, stdin, overflow,

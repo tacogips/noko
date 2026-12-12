@@ -56,11 +56,37 @@ fn append_sensitive(buffer: &mut Zeroizing<Vec<u8>>, bytes: &[u8]) {
     buffer.extend_from_slice(bytes);
 }
 
+/// Replace every secret occurrence in `line` with a marker; at each offset the
+/// longest matching secret wins and scanning resumes after the match.
+fn redact_line(line: &[u8], secrets: &[Zeroizing<Vec<u8>>]) -> Zeroizing<Vec<u8>> {
+    let mut redacted = Zeroizing::new(Vec::new());
+    let mut run_start = 0;
+    let mut i = 0;
+    while i < line.len() {
+        if let Some(secret) = secrets
+            .iter()
+            .filter(|s| line[i..].starts_with(s.as_slice()))
+            .max_by_key(|s| s.len())
+        {
+            append_sensitive(&mut redacted, &line[run_start..i]);
+            append_sensitive(&mut redacted, b"[REDACTED]");
+            i += secret.len();
+            run_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    append_sensitive(&mut redacted, &line[run_start..]);
+    redacted
+}
+
 pub(super) fn framer(
     output: PluginStreamOutput,
     secrets: Vec<Zeroizing<Vec<u8>>>,
     cancel: CancellationToken,
 ) -> (Arc<Mutex<State>>, OutputCallback) {
+    // An empty secret never matches, so it is dropped up front.
+    let secrets: Vec<_> = secrets.into_iter().filter(|s| !s.is_empty()).collect();
     let state = Arc::new(Mutex::new(State::default()));
     let shared = state.clone();
     let callback = Arc::new(move |kind, bytes: &[u8]| {
@@ -71,42 +97,38 @@ pub(super) fn framer(
         if state.sink_stopped {
             return;
         }
-        for &byte in bytes {
-            if byte == b'\n' {
-                if state.oversized {
-                    state.oversized = false;
-                    continue;
-                }
-                let mut redacted = Zeroizing::new(Vec::new());
-                let mut i = 0;
-                while i < state.pending.len() {
-                    if let Some(secret) = secrets
-                        .iter()
-                        .filter(|s| !s.is_empty() && state.pending[i..].starts_with(s.as_slice()))
-                        .max_by_key(|s| s.len())
-                    {
-                        append_sensitive(&mut redacted, b"[REDACTED]");
-                        i += secret.len();
-                    } else {
-                        append_sensitive(&mut redacted, &state.pending[i..i + 1]);
-                        i += 1;
-                    }
-                }
-                state.pending.zeroize();
-                state.delivered_lines += 1;
-                if !(output.sink)(&redacted) {
-                    state.sink_stopped = true;
-                    cancel.cancel();
-                    return;
-                }
-            } else if !state.oversized {
-                if state.pending.len() == output.max_line_bytes {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let newline = rest.iter().position(|&byte| byte == b'\n');
+            let segment = &rest[..newline.unwrap_or(rest.len())];
+            rest = &rest[newline.map_or(rest.len(), |at| at + 1)..];
+            if !state.oversized && !segment.is_empty() {
+                if segment.len() > output.max_line_bytes - state.pending.len() {
                     state.pending.zeroize();
                     state.oversized = true;
                     state.discarded_oversized_lines += 1;
                 } else {
-                    append_sensitive(&mut state.pending, &[byte]);
+                    append_sensitive(&mut state.pending, segment);
                 }
+            }
+            if newline.is_none() {
+                break;
+            }
+            if state.oversized {
+                state.oversized = false;
+                continue;
+            }
+            let line = std::mem::take(&mut state.pending);
+            state.delivered_lines += 1;
+            let keep_going = if secrets.is_empty() {
+                (output.sink)(&line)
+            } else {
+                (output.sink)(&redact_line(&line, &secrets))
+            };
+            if !keep_going {
+                state.sink_stopped = true;
+                cancel.cancel();
+                return;
             }
         }
     });

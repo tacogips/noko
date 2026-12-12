@@ -1,5 +1,6 @@
 use super::STDERR_TAIL_BYTES;
 use noko_redact::Redactor;
+use std::collections::VecDeque;
 
 /// Frames byte records without buffering beyond the configured line limit.
 pub struct BoundedLineFramer {
@@ -39,7 +40,7 @@ impl BoundedLineFramer {
 /// Retains the last redacted stderr bytes.
 #[derive(Default)]
 pub struct StderrTail {
-    bytes: Vec<u8>,
+    bytes: VecDeque<u8>,
 }
 impl StderrTail {
     pub fn new() -> Self {
@@ -47,11 +48,51 @@ impl StderrTail {
     }
     pub fn push(&mut self, line: &[u8], redactor: &Redactor) {
         self.bytes.extend(redactor.redact_bytes(line));
-        if self.bytes.len() > STDERR_TAIL_BYTES {
-            self.bytes.drain(..self.bytes.len() - STDERR_TAIL_BYTES);
+        let excess = self.bytes.len().saturating_sub(STDERR_TAIL_BYTES);
+        if excess > 0 {
+            self.bytes.drain(..excess);
         }
     }
     pub fn as_string(&self) -> String {
-        String::from_utf8_lossy(&self.bytes).into_owned()
+        let (front, back) = self.bytes.as_slices();
+        if back.is_empty() {
+            return String::from_utf8_lossy(front).into_owned();
+        }
+        let mut joined = Vec::with_capacity(self.bytes.len());
+        joined.extend_from_slice(front);
+        joined.extend_from_slice(back);
+        String::from_utf8_lossy(&joined).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stderr_tail_keeps_last_cap_bytes() {
+        let redactor = Redactor::new();
+        let mut tail = StderrTail::new();
+        assert_eq!(tail.as_string(), "");
+        for i in 0..1000 {
+            tail.push(format!("line-{i}\n").as_bytes(), &redactor);
+        }
+        let text = tail.as_string();
+        assert_eq!(text.len(), STDERR_TAIL_BYTES);
+        assert!(text.ends_with("line-999\n"));
+        let mut expected = String::new();
+        for i in 0..1000 {
+            expected.push_str(&format!("line-{i}\n"));
+        }
+        assert_eq!(text, expected[expected.len() - STDERR_TAIL_BYTES..]);
+    }
+
+    #[test]
+    fn stderr_tail_single_oversized_line() {
+        let redactor = Redactor::new();
+        let mut tail = StderrTail::new();
+        let line = vec![b'a'; STDERR_TAIL_BYTES + 10];
+        tail.push(&line, &redactor);
+        assert_eq!(tail.as_string().len(), STDERR_TAIL_BYTES);
     }
 }

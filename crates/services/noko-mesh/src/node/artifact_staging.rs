@@ -385,12 +385,11 @@ mod tests {
         ("peer".into(), 1, name.into(), 1, 0)
     }
     fn header(name: &str, bytes: &[u8]) -> ArtifactHeader {
-        let hash = ring::digest::digest(&ring::digest::SHA256, bytes);
         ArtifactHeader {
             purpose: crate::framing::ArtifactPurpose::Output,
             task_id: name.into(),
             attempt_id: 1,
-            sha256: hash.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
+            sha256: crate::util::sha256_hex(bytes),
             byte_len: bytes.len() as u64,
             media_type: "text/plain".into(),
         }

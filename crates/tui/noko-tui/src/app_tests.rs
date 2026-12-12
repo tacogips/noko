@@ -416,6 +416,103 @@ fn run_with_events_quits_while_terminal_draw_is_blocked() {
 }
 
 #[test]
+fn idle_loop_draws_only_when_dirty() {
+    let (entered, entered_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    for _ in 0..1000 {
+        release.send(()).expect("pre-release draws");
+    }
+    let backend = BlockingBackend {
+        inner: TestBackend::new(80, 24),
+        entered,
+        release: release_rx,
+    };
+    let terminal = Terminal::new(backend).expect("terminal");
+    let (ui, host) = channel();
+    let (events, event_rx) = mpsc::channel();
+    let runner = thread::spawn(move || {
+        let mut app = App::new(ui);
+        // Disable the periodic redraw so the quiet checks cannot be disturbed.
+        app.idle_redraw = Duration::from_secs(3600);
+        app.run_with_events(terminal, event_rx)
+    });
+    // Generous bound: the machine may be heavily loaded.
+    let wait = Duration::from_secs(30);
+    let expect_draw = || {
+        entered_rx.recv_timeout(wait).expect("a frame is drawn");
+    };
+    // Let in-flight frames land, then count what is left.
+    let quiet = |pause: Duration| {
+        thread::sleep(pause);
+        entered_rx.try_iter().count()
+    };
+    // First frame is drawn, then the idle loop stays quiet.
+    expect_draw();
+    let _ = quiet(Duration::from_millis(200));
+    assert_eq!(quiet(Duration::from_millis(300)), 0);
+    // A host snapshot change triggers a redraw.
+    host.events.send(HostEvent::Ready).expect("host event");
+    expect_draw();
+    let _ = quiet(Duration::from_millis(200));
+    assert_eq!(quiet(Duration::from_millis(300)), 0);
+    // Input (including resize) triggers a redraw.
+    events.send(Ok(Event::Resize(80, 24))).expect("resize");
+    expect_draw();
+    // The needs-you view keeps redrawing for its wall-clock countdown.
+    events
+        .send(Ok(Event::Key(KeyEvent::new(
+            KeyCode::Char('3'),
+            KeyModifiers::NONE,
+        ))))
+        .expect("view key");
+    expect_draw();
+    expect_draw();
+    expect_draw();
+    events
+        .send(Ok(Event::Key(KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+        ))))
+        .expect("quit");
+    assert!(runner.join().expect("runner").is_ok());
+}
+
+#[test]
+fn idle_loop_redraws_periodically_without_events() {
+    let (entered, entered_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    for _ in 0..1000 {
+        release.send(()).expect("pre-release draws");
+    }
+    let backend = BlockingBackend {
+        inner: TestBackend::new(80, 24),
+        entered,
+        release: release_rx,
+    };
+    let terminal = Terminal::new(backend).expect("terminal");
+    let (ui, _host) = channel();
+    let (events, event_rx) = mpsc::channel();
+    let runner = thread::spawn(move || {
+        let mut app = App::new(ui);
+        app.idle_redraw = Duration::from_millis(50);
+        app.run_with_events(terminal, event_rx)
+    });
+    // The first frame plus at least two periodic frames, with no event sent.
+    for _ in 0..3 {
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("a periodic frame is drawn");
+    }
+    events
+        .send(Ok(Event::Key(KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+        ))))
+        .expect("quit");
+    assert!(runner.join().expect("runner").is_ok());
+}
+
+#[test]
 fn input_loop_exits_when_receiver_is_dropped() {
     let (tx, rx) = mpsc::sync_channel(1);
     let (started, started_rx) = mpsc::channel();

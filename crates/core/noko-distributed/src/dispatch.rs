@@ -88,14 +88,11 @@ impl QueuedNodeExecutor {
             if self.clock.now() >= deadline {
                 return Err("remote execution deadline exceeded".into());
             }
-            let jobs = self
+            let job = self
                 .controller
-                .list_jobs()
+                .get_job(id)
                 .await
-                .map_err(|e| e.to_string())?;
-            let job = jobs
-                .into_iter()
-                .find(|job| job.id == id)
+                .map_err(|e| e.to_string())?
                 .ok_or("remote job missing")?;
             if !assigned && let Some(lease) = &job.lease {
                 self.events

@@ -77,15 +77,30 @@ impl Redactor {
             return;
         }
         self.secrets.push(secret);
+        self.sort_secrets();
+    }
+
+    /// Orders secrets by descending length; the stable sort keeps insertion order for ties.
+    fn sort_secrets(&mut self) {
         self.secrets
             .sort_by_key(|s| std::cmp::Reverse(s.as_str().len()));
     }
 
     /// Registers explicitly supplied environment values without reading the environment.
     pub fn register_env_values(&mut self, values: impl IntoIterator<Item = String>) {
+        // One stable sort at the end orders ties exactly as per-insert sorting did.
         for value in values {
-            self.register_secret(value);
+            let secret = Secret::new(value);
+            let text = secret.as_str();
+            if text.len() < self.min_secret_len
+                || text.trim().is_empty()
+                || self.secrets.iter().any(|known| known.as_str() == text)
+            {
+                continue;
+            }
+            self.secrets.push(secret);
         }
+        self.sort_secrets();
     }
 
     /// Registers an explicitly supplied credential, including whitespace-only values.
@@ -96,8 +111,7 @@ impl Redactor {
         let value = secret.as_str();
         if !value.is_empty() && !self.secrets.iter().any(|known| known.as_str() == value) {
             self.secrets.push(secret);
-            self.secrets
-                .sort_by_key(|s| std::cmp::Reverse(s.as_str().len()));
+            self.sort_secrets();
         }
     }
 
@@ -109,8 +123,14 @@ impl Redactor {
     /// Replaces registered secrets in valid UTF-8 text.
     #[must_use]
     pub fn redact_str(&self, input: &str) -> String {
+        let matches = self.reserve_matches(input.as_bytes());
+        if matches.is_empty() {
+            return input.to_owned();
+        }
         // Matching a valid UTF-8 secret in valid UTF-8 input preserves character boundaries.
-        String::from_utf8_lossy(&self.redact_bytes(input.as_bytes())).into_owned()
+        let output = Self::replace_ranges(input.as_bytes(), &matches);
+        String::from_utf8(output)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
     }
 
     /// Replaces registered secrets in arbitrary bytes without decoding the input.
@@ -119,9 +139,14 @@ impl Redactor {
     /// matches, not to the length of the input.
     #[must_use]
     pub fn redact_bytes(&self, input: &[u8]) -> Vec<u8> {
+        Self::replace_ranges(input, &self.reserve_matches(input))
+    }
+
+    /// Copies `input`, replacing each ascending, disjoint range with the marker.
+    fn replace_ranges(input: &[u8], matches: &[(usize, usize)]) -> Vec<u8> {
         let mut output = Vec::with_capacity(input.len());
         let mut pos = 0;
-        for (start, end) in self.reserve_matches(input) {
+        for &(start, end) in matches {
             output.extend_from_slice(&input[pos..start]);
             output.extend_from_slice(REDACTED_MARKER.as_bytes());
             pos = end;
@@ -139,8 +164,16 @@ impl Redactor {
         let mut found = Vec::new();
         for secret in &self.secrets {
             let needle = secret.as_str().as_bytes();
+            // Built per call, never stored: a finder keeps its own copy of the
+            // needle, which would escape the zeroing done by `Secret`.
+            let finder = memchr::memmem::Finder::new(needle);
             let (mut pos, mut next) = (0, 0);
             while pos + needle.len() <= input.len() {
+                // Offsets before the next occurrence cannot match, so skip them.
+                let Some(offset) = finder.find(&input[pos..]) else {
+                    break;
+                };
+                pos += offset;
                 while reserved.get(next).is_some_and(|&(_, end)| end <= pos) {
                     next += 1;
                 }
@@ -148,11 +181,10 @@ impl Redactor {
                 match reserved.get(next) {
                     // Every start before `taken_end` overlaps this reservation.
                     Some(&(start, taken_end)) if start < end => pos = taken_end,
-                    _ if &input[pos..end] == needle => {
+                    _ => {
                         found.push((pos, end));
                         pos = end;
                     }
-                    _ => pos += 1,
                 }
             }
             if !found.is_empty() {
@@ -172,33 +204,42 @@ impl Redactor {
 /// are pagination fields such as `next_page_token`.
 #[must_use]
 pub fn is_sensitive_key(key: &str) -> bool {
-    let normalized: String = key
-        .chars()
-        .filter(|c| *c != '-' && *c != '_')
-        .flat_map(char::to_lowercase)
-        .collect();
+    // Longest sensitive name is 18 bytes; no allocation for anything longer.
+    let mut normalized = [0u8; 24];
+    let mut len = 0;
+    for c in key.chars().filter(|c| *c != '-' && *c != '_') {
+        // Every sensitive name is ASCII. A non-ASCII char lowercases to non-ASCII
+        // or, for U+212A KELVIN SIGN, to 'k' (kept for equivalence below).
+        for lower in c.to_lowercase() {
+            if !lower.is_ascii() || len == normalized.len() {
+                return false;
+            }
+            normalized[len] = lower as u8;
+            len += 1;
+        }
+    }
     matches!(
-        normalized.as_str(),
-        "authorization"
-            | "proxyauthorization"
-            | "cookie"
-            | "token"
-            | "secret"
-            | "password"
-            | "apikey"
-            | "privatekey"
-            | "clientsecret"
-            | "pairingcode"
-            | "accesstoken"
-            | "refreshtoken"
-            | "idtoken"
-            | "xapikey"
-            | "setcookie"
-            | "jwt"
-            | "credentials"
-            | "secretkey"
-            | "passphrase"
-            | "assertion"
+        &normalized[..len],
+        b"authorization"
+            | b"proxyauthorization"
+            | b"cookie"
+            | b"token"
+            | b"secret"
+            | b"password"
+            | b"apikey"
+            | b"privatekey"
+            | b"clientsecret"
+            | b"pairingcode"
+            | b"accesstoken"
+            | b"refreshtoken"
+            | b"idtoken"
+            | b"xapikey"
+            | b"setcookie"
+            | b"jwt"
+            | b"credentials"
+            | b"secretkey"
+            | b"passphrase"
+            | b"assertion"
     )
 }
 

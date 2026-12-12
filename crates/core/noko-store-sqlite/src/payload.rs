@@ -1,4 +1,5 @@
 //! Payload reachability and guarded family deletion.
+use crate::error::backend;
 use crate::{
     policy::{FamilyDeletionInput, decide_family_deletion},
     tx::Tx,
@@ -9,9 +10,6 @@ use noko_session::{
 };
 use rusqlite::params;
 use std::collections::HashSet;
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 
 /// Sweep payloads without incoming execution, journal, or surviving fragment references.
 pub fn release_unreferenced_payloads(tx: &Tx<'_>) -> Result<u64, StoreError> {

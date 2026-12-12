@@ -1,4 +1,5 @@
 //! Durable, runner-owned fanout join publication.
+use crate::error::backend;
 use crate::{SqliteStore, Tx, attempt_proof, journal, session};
 use noko_memory::digest::{canonical_json, sha256_hex};
 use noko_session::{
@@ -10,7 +11,7 @@ use noko_workflow::model::{StepId, WorkflowId};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const MAX_BYTES: usize = 16_000_000;
 const MAX_BRANCHES: usize = 10_000;
@@ -60,9 +61,6 @@ pub enum FanoutTerminalStatus {
     Failed,
 }
 
-fn backend(e: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(e.to_string())
-}
 fn invalid() -> StoreError {
     StoreError::InvocationConflict
 }
@@ -159,7 +157,7 @@ fn validate_wave(w: &FanoutJoinWave) -> Result<(), StoreError> {
     bytes(&serde_json::to_value(w).map_err(backend)?)?;
     Ok(())
 }
-fn check_scope(tx: &Tx<'_>, key: &FanoutJoinKey) -> Result<(), StoreError> {
+fn check_scope(tx: &Tx<'_>, key: &FanoutJoinKey) -> Result<SessionSnapshot, StoreError> {
     let parent = session::load(tx, &key.parent_session_id)?;
     if parent.workflow_id != key.workflow_id
         || !parent.executions.iter().any(|e| {
@@ -168,7 +166,7 @@ fn check_scope(tx: &Tx<'_>, key: &FanoutJoinKey) -> Result<(), StoreError> {
     {
         return Err(invalid());
     }
-    Ok(())
+    Ok(parent)
 }
 fn query(tx: &Tx<'_>, key: &FanoutJoinKey) -> Result<Option<(String, Option<String>)>, StoreError> {
     let p = scope(key)?;
@@ -290,7 +288,7 @@ impl SqliteStore {
                 params![expected.session_id.as_str(), owner, generation, key.source_execution_id.as_str()], |row| row.get(0),
             ).map_err(backend)?;
             if !proven { return Err(invalid()); }
-            session::save_claimed_authorized(tx, next, false, None)?;
+            session::save_claimed_authorized_with_stored(tx, next, Some(expected), false, None)?;
             let join = publish(tx, key)?;
             let mut delivered = next.clone();
             let destination = wave.join_step_id.as_ref().ok_or_else(invalid)?;
@@ -342,7 +340,7 @@ impl SqliteStore {
     }
 }
 fn publish(tx: &Tx<'_>, key: &FanoutJoinKey) -> Result<Value, StoreError> {
-    check_scope(tx, key)?;
+    let parent = check_scope(tx, key)?;
     let (wave_json, old) = query(tx, key)?.ok_or(StoreError::NotFound)?;
     let wave: FanoutJoinWave = serde_json::from_str(&wave_json).map_err(backend)?;
     validate_wave(&wave)?;
@@ -376,13 +374,14 @@ fn publish(tx: &Tx<'_>, key: &FanoutJoinKey) -> Result<Value, StoreError> {
     if matching.len() != wave.branches.len() {
         return Err(invalid());
     }
+    let mut by_key = HashMap::with_capacity(matching.len());
+    for entry in &matching {
+        by_key.entry(&entry.reservation.key).or_insert(*entry);
+    }
     let mut branches = Vec::new();
     let mut complete = true;
     for (index, b) in wave.branches.iter().enumerate() {
-        let e = matching
-            .iter()
-            .find(|e| e.reservation.key == b.invocation_key)
-            .ok_or_else(invalid)?;
+        let e = by_key.get(&b.invocation_key).ok_or_else(invalid)?;
         if e.is_fenced()
             || !matches!(
                 e.phase,
@@ -392,7 +391,6 @@ fn publish(tx: &Tx<'_>, key: &FanoutJoinKey) -> Result<Value, StoreError> {
             return Err(invalid());
         }
         let child = session::load(tx, &e.reservation.child_session_id)?;
-        let parent = session::load(tx, &key.parent_session_id)?;
         if child.parent_session_id.as_ref() != Some(&key.parent_session_id)
             || child.root_session_id != parent.root_session_id
             || child.workflow_id != key.workflow_id

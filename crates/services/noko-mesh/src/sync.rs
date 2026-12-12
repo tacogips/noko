@@ -174,7 +174,7 @@ impl crate::delegate_main::WorkspaceExporter for BundleExporter {
                 }
             };
             validate_sync_mode(mode)?;
-            if !matches!(base.len(), 40 | 64) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !crate::util::is_commit_id(base) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "invalid base commit",
@@ -520,7 +520,7 @@ impl crate::delegate_sub::WorkspaceImporter for BundleImporter {
             let base = spec.base_commit.as_deref().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "missing base commit")
             })?;
-            if !matches!(base.len(), 40 | 64) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !crate::util::is_commit_id(base) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "invalid base commit",
@@ -849,11 +849,7 @@ impl crate::delegate_sub::WorkspaceImporter for BundleImporter {
         let bytes = root
             .read_file("result.bundle", header.byte_len)
             .map_err(io::Error::other)?;
-        let hash: String = ring::digest::digest(&ring::digest::SHA256, &bytes)
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let hash = crate::util::sha256_hex(&bytes);
         if bytes.len() as u64 != header.byte_len || hash != header.sha256 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -886,7 +882,7 @@ impl crate::delegate_sub::WorkspaceImporter for BundleImporter {
                 .with_file_name(format!("{attempt}.meta"))
                 .canonicalize()?;
             let base = std::fs::read_to_string(metadata.join("base"))?;
-            if !matches!(base.len(), 40 | 64) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !crate::util::is_commit_id(&base) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid base commit",
@@ -927,11 +923,7 @@ impl crate::delegate_sub::WorkspaceImporter for BundleImporter {
             )
             .await?;
             let bytes = std::fs::read(&result)?;
-            let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let sha256 = crate::util::sha256_hex(&bytes);
             Ok(Some(crate::framing::ArtifactHeader {
                 purpose: crate::framing::ArtifactPurpose::Patch,
                 task_id: task.into(),
@@ -962,11 +954,7 @@ fn verified_artifact(
     }
     let path = dir.join(&header.sha256);
     let bytes = std::fs::read(&path)?;
-    let hash: String = ring::digest::digest(&ring::digest::SHA256, &bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hash = crate::util::sha256_hex(&bytes);
     if bytes.len() as u64 != header.byte_len || hash != header.sha256 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+memchr = { workspace = true }
 serde_json = { workspace = true }
 noko-workspace-hack = { version = "0.1", path = "../noko-workspace-hack" }
 

@@ -1,5 +1,5 @@
 //! Additive upgrade of Phase 4A attempt metadata.
-use crate::error::WorkStoreError;
+use crate::error::{WorkStoreError, backend};
 use noko_store_sqlite::Tx;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -50,10 +50,6 @@ pub fn upgrade_phase4a_attempts(tx: &Tx<'_>, database_path: &Path) -> Result<(),
     Ok(())
 }
 
-fn backend(error: impl std::fmt::Display) -> WorkStoreError {
-    WorkStoreError::Backend(error.to_string())
-}
-
 /// Initialize work tables in a caller-owned immediate transaction.
 ///
 /// Existing Phase 4A rows are preserved. A caller must roll back the transaction
@@ -98,6 +94,10 @@ CREATE TABLE IF NOT EXISTS work_evidence (id TEXT PRIMARY KEY, task_id TEXT NOT 
 CREATE TABLE IF NOT EXISTS work_findings (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES work_tasks(id), session_id TEXT REFERENCES work_attempts(session_id) ON DELETE SET NULL, payload_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS work_hosts (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS work_handovers (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES work_tasks(id), session_id TEXT REFERENCES work_attempts(session_id) ON DELETE SET NULL, payload_json TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS work_decisions_task_session ON work_decisions(task_id, session_id);
+CREATE INDEX IF NOT EXISTS work_evidence_task_session ON work_evidence(task_id, session_id);
+CREATE INDEX IF NOT EXISTS work_findings_task_session ON work_findings(task_id, session_id);
+CREATE INDEX IF NOT EXISTS work_handovers_task ON work_handovers(task_id);
 CREATE TABLE IF NOT EXISTS work_handover_requests (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES work_attempts(session_id) ON DELETE CASCADE, consumed INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS one_unconsumed_handover_request ON work_handover_requests(session_id) WHERE consumed = 0;
 ";

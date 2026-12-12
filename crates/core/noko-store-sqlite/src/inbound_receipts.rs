@@ -43,7 +43,7 @@ pub(crate) fn migrate(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     if !columns.iter().any(|column| column == "outcome") {
         conn.execute_batch("ALTER TABLE workflow_inbound_receipt_state ADD COLUMN outcome TEXT NOT NULL DEFAULT 'uncertain'; ALTER TABLE workflow_inbound_receipt_state ADD COLUMN terminal_at INTEGER;").map_err(|e| StoreError::Backend(e.to_string()))?;
     }
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS inbound_receipt_terminal_retention ON workflow_inbound_receipt_state(origin, terminal_at);").map_err(|e| StoreError::Backend(e.to_string()))?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS inbound_receipt_terminal_retention ON workflow_inbound_receipt_state(origin, terminal_at); CREATE INDEX IF NOT EXISTS inbound_receipt_by_session ON workflow_inbound_receipt_state(session_id);").map_err(|e| StoreError::Backend(e.to_string()))?;
     Ok(())
 }
 

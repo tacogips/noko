@@ -15,6 +15,9 @@ use std::{
 };
 
 const MAX_PACKET: usize = 256;
+/// Largest output fragment carried by one single-datagram helper reply
+/// (`ReadOutput` and `Progress`).
+const OUTPUT_FRAGMENT_BYTES: usize = 256;
 const MAX_COMMANDS: u8 = 16;
 
 /// Operations on a single grant-owned attempt. Unknown fields are rejected.
@@ -185,7 +188,7 @@ impl<'a> HelperSession<'a> {
             if offset > data.len() {
                 return HelperReply::Denied;
             }
-            let end = offset.saturating_add(256).min(data.len());
+            let end = offset.saturating_add(OUTPUT_FRAGMENT_BYTES).min(data.len());
             return HelperReply::Output {
                 bytes: data[offset..end].to_vec(),
             };
@@ -256,10 +259,11 @@ impl<'a> HelperSession<'a> {
             HelperCommand::Start if self.state == State::Created => {
                 self.state = State::Uncertain;
                 if attempt
-                    .configure_output(
+                    .configure_output_chunked(
                         self.launch.stdout_limit,
                         self.launch.stderr_limit,
                         self.launch.output_limit,
+                        OUTPUT_FRAGMENT_BYTES,
                     )
                     .is_err()
                 {
@@ -542,6 +546,15 @@ mod tests {
         let reply = HelperReply::Output {
             bytes: vec![255; 256],
         };
+        assert!(serde_json::to_vec(&reply).unwrap().len() < 2048);
+    }
+    #[test]
+    fn progress_fragment_at_the_helper_bound_fits_one_datagram() {
+        let reply = HelperReply::Progress {
+            stderr: true,
+            bytes: vec![255; OUTPUT_FRAGMENT_BYTES],
+        };
+        assert_eq!(OUTPUT_FRAGMENT_BYTES, 256);
         assert!(serde_json::to_vec(&reply).unwrap().len() < 2048);
     }
     #[test]

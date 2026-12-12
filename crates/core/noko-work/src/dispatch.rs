@@ -1,5 +1,10 @@
 //! Strictly read-only task preview and transaction-bound launch authorization.
-use crate::{error::WorkStoreError, ids::TaskId, task::Task, workstore};
+use crate::{
+    error::{WorkStoreError, backend},
+    ids::TaskId,
+    task::Task,
+    workstore,
+};
 use chrono::{DateTime, Utc};
 use noko_store_sqlite::Tx;
 use rusqlite::OptionalExtension;
@@ -83,8 +88,4 @@ impl TaskDispatcher {
             tx, session_id, token, credential, now,
         )
     }
-}
-
-fn backend(error: impl std::fmt::Display) -> WorkStoreError {
-    WorkStoreError::Backend(error.to_string())
 }

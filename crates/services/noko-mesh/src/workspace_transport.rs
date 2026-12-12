@@ -64,11 +64,7 @@ impl WorkspaceStaging {
                 "trailing artifact bytes",
             ));
         }
-        let hash: String = ring::digest::digest(&ring::digest::SHA256, &bytes)
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let hash = crate::util::sha256_hex(&bytes);
         if hash != header.sha256 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -122,11 +118,7 @@ pub(crate) async fn send(
             "workspace artifact too large",
         ));
     }
-    let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let sha256 = crate::util::sha256_hex(&bytes);
     let header = ArtifactHeader {
         purpose,
         task_id: task.to_owned(),

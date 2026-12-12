@@ -1,5 +1,6 @@
 //! Durable node epochs and peer handshake fencing.
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::{
     ids::TailcatPeerId,
@@ -99,9 +100,60 @@ pub fn start_node_epoch(app_root: &Path) -> Result<NodeEpochGuard, HandshakeErro
 #[derive(Debug, Clone)]
 pub struct HandshakeStore {
     root: PathBuf,
+    /// Write connection, opened and migrated once; guards are never held
+    /// across an `.await`.
+    db: Arc<Mutex<OpenDb>>,
+    /// Separate read connection so reads never queue behind a writer holding
+    /// `BEGIN IMMEDIATE`.
+    read_db: Arc<Mutex<OpenDb>>,
     role: NodeRole,
     env_id: String,
 }
+/// Connection plus the identity of the database file it was opened on.
+#[derive(Debug)]
+struct OpenDb {
+    conn: Connection,
+    file: Option<FileId>,
+}
+
+/// Device and inode of the database file; `None` where unavailable.
+#[derive(Debug, PartialEq, Eq)]
+struct FileId(u64, u64);
+
+impl std::ops::Deref for OpenDb {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+impl std::ops::DerefMut for OpenDb {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}
+
+fn file_id(root: &Path) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(database_path(root)).ok()?;
+        Some(FileId(meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        None
+    }
+}
+
+fn open_tracked(root: &Path) -> Result<OpenDb, HandshakeError> {
+    let conn = open_database(root)?;
+    Ok(OpenDb {
+        conn,
+        file: file_id(root),
+    })
+}
+
 fn role_text(role: NodeRole) -> &'static str {
     match role {
         NodeRole::Main => "main",
@@ -109,15 +161,39 @@ fn role_text(role: NodeRole) -> &'static str {
     }
 }
 impl HandshakeStore {
+    /// Lock the shared connection. The database file is checked by identity
+    /// on every call, so a replaced or removed file is reopened (or fails)
+    /// exactly as a per-call open would. A poisoned lock is recovered because
+    /// every transaction is rolled back when its guard unwinds.
+    fn conn(&self) -> Result<MutexGuard<'_, OpenDb>, HandshakeError> {
+        self.lock_checked(&self.db)
+    }
+    /// Lock the read connection, with the same identity check as `conn`.
+    fn read_conn(&self) -> Result<MutexGuard<'_, OpenDb>, HandshakeError> {
+        self.lock_checked(&self.read_db)
+    }
+    fn lock_checked<'a>(
+        &self,
+        slot: &'a Mutex<OpenDb>,
+    ) -> Result<MutexGuard<'a, OpenDb>, HandshakeError> {
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if file_id(&self.root) != guard.file {
+            *guard = open_tracked(&self.root)?;
+        }
+        Ok(guard)
+    }
     /// Open the store for the local environment.
     pub fn open(
         app_root: &Path,
         role: NodeRole,
         env_id: impl Into<String>,
     ) -> Result<Self, HandshakeError> {
-        open_database(app_root)?;
+        let db = open_tracked(app_root)?;
+        let read_db = open_tracked(app_root)?;
         Ok(Self {
             root: app_root.to_owned(),
+            db: Arc::new(Mutex::new(db)),
+            read_db: Arc::new(Mutex::new(read_db)),
             role,
             env_id: env_id.into(),
         })
@@ -129,7 +205,7 @@ impl HandshakeStore {
         peer_id: &TailcatPeerId,
         role: NodeRole,
     ) -> Result<(), HandshakeError> {
-        let mut db = open_database(&self.root)?;
+        let mut db = self.conn()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO peers(env_id,peer_id,role) VALUES(?1,?2,?3) ON CONFLICT(env_id) DO UPDATE SET peer_id=excluded.peer_id,role=excluded.role", params![env_id, peer_id.to_string(), role_text(role)])?;
         tx.execute(
@@ -141,23 +217,18 @@ impl HandshakeStore {
     }
     /// Check whether a resolved transport identity is enrolled.
     pub fn is_enrolled(&self, peer: &TailcatPeerId) -> Result<bool, HandshakeError> {
-        let db = open_database(&self.root)?;
+        let db = self.read_conn()?;
         Ok(db
-            .query_row(
-                "SELECT 1 FROM peers WHERE peer_id=?1",
-                [peer.to_string()],
-                |_| Ok(()),
-            )
+            .prepare_cached("SELECT 1 FROM peers WHERE peer_id=?1")?
+            .query_row([peer.to_string()], |_| Ok(()))
             .optional()?
             .is_some())
     }
     /// Read the current binding for session fencing.
     pub fn binding(&self, env_id: &str) -> Result<Option<PeerBinding>, HandshakeError> {
-        let db = open_database(&self.root)?;
-        db.query_row(
-            "SELECT active_bot,known_epoch FROM peer_bindings WHERE env_id=?1",
-            [env_id],
-            |r| {
+        let db = self.read_conn()?;
+        db.prepare_cached("SELECT active_bot,known_epoch FROM peer_bindings WHERE env_id=?1")?
+            .query_row([env_id], |r| {
                 Ok(PeerBinding {
                     env_id: env_id.to_owned(),
                     active_bot: r.get(0)?,
@@ -169,10 +240,9 @@ impl HandshakeStore {
                         )
                     })?,
                 })
-            },
-        )
-        .optional()
-        .map_err(Into::into)
+            })
+            .optional()
+            .map_err(Into::into)
     }
     /// Publish a bundle while holding the same database write lock as session fencing.
     pub(crate) fn publish_bundle(
@@ -181,7 +251,7 @@ impl HandshakeStore {
         bot: &str,
         publish: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let mut db = open_database(&self.root).map_err(std::io::Error::other)?;
+        let mut db = self.conn().map_err(std::io::Error::other)?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(std::io::Error::other)?;
@@ -214,9 +284,9 @@ impl HandshakeStore {
         if !matches!(phase, ConnPhase::Unauthenticated) {
             return Err(HandshakeError::ConnectionClosed);
         }
-        let mut db = open_database(&self.root)?;
+        let mut db = self.conn()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let peer: Option<(String, String, Option<String>, i64)> = tx.query_row("SELECT p.peer_id,p.role,b.active_bot,b.known_epoch FROM peers p JOIN peer_bindings b ON b.env_id=p.env_id WHERE p.env_id=?1", [&hello.env_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+        let peer: Option<(String, String, Option<String>, i64)> = tx.prepare_cached("SELECT p.peer_id,p.role,b.active_bot,b.known_epoch FROM peers p JOIN peer_bindings b ON b.env_id=p.env_id WHERE p.env_id=?1")?.query_row([&hello.env_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
         let (expected, role, active, known) = peer.ok_or(HandshakeError::AuthRequired)?;
         if expected != auth_peer.to_string() {
             return Err(HandshakeError::AuthRequired);

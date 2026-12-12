@@ -6,6 +6,7 @@ use noko_session::store::StoreError;
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
+use crate::error::backend as db;
 use crate::tx::Tx;
 
 pub(crate) const SCHEMA: &str = r"
@@ -248,9 +249,6 @@ pub fn pinned_for(tx: &Tx<'_>, name: &str) -> Result<BTreeSet<VersionId>, StoreE
 /// Persistent version identifier, stable even after retention.
 pub type VersionId = i64;
 
-fn db(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 fn invalid(message: &str) -> StoreError {
     StoreError::InvalidHistory(message.to_owned())
 }

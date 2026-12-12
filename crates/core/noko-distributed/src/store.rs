@@ -72,19 +72,33 @@ impl SnapshotStore {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    /// Serialize a snapshot with all object keys sorted, exactly as `save` writes it.
+    pub fn encode<T: Serialize>(
+        value: &T,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut value = serde_json::to_value(value)?;
+        value.sort_all_objects();
+        Ok(serde_json::to_vec(&value)?)
+    }
+
+    /// Durably replace the snapshot with already encoded bytes (mode 0600).
+    pub fn save_encoded(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err("snapshot capacity exceeded".into());
+        }
+        self.root.write_atomic(&self.name, bytes, 0o600)?;
+        Ok(())
+    }
+
     /// Sort all object keys and durably replace the snapshot with mode 0600.
     pub fn save<T: Serialize>(
         &self,
         value: &T,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut value = serde_json::to_value(value)?;
-        value.sort_all_objects();
-        let bytes = serde_json::to_vec(&value)?;
-        if bytes.len() > MAX_SNAPSHOT_BYTES {
-            return Err("snapshot capacity exceeded".into());
-        }
-        self.root.write_atomic(&self.name, &bytes, 0o600)?;
-        Ok(())
+        self.save_encoded(&Self::encode(value)?)
     }
 }
 

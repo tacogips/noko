@@ -2,7 +2,6 @@
 
 use bytes::Bytes;
 use noko_fsafe::Root;
-use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, RedirectPolicy, read_body};
 use noko_plugin_x_core::error::XErrorCode;
 use serde_json::{Value, json};
 use std::{
@@ -10,7 +9,6 @@ use std::{
     path::{Component, Path},
     time::Duration,
 };
-use tokio_util::sync::CancellationToken;
 
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -331,40 +329,8 @@ impl MediaMutation {
             )
             .body(Bytes::from(body))
             .map_err(|_| XErrorCode::ValidationError)?;
-        let client = HttpxClient::new(ClientOptions {
-            timeout: Some(timeout),
-            header_timeout: Some(timeout),
-            redirect: RedirectPolicy::RefuseRedirects,
-            ..ClientOptions::default()
-        });
-        let operation = async {
-            let response = client
-                .execute(request, &CancellationToken::new())
-                .await
-                .map_err(|_| XErrorCode::NetworkFailure)?;
-            if !response.status().is_success() {
-                return Err(match response.status().as_u16() {
-                    401 => XErrorCode::AuthInvalid,
-                    403 => XErrorCode::PermissionDenied,
-                    404 => XErrorCode::ResourceNotFound,
-                    409 => XErrorCode::Conflict,
-                    429 => XErrorCode::RateLimited,
-                    _ => XErrorCode::UpstreamFailure,
-                });
-            }
-            let body = read_body(response, 1024 * 1024)
-                .await
-                .map_err(|_| XErrorCode::UpstreamFailure)?;
-            let payload: Value = if body.is_empty() {
-                json!({})
-            } else {
-                serde_json::from_slice(&body).map_err(|_| XErrorCode::UpstreamFailure)?
-            };
-            Ok(json!({"ok":true,"payload":payload}))
-        };
-        tokio::time::timeout(timeout, operation)
-            .await
-            .map_err(|_| XErrorCode::NetworkFailure)?
+        let payload = crate::http_send::send_json(request, timeout).await?;
+        Ok(json!({"ok":true,"payload":payload}))
     }
 }
 

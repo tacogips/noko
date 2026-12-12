@@ -60,6 +60,9 @@ PRAGMA user_version = 7;"#)?;
         if version < 13 {
             tx.connection().execute_batch("CREATE TABLE review_submission_receipts(item_id TEXT NOT NULL REFERENCES autonomous_tasks(item_id) ON DELETE CASCADE, epoch INTEGER NOT NULL, drone TEXT NOT NULL, head_sha TEXT NOT NULL, PRIMARY KEY(item_id, epoch)); INSERT INTO review_submission_receipts(item_id, epoch, drone, head_sha) SELECT a.item_id, a.epoch, a.author, a.head_sha FROM autonomous_tasks a JOIN work_items w ON w.id=a.item_id WHERE a.author IS NOT NULL AND a.head_sha IS NOT NULL AND a.drone IS NULL AND a.dispatch_state IS NULL AND w.status IN ('\"PendingReview\"','\"ApprovedForMerge\"','\"VerifyingIntegration\"','\"Done\"'); PRAGMA user_version = 13;")?;
         }
+        // Idempotent, runs on every read-write open and leaves `user_version` untouched so
+        // older binaries (max supported version 13) keep opening the database.
+        tx.connection().execute_batch("CREATE INDEX IF NOT EXISTS comments_by_item ON comments(item_id, created_at, id); CREATE INDEX IF NOT EXISTS autonomous_tasks_by_topic ON autonomous_tasks(topic); CREATE INDEX IF NOT EXISTS autonomous_tasks_by_repo ON autonomous_tasks(repo_id);")?;
         Ok(())
     })
 }

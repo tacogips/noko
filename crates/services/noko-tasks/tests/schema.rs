@@ -13,6 +13,20 @@ fn reopen_preserves_user_version() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
     assert_eq!(version, 13);
+    for index in [
+        "comments_by_item",
+        "autonomous_tasks_by_topic",
+        "autonomous_tasks_by_repo",
+    ] {
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                [index],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "{index}");
+    }
 }
 
 #[test]
@@ -313,4 +327,31 @@ fn migration_rewrites_legacy_review() {
         store.get_item(&id).unwrap().unwrap().status,
         KanbanStatus::PendingReview
     );
+}
+
+#[test]
+fn indexes_are_added_to_a_version_13_database_without_changing_user_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("tasks.sqlite");
+    drop(SqliteTaskStore::open(&path, Arc::new(SystemClock)).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DROP INDEX comments_by_item; DROP INDEX autonomous_tasks_by_topic; DROP INDEX autonomous_tasks_by_repo;",
+    )
+    .unwrap();
+    drop(db);
+    drop(SqliteTaskStore::open(&path, Arc::new(SystemClock)).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 13);
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('comments_by_item','autonomous_tasks_by_topic','autonomous_tasks_by_repo')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 3);
 }

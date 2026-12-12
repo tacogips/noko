@@ -1,5 +1,5 @@
 //! Transactional cancellation compatibility flags.
-use crate::error::WorkStoreError;
+use crate::error::{WorkStoreError, backend};
 use noko_store_sqlite::Tx;
 use rusqlite::OptionalExtension;
 use std::path::Path;
@@ -96,8 +96,4 @@ pub fn acknowledge(tx: &Tx<'_>, session_id: &str) -> Result<(), WorkStoreError> 
         return Err(WorkStoreError::Backend("no pending cancellation".into()));
     }
     Ok(())
-}
-
-fn backend(error: impl std::fmt::Display) -> WorkStoreError {
-    WorkStoreError::Backend(error.to_string())
 }

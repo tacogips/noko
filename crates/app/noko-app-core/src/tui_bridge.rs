@@ -179,6 +179,15 @@ impl UiBridge {
         self.commands.try_send(command)
     }
 
+    /// Report whether the host published a value that `latest` has not returned yet.
+    ///
+    /// A closed host channel conservatively reports `true`, because an unseen
+    /// final value cannot be distinguished from a seen one.
+    #[must_use]
+    pub fn has_changed(&self) -> bool {
+        self.events.has_changed().unwrap_or(true)
+    }
+
     /// Return the latest event, collapsing any intermediate updates.
     pub fn latest(&mut self) -> HostEvent {
         self.events.borrow_and_update().clone()
@@ -263,6 +272,23 @@ mod snapshot_tests {
             let decoded: PluginRequest = serde_json::from_value(payload).unwrap();
             assert_eq!(decoded, expected);
         }
+    }
+
+    #[test]
+    fn has_changed_tracks_unseen_host_values() {
+        let (mut ui, host) = channel();
+        assert!(!ui.has_changed());
+        host.events.send(HostEvent::Ready).unwrap();
+        assert!(ui.has_changed());
+        assert!(ui.has_changed());
+        assert_eq!(ui.latest(), HostEvent::Ready);
+        assert!(!ui.has_changed());
+        host.events.send(HostEvent::Ready).unwrap();
+        assert!(ui.has_changed());
+        let _ = ui.latest();
+        drop(host);
+        assert!(ui.has_changed());
+        assert_eq!(ui.latest(), HostEvent::Ready);
     }
 
     #[test]

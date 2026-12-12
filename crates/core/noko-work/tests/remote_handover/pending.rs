@@ -161,3 +161,70 @@ fn legacy_pending_requires_latest_answer() {
         }
     }
 }
+
+#[test]
+fn latest_answers_batches_handovers_and_newest_rowid_wins() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    prepare(&root);
+    let answer = |id: &str, handover_id: &str, question_id: &str, answer: Value| Decision {
+        id: DecisionId::new(id).unwrap(),
+        task_id: TaskId::new("task").unwrap(),
+        attempt_id: None,
+        producer: DecisionProducer::Human,
+        kind: DecisionKind::Answer {
+            handover_id: HandoverId::new(handover_id).unwrap(),
+            question_id: question_id.into(),
+            answer,
+        },
+        reason: "synthetic".into(),
+        caused_by: vec![],
+        created_at: now(),
+    };
+    {
+        let mut db = noko_store_sqlite::schema::open(&root).unwrap();
+        let txn = db
+            .connection_mut()
+            .transaction_with_behavior(Immediate)
+            .unwrap();
+        for decision in [
+            answer("other-handover", "other", "approval", json!({"other": 1})),
+            answer("newer", "handover", "approval", json!({"newer": 2})),
+            answer("other-question", "handover", "scope", json!({"scope": 3})),
+        ] {
+            txn.execute(
+                "INSERT INTO work_decisions(id,task_id,session_id,payload_json) VALUES (?1,'task',NULL,?2)",
+                params![decision.id.as_str(), serde_json::to_string(&decision).unwrap()],
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let pairs = [
+        ("handover", "approval"),
+        ("other", "approval"),
+        ("handover", "scope"),
+        ("handover", "unknown"),
+        ("missing", "approval"),
+        ("handover", "approval"),
+    ];
+    let answers = handover::latest_answers(&root, &pairs).unwrap();
+    assert_eq!(
+        answers,
+        vec![
+            Some(json!({"newer": 2})),
+            Some(json!({"other": 1})),
+            Some(json!({"scope": 3})),
+            None,
+            None,
+            Some(json!({"newer": 2})),
+        ]
+    );
+    for (pair, expected) in pairs.iter().zip(&answers) {
+        assert_eq!(
+            &handover::latest_answer(&root, pair.0, pair.1).unwrap(),
+            expected
+        );
+    }
+    assert!(handover::latest_answers(&root, &[]).unwrap().is_empty());
+}

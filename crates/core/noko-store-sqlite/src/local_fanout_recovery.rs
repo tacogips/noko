@@ -1,6 +1,7 @@
 //! Recovery of a pinned call after an interruption: an output staged before the
 //! wave was pinned, and a callee that was running or has an attempt whose effect
 //! is unknown.
+use crate::error::backend;
 use crate::{
     SqliteStore, Tx, attempt_proof, journal, local_fanout, local_fanout_admission, session,
 };
@@ -12,9 +13,6 @@ use rusqlite::{OptionalExtension, params};
 
 fn invalid() -> StoreError {
     StoreError::InvocationConflict
-}
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
 }
 
 impl SqliteStore {

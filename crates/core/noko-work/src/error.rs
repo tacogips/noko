@@ -37,6 +37,11 @@ pub enum WorkStoreError {
     AnswerSchemaRejected(String),
 }
 
+/// Wrap any displayable store failure as a backend error.
+pub(crate) fn backend(error: impl std::fmt::Display) -> WorkStoreError {
+    WorkStoreError::Backend(error.to_string())
+}
+
 /// Workspace runtime failure.
 #[derive(Debug, thiserror::Error)]
 #[error("workspace operation failed: {0}")]

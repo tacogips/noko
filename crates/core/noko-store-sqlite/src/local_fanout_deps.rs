@@ -1,4 +1,5 @@
 //! Dependency barriers and terminal receipts for pinned local waves.
+use crate::error::backend;
 use crate::{SqliteStore, Tx, journal, local_fanout, session};
 use noko_memory::digest::sha256_hex;
 use noko_session::{
@@ -15,9 +16,6 @@ const HOLD_CLAIM_SQL: &str = "UPDATE workflow_session_claims SET phase='reserved
 
 fn invalid() -> StoreError {
     StoreError::InvocationConflict
-}
-fn backend(e: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(e.to_string())
 }
 
 pub(crate) fn receipt(

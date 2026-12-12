@@ -151,17 +151,12 @@ pub fn scan(root: &Root) -> Result<Vec<Finding>, CheckError> {
     let mut findings = Vec::new();
     walk(root, "", 0, &mut 0, &mut findings)?;
     let nfc = ComposingNormalizer::new_nfc();
-    findings.sort_by(|first, second| {
+    findings.sort_by_cached_key(|finding| {
         (
-            Reverse(first.severity),
-            nfc.normalize(&first.path),
-            first.rule_name,
+            Reverse(finding.severity),
+            nfc.normalize(&finding.path).into_owned(),
+            finding.rule_name,
         )
-            .cmp(&(
-                Reverse(second.severity),
-                nfc.normalize(&second.path),
-                second.rule_name,
-            ))
     });
     Ok(findings)
 }

@@ -1,11 +1,8 @@
 //! Workflow-scoped loop baseline persistence.
 use crate::Tx;
+use crate::error::backend;
 use noko_session::StoreError;
 use rusqlite::{Connection, OptionalExtension};
-
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 
 /// Create the baseline table and transfer the legacy singleton without losing it.
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {

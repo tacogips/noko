@@ -199,11 +199,13 @@ impl<'a> MemoryStore<'a> {
             }
         }
         let now = self.clock.now().to_rfc3339();
-        for (entry_id, _) in &selected {
-            tx.execute(
+        {
+            let mut insert = tx.prepare(
                 "INSERT INTO memory_entry_references(entry_id,referenced_at) VALUES(?1,?2)",
-                params![entry_id, now],
             )?;
+            for (entry_id, _) in &selected {
+                insert.execute(params![entry_id, now])?;
+            }
         }
         tx.commit()?;
         Ok(selected.into_iter().map(|(_, entry)| entry).collect())

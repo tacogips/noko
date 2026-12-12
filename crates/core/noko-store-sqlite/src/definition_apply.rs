@@ -2,6 +2,7 @@
 //!
 //! A committed settlement is an assertion by the caller, which must first verify the
 //! exact registry operation receipt. Matching registry bytes or revision are not proof.
+use crate::error::backend;
 use crate::{SqliteStore, Tx, session};
 use noko_session::{ExecutionId, ExecutionStatus, SessionId, SessionStatus, StoreError};
 use noko_workflow::model::StepId;
@@ -69,9 +70,6 @@ pub struct DefinitionApplyRecord {
     pub fence: Option<String>,
 }
 
-fn backend(e: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(e.to_string())
-}
 fn conflict() -> StoreError {
     StoreError::InvocationConflict
 }

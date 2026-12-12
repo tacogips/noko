@@ -375,6 +375,9 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
         let actor = actor.clone();
         self.run(move || {
             let mut result = Vec::new();
+            // Index into `result` plus the question id of each summary that needs an
+            // answer lookup; resolved with one batched read after the loop.
+            let mut lookups: Vec<(usize, String, String)> = Vec::new();
             for item in handover::awaiting_handovers(&root).map_err(work_error)? {
                 if host
                     .authorize(&actor, Some(&item.handover.task_id))
@@ -400,26 +403,30 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
                 }
                 let question = reason.get("question");
                 let question_id = question.and_then(|q| q.get("id")).and_then(Value::as_str);
-                let needs_answer = if kind == "userInputRequired" {
+                if kind == "userInputRequired" {
                     let question_id = question_id.ok_or(HandoverErrorCode::Internal)?;
-                    handover::latest_answer(&root, &item.id, question_id)
-                        .map_err(work_error)?
-                        .is_none()
-                } else {
-                    false
-                };
+                    lookups.push((result.len(), item.id.clone(), question_id.to_owned()));
+                }
                 result.push(TaskHandoverSummary {
                     task_id: item.handover.task_id,
                     handover_id: item.id,
                     reason_kind: kind.into(),
                     required_traits,
-                    needs_answer,
+                    needs_answer: false,
                     question_text: question
                         .and_then(|q| q.get("text"))
                         .and_then(Value::as_str)
                         .map(str::to_owned),
                     created_at: field(&value, "createdAt")?.into(),
                 });
+            }
+            let pairs: Vec<(&str, &str)> = lookups
+                .iter()
+                .map(|(_, handover_id, question_id)| (handover_id.as_str(), question_id.as_str()))
+                .collect();
+            let answers = handover::latest_answers(&root, &pairs).map_err(work_error)?;
+            for ((index, _, _), answer) in lookups.iter().zip(answers) {
+                result[*index].needs_answer = answer.is_none();
             }
             Ok(result)
         })

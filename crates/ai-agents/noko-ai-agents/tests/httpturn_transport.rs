@@ -289,6 +289,88 @@ async fn sse_chunked_utf8_and_limits() {
         })
     );
 }
+async fn run_sse(parts: &[&[u8]], max: usize) -> (Vec<SseEvent>, Result<(), TransportFailure>) {
+    let body = chunks(parts.iter().map(|p| Bytes::copy_from_slice(p)).collect());
+    let mut events = Vec::new();
+    let result = consume_sse(
+        body,
+        Duration::from_secs(60),
+        max,
+        &SystemClock,
+        &CancellationToken::new(),
+        |event| events.push(event),
+    )
+    .await;
+    (events, result)
+}
+fn ev(event: Option<&str>, data: &str) -> SseEvent {
+    SseEvent {
+        event: event.map(Into::into),
+        data: data.into(),
+    }
+}
+#[tokio::test]
+async fn sse_line_limit_boundary() {
+    // "data:" + 5 filler bytes = exactly 10 bytes.
+    let (events, result) = run_sse(&[b"data:12345\n\n"], 10).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(events, vec![ev(None, "12345")]);
+    // One byte over the limit fails.
+    let (events, result) = run_sse(&[b"data:123456\n\n"], 10).await;
+    assert_eq!(result, Err(TransportFailure::BodyTooLarge { limit: 10 }));
+    assert!(events.is_empty());
+    // A CR counts toward the limit: 10 bytes plus CR LF fails.
+    let (_, result) = run_sse(&[b"data:12345\r\n\r\n"], 10).await;
+    assert_eq!(result, Err(TransportFailure::BodyTooLarge { limit: 10 }));
+    // 9 bytes plus CR LF is accepted.
+    let (events, result) = run_sse(&[b"data:1234\r\n\r\n"], 10).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(events, vec![ev(None, "1234")]);
+    // Limit is per line, not cumulative.
+    let (events, result) = run_sse(&[b"data:12345\ndata:12345\n\n"], 10).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(events, vec![ev(None, "12345\n12345")]);
+    // Limit applies across chunk boundaries and to an unterminated tail.
+    let (_, result) = run_sse(&[b"data:123", b"4", b"56"], 10).await;
+    assert_eq!(result, Err(TransportFailure::BodyTooLarge { limit: 10 }));
+    let (events, result) = run_sse(&[b"data:123", b"45"], 10).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(events, vec![ev(None, "12345")]);
+    // Zero limit: any non-LF byte fails, empty lines are fine.
+    let (_, result) = run_sse(&[b"\n\n"], 0).await;
+    assert_eq!(result, Ok(()));
+    let (_, result) = run_sse(&[b"a"], 0).await;
+    assert_eq!(result, Err(TransportFailure::BodyTooLarge { limit: 0 }));
+}
+#[tokio::test]
+async fn sse_line_endings_and_chunking() {
+    let wire: &[u8] = b"event: a\r\ndata: 1\r\n\r\ndata: 2\ndata: 3\n\n\n\nevent: b\ndata: 4\r\n\n";
+    let expected = vec![ev(Some("a"), "1"), ev(None, "2\n3"), ev(Some("b"), "4")];
+    let (events, result) = run_sse(&[wire], 1024).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(events, expected);
+    // Every split point, including between CR and LF, yields the same events.
+    for i in 0..=wire.len() {
+        let (events, result) = run_sse(&[&wire[..i], &wire[i..]], 1024).await;
+        assert_eq!(result, Ok(()), "split at {i}");
+        assert_eq!(events, expected, "split at {i}");
+    }
+    // Byte-at-a-time delivery.
+    let singles: Vec<&[u8]> = wire.chunks(1).collect();
+    let (events, result) = run_sse(&singles, 1024).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(events, expected);
+    // A lone CR inside a line is kept; only a trailing CR before LF is removed.
+    let (events, _) = run_sse(&[b"data: a\rb\r\n\n"], 1024).await;
+    assert_eq!(events, vec![ev(None, "a\rb")]);
+    // Unterminated final line is processed at end of stream (CR retained).
+    let (events, result) = run_sse(&[b"data: tail\r"], 1024).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(events, vec![ev(None, "tail\r")]);
+    // Empty lines with no data emit nothing; comments are ignored.
+    let (events, _) = run_sse(&[b"\n\n:c\n\r\n"], 1024).await;
+    assert!(events.is_empty());
+}
 #[tokio::test]
 async fn sse_timeout_and_cancellation() {
     let clock = Arc::new(FakeClock::new(chrono::DateTime::UNIX_EPOCH));

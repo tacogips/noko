@@ -7,7 +7,7 @@ use rusqlite::OptionalExtension;
 use crate::{
     attempt::Attempt,
     enums::{AttemptState, LaunchPhase},
-    error::WorkStoreError,
+    error::{WorkStoreError, backend},
     task::Task,
 };
 
@@ -266,7 +266,4 @@ fn fence_inner(tx: &Tx<'_>, session_id: &str, now: DateTime<Utc>) -> Result<u64,
     )
     .map_err(backend)?;
     Ok(next_fence)
-}
-fn backend(error: impl std::fmt::Display) -> WorkStoreError {
-    WorkStoreError::Backend(error.to_string())
 }

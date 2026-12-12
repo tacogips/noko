@@ -1,5 +1,6 @@
 //! Canonical bounded regular expression matching.
 use super::{OutputSchemaError, ValidatorOptions};
+use std::collections::HashMap;
 use std::time::Instant;
 
 /// Evaluate a pattern under its time and backtracking budgets.
@@ -9,8 +10,65 @@ pub fn matches(
     path: &str,
     options: &ValidatorOptions,
 ) -> Result<bool, OutputSchemaError> {
+    matches_cached(&mut PatternCache::default(), pattern, value, path, options)
+}
+
+/// Compiled pattern engine, chosen exactly as an uncached match would choose it.
+enum Compiled {
+    Fast(regex::Regex),
+    Fancy(fancy_regex::Regex),
+}
+
+/// Per-validation compile cache keyed by pattern; the options never change within one cache.
+#[derive(Default)]
+pub(super) struct PatternCache {
+    compiled: HashMap<String, Result<Compiled, String>>,
+}
+
+impl PatternCache {
+    fn get(
+        &mut self,
+        pattern: &str,
+        options: &ValidatorOptions,
+    ) -> Result<&Compiled, OutputSchemaError> {
+        let entry = self.compiled.entry(pattern.to_owned()).or_insert_with(|| {
+            compile(pattern, options).map_err(|error| match error {
+                OutputSchemaError::InvalidSchema(message) => message,
+                other => other.to_string(),
+            })
+        });
+        match entry {
+            Ok(compiled) => Ok(compiled),
+            Err(message) => Err(OutputSchemaError::InvalidSchema(message.clone())),
+        }
+    }
+}
+
+fn compile(pattern: &str, options: &ValidatorOptions) -> Result<Compiled, OutputSchemaError> {
+    let (normalized, possessive) = normalize_possessive(pattern)?;
+    if !possessive && regex_syntax::Parser::new().parse(pattern).is_ok() {
+        regex::Regex::new(pattern)
+            .map(Compiled::Fast)
+            .map_err(|error| OutputSchemaError::InvalidSchema(error.to_string()))
+    } else {
+        fancy_regex::RegexBuilder::new(&normalized)
+            .backtrack_limit(options.backtrack_limit)
+            .build()
+            .map(Compiled::Fancy)
+            .map_err(|error| OutputSchemaError::InvalidSchema(error.to_string()))
+    }
+}
+
+/// Like [`matches`], reusing compiled patterns from `cache`.
+pub(super) fn matches_cached(
+    cache: &mut PatternCache,
+    pattern: &str,
+    value: &str,
+    path: &str,
+    options: &ValidatorOptions,
+) -> Result<bool, OutputSchemaError> {
     let start = Instant::now();
-    matches_with_elapsed(pattern, value, path, options, || {
+    matches_with_elapsed(cache, pattern, value, path, options, || {
         #[cfg(test)]
         if let Some(elapsed) = TEST_ELAPSED.with(std::cell::Cell::get) {
             return elapsed;
@@ -38,6 +96,7 @@ pub(crate) fn with_test_elapsed<T>(elapsed: std::time::Duration, run: impl FnOnc
 }
 
 fn matches_with_elapsed(
+    cache: &mut PatternCache,
     pattern: &str,
     value: &str,
     path: &str,
@@ -48,24 +107,16 @@ fn matches_with_elapsed(
         path: path.to_owned(),
         pattern: pattern.to_owned(),
     };
-    let (normalized, possessive) = normalize_possessive(pattern)?;
-    let result = if !possessive && regex_syntax::Parser::new().parse(pattern).is_ok() {
-        let compiled = regex::Regex::new(pattern)
-            .map_err(|error| OutputSchemaError::InvalidSchema(error.to_string()))?;
-        compiled.is_match(value)
-    } else {
-        let compiled = fancy_regex::RegexBuilder::new(&normalized)
-            .backtrack_limit(options.backtrack_limit)
-            .build()
-            .map_err(|error| OutputSchemaError::InvalidSchema(error.to_string()))?;
-        match compiled.is_match(value) {
+    let result = match cache.get(pattern, options)? {
+        Compiled::Fast(compiled) => compiled.is_match(value),
+        Compiled::Fancy(compiled) => match compiled.is_match(value) {
             Ok(result) => result,
             Err(fancy_regex::Error::RuntimeError(
                 fancy_regex::RuntimeError::BacktrackLimitExceeded
                 | fancy_regex::RuntimeError::StackOverflow,
             )) => return Err(timeout()),
             Err(error) => return Err(OutputSchemaError::InvalidSchema(error.to_string())),
-        }
+        },
     };
     if elapsed() > options.pattern_match_timeout {
         return Err(timeout());
@@ -360,9 +411,14 @@ mod tests {
             pattern_match_timeout: Duration::from_millis(1),
             backtrack_limit: 100,
         };
-        let result = matches_with_elapsed("(a+)+b", "aaaaab", "$.x", &options, || {
-            Duration::from_millis(2)
-        });
+        let result = matches_with_elapsed(
+            &mut PatternCache::default(),
+            "(a+)+b",
+            "aaaaab",
+            "$.x",
+            &options,
+            || Duration::from_millis(2),
+        );
         assert!(
             matches!(result, Err(OutputSchemaError::PatternMatchTimeout { path, pattern }) if path == "$.x" && pattern == "(a+)+b")
         );

@@ -92,15 +92,17 @@ pub fn execute_message_family(
     Ok(())
 }
 
-fn metadata(
+/// Session metadata plus the ids the task-state reader reported, before tombstone-only
+/// message sessions were appended.
+fn metadata_with_reader_ids(
     conn: &Connection,
     reader: &dyn TaskStateReader,
-) -> Result<Vec<SessionMetadata>, FamilyExecutionError> {
+) -> Result<(Vec<SessionMetadata>, BTreeSet<String>), FamilyExecutionError> {
     let mut sessions = reader.sessions(conn)?;
-    if !exists(conn, "workflow_messages")? || !exists(conn, "session_retention_tombstones")? {
-        return Ok(sessions);
-    }
     let ids: BTreeSet<_> = sessions.iter().map(|s| s.session_id.clone()).collect();
+    if !exists(conn, "workflow_messages")? || !exists(conn, "session_retention_tombstones")? {
+        return Ok((sessions, ids));
+    }
     let mut stmt = conn.prepare("PRAGMA table_info(workflow_messages)")?;
     let columns: BTreeSet<String> = stmt
         .query_map([], |r| r.get(1))?
@@ -114,7 +116,7 @@ fn metadata(
     .iter()
     .all(|c| columns.contains(*c))
     {
-        return Ok(sessions);
+        return Ok((sessions, ids));
     }
     let mut stmt = conn.prepare("SELECT m.workflow_execution_id, max(CAST(strftime('%s', m.created_at) AS INTEGER)), sum(length(CAST(m.payload_json AS BLOB)) + length(CAST(m.artifact_refs_json AS BLOB))), t.workflow_id FROM workflow_messages m JOIN session_retention_tombstones t ON t.session_id=m.workflow_execution_id GROUP BY m.workflow_execution_id, t.workflow_id")?;
     let rows = stmt.query_map([], |r| {
@@ -147,7 +149,14 @@ fn metadata(
             pins: vec![],
         });
     }
-    Ok(sessions)
+    Ok((sessions, ids))
+}
+
+fn metadata(
+    conn: &Connection,
+    reader: &dyn TaskStateReader,
+) -> Result<Vec<SessionMetadata>, FamilyExecutionError> {
+    Ok(metadata_with_reader_ids(conn, reader)?.0)
 }
 
 /// Preview or execute the independent messages category.
@@ -174,14 +183,7 @@ pub fn run_messages(run: &RetentionRun<'_>) -> Result<RetentionReport, Retention
         recover_tombstoned_messages(run)?;
     }
     let db = read()?;
-    let sessions = metadata(db.connection(), run.adapters.reader)?;
-    let actual_ids: BTreeSet<_> = run
-        .adapters
-        .reader
-        .sessions(db.connection())?
-        .into_iter()
-        .map(|s| s.session_id)
-        .collect();
+    let (sessions, actual_ids) = metadata_with_reader_ids(db.connection(), run.adapters.reader)?;
     let plan = plan_families(sessions, &policy(run.policy), run.now)
         .map_err(|_| RetentionExecutionError::InvalidPolicyOrMetadata)?;
     let mut report = RetentionReport {

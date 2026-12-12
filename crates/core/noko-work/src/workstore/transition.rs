@@ -20,7 +20,7 @@ pub enum TransitionError {
 }
 
 pub(super) fn backend(error: impl std::fmt::Display) -> TransitionError {
-    WorkStoreError::Backend(error.to_string()).into()
+    crate::error::backend(error).into()
 }
 
 pub(super) fn num(value: u64) -> Result<i64, TransitionError> {

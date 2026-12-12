@@ -93,8 +93,8 @@ pub fn select_outbox_head_tx(
     now: DateTime<Utc>,
 ) -> rusqlite::Result<Option<OutboxHead>> {
     tx.connection()
+        .prepare_cached(SELECT_OUTBOX_HEAD_SQL)?
         .query_row(
-            SELECT_OUTBOX_HEAD_SQL,
             params![task_id, destination, format_utc_seconds(now)],
             |r| {
                 Ok(OutboxHead {
@@ -187,7 +187,8 @@ pub fn reconcile_uncertain_tx(
 /// List eligible per-task destination heads in deterministic order.
 pub fn list_pending_tx(tx: &Tx<'_>, now: DateTime<Utc>) -> rusqlite::Result<Vec<OutboxHead>> {
     let mut stmt = tx.connection().prepare(
-        "SELECT DISTINCT task_id,destination FROM specialist_outbox ORDER BY task_id,destination",
+        "SELECT DISTINCT task_id,destination FROM specialist_outbox
+         WHERE state NOT IN ('delivered','permanent_failure') ORDER BY task_id,destination",
     )?;
     let keys: Vec<(String, String)> = stmt
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?

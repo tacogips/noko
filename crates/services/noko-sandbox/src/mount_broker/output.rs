@@ -10,6 +10,9 @@ pub enum OutputPoll {
     Finished,
 }
 
+/// Default largest number of bytes read from the engine stream per poll.
+pub(super) const READ_CHUNK_BYTES: usize = 16 * 1024;
+
 pub(super) struct OutputStream {
     stream: Option<ControlledStream>,
     header: [u8; 8],
@@ -23,9 +26,14 @@ pub(super) struct OutputStream {
     observed: usize,
     truncated: bool,
     eof: bool,
+    /// Largest number of payload bytes read, and reported, per poll.
+    chunk: usize,
+    /// Reused read buffer, allocated on the first payload read.
+    scratch: Vec<u8>,
 }
 impl OutputStream {
-    pub(super) fn new(stdout: usize, stderr: usize, total: usize) -> Self {
+    /// `chunk` bounds every `OutputPoll::Progress` fragment (at least one byte).
+    pub(super) fn new(stdout: usize, stderr: usize, total: usize, chunk: usize) -> Self {
         Self {
             stream: None,
             header: [0; 8],
@@ -38,6 +46,8 @@ impl OutputStream {
             observed: 0,
             truncated: false,
             eof: false,
+            chunk: chunk.max(1),
+            scratch: Vec::new(),
         }
     }
     pub(super) fn attach(&mut self, stream: ControlledStream) {
@@ -107,7 +117,10 @@ impl OutputStream {
                 return Ok(OutputPoll::Pending);
             }
         }
-        let mut buf = [0u8; 256];
+        if self.scratch.is_empty() {
+            self.scratch.resize(self.chunk, 0);
+        }
+        let buf = &mut self.scratch;
         let amount = self.remaining.min(buf.len());
         let n = match stream.read_poll(&mut buf[..amount]) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -144,7 +157,7 @@ mod tests {
     };
 
     fn setup() -> (OutputStream, UnixStream, EngineIoControl) {
-        setup_with(OutputStream::new(2, 2, 3))
+        setup_with(OutputStream::new(2, 2, 3, READ_CHUNK_BYTES))
     }
     fn setup_with(mut output: OutputStream) -> (OutputStream, UnixStream, EngineIoControl) {
         let (client, server) = UnixStream::pair().unwrap();
@@ -227,6 +240,64 @@ mod tests {
         assert_eq!(output.stderr(), b"c");
         assert!(output.truncated());
     }
+    #[test]
+    fn large_frames_are_read_in_bounded_fragments_in_order() {
+        let (mut output, mut server, _) = setup_with(OutputStream::new(
+            1 << 20,
+            1 << 20,
+            1 << 20,
+            READ_CHUNK_BYTES,
+        ));
+        let payload: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        let wire = frame(1, &payload);
+        // The frame exceeds the socket buffer, so write it from another thread.
+        let writer = std::thread::spawn(move || {
+            server.write_all(&wire).unwrap();
+            // Keep the peer open until the reader has everything.
+            server
+        });
+        let mut seen = Vec::new();
+        while seen.len() < payload.len() {
+            match output.poll().unwrap() {
+                OutputPoll::Progress { stderr, bytes } => {
+                    assert!(!stderr);
+                    assert!(!bytes.is_empty() && bytes.len() <= READ_CHUNK_BYTES);
+                    seen.extend_from_slice(&bytes);
+                }
+                OutputPoll::Pending => {}
+                OutputPoll::Finished => panic!("stream ended early"),
+            }
+        }
+        drop(writer.join().unwrap());
+        assert_eq!(seen, payload);
+        assert_eq!(output.stdout(), payload.as_slice());
+        assert!(!output.truncated());
+    }
+    #[test]
+    fn small_chunk_bounds_every_fragment() {
+        let (mut output, mut server, _) =
+            setup_with(OutputStream::new(1 << 20, 1 << 20, 1 << 20, 256));
+        let payload = vec![b'y'; 1000];
+        let wire = frame(2, &payload);
+        let writer = std::thread::spawn(move || {
+            server.write_all(&wire).unwrap();
+            // Keep the peer open until the reader has everything.
+            server
+        });
+        let mut seen = Vec::new();
+        while seen.len() < payload.len() {
+            match output.poll().unwrap() {
+                OutputPoll::Progress { bytes, .. } => {
+                    assert!(!bytes.is_empty() && bytes.len() <= 256);
+                    seen.extend_from_slice(&bytes);
+                }
+                OutputPoll::Pending => {}
+                OutputPoll::Finished => panic!("stream ended early"),
+            }
+        }
+        drop(writer.join().unwrap());
+        assert_eq!(seen, payload);
+    }
     /// Feed frames from a writer thread and poll until the end or a failure.
     fn drain(frames: Vec<(u8, usize)>) -> (OutputStream, Option<io::ErrorKind>) {
         let most = crate::StdioLimits::NODE;
@@ -234,6 +305,7 @@ mod tests {
             most.stdout as usize,
             most.stderr as usize,
             most.total as usize,
+            READ_CHUNK_BYTES,
         ));
         let writer = std::thread::spawn(move || {
             for (kind, length) in frames {

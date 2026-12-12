@@ -5,6 +5,7 @@ pub mod riela;
 mod staged;
 
 use self::preflight::PinnedInspection;
+use crate::error::backend;
 use crate::policy::{
     CURRENT_GENERATION, ExclusiveRootAuthority, REGISTERED_SOURCES, SchemaProbe, decide_discard,
     has_complete_path,
@@ -16,10 +17,6 @@ use rusqlite::{Connection, OpenFlags};
 use rustix::fs::{self, Mode, OFlags};
 use std::{io::Read, path::Path};
 use tokio_util::sync::CancellationToken;
-
-fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
-}
 
 /// Read-only connection retaining any isolated recovery copy until close.
 pub struct ReadOnlyDatabase {

@@ -3,7 +3,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use noko_store_sqlite::Tx;
 use ring::digest::{SHA256, digest};
 
-use crate::error::WorkStoreError;
+use crate::error::{WorkStoreError, backend};
 
 /// Compute the stored SHA-256 digest of an opaque lease credential.
 #[must_use]
@@ -54,8 +54,4 @@ pub fn claim_lease_for_report(
         rusqlite::params![session_id, fence, credential_digest(credential)],
     ).map_err(backend)?;
     Ok(changed == 1)
-}
-
-fn backend(error: impl std::fmt::Display) -> WorkStoreError {
-    WorkStoreError::Backend(error.to_string())
 }

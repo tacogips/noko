@@ -666,6 +666,17 @@ impl<'a> ScopedAttempt<'a> {
 
     /// Fix output ceilings before start. The live stream is bound to the verified ID.
     pub fn configure_output(&self, stdout: usize, stderr: usize, total: usize) -> io::Result<()> {
+        self.configure_output_chunked(stdout, stderr, total, super::output::READ_CHUNK_BYTES)
+    }
+
+    /// As `configure_output`, bounding every polled fragment to `chunk` bytes.
+    pub(super) fn configure_output_chunked(
+        &self,
+        stdout: usize,
+        stderr: usize,
+        total: usize,
+        chunk: usize,
+    ) -> io::Result<()> {
         verify_principal(&self.principal, self.peer)?;
         let mut output = self.output.lock().map_err(|_| invalid())?;
         let most = crate::StdioLimits::NODE;
@@ -676,7 +687,9 @@ impl<'a> ScopedAttempt<'a> {
         {
             return Err(invalid());
         }
-        *output = Some(super::output::OutputStream::new(stdout, stderr, total));
+        *output = Some(super::output::OutputStream::new(
+            stdout, stderr, total, chunk,
+        ));
         Ok(())
     }
 
