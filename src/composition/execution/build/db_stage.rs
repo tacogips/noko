@@ -326,7 +326,7 @@ fn normalize_relative_ref(raw: &str) -> String {
     raw.trim_start_matches("./").to_owned()
 }
 
-struct NoSharedNodes;
+pub(crate) struct NoSharedNodes;
 
 impl SharedNodeSource for NoSharedNodes {
     fn check_activation(

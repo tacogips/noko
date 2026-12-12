@@ -307,25 +307,19 @@ pub(super) fn resolve_input_path(cwd: &Path, path: &Path) -> PathBuf {
     }
 }
 
-/// Record a `SqliteDefinitionStore` version snapshot after a successful catalog register/update/import
-/// so `noko workflow versions|version|restore` tracks every user workflow revision.
-pub(super) fn record_definition_version(
-    store: &LocalSessionStore,
-    admitted: &AdmittedWorkflow,
-    summary: &str,
-) -> Result<(), String> {
-    use noko_graphql::definition::sqlite::SqliteDefinitionStore;
-    use noko_registry::definition::{
-        Document, Runtime,
-        service::{DefinitionLifecycleStore, DefinitionService, ImportMode},
-    };
+/// Build a `noko_registry::definition::Document` from compact DB `(definition_json, payloads_json)`,
+/// including any `nodeFile` payloads in `authored_files` so inline overlay edits resolve cleanly.
+pub(super) fn build_definition_document(
+    definition_json: &str,
+    payloads_json: &str,
+) -> Result<noko_registry::definition::Document, String> {
+    use noko_registry::definition::{Document, Runtime};
     use noko_workflow::{model::NodeId, validate::NodePayloads};
     use std::collections::BTreeMap;
 
-    let workflow = validate_authored_bytes(admitted.definition_json.as_bytes())
+    let workflow = validate_authored_bytes(definition_json.as_bytes())
         .map_err(|issues| format_issues(&issues))?;
-    let payloads_val: Value =
-        serde_json::from_str(&admitted.payloads_json).map_err(|e| e.to_string())?;
+    let payloads_val: Value = serde_json::from_str(payloads_json).map_err(|e| e.to_string())?;
     let mut node_payloads = NodePayloads::new();
     if let Some(obj) = payloads_val.as_object() {
         for (k, v) in obj {
@@ -334,8 +328,28 @@ pub(super) fn record_definition_version(
         }
     }
     let mut authored_files = BTreeMap::new();
-    authored_files.insert("workflow.json".into(), admitted.definition_json.clone());
-    let doc = Document {
+    authored_files.insert("workflow.json".into(), definition_json.to_owned());
+    if let Ok(def_val) = serde_json::from_str::<Value>(definition_json) {
+        for key in ["nodes", "nodeRegistry"] {
+            if let Some(items) = def_val.get(key).and_then(Value::as_array) {
+                for item in items {
+                    let Some(id_str) = item.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(file) = item.get("nodeFile").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if let Ok(nid) = NodeId::new(id_str)
+                        && let Some(payload) = node_payloads.get(&nid)
+                    {
+                        let text = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+                        authored_files.insert(file.to_owned(), text);
+                    }
+                }
+            }
+        }
+    }
+    Ok(Document {
         format_version: 1,
         runtime: Runtime {
             workflow,
@@ -343,7 +357,22 @@ pub(super) fn record_definition_version(
             package_manifest: None,
         },
         authored_files,
+    })
+}
+
+/// Record a `SqliteDefinitionStore` version snapshot after a successful catalog register/update/import
+/// so `noko workflow versions|version|restore` tracks every user workflow revision.
+pub(super) fn record_definition_version(
+    store: &LocalSessionStore,
+    admitted: &AdmittedWorkflow,
+    summary: &str,
+) -> Result<(), String> {
+    use noko_graphql::definition::sqlite::SqliteDefinitionStore;
+    use noko_registry::definition::service::{
+        DefinitionLifecycleStore, DefinitionService, ImportMode,
     };
+
+    let doc = build_definition_document(&admitted.definition_json, &admitted.payloads_json)?;
     let make_store = |expected_revision| SqliteDefinitionStore {
         store: store.store.clone(),
         name: admitted.id.clone(),

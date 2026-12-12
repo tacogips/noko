@@ -490,15 +490,6 @@ async fn execute_db_workflow(
     cancel: &CancellationToken,
 ) -> Result<ExitStatus, String> {
     let runtime_cfg = ctx.runtime_config().map_err(|e| e.to_string())?;
-    let staging_parent = runtime_cfg.paths.artifact_root.join("db-workflow-staging");
-    let plugin_catalog = sync::default_plugin_catalog_for(ctx);
-    let validation_ctx = ValidationContext {
-        catalog: &plugin_catalog,
-        actions: &[],
-    };
-    let staged = reconstruct_and_stage_db_workflow(snapshot, &staging_parent, &validation_ctx)
-        .map_err(|e| e.to_string())?;
-
     let vars = parse_variables(command)?;
     let node_patch = match command.option("node-patch") {
         Some(raw) => {
@@ -508,6 +499,82 @@ async fn execute_db_workflow(
         }
         None => None,
     };
+
+    if !include_ephemeral {
+        let scenario = command
+            .option("mock-scenario")
+            .map(|raw| typed_path(working_dir, raw))
+            .transpose()?;
+        let catalog_scope = match scope {
+            Some(DbPackageScope::Project) => noko_registry::catalog::WorkflowScope::Project,
+            Some(DbPackageScope::User) => noko_registry::catalog::WorkflowScope::User,
+            None => noko_registry::catalog::WorkflowScope::Auto,
+        };
+        let store_handle = session_store.store.clone();
+        let (execution, workflow_name, _) =
+            crate::composition::execution::build::build_with_overrides(
+                ctx,
+                crate::composition::execution::build::LocalExecutionConfig {
+                    sandbox_policy: None,
+                    working_dir: working_dir.to_path_buf(),
+                    store: session_store,
+                    artifact_root: runtime_cfg.paths.artifact_root.clone(),
+                    scenario,
+                    workflow_ref: crate::composition::execution::resolve::WorkflowRef::Registered(
+                        workflow_id.to_owned(),
+                    ),
+                    scope: catalog_scope,
+                },
+                &Default::default(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let runtime_variables = if vars.as_object().is_some_and(|m| !m.is_empty()) {
+            Some(WorkflowJsonObject::new(vars).ok_or("variables must be a JSON object")?)
+        } else {
+            None
+        };
+        let input = ExecuteWorkflowInput {
+            topic: None,
+            workflow_name,
+            runtime_variables,
+            instance_identity: None,
+            node_patch,
+            disable_default_loop_guard: command.flag("disable-default-loop-guard").then_some(true),
+            max_loop_iterations: parse_opt_i32(command, "max-loop-iterations")?,
+            default_timeout_ms: parse_opt_i32(command, "default-timeout-ms")?,
+            stall_recovery: None,
+            max_concurrency: parse_opt_i32(command, "max-concurrency")?,
+            max_steps: parse_opt_i32(command, "max-steps")?,
+            bot_id: None,
+        };
+        let controls = LaunchControls::default();
+        let payload = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(ExitStatus::Failure),
+            result = execution.launch(input, controls) => {
+                result.map_err(|e| format!("{}: {}", e.code, e.message))?
+            }
+        };
+        let (_, final_snapshot) = store_handle
+            .load_owned_snapshot(
+                &noko_session::SessionId::new(&payload.session_id).map_err(|e| e.to_string())?,
+                local_owner().id(),
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "session snapshot unavailable after execution".to_owned())?;
+        emit_output(command.option("output").unwrap_or("text"), &final_snapshot);
+        return Ok(final_status(&final_snapshot));
+    }
+
+    let staging_parent = runtime_cfg.paths.artifact_root.join("db-workflow-staging");
+    let plugin_catalog = sync::default_plugin_catalog_for(ctx);
+    let validation_ctx = ValidationContext {
+        catalog: &plugin_catalog,
+        actions: &[],
+    };
+    let staged = reconstruct_and_stage_db_workflow(snapshot, &staging_parent, &validation_ctx)
+        .map_err(|e| e.to_string())?;
 
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let receipt: Arc<dyn BackendEventReceipt> =

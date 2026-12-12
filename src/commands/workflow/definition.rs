@@ -5,7 +5,7 @@
 mod preview;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
 };
@@ -13,7 +13,7 @@ use std::{
 use noko_cliargs::{Scanner, Token};
 use noko_graphql::definition::sqlite::SqliteDefinitionStore;
 use noko_registry::definition::{
-    Document, DocumentError, Runtime,
+    Document, DocumentError,
     service::{
         DefinitionLifecycleStore, DefinitionService, DefinitionSnapshot, DefinitionState,
         DiffTarget, ExportTarget, ImportMode, Revision, SourceBaseline,
@@ -23,10 +23,7 @@ use noko_store_sqlite::workflows::{
     WorkflowListFilter, WorkflowSourceKind, admit_workflow, list_visible_workflows,
     read_workflow_assets, update_user_workflow,
 };
-use noko_workflow::{
-    model::NodeId,
-    validate::{NodePayloads, ValidationContext, validate_authored_bytes},
-};
+use noko_workflow::validate::ValidationContext;
 use preview::PreviewOrStore;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -42,8 +39,8 @@ use crate::{
 };
 
 use super::db_helpers::{
-    check_removed_flag, format_catalog_error, format_issues, load_visible_db_snapshot,
-    require_user_owned, trusted_plugin_catalog_for, with_orphan_claim_retry,
+    check_removed_flag, format_catalog_error, load_visible_db_snapshot, require_user_owned,
+    trusted_plugin_catalog_for, with_orphan_claim_retry,
 };
 
 struct Definition {
@@ -216,31 +213,10 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
 }
 
 fn document_from_snapshot(snapshot: &AdmittedDbSnapshot) -> Result<Document, String> {
-    let workflow = validate_authored_bytes(snapshot.record.definition_json.as_bytes())
-        .map_err(|issues| format_issues(&issues))?;
-    let payloads_val: Value =
-        serde_json::from_str(&snapshot.record.payloads_json).map_err(|e| e.to_string())?;
-    let mut node_payloads = NodePayloads::new();
-    if let Some(obj) = payloads_val.as_object() {
-        for (k, v) in obj {
-            let id = NodeId::new(k).map_err(|e| e.to_string())?;
-            node_payloads.insert(id, v.clone());
-        }
-    }
-    let mut authored_files = BTreeMap::new();
-    authored_files.insert(
-        "workflow.json".into(),
-        snapshot.record.definition_json.clone(),
-    );
-    Ok(Document {
-        format_version: 1,
-        runtime: Runtime {
-            workflow,
-            node_payloads,
-            package_manifest: None,
-        },
-        authored_files,
-    })
+    super::db_helpers::build_definition_document(
+        &snapshot.record.definition_json,
+        &snapshot.record.payloads_json,
+    )
 }
 
 fn publish_document_to_catalog(
@@ -389,10 +365,45 @@ impl Invocation for Definition {
                         {
                             return Err("definition revision conflict".into());
                         }
+                        let make_resolver = || {
+                            let overlay_path = std::path::PathBuf::from(format!(
+                                "/db-workflows/{}",
+                                snapshot.record.id
+                            ));
+                            let workflow_id_for_resolver =
+                                noko_workflow::model::WorkflowId::new(&snapshot.record.id).ok();
+                            move |overlay| {
+                                use noko_registry::bundle::resolved::{BundleSource, load_bundle};
+                                let source = BundleSource::overlay(overlay_path.clone(), overlay)
+                                    .map_err(|_| {
+                                        noko_registry::definition::service::EditError::InvalidInput
+                                    })?
+                                    .with_definition_capture();
+                                load_bundle(
+                                    source,
+                                    workflow_id_for_resolver.as_ref(),
+                                    None,
+                                    16 * 1024 * 1024,
+                                    &crate::composition::execution::build::db_stage::NoSharedNodes,
+                                    |_| {
+                                        Err(noko_registry::bundle::resolved::BundleError::Shared(
+                                            noko_registry::bundle::noderef::NodeRefError::Source(
+                                                "parent lookup unsupported in inline definition edit"
+                                                    .into(),
+                                            ),
+                                        ))
+                                    },
+                                )
+                                .map_err(|_| {
+                                    noko_registry::definition::service::EditError::InvalidInput
+                                })
+                            }
+                        };
                         let service = DefinitionService::new(PreviewOrStore::new(
                             adapter(Some(requested_revision.unwrap_or(generation))),
                             dry_run.then(|| state.clone()),
-                        ));
+                        ))
+                        .with_authored_resolver(make_resolver());
                         let current = &state.snapshot.current.id;
                         let expected = self.values.get("expected-version").unwrap_or(current);
                         let reason_value = self
@@ -484,7 +495,8 @@ impl Invocation for Definition {
                                 let preview_svc = DefinitionService::new(PreviewOrStore::new(
                                     adapter(None),
                                     Some(state.clone()),
-                                ));
+                                ))
+                                .with_authored_resolver(make_resolver());
                                 let preview_res = preview_svc
                                     .update(expected, reason, &operations)
                                     .map_err(|e| format!("{e:?}"))?;
@@ -525,7 +537,8 @@ impl Invocation for Definition {
                                 let preview_svc = DefinitionService::new(PreviewOrStore::new(
                                     adapter(None),
                                     Some(state.clone()),
-                                ));
+                                ))
+                                .with_authored_resolver(make_resolver());
                                 let preview_res = if let Some(node) = self.values.get("node") {
                                     preview_svc.update_node_prompt(expected, reason, node, &text)
                                 } else {
@@ -665,7 +678,8 @@ impl Invocation for Definition {
                                 let preview_svc = DefinitionService::new(PreviewOrStore::new(
                                     adapter(None),
                                     Some(state.clone()),
-                                ));
+                                ))
+                                .with_authored_resolver(make_resolver());
                                 let preview_res = match self.action.as_str() {
                                     "restore" => preview_svc.restore(
                                         expected,

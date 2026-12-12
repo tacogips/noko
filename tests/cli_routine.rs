@@ -132,7 +132,12 @@ fn completing_routine_deactivates_workflow() {
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodeRegistry":[{"id":"review","nodeFile":"review.json"}],"steps":[{"id":"review","nodeId":"review"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("review.json"),
+        r#"{"nodeType":"agent","executionBackend":"codex-agent","model":"original","promptTemplate":"Return the result."}"#,
     )
     .unwrap();
     let registered = run(&home, &["workflow", "register", source.to_str().unwrap()]);

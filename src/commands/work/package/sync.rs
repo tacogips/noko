@@ -406,10 +406,6 @@ fn sync_single_store(
         Ok(_) => {}
     }
 
-    if packages_dir.join(".pkg-txn.json").exists() {
-        return Err(SyncDiagnostic::store(scope, "pending package transaction"));
-    }
-
     match std::fs::symlink_metadata(packages_dir.join(".packages.lock")) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => {

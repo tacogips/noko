@@ -172,7 +172,12 @@ fn workflow_definition_history_json_envelopes_versions() {
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodeRegistry":[{"id":"review","nodeFile":"review.json"}],"steps":[{"id":"review","nodeId":"review"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("review.json"),
+        r#"{"nodeType":"agent","model":"original"}"#,
     )
     .unwrap();
     let invoke = |args: &[&str]| {
@@ -556,7 +561,12 @@ fn specialist_catalog_refresh_envelopes_populated_cards() {
     std::fs::create_dir_all(&workflow).unwrap();
     std::fs::write(
         workflow.join("workflow.json"),
-        r#"{"id":"example","description":"hello world","nodes":[]}"#,
+        r#"{"id":"example","description":"hello world","nodeRegistry":[{"id":"review","nodeFile":"review.json"}],"steps":[{"id":"review","nodeId":"review"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        workflow.join("review.json"),
+        r#"{"nodeType":"agent","model":"original"}"#,
     )
     .unwrap();
     env.register_workflow_path(&workflow);
@@ -591,6 +601,13 @@ fn routine_provider_topic_board_and_workflow_envelopes_have_rows() {
     let env = IsolatedNokoEnv::new();
     let home = env.home_dir();
     let root = home.canonicalize().unwrap();
+    let app_root = root.join(".noko/nokoapp");
+    std::fs::create_dir_all(&app_root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let invoke = |args: &[&str]| {
         let output = env
             .command()
@@ -622,7 +639,12 @@ fn routine_provider_topic_board_and_workflow_envelopes_have_rows() {
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodeRegistry":[{"id":"review","nodeFile":"review.json"}],"steps":[{"id":"review","nodeId":"review"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("review.json"),
+        r#"{"nodeType":"agent","model":"original"}"#,
     )
     .unwrap();
     invoke(&["workflow", "register", source.to_str().unwrap()]);
