@@ -165,17 +165,17 @@ async fn launch_with_synthetic_apple(
         json!({"nodeType":"container","container":container}).to_string(),
     )
     .unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: default_profile
+    let ctx = Composition::from_parts(
+        Default::default(),
+        default_profile
             .map(|name| ("NOKO_DEFAULT_CONTAINER_PROFILE".into(), name.into()))
             .into_iter()
             .collect(),
-        home: root.join("home"),
-        cwd: root.join("work"),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
+        root.join("home"),
+        root.join("work"),
+        root.join("app"),
+        root.join("noko"),
+    );
     let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
     let runner = Arc::new(FakeRunner::default());
     let (execution, name, _) = build_with_actions(

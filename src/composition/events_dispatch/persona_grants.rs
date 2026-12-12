@@ -49,14 +49,20 @@ impl Grants {
 
 /// Load only the private user configuration. The catalog must come from a trusted provider.
 pub(crate) fn load(home: &Path, catalog: &BTreeSet<String>) -> Result<Grants, &'static str> {
+    load_at(&home.join(".config/noko/config.toml"), catalog)
+}
+
+pub(crate) fn load_at(
+    config_path: &Path,
+    catalog: &BTreeSet<String>,
+) -> Result<Grants, &'static str> {
     const ERROR: &str = "INVALID_CONFIG: invalid persona-router grants";
     let check = noko_fsafe::OwnerCheck {
         want_dir: false,
         require_single_link: true,
         allowed_perm: Some(0o600),
     };
-    let bytes = match noko_fsafe::read_private(&home.join(".noko/config.toml"), 1024 * 1024, &check)
-    {
+    let bytes = match noko_fsafe::read_private(config_path, 1024 * 1024, &check) {
         Ok(bytes) => bytes,
         Err(noko_fsafe::FsafeError::Io { source, .. })
             if source.kind() == std::io::ErrorKind::NotFound =>

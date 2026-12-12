@@ -585,14 +585,14 @@ mod tests {
             flags: vec!["wait".into()],
             help: false,
         };
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: PathBuf::from("/"),
-            cwd: PathBuf::from("/"),
-            app_root: PathBuf::from("/"),
-            executable: PathBuf::from("/"),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            PathBuf::from("/"),
+            PathBuf::from("/"),
+            PathBuf::from("/"),
+            PathBuf::from("/"),
+        );
         let args = command.args(&ctx);
         assert_eq!(args["pollIntervalSeconds"], json!(7));
         assert_eq!(args["wait"], json!(true));

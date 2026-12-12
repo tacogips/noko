@@ -1,6 +1,12 @@
 //! Staging and committing flat transactions.
 use super::*;
 
+pub(in crate::store_txn) struct PrepareHint {
+    pub operation: crate::DbSyncOperation,
+    pub staged_packages: Vec<crate::PreparedSyncPackage>,
+    pub removed_packages: Vec<String>,
+}
+
 pub(in crate::store_txn) fn execute(
     guard: &StoreGuard,
     roots: &TransactionRoots<'_>,
@@ -9,7 +15,7 @@ pub(in crate::store_txn) fn execute(
     new_lock: &[u8],
     writer_stages: Option<&[Identity]>,
 ) -> Result<(), TransactionError> {
-    execute_with_hook(
+    execute_with_hook_and_hint(
         guard,
         roots,
         record,
@@ -17,9 +23,11 @@ pub(in crate::store_txn) fn execute(
         new_lock,
         writer_stages,
         None,
+        None,
     )
 }
 
+#[cfg(test)]
 pub(in crate::store_txn) fn execute_with_hook(
     guard: &StoreGuard,
     roots: &TransactionRoots<'_>,
@@ -28,6 +36,29 @@ pub(in crate::store_txn) fn execute_with_hook(
     new_lock: &[u8],
     writer_stages: Option<&[Identity]>,
     hook: Option<&dyn crate::PackageDbSyncHook>,
+) -> Result<(), TransactionError> {
+    execute_with_hook_and_hint(
+        guard,
+        roots,
+        record,
+        authorized,
+        new_lock,
+        writer_stages,
+        hook,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::store_txn) fn execute_with_hook_and_hint(
+    guard: &StoreGuard,
+    roots: &TransactionRoots<'_>,
+    record: &mut Record,
+    authorized: &HashSet<String>,
+    new_lock: &[u8],
+    writer_stages: Option<&[Identity]>,
+    hook: Option<&dyn crate::PackageDbSyncHook>,
+    prepare_hint: Option<&PrepareHint>,
 ) -> Result<(), TransactionError> {
     if new_lock.len() as u64 > LOCK_LIMIT {
         return Err(TransactionError::Unsafe);
@@ -48,6 +79,7 @@ pub(in crate::store_txn) fn execute_with_hook(
             new_lock,
             (writer_stages, Some(&mut direct)),
             hook,
+            prepare_hint,
         );
         if result.is_err()
             && matches!(journal_bytes(guard), Ok(None))
@@ -68,9 +100,11 @@ pub(in crate::store_txn) fn execute_with_hook(
         new_lock,
         (writer_stages, None),
         hook,
+        prepare_hint,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_staged(
     guard: &StoreGuard,
     roots: &TransactionRoots<'_>,
@@ -79,6 +113,7 @@ pub(super) fn execute_staged(
     new_lock: &[u8],
     staging: (Option<&[Identity]>, Option<&mut early_transfer::Checkpoint>),
     hook: Option<&dyn crate::PackageDbSyncHook>,
+    prepare_hint: Option<&PrepareHint>,
 ) -> Result<(), TransactionError> {
     let (writer_stages, mut checkpoint) = staging;
     check_guard(guard, roots)?;
@@ -190,8 +225,9 @@ pub(super) fn execute_staged(
     });
     checked_lock_artifacts(roots, record)?;
     if let Some(hook) = hook {
+        let context = build_prepare_context(roots, record, &targets, prepare_hint)?;
         record.db_sync_intent = hook
-            .prepare_intent(guard, &record.after_lock_digest)
+            .prepare_intent(guard, &context)
             .map_err(TransactionError::DbSync)?;
     }
     persist_journal(guard, record, authorized)?;
@@ -264,4 +300,63 @@ pub(super) fn execute_staged(
     record.phase = Phase::Committed;
     persist_journal(guard, record, authorized)?;
     retire(guard, roots, record, authorized, &targets)
+}
+
+fn build_prepare_context(
+    roots: &TransactionRoots<'_>,
+    record: &Record,
+    targets: &[BoundTarget],
+    prepare_hint: Option<&PrepareHint>,
+) -> Result<crate::DbSyncPrepareContext, TransactionError> {
+    let canonical_store_root = roots.scope.stable_path()?;
+    if let Some(hint) = prepare_hint {
+        return Ok(crate::DbSyncPrepareContext {
+            transaction_id: record.transaction_id.clone(),
+            operation: hint.operation,
+            canonical_store_root,
+            before_lock_digest: record.before_lock_digest.clone(),
+            after_lock_digest: record.after_lock_digest.clone(),
+            staged_packages: hint.staged_packages.clone(),
+            removed_packages: hint.removed_packages.clone(),
+        });
+    }
+    let mut staged_packages = Vec::new();
+    let mut removed_packages = Vec::new();
+    for target in targets {
+        if target.record.kind != TargetKind::Package {
+            continue;
+        }
+        let name = target
+            .record
+            .live_path
+            .strip_prefix("packages/")
+            .unwrap_or(&target.record.live_path)
+            .to_owned();
+        if let Some(after_digest) = &target.record.after_digest {
+            staged_packages.push(crate::PreparedSyncPackage {
+                name,
+                version: None,
+                staged_relative_path: target.layout.stage.clone(),
+                staged_root_path: target.layout.parent_path.join(&target.layout.stage),
+                before_digest: target.record.before_digest.clone(),
+                after_digest: after_digest.clone(),
+            });
+        } else {
+            removed_packages.push(name);
+        }
+    }
+    let operation = if staged_packages.is_empty() && !removed_packages.is_empty() {
+        crate::DbSyncOperation::Remove
+    } else {
+        crate::DbSyncOperation::Update
+    };
+    Ok(crate::DbSyncPrepareContext {
+        transaction_id: record.transaction_id.clone(),
+        operation,
+        canonical_store_root,
+        before_lock_digest: record.before_lock_digest.clone(),
+        after_lock_digest: record.after_lock_digest.clone(),
+        staged_packages,
+        removed_packages,
+    })
 }

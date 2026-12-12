@@ -12,14 +12,14 @@ use noko_registry::catalog::WorkflowScope;
 fn env_override_reaches_hosts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.clone(),
-        cwd: root.clone(),
-        app_root: root.clone(),
-        executable: root.clone(),
-    };
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        root.clone(),
+        root.clone(),
+        root.clone(),
+        root.clone(),
+    );
     let overrides = HostOverrides {
         env: BTreeMap::from([("OVERRIDE_TEST".into(), "value".into())]),
         ..Default::default()
@@ -135,14 +135,14 @@ async fn agent_resume_requires_owned_session_and_matching_node() {
 async fn agent_resume_rejected_with_mock_scenario() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.clone(),
-        cwd: root.clone(),
-        app_root: root.join("app"),
-        executable: root.clone(),
-    };
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        root.clone(),
+        root.clone(),
+        root.join("app"),
+        root.clone(),
+    );
     let scenario = root.join("scenario.json");
     std::fs::write(
         &scenario,

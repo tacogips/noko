@@ -3,20 +3,33 @@ use std::fs;
 
 #[test]
 fn package_store_db_sync_hook_lifecycle() {
-    use std::cell::RefCell;
+    use std::sync::Mutex;
 
     struct Hook {
-        events: RefCell<Vec<&'static str>>,
+        events: Mutex<Vec<&'static str>>,
         scope: std::path::PathBuf,
     }
     impl crate::PackageDbSyncHook for Hook {
         fn prepare_intent(
             &self,
             guard: &StoreGuard,
-            digest: &str,
+            context: &crate::DbSyncPrepareContext,
         ) -> Result<Option<crate::DbSyncIntent>, String> {
             guard.require_current_lock().unwrap();
-            self.events.borrow_mut().push("prepare");
+            assert_eq!(context.canonical_store_root, self.scope);
+            match context.operation {
+                crate::DbSyncOperation::Install { .. } | crate::DbSyncOperation::Update => {
+                    assert_eq!(context.staged_packages.len(), 1);
+                    assert_eq!(context.staged_packages[0].name, "fixture");
+                    assert!(context.staged_packages[0].staged_root_path.is_dir());
+                    assert!(context.removed_packages.is_empty());
+                }
+                crate::DbSyncOperation::Remove => {
+                    assert!(context.staged_packages.is_empty());
+                    assert_eq!(context.removed_packages, vec!["fixture".to_owned()]);
+                }
+            }
+            self.events.lock().unwrap().push("prepare");
             Ok(Some(crate::DbSyncIntent {
                 sync_tx_id: "sync".into(),
                 target_db_authority_id: "authority".into(),
@@ -24,7 +37,7 @@ fn package_store_db_sync_hook_lifecycle() {
                 intent_digest: "digest".into(),
                 store_scope: "project".into(),
                 canonical_store_root: self.scope.to_string_lossy().into_owned(),
-                after_lock_digest: digest.into(),
+                after_lock_digest: context.after_lock_digest.clone(),
             }))
         }
         fn verify_recovery_authority(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
@@ -37,7 +50,7 @@ fn package_store_db_sync_hook_lifecycle() {
                 String::from_utf8_lossy(&bytes).contains("SyncingDb"),
                 "{value}"
             );
-            self.events.borrow_mut().push("forward");
+            self.events.lock().unwrap().push("forward");
             Ok(())
         }
         fn on_roll_back(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
@@ -45,7 +58,7 @@ fn package_store_db_sync_hook_lifecycle() {
         }
         fn on_clean_store_startup(&self, root: &std::path::Path) -> Result<(), String> {
             assert_eq!(root, self.scope);
-            self.events.borrow_mut().push("clean");
+            self.events.lock().unwrap().push("clean");
             Ok(())
         }
     }
@@ -67,7 +80,7 @@ fn package_store_db_sync_hook_lifecycle() {
     write_version("1.0.0");
     let first = crate::materialize::source(&source, &project, None).unwrap();
     let hook = Hook {
-        events: RefCell::new(Vec::new()),
+        events: Mutex::new(Vec::new()),
         scope: scope.clone(),
     };
     let store = PackageStore::new(
@@ -78,8 +91,11 @@ fn package_store_db_sync_hook_lifecycle() {
     )
     .with_db_sync_hook(&hook);
     let assert_commit = || {
-        assert_eq!(&*hook.events.borrow(), &["clean", "prepare", "forward"]);
-        hook.events.borrow_mut().clear();
+        assert_eq!(
+            &*hook.events.lock().unwrap(),
+            &["clean", "prepare", "forward"]
+        );
+        hook.events.lock().unwrap().clear();
         assert!(!scope.join("packages/.pkg-txn.json").exists());
     };
     store
@@ -128,12 +144,12 @@ fn package_store_db_sync_hook_lifecycle() {
 
 #[test]
 fn clean_startup_hook_receives_canonical_scope_root() {
-    struct Hook(std::cell::RefCell<Option<std::path::PathBuf>>);
+    struct Hook(std::sync::Mutex<Option<std::path::PathBuf>>);
     impl crate::PackageDbSyncHook for Hook {
         fn prepare_intent(
             &self,
             _: &StoreGuard,
-            _: &str,
+            _: &crate::DbSyncPrepareContext,
         ) -> Result<Option<crate::DbSyncIntent>, String> {
             Ok(None)
         }
@@ -147,7 +163,7 @@ fn clean_startup_hook_receives_canonical_scope_root() {
             Ok(())
         }
         fn on_clean_store_startup(&self, root: &std::path::Path) -> Result<(), String> {
-            *self.0.borrow_mut() = Some(root.to_path_buf());
+            *self.0.lock().unwrap() = Some(root.to_path_buf());
             Ok(())
         }
     }
@@ -155,7 +171,7 @@ fn clean_startup_hook_receives_canonical_scope_root() {
     let project = temp.path().canonicalize().unwrap();
     let scope = project.join(".noko");
     fs::create_dir_all(scope.join("packages")).unwrap();
-    let hook = Hook(std::cell::RefCell::new(None));
+    let hook = Hook(std::sync::Mutex::new(None));
     let store = PackageStore::new(
         StoreConfig::new(scope.clone()),
         SkillScope::Project {
@@ -167,7 +183,7 @@ fn clean_startup_hook_receives_canonical_scope_root() {
     let guard = StoreGuard::exclusive(scope_root.open_dir("packages").unwrap()).unwrap();
     store.recover(&scope_root, &scope_root, &guard).unwrap();
     assert_eq!(
-        hook.0.borrow().as_deref(),
+        hook.0.lock().unwrap().as_deref(),
         Some(scope.canonicalize().unwrap().as_path())
     );
 }
@@ -251,7 +267,7 @@ fn public_writable_read_recovers_a_prepared_install_without_materializations() {
         fn prepare_intent(
             &self,
             _: &StoreGuard,
-            _: &str,
+            _: &crate::DbSyncPrepareContext,
         ) -> Result<Option<crate::DbSyncIntent>, String> {
             unreachable!()
         }

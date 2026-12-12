@@ -1,0 +1,21 @@
+{
+  "module": "Foundation.ConfigPaths",
+  "seeds": {
+    "isValidAbsPath": "7a4a343027b19e73cefaff1d35a46cbb",
+    "resolveConfigPath": "5fa6fc81bd382c77a99467e0a54458ee",
+    "resolveRuntimePaths": "99cc190bc2789fce2679ddb591637e08"
+  },
+  "counts": {
+    "isValidAbsPath": 200,
+    "resolveConfigPath": 200,
+    "resolveRuntimePaths": 200
+  },
+  "vectorsSha256": "123113de82b742f5ccb939b7f5d6288dd594334e332fc89e8dd7d025d5e08682",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/foundation/config_paths.rs": "78833d5c56076866dd1adb36a9021a321ed72a32340150ba94f8e4fd5fdbc25d",
+    "formal/NokoSpec/Foundation/ConfigPaths.lean": "49271d45420be36c43e8924f0e7a2b99886e0478a8d3eb652fc4ab351f54c146",
+    "formal/Oracle/Groups/Foundation/Codecs.lean": "c30efb658ccda014d052fd923fda016beefec96712b7388ad487252dfaa6c50c",
+    "formal/Oracle/Groups/Foundation/Codecs/ConfigPaths.lean": "57191a9f714ae676b65ffc4e952e523212ad46b5e436d20e8c148ac3e0ba7aed",
+    "formal/Oracle/Groups/Foundation/ConfigPaths.lean": "e77e31d3c8b3001e9a73ffb577bb7cc2f16717b25d473b833fe513cba0572382"
+  }
+}

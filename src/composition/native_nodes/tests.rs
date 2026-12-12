@@ -21,6 +21,7 @@ struct Fixture {
     payloads: NodePayloads,
     inventory: ContainerInventory,
     registry: ContainerRegistry,
+    default_container: noko_sandbox::DefaultContainerOverrides,
     env: EnvMap,
     host: HostPaths,
     pool: Arc<AdmissionPool>,
@@ -63,6 +64,7 @@ impl Fixture {
             payloads,
             inventory,
             registry,
+            default_container: Default::default(),
             env: EnvMap::new(),
             host,
             pool,
@@ -74,6 +76,7 @@ impl Fixture {
             payloads: &self.payloads,
             inventory: &self.inventory,
             registry: &self.registry,
+            default_container: &self.default_container,
             env: &self.env,
             host: &self.host,
             pool: self.pool.clone(),
@@ -208,8 +211,7 @@ fn every_docker_selection_rejects_a_remote_endpoint() {
         f.env
             .insert("DOCKER_HOST".into(), "tcp://192.0.2.1:2375".into());
         if runtime_env {
-            f.env
-                .insert("NOKO_DEFAULT_CONTAINER_RUNTIME".into(), "docker".into());
+            f.default_container.runtime = Some("docker".into());
         }
         match f.build() {
             Err(NativeNodeError::ContainerRuntime(message)) => {
@@ -320,7 +322,7 @@ fn native_nodes_catalog_same_node_in_distinct_workflows() {
     let host = noko_server::builtin_execution::ServerNativeHost::from_qualified_host_config(
         map,
         a.inventory.clone(),
-        a.env.clone(),
+        a.default_container.clone(),
     );
     let node = NodeId::new("n").unwrap();
     let first = NativeHost::inputs_for_workflow(

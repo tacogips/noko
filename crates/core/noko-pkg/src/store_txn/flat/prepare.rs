@@ -43,7 +43,15 @@ pub(in crate::store_txn) fn publish_batch(
     recovery_authorized: &HashSet<String>,
     new_lock: &[u8],
 ) -> Result<(), TransactionError> {
-    publish_batch_with_hook(guard, roots, batch, recovery_authorized, new_lock, None)
+    publish_batch_with_hook(
+        guard,
+        roots,
+        batch,
+        recovery_authorized,
+        new_lock,
+        crate::DbSyncOperation::Update,
+        None,
+    )
 }
 
 pub(in crate::store_txn) fn publish_batch_with_hook(
@@ -52,6 +60,7 @@ pub(in crate::store_txn) fn publish_batch_with_hook(
     batch: &StagedBatch,
     recovery_authorized: &HashSet<String>,
     new_lock: &[u8],
+    operation: crate::DbSyncOperation,
     hook: Option<&dyn crate::PackageDbSyncHook>,
 ) -> Result<(), TransactionError> {
     if new_lock.len() as u64 > LOCK_LIMIT {
@@ -115,6 +124,8 @@ pub(in crate::store_txn) fn publish_batch_with_hook(
         super::require_private_live_receipts(&bound)?;
         record.assembly = Some(assembly.clone());
         let mut checkpoint = early_transfer::Checkpoint::start(guard, &record, new_lock)?;
+        let lock_file = LockFile::decode(new_lock).map_err(|_| TransactionError::Unsafe)?;
+        let mut staged_packages = Vec::with_capacity(batch.packages.len());
         let mut writer_stages = Vec::with_capacity(proposed.len());
         for (index, (proposal, target)) in proposed.iter().zip(bound).enumerate() {
             let layout = target.layout;
@@ -150,9 +161,33 @@ pub(in crate::store_txn) fn publish_batch_with_hook(
                 )?,
                 Source::Receipt(bytes) => transfer_receipt(bytes, digest, &layout, register)?,
             };
+            if proposal.target.kind == TargetKind::Package
+                && let Some(pkg) = batch
+                    .packages
+                    .iter()
+                    .find(|pkg| format!("packages/{}", pkg.live_path) == proposal.target.live_path)
+            {
+                let version = lock_file
+                    .packages
+                    .get(&pkg.name)
+                    .and_then(|entry| entry.version.clone());
+                staged_packages.push(crate::PreparedSyncPackage {
+                    name: pkg.name.clone(),
+                    version,
+                    staged_relative_path: layout.stage.clone(),
+                    staged_root_path: layout.parent_path.join(&layout.stage),
+                    before_digest: pkg.before_digest.clone(),
+                    after_digest: pkg.after_digest.clone(),
+                });
+            }
             writer_stages.push(identity);
         }
         guard.require_current_lock()?;
+        let hint = super::PrepareHint {
+            operation,
+            staged_packages,
+            removed_packages: Vec::new(),
+        };
         execute_staged(
             guard,
             roots,
@@ -161,6 +196,7 @@ pub(in crate::store_txn) fn publish_batch_with_hook(
             new_lock,
             (Some(&writer_stages), Some(&mut checkpoint)),
             hook,
+            Some(&hint),
         )
     })();
     if started.is_err()

@@ -143,14 +143,7 @@ async fn connect_embedded(
     ctx: &Composition,
     cancel: CancellationToken,
 ) -> Result<(noko_tui::bridge::UiBridge, tokio::task::JoinHandle<()>), String> {
-    let ctx = Composition {
-        parity_overrides: ctx.parity_overrides.clone(),
-        env: ctx.env.clone(),
-        home: ctx.home.clone(),
-        cwd: ctx.cwd.clone(),
-        app_root: ctx.app_root.clone(),
-        executable: ctx.executable.clone(),
-    };
+    let ctx = ctx.clone();
     let root = ctx.app_root.clone();
     let socket = root.join("control.sock");
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -404,14 +397,14 @@ mod tests {
     async fn embedded_host_starts_and_delivers_drone_snapshot() {
         let home = test_short_socket::home();
         let home = home.path().canonicalize().unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: home.clone(),
-            cwd: home.clone(),
-            app_root: home.join(".noko/nokoapp"),
-            executable: std::env::current_exe().unwrap(),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            home.clone(),
+            home.clone(),
+            home.join(".noko/nokoapp"),
+            std::env::current_exe().unwrap(),
+        );
         let cancel = CancellationToken::new();
         let (mut ui, worker) = connect_embedded(&ctx, cancel.clone()).await.unwrap();
         assert!(

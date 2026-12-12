@@ -42,35 +42,8 @@ def encodeRow (r : WorkflowRow) : Json := Json.mkObj [
   ("payloadsJson", toJson r.payloadsJson), ("digest", toJson r.digest),
   ("owner", encodeOwner r.owner), ("active", toJson r.active), ("revision", Codec.encodeU64 r.revision)]
 
-def decodeNode (j : Json) : Except String WorkflowNode := do
-  Codec.object ["id", "kind"] j
-  return ⟨← j.getObjValAs? String "id", ← j.getObjValAs? String "kind"⟩
-
-def decodeStep (j : Json) : Except String WorkflowStep := do
-  Codec.object ["id", "nodeId"] j
-  return ⟨← j.getObjValAs? String "id", ← j.getObjValAs? String "nodeId"⟩
-
-def decodeDoc (j : Json) : Except String WorkflowDoc := do
-  Codec.object ["id", "nodes", "steps"] j
-  return ⟨← j.getObjValAs? String "id", ← Codec.list decodeNode (← j.getObjVal? "nodes"),
-    ← Codec.list decodeStep (← j.getObjVal? "steps")⟩
-
-/-- Fuel bounds recursive conversion of JSON inputs. -/
-def decodeJsonFuel : Nat → Json → Except String JsonVal
-  | 0, _ => .error "JSON nesting exceeds limit"
-  | fuel + 1, j =>
-    match j with
-    | .null => .ok .null
-    | .bool b => .ok (.bool b)
-    | .num n => .ok (.num (toString n))
-    | .str s => .ok (.str s)
-    | .arr xs => .arr <$> xs.toList.mapM (decodeJsonFuel fuel)
-    | .obj xs => .obj <$> xs.toList.mapM (fun (k, v) => do return (k, ← decodeJsonFuel fuel v))
-
-def decodeJson (j : Json) : Except String JsonVal := decodeJsonFuel 128 j
-
-def decodePayloads (j : Json) : Except String (List (String × JsonVal)) := do
-  let fields ← j.getObj?
-  fields.toList.mapM (fun (key, value) => do return (key, ← decodeJson value))
+def decodeBatchEntry (j : Json) : Except String (String × String) := do
+  Codec.object ["rawDef", "rawPayloads"] j
+  return (← j.getObjValAs? String "rawDef", ← j.getObjValAs? String "rawPayloads")
 
 end Oracle.Groups.Core.WorkflowRegistryDb

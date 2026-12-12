@@ -336,6 +336,7 @@ impl CalleePreparer {
                 store: crate::composition::session_store::LocalSessionStore {
                     store: self.store.store.clone(),
                     locks: self.store.locks.clone(),
+                    database_path: self.store.database_path.clone(),
                 },
                 artifact_root: self.artifact_root.clone(),
                 scenario: self.scenario.clone(),
@@ -433,6 +434,7 @@ impl CalleePreparer {
                             store: crate::composition::session_store::LocalSessionStore {
                                 store: self.store.store.clone(),
                                 locks: self.store.locks.clone(),
+                                database_path: self.store.database_path.clone(),
                             },
                             artifact_root: self.artifact_root.clone(),
                             scenario: self.scenario.clone(),

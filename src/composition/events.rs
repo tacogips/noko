@@ -184,9 +184,11 @@ pub(crate) fn preflight_egress(
                 "installed release changed since verification: {name}"
             ));
         }
-        let receipts =
-            approval::read_receipts(&home.join(".noko/config.toml"), &ApprovalKind::Egress)
-                .map_err(|_| missing())?;
+        let receipts = approval::read_receipts(
+            &home.join(".config/noko/config.toml"),
+            &ApprovalKind::Egress,
+        )
+        .map_err(|_| missing())?;
         if !receipts.iter().any(|receipt| {
             receipt.matches_installation(Some(&verified.release_id), &digest, &ApprovalKind::Egress)
         }) {
@@ -285,14 +287,14 @@ mod composition_events_tests {
     };
 
     fn test_context(home: &Path) -> super::super::Composition {
-        super::super::Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: home.to_owned(),
-            cwd: home.to_owned(),
-            app_root: home.join("app"),
-            executable: std::env::current_exe().unwrap(),
-        }
+        super::super::Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            home.to_owned(),
+            home.to_owned(),
+            home.join("app"),
+            std::env::current_exe().unwrap(),
+        )
     }
 
     #[test]

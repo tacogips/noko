@@ -45,11 +45,7 @@ fn dispatcher(
         persona_grants,
         ctx: Arc::new(Composition {
             parity_overrides: Default::default(),
-            env: ctx.env.clone(),
-            home: ctx.home.clone(),
-            cwd: ctx.cwd.clone(),
-            app_root: ctx.app_root.clone(),
-            executable: ctx.executable.clone(),
+            ..ctx.clone()
         }),
         sources: cfg.0.sources.clone(),
         definition_dir: path("workflow-definition-dir"),

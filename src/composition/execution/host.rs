@@ -669,14 +669,14 @@ mod tests {
             }
         }
         let temp = tempfile::tempdir().unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: temp.path().into(),
-            cwd: temp.path().into(),
-            app_root: temp.path().into(),
-            executable: temp.path().join("noko"),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            temp.path().into(),
+            temp.path().into(),
+            temp.path().into(),
+            temp.path().join("noko"),
+        );
         let profile = Arc::new(|| Ok((String::new(), false)));
         let executor = parity_agent_executor(
             &ctx,

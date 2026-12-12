@@ -120,7 +120,11 @@ fn captured_riela_stores_migrate_and_preserve_generation_13_rows() {
             .connection()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(generation, 14, "{file}: migration generation");
+        assert_eq!(
+            generation,
+            i64::from(noko_store_sqlite::policy::CURRENT_GENERATION),
+            "{file}: migration generation"
+        );
         drop(db);
         assert_eq!(
             snapshots(&path, true),

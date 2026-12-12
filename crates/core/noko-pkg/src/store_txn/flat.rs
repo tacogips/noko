@@ -6,9 +6,12 @@ mod early_transfer;
 mod preparation;
 mod prepare;
 mod terminal;
+pub(super) use commit::PrepareHint;
 pub(super) use commit::execute;
 use commit::execute_staged;
+#[cfg(test)]
 pub(super) use commit::execute_with_hook;
+pub(super) use commit::execute_with_hook_and_hint;
 pub(crate) use early_transfer::authorization_input as early_preparation_input;
 pub(super) use prepare::publish_batch;
 pub(super) use prepare::publish_batch_with_hook;

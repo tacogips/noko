@@ -398,14 +398,14 @@ mod tests {
         let persona_grants = persona_grants::load(&home, &catalog).unwrap();
         let dispatcher = LocalEventDispatcher {
             persona_grants,
-            ctx: Arc::new(Composition {
-                parity_overrides: Default::default(),
-                env: Default::default(),
+            ctx: Arc::new(Composition::from_parts(
+                Default::default(),
+                Default::default(),
                 home,
-                cwd: root.clone(),
+                root.clone(),
                 app_root,
-                executable: root.join("noko"),
-            }),
+                root.join("noko"),
+            )),
             sources: vec![
                 serde_json::from_value(json!({"kind":"webhook", "id":"source"})).unwrap(),
             ],

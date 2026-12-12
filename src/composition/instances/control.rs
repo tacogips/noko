@@ -655,14 +655,14 @@ mod tests {
     async fn instance_run_keys_are_isolated_by_profile() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: root.join("home"),
-            cwd: root.join("work"),
-            app_root: root.join("app"),
-            executable: root.join("noko"),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            root.join("home"),
+            root.join("work"),
+            root.join("app"),
+            root.join("noko"),
+        );
         let default = key(&ctx, "same-instance");
         let a = super::super::profile::scope(Some(root.join("a")), async {
             key(&ctx, "same-instance")

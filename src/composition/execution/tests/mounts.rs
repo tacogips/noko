@@ -59,9 +59,9 @@ async fn native_workspace_read_paths_require_read_only_declaration() {
         };
         let payload = serde_json::json!({"nodeType":"container", "container":{"runtime":"default", "command":["/bin/echo", "hello"]}, "sandbox":{"backend":"container", "container":container}});
         std::fs::write(root.join("workflow/node.json"), payload.to_string()).unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: [
+        let ctx = Composition::from_parts(
+            Default::default(),
+            [
                 (
                     "PATH".into(),
                     root.join("bin").to_string_lossy().into_owned(),
@@ -73,11 +73,11 @@ async fn native_workspace_read_paths_require_read_only_declaration() {
                 ),
             ]
             .into(),
-            home: root.join("home"),
-            cwd: cwd.clone(),
-            app_root: root.join("app"),
-            executable: root.join("noko"),
-        };
+            root.join("home"),
+            cwd.clone(),
+            root.join("app"),
+            root.join("noko"),
+        );
         let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
         let observed = Arc::new(Mutex::new(vec![root.join("not-observed")]));
         let result = build_with_actions(

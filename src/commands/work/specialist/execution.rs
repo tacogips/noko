@@ -274,14 +274,14 @@ mod tests {
             r#"{"mode":"strict","nodes":{"start":[{"output":{}}]}}"#,
         )
         .unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: root.clone(),
-            cwd: root.clone(),
-            app_root: root.join("app"),
-            executable: root.join("noko"),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            root.clone(),
+            root.clone(),
+            root.join("app"),
+            root.join("noko"),
+        );
         let runner = EnvironmentRunner {
             ctx: &ctx,
             root: root.join("state"),

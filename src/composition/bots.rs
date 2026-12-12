@@ -186,14 +186,7 @@ fn other(e: impl std::fmt::Display) -> BotHostError {
     BotHostError::Other(e.to_string())
 }
 fn copy_context(ctx: &Composition) -> Composition {
-    Composition {
-        parity_overrides: ctx.parity_overrides.clone(),
-        env: ctx.env.clone(),
-        home: ctx.home.clone(),
-        cwd: ctx.cwd.clone(),
-        app_root: ctx.app_root.clone(),
-        executable: ctx.executable.clone(),
-    }
+    ctx.clone()
 }
 
 fn open_inbox(root: &Path, clock: Arc<dyn noko_clock::Clock>) -> Result<Inbox, BotHostError> {
@@ -377,7 +370,7 @@ async fn run(
         .ok_or_else(|| other("main bot epoch is missing"))?
         .epoch;
     let git = noko_orchestrator::send::GitMetadata {
-        executable: git_executable(&ctx.env).ok_or_else(|| other("git not found in PATH"))?,
+        executable: git_executable_for_ctx(&ctx).ok_or_else(|| other("git not found in PATH"))?,
         environment: ctx.env.clone(),
     };
     let worktree_root = ctx.app_root.join("bot/worktrees");
@@ -779,6 +772,14 @@ fn approved_token(
         revoked: false,
         issuer: ApprovalIssuer::Human,
     })
+}
+
+/// Resolve Git from `[tools].git_executable` in `config.toml` or fallback to `PATH`.
+pub(super) fn git_executable_for_ctx(ctx: &Composition) -> Option<std::path::PathBuf> {
+    if let Ok(Some(configured)) = ctx.git_executable() {
+        return Some(configured);
+    }
+    git_executable(&ctx.env)
 }
 
 /// Resolve Git from the explicitly supplied process environment.

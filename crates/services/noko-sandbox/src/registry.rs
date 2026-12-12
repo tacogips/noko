@@ -242,7 +242,7 @@ impl ContainerRegistry {
                     .ok_or(ContainerError::InvalidDefaultEnvironment("runtime"))
             })
             .transpose()?;
-        let image = overrides.image.as_ref().map(String::as_str);
+        let image = overrides.image.as_deref();
         if image.is_some_and(|image| !valid_image(image)) {
             return Err(ContainerError::InvalidDefaultEnvironment("image"));
         }

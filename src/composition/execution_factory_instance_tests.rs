@@ -21,14 +21,14 @@ async fn composed_instance_recovery_rejects_drift_and_resumes_unchanged() {
     let flow = root.join(".noko/workflows/fixture");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"run","kind":"projection"}],"steps":[{"id":"run","nodeId":"run"}]}"#).unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
         home,
-        cwd: root.clone(),
+        root.clone(),
         app_root,
-        executable: root.join("noko"),
-    };
+        root.join("noko"),
+    );
     let mut instance = Definition {
         identity: "alpha".into(),
         workflow_id: "fixture".into(),
@@ -124,14 +124,14 @@ async fn composed_instance_applies_configured_loop_limit_to_runner() {
     let flow = root.join(".noko/workflows/fixture");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","defaults":{"maxLoopIterations":2},"nodes":[{"id":"run","kind":"projection"}],"steps":[{"id":"run","nodeId":"run"}],"transitions":[{"fromStepId":"run","target":{"kind":"local","toStepId":"run"}}]}"#).unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
         home,
-        cwd: root.clone(),
+        root.clone(),
         app_root,
-        executable: root.join("noko"),
-    };
+        root.join("noko"),
+    );
     let instance = Definition {
         identity: "alpha".into(),
         workflow_id: "fixture".into(),

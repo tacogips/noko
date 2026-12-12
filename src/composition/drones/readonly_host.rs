@@ -44,14 +44,7 @@ impl ReadonlyHost {
     }
 
     fn context(&self) -> Composition {
-        Composition {
-            parity_overrides: self.context.parity_overrides.clone(),
-            env: self.context.env.clone(),
-            home: self.context.home.clone(),
-            cwd: self.context.cwd.clone(),
-            app_root: self.context.app_root.clone(),
-            executable: self.context.executable.clone(),
-        }
+        self.context.clone()
     }
 
     /// Execute a read-only review and return the agent's structured output.
@@ -252,14 +245,14 @@ mod tests {
         use noko_bot::store::BotStore;
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
-        let context = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: root.clone(),
-            cwd: root.clone(),
-            app_root: root.clone(),
-            executable: root.join("noko"),
-        };
+        let context = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            root.clone(),
+            root.clone(),
+            root.clone(),
+            root.join("noko"),
+        );
         let clock = context.clock();
         let path = root.join("bot/bot.sqlite");
         let open = || noko_bot::schema::open(&path, clock.as_ref()).unwrap();

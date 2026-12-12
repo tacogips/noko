@@ -97,14 +97,14 @@ async fn staged_media_attachment_is_dispatched_and_revalidated_on_recovery() {
     )
     .unwrap();
     let reference = bindings[&NodeId::new("audio").unwrap()][0].clone();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.join("home"),
-        cwd: root.join("work"),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        root.join("home"),
+        root.join("work"),
+        root.join("app"),
+        root.join("noko"),
+    );
     let resolved = resolve::resolve(
         WorkflowRef::Path(root.join("workflow")),
         &ctx.cwd,
@@ -141,6 +141,7 @@ async fn staged_media_attachment_is_dispatched_and_revalidated_on_recovery() {
             store: LocalSessionStore {
                 store: store.store.clone(),
                 locks: store.locks.clone(),
+                database_path: store.database_path.clone(),
             },
             artifact_root: artifacts,
             scenario: None,
@@ -182,6 +183,7 @@ async fn staged_media_attachment_is_dispatched_and_revalidated_on_recovery() {
         LocalSessionStore {
             store: store.store.clone(),
             locks: store.locks.clone(),
+            database_path: store.database_path.clone(),
         },
         factory,
         built.monitored.clone(),

@@ -36,14 +36,14 @@ impl Harness {
         }).to_string()).unwrap();
         Self {
             _temp: temp,
-            ctx: Composition {
-                parity_overrides: Default::default(),
-                env: Default::default(),
+            ctx: Composition::from_parts(
+                Default::default(),
+                Default::default(),
                 home,
                 cwd,
                 app_root,
-                executable: root.join("noko"),
-            },
+                root.join("noko"),
+            ),
             workflow,
         }
     }

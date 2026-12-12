@@ -36,14 +36,14 @@ async fn run_resume_scenario(drift: bool) {
     }).to_string()).unwrap();
     let worker = workflows.join("worker/workflow.json");
     std::fs::write(&worker, r#"{"id":"worker","nodes":[{"id":"worker","kind":"projection"}],"steps":[{"id":"worker","nodeId":"worker"}]}"#).unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
         home,
-        cwd: root.clone(),
-        app_root: app,
-        executable: root.join("noko"),
-    };
+        root.clone(),
+        app,
+        root.join("noko"),
+    );
     let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
     let assembly = build(&ctx, &root, &store, &PluginInvocationRegistry::new())
         .await

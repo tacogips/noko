@@ -135,11 +135,27 @@ pub async fn main_entry(argv: Vec<String>) -> ExitStatus {
     };
     let composition = match crate::composition::env::capture() {
         Ok(composition) => composition,
+        Err(error @ crate::composition::env::CaptureError::ConfigLocation(_)) => {
+            eprintln!("{error}");
+            return ExitStatus::Usage;
+        }
+        Err(error @ crate::composition::env::CaptureError::Home) => {
+            eprintln!("{error}");
+            return ExitStatus::Usage;
+        }
         Err(error) => {
             eprintln!("{error}");
             return ExitStatus::Failure;
         }
     };
+    // D39 §2.2: operational commands fail closed (exit 2) on invalid Stage B config admission;
+    // `noko config *` and `noko version` inspect/bypass config admission directly.
+    if !matches!(top, TopLevel::Config | TopLevel::Version)
+        && let Err(error) = composition.runtime_config()
+    {
+        eprintln!("{error}");
+        return ExitStatus::Usage;
+    }
     let cancel = CancellationToken::new();
     let future = invocation.execute(&composition, cancel.clone());
     match signal_policy(args) {

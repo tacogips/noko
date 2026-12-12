@@ -47,6 +47,7 @@ pub(crate) struct NativeNodeInputs<'a> {
     pub payloads: &'a NodePayloads,
     pub inventory: &'a ContainerInventory,
     pub registry: &'a ContainerRegistry,
+    pub default_container: &'a noko_sandbox::DefaultContainerOverrides,
     pub env: &'a EnvMap,
     pub host: &'a HostPaths,
     pub pool: Arc<AdmissionPool>,
@@ -151,9 +152,11 @@ fn provision_with_runner(
                     container_node_settings(&exec, limits).map_err(&invalid)?;
                 limits = requested;
                 // Named before resolution: an unusable engine has no inventory.
-                let selected = exec
-                    .container_selection()
-                    .and_then(|selection| input.registry.workflow_runtime(selection, input.env));
+                let selected = exec.container_selection().and_then(|selection| {
+                    input
+                        .registry
+                        .workflow_runtime(selection, input.default_container)
+                });
                 if let Some(runtime) = selected {
                     check_engine(input.env, runtime).map_err(&invalid)?;
                 }
@@ -173,7 +176,7 @@ fn provision_with_runner(
                 }
                 let resolved = input
                     .registry
-                    .resolve_workflow_execution(&exec, input.env, input.inventory)
+                    .resolve_workflow_execution(&exec, input.default_container, input.inventory)
                     .map_err(|_| refused())?;
                 let target = match resolved {
                     WorkflowContainer::Resolved(target) => target,
@@ -208,9 +211,11 @@ fn provision_with_runner(
                 )
                 .map_err(|_| NativeNodeError::InvalidPayload)?;
                 let invalid = |message: String| command_error(&node.id, &message);
-                let selected = sandbox
-                    .container_selection()
-                    .and_then(|selection| input.registry.workflow_runtime(selection, input.env));
+                let selected = sandbox.container_selection().and_then(|selection| {
+                    input
+                        .registry
+                        .workflow_runtime(selection, input.default_container)
+                });
                 if let Some(runtime) = selected {
                     check_engine(input.env, runtime).map_err(invalid)?;
                 }
@@ -221,7 +226,7 @@ fn provision_with_runner(
                 };
                 let target = match input
                     .registry
-                    .resolve_workflow_sandbox(&sandbox, input.env, input.inventory)
+                    .resolve_workflow_sandbox(&sandbox, input.default_container, input.inventory)
                     .map_err(|_| refused())?
                 {
                     Some(WorkflowContainer::Resolved(target)) => target,

@@ -58,14 +58,14 @@ async fn loopback_override_is_confined_to_openrouter_decisions_grant() {
     };
     let kinko = noko_kinko::KinkoClient::new("/synthetic/kinko".into(), Arc::new(SyntheticKinko));
     for (overrides, expected) in [(Default::default(), false), (override_values, true)] {
-        let ctx = Composition {
-            parity_overrides: overrides,
-            env: Default::default(),
-            home: home.clone(),
-            cwd: root.clone(),
-            app_root: app_root.clone(),
-            executable: root.join("noko"),
-        };
+        let ctx = Composition::from_parts(
+            overrides,
+            Default::default(),
+            home.clone(),
+            root.clone(),
+            app_root.clone(),
+            root.join("noko"),
+        );
         let grant = crate::composition::grants::openrouter_decisions_grant(
             &provider,
             &kinko,

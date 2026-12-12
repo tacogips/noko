@@ -10,6 +10,7 @@ mod call_step;
 mod catalog;
 #[cfg(test)]
 mod conditional_operand_tests;
+mod config;
 mod drone;
 mod exec;
 mod hook;
@@ -81,6 +82,7 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
         | TopLevel::Gc => maintenance::parse(top, argv),
         TopLevel::Sandbox | TopLevel::Setup => sandbox::parse(top, argv),
         TopLevel::Voice => voice::parse(top, argv),
+        TopLevel::Config => config::parse(top, argv),
     }
 }
 pub(crate) fn help(top: TopLevel) -> &'static str {
@@ -120,6 +122,7 @@ pub(crate) fn help(top: TopLevel) -> &'static str {
         | TopLevel::Gc => maintenance::help(top),
         TopLevel::Sandbox | TopLevel::Setup => sandbox::help(top),
         TopLevel::Voice => voice::help(top),
+        TopLevel::Config => config::help(top),
     }
 }
 struct Stub(TopLevel);

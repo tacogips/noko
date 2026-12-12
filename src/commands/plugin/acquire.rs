@@ -321,14 +321,14 @@ pub(crate) async fn install_catalog_for_tui(
     id: &str,
     env: &noko_sandbox::EnvMap,
 ) -> Result<(), String> {
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: env.clone(),
-        home: home.to_owned(),
-        cwd: app_root.to_owned(),
-        app_root: app_root.to_owned(),
-        executable: std::env::current_exe().map_err(|e| e.to_string())?,
-    };
+    let ctx = Composition::from_parts(
+        Default::default(),
+        env.clone(),
+        home.to_owned(),
+        app_root.to_owned(),
+        app_root.to_owned(),
+        std::env::current_exe().map_err(|e| e.to_string())?,
+    );
     if super::config::catalog_trust(&ctx, app_root)
         .map_err(catalog_error)?
         .is_none()

@@ -15,14 +15,14 @@ fn admin_scope() -> ViewScope {
 }
 
 fn context(root: &std::path::Path) -> Composition {
-    Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.into(),
-        cwd: root.into(),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    }
+    Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        root.into(),
+        root.into(),
+        root.join("app"),
+        root.join("noko"),
+    )
 }
 fn fixture() -> (tempfile::TempDir, Composition, LocalSessionStore) {
     let dir = tempfile::tempdir().unwrap();

@@ -5,14 +5,14 @@ use super::*;
 async fn a_missing_runtime_is_actionable() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.clone(),
-        cwd: root.clone(),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        root.clone(),
+        root.clone(),
+        root.join("app"),
+        root.join("noko"),
+    );
     let node = noko_workflow::model::NodeId::new("greet").unwrap();
     let payloads: NodePayloads = [(
         node,
@@ -70,14 +70,14 @@ async fn a_build_records_its_endpoint_for_the_run() {
     std::fs::write(root.join("image/Containerfile"), "FROM scratch\n").unwrap();
     std::fs::write(root.join("docker"), "").unwrap();
     let endpoint = "unix:///tmp/nk-selected.sock";
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: [("DOCKER_HOST".to_owned(), endpoint.to_owned())].into(),
-        home: root.clone(),
-        cwd: root.clone(),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
+    let ctx = Composition::from_parts(
+        Default::default(),
+        [("DOCKER_HOST".to_owned(), endpoint.to_owned())].into(),
+        root.clone(),
+        root.clone(),
+        root.join("app"),
+        root.join("noko"),
+    );
     let payloads: NodePayloads = [(
         noko_workflow::model::NodeId::new("greet").unwrap(),
         serde_json::json!({"nodeType":"container", "container":{"runtime":"docker",
@@ -154,14 +154,14 @@ async fn explicit(
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect();
     env.insert("PATH".into(), root.display().to_string());
-    let ctx = Composition {
-        parity_overrides: Default::default(),
+    let ctx = Composition::from_parts(
+        Default::default(),
         env,
-        home: root.clone(),
-        cwd: root.clone(),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
+        root.clone(),
+        root.clone(),
+        root.join("app"),
+        root.join("noko"),
+    );
     let payloads: NodePayloads = [(
         noko_workflow::model::NodeId::new("greet").unwrap(),
         serde_json::json!({"nodeType":"container", "container":{"runtime":runtime,

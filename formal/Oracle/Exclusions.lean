@@ -467,6 +467,17 @@ def exclusions : List Exclusion := [
   ⟨`NokoSpec.Plugins.Productivity.WrikeOps.classifyBodyLimit, false, "nonRuntimePolicy", "plan O1: P9-DIV-WRIKE-GET-BODYLIMIT retired: terminal classification is compared through bodyLimitTerminalSpec"⟩,
   ⟨`NokoSpec.Plugins.Productivity.NotionOps.readerDispatchAllows, false, "genericProofHelper", "plan O1: P9 NW residual: role-policy projection is not yet replayed through CLI dispatch"⟩,
   ⟨`NokoSpec.Plugins.Productivity.NotionOps.publishFailure, false, "genericProofHelper", "plan O1: P9 NW residual: full failure disposition is not replayed by the retryability-only operation"⟩,
+  -- D39 WorkflowRegistryDb internal parser/validator helpers exercised through isCompactJson and admitWorkflow.
+  ⟨`NokoSpec.Core.WorkflowRegistryDb.JsonVal.brecOn.go, false, "compilerGenerated", "plan O1: Lean-generated recursion helper for JsonVal"⟩,
+  ⟨`NokoSpec.Core.WorkflowRegistryDb.JsonVal.brecOn_1.go, false, "compilerGenerated", "plan O1: Lean-generated recursion helper for JsonVal"⟩,
+  ⟨`NokoSpec.Core.WorkflowRegistryDb.JsonVal.brecOn_2.go, false, "compilerGenerated", "plan O1: Lean-generated recursion helper for JsonVal"⟩,
+  ⟨`NokoSpec.Core.WorkflowRegistryDb.JsonVal.brecOn_3.go, false, "compilerGenerated", "plan O1: Lean-generated recursion helper for JsonVal"⟩,
+  ⟨`NokoSpec.Core.WorkflowRegistryDb.parseJson, false, "internalHelper", "plan O1: JSON parser helper exercised through isCompactJson and admitWorkflow"⟩,
+  ⟨`NokoSpec.Core.WorkflowRegistryDb.renderCompact, false, "internalHelper", "plan O1: compact JSON serializer exercised through isCompactJson and admitWorkflow"⟩,
+  ⟨`NokoSpec.Core.WorkflowRegistryDb.decodeWorkflow, false, "internalHelper", "plan O1: workflow document decoder exercised through admitWorkflow"⟩,
+  ⟨`NokoSpec.Core.WorkflowRegistryDb.validWorkflowShape, false, "internalHelper", "plan O1: workflow shape predicate exercised through admitWorkflow"⟩,
+  ⟨`NokoSpec.Core.WorkflowRegistryDb.validSimplePayloadField, false, "internalHelper", "plan O1: payload field schema predicate exercised through admitWorkflow"⟩,
+  ⟨`NokoSpec.Core.WorkflowRegistryDb.semanticValidWithPayloads, false, "internalHelper", "plan O1: joint semantic validator exercised through admitWorkflow"⟩,
   -- Plan O1: proof support rather than a shipped oracle surface.
   ⟨`NokoSpec.Common.ListLemmas, true, "internalHelper", "plan O1 proof support"⟩]
 

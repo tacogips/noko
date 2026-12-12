@@ -243,7 +243,10 @@ impl Command {
                     .unwrap_or(ContainerSelection::Default);
                 let registry =
                     registry_snapshot(&store).map_err(|e| (ExitStatus::ContainerGuard, e))?;
-                match registry.resolve(&selection, &ctx.env, &ContainerInventory::default()) {
+                let overrides = ctx
+                    .default_container_overrides()
+                    .map_err(|e| (ExitStatus::Usage, e.to_string()))?;
+                match registry.resolve(&selection, &overrides, &ContainerInventory::default()) {
                     Err(ContainerError::RuntimeUnavailable) => {}
                     Err(error) => return Err((ExitStatus::ContainerGuard, error.to_string())),
                     Ok(_) => unreachable!("an empty inventory cannot resolve a container"),
@@ -255,33 +258,30 @@ impl Command {
                     cancel,
                 )
                 .await;
-                let resolved =
-                    registry
-                        .resolve(&selection, &ctx.env, &inventory)
-                        .map_err(|error| {
-                            let profile_runtime = |name: &str| store.show(name).map(|p| p.runtime);
-                            let runtime = match (self.positional.first(), store.default_view()) {
-                                (Some(name), _) => profile_runtime(name),
-                                (None, Some(DefaultSelection::Profile(name))) => {
-                                    profile_runtime(&name)
-                                }
-                                (None, Some(DefaultSelection::Runtime { runtime, .. })) => {
-                                    Some(runtime)
-                                }
-                                (None, None) => None,
+                let resolved = registry
+                    .resolve(&selection, &overrides, &inventory)
+                    .map_err(|error| {
+                        let profile_runtime = |name: &str| store.show(name).map(|p| p.runtime);
+                        let runtime = match (self.positional.first(), store.default_view()) {
+                            (Some(name), _) => profile_runtime(name),
+                            (None, Some(DefaultSelection::Profile(name))) => profile_runtime(&name),
+                            (None, Some(DefaultSelection::Runtime { runtime, .. })) => {
+                                Some(runtime)
+                            }
+                            (None, None) => None,
+                        };
+                        let apple = runtime == Some(ContainerRuntime::AppleContainer);
+                        let message =
+                            if apple && matches!(error, ContainerError::RuntimeUnavailable) {
+                                format!(
+                                    "Apple container runtime is not admitted: no runner; {}",
+                                    crate::composition::execution::container::APPLE_RUNNER_HELP
+                                )
+                            } else {
+                                error.to_string()
                             };
-                            let apple = runtime == Some(ContainerRuntime::AppleContainer);
-                            let message =
-                                if apple && matches!(error, ContainerError::RuntimeUnavailable) {
-                                    format!(
-                                        "Apple container runtime is not admitted: no runner; {}",
-                                        crate::composition::execution::container::APPLE_RUNNER_HELP
-                                    )
-                                } else {
-                                    error.to_string()
-                                };
-                            (ExitStatus::ContainerGuard, message)
-                        })?;
+                        (ExitStatus::ContainerGuard, message)
+                    })?;
                 if resolved.runtime() == ContainerRuntime::AppleContainer {
                     return Err((
                         ExitStatus::ContainerGuard,

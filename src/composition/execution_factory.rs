@@ -344,10 +344,13 @@ pub(crate) async fn build_with_cancel(
             inputs: BTreeMap::new(),
         },
     });
+    let default_container_overrides = ctx
+        .default_container_overrides()
+        .map_err(|e| e.to_string())?;
     let native = execution::ServerNativeHost::from_qualified_host_config(
         provider_native_nodes,
         inventory.clone(),
-        ctx.env.clone(),
+        default_container_overrides,
     );
     #[cfg(target_os = "macos")]
     let native = match crate::composition::apple::admission(
@@ -383,14 +386,7 @@ pub(crate) async fn build_with_cancel(
     )
     .map_err(str::to_owned)?;
     let preflight = ServeCalleePreflight {
-        context: Composition {
-            parity_overrides: ctx.parity_overrides.clone(),
-            env: ctx.env.clone(),
-            home: ctx.home.clone(),
-            cwd: ctx.cwd.clone(),
-            app_root: ctx.app_root.clone(),
-            executable: ctx.executable.clone(),
-        },
+        context: ctx.clone(),
         catalog,
         allowed,
         actions,
@@ -398,6 +394,7 @@ pub(crate) async fn build_with_cancel(
         store: LocalSessionStore {
             store: store.store.clone(),
             locks: store.locks.clone(),
+            database_path: store.database_path.clone(),
         },
         registry: registry.clone(),
     };
@@ -507,6 +504,9 @@ fn native_nodes(
         )
         .map_err(|e| e.to_string())?,
     );
+    let default_container = ctx
+        .default_container_overrides()
+        .map_err(|e| e.to_string())?;
     let mut admitted = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     for (name, definition, payloads) in &workflows {
@@ -515,6 +515,7 @@ fn native_nodes(
             payloads,
             inventory,
             registry: &registry,
+            default_container: &default_container,
             env: &ctx.env,
             host: &host,
             pool: pool.clone(),
@@ -574,9 +575,9 @@ mod tests {
         }
         std::fs::write(workflow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"n","nodeFile":"node.json"}],"steps":[{"id":"s","nodeId":"n"}]}"#).unwrap();
         std::fs::write(workflow.join("node.json"), r#"{"nodeType":"container","container":{"runtime":"default","command":["/bin/echo","hello"]}}"#).unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: [
+        let ctx = Composition::from_parts(
+            Default::default(),
+            [
                 (
                     "NOKO_DEFAULT_CONTAINER_RUNTIME".into(),
                     "apple-container".into(),
@@ -588,10 +589,10 @@ mod tests {
             ]
             .into(),
             home,
-            cwd: root.clone(),
-            app_root: app.clone(),
-            executable: root.join("noko"),
-        };
+            root.clone(),
+            app.clone(),
+            root.join("noko"),
+        );
         let catalog = Catalog::new(
             root.clone(),
             app.join("workflows"),

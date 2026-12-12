@@ -42,9 +42,10 @@ pub enum TopLevel {
     Board,
     Knowledge,
     Search,
+    Config,
 }
 impl TopLevel {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 42] = [
         Self::Run,
         Self::Workflow,
         Self::Package,
@@ -86,6 +87,7 @@ impl TopLevel {
         Self::Board,
         Self::Knowledge,
         Self::Search,
+        Self::Config,
     ];
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -131,6 +133,7 @@ impl TopLevel {
             Self::Board => "board",
             Self::Knowledge => "knowledge",
             Self::Search => "search",
+            Self::Config => "config",
         }
     }
     #[must_use]

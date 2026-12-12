@@ -58,14 +58,14 @@ impl WorkflowExecutor for RuntimeExecutor<'_> {
             .strip_prefix(&self.ctx.home)
             .map(|relative| home.join(relative))
             .unwrap_or_else(|_| self.ctx.app_root.clone());
-        let runtime_context = Composition {
-            parity_overrides: self.ctx.parity_overrides.clone(),
-            env: self.ctx.env.clone(),
+        let runtime_context = Composition::from_parts(
+            self.ctx.parity_overrides.clone(),
+            self.ctx.env.clone(),
             home,
             cwd,
             app_root,
-            executable: self.ctx.executable.clone(),
-        };
+            self.ctx.executable.clone(),
+        );
         let invocation = crate::commands::run::parse(crate::cli::toplevel::TopLevel::Run, &args)
             .map_err(|e| e.to_string())?;
         let status = std::thread::scope(|scope| {

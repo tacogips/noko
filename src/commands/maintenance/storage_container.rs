@@ -20,10 +20,13 @@ pub(super) async fn run(
     let inventory =
         crate::composition::execution::container::inventory(ctx, &store, None, cancel.clone())
             .await;
+    let overrides = ctx
+        .default_container_overrides()
+        .map_err(|e| super::super::runtime_error(e.to_string()))?;
     let target = registry
         .resolve(
             &noko_sandbox::ContainerSelection::Default,
-            &ctx.env,
+            &overrides,
             &inventory,
         )
         .ok();

@@ -294,14 +294,14 @@ impl Project {
             .to_string(),
         )
         .unwrap();
-        let ctx = crate::composition::Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
+        let ctx = crate::composition::Composition::from_parts(
+            Default::default(),
+            Default::default(),
             home,
-            cwd: project,
-            app_root: app,
-            executable: root.join("noko"),
-        };
+            project,
+            app,
+            root.join("noko"),
+        );
         let store = crate::composition::session_store::LocalSessionStore::open(
             Some(&root.join("sessions")),
             &ctx,

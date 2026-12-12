@@ -218,12 +218,8 @@ pub(super) async fn build(
         }
     }
     let overview_ctx = Composition {
-        parity_overrides: ctx.parity_overrides.clone(),
-        env: ctx.env.clone(),
-        home: ctx.home.clone(),
         cwd: working_dir.clone(),
-        app_root: ctx.app_root.clone(),
-        executable: ctx.executable.clone(),
+        ..ctx.clone()
     };
     let overview_profile = (options.profile != "default")
         .then(|| crate::composition::instances::profile::root(&ctx.app_root, &options.profile));

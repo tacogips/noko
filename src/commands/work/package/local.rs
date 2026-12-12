@@ -437,9 +437,9 @@ impl Command {
                 "GitHub" => {
                     let github = noko_pkg::github::GitHubSource::parse(reference)
                         .map_err(|e| e.to_string())?;
+                    let configured_git = ctx.git_executable().map_err(|e| e.to_string())?;
                     let git = noko_pkg::github::git_executable(
-                        ctx.env.get("NOKO_GIT_EXECUTABLE").map(Into::into),
-                        ctx.env.get("RIELA_GIT_EXECUTABLE").map(Into::into),
+                        configured_git.as_deref(),
                         ctx.env.get("PATH").map(Into::into),
                         cwd,
                     )
@@ -538,9 +538,9 @@ impl Command {
             "GitHub" => {
                 let github =
                     noko_pkg::github::GitHubSource::parse(reference).map_err(|e| e.to_string())?;
+                let configured_git = ctx.git_executable().map_err(|e| e.to_string())?;
                 let git = noko_pkg::github::git_executable(
-                    ctx.env.get("NOKO_GIT_EXECUTABLE").map(Into::into),
-                    ctx.env.get("RIELA_GIT_EXECUTABLE").map(Into::into),
+                    configured_git.as_deref(),
                     ctx.env.get("PATH").map(Into::into),
                     cwd,
                 )
@@ -644,9 +644,9 @@ impl Command {
     pub(super) async fn checkout(&self, ctx: &Composition, cwd: &Path) -> Result<(), String> {
         let source =
             noko_pkg::github::GitHubSource::parse(self.one()?).map_err(|e| e.to_string())?;
+        let configured_git = ctx.git_executable().map_err(|e| e.to_string())?;
         let git = noko_pkg::github::git_executable(
-            ctx.env.get("NOKO_GIT_EXECUTABLE").map(Into::into),
-            ctx.env.get("RIELA_GIT_EXECUTABLE").map(Into::into),
+            configured_git.as_deref(),
             ctx.env.get("PATH").map(Into::into),
             cwd,
         )
@@ -827,14 +827,14 @@ mod tests {
         std::fs::write(root.join("registry/registry-index.json"), serde_json::to_vec(&serde_json::json!({"packages":[{"name":"fixture","version":"1.0.0","directory":"packages/fixture","archiveURL":"https://example.invalid/fixture.nokopkg","archiveSHA256":hash}]})).unwrap()).unwrap();
         std::fs::create_dir_all(root.join(".noko/workflow-packages")).unwrap();
         std::fs::write(root.join(".noko/workflow-packages/registries.json"), r#"{"registries":[{"id":"local","url":"https://github.com/example/registry","localPath":"registry"}]}"#).unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: root.clone(),
-            cwd: root.clone(),
-            app_root: root.join(".noko"),
-            executable: root.join("noko"),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            root.clone(),
+            root.clone(),
+            root.join(".noko"),
+            root.join("noko"),
+        );
         TEST_ARCHIVE_ORIGIN
             .scope(url::Url::parse(&server.uri()).unwrap(), async {
                 for args in [

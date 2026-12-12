@@ -88,8 +88,7 @@ impl Command {
             source_revision: None,
         };
         let environment = noko_pkg::github::GitEnvironment {
-            noko_git_executable: ctx.env.get("NOKO_GIT_EXECUTABLE").map(Into::into),
-            riela_git_executable: ctx.env.get("RIELA_GIT_EXECUTABLE").map(Into::into),
+            configured_git_executable: ctx.git_executable().map_err(|e| e.to_string())?,
             path: ctx.env.get("PATH").map(Into::into),
         };
         let parents = InstalledParentResolver::new(&ctx.app_root, cwd);

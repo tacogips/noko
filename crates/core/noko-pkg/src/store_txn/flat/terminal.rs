@@ -217,7 +217,7 @@ mod tests {
         fn prepare_intent(
             &self,
             _: &StoreGuard,
-            _: &str,
+            _: &crate::DbSyncPrepareContext,
         ) -> Result<Option<crate::DbSyncIntent>, String> {
             unreachable!()
         }

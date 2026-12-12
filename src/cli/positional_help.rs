@@ -4,6 +4,11 @@
 pub(super) fn operands(path: &str) -> Option<&'static str> {
     Some(match path {
         "noko auth invite" => "<name>",
+        "noko config path" => "[--output text|json]",
+        "noko config show" => "[--effective] [--output toml|json]",
+        "noko config init" => "[--force] [--output text|json]",
+        "noko config validate" => "[--output text|json]",
+        "noko config set" => "<key> <value> [--output text|json]",
         "noko auth users" => "[--output text|json]",
         "noko auth revoke-user" => "<name>",
         "noko auth revoke-key" => "<credential-id>",

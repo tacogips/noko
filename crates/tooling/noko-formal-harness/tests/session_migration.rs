@@ -24,10 +24,10 @@ fn historical_fixtures_record_admission_and_preserve_rows() {
         match observation.outcome {
             Ok(after) => {
                 assert_eq!(after, expected, "generation {generation}");
-                assert_eq!(after["user_version"], 14);
+                assert_eq!(after["user_version"], policy::CURRENT_GENERATION);
                 assert!(policy::has_complete_path(
                     generation,
-                    14,
+                    policy::CURRENT_GENERATION,
                     policy::REGISTERED_SOURCES
                 ));
                 assert!(!policy::decide_discard(&SchemaProbe {
@@ -50,7 +50,11 @@ fn historical_fixtures_record_admission_and_preserve_rows() {
                 assert_eq!(expected["admission"], admission, "generation {generation}");
                 assert_eq!(
                     expected["hasCompletePath"],
-                    policy::has_complete_path(generation, 14, policy::REGISTERED_SOURCES)
+                    policy::has_complete_path(
+                        generation,
+                        policy::CURRENT_GENERATION,
+                        policy::REGISTERED_SOURCES
+                    )
                 );
                 assert_eq!(
                     expected["decideDiscard"],
@@ -102,8 +106,12 @@ fn migration_admission_agrees_with_live_oracle() {
         for (function, args, expected) in [
             (
                 "hasCompletePath",
-                json!({"stamped":generation.to_string(),"target":"14","sources":sources}),
-                policy::has_complete_path(generation, 14, policy::REGISTERED_SOURCES),
+                json!({"stamped":generation.to_string(),"target":policy::CURRENT_GENERATION.to_string(),"sources":sources}),
+                policy::has_complete_path(
+                    generation,
+                    policy::CURRENT_GENERATION,
+                    policy::REGISTERED_SOURCES,
+                ),
             ),
             (
                 "decideDiscard",

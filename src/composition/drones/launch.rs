@@ -311,7 +311,7 @@ impl DroneLauncher for LocalDroneLauncher {
             let common_dir = if self.scenario.is_some() {
                 self.topic_root.join(".git")
             } else {
-                let executable = crate::composition::bots::git_executable(&self.context.env)
+                let executable = crate::composition::bots::git_executable_for_ctx(&self.context)
                     .ok_or_else(|| LaunchError("Git executable unavailable in PATH".into()))?;
                 let common = git_common_dir(&self.topic_root, &executable)?;
                 prepare_git_deny_targets(&common)?;

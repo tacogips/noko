@@ -34,18 +34,18 @@ async fn launch(
     }
     std::fs::set_permissions(root.join("app"), std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(root.join("flow/workflow.json"), request.definition).unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: [("PATH", "/usr/bin:/bin")]
+    let ctx = Composition::from_parts(
+        Default::default(),
+        [("PATH", "/usr/bin:/bin")]
             .iter()
             .chain(request.env)
             .map(|(key, value)| ((*key).into(), (*value).into()))
             .collect(),
-        home: root.join("home"),
-        cwd: repository.work.clone(),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
+        root.join("home"),
+        repository.work.clone(),
+        root.join("app"),
+        root.join("noko"),
+    );
     let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
     let (execution, name, _) = build_with_overrides(
         &ctx,

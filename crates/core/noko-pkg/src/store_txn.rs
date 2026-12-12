@@ -575,16 +575,31 @@ pub(crate) fn recover_with_hook(
 }
 
 #[cfg(unix)]
-pub(crate) fn execute_with_hook(
+pub(crate) fn execute_removal_with_hook(
     guard: &StoreGuard,
     roots: &TransactionRoots<'_>,
     record: &mut Record,
     authorized: &HashSet<String>,
     new_lock: &[u8],
+    removed_package: &str,
     hook: Option<&dyn crate::PackageDbSyncHook>,
 ) -> Result<(), TransactionError> {
     if roots.skill_scope.is_some() {
-        flat::execute_with_hook(guard, roots, record, authorized, new_lock, None, hook)
+        let hint = flat::PrepareHint {
+            operation: crate::DbSyncOperation::Remove,
+            staged_packages: Vec::new(),
+            removed_packages: vec![removed_package.to_owned()],
+        };
+        flat::execute_with_hook_and_hint(
+            guard,
+            roots,
+            record,
+            authorized,
+            new_lock,
+            None,
+            hook,
+            Some(&hint),
+        )
     } else if hook.is_none() {
         execute_with_roots(guard, roots, record, authorized, new_lock)
     } else {
@@ -599,10 +614,11 @@ pub(crate) fn execute_batch_with_hook(
     batch: &crate::package_store::StagedBatch,
     authorized: &HashSet<String>,
     new_lock: &[u8],
+    operation: crate::DbSyncOperation,
     hook: Option<&dyn crate::PackageDbSyncHook>,
 ) -> Result<(), TransactionError> {
     if roots.skill_scope.is_some() {
-        flat::publish_batch_with_hook(guard, roots, batch, authorized, new_lock, hook)
+        flat::publish_batch_with_hook(guard, roots, batch, authorized, new_lock, operation, hook)
     } else if hook.is_none() {
         execute_batch_with_roots(guard, roots, batch, authorized, new_lock)
     } else {

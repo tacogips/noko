@@ -13,7 +13,7 @@ impl crate::PackageDbSyncHook for Hook {
     fn prepare_intent(
         &self,
         _: &StoreGuard,
-        digest: &str,
+        context: &crate::DbSyncPrepareContext,
     ) -> Result<Option<crate::DbSyncIntent>, String> {
         Ok(Some(crate::DbSyncIntent {
             sync_tx_id: "sync".into(),
@@ -22,7 +22,7 @@ impl crate::PackageDbSyncHook for Hook {
             intent_digest: "digest".into(),
             store_scope: "project".into(),
             canonical_store_root: "/scope".into(),
-            after_lock_digest: digest.into(),
+            after_lock_digest: context.after_lock_digest.clone(),
         }))
     }
     fn verify_recovery_authority(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
@@ -177,7 +177,7 @@ impl crate::PackageDbSyncHook for LifecycleHook {
     fn prepare_intent(
         &self,
         _: &StoreGuard,
-        digest: &str,
+        context: &crate::DbSyncPrepareContext,
     ) -> Result<Option<crate::DbSyncIntent>, String> {
         Ok(Some(crate::DbSyncIntent {
             sync_tx_id: "sync".into(),
@@ -186,7 +186,7 @@ impl crate::PackageDbSyncHook for LifecycleHook {
             intent_digest: "digest".into(),
             store_scope: "project".into(),
             canonical_store_root: "/scope".into(),
-            after_lock_digest: digest.into(),
+            after_lock_digest: context.after_lock_digest.clone(),
         }))
     }
     fn verify_recovery_authority(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
@@ -250,8 +250,15 @@ fn staged_hook_lifecycle_and_preparing_handoff_recovery() {
             Root::open(&f.scope.join("packages"), true, fault).unwrap(),
         )
         .unwrap();
-        let result =
-            publish_batch_with_hook(&guard, &roots, &batch, &HashSet::new(), &lock, Some(&hook));
+        let result = publish_batch_with_hook(
+            &guard,
+            &roots,
+            &batch,
+            &HashSet::new(),
+            &lock,
+            crate::DbSyncOperation::Install { overwrite: false },
+            Some(&hook),
+        );
         if !crash {
             result.unwrap();
             assert_eq!(hook.roll_forward.get(), 1);

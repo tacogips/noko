@@ -46,7 +46,7 @@ pub const ENTRIES: &[AdapterEntry] = &[
 fn profile_key(args: &Value) -> Result<Value, AdapterError> {
     use noko_sandbox::{
         ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime,
-        ContainerSelection, ContainerTarget, EnvMap, ToolContainerProfile,
+        ContainerSelection, ContainerTarget, DefaultContainerOverrides, ToolContainerProfile,
     };
     let p = &args["profile"];
     let kind = p["runtime"]["kind"]
@@ -82,7 +82,11 @@ fn profile_key(args: &Value) -> Result<Value, AdapterError> {
         runner_path: Some(runner.into()),
     });
     let resolved = ContainerRegistry::default()
-        .resolve(&selection, &EnvMap::new(), &inventory)
+        .resolve(
+            &selection,
+            &DefaultContainerOverrides::default(),
+            &inventory,
+        )
         .map_err(|e| AdapterError::Domain(e.to_string()))?;
     let Ok(profile) = ToolContainerProfile::new(resolved, ContainerLimits::default()) else {
         return Ok(json!({"rejected": true}));

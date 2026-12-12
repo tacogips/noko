@@ -391,14 +391,14 @@ mod tests {
         let path = dir.path().canonicalize().unwrap();
         let app_root = path.join("app");
         noko_fsafe::ensure_private_dir(&app_root, &Default::default()).unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: path.clone(),
-            cwd: path.clone(),
-            app_root: app_root.clone(),
-            executable: std::env::current_exe().unwrap(),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            path.clone(),
+            path.clone(),
+            app_root.clone(),
+            std::env::current_exe().unwrap(),
+        );
         let workflows = app_root.join("workflows/temporary-workflows");
         for path in [
             app_root.join("tmp"),

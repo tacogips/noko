@@ -91,14 +91,14 @@ async fn try_fixture_inner(
             .to_string(),
     )
     .unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
         home,
-        cwd: cwd.clone(),
-        app_root: app_root.clone(),
-        executable: root.join("noko"),
-    };
+        cwd.clone(),
+        app_root.clone(),
+        root.join("noko"),
+    );
     let selected = resolve::resolve(
         WorkflowRef::Path(workflow.clone()),
         &cwd,
@@ -332,14 +332,14 @@ async fn build_fixture(
         std::fs::create_dir(path).unwrap();
     }
     std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
         home,
-        cwd: cwd.clone(),
-        app_root: app_root.clone(),
-        executable: root.join("noko"),
-    };
+        cwd.clone(),
+        app_root.clone(),
+        root.join("noko"),
+    );
     let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
     let workflow = if name == "unadmitted" {
         let workflow = root.join("unadmitted");
@@ -393,9 +393,9 @@ async fn native_nodes_wired_into_local_build() {
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(root.join("workflow/workflow.json"), r#"{"id":"fixture","nodes":[{"id":"n","nodeFile":"node.json"}],"steps":[{"id":"s","nodeId":"n"}]}"#).unwrap();
     std::fs::write(root.join("workflow/node.json"), r#"{"nodeType":"container","container":{"runtime":"default","command":["/bin/echo","hello"]}}"#).unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: [
+    let ctx = Composition::from_parts(
+        Default::default(),
+        [
             (
                 "PATH".into(),
                 root.join("bin").to_string_lossy().into_owned(),
@@ -407,11 +407,11 @@ async fn native_nodes_wired_into_local_build() {
             ),
         ]
         .into(),
-        home: root.join("home"),
-        cwd: root.join("work"),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
+        root.join("home"),
+        root.join("work"),
+        root.join("app"),
+        root.join("noko"),
+    );
     let store = LocalSessionStore::open(Some(&root.join("guard-sessions")), &ctx).unwrap();
     let guarded = build_with_actions(
         &ctx,
@@ -492,9 +492,9 @@ async fn node_file_container_storage_policy_is_checked_before_dispatch() {
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(root.join("workflow/workflow.json"), r#"{"id":"fixture","nodes":[{"id":"n","nodeFile":"node.json"}],"steps":[{"id":"s","nodeId":"n"}]}"#).unwrap();
     std::fs::write(root.join("workflow/node.json"), r#"{"nodeType":"container","container":{"runtime":"default","command":["/bin/echo","hello"]}}"#).unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: [
+    let ctx = Composition::from_parts(
+        Default::default(),
+        [
             (
                 "PATH".into(),
                 root.join("bin").to_string_lossy().into_owned(),
@@ -507,11 +507,11 @@ async fn node_file_container_storage_policy_is_checked_before_dispatch() {
             ("NOKO_CONTAINER_MIN_FREE_MIB".into(), "invalid".into()),
         ]
         .into(),
-        home: root.join("home"),
-        cwd: root.join("work"),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
+        root.join("home"),
+        root.join("work"),
+        root.join("app"),
+        root.join("noko"),
+    );
     let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
     let result = build_with_actions(
         &ctx,

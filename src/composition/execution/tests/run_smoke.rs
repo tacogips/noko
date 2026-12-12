@@ -130,14 +130,14 @@ pub(super) fn isolated(root: &Path, bundles: &[PathBuf]) -> Composition {
                 .join(bundle.file_name().unwrap()),
         );
     }
-    Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
+    Composition::from_parts(
+        Default::default(),
+        Default::default(),
         home,
         cwd,
         app_root,
-        executable: root.join("noko"),
-    }
+        root.join("noko"),
+    )
 }
 
 async fn smoke(

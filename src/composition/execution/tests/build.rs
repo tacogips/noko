@@ -72,14 +72,14 @@ impl Harness {
         }
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
             home,
             cwd,
             app_root,
-            executable: root.join("noko"),
-        };
+            root.join("noko"),
+        );
         let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
         Self {
             _temp: temp,
@@ -324,6 +324,7 @@ fn container_precheck_detects_apple() {
                 &workflow,
                 &registry,
                 &inventory,
+                &Default::default(),
                 &EnvMap::new(),
                 &Default::default()
             )
@@ -340,8 +341,9 @@ fn container_precheck_detects_apple() {
             &plain,
             &registry,
             &inventory,
+            &Default::default(),
             &EnvMap::new(),
-            &Default::default()
+            &Default::default(),
         )
         .unwrap()
         .apple
@@ -418,7 +420,15 @@ fn workflow_runtime_default_selects_the_inline_container_runner() {
             defaults,
         )
         .unwrap();
-        let used = precheck(&apple, &registry, &inventory, &env, defaults).unwrap();
+        let used = precheck(
+            &apple,
+            &registry,
+            &inventory,
+            &Default::default(),
+            &env,
+            defaults,
+        )
+        .unwrap();
         assert!(used.apple);
         assert_eq!(used.targets[0].runtime(), ContainerRuntime::AppleContainer);
         assert_eq!(used.targets[0].runner_path(), cli);
@@ -430,6 +440,7 @@ fn workflow_runtime_default_selects_the_inline_container_runner() {
         &invalid,
         &registry,
         &inventory,
+        &Default::default(),
         &env,
         &invalid.authored().defaults,
     )

@@ -126,14 +126,14 @@ mod tests {
         let root = home.path().canonicalize().unwrap();
         let app_root = root.join(".noko");
         noko_fsafe::ensure_private_dir(&app_root, &Default::default()).unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: root.clone(),
-            cwd: root,
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            root.clone(),
+            root,
             app_root,
-            executable: std::env::current_exe().unwrap(),
-        };
+            std::env::current_exe().unwrap(),
+        );
         let store = crate::composition::stores::open_tasks(&ctx).unwrap();
         store.create_topic(topic()).unwrap();
         drop(store);

@@ -2,14 +2,17 @@
 use std::path::{Path, PathBuf};
 
 pub(crate) fn binary_directory(home: &Path) -> Result<Option<PathBuf>, &'static str> {
+    binary_directory_at(&home.join(".config/noko/config.toml"))
+}
+
+pub(crate) fn binary_directory_at(config_path: &Path) -> Result<Option<PathBuf>, &'static str> {
     const ERROR: &str = "invalid plugin configuration";
     let check = noko_fsafe::OwnerCheck {
         want_dir: false,
         require_single_link: true,
         allowed_perm: Some(0o600),
     };
-    let bytes = match noko_fsafe::read_private(&home.join(".noko/config.toml"), 1024 * 1024, &check)
-    {
+    let bytes = match noko_fsafe::read_private(config_path, 1024 * 1024, &check) {
         Ok(bytes) => bytes,
         Err(noko_fsafe::FsafeError::Io { source, .. })
             if source.kind() == std::io::ErrorKind::NotFound =>

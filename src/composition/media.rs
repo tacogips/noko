@@ -41,7 +41,7 @@ async fn admit(
     macos: bool,
     runner: &dyn ProcessRunner,
 ) -> Result<Option<MediaToolGrant>, String> {
-    let path = ctx.home.join(".noko/config.toml");
+    let path = ctx.config_location().path.clone();
     match std::fs::symlink_metadata(&path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -97,8 +97,11 @@ async fn admit(
     } else {
         inventory
     };
+    let overrides = ctx
+        .default_container_overrides()
+        .map_err(|e| e.to_string())?;
     let resolved = registry
-        .resolve(&selection, &ctx.env, inventory)
+        .resolve(&selection, &overrides, inventory)
         .map_err(|e| e.to_string())?;
     let profile = match apple {
         Some(admission) => config.profile_with_apple_admission(resolved, admission),
@@ -203,14 +206,14 @@ mod tests {
             .as_bytes(),
         )
         .unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: root.join("home"),
-            cwd: root.clone(),
-            app_root: root.join("app"),
-            executable: root.join("noko"),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            root.join("home"),
+            root.clone(),
+            root.join("app"),
+            root.join("noko"),
+        );
         let runner = Fake::default();
         let host = host_paths(&ctx);
         let grant = admit(
@@ -273,14 +276,14 @@ mod tests {
             b"[media.tools]\ncontainer='media'\n",
         )
         .unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: temp.path().to_path_buf(),
-            cwd: PathBuf::from("/"),
-            app_root: PathBuf::from("/nonexistent"),
-            executable: PathBuf::from("/nonexistent"),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            temp.path().to_path_buf(),
+            PathBuf::from("/"),
+            PathBuf::from("/nonexistent"),
+            PathBuf::from("/nonexistent"),
+        );
         let host = HostPaths {
             app_root: ctx.app_root.clone(),
             owner_home: ctx.home.clone(),
@@ -320,14 +323,14 @@ mod tests {
         let config_dir = temp.path().join(".noko");
         std::fs::create_dir(&config_dir).unwrap();
         noko_fsafe::write_private(&config_dir.join("config.toml"), b"[media.tools]\n").unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: temp.path().to_path_buf(),
-            cwd: temp.path().to_path_buf(),
-            app_root: temp.path().join("must-not-be-created"),
-            executable: PathBuf::new(),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            temp.path().to_path_buf(),
+            temp.path().to_path_buf(),
+            temp.path().join("must-not-be-created"),
+            PathBuf::new(),
+        );
         let error = match admit(
             &ctx,
             &ContainerInventory::default(),
@@ -362,14 +365,14 @@ mod tests {
         let path = dir.join("config.toml");
         std::fs::write(&path, "[media.tools]\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: temp.path().to_path_buf(),
-            cwd: temp.path().to_path_buf(),
-            app_root: temp.path().to_path_buf(),
-            executable: PathBuf::new(),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            temp.path().to_path_buf(),
+            temp.path().to_path_buf(),
+            temp.path().to_path_buf(),
+            PathBuf::new(),
+        );
         assert!(
             admit(
                 &ctx,

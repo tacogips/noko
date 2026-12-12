@@ -16,14 +16,15 @@ async fn serve_rejects_remote_routing_before_starting_bot_host() {
         b"[autonomousPool]\nenabled = true\n[bots]\nenabled = true\n",
     )
     .unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        cwd: home.clone(),
-        app_root: app_root.clone(),
-        executable: std::env::current_exe().unwrap(),
+    let cwd = home.clone();
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
         home,
-    };
+        cwd,
+        app_root.clone(),
+        std::env::current_exe().unwrap(),
+    );
     let store = crate::composition::stores::open_tasks(&ctx).unwrap();
     store
         .create_topic(TopicConfig {
@@ -169,19 +170,20 @@ async fn serve_starts_enabled_topic_and_joins_on_cancellation() {
         b"[autonomousPool]\nenabled = true\n",
     )
     .unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: [
-            ("PATH".into(), "/usr/bin:/bin".into()),
-            ("HOME".into(), home.to_string_lossy().into_owned()),
-        ]
-        .into_iter()
-        .collect(),
-        cwd: root,
-        app_root,
-        executable: std::env::current_exe().unwrap(),
+    let env = [
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), home.to_string_lossy().into_owned()),
+    ]
+    .into_iter()
+    .collect();
+    let ctx = Composition::from_parts(
+        Default::default(),
+        env,
         home,
-    };
+        root,
+        app_root,
+        std::env::current_exe().unwrap(),
+    );
     add_repo_topic(&ctx, "enabled", true);
     let disabled = add_repo_topic(&ctx, "disabled", false);
     let store = crate::composition::stores::open_tasks(&ctx).unwrap();
@@ -235,14 +237,15 @@ async fn serve_rejects_enabled_pool_without_hosts_before_bot_lease() {
         b"[autonomousPool]\nenabled = true\n[bots]\nenabled = true\n",
     )
     .unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        cwd: home.clone(),
-        app_root: app_root.clone(),
-        executable: std::env::current_exe().unwrap(),
+    let cwd = home.clone();
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
         home,
-    };
+        cwd,
+        app_root.clone(),
+        std::env::current_exe().unwrap(),
+    );
     let store = crate::composition::stores::open_tasks(&ctx).unwrap();
     store
         .create_topic(TopicConfig {
