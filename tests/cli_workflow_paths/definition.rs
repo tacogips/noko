@@ -8,7 +8,7 @@ fn workflow_definition_prompt_updates() {
     std::fs::create_dir_all(source.join("nodes")).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodeRegistry":[{"id":"run","nodeFile":"nodes/run.json"}]}"#,
+        r#"{"id":"fixture","nodeRegistry":[{"id":"run","nodeFile":"nodes/run.json"}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
     std::fs::write(
@@ -17,12 +17,7 @@ fn workflow_definition_prompt_updates() {
     )
     .unwrap();
     let run = |args: &[&str]| {
-        let output = env
-            .command()
-            .args(args)
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        let output = env.command().args(args).current_dir(root).output().unwrap();
         assert!(
             output.status.success(),
             "{args:?}: {}",
@@ -75,7 +70,7 @@ fn workflow_definition_prompt_updates() {
             "--text",
             "bad",
         ])
-        .current_dir(&root)
+        .current_dir(root)
         .output()
         .unwrap();
     assert!(!rejected.status.success());
@@ -97,12 +92,7 @@ fn workflow_definition_edit_resolves_catalog_parent() {
     let env = IsolatedNokoEnv::new();
     let root = env.root();
     let run = |args: &[&str]| {
-        let output = env
-            .command()
-            .args(args)
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        let output = env.command().args(args).current_dir(root).output().unwrap();
         assert!(
             output.status.success(),
             "{args:?}: {}",
@@ -253,12 +243,7 @@ fn definition_update_resolves_shared_node() {
     let env = IsolatedNokoEnv::new();
     let root = env.root();
     let run = |args: &[&str]| {
-        let output = env
-            .command()
-            .args(args)
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        let output = env.command().args(args).current_dir(root).output().unwrap();
         assert!(
             output.status.success(),
             "{args:?}: {}",

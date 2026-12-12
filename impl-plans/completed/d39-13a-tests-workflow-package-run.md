@@ -1,7 +1,7 @@
 # Implementation Plan: D39-13A Integration Test Migration — Workflow, Package, and Run Suites
 
 - **Plan ID**: `d39-13a-tests-workflow-package-run`
-- **Status**: `Ready`
+- **Status**: `Completed`
 - **Wave**: `5`
 - **Depends On**:
   - `d39-12-cutover-archtest-and-test-helper`
@@ -71,9 +71,9 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## 7. Completion Criteria
 
-- [ ] All 20 files migrated to `IsolatedNokoEnv` + DB workflow registration/import.
-- [ ] All 18 integration test targets pass under scoped nextest.
-- [ ] Every touched `.rs` file `< 1000` lines (specifically `tests/cli_workflow_paths.rs < 1000`).
+- [x] All 20 files migrated to `IsolatedNokoEnv` + DB workflow registration/import.
+- [x] All 18 integration test targets pass under scoped nextest.
+- [x] Every touched `.rs` file `< 1000` lines (specifically `tests/cli_workflow_paths.rs < 1000`).
 
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
 
@@ -113,3 +113,5 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 - 2026-12-13 (shared-node definition blocker): Updated definition fixtures to include valid steps and corrected the removed-option diagnostic while preserving conflict coverage. Focused nextest ran 2 tests (1 passed, 1 failed): both workflows register, but updating the consumer fails with `InvalidInput`; `src/commands/workflow/definition.rs` supplies `NoSharedNodes` to the definition resolver. That production file is outside this plan's write paths. Repair its DB-backed shared-node resolution, rerun the focused test, complete the remaining workflow-path and self-improve migrations, and run the required aggregate and formatting gates. Log and edit intent: `tmp/d39-config-only-db-workflows/d39-13a-tests-workflow-package-run/agent-definition-focused-20261213.log` and `rust-investigation-edit-20261213-01.txt`.
 
 - 2026-12-13 (self-improve prerequisite): The shared-node focused regression passed (1/1). Fixed an invalid empty parent fixture; its focused regression passed (1/1). The self-improve publication test still fails on removed `--mutable` (0/1), and its production path constructs a filesystem-backed catalog in `src/commands/workflow/self_improve.rs` and opens pinned definitions in `crates/services/noko-server/src/workflow_ops/local_apply.rs`. Those paths are outside this plan; DB-backed publication repair is required before faithful migration. Remaining migrations, aggregate, format and clippy checks are pending. Logs: `tmp/d39-config-only-db-workflows/d39-13a-tests-workflow-package-run/step6-current-self-improve-check.log` and `step6-parent-fixture-check.log`.
+
+- 2026-12-13 (fixture and catalog migration): Repaired semantic fixture registration and migrated catalog option expectations and explicit definition import. The scoped 18-target run passed 145/145 tests (5 skipped); `cargo fmt -p noko -- --check` passed. Changed Rust files are 958 and 295 lines. Scoped Clippy passed. Final-source logs: `tmp/d39-config-only-db-workflows/d39-13a-tests-workflow-package-run/step6-borrows-aggregate.log`, `step6-borrows-fmt.log`, and `step6-clippy-recheck.log`. Formal review and workflow finalization remain downstream.

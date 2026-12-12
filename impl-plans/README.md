@@ -91,6 +91,7 @@ Large features are split into multiple related plans with cross-references.
 
 | Plan | Completed | Design Reference |
 |------|-----------|------------------|
+| [d39-13a-tests-workflow-package-run.md](completed/d39-13a-tests-workflow-package-run.md) | 2026-12-13 | `design-docs/specs/design-config-db-workflows.md` (§5.1–§5.4, §8), `design-docs/specs/decisions.md` (`D39`) |
 | [d20-git-transport-no-effect.md](completed/d20-git-transport-no-effect.md) | 2026-12-01 | `design-docs/specs/design-server-cli-bots-ask.md`, `design-docs/specs/design-workflow-runner.md` |
 | [w3-lean-google-gmail-oauth.md](completed/w3-lean-google-gmail-oauth.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#3.1, #5, #6) |
 | [w3-lean-google-docs-cal-mkt-svc.md](completed/w3-lean-google-docs-cal-mkt-svc.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#3.2-#3.6, #6.2) |
@@ -392,6 +393,7 @@ This inventory includes historical and dispatch files; their presence in `active
 - [.gitkeep](completed/.gitkeep)
 - [d20-git-config-admission.md](completed/d20-git-config-admission.md)
 - [d20-git-transport-no-effect.md](completed/d20-git-transport-no-effect.md)
+- [d39-13a-tests-workflow-package-run.md](completed/d39-13a-tests-workflow-package-run.md)
 - [p0-01-workspace-buildinfo-clock.md](completed/p0-01-workspace-buildinfo-clock.md)
 - [p0-02-noko-redact.md](completed/p0-02-noko-redact.md)
 - [p0-03-noko-fsafe.md](completed/p0-03-noko-fsafe.md)
