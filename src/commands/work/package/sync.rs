@@ -444,7 +444,46 @@ fn sync_single_store(
     match inner {
         Ok(outcome) => outcome,
         Err(InstalledError::PendingPackageTransaction) => {
-            Err(SyncDiagnostic::store(scope, "pending package transaction"))
+            let hook = build_sync_hook(ctx, scope)
+                .map_err(|reason| SyncDiagnostic::store(scope, reason))?;
+            let skill_scope = match scope {
+                DbPackageScope::User => noko_pkg::skills::SkillScope::User {
+                    home_directory: &ctx.home,
+                    codex_home: None,
+                },
+                DbPackageScope::Project => noko_pkg::skills::SkillScope::Project {
+                    working_directory: lockfile_root,
+                },
+            };
+            let pkg_store = noko_pkg::package_store::PackageStore::new(
+                noko_pkg::package_store::StoreConfig::with_lockfile_root(
+                    store_root.to_path_buf(),
+                    lockfile_root.to_path_buf(),
+                ),
+                skill_scope,
+            )
+            .with_db_sync_hook(&hook);
+            pkg_store
+                .read(true, |_, _, _, _| Ok(()))
+                .map_err(|err| SyncDiagnostic::store(scope, err.to_string()))?;
+            let retried =
+                reader.with_shared_guard_and_lock_digest(|guard, observed_lock_digest| {
+                    let outcome = reconcile_under_shared_guard(
+                        ctx,
+                        scope,
+                        &canonical_store_root,
+                        &store_root_str,
+                        lockfile_root,
+                        guard,
+                        observed_lock_digest,
+                        validation_ctx,
+                    );
+                    Ok(outcome)
+                });
+            match retried {
+                Ok(outcome) => outcome,
+                Err(err) => Err(SyncDiagnostic::store(scope, err.to_string())),
+            }
         }
         Err(err) => Err(SyncDiagnostic::store(scope, err.to_string())),
     }

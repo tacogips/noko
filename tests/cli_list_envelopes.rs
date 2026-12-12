@@ -231,7 +231,11 @@ fn package_list_json_uses_packages_envelope() {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(
             value,
-            serde_json::json!({"packages": [{
+            serde_json::json!({"syncWarnings": [{
+                "hint": "package store not synced to database; run 'noko package sync'",
+                "scope": "project",
+                "storeRoot": home.join(".noko")
+            }], "packages": [{
                 "name": "fixture",
                 "version": "1.2.3",
                 "kind": "workflow",
@@ -330,7 +334,12 @@ fn loop_list_json_contains_populated_sessions() {
             .unwrap()
             .iter()
             .find(|row| row["sessionId"] == id)
-            .unwrap();
+            .unwrap_or_else(|| {
+                panic!(
+                    "{action}: {result}; stderr: {}",
+                    String::from_utf8_lossy(&listed.stderr)
+                )
+            });
         assert_eq!(row["workflowId"], "review-workflow");
         assert_eq!(row["sessionStatus"], "completed");
         assert_eq!(row["gateSummary"]["rejected"], 1);

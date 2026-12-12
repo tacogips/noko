@@ -15,24 +15,24 @@ pub(super) fn policy(
     snapshot: &SessionSnapshot,
 ) -> Result<Option<Metadata>, String> {
     let owner = crate::composition::session_store::local_session_owner_id();
-    let owned = store
+    let _owned = store
         .store
         .load_owned_snapshot_with_admission(&snapshot.session_id, &owner)
         .map_err(|e| e.to_string())?
         .ok_or("session not found")?;
-    let _source = owned
-        .admission
-        .as_ref()
-        .and_then(|a| a.get("workflowSource"))
-        .ok_or(POLICY_PENDING)?;
-    let db_snapshot = crate::composition::execution::resolve::resolve_db_workflow(
+    let db_snapshot = match crate::composition::execution::resolve::resolve_db_workflow(
         ctx,
         store,
         snapshot.workflow_id.as_str(),
         None,
         false,
-    )
-    .map_err(|e| e.to_string())?;
+    ) {
+        Ok(db_snapshot) => db_snapshot,
+        Err(crate::composition::execution::resolve::ResolutionError::UnknownWorkflow) => {
+            return Err(POLICY_PENDING.into());
+        }
+        Err(err) => return Err(err.to_string()),
+    };
     let workflow: noko_workflow::model::AuthoredWorkflow =
         serde_json::from_str(&db_snapshot.record.definition_json).map_err(|e| e.to_string())?;
     if workflow.id != snapshot.workflow_id {

@@ -256,6 +256,27 @@ async fn do_takeover(
     let snapshot =
         resolve::resolve_db_workflow(&working_ctx, &store, &workflow.name, db_scope, false)
             .map_err(failure)?;
+    let expected_digest = noko_store_sqlite::workflows::admission::compute_workflow_digest(
+        &snapshot.record.definition_json,
+        &snapshot.record.payloads_json,
+        &snapshot.assets,
+    );
+    if expected_digest != snapshot.record.digest {
+        return Err(failure("stored workflow digest mismatch"));
+    }
+    let authored = noko_workflow::validate::validate_authored_bytes(
+        snapshot.record.definition_json.as_bytes(),
+    )
+    .map_err(|issues| {
+        failure(
+            issues
+                .iter()
+                .map(|i| format!("{}: {}", i.code, i.message))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    })?;
+    noko_workflow::model::WorkflowDefinition::materialize(authored).map_err(failure)?;
     let config = LocalExecutionConfig {
         sandbox_policy: None,
         working_dir: working_dir.clone(),

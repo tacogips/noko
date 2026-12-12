@@ -145,9 +145,7 @@ for line in sys.stdin:
     fn assert_sdk_rejected(&self, result: &std::process::Output) {
         use noko_session::SessionStore;
         assert!(String::from_utf8_lossy(&result.stderr).contains("EXECUTION_FAILED"));
-        let database =
-            noko_store_sqlite::schema::open_db_file_strict_read_only(self.home.database_path())
-                .unwrap();
+        let database = noko_store_sqlite::schema::open_db_file(self.home.database_path()).unwrap();
         let id: String = database
             .connection()
             .query_row(

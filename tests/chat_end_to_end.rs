@@ -287,7 +287,7 @@ async fn read_only_replay_sends_nothing() {
 async fn uncertain_reply_not_retried() {
     let (h, _, _) = exercise("telegram", true).await;
     let store = noko_store_sqlite::SqliteStore::from_database(
-        noko_store_sqlite::schema::open_db_file_strict_read_only(h.home.database_path()).unwrap(),
+        noko_store_sqlite::schema::open_db_file(h.home.database_path()).unwrap(),
     );
     let inbound = store.list_inbound_receipts(10).unwrap();
     assert_eq!(inbound.len(), 1);

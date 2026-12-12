@@ -247,10 +247,6 @@ fn every_example_conforms() {
         let mut args = Vec::new();
         let mut index = 0;
         while index < expanded.len() {
-            if matches!(expanded[index].as_str(), "--event-root" | "--session-store") {
-                index += 2;
-                continue;
-            }
             if index == 1
                 && expanded.first().is_some_and(|arg| arg == "run")
                 && expanded[index] == bundle.to_string_lossy()

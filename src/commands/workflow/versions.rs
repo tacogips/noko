@@ -130,7 +130,9 @@ impl Invocation for Versions {
                         if let Some(cursor) = self.before.as_deref() {
                             let Some(pos) = revisions.iter().position(|r| r.id == cursor) else {
                                 error_status = ExitStatus::Usage;
-                                return Err(format!("unknown snapshot cursor '{cursor}'"));
+                                return Err(format!(
+                                    "SNAPSHOT_NOT_FOUND: unknown snapshot cursor '{cursor}'"
+                                ));
                             };
                             revisions = revisions.into_iter().skip(pos + 1).collect();
                         }

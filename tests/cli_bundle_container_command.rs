@@ -174,9 +174,10 @@ fn installed_package(engine: Engine) {
     ]);
     assert!(
         output.status.success(),
-        "{}\n{:#?}",
+        "{}\n{:#?}\n{}",
         text(&output),
-        host.calls()
+        host.calls(),
+        host.outputs("sessions")
     );
     assert_greeted(&host, "sessions", &["file", "inline"]);
 }

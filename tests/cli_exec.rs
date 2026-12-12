@@ -409,7 +409,12 @@ IFS= read -r shutdown || :
         .args(["call-step", "variant", "two", "--prompt-variant", "short"])
         .output()
         .unwrap();
-    assert_synthetic_output(&result, json!({"value":2}));
+    assert!(result.status.success(), "{result:?}");
+    let response: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(response["status"], "completed");
+    let output: serde_json::Value =
+        serde_json::from_str(response["output"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(output, json!({"value": 2}));
     let turn = std::fs::read_to_string(&turn_file).unwrap();
     assert!(turn.contains("selected-prompt-marker"), "{turn}");
     assert!(!turn.contains("base-prompt-marker"), "{turn}");

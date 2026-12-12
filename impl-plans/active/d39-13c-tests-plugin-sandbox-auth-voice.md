@@ -86,3 +86,10 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 - The scoped formatting check passed. The required 14-target nextest run is building; its results are not yet available. Completion criteria remain open until verification finishes.
 - Blocked: `examples/event/conformance.toml` still contains removed `--event-root` and `--session-store` options, while `tests/examples_conformance.rs` currently strips them. The canonical example requires a repair outside this plan's authorized write paths, and the test must stop masking the stale options. Resume after the example path is authorized or its owning plan supplies the repair.
 - The focused `run_grants` nextest run was interrupted after blocker discovery (exit 130); behavioral verification remains incomplete.
+
+### Session 2026-12-12: checkpoint verification
+
+- Checkpoint `e80606c` repaired the event example, resolving the prior example ownership blocker. Removed the conformance harness's silent filtering of obsolete path arguments so examples are exercised as written.
+- All 15 assigned Rust files are below 1000 lines. Updated two tests to use the current SQLite constructor; the focused chat and grants targets each passed 5 tests.
+- The 14-target nextest run executed 19 of 119 tests: 17 passed and two failed. The package-list warning assertion was corrected and passed on focused rerun. The loop-list test still fails: the session has no pinned workflow source, so the production loop command omits it. Repair of session admission or loop policy is outside this plan's write paths; resume after the owning plan repairs it or scope is amended, then rerun the failed test and the full 14-target gate. Completion criteria remain open.
+- The final focused loop test reproduced that failure. The crate formatting check also failed on a concurrent change in sibling-owned `tests/cli_work_task_remote.rs`; rerun after its owner formats the file.
