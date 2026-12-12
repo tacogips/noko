@@ -920,3 +920,9 @@ D34 supersedes the OpenCode deferral in §8.2 item 8 (`IMPL02-DESIGN-OPENCODE-SC
 D35 selects the first-party `pi-rpc` backend using `pi --mode rpc` and bounded stdio JSONL, with correlated commands and responses, streaming events, model selection and cancellation. Installed pi 1.7.0 `docs/rpc.md`, `docs/rpc-commands.md` and `docs/security.md` establish the protocol and the absence of per-tool approval. Tool policy is fixed on launch: `--no-tools` by default, with only host-granted tools allowed; extension dialogs are automatically cancelled. Third-party `@geohar/pi-acp` and `pi-acp` adapters are rejected for supply-chain reasons.
 
 All agent binaries resolve via `mise which` or `mise exec` from the project `mise.toml`, never a global install: `aqua:sst/opencode` 2.4.3, `aqua:earendil-works/pi` 1.7.0, and node 26.12.1. OpenRouter Decisions is a direct HTTPS typed-decision provider as specified in D33.
+
+## 2026-12-13 Muse ACP Driver and Unified Subscription Usage Extension
+
+See [design-muse-acp-and-unified-usage.md](design-muse-acp-and-unified-usage.md) for the dedicated specification adding:
+- First-class `Vendor::MuseAcp` (`"muse-acp"`) atop `src/driver/acp_external/` (`AcpBackend::Muse` + `acp_external/muse.rs`) invoking `muse acp [--provider <PROVIDER>] [--model <MODEL>] [--no-session-log]` with host confinement, strict flag allowlisting, catalog placeholder `"muse"`, and downstream workflow/adapter/modelcatalog/server/composition wiring.
+- A unified per-vendor `SubscriptionUsageProvider` trait and normalized `SubscriptionUsage` (`RateLimitSnapshot`) model in `src/utilities/usage/` supporting Claude, Codex, Gemini/Antigravity, Kiro, and Muse (`muse usage --json`) with explicit dependency injection (`UsageContext`), zero `unsafe`, zero `std::env` in library crates, and backward compatibility for `subscription_usage(...)`.

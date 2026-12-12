@@ -603,9 +603,10 @@ The following PDF exit codes refine the standalone convention in [section 3.2](#
 | `NOKO_WORKFLOW_DEFINITION_DIR`, `NOKO_WORKFLOW_MANIFEST` | `RIELA_WORKFLOW_*` | Workflow root and server manifest selection |
 | `NOKO_WORKFLOW_ID`, `NOKO_WORKFLOW_EXECUTION_ID`, `NOKO_NODE_ID`, `NOKO_NODE_EXEC_ID`, `NOKO_WORKFLOW_INPUT`, `NOKO_WORKFLOW_OUTPUT`, `NOKO_MAILBOX_DIR` | `RIELA_*` | Command, container, and plugin node process contract |
 | `NOKO_KIRO_ACP_CONFINED_LAUNCHER`, `NOKO_KIRO_ACP_WORKING_DIR` | — | Trusted Kiro ACP launcher and working directory |
+| `NOKO_MUSE_ACP_CONFINED_LAUNCHER`, `NOKO_MUSE_ACP_WORKING_DIR` | — | Trusted Muse ACP launcher and working directory |
 | `NOKO_AGENT_BACKEND`, `NOKO_AGENT_ACP_VERSION` | `RIELA_AGENT_BACKEND`, `RIELA_AGENT_GATEWAY_ACP_VERSION` | Backend identifier and ACP protocol version (`1` or `2`) |
 | `NOKO_ASK_TOOL_TRANSPORT`, `NOKO_ASK_SCRIPTED_BACKEND` | `RIELA_ASK_*` | Force `rounds` transport or scripted test backend |
-| `NOKO_CODEX_AGENT_EXECUTABLE`, `NOKO_CLAUDE_CODE_AGENT_EXECUTABLE`, `NOKO_CURSOR_CLI_AGENT_EXECUTABLE`, `NOKO_GIT_EXECUTABLE`, `NOKO_ANYDOC_BIN` | `RIELA_*` (except `NOKO_ANYDOC_BIN`) | External executable overrides |
+| `NOKO_CODEX_AGENT_EXECUTABLE`, `NOKO_CLAUDE_CODE_AGENT_EXECUTABLE`, `NOKO_CURSOR_CLI_AGENT_EXECUTABLE`, `NOKO_MUSE_AGENT_EXECUTABLE`, `NOKO_GIT_EXECUTABLE`, `NOKO_ANYDOC_BIN` | `RIELA_*` (except `NOKO_MUSE_AGENT_EXECUTABLE`, `NOKO_ANYDOC_BIN`) | External executable overrides |
 | `NOKO_CONTAINER_RUNTIME`, `NOKO_CONTAINER_BUILD_CACHE_BUDGET_MIB`, `NOKO_CONTAINER_MIN_FREE_MIB`, `NOKO_CONTAINER_COMMAND_TIMEOUT_SECONDS` | `RIELA_CONTAINER_*` | Container runtime (`auto\|container\|docker\|podman`) and limits |
 | `NOKO_SANDBOX_SEATBELT`, `NOKO_SANDBOX_WORKER_EXECUTABLE`, `NOKO_COMMAND_LOCKS` | `RIELA_*` | Sandbox and command lock overrides |
 | `NOKO_RETENTION`, `NOKO_RETENTION_AUTOMATIC` | `RIELA_RETENTION*` | Inline retention JSON policy and automatic toggle |
@@ -650,4 +651,4 @@ External provider and service credential variables keep their established names 
 
 `instance` and `environment` accept `--server` for remote operator routes. GraphQL manager-session and communication controls are available through the CLI. Workflow runs accept named-instance selection and saving. `providerProxy` is rejected when non-null.
 
-Cursor and Kiro use operator-configured ACP launchers and authorized catalog model lists with a required default. The placeholder model means agent default. A non-placeholder model is membership-checked and selected only if the agent advertises model selection.
+Cursor, Kiro, OpenCode, and Muse use operator-configured ACP launchers and authorized catalog model lists with a required default. The placeholder model means agent default. A non-placeholder model is membership-checked and selected only if the agent advertises model selection. For Muse ACP (`muse-acp`), see [design-muse-acp-and-unified-usage.md](design-muse-acp-and-unified-usage.md).

@@ -9,6 +9,7 @@ This directory contains reference materials for system design and implementation
 | The Rust Book | https://doc.rust-lang.org/book/ | Official Rust programming language book |
 | Rust API Guidelines | https://rust-lang.github.io/api-guidelines/ | Rust API design best practices |
 | Rust Design Patterns | https://rust-unofficial.github.io/patterns/ | Common Rust design patterns |
+| `ai-usage-gauge` (local read-only) | `/Users/taco/gits/tacogips/ai-usage-gauge/crates/ai-usage-core/src/rate_limits/` | Read-only reference for Claude, Codex, Gemini/Antigravity, Kiro, and Muse subscription rate-limit parsing and error classification |
 
 ## Reference Documents
 
