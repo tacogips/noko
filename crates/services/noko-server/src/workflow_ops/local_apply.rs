@@ -258,16 +258,22 @@ fn apply_local_impl(
         }
         let outcome = match &settlement {
             Some(DefinitionApplySettlement::Committed { new_revision }) => {
-                if record.fence.is_none()
-                    || apply_dispatch::committed(
-                        &resources.service,
-                        intent,
-                        resources.workflow.as_str(),
-                    )
-                    .map_err(|_| E::Unauthorized)?
-                    .as_deref()
-                        != record.fence.as_deref()
-                {
+                let db_origin = source.origin_id == format!("db:{}", resources.workflow.as_str());
+                let expected_db_fence = format!("db-{}", intent.operation_id);
+                let fence_ok = if db_origin {
+                    record.fence.as_deref() == Some(expected_db_fence.as_str())
+                } else {
+                    record.fence.is_some()
+                        && apply_dispatch::committed(
+                            &resources.service,
+                            intent,
+                            resources.workflow.as_str(),
+                        )
+                        .map_err(|_| E::Unauthorized)?
+                        .as_deref()
+                            == record.fence.as_deref()
+                };
+                if !fence_ok {
                     return Err(E::Unauthorized);
                 }
                 Some(("applied", None, Some(new_revision.clone())))

@@ -174,17 +174,21 @@ impl Invocation for SelfImprove {
                 catalog.clone(),
             ));
             let active_workflow = workflow.clone();
+            let origin = format!("db:{}", snapshot.record.id);
+            let active_origin = origin.clone();
             let is_active = snapshot.record.active;
             let principal = crate::composition::session_store::local_session_owner();
             let resources = Arc::new(ApplyHostResources {
                 owner: principal.id().to_owned(),
-                origin: format!("db:{}", snapshot.record.id),
+                origin,
                 workflow,
                 registry,
                 service,
                 plugins: local_apply_plugins(),
                 actions: vec![],
-                active: Arc::new(move |id| id == active_workflow.as_str() && is_active),
+                active: Arc::new(move |id| {
+                    (id == active_origin.as_str() || id == active_workflow.as_str()) && is_active
+                }),
                 excluded: Default::default(),
             });
             let output_source_id = source_id.clone();

@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use crate::common::config_db::IsolatedNokoEnv;
-use std::process::Command;
 
 #[test]
 fn self_improve_option_contract() {
@@ -106,10 +105,6 @@ fn self_improve_option_contract() {
     );
 }
 
-use noko_registry::{
-    catalog::{Catalog, WorkflowQuery, WorkflowScope},
-    mutable::MutableRegistry,
-};
 use noko_runner::{
     preflight::PreflightRequest,
     runner::{
@@ -209,60 +204,50 @@ impl StepExecutionDriver for Driver {
 
 #[tokio::test]
 async fn self_improve_publishes_and_replays() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root().to_path_buf();
     let source_dir = root.join("source");
     std::fs::create_dir(&source_dir).unwrap();
     let raw = r#"{"description":"original","id":"fixture","nodes":[{"id":"context","kind":"plugin","pluginId":"noko/improve-workflow-context"},{"id":"proposer","kind":"agent"},{"id":"apply","kind":"plugin","pluginId":"noko/improve-workflow-apply"}],"steps":[{"id":"context","nodeId":"context","transitions":[{"toStepId":"proposer"}]},{"id":"proposer","nodeId":"proposer","transitions":[{"toStepId":"apply"}]},{"id":"apply","nodeId":"apply"}]}"#;
     std::fs::write(source_dir.join("workflow.json"), raw).unwrap();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &root)
-            .current_dir(&root)
-            .output()
-            .unwrap()
-    };
-    let registered = run(&[
-        "workflow",
-        "register",
-        source_dir.to_str().unwrap(),
-        "--mutable",
-    ]);
+    let run = |args: &[&str]| env.command().args(args).output().unwrap();
+    let registered = run(&["workflow", "register", source_dir.to_str().unwrap()]);
     assert!(
         registered.status.success(),
         "{}",
         String::from_utf8_lossy(&registered.stderr)
     );
-    let app = root.join(".noko/nokoapp");
-    let home = app.join("workflows");
-    let registry = MutableRegistry::with_history_home(
-        home.join("temporary-workflows"),
-        app.join("tmp"),
-        app.clone(),
-    );
-    let catalog = Catalog::new(root.clone(), home, registry);
-    let (_, bundle) = catalog
-        .load_resolved(&WorkflowQuery {
-            scope: WorkflowScope::User,
-            name: "fixture".into(),
-            origin_id: None,
-            include_deactivated: false,
-        })
-        .unwrap();
-    let source = bundle.source_pin.unwrap();
-    let document = catalog.open_pinned_definition(&source).unwrap();
-    let admission = json!({"version":3,"workflowSource":{"originId":source.origin_id,"mutableRegistryDigest":source.mutable_registry_digest,"definitionRevision":source.definition_revision}});
-    let sessions = app.join("sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
     let store = noko_store_sqlite::SqliteStore::from_database(
-        noko_store_sqlite::schema::open(&sessions).unwrap(),
+        noko_store_sqlite::schema::open_db_file(env.database_path()).unwrap(),
     );
+    let wf_record = noko_store_sqlite::workflows::lookup_visible_workflow(
+        &store,
+        "fixture",
+        &noko_store_sqlite::workflows::CallerVisibility::default(),
+    )
+    .unwrap()
+    .expect("registered workflow in SQLite");
+    let def_revision =
+        noko_store_sqlite::workflows::admission::sha256_hex(wf_record.definition_json.as_bytes());
+    let source = noko_workflow::model::WorkflowSourcePin {
+        origin_id: format!("db:{}", wf_record.id),
+        mutable_registry_digest: wf_record.digest.clone(),
+        definition_revision: def_revision,
+    };
+    let workflow: noko_workflow::model::AuthoredWorkflow =
+        serde_json::from_str(&wf_record.definition_json).unwrap();
+    let mut authored_files = std::collections::BTreeMap::new();
+    authored_files.insert("workflow.json".into(), wf_record.definition_json.clone());
+    let document = noko_registry::definition::document::Document {
+        format_version: 1,
+        runtime: noko_registry::definition::document::Runtime {
+            workflow,
+            node_payloads: Default::default(),
+            package_manifest: None,
+        },
+        authored_files,
+    };
+    let admission = json!({"version":3,"workflowSource":{"originId":source.origin_id,"mutableRegistryDigest":source.mutable_registry_digest,"definitionRevision":source.definition_revision}});
     let ctx = json!({"status":"ok","baseRevision":source.definition_revision,"originId":source.origin_id,"definition":document.authored_view().unwrap(),"evidence":[{"id":"failure"}]});
     let proposal = json!({"reason":"improve","evidenceIds":["failure"],"patch":[{"op":"replace","path":"/workflow.json/description","value":"improved"}]});
     let session = SessionId::new("session").unwrap();
