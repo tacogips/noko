@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
+use crate::common::config_db::IsolatedNokoEnv;
 use noko_work::{
     enums::TaskState,
     ids::{IntentId, TaskId},
@@ -10,7 +11,8 @@ use noko_work::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-pub fn seed_store(root: &Path, ready: bool, handovers: usize) -> PathBuf {
+pub fn seed_store(env: &IsolatedNokoEnv, ready: bool, handovers: usize) -> PathBuf {
+    let root = env.root();
     let store = root.canonicalize().unwrap().join("store");
     std::fs::create_dir(&store).unwrap();
     #[cfg(unix)]
@@ -62,7 +64,7 @@ pub fn seed_store(root: &Path, ready: bool, handovers: usize) -> PathBuf {
             workflow: WorkflowReference {
                 name: "fixture".into(),
                 scope: None,
-                workflow_definition_dir: Some(workflow.to_string_lossy().into_owned()),
+                workflow_definition_dir: None,
             },
         });
     }
@@ -77,6 +79,11 @@ pub fn seed_store(root: &Path, ready: bool, handovers: usize) -> PathBuf {
     )
     .unwrap();
     txn.commit().unwrap();
+    let database = store.join("runtime-message-log.sqlite");
+    env.set_config(&env.default_config_toml().replace(
+        &format!("database = {:?}", env.database_path().to_string_lossy()),
+        &format!("database = {:?}", database.to_string_lossy()),
+    ));
     store
 }
 

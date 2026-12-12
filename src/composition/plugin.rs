@@ -1,6 +1,7 @@
 //! Owner-controlled configuration for plugin executable admission.
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 pub(crate) fn binary_directory(home: &Path) -> Result<Option<PathBuf>, &'static str> {
     binary_directory_at(&home.join(".config/noko/config.toml"))
 }

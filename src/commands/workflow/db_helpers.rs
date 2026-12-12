@@ -211,10 +211,31 @@ pub(super) fn resolve_db_parent(
     let snapshot = resolve_db_workflow(ctx, store, parent_id, visibility.requested_scope, false)
         .map_err(|e| parent_err(e.to_string()))?;
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    files.insert(
-        "workflow.json".into(),
-        snapshot.record.definition_json.into_bytes(),
-    );
+    let def_json = snapshot.record.definition_json.clone();
+    files.insert("workflow.json".into(), def_json.as_bytes().to_vec());
+    if let (Ok(def_val), Ok(payloads_val)) = (
+        serde_json::from_str::<Value>(&def_json),
+        serde_json::from_str::<Value>(&snapshot.record.payloads_json),
+    ) && let Some(payloads_obj) = payloads_val.as_object()
+    {
+        for key in ["nodes", "nodeRegistry"] {
+            if let Some(items) = def_val.get(key).and_then(Value::as_array) {
+                for item in items {
+                    let Some(id_str) = item.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(file) = item.get("nodeFile").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if let Some(payload) = payloads_obj.get(id_str)
+                        && let Ok(bytes) = serde_json::to_vec(payload)
+                    {
+                        files.insert(file.to_owned(), bytes);
+                    }
+                }
+            }
+        }
+    }
     for asset in snapshot.assets {
         if asset.kind == AssetKind::File
             && let Some(bytes) = asset.content

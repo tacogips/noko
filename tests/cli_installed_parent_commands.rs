@@ -2,6 +2,11 @@
 //!
 //! Each assertion is paired with a control in which the parent package is
 //! removed, so that it cannot pass without the installed-parent lookup.
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -279,9 +284,29 @@ fn lifecycle_commands_never_mutate_a_derived_child_or_an_installed_parent() {
 #[test]
 fn consolidate_works_beside_an_installed_parent_which_is_not_a_source() {
     let fixture = Fixture::new();
-    fixture.register("first-source");
-    fixture.register("second-source");
-    fixture.install();
+    let env = IsolatedNokoEnv::new();
+    for name in ["first-source", "second-source"] {
+        let source = fixture.bundle(name, "first", false);
+        env.register_workflow_path(std::path::Path::new(&source));
+    }
+    let installed = env
+        .command()
+        .args([
+            "package",
+            "install",
+            fixture.package.to_str().unwrap(),
+            "--scope",
+            "user",
+        ])
+        .current_dir(&fixture.work)
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{}", stderr(&installed));
+    let child = fixture
+        .home
+        .join(".noko/nokoapp/workflows/workflows")
+        .join(CHILD);
+    env.register_workflow_path(&child);
     let replacement = fixture.bundle("combined", "combined", false);
     let consolidate = |second: &str| {
         [
@@ -298,13 +323,39 @@ fn consolidate_works_beside_an_installed_parent_which_is_not_a_source() {
         ]
         .map(str::to_owned)
     };
-    let run = |args: &[String]| fixture.run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let run = |args: &[String]| {
+        env.command()
+            .args(args)
+            .current_dir(&fixture.work)
+            .output()
+            .unwrap()
+    };
     let refused = run(&consolidate("base-flow"));
     assert!(!refused.status.success(), "{}", stderr(&refused));
     let accepted = run(&consolidate("second-source"));
     assert!(accepted.status.success(), "{}", stderr(&accepted));
+    let listed = env
+        .command()
+        .args(["workflow", "list", "--source", "user", "--output", "json"])
+        .current_dir(&fixture.work)
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let result: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let mut rows: Vec<_> = result["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["name"].as_str().unwrap().to_owned(),
+                item["active"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    rows.sort();
     assert_eq!(
-        fixture.listed(),
+        rows,
         [
             ("combined".to_owned(), true),
             ("first-source".to_owned(), false),

@@ -66,7 +66,7 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 ## 7. Completion Criteria
 
 - [x] All 15 files migrated to `IsolatedNokoEnv` and D39 `config.toml` / DB workflow registration.
-- [x] All 14 integration test targets pass under scoped nextest.
+- [ ] All 14 integration test targets pass under scoped nextest on a stable shared tree.
 - [x] Every touched `.rs` file `< 1000` lines.
 
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
@@ -116,3 +116,17 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 - With `--features voice-test-support`, the focused voice run passed 8 tests, including all five previously unexecuted helper tests; the 14-target aggregate passed 124 tests with none skipped. Logs: `ti-001-focused-01.log` and `ti-001-aggregate-01.log` in the plan-local evidence directory.
 - The required package formatting check failed on sibling-owned `tests/cli_maintenance.rs`; see `ti-001-fmt-01.log`. Its owner must format that file and the check must be rerun. Verification ran on the shared tree; independent review remains downstream.
 - Continuation reran the formatting check; it still fails on the same sibling-owned file. See `ti-001-fmt-02.log` and rerun after its owner formats it.
+
+### Session 2026-12-12: current source verification
+
+- At checkpoint `7ecc8d8`, the default 14-target aggregate passed 119 tests and the voice-enabled aggregate passed 124 tests. The package formatting check passed; the earlier sibling formatting blocker is resolved.
+- Complete logs are retained in the plan-local evidence directory as `step6-current-nextest-03.log`, `step6-current-voice-nextest-03.log`, and `step6-current-fmt-03.log`. Verification ran on the shared tree; independent review and workflow finalization remain downstream.
+
+### Session 2026-12-12: continuation verification
+
+- The default aggregate passed 119 tests and the voice-enabled aggregate passed 124 tests, but the shared diff changed during both runs. See `continuation-04-nextest.log`, `continuation-04-voice.log`, and the accompanying digest files in the plan-local evidence directory.
+- The package formatting check failed on sibling-owned `tests/cli_installed_parent_commands.rs` and `tests/cli_session_loop.rs`; see `continuation-04-fmt.log`. Rerun the required gates after those files are formatted and the shared tree settles.
+
+### Session 2026-12-13: continuation blocked
+
+- The formatting gate still fails on sibling-owned `tests/cli_gc_envelope.rs`, `tests/cli_installed_parent_commands.rs`, and `tests/cli_session_loop.rs`; see `continuation-05-fmt.log` in the plan-local evidence directory. Resume after their owners format them and the shared tree settles, then rerun the required gates.

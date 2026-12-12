@@ -427,6 +427,20 @@ where
 
     let mut def_val =
         serde_json::to_value(&promoted_workflow).map_err(|e| DbStageError::Json(e.to_string()))?;
+    // Preserve full authored "loop" object (including loop-readiness fields such as `required`
+    // and `notifications` that AuthoredWorkflow::loop_metadata does not serialize).
+    let raw_wf_path = if path.is_dir() {
+        path.join("workflow.json")
+    } else {
+        path.to_path_buf()
+    };
+    if let Ok(raw_bytes) = std::fs::read(&raw_wf_path)
+        && let Ok(raw_json) = serde_json::from_slice::<Value>(&raw_bytes)
+        && let Some(raw_loop) = raw_json.get("loop")
+        && let Some(def_obj) = def_val.as_object_mut()
+    {
+        def_obj.insert("loop".into(), raw_loop.clone());
+    }
     let mut payloads_map = Map::new();
     for (node_id, payload) in &promoted_payloads {
         payloads_map.insert(node_id.to_string(), payload.clone());

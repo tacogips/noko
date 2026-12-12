@@ -127,9 +127,16 @@ fn run_directory(host: &Host, directory: &str) -> std::process::Output {
     host.noko(&["run", &id, "--variables", VARIABLES, "--output", "json"])
 }
 
+fn captured_bundle(host: &Host, directory: &Path, id: &str) {
+    bundle(host, directory, id);
+    let mut node = host.greet("file");
+    node["command"]["workingDirectory"] = json!("scripts");
+    write(&directory.join("nodes/file.json"), &node);
+}
+
 fn bundle_directory(engine: Engine) {
     let host = Host::new(engine);
-    bundle(&host, &host.root.join("flow"), "flow");
+    captured_bundle(&host, &host.root.join("flow"), "flow");
     let output = run_directory(&host, "flow");
     assert!(
         output.status.success(),
@@ -143,7 +150,7 @@ fn bundle_directory(engine: Engine) {
 fn installed_package(engine: Engine) {
     let host = Host::new(engine);
     let package = host.root.join("demo-package");
-    bundle(&host, &package.join("flows/demo"), "demo");
+    captured_bundle(&host, &package.join("flows/demo"), "demo");
     let manifest = |digest: &str| {
         json!({
             "name": "demo-package", "version": "1.0.0", "workflowDirectory": "flows",
@@ -252,10 +259,9 @@ fn caller(host: &Host) {
         }),
     );
     for node in ["first", "after"] {
-        write(
-            &fixture.join(format!("nodes/{node}.json")),
-            &host.greet(node),
-        );
+        let mut command = host.greet(node);
+        command["command"]["workingDirectory"] = json!("scripts");
+        write(&fixture.join(format!("nodes/{node}.json")), &command);
     }
     scripts(&fixture);
     // The callee catalog requires private directories.
@@ -279,7 +285,9 @@ fn caller(host: &Host) {
             ]
         }),
     );
-    write(&path.join("nodes/work.json"), &host.greet("work"));
+    let mut command = host.greet("work");
+    command["command"]["workingDirectory"] = json!("scripts");
+    write(&path.join("nodes/work.json"), &command);
     write(&path.join("nodes/image.json"), &host.image_node("image"));
     scripts(&path);
     host.env.register_workflow_path(&path);
@@ -396,7 +404,7 @@ fn a_claimed_task_runs_container_commands_in_caller_and_callee() {
 #[test]
 fn content_that_differs_from_the_admitted_digest_never_runs() {
     let host = Host::new(Engine::Fake);
-    bundle(&host, &host.root.join("flow"), "flow");
+    captured_bundle(&host, &host.root.join("flow"), "flow");
     std::fs::write(host.state().join("tamper"), "").unwrap();
     let output = run_directory(&host, "flow");
     assert!(!output.status.success(), "{}", text(&output));

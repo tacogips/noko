@@ -1,4 +1,8 @@
 #![cfg(unix)]
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
 
 use noko_specialist::store::SqliteSpecialistStore;
 use noko_store_sqlite::SqliteStore;
@@ -10,34 +14,28 @@ use std::{
 };
 
 struct Fixture {
-    _temp: tempfile::TempDir,
+    env: config_db::IsolatedNokoEnv,
     home: PathBuf,
     bin: PathBuf,
     state: PathBuf,
 }
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().canonicalize().unwrap();
+        let env = config_db::IsolatedNokoEnv::new();
+        let home = env.home_dir().to_path_buf();
         let bin = home.join("bin");
         let state = home.join("state");
         for path in [&bin, &state, &home.join(".noko")] {
             fs::create_dir(path).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let config = home.join(".noko/config.toml");
-        fs::write(
-            &config,
-            format!(
-                "[plugin]\nbinary_directory = {}\n",
-                toml::Value::String(bin.to_string_lossy().into_owned())
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(config, fs::Permissions::from_mode(0o600)).unwrap();
+        env.set_config_with_extra(&format!(
+            "[plugin]\nbinary_directory = {}\n",
+            toml::Value::String(bin.to_string_lossy().into_owned())
+        ));
         fs::write(home.join("transport.json"), r#"{"wrike":{"folderId":"folder-test","statusByLifecycle":{"active":"status-active","succeeded":"status-done"}}}"#).unwrap();
         let f = Self {
-            _temp: temp,
+            env,
             home,
             bin,
             state,
@@ -71,8 +69,8 @@ impl Fixture {
         self.with_store(|s| s.immediate(|tx| Ok(tx.connection().query_row("SELECT state,remote_receipt_id FROM specialist_outbox ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?,r.get(1)?)))?)).unwrap())
     }
     fn run(&self, extra: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .env("HOME", &self.home)
+        self.env
+            .command()
             .env("NOKO_SPECIALIST_TEST_RUNNER", "1")
             .env("SPECIALIST_TEST_SECRET", "invented-value")
             .env("WRIKE_GATEWAY_API_BASE_URL", "https://example.invalid")
@@ -332,9 +330,9 @@ fn shutdown_waits_for_tracker_and_finalizes_outbox() {
         "echo $$ > \"$HOME/tracker-pid\"\nexec /bin/sleep 60",
     );
     f.enqueue("ownership");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", &f.home)
-        .env("NOKO_STATE_DIR", f.home.join("noko-state"))
+    let mut child = f
+        .env
+        .command()
         .env("NOKO_SPECIALIST_TEST_RUNNER", "1")
         .current_dir(&f.home)
         .args([

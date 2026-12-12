@@ -12,17 +12,7 @@ fn task_decide_reject_success() {
         task::Task,
     };
     let env = common::config_db::IsolatedNokoEnv::new();
-    let root = env.root();
-    let store_path = work_task_support::seed_store(root, false, 0);
-    let database = store_path.join("runtime-message-log.sqlite");
-    let config = env.default_config_toml().replace(
-        &format!(
-            "database = {:?}",
-            env.database_path().to_string_lossy().as_ref()
-        ),
-        &format!("database = {:?}", database.to_string_lossy().as_ref()),
-    );
-    env.set_config(&config);
+    let store_path = work_task_support::seed_store(&env, false, 0);
     let db = noko_store_sqlite::schema::open(&store_path).unwrap();
     let conn = db.connection();
     let mut task = Task::new(
@@ -92,17 +82,7 @@ fn task_answer_success() {
         task::Task,
     };
     let env = common::config_db::IsolatedNokoEnv::new();
-    let root = env.root();
-    let store_path = work_task_support::seed_store(root, false, 0);
-    let database = store_path.join("runtime-message-log.sqlite");
-    let config = env.default_config_toml().replace(
-        &format!(
-            "database = {:?}",
-            env.database_path().to_string_lossy().as_ref()
-        ),
-        &format!("database = {:?}", database.to_string_lossy().as_ref()),
-    );
-    env.set_config(&config);
+    let store_path = work_task_support::seed_store(&env, false, 0);
     let db = noko_store_sqlite::schema::open(&store_path).unwrap();
     let conn = db.connection();
     let mut task = Task::new(
@@ -175,17 +155,7 @@ fn task_answer_success() {
 #[test]
 fn session_handover_success() {
     let env = common::config_db::IsolatedNokoEnv::new();
-    let root = env.root();
-    let store_path = work_task_support::seed_store(root, false, 0);
-    let database = store_path.join("runtime-message-log.sqlite");
-    let config = env.default_config_toml().replace(
-        &format!(
-            "database = {:?}",
-            env.database_path().to_string_lossy().as_ref()
-        ),
-        &format!("database = {:?}", database.to_string_lossy().as_ref()),
-    );
-    env.set_config(&config);
+    let store_path = work_task_support::seed_store(&env, false, 0);
     let db = noko_store_sqlite::schema::open(&store_path).unwrap();
     db.connection().execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation) VALUES ('session','attempt','task-1','running',1)", []).unwrap();
     drop(db);

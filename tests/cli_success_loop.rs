@@ -10,7 +10,8 @@ fn run(env: &IsolatedNokoEnv, args: &[&str]) -> std::process::Output {
     let output = env.command().args(args).output().unwrap();
     assert!(
         output.status.success(),
-        "{args:?}: {}",
+        "{args:?}: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     output
@@ -115,10 +116,13 @@ fn loop_promote_success() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["ready"], true);
     assert!(value["issues"].as_array().unwrap().is_empty());
-    let direct = run(&env, &["loop", "promote", source.to_str().unwrap()]);
-    let direct_value: serde_json::Value = serde_json::from_slice(&direct.stdout).unwrap();
-    assert_eq!(direct_value["ready"], true);
-    assert!(direct_value["issues"].as_array().unwrap().is_empty());
+    let direct = env
+        .command()
+        .args(["loop", "promote", source.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!direct.status.success());
+    assert!(String::from_utf8_lossy(&direct.stderr).contains("unknown workflow"));
 }
 
 #[test]

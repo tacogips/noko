@@ -11,37 +11,8 @@ fn isolated_seed_with_task(
     ready: bool,
     handovers: usize,
 ) -> std::path::PathBuf {
-    let store = seed(env.root(), ready, handovers);
-    let database = store.join("runtime-message-log.sqlite");
-    let config = env.default_config_toml().replace(
-        &format!(
-            "database = {:?}",
-            env.database_path().to_string_lossy().as_ref()
-        ),
-        &format!("database = {:?}", database.to_string_lossy().as_ref()),
-    );
-    env.set_config(&config);
+    let store = seed(env, ready, handovers);
     if ready {
-        let db = noko_store_sqlite::schema::open(&store).unwrap();
-        let payload: String = db
-            .connection()
-            .query_row(
-                "SELECT payload_json FROM work_tasks WHERE id='task-1'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let mut task: noko_work::task::Task = serde_json::from_str(&payload).unwrap();
-        if let Some(noko_work::model::TaskPlan::Workflow { workflow }) = &mut task.plan {
-            workflow.workflow_definition_dir = None;
-        }
-        db.connection()
-            .execute(
-                "UPDATE work_tasks SET payload_json=?1 WHERE id='task-1'",
-                [serde_json::to_string(&task).unwrap()],
-            )
-            .unwrap();
-        drop(db);
         env.register_workflow_path(&env.root().join("fixture"));
     }
     store

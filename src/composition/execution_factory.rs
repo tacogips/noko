@@ -408,8 +408,8 @@ fn make_ports(
         clock,
         stores: host::plugin_stores(ctx, working_dir).map_err(|e| e.to_string())?,
         admission: {
-            let home = ctx.home.clone();
-            Arc::new(move || host::plugin_admission(&home))
+            let config_path = ctx.config_location().path.clone();
+            Arc::new(move || host::plugin_admission_at(&config_path))
         },
         grants,
     });
