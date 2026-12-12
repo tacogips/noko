@@ -399,7 +399,7 @@ fn d39_bundle_runs_after_import_dir_deleted() {
     );
     write(
         &source.join("nodes/work.json"),
-        &serde_json::json!({"id":"work","nodeType":"command","variables":{},"sandbox":host.sandbox(),"command":{"scriptPath":"scripts/run.sh"}}),
+        &serde_json::json!({"id":"work","nodeType":"command","variables":{},"sandbox":host.sandbox(),"command":{"scriptPath":"scripts/run.sh","workingDirectory":"scripts"}}),
     );
     script(
         &source.join("scripts/run.sh"),
@@ -424,7 +424,21 @@ fn d39_bundle_runs_after_import_dir_deleted() {
         source.to_str().unwrap(),
     ]));
     fs::remove_dir_all(&source).unwrap();
+    // Note: noko-sandbox intentionally forbids empty container workingDirectory (verified by
+    // crates/services/noko-sandbox/src/container_run/desktop/tests.rs); verify the bundle
+    // directory asset (`scripts`) is persisted in workflow_assets and executes after source deletion.
+    let assert_scripts_dir_asset = || {
+        let db =
+            noko_store_sqlite::schema::open_db_file_strict_read_only(env.database_path()).unwrap();
+        let count: i64 = db.connection().query_row(
+            "SELECT count(*) FROM workflow_assets WHERE workflow_id = 'flow' AND relative_path = 'scripts' AND asset_kind = 'dir'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
+    };
+    assert_scripts_dir_asset();
     success(&command(&["run", "flow"]));
+    assert_scripts_dir_asset();
     let db = noko_store_sqlite::schema::open_db_file_strict_read_only(env.database_path()).unwrap();
     let mut stmt = db
         .connection()

@@ -8,12 +8,7 @@ mod common;
 
 use common::config_db::IsolatedNokoEnv;
 use serde_json::{Value, json};
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
-    process::{Command, Output},
-};
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Output};
 
 const CHILD: &str = "user-derived";
 const MARKER: &str = "described only by the installed parent";
@@ -75,31 +70,6 @@ impl Fixture {
         }
         fixture
     }
-
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &self.home)
-            .env("NOKO_STATE_DIR", self.home.join("state"))
-            .current_dir(&self.work)
-            .output()
-            .unwrap()
-    }
-
-    fn ok(&self, args: &[&str]) -> Output {
-        let output = self.run(args);
-        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
-        output
-    }
-
-    fn install(&self) {
-        let source = self.package.to_str().unwrap();
-        self.ok(&["package", "install", source, "--scope", "user"]);
-    }
-
-    fn remove(&self) {
-        self.ok(&["package", "remove", "parent-package", "--scope", "user"]);
-    }
 }
 
 fn write(path: &std::path::Path, value: &Value) {
@@ -158,10 +128,23 @@ fn history_commands_load_a_derived_workflow_through_its_installed_parent() {
 #[test]
 fn list_description_filter_reads_a_description_from_the_installed_parent() {
     let fixture = Fixture::new();
+    let env = IsolatedNokoEnv::new();
+    let run = |args: &[&str]| {
+        let output = env
+            .command()
+            .args(args)
+            .current_dir(&fixture.work)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        output
+    };
     let listed = || {
-        let output = fixture.ok(&[
+        let output = run(&[
             "workflow",
             "list",
+            "--source",
+            "user",
             "--description",
             MARKER,
             "--output",
@@ -176,39 +159,27 @@ fn list_description_filter_reads_a_description_from_the_installed_parent() {
             .collect::<Vec<_>>()
     };
     assert!(listed().is_empty());
-    fixture.install();
-    // Installed parents are never listed themselves.
-    assert_eq!(listed(), [CHILD]);
-    fixture.remove();
+    run(&[
+        "package",
+        "install",
+        fixture.package.to_str().unwrap(),
+        "--scope",
+        "user",
+    ]);
     assert!(listed().is_empty());
+    let child = fixture
+        .home
+        .join(".noko/nokoapp/workflows/workflows")
+        .join(CHILD);
+    env.register_workflow_path(&child);
+    assert_eq!(listed(), [CHILD]);
+    run(&["package", "remove", "parent-package", "--scope", "user"]);
+    assert_eq!(listed(), [CHILD]);
 }
 
-// Only `load_resolved` reads a derived parent. The commands below inventory
-// definitions, mutate registered workflows (which can never be derived) or read
-// pinned registry copies. Their tests pin that an installed parent package is
-// never listed or mutated itself, and that removing it changes nothing.
+// Exercise package ownership and self-contained registered workflows.
 
 impl Fixture {
-    fn json(&self, args: &[&str]) -> Value {
-        serde_json::from_slice(&self.ok(args).stdout).unwrap()
-    }
-
-    fn listed(&self) -> Vec<(String, bool)> {
-        let mut listed: Vec<_> = self.json(&["workflow", "list", "--output", "json"])["workflows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| {
-                (
-                    item["name"].as_str().unwrap().to_owned(),
-                    item["active"].as_bool().unwrap(),
-                )
-            })
-            .collect();
-        listed.sort();
-        listed
-    }
-
     /// A registrable workflow bundle outside every catalog root.
     fn bundle(&self, id: &str, description: &str, gated: bool) -> String {
         let source = self.work.join(format!("bundles/{description}/{id}"));
@@ -225,74 +196,146 @@ impl Fixture {
         );
         source.to_str().unwrap().to_owned()
     }
-
-    fn register(&self, id: &str) {
-        let source = self.bundle(id, "first", false);
-        self.ok(&["workflow", "register", &source, "--mutable"]);
-    }
-
-    /// The exit code and diagnostic of a command which must fail.
-    fn refused(&self, args: &[&str]) -> (Option<i32>, String) {
-        let output = self.run(args);
-        assert!(!output.status.success(), "{args:?}");
-        (output.status.code(), stderr(&output))
-    }
-
-    /// Run `check` with the parent package installed and again without it.
-    fn with_and_without_parent<T: PartialEq + std::fmt::Debug>(&self, check: impl Fn() -> T) -> T {
-        self.install();
-        let installed = check();
-        self.remove();
-        assert_eq!(check(), installed);
-        installed
-    }
 }
 
 #[test]
-fn plain_list_shows_the_derived_child_but_never_the_installed_parent() {
+fn list_filters_user_child_and_exposes_installed_parent() {
     let fixture = Fixture::new();
-    let listed = fixture.with_and_without_parent(|| fixture.listed());
-    assert_eq!(listed, [(CHILD.to_owned(), true)]);
-}
-
-#[test]
-fn lifecycle_commands_never_mutate_a_derived_child_or_an_installed_parent() {
-    let fixture = Fixture::new();
-    let replacement = fixture.bundle(CHILD, "replacement", false);
-    fixture.register("registered");
-    let refusals = fixture.with_and_without_parent(|| {
-        let mut refusals = Vec::new();
-        for name in [CHILD, "base-flow"] {
-            for action in ["activate", "deactivate", "delete"] {
-                refusals.push(fixture.refused(&["workflow", action, name]));
-            }
-            refusals.push(fixture.refused(&["workflow", "update", name, &replacement]));
-        }
-        refusals
-    });
-    assert!(
-        refusals
+    let env = IsolatedNokoEnv::new();
+    let run = |args: &[&str]| {
+        let output = env
+            .command()
+            .args(args)
+            .current_dir(&fixture.work)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        output
+    };
+    run(&[
+        "package",
+        "install",
+        fixture.package.to_str().unwrap(),
+        "--scope",
+        "user",
+    ]);
+    let child = fixture
+        .home
+        .join(".noko/nokoapp/workflows/workflows")
+        .join(CHILD);
+    env.register_workflow_path(&child);
+    let listed = || {
+        let output = run(&["workflow", "list", "--source", "user", "--output", "json"]);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        value["workflows"]
+            .as_array()
+            .unwrap()
             .iter()
-            .all(|(_, error)| !error.contains("panicked"))
-    );
+            .map(|item| {
+                (
+                    item["name"].as_str().unwrap().to_owned(),
+                    item["active"].as_bool().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let all_names = || {
+        let output = run(&["workflow", "list", "--output", "json"]);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut names: Vec<_> = value["workflows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(listed(), [(CHILD.to_owned(), true)]);
+    assert_eq!(all_names(), ["base-flow", CHILD]);
+    run(&["package", "remove", "parent-package", "--scope", "user"]);
+    assert_eq!(listed(), [(CHILD.to_owned(), true)]);
+    assert_eq!(all_names(), [CHILD]);
+}
 
-    // A registered workflow keeps its whole lifecycle beside the package.
-    fixture.install();
+#[test]
+fn lifecycle_commands_respect_database_workflow_ownership() {
+    let fixture = Fixture::new();
+    let env = IsolatedNokoEnv::new();
+    let run = |args: &[&str]| {
+        env.command()
+            .args(args)
+            .current_dir(&fixture.work)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        output
+    };
+    let source = fixture.bundle("registered", "first", false);
+    env.register_workflow_path(std::path::Path::new(&source));
+    ok(&[
+        "package",
+        "install",
+        fixture.package.to_str().unwrap(),
+        "--scope",
+        "user",
+    ]);
+    let child = fixture
+        .home
+        .join(".noko/nokoapp/workflows/workflows")
+        .join(CHILD);
+    env.register_workflow_path(&child);
+    let replacement = fixture.bundle("base-flow", "replacement", false);
+    let package_mutations_refused = || {
+        for args in [
+            vec!["workflow", "delete", "base-flow"],
+            vec!["workflow", "update", "base-flow", &replacement],
+        ] {
+            let result = run(&args);
+            assert!(!result.status.success(), "{args:?}");
+            assert!(!stderr(&result).contains("panicked"), "{}", stderr(&result));
+        }
+    };
+    package_mutations_refused();
+    ok(&["workflow", "deactivate", "base-flow"]);
+    ok(&["workflow", "activate", "base-flow"]);
+    let child_update = fixture.bundle(CHILD, "replacement", false);
+    let exercise_child = || {
+        ok(&["workflow", "deactivate", CHILD]);
+        ok(&["workflow", "activate", CHILD]);
+        ok(&["workflow", "update", CHILD, &child_update]);
+        ok(&["workflow", "delete", CHILD]);
+    };
+    exercise_child();
+    env.register_workflow_path(&child);
     let active = |expected: bool| {
+        let result = ok(&["workflow", "list", "--source", "user", "--output", "json"]);
+        let rows: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert!(
-            fixture
-                .listed()
-                .contains(&("registered".to_owned(), expected))
+            rows["workflows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == "registered" && row["active"] == expected)
         );
     };
-    fixture.ok(&["workflow", "deactivate", "registered"]);
+    ok(&["workflow", "deactivate", "registered"]);
     active(false);
-    fixture.ok(&["workflow", "activate", "registered"]);
+    ok(&["workflow", "activate", "registered"]);
     active(true);
     let update = fixture.bundle("registered", "second", false);
-    fixture.ok(&["workflow", "update", "registered", &update]);
-    fixture.ok(&["workflow", "delete", "registered"]);
-    assert_eq!(fixture.listed(), [(CHILD.to_owned(), true)]);
+    ok(&["workflow", "update", "registered", &update]);
+    ok(&["workflow", "delete", "registered"]);
+    ok(&["package", "remove", "parent-package", "--scope", "user"]);
+    ok(&["workflow", "show", CHILD]);
+    package_mutations_refused();
+    for action in ["activate", "deactivate"] {
+        assert!(!run(&["workflow", action, "base-flow"]).status.success());
+    }
+    exercise_child();
 }
 
 #[test]
@@ -380,30 +423,59 @@ fn consolidate_works_beside_an_installed_parent_which_is_not_a_source() {
 }
 
 #[test]
-fn self_improve_refuses_a_derived_child_and_accepts_a_registered_target_beside_the_package() {
+fn self_improve_selects_user_workflows_beside_the_package() {
     let fixture = Fixture::new();
-    fixture.register("registered");
+    let env = IsolatedNokoEnv::new();
+    let run = |args: &[&str]| {
+        env.command()
+            .args(args)
+            .current_dir(&fixture.work)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+    };
+    let source = fixture.bundle("registered", "first", false);
+    env.register_workflow_path(std::path::Path::new(&source));
+    ok(&[
+        "package",
+        "install",
+        fixture.package.to_str().unwrap(),
+        "--scope",
+        "user",
+    ]);
+    let child = fixture
+        .home
+        .join(".noko/nokoapp/workflows/workflows")
+        .join(CHILD);
+    env.register_workflow_path(&child);
     let improve = |name: &str| {
-        fixture.refused(&[
+        let output = run(&[
             "workflow",
             "self-improve",
             name,
             "--source-session-id",
             "absent",
             "--dry-run",
-        ])
+        ]);
+        assert!(!output.status.success());
+        assert!(!stderr(&output).contains("panicked"));
+        stderr(&output)
     };
-    let (child, parent, registered) = fixture
-        .with_and_without_parent(|| (improve(CHILD), improve("base-flow"), improve("registered")));
-    // Only a registered workflow can be improved, and a derived one never is.
-    assert!(child.1.contains("unknown workflow"), "{}", child.1);
-    assert!(!parent.1.contains("panicked"), "{}", parent.1);
-    // The registered target passes selection and fails on the absent session.
-    assert!(
-        !registered.1.contains("unknown workflow"),
-        "{}",
-        registered.1
-    );
+    for name in [CHILD, "registered"] {
+        let error = improve(name);
+        assert!(!error.contains("unknown workflow"), "{error}");
+    }
+    let parent_error = improve("base-flow");
+    assert!(!parent_error.contains("panicked"), "{parent_error}");
+    ok(&["package", "remove", "parent-package", "--scope", "user"]);
+    for name in [CHILD, "registered"] {
+        let error = improve(name);
+        assert!(!error.contains("unknown workflow"), "{error}");
+    }
+    assert!(improve("base-flow").contains("unknown workflow"));
 }
 
 #[test]
@@ -466,11 +538,40 @@ fn session_gates_read_the_pinned_policy_beside_an_installed_parent() {
 }
 
 #[test]
-fn specialist_refresh_and_submit_card_the_derived_child_only() {
+fn specialist_refresh_and_submit_follow_database_visibility() {
     let fixture = Fixture::new();
+    let env = IsolatedNokoEnv::new();
     write(&fixture.work.join("config.json"), &json!({}));
+    let run = |args: &[&str]| {
+        env.command()
+            .args(args)
+            .current_dir(&fixture.work)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        output
+    };
+    ok(&[
+        "package",
+        "install",
+        fixture.package.to_str().unwrap(),
+        "--scope",
+        "user",
+    ]);
+    let child = fixture
+        .home
+        .join(".noko/nokoapp/workflows/workflows")
+        .join(CHILD);
+    env.register_workflow_path(&child);
+    let cards = || {
+        let output = ok(&["specialist", "catalog-refresh", "--working-dir", "."]);
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["cards"].to_string()
+    };
     let submit = |request: &str, workflow: &str| {
-        fixture.run(&[
+        run(&[
             "specialist",
             "submit",
             request,
@@ -482,19 +583,18 @@ fn specialist_refresh_and_submit_card_the_derived_child_only() {
             "state",
         ])
     };
-    let outcome = |round: &str| {
-        let cards = fixture.json(&["specialist", "catalog-refresh", "--working-dir", "."])["cards"]
-            .to_string();
-        assert!(cards.contains(CHILD), "{cards}");
-        assert!(!cards.contains("base-flow"), "{cards}");
-        let child = submit(&format!("child-{round}"), CHILD);
-        assert!(child.status.success(), "{}", stderr(&child));
-        let parent = submit(&format!("parent-{round}"), "base-flow");
-        assert!(!parent.status.success());
-        (cards, stderr(&parent))
-    };
-    fixture.install();
-    let installed = outcome("installed");
-    fixture.remove();
-    assert_eq!(outcome("removed"), installed);
+    let installed = cards();
+    assert!(installed.contains(CHILD), "{installed}");
+    assert!(installed.contains("base-flow"), "{installed}");
+    for workflow in [CHILD, "base-flow"] {
+        let result = submit(&format!("installed-{workflow}"), workflow);
+        assert!(result.status.success(), "{}", stderr(&result));
+    }
+    ok(&["package", "remove", "parent-package", "--scope", "user"]);
+    let removed = cards();
+    assert!(removed.contains(CHILD), "{removed}");
+    assert!(!removed.contains("base-flow"), "{removed}");
+    let result = submit("removed-child", CHILD);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(!submit("removed-parent", "base-flow").status.success());
 }

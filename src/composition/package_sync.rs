@@ -1,10 +1,7 @@
 //! Journal-bound package-to-SQLite workflow synchronization hook (D39 §5.2).
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use noko_fsafe::{FsafeError, Root};
 use noko_pkg::{
@@ -12,18 +9,15 @@ use noko_pkg::{
     integrity::inspect_pinned_package,
     store_lock::{StoreGuard, StoreLockError},
 };
-use noko_registry::bundle::{
-    loader::AuthoredOverlay,
-    resolved::{BundleError, BundleSource},
-};
+use noko_registry::bundle::resolved::{BundleError, BundleSource};
 use noko_store_sqlite::{
     SqliteStore,
     workflows::{
-        AdmittedWorkflow, AssetKind, CallerVisibility, PackageOwner, PackageScope,
-        PackageSyncOperation, RecoveryAuthorityBinding, WorkflowCatalogError, WorkflowClaim,
-        WorkflowSourceKind, cleanup_orphaned_claims_for_store, cleanup_single_orphaned_claim,
-        lookup_visible_workflow, preflight_claim_and_stage_batch, read_package_sync_state,
-        read_workflow_assets, replay_staged_sync_batch, rollback_staged_sync_batch,
+        AdmittedWorkflow, CallerVisibility, PackageOwner, PackageScope, PackageSyncOperation,
+        RecoveryAuthorityBinding, WorkflowCatalogError, WorkflowClaim, WorkflowSourceKind,
+        cleanup_orphaned_claims_for_store, cleanup_single_orphaned_claim, lookup_visible_workflow,
+        preflight_claim_and_stage_batch, read_package_sync_state, read_workflow_assets,
+        replay_staged_sync_batch, rollback_staged_sync_batch,
         verify_recovery_authority_non_mutating,
     },
 };
@@ -390,21 +384,12 @@ pub(crate) fn resolve_parent_under_held_guard(
 
     let assets = read_workflow_assets(store, &record.id, record.revision)
         .map_err(|e| parent_err(e.to_string()))?;
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    files.insert("workflow.json".into(), record.definition_json.into_bytes());
-    for asset in assets {
-        if asset.kind == AssetKind::File
-            && let Some(bytes) = asset.content
-        {
-            files.insert(asset.relative_path, bytes);
-        }
-    }
-    let overlay = AuthoredOverlay::new(files).map_err(|e| parent_err(e.to_string()))?;
-    BundleSource::overlay(
-        PathBuf::from(format!("/db-workflow/{}", record.id)),
-        overlay,
+    crate::composition::execution::build::db_stage::bundle_source_from_db_record(
+        &record.id,
+        &record.definition_json,
+        &record.payloads_json,
+        &assets,
     )
-    .map_err(|e| parent_err(e.to_string()))
 }
 
 fn read_selected_lock_digest(lock_root: &Path) -> Result<Option<String>, BundleError> {

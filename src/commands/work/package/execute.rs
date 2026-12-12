@@ -20,14 +20,13 @@ use noko_pkg::{
 use noko_registry::{
     IntegrityStatus,
     bundle::{
-        loader::AuthoredOverlay,
         noderef::NodeRefError,
         resolved::{BundleError, BundleSource},
     },
 };
 use noko_session::{FailureKind, SessionSnapshot, SessionStatus};
 use noko_store_sqlite::workflows::{
-    AdmittedWorkflow, AssetKind, CallerVisibility, PackageOwner, PackageScope as DbPackageScope,
+    AdmittedWorkflow, CallerVisibility, PackageOwner, PackageScope as DbPackageScope,
     WorkflowListFilter, WorkflowSourceKind, list_visible_workflows, populate_ephemeral_workflows,
     read_package_sync_state,
 };
@@ -320,24 +319,12 @@ fn resolve_external_parent_from_main(
     let parent_err = |msg: String| BundleError::Shared(NodeRefError::Source(msg));
     let snapshot = resolve_db_workflow(ctx, session_store, parent_id, None, false)
         .map_err(|e| parent_err(e.to_string()))?;
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    files.insert(
-        "workflow.json".into(),
-        snapshot.record.definition_json.into_bytes(),
-    );
-    for asset in snapshot.assets {
-        if asset.kind == AssetKind::File
-            && let Some(bytes) = asset.content
-        {
-            files.insert(asset.relative_path, bytes);
-        }
-    }
-    let overlay = AuthoredOverlay::new(files).map_err(|e| parent_err(e.to_string()))?;
-    BundleSource::overlay(
-        PathBuf::from(format!("/db-workflow/{}", snapshot.record.id)),
-        overlay,
+    crate::composition::execution::build::db_stage::bundle_source_from_db_record(
+        &snapshot.record.id,
+        &snapshot.record.definition_json,
+        &snapshot.record.payloads_json,
+        &snapshot.assets,
     )
-    .map_err(|e| parent_err(e.to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]

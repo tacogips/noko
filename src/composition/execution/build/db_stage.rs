@@ -10,8 +10,9 @@ use std::{
 
 use noko_fsafe::{FileKind, PrivateDirOptions, Root, ensure_private_dir};
 use noko_registry::bundle::{
-    noderef::SharedNodeSource,
-    resolved::{BundleSource, load_bundle},
+    loader::AuthoredOverlay,
+    noderef::{NodeRefError, SharedNodeSource},
+    resolved::{BundleError, BundleSource, load_bundle},
 };
 use noko_store_sqlite::workflows::{
     AdmittedWorkflow, AssetKind, WorkflowAsset, WorkflowCatalogError, admit_workflow,
@@ -744,6 +745,53 @@ fn collect_asset_refs(
         }
         _ => {}
     }
+}
+
+/// Build an [`AuthoredOverlay`] [`BundleSource`] from a stored SQLite workflow record, including
+/// `workflow.json`, any `nodeFile` payloads materialized in `payloads_json`, and all regular file
+/// assets so derived child workflows inherit parent `nodeFile` references cleanly.
+pub(crate) fn bundle_source_from_db_record(
+    id: &str,
+    definition_json: &str,
+    payloads_json: &str,
+    assets: &[WorkflowAsset],
+) -> Result<BundleSource, BundleError> {
+    let parent_err = |msg: String| BundleError::Shared(NodeRefError::Source(msg));
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    files.insert("workflow.json".into(), definition_json.as_bytes().to_vec());
+    if let (Ok(def_val), Ok(payloads_val)) = (
+        serde_json::from_str::<Value>(definition_json),
+        serde_json::from_str::<Value>(payloads_json),
+    ) && let Some(payloads_obj) = payloads_val.as_object()
+    {
+        for key in ["nodes", "nodeRegistry"] {
+            if let Some(items) = def_val.get(key).and_then(Value::as_array) {
+                for item in items {
+                    let Some(id_str) = item.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(file) = item.get("nodeFile").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if let Some(payload) = payloads_obj.get(id_str)
+                        && let Ok(bytes) = serde_json::to_vec(payload)
+                    {
+                        files.insert(file.to_owned(), bytes);
+                    }
+                }
+            }
+        }
+    }
+    for asset in assets {
+        if asset.kind == AssetKind::File
+            && let Some(bytes) = asset.content.as_deref()
+        {
+            files.insert(asset.relative_path.clone(), bytes.to_vec());
+        }
+    }
+    let overlay = AuthoredOverlay::new(files).map_err(|e| parent_err(e.to_string()))?;
+    BundleSource::overlay(PathBuf::from(format!("/db-workflow/{id}")), overlay)
+        .map_err(|e| parent_err(e.to_string()))
 }
 
 #[cfg(test)]

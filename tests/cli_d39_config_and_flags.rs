@@ -183,12 +183,69 @@ fn d39_removed_env_vars_have_zero_effect() {
     )
     .unwrap();
     fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
-    env.set_config_with_extra(&format!("[tools]\ngit_executable = {:?}\nvoice_helper_path = \"/usr/bin/true\"\n[plugin.catalog]\nurl = \"https://example.org/catalog\"\n[sandbox.default_container]\nruntime = \"docker\"\nimage = \"configured:1\"\n", git.to_str().unwrap()));
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    let configured = TcpListener::bind("127.0.0.1:0").unwrap();
+    let legacy = TcpListener::bind("127.0.0.1:0").unwrap();
+    configured.set_nonblocking(true).unwrap();
+    legacy.set_nonblocking(true).unwrap();
+    let configured_url = format!("http://{}/index.json", configured.local_addr().unwrap());
+    let legacy_url = format!("http://{}/index.json", legacy.local_addr().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let hit = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let server_hit = Arc::clone(&hit);
+    let server = std::thread::spawn(move || {
+        while !server_stop.load(Ordering::SeqCst) {
+            match configured.accept() {
+                Ok((mut stream, _)) => {
+                    server_hit.store(true, Ordering::SeqCst);
+                    let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(err) => panic!("catalog listener: {err}"),
+            }
+        }
+    });
+    let bin = env.root().join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let docker = bin.join("docker");
+    fs::write(&docker, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(target_os = "macos")]
+    let voice = {
+        let path = env.root().join("voice-helper");
+        let body = "#!/bin/sh\nprintf '%s\\n' '[{\"uid\":\"cfg-mic\",\"name\":\"Configured\",\"default\":true}]'\n";
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let digest = ring::digest::digest(&ring::digest::SHA256, body.as_bytes());
+        let hex: String = digest
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let checksum = env.root().join("voice-helper.sha256");
+        fs::write(&checksum, hex).unwrap();
+        fs::set_permissions(&checksum, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    };
+    #[cfg(not(target_os = "macos"))]
+    let voice = std::path::PathBuf::from("/usr/bin/true");
+    env.set_config_with_extra(&format!("[tools]\ngit_executable = {:?}\nvoice_helper_path = {:?}\n[plugin.catalog]\nregistry_id = \"default\"\nurl = {:?}\nkeys = []\n[sandbox.default_container]\nruntime = \"docker\"\nimage = \"configured:1\"\n", git.to_str().unwrap(), voice.to_str().unwrap(), configured_url));
     let legacy_root = env.root().join("legacy-auth");
     let legacy_root_text = legacy_root.to_str().unwrap();
     let vars = [
         ("NOKO_WEB_AUTH_ROOT", legacy_root_text),
-        ("NOKO_PLUGIN_REGISTRY_URL", "https://example.invalid/legacy"),
+        ("NOKO_PLUGIN_REGISTRY_URL", legacy_url.as_str()),
         ("NOKO_GIT_EXECUTABLE", "/nonexistent/legacy-git"),
         ("RIELA_GIT_EXECUTABLE", "/nonexistent/legacy-riela-git"),
         ("NOKO_VOICE_HELPER_PATH", "/nonexistent/legacy-voice"),
@@ -208,17 +265,65 @@ fn d39_removed_env_vars_have_zero_effect() {
     let baseline: serde_json::Value = serde_json::from_slice(&baseline.stdout).unwrap();
     let overridden: serde_json::Value = serde_json::from_slice(&overridden.stdout).unwrap();
     assert_eq!(baseline, overridden);
-    for args in [
-        &["voice", "devices"][..],
-        &["plugin", "exec", "missing", "--offline"][..],
-        &["sandbox", "container", "show", "--resolve"][..],
-    ] {
-        let plain = env.command().args(args).output().unwrap();
-        let changed = env.command().envs(vars).args(args).output().unwrap();
-        assert_eq!(plain.status.code(), changed.status.code(), "{args:?}");
-        assert_eq!(plain.stdout, changed.stdout, "{args:?}");
-        assert_eq!(plain.stderr, changed.stderr, "{args:?}");
+    let plugin = env
+        .command()
+        .envs(vars)
+        .args(["plugin", "download", "fixture", "--dry-run"])
+        .output()
+        .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    assert!(
+        hit.load(Ordering::SeqCst),
+        "configured catalog was not contacted: {}",
+        String::from_utf8_lossy(&plugin.stderr)
+    );
+    assert!(
+        matches!(legacy.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
+        "legacy catalog was contacted"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let output = env
+            .command()
+            .envs(vars)
+            .args(["voice", "devices"])
+            .output()
+            .unwrap();
+        code(&output, 0);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("cfg-mic"));
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let plain = run(&env, &["voice", "devices"]);
+        let changed = env
+            .command()
+            .envs(vars)
+            .args(["voice", "devices"])
+            .output()
+            .unwrap();
+        assert_eq!(plain.status.code(), changed.status.code());
+        assert_eq!(plain.stdout, changed.stdout);
+        assert_eq!(plain.stderr, changed.stderr);
+    }
+    let sandbox = env
+        .command()
+        .envs(vars)
+        .env("PATH", &bin)
+        .args([
+            "sandbox",
+            "container",
+            "show",
+            "--resolve",
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    code(&sandbox, 0);
+    let sandbox: serde_json::Value = serde_json::from_slice(&sandbox.stdout).unwrap();
+    assert_eq!(sandbox["runtime"], "docker");
+    assert_eq!(sandbox["image"], "configured:1");
     let checkout = env
         .command()
         .envs(vars)
