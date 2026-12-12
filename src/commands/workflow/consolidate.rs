@@ -1,19 +1,33 @@
-//! Atomic consolidation through the registry coordinator.
+//! Atomic SQLite workflow consolidation (`noko workflow consolidate`, D39).
+#![forbid(unsafe_code)]
+
+use std::{collections::HashMap, future::Future, pin::Pin};
+
+use noko_cliargs::{Scanner, Token};
+use noko_store_sqlite::workflows::{
+    WorkflowCatalogError,
+    claims::{
+        delete_user_workflow_in_tx, ensure_user_writable_in_tx, register_user_workflow_in_tx,
+        set_workflow_active_in_tx,
+    },
+};
+use noko_workflow::validate::ValidationContext;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
 use crate::{
     cli::exit::ExitStatus,
     commands::{Invocation, Parsed, UsageError},
-    composition::Composition,
+    composition::{
+        Composition, execution::resolve::caller_visibility_for, session_store::LocalSessionStore,
+    },
 };
-use noko_cliargs::{Scanner, Token};
-use noko_registry::{
-    activation::ActivationRecord,
-    catalog::{Catalog, WorkflowQuery, WorkflowScope},
-    coordinator::consolidate::{DeactivateConsolidation, DeleteConsolidation},
-    mutable::MutableRegistry,
-    service::RegistryService,
+
+use super::db_helpers::{
+    check_removed_flag, format_catalog_error, materialize_path_or_stdin, trusted_plugin_catalog,
+    with_orphan_claim_retry,
 };
-use std::{collections::HashMap, future::Future, pin::Pin};
-use tokio_util::sync::CancellationToken;
+
 struct Consolidate {
     sources: Vec<String>,
     origins: HashMap<String, String>,
@@ -21,6 +35,7 @@ struct Consolidate {
     retire: String,
     output: String,
 }
+
 pub(super) fn parse(argv: &[String]) -> Parsed {
     let mut scan = Scanner::new(argv);
     let mut sources = Vec::new();
@@ -28,10 +43,12 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
     let mut replacement = None;
     let mut retire = None;
     let mut output = "text".to_string();
+
     while let Some(token) = scan.next_token() {
         let Token::LongFlag(flag) = token else {
             return Err(UsageError("invalid consolidate arguments".into()));
         };
+        check_removed_flag(&flag)?;
         let value = scan
             .consume_value(true)
             .map_err(|e| UsageError(e.to_string()))?;
@@ -65,6 +82,7 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
         output,
     }))
 }
+
 impl Invocation for Consolidate {
     fn execute<'a>(
         self: Box<Self>,
@@ -72,68 +90,100 @@ impl Invocation for Consolidate {
         _: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
-            let result = (|| -> Result<_, String> {
-                let path = ctx.cwd.join(&self.replacement);
-                let bytes = std::fs::read(path.join("workflow.json")).map_err(|e| e.to_string())?;
-                let workflow = noko_workflow::validate::validate_authored_bytes(&bytes)
-                    .map_err(|issues| format!("invalid replacement: {issues:?}"))?;
-                let home = ctx.app_root.join("workflows");
-                let registry = MutableRegistry::with_history_home(
-                    home.join("temporary-workflows"),
-                    ctx.app_root.join("tmp"),
-                    ctx.app_root.clone(),
-                );
-                let catalog = crate::composition::parents::with_installed_parents(
-                    Catalog::new(ctx.cwd.clone(), home, registry.clone()),
-                    &ctx.app_root,
-                    &ctx.cwd,
-                );
-                let service = RegistryService::with_catalog(registry, catalog);
-                let queries: Vec<_> = self
-                    .sources
-                    .iter()
-                    .map(|name| WorkflowQuery {
-                        scope: WorkflowScope::Auto,
-                        name: name.clone(),
-                        origin_id: self.origins.get(name).cloned(),
-                        include_deactivated: false,
-                    })
-                    .collect();
-                if self.origins.keys().any(|key| !self.sources.contains(key)) {
-                    return Err("source-origin does not match a source".into());
+            if self.origins.keys().any(|key| !self.sources.contains(key)) {
+                eprintln!("source-origin does not match a source");
+                return ExitStatus::Failure;
+            }
+            let store = match LocalSessionStore::open_configured(ctx) {
+                Ok(store) => store,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitStatus::Failure;
                 }
-                let id = workflow.id.as_str();
-                if self.retire == "delete" {
-                    service.consolidate_delete(DeleteConsolidation {
-                        sources: &queries,
-                        replacement_id: id,
-                        replacement: &path,
-                        replacement_activation: None,
-                    })
-                } else {
-                    service.consolidate(DeactivateConsolidation {
-                        sources: &queries,
-                        replacement_id: id,
-                        replacement: &path,
-                        replacement_activation: None,
-                        source_deactivation: ActivationRecord {
-                            reason: "CLI consolidation".into(),
-                        },
-                    })
+            };
+            let catalog = trusted_plugin_catalog();
+            let validation_ctx = ValidationContext {
+                catalog: &catalog,
+                actions: &[],
+            };
+            let admitted = match materialize_path_or_stdin(
+                ctx,
+                &store,
+                &self.replacement,
+                None,
+                &validation_ctx,
+            ) {
+                Ok(admitted) => admitted,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitStatus::Failure;
                 }
-                .map_err(|e| e.to_string())
-            })();
+            };
+            let visibility = caller_visibility_for(&ctx.cwd, None);
+
+            let result = with_orphan_claim_retry(&store.store, || {
+                let mut err_slot: Option<WorkflowCatalogError> = None;
+                let tx_res = store.store.immediate_transaction(|tx| {
+                    let inner = (|| -> Result<noko_store_sqlite::workflows::WorkflowRecord, WorkflowCatalogError> {
+                        // Verify all sources exist and are user-writable before mutating.
+                        for src in &self.sources {
+                            let existing = ensure_user_writable_in_tx(tx, src)?;
+                            if existing.is_none() {
+                                return Err(WorkflowCatalogError::NotFound { id: src.clone() });
+                            }
+                        }
+                        let replacement_rec = register_user_workflow_in_tx(tx, &admitted, true)?;
+                        for src in &self.sources {
+                            if src == &replacement_rec.id {
+                                continue;
+                            }
+                            if self.retire == "delete" {
+                                delete_user_workflow_in_tx(tx, src)?;
+                            } else {
+                                set_workflow_active_in_tx(tx, src, false, &visibility)?;
+                            }
+                        }
+                        Ok(replacement_rec)
+                    })();
+                    match inner {
+                        Ok(rec) => Ok(rec),
+                        Err(err) => {
+                            err_slot = Some(err);
+                            Err(noko_session::StoreError::Backend(
+                                "consolidation transaction aborted".into(),
+                            ))
+                        }
+                    }
+                });
+                match tx_res {
+                    Ok(rec) => Ok(rec),
+                    Err(store_err) => {
+                        Err(err_slot.unwrap_or(WorkflowCatalogError::Store(store_err)))
+                    }
+                }
+            });
+
             match result {
-                Ok(value) => {
+                Ok(rec) => {
                     if self.output == "json" {
-                        println!("{}", serde_json::json!(value));
+                        println!(
+                            "{}",
+                            json!({
+                                "id": rec.id,
+                                "workflow_id": rec.id,
+                                "digest": rec.digest,
+                                "revision": rec.revision,
+                                "retired": self.sources,
+                                "retireMode": self.retire,
+                            })
+                        );
                     } else {
-                        println!("{}", value.workflow_id.as_str());
+                        println!("{}", rec.id);
                     }
                     ExitStatus::Success
                 }
-                Err(error) => {
-                    eprintln!("{error}");
+                Err(err) => {
+                    eprintln!("{}", format_catalog_error(&err));
                     ExitStatus::Failure
                 }
             }

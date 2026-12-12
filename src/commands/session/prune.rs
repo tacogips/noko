@@ -22,9 +22,8 @@ use std::{
 };
 
 /// Usage error for `--scope`, which other pruning commands accept.
-pub(super) const SCOPE_REJECTED: &str = "session prune does not accept --scope: it processes one \
-store only. Remove --scope and name the store with --session-store DIR (default the user store), \
-or use `noko gc --scope user|project|all` without --session-store";
+pub(super) const SCOPE_REJECTED: &str = "session prune does not accept --scope: it processes the \
+configured database store only. Remove --scope, or use `noko gc`";
 
 struct Adapter {
     artifacts: SessionArtifacts,
@@ -143,31 +142,21 @@ fn absolute(path: &Path, cwd: &Path) -> PathBuf {
 }
 pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, String> {
     let user = user_store_roots(&ctx.app_root);
-    let default = noko_app_core::paths::HostPaths {
-        app_root: ctx.app_root.clone(),
-    }
-    .sessions_store_dir();
-    let dir = absolute(
-        command
-            .value("session-store")
-            .map_or(default.as_path(), Path::new),
-        &ctx.cwd,
-    );
-    let _store = LocalSessionStore::open(Some(&dir), ctx).map_err(|e| e.to_string())?;
+    let runtime_cfg = ctx.runtime_config().map_err(|e| e.to_string())?;
+    let db_path = runtime_cfg.paths.database.clone();
+    let dir = db_path
+        .parent()
+        .ok_or("configured database path has no parent directory")?
+        .to_path_buf();
+    let _store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
     let lock_root = noko_fsafe::Root::open(&dir.join(".noko/session-locks"), false, None)
         .map_err(|e| e.to_string())?;
-    let registry =
-        SessionExecutionLockRegistry::new(lock_root, dir.join("runtime-message-log.sqlite"));
+    let registry = SessionExecutionLockRegistry::new(lock_root, db_path.clone());
     // The user and project stores own their layout's roots. Any other store
     // shares the application roots, where ownership is unknown.
     let owned = owning_store_roots(&dir, &ctx.app_root, &ctx.home, &ctx.cwd);
     let roots = owned.as_ref().unwrap_or(&user);
-    let artifact = absolute(
-        command
-            .value("artifact-root")
-            .map_or(roots.artifact_root.as_path(), Path::new),
-        &ctx.cwd,
-    );
+    let artifact = runtime_cfg.paths.artifact_root.clone();
     let memory = absolute(
         command
             .value("memory-root")
@@ -246,7 +235,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
     }
     let kept_pending = adapter
         .artifacts
-        .note_pending(&dir.join("runtime-message-log.sqlite"))
+        .note_pending(&db_path)
         .map_err(|e| e.to_string())?;
     let mut output = serde_json::json!({"dryRun": run.dry_run, "beforeBytes": report.before_bytes, "remainingBytes": report.remaining_bytes, "deletedFamilies": report.deleted_families, "pendingCleanup": report.pending_cleanup_count, "secondaryOwnershipChanged": report.secondary_ownership_changed, "capAchieved": report.cap_achieved});
     let skipped = adapter.artifacts.skipped();

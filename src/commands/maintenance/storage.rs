@@ -57,19 +57,26 @@ pub(super) async fn run(
     if command.operation == "container" {
         return storage_container::run(command, ctx, cancel).await;
     }
-    let roots: Vec<PathBuf> = [
-        ("session-store", "sessions"),
-        ("memory-root", "memory"),
-        ("kv-root", "kv"),
-        ("cache-root", "cache"),
-    ]
-    .into_iter()
-    .map(|(option, default)| {
-        command
-            .value(option)
-            .map_or_else(|| ctx.app_root.join(default), PathBuf::from)
-    })
-    .collect();
+    let configured_db = ctx
+        .runtime_config()
+        .map_err(|e| e.to_string())?
+        .paths
+        .database
+        .clone();
+    let mut roots: Vec<PathBuf> = vec![configured_db];
+    roots.extend(
+        [
+            ("memory-root", "memory"),
+            ("kv-root", "kv"),
+            ("cache-root", "cache"),
+        ]
+        .into_iter()
+        .map(|(option, default)| {
+            command
+                .value(option)
+                .map_or_else(|| ctx.app_root.join(default), PathBuf::from)
+        }),
+    );
     let plan = noko_retention::compact::plan(&roots).map_err(super::runtime_error)?;
     let report = if command.options.contains_key("apply") {
         let stores = noko_retention::compact::apply(

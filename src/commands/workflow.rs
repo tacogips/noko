@@ -1,16 +1,22 @@
-//! Workflow command dispatch.
+//! Workflow command dispatch (D39 DB-backed workflow registry).
+#![forbid(unsafe_code)]
+
 use super::{Parsed, UsageError};
 use crate::cli::toplevel::TopLevel;
 
 mod consolidate;
 mod copy;
+mod db_helpers;
 mod definition;
+mod export;
+mod import;
 mod inspect;
 mod lifecycle;
 mod list;
 mod manifest;
 mod register;
 mod self_improve;
+mod show;
 mod validate;
 mod versions;
 
@@ -18,6 +24,9 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
     match (top, argv.first().map(String::as_str)) {
         (TopLevel::Workflow, Some("run")) => super::run::parse(TopLevel::Run, &argv[1..]),
         (TopLevel::Workflow, Some("package")) => super::work::parse_workflow_package(&argv[1..]),
+        (TopLevel::Workflow, Some("show")) => show::parse(&argv[1..]),
+        (TopLevel::Workflow, Some("import")) => import::parse(&argv[1..]),
+        (TopLevel::Workflow, Some("export")) => export::parse(&argv[1..]),
         (TopLevel::Workflow, Some(action @ ("update" | "delete" | "activate" | "deactivate"))) => {
             lifecycle::parse(action, &argv[1..])
         }
@@ -45,10 +54,11 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
         _ => Err(UsageError(format!("unsupported {} command", top.name()))),
     }
 }
+
 pub(crate) fn help(top: TopLevel) -> &'static str {
     match top {
         TopLevel::Workflow => {
-            "Usage: noko workflow <validate|inspect|usage|list|status|register|update|delete|activate|deactivate|consolidate|manifest|checkout|create|self-improve|versions|version|restore|definition|run|package> [arguments]"
+            "Usage: noko workflow <list|show|register|import|export|update|delete|activate|deactivate|validate|inspect|usage|status|consolidate|manifest|checkout|create|self-improve|versions|version|restore|definition|run|package> [arguments]"
         }
         TopLevel::Node => "Usage: noko node [arguments]",
         TopLevel::Rrun => "Usage: noko rrun [arguments]",

@@ -354,7 +354,7 @@ fn require_unsandboxed_approval(
         .require_current()
         .map_err(|_| "installed release changed since verification")?;
     require_approval_for_installation(
-        &ctx.home,
+        &ctx.config_location().path,
         root,
         resolved.plugin_id(),
         resolved.pinned_executable(),
@@ -362,7 +362,7 @@ fn require_unsandboxed_approval(
 }
 
 fn require_approval_for_installation(
-    home: &std::path::Path,
+    config_path: &std::path::Path,
     root: &std::path::Path,
     plugin: &noko_plugin::manifest::PluginId,
     executable: &std::path::Path,
@@ -406,8 +406,7 @@ fn require_approval_for_installation(
     {
         return Err("installed release changed since verification".into());
     }
-    let receipts =
-        approval::read_receipts(&home.join(".noko/config.toml"), &ApprovalKind::Unsandboxed)?;
+    let receipts = approval::read_receipts(config_path, &ApprovalKind::Unsandboxed)?;
     if !receipts.iter().any(|receipt| {
         receipt.matches_installation(Some(release), &digest, &ApprovalKind::Unsandboxed)
     }) {
@@ -490,14 +489,14 @@ mod approval_tests {
             },
         )
         .unwrap();
-        let check = || require_approval_for_installation(&home_path, &root, &plugin, &executable);
+        let config = home_path.join(".config/noko/config.toml");
+        let check = || require_approval_for_installation(&config, &root, &plugin, &executable);
         let error = |result: Result<(), CliError>| match result.unwrap_err() {
             CliError::Failure(message) => message,
             other => panic!("unexpected error: {other:?}"),
         };
         let missing = format!("unsandboxed execution requires approval for {release_text}");
         assert_eq!(error(check()), missing);
-        let config = home_path.join(".noko/config.toml");
         let receipt = ApprovalReceipt {
             release_id: release,
             installed_dir_digest: digest,

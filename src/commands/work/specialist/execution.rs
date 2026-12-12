@@ -1,9 +1,7 @@
 use crate::composition::Composition;
-use std::{
-    future::Future,
-    path::{Path, PathBuf},
-    pin::Pin,
-};
+#[cfg(test)]
+use std::path::PathBuf;
+use std::{future::Future, path::Path, pin::Pin};
 
 use noko_session::SessionId;
 use noko_specialist::{
@@ -42,7 +40,6 @@ pub(crate) trait SpecialistRunner: Sync {
 }
 pub(super) struct EnvironmentRunner<'a> {
     pub ctx: &'a Composition,
-    pub root: PathBuf,
     #[cfg(test)]
     pub scenario: Option<PathBuf>,
 }
@@ -87,21 +84,30 @@ impl SpecialistRunner for EnvironmentRunner<'_> {
                 .unwrap_or_else(|| serde_json::json!({}));
             let variables = noko_graphql::registry::WorkflowJsonObject::new(variables)
                 .ok_or("variables must be an object")?;
-            let store = crate::composition::session_store::LocalSessionStore::open(
-                Some(&self.root),
-                self.ctx,
+            let runtime_cfg = self.ctx.runtime_config().map_err(|e| e.to_string())?;
+            let store =
+                crate::composition::session_store::LocalSessionStore::open_configured(self.ctx)
+                    .map_err(|e| e.to_string())?;
+            let cwd_ctx = Composition {
+                cwd: cwd.to_path_buf(),
+                ..self.ctx.clone()
+            };
+            let snapshot = crate::composition::execution::resolve::resolve_db_workflow(
+                &cwd_ctx, &store, workflow, None, false,
             )
             .map_err(|e| e.to_string())?;
             let config = crate::composition::execution::build::LocalExecutionConfig {
                 sandbox_policy: None,
                 working_dir: cwd.to_path_buf(),
                 store,
-                artifact_root: self.ctx.app_root.join("artifacts"),
+                artifact_root: runtime_cfg.paths.artifact_root.clone(),
                 #[cfg(not(test))]
                 scenario: None,
                 #[cfg(test)]
                 scenario: self.scenario.clone(),
-                workflow_ref: crate::composition::execution::resolve::classify(workflow, None, cwd),
+                workflow_ref: crate::composition::execution::resolve::WorkflowRef::Registered(
+                    snapshot.record.id,
+                ),
                 scope: noko_registry::catalog::WorkflowScope::Auto,
             };
             let (execution, workflow_name, _) =
@@ -261,13 +267,10 @@ mod tests {
     async fn production_runner_executes_reserved_child_with_mock_backend() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let workflow = root.join("fixture");
+        let workflow = root.join(".noko/workflows/fixture");
         std::fs::create_dir_all(&workflow).unwrap();
-        std::fs::write(
-            workflow.join("workflow.json"),
-            r#"{"id":"fixture","nodes":[{"id":"start","kind":"agent"}]}"#,
-        )
-        .unwrap();
+        let def_json = r#"{"id":"fixture","nodes":[{"id":"start","kind":"agent"}],"steps":[{"id":"s1","nodeId":"start"}]}"#;
+        std::fs::write(workflow.join("workflow.json"), def_json).unwrap();
         let scenario = root.join("scenario.json");
         std::fs::write(
             &scenario,
@@ -282,9 +285,22 @@ mod tests {
             root.join("app"),
             root.join("noko"),
         );
+        {
+            let store = crate::composition::session_store::LocalSessionStore::open_configured(&ctx)
+                .unwrap();
+            let catalog = noko_workflow::validate::PluginCatalog::default();
+            let validation_ctx = noko_workflow::validate::ValidationContext {
+                catalog: &catalog,
+                actions: &[],
+            };
+            let admitted =
+                noko_store_sqlite::workflows::admit_workflow(def_json, "{}", &[], &validation_ctx)
+                    .unwrap();
+            noko_store_sqlite::workflows::register_user_workflow(&store.store, &admitted, true)
+                .unwrap();
+        }
         let runner = EnvironmentRunner {
             ctx: &ctx,
-            root: root.join("state"),
             scenario: Some(scenario),
         };
         let session = SessionId::new("specialist-test-child").unwrap();
@@ -298,8 +314,7 @@ mod tests {
             .await
             .unwrap();
         let store =
-            crate::composition::session_store::LocalSessionStore::open(Some(&runner.root), &ctx)
-                .unwrap();
+            crate::composition::session_store::LocalSessionStore::open_configured(&ctx).unwrap();
         let (_, snapshot) = store
             .store
             .try_load_owned_snapshot(

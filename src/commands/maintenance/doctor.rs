@@ -1,6 +1,9 @@
 //! Read-only environment diagnostics.
 use super::{Command, Composition};
+use crate::composition::{config::ConfigAdmission, execution::resolve::lockfile_root_for};
 use noko_sandbox::ContainerRegistryStore;
+use noko_store_sqlite::workflows::PackageScope;
+use std::path::Path;
 
 pub(super) fn run(command: &Command, ctx: &Composition) -> Result<(), String> {
     if !command.positional.is_empty() {
@@ -71,8 +74,12 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<(), String> {
         .into_iter()
         .map(|(path, bytes)| serde_json::json!({"path": path, "bytes": bytes}))
         .collect();
+    let config_status = config_report(ctx);
+    let package_sync = package_sync_report(ctx, &working_dir, scope);
     let report = serde_json::json!({
         "home": ctx.home, "app_root": ctx.app_root, "working_dir": working_dir,
+        "config": config_status,
+        "package_sync": package_sync,
         "legacy_riela_present": legacy, "legacy_riela_symlink": legacy_symlink, "tools": tools,
         "storage": { "scope": scope, "bytes": storage_bytes, "stores": stores },
         "bubblewrap_version": bubblewrap_version(ctx),
@@ -166,4 +173,176 @@ fn directory_size_bounded(path: &std::path::Path, depth: usize, remaining: &mut 
         .flatten()
         .map(|entry| directory_size_bounded(&entry.path(), depth + 1, remaining))
         .sum()
+}
+
+const UNSYNCED_PACKAGE_HINT: &str = "package store not synced to database; run 'noko package sync'";
+
+fn config_report(ctx: &Composition) -> serde_json::Value {
+    let path = ctx.config_location().path.display().to_string();
+    match ctx.config_admission() {
+        ConfigAdmission::AbsentDefaults(_) => serde_json::json!({
+            "path": path,
+            "valid": true,
+            "state": "absent_defaults",
+        }),
+        ConfigAdmission::Valid(_) => serde_json::json!({
+            "path": path,
+            "valid": true,
+            "state": "valid",
+        }),
+        ConfigAdmission::Invalid(err) => serde_json::json!({
+            "path": path,
+            "valid": false,
+            "state": "invalid",
+            "error": err.message,
+        }),
+    }
+}
+
+fn read_synced_lock_digest(
+    db_path: &Path,
+    scope: PackageScope,
+    store_root: &str,
+) -> Option<String> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let db = noko_store_sqlite::schema::open_db_file_strict_read_only(db_path).ok()?;
+    let scope_str = match scope {
+        PackageScope::User => "user",
+        PackageScope::Project => "project",
+    };
+    let conn = db.connection();
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='package_sync_state')",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    if !has_table {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT lock_digest FROM package_sync_state WHERE store_scope = ?1 AND store_root = ?2",
+        )
+        .ok()?;
+    let mut rows = stmt.query([scope_str, store_root]).ok()?;
+    match rows.next().ok()? {
+        Some(row) => row.get::<_, String>(0).ok(),
+        None => None,
+    }
+}
+
+fn package_sync_report(ctx: &Composition, working_dir: &Path, scope: &str) -> serde_json::Value {
+    let db_path = ctx
+        .runtime_config()
+        .ok()
+        .map(|cfg| cfg.paths.database.clone());
+    let mut stores = Vec::new();
+    let candidates = [
+        ("user", PackageScope::User, ctx.home.join(".noko")),
+        ("project", PackageScope::Project, working_dir.join(".noko")),
+    ];
+    for (name, pkg_scope, store_root) in candidates {
+        if scope != "all" && scope != name {
+            continue;
+        }
+        let packages_dir = store_root.join("packages");
+        if !packages_dir.is_dir() {
+            continue;
+        }
+        let canonical_root = std::fs::canonicalize(&store_root).unwrap_or(store_root);
+        let reader = noko_pkg::installed::InstalledReader::new(
+            canonical_root.join("packages"),
+            lockfile_root_for(pkg_scope, &canonical_root),
+        );
+        let observed = reader
+            .with_shared_guard_and_lock_digest(|_guard, digest| Ok(digest.map(str::to_owned)));
+        match observed {
+            Ok(Some(lock_digest)) => {
+                let root_str = canonical_root.to_string_lossy();
+                let synced_digest = db_path
+                    .as_deref()
+                    .and_then(|db| read_synced_lock_digest(db, pkg_scope, &root_str));
+                let synced = synced_digest.as_deref() == Some(lock_digest.as_str());
+                let mut entry = serde_json::json!({
+                    "scope": name,
+                    "store_root": canonical_root,
+                    "synced": synced,
+                });
+                if !synced {
+                    entry["hint"] = UNSYNCED_PACKAGE_HINT.into();
+                }
+                stores.push(entry);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                stores.push(serde_json::json!({
+                    "scope": name,
+                    "store_root": canonical_root,
+                    "synced": false,
+                    "hint": UNSYNCED_PACKAGE_HINT,
+                    "error": err.to_string(),
+                }));
+            }
+        }
+    }
+    serde_json::Value::Array(stores)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noko_fsafe::{PrivateDirOptions, ensure_private_dir, write_private};
+
+    #[test]
+    fn doctor_reports_valid_config_and_unsynced_package_store_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let xdg = root.join("xdg");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let db_path = root.join("db/noko.sqlite");
+        let config_path = xdg.join("noko/config.toml");
+        ensure_private_dir(config_path.parent().unwrap(), &PrivateDirOptions::default()).unwrap();
+        let toml = format!(
+            "[paths]\ndatabase = {}\n",
+            toml::Value::String(db_path.display().to_string())
+        );
+        write_private(&config_path, toml.as_bytes()).unwrap();
+
+        // Create a trusted user package store with a lockfile so it is unsynced against the empty DB.
+        let store_root = root.join(".noko");
+        let packages_dir = store_root.join("packages");
+        ensure_private_dir(&packages_dir, &PrivateDirOptions::default()).unwrap();
+        write_private(
+            &store_root.join("packages.lock.json"),
+            br#"{"version":1,"packages":{}}"#,
+        )
+        .unwrap();
+
+        let mut env = noko_sandbox::EnvMap::new();
+        env.insert("XDG_CONFIG_HOME".into(), xdg.display().to_string());
+        let ctx = Composition::from_parts(
+            Default::default(),
+            env,
+            root.clone(),
+            work.clone(),
+            root.join("app"),
+            root.join("noko"),
+        );
+
+        let cfg = config_report(&ctx);
+        assert_eq!(cfg["valid"], serde_json::Value::Bool(true));
+        assert_eq!(cfg["state"], "valid");
+
+        let sync = package_sync_report(&ctx, &work, "all");
+        let arr = sync.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["scope"], "user");
+        assert_eq!(arr[0]["synced"], serde_json::Value::Bool(false));
+        assert_eq!(arr[0]["hint"], UNSYNCED_PACKAGE_HINT);
+    }
 }

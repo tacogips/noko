@@ -48,18 +48,13 @@ pub(crate) fn parse(_top: TopLevel, argv: &[String]) -> Parsed {
         };
         if !matches!(
             name.as_str(),
-            "workflow-definition-dir"
-                | "event-root"
-                | "scope"
+            "scope"
                 | "output"
                 | "event-file"
                 | "file"
-                | "artifact-root"
-                | "session-store"
                 | "mock-scenario"
                 | "status"
                 | "limit"
-                | "runtime-environment-file"
                 | "runtime-environment-channel"
         ) {
             return Err(UsageError(format!("unknown option --{name}")));
@@ -123,7 +118,7 @@ pub(crate) fn parse(_top: TopLevel, argv: &[String]) -> Parsed {
     }))
 }
 pub(crate) fn help(_top: TopLevel) -> &'static str {
-    "Usage: noko events {validate|emit|list|replay|serve|replies|schedules} [options]\n  --workflow-definition-dir --event-root --scope --output --event-file --file --artifact-root --session-store --mock-scenario --dry-run --status --limit --read-only --runtime-environment-file --runtime-environment-channel\n  serve --limit counts processed events, including suppressed events."
+    "Usage: noko events {validate|emit|list|replay|serve|replies|schedules} [options]\n  --scope --output --event-file --file --mock-scenario --dry-run --status --limit --read-only --runtime-environment-channel\n  serve --limit counts processed events, including suppressed events."
 }
 impl Command {
     fn option(&self, key: &str) -> Option<&str> {
@@ -171,5 +166,27 @@ impl Invocation for Command {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_removed_d39_path_flags() {
+        for flag in [
+            "--session-store",
+            "--artifact-root",
+            "--workflow-definition-dir",
+            "--event-root",
+            "--runtime-environment-file",
+        ] {
+            let err = parse(
+                TopLevel::Events,
+                &["list".into(), flag.into(), "/tmp".into()],
+            );
+            assert!(err.is_err(), "expected {flag} to be rejected");
+        }
     }
 }

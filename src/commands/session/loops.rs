@@ -5,42 +5,21 @@ use crate::{
 };
 use noko_loop::GateDecision;
 use noko_session::{FailureKind, SessionId, SessionStore};
-use std::path::Path;
+use noko_store_sqlite::workflows::PackageScope;
 
 mod promote_capture;
 
 pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, String> {
+    let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
     if command.action == "promote" {
-        use crate::composition::execution::resolve;
-        use noko_registry::catalog::{WorkflowQuery, WorkflowScope};
         let reference = command.positional.first().ok_or("missing workflow")?;
         let scope = match command.value("scope") {
-            None => WorkflowScope::Auto,
-            Some("project") => WorkflowScope::Project,
-            Some("user") => WorkflowScope::User,
+            None => None,
+            Some("project") => Some(PackageScope::Project),
+            Some("user") => Some(PackageScope::User),
             Some(_) => return Err("invalid scope".into()),
         };
-        let reference = resolve::classify(
-            reference,
-            command.value("workflow-definition-dir").map(Path::new),
-            &ctx.cwd,
-        );
-        let selected = resolve::resolve(reference, &ctx.cwd, &ctx.app_root, scope)
-            .map_err(|e| e.to_string())?;
-        let (_, bundle) = selected
-            .catalog
-            .load_resolved(&WorkflowQuery {
-                scope: WorkflowScope::Auto,
-                name: selected.name,
-                origin_id: Some(selected.origin),
-                include_deactivated: false,
-            })
-            .map_err(|e| e.to_string())?;
-        let document = promote_capture::document(&selected.catalog, &selected.id, &bundle)?;
-        let raw = document
-            .authored_files
-            .get("workflow.json")
-            .ok_or("workflow source unavailable")?;
+        let raw = promote_capture::definition_json(&store, ctx, reference, scope)?;
         let metadata = noko_pkg::loop_readiness::decode_workflow_loop(raw.as_bytes())
             .map_err(|e| e.to_string())?
             .ok_or("workflow defines no loop")?;
@@ -56,8 +35,6 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
             ExitStatus::Failure
         });
     }
-    let store = LocalSessionStore::open(command.value("session-store").map(Path::new), ctx)
-        .map_err(|e| e.to_string())?;
     match command.action.as_str() {
         "status" | "evidence" | "gates" => {
             let id = SessionId::new(

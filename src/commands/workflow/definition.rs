@@ -1,46 +1,58 @@
-//! Durable definition history backed by the session store.
-//! Typed actor-kind and evidence audit fields are deferred to hardening; they
-//! are currently encoded as JSON in the actor and reason fields respectively.
-//! Definition actions expose only their catalog-bound options.
-//! An all-workflows selection cannot be combined with a name or definition directory.
-#[path = "definition_parents.rs"]
-mod parents;
+//! Durable definition history backed by SQLite (`noko workflow definition`, D39 §4.4).
+#![forbid(unsafe_code)]
+
 #[path = "definition_preview.rs"]
 mod preview;
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    future::Future,
+    pin::Pin,
+};
+
+use noko_cliargs::{Scanner, Token};
+use noko_graphql::definition::sqlite::SqliteDefinitionStore;
+use noko_registry::definition::{
+    Document, DocumentError, Runtime,
+    service::{
+        DefinitionLifecycleStore, DefinitionService, DefinitionSnapshot, DefinitionState,
+        DiffTarget, ExportTarget, ImportMode, Revision, SourceBaseline,
+    },
+};
+use noko_store_sqlite::workflows::{
+    WorkflowListFilter, WorkflowSourceKind, admit_workflow, list_visible_workflows,
+    read_workflow_assets, update_user_workflow,
+};
+use noko_workflow::{
+    model::NodeId,
+    validate::{NodePayloads, ValidationContext, validate_authored_bytes},
+};
+use preview::PreviewOrStore;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
 use crate::{
     cli::exit::ExitStatus,
     commands::{Invocation, Parsed, UsageError},
     composition::{
-        Composition, execution::resolve, parents::with_installed_parents,
+        Composition,
+        execution::resolve::{AdmittedDbSnapshot, caller_visibility_for},
         session_store::LocalSessionStore,
     },
 };
-use noko_cliargs::{Scanner, Token};
-use noko_graphql::definition::sqlite::SqliteDefinitionStore;
-use noko_registry::{
-    catalog::{WorkflowQuery, WorkflowScope},
-    definition::{
-        Document, DocumentError,
-        service::{
-            DefinitionLifecycleStore, DefinitionService, DiffTarget, ExportTarget, ImportMode,
-        },
-    },
+
+use super::db_helpers::{
+    check_removed_flag, format_catalog_error, format_issues, load_visible_db_snapshot,
+    require_user_owned, trusted_plugin_catalog, with_orphan_claim_retry,
 };
-use parents::{CatalogShared, ParentRule};
-use preview::PreviewOrStore;
-use std::{
-    collections::{HashMap, HashSet},
-    future::Future,
-    path::PathBuf,
-    pin::Pin,
-};
-use tokio_util::sync::CancellationToken;
+
 struct Definition {
     action: String,
     name: String,
     values: HashMap<String, String>,
     flags: HashSet<String>,
 }
+
 pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
     if !matches!(
         action,
@@ -72,15 +84,18 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
     let mut name = None;
     let mut values = HashMap::new();
     let mut flags = HashSet::new();
+
     while let Some(token) = scanner.next_token() {
-        if let Token::LongFlag(ref flag) = token
-            && !options
+        if let Token::LongFlag(ref flag) = token {
+            check_removed_flag(flag)?;
+            if !options
                 .iter()
                 .any(|option| option.strip_prefix("--") == Some(flag.as_str()))
-        {
-            return Err(UsageError(format!(
-                "--{flag} is not applicable to definition {action}"
-            )));
+            {
+                return Err(UsageError(format!(
+                    "--{flag} is not applicable to definition {action}"
+                )));
+            }
         }
         match token {
             Token::Positional(v) if name.is_none() => name = Some(v),
@@ -111,13 +126,11 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
                         | "output"
                         | "patch"
                         | "reason"
-                        | "session-store"
                         | "text"
                         | "text-file"
                         | "to"
                         | "to-source"
                         | "version"
-                        | "workflow-definition-dir"
                 ) =>
             {
                 let value = scanner
@@ -131,6 +144,7 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
             _ => return Err(UsageError("invalid definition arguments".into())),
         }
     }
+
     for key in values.keys() {
         let common = matches!(
             key.as_str(),
@@ -142,15 +156,9 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
                 | "history-retention"
                 | "output"
                 | "reason"
-                | "session-store"
-                | "workflow-definition-dir"
         );
-        let common = common
-            && (!matches!(action, "history" | "show" | "diff")
-                || matches!(
-                    key.as_str(),
-                    "output" | "session-store" | "workflow-definition-dir"
-                ));
+        let common =
+            common && (!matches!(action, "history" | "show" | "diff") || key.as_str() == "output");
         let applicable = match action {
             "show" => matches!(key.as_str(), "version" | "field"),
             "history" => key == "limit",
@@ -165,8 +173,7 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
         };
         if !common && !applicable {
             return Err(UsageError(format!(
-                "--{key} is not applicable to definition {}",
-                action
+                "--{key} is not applicable to definition {action}"
             )));
         }
     }
@@ -179,8 +186,7 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
             || flag == "all-workflows" && matches!(action, "prune" | "purge-history");
         if !applicable {
             return Err(UsageError(format!(
-                "--{flag} is not applicable to definition {}",
-                action
+                "--{flag} is not applicable to definition {action}"
             )));
         }
     }
@@ -191,14 +197,12 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
     {
         return Err(UsageError("unsupported prompt field".into()));
     }
-    if flags.contains("all-workflows")
-        && (name.is_some() || values.contains_key("workflow-definition-dir"))
-    {
+    if flags.contains("all-workflows") && name.is_some() {
         return Err(UsageError(
-            "--all-workflows cannot be combined with a workflow or --workflow-definition-dir"
-                .into(),
+            "--all-workflows cannot be combined with a workflow name".into(),
         ));
     }
+
     Ok(Box::new(Definition {
         action: action.into(),
         name: if flags.contains("all-workflows") {
@@ -210,6 +214,72 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
         flags,
     }))
 }
+
+fn document_from_snapshot(snapshot: &AdmittedDbSnapshot) -> Result<Document, String> {
+    let workflow = validate_authored_bytes(snapshot.record.definition_json.as_bytes())
+        .map_err(|issues| format_issues(&issues))?;
+    let payloads_val: Value =
+        serde_json::from_str(&snapshot.record.payloads_json).map_err(|e| e.to_string())?;
+    let mut node_payloads = NodePayloads::new();
+    if let Some(obj) = payloads_val.as_object() {
+        for (k, v) in obj {
+            let id = NodeId::new(k).map_err(|e| e.to_string())?;
+            node_payloads.insert(id, v.clone());
+        }
+    }
+    let mut authored_files = BTreeMap::new();
+    authored_files.insert(
+        "workflow.json".into(),
+        snapshot.record.definition_json.clone(),
+    );
+    Ok(Document {
+        format_version: 1,
+        runtime: Runtime {
+            workflow,
+            node_payloads,
+            package_manifest: None,
+        },
+        authored_files,
+    })
+}
+
+fn publish_document_to_catalog(
+    store: &LocalSessionStore,
+    snapshot: &AdmittedDbSnapshot,
+    document: &Document,
+) -> Result<(), String> {
+    require_user_owned(&snapshot.record).map_err(|e| format_catalog_error(&e))?;
+    let raw_def = serde_json::to_string(&document.runtime.workflow).map_err(|e| e.to_string())?;
+    let raw_payloads =
+        serde_json::to_string(&document.runtime.node_payloads).map_err(|e| e.to_string())?;
+    let catalog = trusted_plugin_catalog();
+    let vctx = ValidationContext {
+        catalog: &catalog,
+        actions: &[],
+    };
+    let admitted = admit_workflow(&raw_def, &raw_payloads, &snapshot.assets, &vctx)
+        .map_err(|e| format_catalog_error(&e))?;
+    with_orphan_claim_retry(&store.store, || {
+        update_user_workflow(&store.store, &admitted, None)
+    })
+    .map(|_| ())
+    .map_err(|e| format_catalog_error(&e))
+}
+
+fn is_mutating_action(action: &str) -> bool {
+    matches!(
+        action,
+        "update"
+            | "update-prompt"
+            | "import"
+            | "restore"
+            | "undo"
+            | "redo"
+            | "prune"
+            | "purge-history"
+    )
+}
+
 impl Invocation for Definition {
     fn execute<'a>(
         self: Box<Self>,
@@ -217,102 +287,51 @@ impl Invocation for Definition {
         _: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
-            let result = (|| -> Result<serde_json::Value, String> {
-                let dir = self
-                    .values
-                    .get("workflow-definition-dir")
-                    .map(PathBuf::from);
+            let result = (|| -> Result<Value, String> {
+                let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
                 let all = self.flags.contains("all-workflows");
-                let selections = if all {
-                    let home = ctx.app_root.join("workflows");
-                    let registry = noko_registry::mutable::MutableRegistry::new(
-                        home.join("temporary-workflows"),
-                        ctx.app_root.join("tmp"),
-                    );
-                    let catalog = std::sync::Arc::new(with_installed_parents(
-                        noko_registry::catalog::Catalog::new(ctx.cwd.clone(), home, registry),
-                        &ctx.app_root,
-                        &ctx.cwd,
-                    ));
-                    catalog
-                        .list()
-                        .map_err(|e| e.to_string())?
-                        .into_iter()
-                        .filter(|entry| entry.candidate.active)
-                        .map(|entry| {
-                            let query = WorkflowQuery {
-                                name: entry.candidate.workflow_name.clone(),
-                                scope: WorkflowScope::Auto,
-                                origin_id: Some(entry.candidate.origin_id.clone()),
-                                include_deactivated: false,
-                            };
-                            let (_, bundle) =
-                                catalog.load_resolved(&query).map_err(|e| e.to_string())?;
-                            Ok(resolve::ResolvedCatalog {
-                                catalog: catalog.clone(),
-                                name: query.name,
-                                origin: entry.candidate.origin_id,
-                                id: bundle.workflow.id.clone(),
-                            })
-                        })
-                        .collect::<Result<Vec<_>, String>>()?
-                } else {
-                    vec![
-                        resolve::resolve(
-                            resolve::classify(&self.name, dir.as_deref(), &ctx.cwd),
-                            &ctx.cwd,
-                            &ctx.app_root,
-                            WorkflowScope::Auto,
-                        )
-                        .map_err(|e| e.to_string())?,
-                    ]
-                };
-                let mut results = Vec::new();
-                for selected in selections {
-                    let workflow_name = selected.name.clone();
-                    let run = || -> Result<serde_json::Value, String> {
-                        let query = WorkflowQuery {
-                            name: selected.name,
-                            scope: WorkflowScope::Auto,
-                            origin_id: Some(selected.origin.clone()),
-                            include_deactivated: false,
-                        };
-                        let (entry, bundle) = selected
-                            .catalog
-                            .load_resolved(&query)
+                let snapshots: Vec<AdmittedDbSnapshot> = if all {
+                    let filter = WorkflowListFilter {
+                        visibility: caller_visibility_for(&ctx.cwd, None),
+                        source_kind: Some(WorkflowSourceKind::User),
+                        package_name: None,
+                        active: Some(true),
+                        query: None,
+                    };
+                    let rows =
+                        list_visible_workflows(&store.store, &filter).map_err(|e| e.to_string())?;
+                    let mut out = Vec::with_capacity(rows.len());
+                    for rec in rows {
+                        let assets = read_workflow_assets(&store.store, &rec.id, rec.revision)
                             .map_err(|e| e.to_string())?;
-                        let lookup = ParentRule::new(&entry, &bundle);
-                        let source = if let Some(pin) = &bundle.source_pin {
-                            selected
-                                .catalog
-                                .open_pinned_definition(pin)
-                                .map_err(|e| e.to_string())?
-                        } else {
-                            let path = &bundle.configured_workflow_directory;
-                            let source =
-                                noko_registry::bundle::resolved::BundleSource::direct(path)
-                                    .map_err(|e| e.to_string())?
-                                    .with_definition_capture();
-                            // Retained until the document has been built.
-                            let mut parents = lookup.parents(&selected.catalog);
-                            let loaded = noko_registry::bundle::resolved::load_bundle(
-                                source,
-                                Some(&selected.id),
-                                None,
-                                16 * 1024 * 1024,
-                                &CatalogShared(&selected.catalog),
-                                |id| parents.open(id),
-                            )
-                            .map_err(|e| e.to_string())?;
-                            Document::from_bundle(&loaded).map_err(|e| e.to_string())?
-                        };
-                        let store_path = self.values.get("session-store").map(PathBuf::from);
-                        let store = LocalSessionStore::open(store_path.as_deref(), ctx)
-                            .map_err(|e| e.to_string())?;
-                        let actor_value = self.values.get("actor").map_or("cli", String::as_str);
-                        let actor_encoded = self.values.get("actor-kind").map(|kind| {
-                            serde_json::json!({"actor": actor_value, "kind": kind}).to_string()
+                        out.push(AdmittedDbSnapshot {
+                            record: rec,
+                            assets,
+                            from_ephemeral: false,
                         });
+                    }
+                    out
+                } else {
+                    vec![load_visible_db_snapshot(
+                        ctx, &store, &self.name, None, true,
+                    )?]
+                };
+
+                let mut results = Vec::new();
+                for snapshot in snapshots {
+                    let workflow_name = snapshot.record.id.clone();
+                    let run = || -> Result<Value, String> {
+                        let dry_run = self.flags.contains("dry-run");
+                        if is_mutating_action(&self.action) {
+                            require_user_owned(&snapshot.record)
+                                .map_err(|e| format_catalog_error(&e))?;
+                        }
+                        let source = document_from_snapshot(&snapshot)?;
+                        let actor_value = self.values.get("actor").map_or("cli", String::as_str);
+                        let actor_encoded = self
+                            .values
+                            .get("actor-kind")
+                            .map(|kind| json!({"actor": actor_value, "kind": kind}).to_string());
                         let actor = actor_encoded.as_deref().unwrap_or(actor_value);
                         let requested_revision = self
                             .values
@@ -324,22 +343,19 @@ impl Invocation for Definition {
                             .get("history-retention")
                             .map(|s| s.parse::<usize>().map_err(|e| e.to_string()))
                             .transpose()?;
+
                         let adapter = |revision| SqliteDefinitionStore {
                             store: store.store.clone(),
-                            name: selected.origin.clone(),
+                            name: snapshot.record.id.clone(),
                             actor: actor.into(),
                             expected_revision: revision,
                             history_retention: retention,
                             result_revision: None,
                         };
-                        let state = if self.flags.contains("dry-run") {
+                        let state = if dry_run {
                             match adapter(None).load_state().map_err(|e| format!("{e:?}"))? {
                                 Some(state) => state,
                                 None => {
-                                    use noko_registry::definition::service::{
-                                        DefinitionSnapshot, DefinitionState, Revision,
-                                        SourceBaseline,
-                                    };
                                     let revision = Revision {
                                         id: "preview-source".into(),
                                         document: serde_json::to_value(&source)
@@ -367,15 +383,6 @@ impl Invocation for Definition {
                         };
                         let generation =
                             i64::try_from(state.generation).map_err(|e| e.to_string())?;
-                        let overlay_path = bundle
-                            .configured_workflow_directory
-                            .canonicalize()
-                            .map_err(|e| e.to_string())?;
-                        let catalog = selected.catalog.clone();
-                        let workflow_id = selected.id.clone();
-                        let dry_run = self.flags.contains("dry-run");
-                        // Parent snapshots read by the resolver live as long as the service.
-                        let pinned = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                         if dry_run
                             && requested_revision.is_some_and(|requested| requested != generation)
                         {
@@ -384,32 +391,7 @@ impl Invocation for Definition {
                         let service = DefinitionService::new(PreviewOrStore::new(
                             adapter(Some(requested_revision.unwrap_or(generation))),
                             dry_run.then(|| state.clone()),
-                        ))
-                        .with_authored_resolver(move |overlay| {
-                            use noko_registry::bundle::resolved::{BundleSource, load_bundle};
-                            let source = BundleSource::overlay(overlay_path.clone(), overlay)
-                                .map_err(|_| {
-                                    noko_registry::definition::service::EditError::InvalidInput
-                                })?
-                                .with_definition_capture();
-                            let mut parents = lookup.parents(&catalog);
-                            let rebuilt = load_bundle(
-                                source,
-                                Some(&workflow_id),
-                                None,
-                                16 * 1024 * 1024,
-                                &CatalogShared(&catalog),
-                                |id| parents.open(id),
-                            )
-                            .map_err(|_| {
-                                noko_registry::definition::service::EditError::InvalidInput
-                            });
-                            pinned
-                                .lock()
-                                .map_err(|_| noko_registry::definition::service::EditError::Store)?
-                                .append(&mut parents.pinned);
-                            rebuilt
-                        });
+                        ));
                         let current = &state.snapshot.current.id;
                         let expected = self.values.get("expected-version").unwrap_or(current);
                         let reason_value = self
@@ -417,11 +399,11 @@ impl Invocation for Definition {
                             .get("reason")
                             .map_or("CLI definition operation", String::as_str);
                         let reason_encoded = self.values.get("evidence").map(|evidence| {
-                            serde_json::json!({"reason": reason_value, "evidence": evidence})
-                                .to_string()
+                            json!({"reason": reason_value, "evidence": evidence}).to_string()
                         });
                         let reason = reason_encoded.as_deref().unwrap_or(reason_value);
                         let version = self.values.get("version").map(String::as_str);
+
                         match self.action.as_str() {
                             "history" => {
                                 let limit = self
@@ -439,7 +421,7 @@ impl Invocation for Definition {
                                     .take(limit)
                                     .map(|v| &v.id)
                                     .collect();
-                                Ok(serde_json::json!({"current": current, "versions": versions}))
+                                Ok(json!({"current": current, "versions": versions}))
                             }
                             "show" => {
                                 let document =
@@ -479,7 +461,7 @@ impl Invocation for Definition {
                                         .map_or(DiffTarget::Current, |v| DiffTarget::Version(v))
                                 };
                                 let diff = service.diff(from, to).map_err(|e| format!("{e:?}"))?;
-                                Ok(serde_json::json!(
+                                Ok(json!(
                                     diff.iter().map(|d| format!("{d:?}")).collect::<Vec<_>>()
                                 ))
                             }
@@ -498,13 +480,26 @@ impl Invocation for Definition {
                                         .clone()
                                 };
                                 let operations = parse_patch(&text)?;
+                                let preview_svc = DefinitionService::new(PreviewOrStore::new(
+                                    adapter(None),
+                                    Some(state.clone()),
+                                ));
+                                let preview_res = preview_svc
+                                    .update(expected, reason, &operations)
+                                    .map_err(|e| format!("{e:?}"))?;
+                                let candidate_doc: Document =
+                                    serde_json::from_value(preview_res.current.document.clone())
+                                        .map_err(|e| e.to_string())?;
+                                if dry_run {
+                                    return Ok(json!({"version": preview_res.current.id}));
+                                }
+                                publish_document_to_catalog(&store, &snapshot, &candidate_doc)?;
                                 let result = service
                                     .update(expected, reason, &operations)
                                     .map_err(|e| format!("{e:?}"))?;
-                                Ok(serde_json::json!({"version":result.current.id}))
+                                Ok(json!({"version": result.current.id}))
                             }
                             "update-prompt" => {
-                                // Report why, before the service reduces it to invalid input.
                                 if service
                                     .show(None)
                                     .map_err(|e| format!("{e:?}"))?
@@ -521,13 +516,30 @@ impl Invocation for Definition {
                                         .ok_or("text or text-file is required")?
                                         .clone()
                                 };
+                                let preview_svc = DefinitionService::new(PreviewOrStore::new(
+                                    adapter(None),
+                                    Some(state.clone()),
+                                ));
+                                let preview_res = if let Some(node) = self.values.get("node") {
+                                    preview_svc.update_node_prompt(expected, reason, node, &text)
+                                } else {
+                                    preview_svc.update_prompt(expected, reason, &text)
+                                }
+                                .map_err(|e| format!("{e:?}"))?;
+                                let candidate_doc: Document =
+                                    serde_json::from_value(preview_res.current.document.clone())
+                                        .map_err(|e| e.to_string())?;
+                                if dry_run {
+                                    return Ok(json!({"version": preview_res.current.id}));
+                                }
+                                publish_document_to_catalog(&store, &snapshot, &candidate_doc)?;
                                 let result = if let Some(node) = self.values.get("node") {
                                     service.update_node_prompt(expected, reason, node, &text)
                                 } else {
                                     service.update_prompt(expected, reason, &text)
                                 }
                                 .map_err(|e| format!("{e:?}"))?;
-                                Ok(serde_json::json!({"version":result.current.id}))
+                                Ok(json!({"version": result.current.id}))
                             }
                             "export" => {
                                 let destination = self
@@ -601,9 +613,10 @@ impl Invocation for Definition {
                                         )
                                         .map_err(|e| e.to_string())?
                                 };
-                                Ok(
-                                    serde_json::json!({"destination":path,"files":files.iter().map(|f| &f.path).collect::<Vec<_>>()}),
-                                )
+                                Ok(json!({
+                                    "destination": path,
+                                    "files": files.iter().map(|f| &f.path).collect::<Vec<_>>()
+                                }))
                             }
                             "import" => {
                                 let mode = if self.flags.contains("force") {
@@ -623,18 +636,40 @@ impl Invocation for Definition {
                                         Document::decode(&bytes).map_err(|e| e.to_string())
                                     })
                                     .transpose()?;
+                                let target_doc = imported.as_ref().unwrap_or(&source);
+                                if !dry_run {
+                                    publish_document_to_catalog(&store, &snapshot, target_doc)?;
+                                }
                                 let r = service
-                                    .import_definition(
-                                        imported.as_ref().unwrap_or(&source),
-                                        mode,
-                                        actor,
-                                    )
+                                    .import_definition(target_doc, mode, actor)
                                     .map_err(|e| format!("{e:?}"))?;
-                                Ok(
-                                    serde_json::json!({"outcome": format!("{:?}", r.outcome), "version": r.state.snapshot.current.id}),
-                                )
+                                Ok(json!({
+                                    "outcome": format!("{:?}", r.outcome),
+                                    "version": r.state.snapshot.current.id
+                                }))
                             }
                             "restore" | "undo" | "redo" => {
+                                let preview_svc = DefinitionService::new(PreviewOrStore::new(
+                                    adapter(None),
+                                    Some(state.clone()),
+                                ));
+                                let preview_res = match self.action.as_str() {
+                                    "restore" => preview_svc.restore(
+                                        expected,
+                                        reason,
+                                        version.ok_or("version is required")?,
+                                    ),
+                                    "undo" => preview_svc.undo(expected, reason),
+                                    _ => preview_svc.redo(expected, reason),
+                                }
+                                .map_err(|e| format!("{e:?}"))?;
+                                let candidate_doc: Document =
+                                    serde_json::from_value(preview_res.current.document.clone())
+                                        .map_err(|e| e.to_string())?;
+                                if dry_run {
+                                    return Ok(json!({"version": preview_res.current.id}));
+                                }
+                                publish_document_to_catalog(&store, &snapshot, &candidate_doc)?;
                                 let r = match self.action.as_str() {
                                     "restore" => service.restore(
                                         expected,
@@ -645,10 +680,9 @@ impl Invocation for Definition {
                                     _ => service.redo(expected, reason),
                                 }
                                 .map_err(|e| format!("{e:?}"))?;
-                                Ok(serde_json::json!({"version":r.current.id}))
+                                Ok(json!({"version": r.current.id}))
                             }
                             "prune" | "purge-history" => {
-                                let dry = self.flags.contains("dry-run");
                                 let r = if self.action == "prune" {
                                     service.prune(
                                         self.values
@@ -657,13 +691,13 @@ impl Invocation for Definition {
                                             .map_err(|e| e.to_string())?,
                                         actor,
                                         reason,
-                                        dry,
+                                        dry_run,
                                     )
                                 } else {
-                                    service.purge_history(actor, reason, dry)
+                                    service.purge_history(actor, reason, dry_run)
                                 }
                                 .map_err(|e| format!("{e:?}"))?;
-                                Ok(serde_json::json!({"removed":r.removed,"dryRun":r.dry_run}))
+                                Ok(json!({"removed": r.removed, "dryRun": r.dry_run}))
                             }
                             _ => unreachable!(),
                         }
@@ -672,10 +706,11 @@ impl Invocation for Definition {
                     if !all {
                         return Ok(result);
                     }
-                    results.push(serde_json::json!({"workflow": workflow_name, "result": result}));
+                    results.push(json!({"workflow": workflow_name, "result": result}));
                 }
-                Ok(serde_json::json!({"workflows": results}))
+                Ok(json!({"workflows": results}))
             })();
+
             match result {
                 Ok(mut value) => {
                     if self.flags.contains("dry-run")
@@ -704,15 +739,15 @@ impl Invocation for Definition {
     }
 }
 
-fn print_table(value: &serde_json::Value) {
+fn print_table(value: &Value) {
     println!("FIELD\tVALUE");
     match value {
-        serde_json::Value::Object(object) => {
+        Value::Object(object) => {
             for (key, value) in object {
                 println!("{}\t{}", key, table_value(value));
             }
         }
-        serde_json::Value::Array(array) => {
+        Value::Array(array) => {
             for (index, value) in array.iter().enumerate() {
                 println!("{}\t{}", index, table_value(value));
             }
@@ -721,7 +756,7 @@ fn print_table(value: &serde_json::Value) {
     }
 }
 
-fn table_value(value: &serde_json::Value) -> String {
+fn table_value(value: &Value) -> String {
     value.to_string().replace('\t', "\\t").replace('\n', "\\n")
 }
 
@@ -730,7 +765,7 @@ fn parse_patch(text: &str) -> Result<Vec<noko_registry::definition::patch::Opera
     if text.len() > 1024 * 1024 {
         return Err("patch is too large".into());
     }
-    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let rows = value
         .as_array()
         .filter(|a| a.len() <= 1024)
@@ -766,4 +801,69 @@ fn parse_patch(text: &str) -> Result<Vec<noko_registry::definition::patch::Opera
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noko_store_sqlite::workflows::{PackageScope, WorkflowRecord};
+
+    #[test]
+    fn definition_rejects_removed_flags() {
+        for flag in [
+            "--session-store",
+            "--workflow-definition-dir",
+            "--mutable",
+            "--exclude-mutable",
+        ] {
+            let argv = vec!["demo".into(), flag.into(), "/tmp/x".into()];
+            assert!(parse("show", &argv).is_err(), "{flag} must be rejected");
+            assert!(parse("update", &argv).is_err(), "{flag} must be rejected");
+        }
+    }
+
+    #[test]
+    fn definition_publish_rejects_package_owned_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            root.clone(),
+            root.clone(),
+            root.join("app"),
+            root.join("noko"),
+        );
+        let store = LocalSessionStore::open_configured(&ctx).unwrap();
+        let snapshot = AdmittedDbSnapshot {
+            record: WorkflowRecord {
+                id: "pkg-wf".into(),
+                definition_json: json!({
+                    "id": "pkg-wf",
+                    "nodes": [{"id": "n1", "kind": "agent"}],
+                    "steps": [{"id": "s1", "nodeId": "n1"}]
+                })
+                .to_string(),
+                payloads_json: "{}".into(),
+                digest: "0".repeat(64),
+                source_kind: WorkflowSourceKind::Package,
+                source_scope: Some(PackageScope::User),
+                source_store_root: Some(root.join(".noko").to_string_lossy().into_owned()),
+                source_package: Some("demo-pkg".into()),
+                source_package_version: Some("1.0.0".into()),
+                active: true,
+                revision: 1,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            },
+            assets: vec![],
+            from_ephemeral: false,
+        };
+        let doc = document_from_snapshot(&snapshot).unwrap();
+        let err = publish_document_to_catalog(&store, &snapshot, &doc).unwrap_err();
+        assert!(
+            err.contains("ownership conflict"),
+            "expected ownership conflict, got: {err}"
+        );
+    }
 }

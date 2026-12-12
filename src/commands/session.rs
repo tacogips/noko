@@ -209,8 +209,10 @@ impl Invocation for Command {
                     } else if let Some(gate) = self.value("from-gate") {
                         use noko_session::SessionStore;
                         let store =
-                            crate::composition::session_store::LocalSessionStore::open(None, ctx)
-                                .map_err(|e| e.to_string())?;
+                            crate::composition::session_store::LocalSessionStore::open_configured(
+                                ctx,
+                            )
+                            .map_err(|e| e.to_string())?;
                         let session =
                             noko_session::SessionId::new(id.clone()).map_err(|e| e.to_string())?;
                         let snapshot = store.store.load(&session).map_err(|e| e.to_string())?;
@@ -275,5 +277,29 @@ impl Invocation for Command {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_and_loop_reject_removed_path_and_registry_flags() {
+        for (top, argv) in [
+            (TopLevel::Session, vec!["list", "--session-store", "/tmp/s"]),
+            (TopLevel::Session, vec!["monitor", "--event-root", "/tmp/e"]),
+            (
+                TopLevel::Session,
+                vec!["prune", "--artifact-root", "/tmp/a"],
+            ),
+            (TopLevel::Loop, vec!["start", "x", "--from-registry"]),
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+            assert!(
+                matches!(parse(top, &argv), Err(UsageError(_))),
+                "expected UsageError for {top:?} {argv:?}"
+            );
+        }
     }
 }

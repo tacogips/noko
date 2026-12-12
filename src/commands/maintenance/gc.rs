@@ -24,27 +24,11 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<(), String> {
     {
         return Err("output must be text or json".into());
     }
-    let session_store = command.value("session-store");
-    let selection = match (command.value("scope"), session_store) {
-        // Naming a store without a scope must never reach another store, so an
-        // empty value (such as an unset shell variable) is an error.
-        (None, Some("")) => return Err("--session-store must not be empty".into()),
-        (None, Some(store)) => Selection::Store(store),
-        // A narrower scope would silently prune another store than the named one.
-        (Some("user" | "project"), Some(_)) => {
-            return Err(
-                "--session-store cannot be combined with --scope user or --scope project: \
-                 remove --scope to process only that store, or use --scope all to process \
-                 the user and project stores as well"
-                    .into(),
-            );
-        }
-        (scope, store) => match scope.unwrap_or("all") {
-            "user" => Selection::User,
-            "project" => Selection::Project,
-            "all" => Selection::All(store),
-            _ => return Err("scope must be user, project, or all".into()),
-        },
+    let selection = match command.value("scope").unwrap_or("all") {
+        "user" => Selection::User,
+        "project" => Selection::Project,
+        "all" => Selection::All,
+        _ => return Err("scope must be user, project, or all".into()),
     };
     runtime::validate_options(command)?;
     let days: u64 = 30;
@@ -83,7 +67,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<(), String> {
         .map(|target| {
             let directory = match target.kind {
                 TargetKind::Project => &project,
-                TargetKind::User | TargetKind::Explicit => &ctx.home,
+                _ => &ctx.home,
             };
             Policy::load(command, ctx, directory).map(|policy| (target, policy))
         })
@@ -98,10 +82,10 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<(), String> {
     let unused = match applied {
         Some(_) => None,
         None => {
-            // As above, user and explicit selections ignore project settings.
+            // As above, user selections ignore project settings.
             let directory = match selection {
-                Selection::User | Selection::Store(_) => &ctx.home,
-                Selection::Project | Selection::All(_) => &project,
+                Selection::User => &ctx.home,
+                Selection::Project | Selection::All => &project,
             };
             Some(Policy::load_without_target(command, ctx, directory)?)
         }

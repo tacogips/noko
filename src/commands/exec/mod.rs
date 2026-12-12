@@ -25,16 +25,8 @@ pub(super) fn insert_option(
     value: String,
 ) -> Result<(), UsageError> {
     match name.as_str() {
-        "workflow-definition-dir"
-        | "variables"
-        | "message-json"
-        | "message-file"
-        | "session-store"
-        | "artifact-root"
-        | "mock-scenario"
-        | "resume-step-exec"
-        | "continue-session"
-        | "prompt-variant" => {}
+        "variables" | "message-json" | "message-file" | "mock-scenario" | "resume-step-exec"
+        | "continue-session" | "prompt-variant" => {}
         "supervisor-mode" => {
             return Err(UsageError(
                 "--supervisor-mode is unavailable until P7-16e-B".into(),
@@ -130,23 +122,25 @@ async fn run(
         ..Default::default()
     };
     let variables = WorkflowJsonObject::new(vars).ok_or("variables must be an object")?;
-    let definition_dir = options
-        .get("workflow-definition-dir")
-        .map(std::path::Path::new);
-    let reference = resolve::classify(workflow, definition_dir, &ctx.cwd);
-    let store =
-        LocalSessionStore::open(options.get("session-store").map(std::path::Path::new), ctx)
-            .map_err(|e| e.to_string())?;
+    let runtime_cfg = ctx
+        .runtime_config()
+        .map_err(|e| format!("INVALID_EXECUTION: {e}"))?;
+    let store = LocalSessionStore::open_configured(ctx).map_err(|e| match e {
+        crate::composition::session_store::SessionStoreError::Config(err) => {
+            format!("INVALID_EXECUTION: {err}")
+        }
+        other => other.to_string(),
+    })?;
+    let snapshot = resolve::resolve_db_workflow(ctx, &store, workflow, None, false)
+        .map_err(|e| e.to_string())?;
+    let reference = resolve::WorkflowRef::Registered(snapshot.record.id);
     let (execution, workflow_name, _) = build::build_with_overrides(
         ctx,
         LocalExecutionConfig {
             sandbox_policy: None,
             working_dir: ctx.cwd.clone(),
             store,
-            artifact_root: options
-                .get("artifact-root")
-                .map(|path| ctx.cwd.join(path))
-                .unwrap_or_else(|| ctx.app_root.join("artifacts")),
+            artifact_root: runtime_cfg.paths.artifact_root.clone(),
             scenario: options.get("mock-scenario").map(Into::into),
             workflow_ref: reference,
             scope: WorkflowScope::Auto,

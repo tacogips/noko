@@ -4,7 +4,6 @@ use crate::{cli::exit::ExitStatus, composition::Composition};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    path::PathBuf,
     pin::Pin,
 };
 use tokio_util::sync::CancellationToken;
@@ -17,7 +16,6 @@ mod run;
 struct TaskCommand {
     action: String,
     id: Option<String>,
-    store: Option<PathBuf>,
     values: BTreeMap<String, String>,
     flags: BTreeSet<String>,
     sinks: Vec<String>,
@@ -51,7 +49,6 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
     let mut cmd = TaskCommand {
         action: action.clone(),
         id: None,
-        store: None,
         values: BTreeMap::new(),
         flags: BTreeSet::new(),
         sinks: Vec::new(),
@@ -110,7 +107,6 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
                 return Err(UsageError("--limit requires a positive integer".into()));
             }
             match name {
-                "session-store" => cmd.store = Some(value.into()),
                 "sink" if action == "handover" => cmd.sinks.push(value.clone()),
                 "sink" => {
                     return Err(UsageError(
@@ -148,17 +144,22 @@ impl Invocation for TaskCommand {
                 eprintln!("handover authentication environment variable is missing or empty");
                 return ExitStatus::Failure;
             }
-            let root = self
-                .store
-                .as_ref()
-                .map(|p| {
-                    if p.is_absolute() {
-                        p.clone()
-                    } else {
-                        ctx.cwd.join(p)
-                    }
-                })
-                .unwrap_or_else(|| ctx.app_root.join("sessions"));
+            let runtime_cfg = match ctx.runtime_config() {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitStatus::Usage;
+                }
+            };
+            let Some(root) = runtime_cfg
+                .paths
+                .database
+                .parent()
+                .map(std::path::Path::to_path_buf)
+            else {
+                eprintln!("configured database path has no parent directory");
+                return ExitStatus::Usage;
+            };
             match self.action.as_str() {
                 "handovers" => match noko_work::workstore::handover::awaiting_handovers(&root) {
                     Ok(rows) => {
@@ -202,6 +203,7 @@ impl Invocation for TaskCommand {
                     run::execute(ctx, &root, self.id.as_deref().unwrap_or_default(), cancel).await
                 }
                 "decide" => local::decide(
+                    ctx,
                     &root,
                     self.id.as_deref().unwrap_or_default(),
                     &self.values,
@@ -219,8 +221,9 @@ impl Invocation for TaskCommand {
                     )
                     .await
                 }
-                "reconcile" => local::reconcile(&root, &self.flags),
+                "reconcile" => local::reconcile(ctx, &root, &self.flags),
                 "handover" => local::handover(
+                    ctx,
                     &root,
                     self.id.as_deref().unwrap_or_default(),
                     &self.values,
@@ -228,6 +231,7 @@ impl Invocation for TaskCommand {
                     &self.sinks,
                 ),
                 "answer" => local::answer(
+                    ctx,
                     &root,
                     self.id.as_deref().unwrap_or_default(),
                     &self.values,
@@ -331,5 +335,19 @@ fn preview(root: &std::path::Path, id: &str) -> ExitStatus {
             eprintln!("{error}");
             ExitStatus::Failure
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_list_rejects_removed_session_store_flag() {
+        let argv: Vec<String> = ["list", "--session-store", "/tmp/s"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(matches!(parse(&argv), Err(UsageError(_))));
     }
 }

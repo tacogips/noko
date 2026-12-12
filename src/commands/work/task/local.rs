@@ -1,5 +1,8 @@
 //! Transactional local handover operations.
-use crate::cli::exit::ExitStatus;
+use crate::{
+    cli::exit::ExitStatus,
+    composition::{Composition, session_store::LocalSessionStore},
+};
 use noko_work::{
     ids::{DecisionId, HandoverId, TaskId},
     records::{Decision, DecisionKind, DecisionProducer},
@@ -12,6 +15,7 @@ use std::{
 };
 
 fn transaction<T>(
+    ctx: &Composition,
     root: &Path,
     op: impl FnOnce(&noko_store_sqlite::Tx<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -21,10 +25,10 @@ fn transaction<T>(
     {
         return Err("work store not found".into());
     }
-    let db = noko_store_sqlite::schema::open(root).map_err(|e| e.to_string())?;
-    let store = noko_store_sqlite::SqliteStore::from_database(db);
+    let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
     let mut failure = None;
     store
+        .store
         .immediate_transaction(|tx| match op(tx) {
             Ok(value) => Ok(value),
             Err(error) => {
@@ -55,6 +59,7 @@ fn result<T: serde::Serialize>(value: Result<T, String>) -> ExitStatus {
     }
 }
 pub(super) fn handover(
+    ctx: &Composition,
     root: &Path,
     id: &str,
     values: &BTreeMap<String, String>,
@@ -73,7 +78,7 @@ pub(super) fn handover(
             })
             .collect::<Result<Vec<_>, _>>()?;
         let request_id = format!("handover-request-{}", noko_work::ids::new_local_suffix());
-        transaction(root, |tx| {
+        transaction(ctx, root, |tx| {
             request::request(
                 tx,
                 request::RequestInput {
@@ -92,6 +97,7 @@ pub(super) fn handover(
     result(output)
 }
 pub(super) fn answer(
+    ctx: &Composition,
     root: &Path,
     id: &str,
     values: &BTreeMap<String, String>,
@@ -166,7 +172,7 @@ pub(super) fn answer(
             caused_by: vec![],
             created_at: chrono::Utc::now(),
         };
-        transaction(root, |tx| {
+        transaction(ctx, root, |tx| {
             handover::record_answer(
                 tx,
                 &decision,
@@ -183,7 +189,7 @@ pub(super) fn answer(
     result(output)
 }
 
-pub(super) fn reconcile(root: &Path, flags: &BTreeSet<String>) -> ExitStatus {
+pub(super) fn reconcile(ctx: &Composition, root: &Path, flags: &BTreeSet<String>) -> ExitStatus {
     let output = (|| {
         if !flags.contains("expired-leases") {
             return Err("--expired-leases is required".to_owned());
@@ -207,7 +213,7 @@ pub(super) fn reconcile(root: &Path, flags: &BTreeSet<String>) -> ExitStatus {
         drop(stmt);
         drop(db);
         if !flags.contains("dry-run") && !ids.is_empty() {
-            transaction(root, |tx| {
+            transaction(ctx, root, |tx| {
                 for id in &ids {
                     noko_work::workstore::orphan::fence_orphan(tx, id, now)
                         .map_err(|e| e.to_string())?;
@@ -221,6 +227,7 @@ pub(super) fn reconcile(root: &Path, flags: &BTreeSet<String>) -> ExitStatus {
 }
 
 pub(super) fn decide(
+    ctx: &Composition,
     root: &Path,
     id: &str,
     values: &BTreeMap<String, String>,
@@ -239,7 +246,7 @@ pub(super) fn decide(
             .ok_or("--expected-version is required")?
             .parse::<u64>()
             .map_err(|_| "invalid expected version")?;
-        transaction(root, |tx| {
+        transaction(ctx, root, |tx| {
             let conn = tx.connection();
             let (attempt, session): (String, String) = conn.query_row("SELECT attempt_id,session_id FROM work_attempts WHERE task_id=?1 ORDER BY generation DESC LIMIT 1", [id], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| e.to_string())?;
             if choices[0] == "cancel" {

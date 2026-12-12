@@ -21,8 +21,6 @@ use noko_retention::{
 };
 use std::{collections::BTreeSet, path::Path};
 
-const DATABASE: &str = "runtime-message-log.sqlite";
-
 fn apply_options(command: &Command, name: &str, policy: &mut CategoryPolicy) -> Result<(), String> {
     for (suffix, limit) in [
         ("max-age-days", 36_500_u64),
@@ -171,8 +169,8 @@ pub(super) fn run_store(target: &Target, policy: &Policy, dry: bool) -> Result<S
     let mut outcome = StoreRun::default();
     let results = enabled(&policy.results);
     let messages = policy.independent && enabled(&policy.messages);
-    let dir = &target.session_store;
-    let database = dir.join(DATABASE);
+    let database = &target.database;
+    let dir = database.parent().ok_or("invalid database path")?;
     let adapter = Adapter {
         artifacts: SessionArtifacts::new(
             dir,
@@ -184,25 +182,25 @@ pub(super) fn run_store(target: &Target, policy: &Policy, dry: bool) -> Result<S
     if !results && !messages {
         // Nothing is pruned, but kept directories of earlier runs stay listed.
         // An unsupported store is reported only by a run that would prune it.
-        if matches!(store_layout::admit(dir), Ok(StoreLayout::Noko)) {
+        if matches!(store_layout::admit_db_file(database), Ok(StoreLayout::Noko)) {
             adapter
                 .artifacts
-                .note_pending(&database)
+                .note_pending(database)
                 .map_err(|e| e.to_string())?;
             outcome.skipped_artifacts = adapter.artifacts.skipped();
         }
         return Ok(outcome);
     }
     outcome.orphan_locks = Some(OrphanLockReport::default());
-    if store_layout::admit(dir).map_err(|e| e.to_string())? == StoreLayout::Absent {
+    if store_layout::admit_db_file(database).map_err(|e| e.to_string())? == StoreLayout::Absent {
         if !dry {
             outcome
                 .reclamation
-                .push(ReclamationReport::observe(&database, 0, false));
+                .push(ReclamationReport::observe(database, 0, false));
         }
         return Ok(outcome);
     }
-    let file_bytes_before = std::fs::metadata(&database)
+    let file_bytes_before = std::fs::metadata(database)
         .map_err(|e| e.to_string())?
         .len();
     let lock_dir = dir.join(".noko/session-locks");
@@ -295,12 +293,12 @@ pub(super) fn run_store(target: &Target, policy: &Policy, dry: bool) -> Result<S
     });
     adapter
         .artifacts
-        .note_pending(&database)
+        .note_pending(database)
         .map_err(|e| e.to_string())?;
     outcome.skipped_artifacts = adapter.artifacts.skipped();
     if !dry {
         outcome.reclamation.push(ReclamationReport::observe(
-            &database,
+            database,
             file_bytes_before,
             results,
         ));

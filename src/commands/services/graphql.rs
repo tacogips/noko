@@ -105,13 +105,6 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
                 (
                     "session" | "inspect-session" | "workflow-session" | "session-health"
                     | "session-progress",
-                    "--session-store",
-                ) => {
-                    command.session_args.extend([arg.clone(), value.clone()]);
-                }
-                (
-                    "session" | "inspect-session" | "workflow-session" | "session-health"
-                    | "session-progress",
                     "--output",
                 ) if matches!(value.as_str(), "json" | "jsonl" | "text") => {
                     command.session_args.extend([arg.clone(), value.clone()]);
@@ -219,5 +212,38 @@ impl Invocation for Command {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_removed_session_store_flag() {
+        assert!(
+            parse(
+                TopLevel::Graphql,
+                &[
+                    "session".into(),
+                    "sess-1".into(),
+                    "--session-store".into(),
+                    "/tmp".into()
+                ]
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                TopLevel::Graphql,
+                &[
+                    "manager-session".into(),
+                    "mgr-1".into(),
+                    "--session-store".into(),
+                    "/tmp".into()
+                ]
+            )
+            .is_err()
+        );
     }
 }

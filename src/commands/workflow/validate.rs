@@ -1,24 +1,45 @@
-//! Validate workflow definitions and report authored diagnostics.
+//! Validate DB workflows or external files/bundles without mutating SQLite (`noko workflow validate`, D39 §5.1).
+#![forbid(unsafe_code)]
+
+use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin};
+
+use noko_cliargs::{Scanner, Token};
+use noko_registry::bundle::{noderef::NodeRefError, resolved::BundleError};
+use noko_store_sqlite::workflows::PackageScope;
+use noko_workflow::{
+    model::{NodeId, WorkflowDefinition},
+    validate::{
+        DefaultValidator, NodePayloads, ValidationContext, ValidationIssue, validate_authored_bytes,
+    },
+};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
 use crate::{
     cli::exit::ExitStatus,
     commands::{Invocation, Parsed, UsageError},
-    composition::{Composition, execution::resolve},
+    composition::{
+        Composition,
+        execution::{
+            build::db_stage::{materialize_bundle_for_db, reconstruct_and_stage_db_workflow},
+            resolve::caller_visibility_for,
+        },
+        session_store::LocalSessionStore,
+    },
 };
-use noko_cliargs::{Scanner, Token};
-use noko_registry::{
-    bundle::resolved::ResolvedBundle,
-    catalog::{WorkflowQuery, WorkflowScope},
+
+use super::db_helpers::{
+    check_removed_flag, load_visible_db_snapshot, parse_package_scope, resolve_db_parent,
+    resolve_input_path, trusted_plugin_catalog,
 };
-use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin};
-use tokio_util::sync::CancellationToken;
 
 struct Validate {
-    reference: String,
+    id: Option<String>,
+    file: Option<PathBuf>,
     working_dir: Option<PathBuf>,
-    definition_dir: Option<PathBuf>,
     output: String,
-    scope: WorkflowScope,
-    executable: bool,
+    scope: Option<PackageScope>,
+    _executable: bool,
     node_patch: Option<BTreeMap<String, noko_workflow::instance::NodePatch>>,
     host: Option<String>,
     strict_host: bool,
@@ -26,45 +47,47 @@ struct Validate {
 
 pub(super) fn parse(argv: &[String]) -> Parsed {
     let mut scan = Scanner::new(argv);
-    let mut reference = None;
+    let mut id = None;
+    let mut file = None;
     let mut working_dir = None;
-    let mut definition_dir = None;
     let mut output = None;
-    let mut scope = WorkflowScope::Auto;
+    let mut scope = None;
     let mut executable = false;
     let mut node_patch = None;
     let mut host = None;
     let mut strict_host = false;
+
     while let Some(token) = scan.next_token() {
         match token {
-            Token::Positional(value) if reference.is_none() => reference = Some(value),
-            Token::LongFlag(flag) if flag == "executable" => executable = true,
-            Token::LongFlag(flag) if flag == "strict-host" => strict_host = true,
-            Token::LongFlag(flag) if flag == "structure" => {}
+            Token::Positional(value) if id.is_none() => id = Some(value),
             Token::LongFlag(flag) => {
+                check_removed_flag(&flag)?;
+                match flag.as_str() {
+                    "executable" => {
+                        executable = true;
+                        continue;
+                    }
+                    "strict-host" => {
+                        strict_host = true;
+                        continue;
+                    }
+                    "structure" => continue,
+                    _ => {}
+                }
                 let value = scan
                     .consume_value(true)
                     .map_err(|e| UsageError(e.to_string()))?;
                 match flag.as_str() {
-                    "scope" => {
-                        scope = match value.as_str() {
-                            "auto" => WorkflowScope::Auto,
-                            "user" => WorkflowScope::User,
-                            "project" => WorkflowScope::Project,
-                            _ => return Err(UsageError("invalid scope".into())),
-                        }
-                    }
+                    "file" if file.is_none() => file = Some(PathBuf::from(value)),
+                    "scope" => scope = parse_package_scope(&value)?,
                     "working-dir" if working_dir.is_none() => working_dir = Some(value.into()),
-                    "workflow-definition-dir" if definition_dir.is_none() => {
-                        definition_dir = Some(value.into())
-                    }
                     "host" => host = Some(value),
                     "node-patch" => node_patch = Some(super::inspect::parse_patches(&value)?),
                     "output"
                         if output.is_none()
                             && matches!(value.as_str(), "text" | "json" | "jsonl") =>
                     {
-                        output = Some(value)
+                        output = Some(value);
                     }
                     _ => return Err(UsageError(format!("unsupported option --{flag}"))),
                 }
@@ -72,17 +95,40 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
             _ => return Err(UsageError("invalid workflow validation arguments".into())),
         }
     }
+
+    if id.is_some() && file.is_some() {
+        return Err(UsageError(
+            "cannot specify both a workflow id and --file".into(),
+        ));
+    }
+    if id.is_none() && file.is_none() {
+        return Err(UsageError("missing workflow id or --file <path>".into()));
+    }
+
     Ok(Box::new(Validate {
-        reference: reference.ok_or_else(|| UsageError("missing workflow reference".into()))?,
+        id,
+        file,
         working_dir,
-        definition_dir,
         output: output.unwrap_or_else(|| "text".into()),
         scope,
-        executable,
+        _executable: executable,
         node_patch,
         host,
         strict_host,
     }))
+}
+
+fn decode_payloads(payloads_json: &str) -> Result<NodePayloads, String> {
+    let val: Value = serde_json::from_str(payloads_json).map_err(|e| e.to_string())?;
+    let Some(obj) = val.as_object() else {
+        return Err("payloads_json must be a JSON object".into());
+    };
+    let mut payloads = NodePayloads::new();
+    for (k, v) in obj {
+        let node_id = NodeId::new(k).map_err(|e| e.to_string())?;
+        payloads.insert(node_id, v.clone());
+    }
+    Ok(payloads)
 }
 
 impl Invocation for Validate {
@@ -96,154 +142,127 @@ impl Invocation for Validate {
                 .working_dir
                 .as_ref()
                 .map_or_else(|| ctx.cwd.clone(), |path| ctx.cwd.join(path));
-            let path = self.definition_dir.as_ref().map_or_else(
-                || cwd.join(&self.reference),
-                |dir| cwd.join(dir).join(&self.reference),
-            );
-            let path = if path.is_dir() {
-                path.join("workflow.json")
-            } else {
-                path
+            let catalog = trusted_plugin_catalog();
+            let validation_ctx = ValidationContext {
+                catalog: &catalog,
+                actions: &[],
             };
-            let local = path
-                .exists()
-                .then(|| std::fs::read(path).map_err(|error| error.to_string()));
-            // The catalog bundle is resolved at most once, and only when needed.
-            let cell = std::cell::OnceCell::new();
-            let bundle = || {
-                cell.get_or_init(|| self.resolve_bundle(ctx, &cwd))
-                    .as_ref()
-                    .map_err(Clone::clone)
-            };
-            // A derived workflow is validated after its parent is resolved. An
-            // invalid declaration keeps the local bytes so it reports diagnostics.
-            let mut derived = matches!(&local, Some(Ok(bytes)) if matches!(
-                noko_workflow::inherit::riela::Declaration::parse(bytes),
-                Ok(Some(_))
-            ));
-            let bytes = if let Some(bytes) = local.filter(|_| !derived) {
-                bytes
-            } else {
-                bundle().and_then(|bundle| {
-                    // A registered name has no local file to inspect.
-                    derived = derived
-                        || std::fs::read(
-                            bundle.configured_workflow_directory.join("workflow.json"),
-                        )
-                        .is_ok_and(|bytes| noko_workflow::inherit::riela::is_derived(&bytes));
-                    serde_json::to_vec(&bundle.workflow).map_err(|error| error.to_string())
-                })
-            };
-            let bytes = match bytes {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    eprintln!("{error}");
-                    return ExitStatus::Failure;
-                }
-            };
-            let mut payloads = noko_workflow::validate::NodePayloads::new();
-            if derived
-                || self.host.is_some()
-                || self.strict_host
-                || self
-                    .node_patch
-                    .as_ref()
-                    .is_some_and(|patches| !patches.is_empty())
-            {
-                payloads = match bundle() {
-                    Ok(bundle) => bundle.node_payloads.clone(),
-                    Err(error) => {
-                        eprintln!("{error}");
-                        return ExitStatus::Failure;
-                    }
-                };
-                if let Some(patches) = &self.node_patch
-                    && let Err(error) = super::inspect::patch_payloads(patches, &mut payloads)
-                {
-                    eprintln!("{error}");
-                    return ExitStatus::Failure;
-                }
-            }
-            // Run rejects an agent node that lacks a schema its conditional labels
-            // or plugin templates require, so validation must too. Inline nodes are checked even when no bundle
-            // payloads resolve, as for a standalone workflow file.
-            let schema_payloads = if payloads.is_empty() {
-                bundle()
-                    .map(|bundle| bundle.node_payloads.clone())
-                    .unwrap_or_default()
-            } else {
-                payloads.clone()
-            };
-            let validation = noko_workflow::validate::validate_authored_bytes(&bytes)
-                .and_then(|workflow| {
-                    check_output_schemas(&workflow, &schema_payloads)?;
-                    Ok(workflow)
-                })
-                .and_then(|workflow| {
-                    // As Riela's transformation does, a derived workflow always
-                    // has its transformed graph and payloads validated.
-                    if !derived
-                        && !self.executable
-                        && payloads.is_empty()
-                        && self.host.is_none()
-                        && !self.strict_host
-                    {
-                        return Ok(());
-                    }
-                    let definition = noko_workflow::model::WorkflowDefinition::materialize(
-                        workflow,
-                    )
-                    .map_err(|error| {
-                        vec![noko_workflow::validate::ValidationIssue {
-                            path: "/steps".into(),
-                            code: "invalidId".into(),
-                            message: error.to_string(),
-                        }]
-                    })?;
-                    if let Err(message) = check_host(
-                        &definition,
-                        &payloads,
-                        self.host.as_deref(),
-                        self.strict_host,
-                        &ctx.env,
-                    ) {
-                        return Err(vec![noko_workflow::validate::ValidationIssue {
-                            path: "/requiredEnvironment".into(),
-                            code: "hostCompatibility".into(),
-                            message,
-                        }]);
-                    }
-                    let bind_plugins = self.executable || self.node_patch.is_some();
-                    if !derived && !bind_plugins {
-                        return Ok(());
-                    }
-                    let allowed = noko_server::builtin_execution::LOCAL_DATA_BUILTINS
-                        .iter()
-                        .filter_map(|id| noko_workflow::model::PluginId::new(*id).ok())
-                        .collect();
-                    let catalog = noko_workflow::validate::PluginCatalog { allowed };
-                    let context = noko_workflow::validate::ValidationContext {
-                        catalog: &catalog,
-                        actions: &[],
-                    };
-                    let result = noko_workflow::validate::DefaultValidator
-                        .validate_with_payloads(definition, &payloads, &context)
-                        .map(|_| ());
-                    match result {
-                        // Riela's transformation does not resolve plugins.
-                        Err(mut issues) if !bind_plugins => {
-                            issues.retain(|issue| issue.code != "pluginBinding");
-                            if issues.is_empty() {
-                                Ok(())
-                            } else {
-                                Err(issues)
+
+            let loaded: Result<(WorkflowDefinition, NodePayloads), Vec<ValidationIssue>> =
+                if let Some(file_arg) = &self.file {
+                    let path = resolve_input_path(&cwd, file_arg);
+                    let db_exists = ctx
+                        .runtime_config()
+                        .ok()
+                        .is_some_and(|cfg| cfg.paths.database.is_file());
+                    let visibility = caller_visibility_for(&cwd, self.scope);
+                    let admitted = materialize_bundle_for_db(
+                        &path,
+                        |parent_id| {
+                            if !db_exists {
+                                return Err(BundleError::Shared(NodeRefError::Source(format!(
+                                    "unknown parent workflow '{parent_id}'"
+                                ))));
+                            }
+                            let store = LocalSessionStore::open_configured(ctx).map_err(|e| {
+                                BundleError::Shared(NodeRefError::Source(e.to_string()))
+                            })?;
+                            resolve_db_parent(ctx, &store, &visibility, parent_id)
+                        },
+                        &validation_ctx,
+                    );
+                    match admitted {
+                        Ok(admitted) => {
+                            let def_res =
+                                validate_authored_bytes(admitted.definition_json.as_bytes())
+                                    .and_then(|authored| {
+                                        WorkflowDefinition::materialize(authored).map_err(|err| {
+                                            vec![ValidationIssue {
+                                                path: "/steps".into(),
+                                                code: "invalidId".into(),
+                                                message: err.to_string(),
+                                            }]
+                                        })
+                                    });
+                            match (def_res, decode_payloads(&admitted.payloads_json)) {
+                                (Ok(def), Ok(payloads)) => Ok((def, payloads)),
+                                (Err(issues), _) => Err(issues),
+                                (_, Err(msg)) => Err(vec![ValidationIssue {
+                                    path: "/payloads".into(),
+                                    code: "invalidPayload".into(),
+                                    message: msg,
+                                }]),
                             }
                         }
-                        result => result,
+                        Err(err) => Err(vec![ValidationIssue {
+                            path: String::new(),
+                            code: "validation".into(),
+                            message: err.to_string(),
+                        }]),
                     }
-                });
+                } else {
+                    let id = self.id.as_deref().unwrap_or_default();
+                    let store = match LocalSessionStore::open_configured(ctx) {
+                        Ok(store) => store,
+                        Err(err) => {
+                            eprintln!("{err}");
+                            return ExitStatus::Failure;
+                        }
+                    };
+                    let snapshot = match load_visible_db_snapshot(ctx, &store, id, self.scope, true)
+                    {
+                        Ok(s) => s,
+                        Err(err) => {
+                            eprintln!("{err}");
+                            return ExitStatus::Failure;
+                        }
+                    };
+                    let staging_parent = ctx.app_root.join("tmp/validate-staging");
+                    match reconstruct_and_stage_db_workflow(
+                        &snapshot,
+                        &staging_parent,
+                        &validation_ctx,
+                    ) {
+                        Ok(staged) => Ok((staged.definition, staged.payloads)),
+                        Err(err) => Err(vec![ValidationIssue {
+                            path: String::new(),
+                            code: "validation".into(),
+                            message: err.to_string(),
+                        }]),
+                    }
+                };
+
+            let validation = loaded.and_then(|(definition, mut payloads)| {
+                if let Some(patches) = &self.node_patch
+                    && let Err(message) = super::inspect::patch_payloads(patches, &mut payloads)
+                {
+                    return Err(vec![ValidationIssue {
+                        path: "/nodePatch".into(),
+                        code: "invalidPatch".into(),
+                        message,
+                    }]);
+                }
+                check_output_schemas(definition.authored(), &payloads)?;
+                if let Err(message) = check_host(
+                    &definition,
+                    &payloads,
+                    self.host.as_deref(),
+                    self.strict_host,
+                    &ctx.env,
+                ) {
+                    return Err(vec![ValidationIssue {
+                        path: "/requiredEnvironment".into(),
+                        code: "hostCompatibility".into(),
+                        message,
+                    }]);
+                }
+                DefaultValidator
+                    .validate_with_payloads(definition, &payloads, &validation_ctx)
+                    .map(|_| ())
+            });
+
             match validation {
-                Ok(_) => {
+                Ok(()) => {
                     if self.output == "json" || self.output == "jsonl" {
                         println!("{{\"valid\":true,\"diagnostics\":[]}}");
                     } else {
@@ -253,13 +272,10 @@ impl Invocation for Validate {
                 }
                 Err(issues) => {
                     if self.output == "json" {
-                        println!(
-                            "{}",
-                            serde_json::json!({"valid":false,"diagnostics":issues})
-                        );
+                        println!("{}", json!({"valid": false, "diagnostics": issues}));
                     } else if self.output == "jsonl" {
                         for issue in issues {
-                            println!("{}", serde_json::json!(issue));
+                            println!("{}", json!(issue));
                         }
                     } else {
                         for issue in issues {
@@ -273,36 +289,11 @@ impl Invocation for Validate {
     }
 }
 
-impl Validate {
-    fn resolve_bundle(
-        &self,
-        ctx: &Composition,
-        cwd: &std::path::Path,
-    ) -> Result<ResolvedBundle, String> {
-        let reference = resolve::classify(&self.reference, self.definition_dir.as_deref(), cwd);
-        let selected = resolve::resolve(reference, cwd, &ctx.app_root, self.scope)
-            .map_err(|error| error.to_string())?;
-        let query = WorkflowQuery {
-            name: selected.name,
-            scope: WorkflowScope::Auto,
-            origin_id: Some(selected.origin),
-            include_deactivated: false,
-        };
-        let (_, bundle) = selected
-            .catalog
-            .load_resolved(&query)
-            .map_err(|error| error.to_string())?;
-        Ok(bundle)
-    }
-}
-
 fn check_output_schemas(
     workflow: &noko_workflow::model::AuthoredWorkflow,
-    payloads: &noko_workflow::validate::NodePayloads,
-) -> Result<(), Vec<noko_workflow::validate::ValidationIssue>> {
-    // Materialization problems are reported by the executable checks.
-    let Ok(definition) = noko_workflow::model::WorkflowDefinition::materialize(workflow.clone())
-    else {
+    payloads: &NodePayloads,
+) -> Result<(), Vec<ValidationIssue>> {
+    let Ok(definition) = WorkflowDefinition::materialize(workflow.clone()) else {
         return Ok(());
     };
     let mut issues = noko_workflow::validate::conditional_schema_issues(&definition, payloads);
@@ -319,8 +310,8 @@ fn check_output_schemas(
 
 /// Check the local environment without exposing values; remote inventories are not configured.
 pub(super) fn check_host(
-    definition: &noko_workflow::model::WorkflowDefinition,
-    payloads: &noko_workflow::validate::NodePayloads,
+    definition: &WorkflowDefinition,
+    payloads: &NodePayloads,
     host: Option<&str>,
     strict: bool,
     env: &noko_sandbox::EnvMap,
@@ -360,4 +351,22 @@ pub(super) fn check_host(
         eprintln!("warning: {message}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_rejects_removed_flags() {
+        for flag in [
+            "--workflow-definition-dir",
+            "--session-store",
+            "--mutable",
+            "--exclude-mutable",
+        ] {
+            let argv = vec!["demo".into(), flag.into(), "x".into()];
+            assert!(parse(&argv).is_err(), "{flag} must be rejected");
+        }
+    }
 }

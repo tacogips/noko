@@ -52,7 +52,6 @@ pub(crate) fn parse(_top: TopLevel, argv: &[String]) -> Parsed {
                 | "--port"
                 | "--server-name"
                 | "--web-root"
-                | "--session-store"
                 | "--working-dir"
                 | "--monitor-poll-ms"
                 | "--monitor-reattach-backoff-ms"
@@ -86,7 +85,6 @@ pub(crate) fn parse(_top: TopLevel, argv: &[String]) -> Parsed {
             }
             "--server-name" => options.server_name = Some(value.into()),
             "--web-root" => options.web_root = Some(value.into()),
-            "--session-store" => options.session_store = Some(value.into()),
             "--working-dir" => options.working_dir = Some(value.into()),
             "--monitor-poll-ms"
             | "--monitor-reattach-backoff-ms"
@@ -115,7 +113,7 @@ pub(crate) fn parse(_top: TopLevel, argv: &[String]) -> Parsed {
     Ok(Box::new(Command::Host(Box::new(options))))
 }
 pub(crate) fn help(_top: TopLevel) -> &'static str {
-    "Usage: noko serve [--profile NAME] [--host HOST] [--port PORT] [--server-name NAME] [--web-root DIR] [--session-store DIR] [--working-dir DIR] [--monitor-poll-ms N] [--monitor-reattach-backoff-ms N] [--monitor-ownership-retry-ms N]\n       noko serve {status|health|overview|graphql}\n\nEnabled topic autonomous pools are validated then rejected with AUTONOMY_NOT_AVAILABLE.\nA host-enabled pool with no enabled topics does not prevent startup.\n--topic launches are rejected with TOPIC_POOL_NOT_ENABLED in this release."
+    "Usage: noko serve [--profile NAME] [--host HOST] [--port PORT] [--server-name NAME] [--web-root DIR] [--working-dir DIR] [--monitor-poll-ms N] [--monitor-reattach-backoff-ms N] [--monitor-ownership-retry-ms N]\n       noko serve {status|health|overview|graphql}\n\nEnabled topic autonomous pools are validated then rejected with AUTONOMY_NOT_AVAILABLE.\nA host-enabled pool with no enabled topics does not prevent startup.\n--topic launches are rejected with TOPIC_POOL_NOT_ENABLED in this release."
 }
 impl Invocation for Command {
     fn execute<'a>(
@@ -168,5 +166,10 @@ mod tests {
             assert!(parse(TopLevel::Serve, &[flag.into(), "0".into()]).is_err());
             assert!(parse(TopLevel::Serve, &[flag.into(), "invalid".into()]).is_err());
         }
+    }
+
+    #[test]
+    fn rejects_removed_session_store_flag() {
+        assert!(parse(TopLevel::Serve, &["--session-store".into(), "/tmp".into()]).is_err());
     }
 }

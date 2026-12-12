@@ -26,9 +26,13 @@ use noko_graphql::{
     },
     registry::WorkflowJsonObject,
 };
-use noko_registry::catalog::{WorkflowQuery, WorkflowScope};
+use noko_registry::catalog::WorkflowScope;
 use noko_session::{FailureKind, SessionId, SessionSnapshot, SessionStatus};
-use noko_workflow::model::{StallRecoveryPolicy, StallStrategy};
+use noko_store_sqlite::workflows::PackageScope;
+use noko_workflow::{
+    model::{AuthoredWorkflow, NodeId, StallRecoveryPolicy, StallStrategy, WorkflowId},
+    validate::NodePayloads,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -112,6 +116,31 @@ fn contract_failure(snapshot: &SessionSnapshot) -> Option<&'static str> {
                     .is_some_and(|prefix| prefix.ends_with(": "))
         })
 }
+fn to_db_scope(scope: WorkflowScope) -> Option<PackageScope> {
+    match scope {
+        WorkflowScope::Auto => None,
+        WorkflowScope::Project => Some(PackageScope::Project),
+        WorkflowScope::User => Some(PackageScope::User),
+    }
+}
+
+fn decode_db_bundle(
+    snapshot: &resolve::AdmittedDbSnapshot,
+) -> Result<(AuthoredWorkflow, NodePayloads), String> {
+    let workflow: AuthoredWorkflow = serde_json::from_str(&snapshot.record.definition_json)
+        .map_err(|e| format!("invalid workflow definition JSON: {e}"))?;
+    let raw_payloads: serde_json::Value = serde_json::from_str(&snapshot.record.payloads_json)
+        .map_err(|e| format!("invalid workflow payloads JSON: {e}"))?;
+    let mut payloads = NodePayloads::new();
+    if let Some(obj) = raw_payloads.as_object() {
+        for (k, v) in obj {
+            let node_id = NodeId::new(k).map_err(|e| e.to_string())?;
+            payloads.insert(node_id, v.clone());
+        }
+    }
+    Ok((workflow, payloads))
+}
+
 fn build_error(e: BuildError) -> ExitStatus {
     match e {
         BuildError::Usage(s) => error(s, ExitStatus::Usage),
@@ -121,7 +150,10 @@ fn build_error(e: BuildError) -> ExitStatus {
             let status = if matches!(
                 e,
                 ResolutionError::UnknownWorkflow
+                    | ResolutionError::WorkflowDeactivated
+                    | ResolutionError::PendingPackageSync(_)
                     | ResolutionError::Ambiguous
+                    | ResolutionError::Store(_)
                     | ResolutionError::Catalog(_)
             ) {
                 ExitStatus::Failure
@@ -207,6 +239,25 @@ pub(super) async fn run(args: RunArgs, ctx: &Composition, cancel: CancellationTo
         Ok(v) => v,
         Err(e) => return error(e, ExitStatus::Usage),
     };
+    let runtime_cfg = match ctx.runtime_config() {
+        Ok(cfg) => cfg,
+        Err(e) => return error(e, ExitStatus::Usage),
+    };
+    let artifact_root = runtime_cfg.paths.artifact_root.clone();
+    let store = match LocalSessionStore::open_configured(ctx) {
+        Ok(s) => s,
+        Err(e) => {
+            let status = if matches!(
+                e,
+                SessionStoreError::Config(_) | SessionStoreError::NotADirectory(_)
+            ) {
+                ExitStatus::Usage
+            } else {
+                ExitStatus::Failure
+            };
+            return error(e, status);
+        }
+    };
     let working = args.working_dir.clone().unwrap_or_else(|| ctx.cwd.clone());
     let working = if working.is_absolute() {
         working
@@ -214,35 +265,25 @@ pub(super) async fn run(args: RunArgs, ctx: &Composition, cancel: CancellationTo
         ctx.cwd.join(working)
     };
     let scope = args.scope.unwrap_or(WorkflowScope::Auto);
-    let reference = if args.from_registry {
-        resolve::WorkflowRef::Registered(args.workflow_ref.clone())
-    } else {
-        resolve::classify(
-            &args.workflow_ref,
-            args.workflow_definition_dir.as_deref(),
-            &working,
-        )
+    let db_scope = to_db_scope(scope);
+    let working_ctx = Composition {
+        cwd: working.clone(),
+        ..ctx.clone()
     };
-    let reference = match reference {
-        resolve::WorkflowRef::Path(path) => resolve::WorkflowRef::Path(working.join(path)),
-        resolve::WorkflowRef::DefinitionDir(path) => {
-            resolve::WorkflowRef::DefinitionDir(working.join(path))
-        }
-        other => other,
-    };
-    let reference_for_lookup = match &reference {
-        resolve::WorkflowRef::Path(path) => resolve::WorkflowRef::Path(path.clone()),
-        resolve::WorkflowRef::DefinitionDir(path) => {
-            resolve::WorkflowRef::DefinitionDir(path.clone())
-        }
-        resolve::WorkflowRef::Registered(name) => resolve::WorkflowRef::Registered(name.clone()),
-    };
-    let mut resolved = match resolve::resolve(reference_for_lookup, &working, &ctx.app_root, scope)
-    {
+    let mut resolved = match resolve::resolve_db_workflow(
+        &working_ctx,
+        &store,
+        &args.workflow_ref,
+        db_scope,
+        false,
+    ) {
         Ok(value) => value,
         Err(e) => return build_error(BuildError::Resolution(e)),
     };
-    let workflow_id = resolved.id.clone();
+    let workflow_id = match WorkflowId::new(&resolved.record.id) {
+        Ok(id) => id,
+        Err(e) => return error(e, ExitStatus::Failure),
+    };
     let base = match args.instance.as_deref() {
         Some(identity) => match effective::resolve_base_instance(
             &ctx.home,
@@ -290,43 +331,31 @@ pub(super) async fn run(args: RunArgs, ctx: &Composition, cancel: CancellationTo
     } else {
         working
     };
-    if let resolve::WorkflowRef::Registered(name) = &reference {
-        let effective_resolved = match resolve::resolve(
-            resolve::WorkflowRef::Registered(name.clone()),
-            &working,
-            &ctx.app_root,
-            scope,
-        ) {
-            Ok(value) => value,
-            Err(e) => return build_error(BuildError::Resolution(e)),
-        };
-        if effective_resolved.id != workflow_id {
-            return error(
-                "INSTANCE_WORKFLOW_MISMATCH: effective working directory resolves a different workflow",
-                ExitStatus::Failure,
-            );
-        }
-        resolved = effective_resolved;
+    let effective_ctx = Composition {
+        cwd: working.clone(),
+        ..ctx.clone()
+    };
+    let effective_resolved = match resolve::resolve_db_workflow(
+        &effective_ctx,
+        &store,
+        &args.workflow_ref,
+        db_scope,
+        false,
+    ) {
+        Ok(value) => value,
+        Err(e) => return build_error(BuildError::Resolution(e)),
+    };
+    if effective_resolved.record.id != workflow_id.as_str() {
+        return error(
+            "INSTANCE_WORKFLOW_MISMATCH: effective working directory resolves a different workflow",
+            ExitStatus::Failure,
+        );
     }
+    resolved = effective_resolved;
     let env = match dotenv::load(instance_dir, &effective) {
         Ok(env) => env,
         Err(e) => return error(e, ExitStatus::Failure),
     };
-    let store = match LocalSessionStore::open(args.session_store.as_deref(), ctx) {
-        Ok(s) => s,
-        Err(e) => {
-            let status = if matches!(e, SessionStoreError::NotADirectory(_)) {
-                ExitStatus::Usage
-            } else {
-                ExitStatus::Failure
-            };
-            return error(e, status);
-        }
-    };
-    let artifact_root = args
-        .artifact_root
-        .clone()
-        .unwrap_or_else(|| ctx.app_root.join("artifacts"));
     let media_artifacts = if let Some(session) = &args.resume_session_id {
         let id = match SessionId::new(session) {
             Ok(id) => id,
@@ -358,33 +387,21 @@ pub(super) async fn run(args: RunArgs, ctx: &Composition, cancel: CancellationTo
         Ok(value) => value,
         Err(e) => return error(e, ExitStatus::Usage),
     };
-    let (_, bundle) = match resolved.catalog.load_resolved(&WorkflowQuery {
-        scope: WorkflowScope::Auto,
-        name: resolved.name.clone(),
-        origin_id: Some(resolved.origin.clone()),
-        include_deactivated: false,
-    }) {
+    let root_bundle = match decode_db_bundle(&resolved) {
         Ok(bundle) => bundle,
-        Err(e) => return build_error(BuildError::Resolution(ResolutionError::Catalog(e))),
+        Err(e) => return error(e, ExitStatus::Failure),
     };
-    let has_plugins =
-        match plugin_scan::has_plugins((bundle.workflow, bundle.node_payloads), |id| {
-            resolved
-                .catalog
-                .load_callee(id)
-                .map(|(_, bundle)| (bundle.workflow, bundle.node_payloads))
-                .map_err(|e| e.to_string())
-        }) {
-            Ok(value) => value,
-            Err(e) => return error(e, ExitStatus::Failure),
-        };
+    let has_plugins = match plugin_scan::has_plugins(root_bundle, |id| {
+        let callee = resolve::resolve_db_workflow(&effective_ctx, &store, id, db_scope, false)
+            .map_err(|e| e.to_string())?;
+        decode_db_bundle(&callee)
+    }) {
+        Ok(value) => value,
+        Err(e) => return error(e, ExitStatus::Failure),
+    };
     let plugin_listener = if has_plugins {
-        match crate::composition::serve::standalone::PluginListener::start(
-            ctx,
-            &working,
-            args.session_store.as_deref(),
-        )
-        .await
+        match crate::composition::serve::standalone::PluginListener::start(ctx, &working, None)
+            .await
         {
             Ok(listener) => Some(listener),
             Err(e) => return error(e, ExitStatus::Failure),
@@ -408,7 +425,7 @@ pub(super) async fn run(args: RunArgs, ctx: &Composition, cancel: CancellationTo
         ),
         env,
         media_artifact_workflow: (!media_artifacts.is_empty())
-            .then(|| (resolved.origin.clone(), workflow_id.clone())),
+            .then(|| (format!("db:{}", resolved.record.id), workflow_id.clone())),
         media_artifacts,
         serve_plugins: Some(
             crate::composition::execution::host_overrides::ServePlugins {
@@ -423,6 +440,7 @@ pub(super) async fn run(args: RunArgs, ctx: &Composition, cancel: CancellationTo
         ),
         ..Default::default()
     };
+    let reference = resolve::WorkflowRef::Registered(workflow_id.as_str().to_owned());
     let (execution, workflow_name, workflow_id) = match build::build_with_overrides(
         ctx,
         LocalExecutionConfig {

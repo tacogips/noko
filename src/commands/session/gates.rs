@@ -20,40 +20,25 @@ pub(super) fn policy(
         .load_owned_snapshot_with_admission(&snapshot.session_id, &owner)
         .map_err(|e| e.to_string())?
         .ok_or("session not found")?;
-    let source = owned
+    let _source = owned
         .admission
         .as_ref()
         .and_then(|a| a.get("workflowSource"))
         .ok_or(POLICY_PENDING)?;
-    let field = |name| {
-        source
-            .get(name)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("missing pinned workflow {name}"))
-    };
-    let pin = noko_workflow::model::WorkflowSourcePin {
-        origin_id: field("originId")?,
-        mutable_registry_digest: field("mutableRegistryDigest")?,
-        definition_revision: field("definitionRevision")?,
-    };
-    let home = ctx.app_root.join("workflows");
-    let registry = noko_registry::mutable::MutableRegistry::new(
-        home.join("temporary-workflows"),
-        ctx.app_root.join("tmp"),
-    );
-    let catalog = crate::composition::parents::with_installed_parents(
-        noko_registry::catalog::Catalog::new(ctx.cwd.clone(), home, registry),
-        &ctx.app_root,
-        &ctx.cwd,
-    );
-    let document = catalog
-        .open_pinned_definition(&pin)
-        .map_err(|e| e.to_string())?;
-    if document.runtime.workflow.id != snapshot.workflow_id {
+    let db_snapshot = crate::composition::execution::resolve::resolve_db_workflow(
+        ctx,
+        store,
+        snapshot.workflow_id.as_str(),
+        None,
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    let workflow: noko_workflow::model::AuthoredWorkflow =
+        serde_json::from_str(&db_snapshot.record.definition_json).map_err(|e| e.to_string())?;
+    if workflow.id != snapshot.workflow_id {
         return Err("pinned workflow id does not match session".into());
     }
-    Ok(document.runtime.workflow.loop_metadata)
+    Ok(workflow.loop_metadata)
 }
 
 pub(super) fn decisions(

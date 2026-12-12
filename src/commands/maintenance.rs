@@ -150,11 +150,10 @@ pub(crate) fn help(top: TopLevel) -> &'static str {
         }
         TopLevel::Storage => "Usage: noko storage {compact|container} [arguments]",
         TopLevel::Gc => {
-            "Usage: noko gc [--scope user|project|all] [--session-store DIR] [--dry-run] [arguments]\n  \
-             --session-store DIR without --scope processes only that store; --scope all also\n  \
-             processes the user and project stores. --session-store with --scope user|project\n  \
-             is a usage error. Artifact directories that the store does not own are kept and\n  \
-             listed in targets[].skippedArtifacts; their cleanup stays pending."
+            "Usage: noko gc [--scope user|project|all] [--dry-run] [arguments]\n  \
+             Operates on the configured database and artifact root from config.toml.\n  \
+             Artifact directories that the store does not own are kept and listed in\n  \
+             targets[].skippedArtifacts; their cleanup stays pending."
         }
         _ => unreachable!("incorrect command module"),
     }
@@ -235,4 +234,60 @@ impl Invocation for Command {
 
 fn runtime_error(error: impl std::fmt::Display) -> String {
     format!("runtime: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noko_fsafe::{PrivateDirOptions, ensure_private_dir, write_private};
+
+    #[test]
+    fn gc_and_storage_compact_reject_session_store_flag() {
+        assert!(parse(TopLevel::Gc, &["--session-store".into(), "/tmp".into()]).is_err());
+        assert!(
+            parse(
+                TopLevel::Storage,
+                &["compact".into(), "--session-store".into(), "/tmp".into()]
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn gc_dry_run_inspects_configured_database_without_session_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let xdg = root.join("xdg");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let db_path = root.join("custom-db/my-noko.sqlite");
+        ensure_private_dir(db_path.parent().unwrap(), &PrivateDirOptions::default()).unwrap();
+        let _db = noko_store_sqlite::schema::open_db_file(&db_path).unwrap();
+        let config_path = xdg.join("noko/config.toml");
+        ensure_private_dir(config_path.parent().unwrap(), &PrivateDirOptions::default()).unwrap();
+        let toml = format!(
+            "[paths]\ndatabase = {}\n",
+            toml::Value::String(db_path.display().to_string())
+        );
+        write_private(&config_path, toml.as_bytes()).unwrap();
+
+        let mut env = noko_sandbox::EnvMap::new();
+        env.insert("XDG_CONFIG_HOME".into(), xdg.display().to_string());
+        let ctx = Composition::from_parts(
+            Default::default(),
+            env,
+            root.clone(),
+            work.clone(),
+            root.join("app"),
+            root.join("noko"),
+        );
+
+        let cmd = parse(
+            TopLevel::Gc,
+            &["--dry-run".into(), "--output".into(), "json".into()],
+        )
+        .unwrap();
+        let status = cmd.execute(&ctx, CancellationToken::new()).await;
+        assert_eq!(status, ExitStatus::Success);
+    }
 }

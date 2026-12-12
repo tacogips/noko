@@ -1,19 +1,27 @@
-//! Apply a session-derived change set without storing a separate change set.
+//! Apply a session-derived change set without storing a separate change set (D39).
 //! The admitted source context replaces `--review-session-id`, which is rejected.
 //! `--expected-digest` is the new workflow definition revision.
-use crate::{
-    cli::exit::ExitStatus,
-    commands::{Invocation, Parsed, UsageError},
-    composition::Composition,
-};
-use noko_cliargs::{Scanner, Token};
+#![forbid(unsafe_code)]
+
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
     sync::Arc,
 };
+
+use noko_cliargs::{Scanner, Token};
 use tokio_util::sync::CancellationToken;
+
+use crate::{
+    cli::exit::ExitStatus,
+    commands::{Invocation, Parsed, UsageError},
+    composition::{Composition, session_store::LocalSessionStore},
+};
+
+use super::db_helpers::{
+    check_removed_flag, format_catalog_error, load_visible_db_snapshot, require_user_owned,
+};
 
 struct SelfImprove {
     reference: String,
@@ -26,13 +34,16 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
     let mut reference = None;
     let mut values = HashMap::new();
     let mut flags = HashSet::new();
+
     while let Some(token) = scanner.next_token() {
         match token {
             Token::Positional(value) if reference.is_none() => reference = Some(value),
-            Token::LongFlag(flag) if matches!(flag.as_str(), "yes" | "dry-run") => {
-                flags.insert(flag);
-            }
-            Token::LongFlag(flag)
+            Token::LongFlag(flag) => {
+                check_removed_flag(&flag)?;
+                if matches!(flag.as_str(), "yes" | "dry-run") {
+                    flags.insert(flag);
+                    continue;
+                }
                 if matches!(
                     flag.as_str(),
                     "change-set-id"
@@ -41,16 +52,19 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
                         | "proposal-id"
                         | "review-session-id"
                         | "reason"
-                ) =>
-            {
-                let value = scanner
-                    .consume_value(true)
-                    .map_err(|error| UsageError(error.to_string()))?;
-                values.insert(flag, value);
+                ) {
+                    let value = scanner
+                        .consume_value(true)
+                        .map_err(|error| UsageError(error.to_string()))?;
+                    values.insert(flag, value);
+                    continue;
+                }
+                return Err(UsageError(format!("unsupported option --{flag}")));
             }
             _ => return Err(UsageError("invalid self-improve arguments".into())),
         }
     }
+
     let reference = reference.ok_or_else(|| UsageError("missing workflow reference".into()))?;
     Ok(Box::new(SelfImprove {
         reference,
@@ -66,41 +80,16 @@ impl Invocation for SelfImprove {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
-            use crate::composition::{execution::resolve, session_store::LocalSessionStore};
             use noko_registry::{
-                activation::{ActivationStore, OriginId},
-                catalog::{Catalog, CatalogSource, WorkflowScope},
-                mutable::MutableRegistry,
-                service::RegistryService,
+                catalog::Catalog, mutable::MutableRegistry, service::RegistryService,
             };
             use noko_server::workflow_ops::{
                 ApplyHostResources, LocalApplyMode, LocalApplyRequest, apply_local,
                 local_apply_plugins,
             };
             use noko_session::SessionId;
+            use noko_workflow::model::WorkflowId;
 
-            let reference = resolve::classify(&self.reference, None, &ctx.cwd);
-            let direct = !matches!(&reference, resolve::WorkflowRef::Registered(_));
-            let resolved =
-                match resolve::resolve(reference, &ctx.cwd, &ctx.app_root, WorkflowScope::Auto) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        eprintln!("{error}");
-                        return ExitStatus::Failure;
-                    }
-                };
-            if direct
-                || !resolved.catalog.list().is_ok_and(|entries| {
-                    entries.iter().any(|entry| {
-                        entry.source == CatalogSource::Mutable
-                            && entry.candidate.origin_id == resolved.origin
-                            && entry.workflow_id == resolved.id.as_str()
-                    })
-                })
-            {
-                eprintln!("unknown workflow");
-                return ExitStatus::Failure;
-            }
             let usage = |message: &str| {
                 eprintln!("{message}");
                 ExitStatus::Usage
@@ -145,48 +134,57 @@ impl Invocation for SelfImprove {
                 Ok(id) => id,
                 Err(_) => return usage("invalid --source-session-id"),
             };
-            let local_store = match LocalSessionStore::open(None, ctx) {
+
+            let local_store = match LocalSessionStore::open_configured(ctx) {
                 Ok(store) => store,
                 Err(error) => {
                     eprintln!("{error}");
                     return ExitStatus::Failure;
                 }
             };
+            let snapshot =
+                match load_visible_db_snapshot(ctx, &local_store, &self.reference, None, false) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return ExitStatus::Failure;
+                    }
+                };
+            if let Err(err) = require_user_owned(&snapshot.record) {
+                eprintln!("{}", format_catalog_error(&err));
+                return ExitStatus::Failure;
+            }
+            let workflow = match WorkflowId::new(&snapshot.record.id) {
+                Ok(id) => id,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitStatus::Failure;
+                }
+            };
+
             let home = ctx.app_root.join("workflows");
             let registry = MutableRegistry::with_history_home(
                 home.join("temporary-workflows"),
                 ctx.app_root.join("tmp"),
                 ctx.app_root.clone(),
             );
-            let catalog = Arc::new(crate::composition::parents::with_installed_parents(
-                Catalog::new(ctx.cwd.clone(), home.clone(), registry.clone()),
-                &ctx.app_root,
-                &ctx.cwd,
-            ));
+            let catalog = Arc::new(Catalog::new(ctx.cwd.clone(), home, registry.clone()));
             let service = Arc::new(RegistryService::with_shared_catalog(
                 registry.clone(),
                 catalog.clone(),
             ));
-            let origin = resolved.origin;
-            let workflow = resolved.id;
-            let active_origin = origin.clone();
             let active_workflow = workflow.clone();
-            let activation = ActivationStore::new(home.join("workflow-state"));
+            let is_active = snapshot.record.active;
             let principal = crate::composition::session_store::local_session_owner();
             let resources = Arc::new(ApplyHostResources {
                 owner: principal.id().to_owned(),
-                origin,
+                origin: snapshot.record.id.clone(),
                 workflow,
                 registry,
                 service,
                 plugins: local_apply_plugins(),
                 actions: vec![],
-                active: Arc::new(move |id| {
-                    id == active_workflow.as_str()
-                        && activation
-                            .is_active(&OriginId(active_origin.clone()))
-                            .unwrap_or(false)
-                }),
+                active: Arc::new(move |id| id == active_workflow.as_str() && is_active),
                 excluded: Default::default(),
             });
             let output_source_id = source_id.clone();
@@ -209,15 +207,21 @@ impl Invocation for SelfImprove {
                 apply_local(&principal, &resources, &catalog, &store, &request, &cancel)
             })
             .await;
+
             match result {
                 Ok(Ok(outcome)) => {
                     println!(
                         "{}",
                         serde_json::json!({
-                            "status": outcome.status, "reason": outcome.reason,
-                            "changeSetId": outcome.change_set_id, "expectedDigest": outcome.expected_digest,
-                            "baseRevision": outcome.base_revision, "proposalId": outcome.proposal_id,
-                            "sourceSessionId": output_source_id, "operatorReason": operator_reason, "replayed": outcome.replayed,
+                            "status": outcome.status,
+                            "reason": outcome.reason,
+                            "changeSetId": outcome.change_set_id,
+                            "expectedDigest": outcome.expected_digest,
+                            "baseRevision": outcome.base_revision,
+                            "proposalId": outcome.proposal_id,
+                            "sourceSessionId": output_source_id,
+                            "operatorReason": operator_reason,
+                            "replayed": outcome.replayed,
                         })
                     );
                     if matches!(

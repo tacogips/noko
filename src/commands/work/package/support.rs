@@ -3,10 +3,6 @@ use super::PackageScope;
 use noko_pkg::{install_plan::requirements, integrity::PackageInspection, lockfile::LockFile};
 use std::path::{Component, Path, PathBuf};
 
-/// Riela also refuses `..` in an in-package `--workflow-definition-dir`.
-pub(super) const DEFINITION_DIR_ERROR: &str =
-    "workflow definition directory must be relative to the package and must not contain '..'";
-
 fn has_parent_component(path: &Path) -> bool {
     path.components()
         .any(|component| matches!(component, Component::ParentDir))

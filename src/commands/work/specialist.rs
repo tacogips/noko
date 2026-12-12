@@ -212,18 +212,7 @@ impl Command {
             if let Some(root) = self.options.get("state-root") {
                 let _ = open_store(&cwd.join(root))?;
             }
-            let cards = if self.action == "catalog" {
-                match noko_registry::compact::SpecialistCatalog::list(&cwd) {
-                    Err(noko_registry::compact::CompactStorageError::Filesystem(
-                        noko_fsafe::FsafeError::Io { source, .. },
-                    )) if source.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-                    result => result,
-                }
-            } else {
-                let catalog = make_catalog(ctx, &cwd);
-                noko_registry::compact::SpecialistCatalog::refresh(&catalog, &cwd)
-            }
-            .map_err(|e| e.to_string())?;
+            let cards = specialist_cards_from_db(ctx, &cwd)?;
             return Ok(serde_json::json!({"cards": cards}));
         }
         let root = self
@@ -241,7 +230,6 @@ impl Command {
                     &cwd,
                     &execution::EnvironmentRunner {
                         ctx,
-                        root: root.clone(),
                         #[cfg(test)]
                         scenario: None,
                     },
@@ -256,7 +244,6 @@ impl Command {
                     &cwd,
                     &execution::EnvironmentRunner {
                         ctx,
-                        root: root.clone(),
                         #[cfg(test)]
                         scenario: None,
                     },
@@ -271,9 +258,21 @@ impl Command {
                     .options
                     .get("workflow")
                     .ok_or("--workflow is required")?;
-                let catalog = make_catalog(ctx, &cwd);
-                noko_registry::compact::SpecialistCatalog::select(&catalog, &cwd, workflow, None)
-                    .map_err(|e| format!("workflow selection: {e}"))?;
+                let session_store =
+                    crate::composition::session_store::LocalSessionStore::open_configured(ctx)
+                        .map_err(|e| e.to_string())?;
+                let cwd_ctx = Composition {
+                    cwd: cwd.clone(),
+                    ..ctx.clone()
+                };
+                crate::composition::execution::resolve::resolve_db_workflow(
+                    &cwd_ctx,
+                    &session_store,
+                    workflow,
+                    None,
+                    false,
+                )
+                .map_err(|e| format!("workflow selection: {e}"))?;
                 let config = self
                     .options
                     .get("specialist-config")
@@ -336,17 +335,81 @@ impl Command {
         }
     }
 }
-fn make_catalog(ctx: &Composition, cwd: &Path) -> noko_registry::catalog::Catalog {
-    let home = ctx.app_root.join("workflows");
-    let registry = noko_registry::mutable::MutableRegistry::new(
-        home.join("temporary-workflows"),
-        ctx.app_root.join("tmp"),
-    );
-    crate::composition::parents::with_installed_parents(
-        noko_registry::catalog::Catalog::new(cwd.to_path_buf(), home, registry),
-        &ctx.app_root,
-        cwd,
-    )
+fn specialist_cards_from_db(
+    ctx: &Composition,
+    cwd: &Path,
+) -> Result<Vec<noko_registry::compact::SpecialistCard>, String> {
+    let store = crate::composition::session_store::LocalSessionStore::open_configured(ctx)
+        .map_err(|e| e.to_string())?;
+    let visibility = crate::composition::execution::resolve::caller_visibility_for(cwd, None);
+    let filter = noko_store_sqlite::workflows::WorkflowListFilter {
+        visibility,
+        active: Some(true),
+        ..Default::default()
+    };
+    let records = noko_store_sqlite::workflows::list_visible_workflows(&store.store, &filter)
+        .map_err(|e| e.to_string())?;
+    let mut cards = Vec::with_capacity(records.len());
+    for record in records {
+        let value: serde_json::Value =
+            serde_json::from_str(&record.definition_json).unwrap_or_default();
+        let summary = value["shortSummary"]
+            .as_str()
+            .or_else(|| value["description"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        let tags = value["tags"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let domain = value["domain"].as_str().unwrap_or("").to_owned();
+        let scope = match record.source_scope {
+            Some(noko_store_sqlite::workflows::PackageScope::Project) => "project",
+            _ => "user",
+        }
+        .to_owned();
+        let source = match record.source_kind {
+            noko_store_sqlite::workflows::WorkflowSourceKind::User => {
+                noko_registry::catalog::CatalogSource::Mutable
+            }
+            noko_store_sqlite::workflows::WorkflowSourceKind::Package => {
+                noko_registry::catalog::CatalogSource::Package
+            }
+        };
+        cards.push(noko_registry::compact::SpecialistCard {
+            card: noko_registry::compact::Card {
+                scope,
+                origin_id: format!("db:{}", record.id),
+                workflow_id: record.id.clone(),
+                short_summary: summary,
+                tags,
+                domain,
+            },
+            workflow_name: record.id,
+            source,
+            revision: format!("sha256:{}", record.digest),
+            active: record.active,
+        });
+    }
+    cards.sort_by(|a, b| {
+        (
+            a.card.scope.as_str(),
+            a.card.origin_id.as_str(),
+            a.card.workflow_id.as_str(),
+        )
+            .cmp(&(
+                b.card.scope.as_str(),
+                b.card.origin_id.as_str(),
+                b.card.workflow_id.as_str(),
+            ))
+    });
+    Ok(cards)
 }
 fn open_store(root: &Path) -> Result<noko_store_sqlite::SqliteStore, String> {
     noko_fsafe::ensure_private_dir(root, &Default::default()).map_err(|e| e.to_string())?;

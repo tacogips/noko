@@ -47,7 +47,7 @@ pub(crate) fn parse(_: TopLevel, argv: &[String]) -> Parsed {
             "search" | "list" => "--scope --registry --refresh --output",
             "install" => "--scope --registry --source",
             "run" => {
-                "--variables --mock-scenario --config --env --sandbox --sandbox-options --sandbox-allow-plugin-bin --sandbox-deny-plugin-bin --sandbox-plugin-max-tier --session-store --artifact-root --output"
+                "--variables --mock-scenario --config --env --sandbox --sandbox-options --sandbox-allow-plugin-bin --sandbox-deny-plugin-bin --sandbox-plugin-max-tier --output"
             }
             _ => return Err(UsageError(help(TopLevel::Node).into())),
         };
@@ -355,5 +355,24 @@ impl NodeCommand {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_run_rejects_removed_path_flags() {
+        for argv in [
+            vec!["run", "x", "--session-store", "/tmp/s"],
+            vec!["run", "x", "--artifact-root", "/tmp/a"],
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+            assert!(
+                matches!(parse(TopLevel::Node, &argv), Err(UsageError(_))),
+                "expected UsageError for {argv:?}"
+            );
+        }
     }
 }

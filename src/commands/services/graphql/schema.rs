@@ -20,12 +20,18 @@ pub(super) async fn run(
     operation: Option<String>,
     variables: serde_json::Value,
 ) -> Result<ExitStatus, String> {
-    let store = LocalSessionStore::open(None, ctx).map_err(|e| e.to_string())?;
+    let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+    let event_root = ctx
+        .runtime_config()
+        .map_err(|e| e.to_string())?
+        .paths
+        .event_root
+        .clone();
     let schema = build_schema(
         ctx,
         &store,
         action != "schema",
-        ctx.cwd.clone(),
+        event_root,
         "default".into(),
     )
     .await?;
@@ -56,7 +62,7 @@ pub(in crate::commands::services) async fn build_schema(
     routine_root: String,
 ) -> Result<noko_graphql::GraphqlSchema, String> {
     let mutable = noko_registry::mutable::MutableRegistry::new(
-        ctx.app_root.join("workflows/temporary-workflows"),
+        ctx.app_root.join("tmp/graphql-registry"),
         ctx.app_root.join("tmp"),
     );
     let defaults = noko_server::configuration::provider::ConfigurationDefaults {
@@ -115,7 +121,13 @@ pub(super) async fn execute(
     variables: serde_json::Value,
     provider: Option<SessionViewProvider>,
 ) -> Result<async_graphql::Response, String> {
-    let schema = build_schema(ctx, store, false, ctx.cwd.clone(), "default".into()).await?;
+    let event_root = ctx
+        .runtime_config()
+        .map_err(|e| e.to_string())?
+        .paths
+        .event_root
+        .clone();
+    let schema = build_schema(ctx, store, false, event_root, "default".into()).await?;
     Ok(execute_request(&schema, query.to_owned(), None, variables, provider).await)
 }
 

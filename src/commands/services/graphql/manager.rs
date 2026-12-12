@@ -4,7 +4,7 @@ use crate::{
     commands::{Invocation, Parsed, UsageError},
     composition::{Composition, session_store::LocalSessionStore},
 };
-use std::{collections::BTreeMap, future::Future, path::Path, pin::Pin};
+use std::{collections::BTreeMap, future::Future, pin::Pin};
 use tokio_util::sync::CancellationToken;
 
 struct ManagerCommand {
@@ -56,12 +56,12 @@ impl Invocation for ManagerHelp {
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
             let options = match self.action.as_str() {
-                "manager-session" => "--session-store --output",
+                "manager-session" => "--output",
                 "send-manager-message" => {
-                    "--workflow --execution --message --message-file --actions --attachments --idempotency-key --manager-session-id --manager-node-exec-id --session-store --output"
+                    "--workflow --execution --message --message-file --actions --attachments --idempotency-key --manager-session-id --manager-node-exec-id --output"
                 }
                 _ => {
-                    "--workflow --execution --communication-id --reason --idempotency-key --manager-session-id --session-store --output"
+                    "--workflow --execution --communication-id --reason --idempotency-key --manager-session-id --output"
                 }
             };
             let target = if self.action == "manager-session" {
@@ -105,7 +105,7 @@ pub(super) fn parse(top: TopLevel, action: &str, args: &[String]) -> Parsed {
     while let Some(arg) = it.next() {
         if arg.starts_with('-') {
             let allowed = match action {
-                "manager-session" => matches!(arg.as_str(), "--session-store" | "--output"),
+                "manager-session" => matches!(arg.as_str(), "--output"),
                 "send-manager-message" => matches!(
                     arg.as_str(),
                     "--workflow"
@@ -117,7 +117,6 @@ pub(super) fn parse(top: TopLevel, action: &str, args: &[String]) -> Parsed {
                         | "--idempotency-key"
                         | "--manager-session-id"
                         | "--manager-node-exec-id"
-                        | "--session-store"
                         | "--output"
                 ),
                 _ => matches!(
@@ -128,7 +127,6 @@ pub(super) fn parse(top: TopLevel, action: &str, args: &[String]) -> Parsed {
                         | "--reason"
                         | "--idempotency-key"
                         | "--manager-session-id"
-                        | "--session-store"
                         | "--output"
                 ),
             };
@@ -218,9 +216,7 @@ impl ManagerCommand {
     async fn execute_inner(&self, ctx: &Composition) -> Result<serde_json::Value, String> {
         noko_fsafe::ensure_private_dir(&ctx.app_root, &Default::default())
             .map_err(|e| e.to_string())?;
-        let store =
-            LocalSessionStore::open(self.options.get("--session-store").map(Path::new), ctx)
-                .map_err(|e| e.to_string())?;
+        let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
         let mut input = serde_json::Map::new();
         for (option, field) in [
             ("--workflow", "workflowId"),
@@ -295,9 +291,14 @@ impl ManagerCommand {
                 }
             }
         };
+        let event_root = ctx
+            .runtime_config()
+            .map_err(|e| e.to_string())?
+            .paths
+            .event_root
+            .clone();
         let schema =
-            super::schema::build_schema(ctx, &store, true, ctx.cwd.clone(), "default".into())
-                .await?;
+            super::schema::build_schema(ctx, &store, true, event_root, "default".into()).await?;
         let response =
             super::schema::execute_request(&schema, query.into(), None, variables, None).await;
         let result = serde_json::to_value(response).map_err(|e| e.to_string())?;

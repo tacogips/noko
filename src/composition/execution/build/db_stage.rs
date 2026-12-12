@@ -425,15 +425,18 @@ where
     let (promoted_workflow, promoted_payloads) =
         promote_registry_nodes(resolved.workflow, resolved.node_payloads)?;
 
-    let def_val =
+    let mut def_val =
         serde_json::to_value(&promoted_workflow).map_err(|e| DbStageError::Json(e.to_string()))?;
     let mut payloads_map = Map::new();
     for (node_id, payload) in &promoted_payloads {
         payloads_map.insert(node_id.to_string(), payload.clone());
     }
-    let payloads_val = Value::Object(payloads_map);
+    let mut payloads_val = Value::Object(payloads_map);
 
     let bundle_root = Root::open(path, true, None)?;
+    let canonical_bundle = bundle_root.stable_path()?;
+    relativize_bundle_paths(&mut def_val, &canonical_bundle);
+    relativize_bundle_paths(&mut payloads_val, &canonical_bundle);
     let assets = capture_referenced_assets(&bundle_root, &def_val, &payloads_val)?;
 
     let raw_def = serde_json::to_string(&def_val).map_err(|e| DbStageError::Json(e.to_string()))?;
@@ -633,6 +636,43 @@ fn capture_dir_tree(
         }
     }
     Ok(())
+}
+
+fn relativize_bundle_paths(value: &mut Value, bundle_root: &Path) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "executable"
+                        | "scriptPath"
+                        | "containerfilePath"
+                        | "workingDirectory"
+                        | "contextPath"
+                ) && let Some(raw) = v.as_str()
+                    && Path::new(raw).is_absolute()
+                    && let Ok(rel) = Path::new(raw).strip_prefix(bundle_root)
+                {
+                    let rel_str = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if !rel_str.is_empty() {
+                        *v = Value::String(rel_str);
+                        continue;
+                    }
+                }
+                relativize_bundle_paths(v, bundle_root);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                relativize_bundle_paths(item, bundle_root);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_asset_refs(

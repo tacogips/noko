@@ -21,15 +21,7 @@ impl Command {
         if !manifest::valid_package_name(name) {
             return Err("invalid package name".into());
         }
-        let workflow = self.option("workflow-definition-dir").unwrap_or(".");
-        let workflow_path = Path::new(workflow);
-        if workflow_path.is_absolute()
-            || workflow_path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(support::DEFINITION_DIR_ERROR.into());
-        }
+        let workflow = ".";
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
         let path = directory.join("noko-package.json");
         if path.exists() && !self.flag("overwrite") {
@@ -232,6 +224,7 @@ impl Command {
             limit: None,
         };
         let mut entries = Vec::new();
+        let mut sync_hints = Vec::new();
         let scopes: &[&str] = if self.flag("all") {
             &["project", "user"]
         } else {
@@ -247,9 +240,20 @@ impl Command {
                 continue;
             }
             let store = target.store();
-            let lock = store
-                .read(false, |_, _, _, snap| snap.decoded_or_default())
+            let (lock, lock_digest) = store
+                .read(false, |_, _, _, snap| {
+                    let digest = snap.selected_bytes.as_deref().map(sync::sha256_hex);
+                    Ok((snap.decoded_or_default()?, digest))
+                })
                 .map_err(|e| e.to_string())?;
+            if let Some(hint) = sync::check_store_sync_hint(
+                ctx,
+                target.db_scope(),
+                &target.root,
+                lock_digest.as_deref(),
+            ) {
+                sync_hints.push(hint);
+            }
             let config_root = if *selected_scope == "user" {
                 &ctx.home
             } else {
@@ -288,14 +292,25 @@ impl Command {
         entries.truncate(limit);
         let empty_list = self.operation == "list" && entries.is_empty();
         match self.option("output").unwrap_or("text") {
-            "json" if empty_list => println!(
-                "{}",
-                serde_json::json!({"command": "list", "dryRun": false, "message": "no packages found", "packages": [], "scope": self.group})
-            ),
-            "text" if empty_list => println!("no packages found"),
+            "json" if empty_list => {
+                let mut value = serde_json::json!({"command": "list", "dryRun": false, "message": "no packages found", "packages": [], "scope": self.group});
+                if !sync_hints.is_empty() {
+                    value["syncWarnings"] = serde_json::json!(sync_hints);
+                }
+                println!("{value}");
+            }
+            "text" if empty_list => {
+                println!("no packages found");
+                for hint in &sync_hints {
+                    eprintln!("package: warning ({}): {}", hint.scope, hint.hint);
+                }
+            }
             "json" => {
                 let packages: Vec<_> = entries.iter().map(|(_, entry)| entry).collect();
-                let value = serde_json::json!({"packages": packages});
+                let mut value = serde_json::json!({"packages": packages});
+                if !sync_hints.is_empty() {
+                    value["syncWarnings"] = serde_json::json!(sync_hints);
+                }
                 println!(
                     "{}",
                     serde_json::to_string(&value).map_err(|e| e.to_string())?
@@ -308,6 +323,9 @@ impl Command {
                 for (name, entry) in entries {
                     println!("{name}\t{}", entry.version.unwrap_or_default());
                 }
+                for hint in &sync_hints {
+                    eprintln!("package: warning ({}): {}", hint.scope, hint.hint);
+                }
             }
             _ => return Err("invalid output format".into()),
         }
@@ -319,7 +337,8 @@ impl Command {
         }
         let target = scope(ctx, cwd, self.option("scope"))?;
         let packages_root = target.root.join("packages");
-        let store = target.store();
+        let hook = sync::build_sync_hook(ctx, target.db_scope())?;
+        let store = target.store().with_db_sync_hook(&hook);
         let base = target.lock_root.as_path();
         // A typed path is relative to the working directory; a recorded local
         // reference is relative to the lockfile root.
@@ -493,7 +512,8 @@ impl Command {
     pub(super) async fn update(&self, ctx: &Composition, cwd: &Path) -> Result<(), String> {
         let name = self.one()?;
         let target = scope(ctx, cwd, self.option("scope"))?;
-        let store = target.store();
+        let hook = sync::build_sync_hook(ctx, target.db_scope())?;
+        let store = target.store().with_db_sync_hook(&hook);
         let base = target.lock_root.as_path();
         let lock = store
             .read(false, |_, _, _, snapshot| snapshot.decoded_or_default())
@@ -664,7 +684,8 @@ impl Command {
         .await
         .map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&target.root).map_err(|e| e.to_string())?;
-        let store = target.store();
+        let hook = sync::build_sync_hook(ctx, target.db_scope())?;
+        let store = target.store().with_db_sync_hook(&hook);
         let scan_mode = match self.option("pre-install-check").unwrap_or("off") {
             "off" => Mode::Off,
             "warn" => Mode::Warn,
