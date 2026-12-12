@@ -164,11 +164,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
         &ctx.cwd,
     );
     let adapter = Adapter {
-        artifacts: SessionArtifacts::new(
-            &dir,
-            artifact.clone(),
-            owned.map(|roots| roots.artifact_root),
-        ),
+        artifacts: SessionArtifacts::new(&dir, artifact.clone(), Some(artifact.clone())),
     };
     let hours = command
         .value("retention-hours")

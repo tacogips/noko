@@ -1,3 +1,7 @@
+#![forbid(unsafe_code)]
+
+mod common;
+use common::config_db::IsolatedNokoEnv;
 use std::{
     fs,
     path::PathBuf,
@@ -5,24 +9,18 @@ use std::{
 };
 
 struct Harness {
-    home: tempfile::TempDir,
+    home: IsolatedNokoEnv,
     root: PathBuf,
-    store: PathBuf,
 }
 
 impl Harness {
     fn new() -> Self {
-        let home = tempfile::tempdir().unwrap();
-        let root = home.path().canonicalize().unwrap();
-        let store = root.join("sessions");
-        Self { home, root, store }
+        let home = IsolatedNokoEnv::new();
+        let root = home.root().to_path_buf();
+        Self { home, root }
     }
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_noko"));
-        command
-            .env_clear()
-            .env("HOME", self.home.path().canonicalize().unwrap());
-        command
+        self.home.command()
     }
     fn register_apple(&self) {
         for args in [
@@ -50,16 +48,17 @@ impl Harness {
         let fixture = self.root.join("workflow");
         fs::create_dir_all(&fixture).unwrap();
         fs::write(fixture.join("workflow.json"), workflow).unwrap();
+        self.home.register_workflow_path(&fixture);
         self.command()
             .arg("run")
-            .arg(fixture)
-            .arg("--session-store")
-            .arg(&self.store)
+            .arg("apple_fixture")
             .output()
             .unwrap()
     }
     fn assert_no_session(&self) {
-        let db = noko_store_sqlite::schema::open_strict_read_only(&self.store).unwrap();
+        let db =
+            noko_store_sqlite::schema::open_db_file_strict_read_only(self.home.database_path())
+                .unwrap();
         let count: i64 = db
             .connection()
             .query_row(
@@ -114,13 +113,7 @@ fn run_apple_concrete_runtime_without_admission_exit_125() {
 fn run_apple_admission_misconfigured_exit_125() {
     let h = Harness::new();
     h.register_apple();
-    let config = h.root.join(".noko/config.toml");
-    fs::write(&config, "[sandbox.apple_container]\nenabled = true\ncli_path = 'relative'\nallowed_versions = ['1.6.1']\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    h.home.set_config_with_extra("[sandbox.apple_container]\nenabled = true\ncli_path = 'relative'\nallowed_versions = ['1.6.1']\n");
     let output = h.run(DEFAULT_WORKFLOW);
     assert_not_admitted(&output);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -139,14 +132,13 @@ fn run_apple_admission_misconfigured_exit_125() {
 fn run_non_apple_workflow_unaffected() {
     let h = Harness::new();
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
+    h.home.register_workflow_path(&fixture);
     let output = h
         .command()
         .arg("run")
-        .arg(&fixture)
+        .arg("simple")
         .arg("--mock-scenario")
         .arg(fixture.join("scenario.json"))
-        .arg("--session-store")
-        .arg(&h.store)
         .args(["--output", "json"])
         .output()
         .unwrap();
@@ -159,7 +151,8 @@ fn run_non_apple_workflow_unaffected() {
             .as_str()
             .is_some_and(|id| !id.is_empty())
     );
-    let db = noko_store_sqlite::schema::open_strict_read_only(&h.store).unwrap();
+    let db =
+        noko_store_sqlite::schema::open_db_file_strict_read_only(h.home.database_path()).unwrap();
     let count: i64 = db
         .connection()
         .query_row(

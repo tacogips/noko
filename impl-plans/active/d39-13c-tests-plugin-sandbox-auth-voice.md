@@ -78,3 +78,11 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 - Partial migration: `cli_auth`, `cli_voice`, `cli_success_voice`, `cli_sandbox_container`, and `run_direct` have initial changes; their behavior remains unverified. The remaining ten files still need migration.
 - Blocked: the helper uses `TMPDIR`, currently outside the authorized artifact root; the authorized root is too long for macOS Unix sockets. Authorize a short external scratch directory and its verification environment before resuming. Per-edit evidence is under `tmp/d39-config-only-db-workflows/d39-13c-tests-plugin-sandbox-auth-voice/`.
+
+### Session 2026-12-12: migration resumed
+
+- The short scratch directory was authorized in the amendment above, resolving the prior scratch-path blocker.
+- Edited the ten previously outstanding test files to use isolated configuration and database-backed workflow registration; reviewed the five earlier partial migrations for the same contract. Behavioral verification remains pending.
+- The scoped formatting check passed. The required 14-target nextest run is building; its results are not yet available. Completion criteria remain open until verification finishes.
+- Blocked: `examples/event/conformance.toml` still contains removed `--event-root` and `--session-store` options, while `tests/examples_conformance.rs` currently strips them. The canonical example requires a repair outside this plan's authorized write paths, and the test must stop masking the stale options. Resume after the example path is authorized or its owning plan supplies the repair.
+- The focused `run_grants` nextest run was interrupted after blocker discovery (exit 130); behavioral verification remains incomplete.

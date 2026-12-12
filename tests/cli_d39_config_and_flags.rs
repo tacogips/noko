@@ -1,0 +1,243 @@
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
+
+use config_db::IsolatedNokoEnv;
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    process::Output,
+};
+
+fn run(env: &IsolatedNokoEnv, args: &[&str]) -> Output {
+    env.command().args(args).output().unwrap()
+}
+
+fn code(output: &Output, expected: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn d39_config_path_and_validate_reachable_on_invalid_file() {
+    let env = IsolatedNokoEnv::new();
+    for (content, mode) in [("[paths\n", 0o600), ("[paths]\n", 0o644)] {
+        fs::write(env.config_path(), content).unwrap();
+        fs::set_permissions(env.config_path(), fs::Permissions::from_mode(mode)).unwrap();
+        code(&run(&env, &["config", "path"]), 0);
+        let diagnostic = run(&env, &["config", "validate", "--output", "json"]);
+        code(&diagnostic, 1);
+        let report: serde_json::Value = serde_json::from_slice(&diagnostic.stdout).unwrap();
+        assert_eq!(report["valid"], false);
+        assert_eq!(report["path"], env.config_path().to_str().unwrap());
+        assert_eq!(report["exists"], true);
+        assert!(!report["errors"].as_array().unwrap().is_empty());
+        code(&run(&env, &["workflow", "list"]), 2);
+        code(&run(&env, &["run", "demo"]), 2);
+        assert!(!env.database_path().exists());
+        code(&run(&env, &["config", "init", "--force"]), 0);
+        assert_eq!(
+            fs::metadata(env.config_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        code(&run(&env, &["config", "validate"]), 0);
+    }
+}
+
+#[test]
+fn d39_config_init_force_refuses_symlink() {
+    let env = IsolatedNokoEnv::new();
+    let target = env.root().join("target.toml");
+    fs::write(&target, "sentinel").unwrap();
+    fs::remove_file(env.config_path()).unwrap();
+    symlink(&target, env.config_path()).unwrap();
+    code(&run(&env, &["config", "init", "--force"]), 1);
+    assert!(
+        fs::symlink_metadata(env.config_path())
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(target).unwrap(), "sentinel");
+}
+
+#[test]
+fn d39_config_locator_rejects_relative_xdg() {
+    let env = IsolatedNokoEnv::new();
+    for sub in ["path", "validate"] {
+        let output = env
+            .command()
+            .env("XDG_CONFIG_HOME", "relative")
+            .args(["config", sub])
+            .output()
+            .unwrap();
+        code(&output, 2);
+    }
+    assert!(!env.home_dir().join(".config/noko/config.toml").exists());
+}
+
+#[test]
+fn d39_config_set_and_show_effective() {
+    let env = IsolatedNokoEnv::new();
+    env.set_config_with_extra("[tools]\ngit_executable = \"/usr/bin/git\"\n");
+    let new_db = env.root().join("data/db/changed.sqlite");
+    code(
+        &run(
+            &env,
+            &["config", "set", "paths.database", new_db.to_str().unwrap()],
+        ),
+        0,
+    );
+    let config = fs::read_to_string(env.config_path()).unwrap();
+    assert!(config.contains("/usr/bin/git"));
+    assert_eq!(
+        fs::metadata(env.config_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let output = run(&env, &["config", "show", "--effective"]);
+    code(&output, 0);
+    assert!(String::from_utf8_lossy(&output.stdout).contains(new_db.to_str().unwrap()));
+    code(
+        &run(&env, &["config", "set", "tools.git_executable", ""]),
+        0,
+    );
+    assert!(
+        !fs::read_to_string(env.config_path())
+            .unwrap()
+            .contains("/usr/bin/git")
+    );
+    for (key, value) in [("unknown.key", "value"), ("paths.database", "relative")] {
+        code(&run(&env, &["config", "set", key, value]), 2);
+    }
+}
+
+#[test]
+fn d39_removed_cli_flags_rejected_with_exit_2() {
+    let env = IsolatedNokoEnv::new();
+    let commands: &[&[&str]] = &[
+        &["run", "demo"],
+        &["rrun", "demo"],
+        &["node", "demo"],
+        &["call-step", "demo"],
+        &["workflow-call", "demo"],
+        &["events"],
+        &["serve"],
+        &["session", "list"],
+        &["session", "prune"],
+        &["session", "monitor"],
+        &["task", "list"],
+        &["gc"],
+        &["graphql"],
+        &["workflow", "list"],
+        &["workflow", "register", "missing.json"],
+        &["package", "run", "demo"],
+    ];
+    for args in commands {
+        for flag in [
+            "--session-store",
+            "--artifact-root",
+            "--workflow-definition-dir",
+            "--event-root",
+            "--runtime-environment-file",
+            "--from-registry",
+            "--mutable",
+            "--exclude-mutable",
+        ] {
+            let mut command = env.command();
+            command.args(*args).arg(flag);
+            command.arg("unused");
+            let output = command.output().unwrap();
+            code(&output, 2);
+            let diagnostic = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(diagnostic.contains(flag), "{args:?}: {diagnostic}");
+        }
+    }
+}
+
+#[test]
+fn d39_removed_env_vars_have_zero_effect() {
+    let env = IsolatedNokoEnv::new();
+    let git = env.root().join("configured-git");
+    let marker = env.root().join("configured-git-called");
+    fs::write(
+        &git,
+        format!("#!/bin/sh\ntouch {}\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    env.set_config_with_extra(&format!("[tools]\ngit_executable = {:?}\nvoice_helper_path = \"/usr/bin/true\"\n[plugin.catalog]\nurl = \"https://example.org/catalog\"\n[sandbox.default_container]\nruntime = \"docker\"\nimage = \"configured:1\"\n", git.to_str().unwrap()));
+    let legacy_root = env.root().join("legacy-auth");
+    let legacy_root_text = legacy_root.to_str().unwrap();
+    let vars = [
+        ("NOKO_WEB_AUTH_ROOT", legacy_root_text),
+        ("NOKO_PLUGIN_REGISTRY_URL", "https://example.invalid/legacy"),
+        ("NOKO_GIT_EXECUTABLE", "/nonexistent/legacy-git"),
+        ("RIELA_GIT_EXECUTABLE", "/nonexistent/legacy-riela-git"),
+        ("NOKO_VOICE_HELPER_PATH", "/nonexistent/legacy-voice"),
+        ("NOKO_DEFAULT_CONTAINER_PROFILE", "legacy"),
+        ("NOKO_DEFAULT_CONTAINER_RUNTIME", "podman"),
+        ("NOKO_DEFAULT_CONTAINER_IMAGE", "legacy:1"),
+    ];
+    let baseline = run(&env, &["config", "show", "--effective", "--output", "json"]);
+    code(&baseline, 0);
+    let overridden = env
+        .command()
+        .envs(vars)
+        .args(["config", "show", "--effective", "--output", "json"])
+        .output()
+        .unwrap();
+    code(&overridden, 0);
+    let baseline: serde_json::Value = serde_json::from_slice(&baseline.stdout).unwrap();
+    let overridden: serde_json::Value = serde_json::from_slice(&overridden.stdout).unwrap();
+    assert_eq!(baseline, overridden);
+    for args in [
+        &["voice", "devices"][..],
+        &["plugin", "exec", "missing", "--offline"][..],
+        &["sandbox", "container", "show", "--resolve"][..],
+    ] {
+        let plain = env.command().args(args).output().unwrap();
+        let changed = env.command().envs(vars).args(args).output().unwrap();
+        assert_eq!(plain.status.code(), changed.status.code(), "{args:?}");
+        assert_eq!(plain.stdout, changed.stdout, "{args:?}");
+        assert_eq!(plain.stderr, changed.stderr, "{args:?}");
+    }
+    let checkout = env
+        .command()
+        .envs(vars)
+        .args(["package", "checkout", "https://github.com/example/fixture"])
+        .output()
+        .unwrap();
+    assert!(!checkout.status.success());
+    assert!(
+        marker.exists(),
+        "package checkout did not invoke the configured git executable"
+    );
+    let invite = env
+        .command()
+        .envs(vars)
+        .env("NOKO_WEB_ORIGIN", "http://localhost:8787")
+        .args(["auth", "invite", "alice"])
+        .output()
+        .unwrap();
+    code(&invite, 0);
+    assert!(!legacy_root.exists());
+    assert!(env.web_auth_root().exists());
+}

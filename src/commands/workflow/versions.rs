@@ -140,6 +140,7 @@ impl Invocation for Versions {
                             .map(|r| {
                                 json!({
                                     "id": r.id,
+                                    "snapshotId": r.id,
                                     "current": r.id == state.snapshot.current.id,
                                 })
                             })
@@ -156,6 +157,7 @@ impl Invocation for Versions {
                             .ok_or_else(|| format!("unknown version '{version_id}'"))?;
                         Ok(json!({
                             "id": rev.id,
+                            "snapshotId": rev.id,
                             "document": rev.document,
                         }))
                     }

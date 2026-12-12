@@ -3,8 +3,10 @@
 #![forbid(unsafe_code)]
 mod cli_gc_support;
 mod common;
-use cli_gc_support::{Workspace, artifact, mark, sessions, skipped, store};
+use cli_gc_support::{artifact, mark, sessions, skipped, store};
+use common::config_db::IsolatedNokoEnv;
 use noko_session::SessionStatus::Completed;
+use std::path::PathBuf;
 
 const AGE: [&str; 2] = ["--results-max-age-days", "1"];
 
@@ -27,44 +29,68 @@ fn narrow_scope_with_an_explicit_store_is_a_usage_error() {
     assert!(!env.database_path().exists());
 }
 
+fn configured_store(env: &IsolatedNokoEnv) -> PathBuf {
+    let store_path = env.root().join("sessions");
+    store(&store_path, &[("done", Completed)]);
+    let database = store_path.join("runtime-message-log.sqlite");
+    let config = env.default_config_toml().replace(
+        &format!(
+            "database = {:?}",
+            env.database_path().to_string_lossy().as_ref()
+        ),
+        &format!("database = {:?}", database.to_string_lossy().as_ref()),
+    );
+    env.set_config(&config);
+    store_path
+}
+
+fn ok(env: &IsolatedNokoEnv, args: &[&str]) -> serde_json::Value {
+    let output = env.command().args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 #[test]
 fn kept_directories_stay_pending_and_listed() {
-    let ws = Workspace::new();
-    let explicit = ws.project.join("elsewhere");
-    store(&explicit, &[("done", Completed)]);
-    let kept = artifact(&ws.app.join("artifacts"), "done");
-    let args = [&["gc", "--session-store", "elsewhere"][..], &AGE].concat();
+    let env = IsolatedNokoEnv::new();
+    let store_path = configured_store(&env);
+    let kept = artifact(env.artifact_root(), "done");
+    mark(&kept, "done", &env.root().join("elsewhere"));
+    let args = [&["gc", "--scope", "user"][..], &AGE].concat();
     let dry = [&args[..], &["--dry-run"]].concat();
-    let expected = skipped(&kept, "done", "artifactRootNotBoundToStore");
-    ws.ok(&args);
-    for value in [ws.ok(&dry), ws.ok(&args), ws.ok(&dry)] {
+    let expected = skipped(&kept, "done", "artifactOwnedByAnotherStore");
+    ok(&env, &args);
+    for value in [ok(&env, &dry), ok(&env, &args), ok(&env, &dry)] {
         let target = &value["targets"][0];
         assert_eq!(target["results"]["pendingCleanupCount"], 1, "{value}");
         assert_eq!(target["skippedArtifacts"], expected, "{value}");
     }
-    // Listed even when the run has no results policy to apply.
-    let value = ws.ok(&["gc", "--session-store", "elsewhere", "--dry-run"]);
+    let value = ok(&env, &["gc", "--scope", "user", "--dry-run"]);
     assert_eq!(value["targets"][0]["skippedArtifacts"], expected, "{value}");
     std::fs::remove_dir_all(kept.parent().unwrap()).unwrap();
-    let value = ws.ok(&args);
+    let value = ok(&env, &args);
     let target = &value["targets"][0];
     assert_eq!(target["results"]["pendingCleanupCount"], 0, "{value}");
     assert!(target.get("skippedArtifacts").is_none(), "{value}");
+    assert_eq!(sessions(&store_path), 0);
 }
 
 #[test]
 fn marker_of_another_store_protects_a_directory_in_an_owned_root() {
-    let ws = Workspace::new();
-    let user = ws.app.join("sessions");
-    store(&user, &[("done", Completed)]);
-    let file = artifact(&ws.app.join("artifacts"), "done");
-    mark(&file, "done", &ws.project.join("elsewhere"));
-    let value = ws.ok(&[&["gc", "--scope", "user"][..], &AGE].concat());
+    let env = IsolatedNokoEnv::new();
+    let store_path = configured_store(&env);
+    let file = artifact(env.artifact_root(), "done");
+    mark(&file, "done", &env.root().join("elsewhere"));
+    let value = ok(&env, &[&["gc", "--scope", "user"][..], &AGE].concat());
     assert!(file.exists(), "{value}");
     assert_eq!(
         value["targets"][0]["skippedArtifacts"],
         skipped(&file, "done", "artifactOwnedByAnotherStore"),
         "{value}"
     );
-    assert_eq!(sessions(&user), 0);
+    assert_eq!(sessions(&store_path), 0);
 }

@@ -189,7 +189,9 @@ pub(crate) fn resolve_db_workflow(
                                     .into(),
                             )
                         })?;
-                if observed_lock_digest != Some(sync_state.lock_digest.as_str()) {
+                let observed_hex = observed_lock_digest
+                    .map(|d| d.strip_prefix("sha256:").unwrap_or(d));
+                if observed_hex != Some(sync_state.lock_digest.as_str()) {
                     return Err(ResolutionError::PendingPackageSync(
                         "package store lock digest does not match database sync state; run 'noko package sync'".into(),
                     ));

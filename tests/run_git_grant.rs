@@ -1,19 +1,21 @@
 //! `run` binds noko/git-commit only when the operator opts in.
 #![cfg(unix)]
+#![forbid(unsafe_code)]
 
+mod common;
 mod support_git;
 
+use common::config_db::IsolatedNokoEnv;
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 use support_git::{Repository, git, workflow};
 
 struct Harness {
     _temp: tempfile::TempDir,
     root: PathBuf,
-    /// The plugin listener's Unix socket needs a short HOME.
-    home: tempfile::TempDir,
+    home: IsolatedNokoEnv,
 }
 
 impl Harness {
@@ -21,10 +23,7 @@ impl Harness {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("flow")).unwrap();
-        let home = tempfile::Builder::new()
-            .prefix("nk-git-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let home = IsolatedNokoEnv::new();
         Self {
             _temp: temp,
             root,
@@ -34,18 +33,14 @@ impl Harness {
 
     fn run(&self, definition: &str, working: &Path, flags: &[&str]) -> Output {
         std::fs::write(self.root.join("flow/workflow.json"), definition).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .env_clear()
-            .env("HOME", self.home.path().canonicalize().unwrap())
+        self.home.register_workflow_path(&self.root.join("flow"));
+        self.home
+            .command()
             .env("PATH", "/usr/bin:/bin")
             .arg("run")
-            .arg(self.root.join("flow"))
+            .arg("gitfixture")
             .arg("--working-dir")
             .arg(working)
-            .arg("--session-store")
-            .arg(self.root.join("sessions"))
-            .arg("--artifact-root")
-            .arg(self.root.join("artifacts"))
             .args(["--output", "json"])
             .args(flags)
             .output()
@@ -114,8 +109,8 @@ fn opted_in_commit_uses_the_repository_identity_and_reports_the_grant() {
     );
     assert_eq!(result["hostGrants"]["git"]["commit"], true, "{result}");
     assert_eq!(result["hostGrants"]["git"]["push"], false, "{result}");
-    let record = h.root.join(format!(
-        "artifacts/host-grants/{}.json",
+    let record = h.home.artifact_root().join(format!(
+        "host-grants/{}.json",
         result["sessionId"].as_str().unwrap()
     ));
     assert!(record.is_file());
@@ -159,7 +154,7 @@ fn push_needs_its_own_opt_in_and_refuses_local_remotes() {
     assert_eq!(git(&repository.remote, &["rev-parse", "main"]), remote_head);
     // The failed run committed first, so its authority is still on record.
     assert_eq!(git(&repository.work, &["rev-parse", "HEAD^"]), base);
-    let records: Vec<_> = std::fs::read_dir(h.root.join("artifacts/host-grants"))
+    let records: Vec<_> = std::fs::read_dir(h.home.artifact_root().join("host-grants"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
@@ -241,19 +236,17 @@ fn a_timed_out_git_step_reports_the_repository_state_in_the_session() {
         &["--allow-git-commit"],
     );
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
-    let record = std::fs::read_dir(h.root.join("artifacts/host-grants"))
+    let record = std::fs::read_dir(h.home.artifact_root().join("host-grants"))
         .unwrap()
         .next()
         .unwrap()
         .unwrap()
         .path();
-    let status = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env_clear()
-        .env("HOME", h.home.path().canonicalize().unwrap())
+    let status = h
+        .home
+        .command()
         .args(["session", "status"])
         .arg(record.file_stem().unwrap())
-        .arg("--session-store")
-        .arg(h.root.join("sessions"))
         .args(["--output", "json"])
         .output()
         .unwrap();

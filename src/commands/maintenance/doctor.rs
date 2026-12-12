@@ -266,7 +266,8 @@ fn package_sync_report(ctx: &Composition, working_dir: &Path, scope: &str) -> se
                 let synced_digest = db_path
                     .as_deref()
                     .and_then(|db| read_synced_lock_digest(db, pkg_scope, &root_str));
-                let synced = synced_digest.as_deref() == Some(lock_digest.as_str());
+                let normalized_lock = lock_digest.strip_prefix("sha256:").unwrap_or(&lock_digest);
+                let synced = synced_digest.as_deref() == Some(normalized_lock);
                 let mut entry = serde_json::json!({
                     "scope": name,
                     "store_root": canonical_root,

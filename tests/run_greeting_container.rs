@@ -1,12 +1,16 @@
 //! The installed Riela `greeting-container` package, run end to end by the
 //! `noko` binary against a mocked Docker client. No engine or network is used.
 #![cfg(target_os = "macos")]
+#![forbid(unsafe_code)]
+
+mod common;
+use common::config_db::IsolatedNokoEnv;
 
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 /// Answers what the real client would; `run` echoes the program arguments, the
@@ -40,16 +44,22 @@ esac
 struct Harness {
     _temp: tempfile::TempDir,
     root: PathBuf,
+    home: IsolatedNokoEnv,
 }
 
 impl Harness {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        for name in ["home", "bin", "work"] {
+        for name in ["bin", "work"] {
             fs::create_dir(root.join(name)).unwrap();
         }
-        let harness = Self { _temp: temp, root };
+        let home = IsolatedNokoEnv::new();
+        let harness = Self {
+            _temp: temp,
+            root,
+            home,
+        };
         let docker = harness.root.join("bin/docker");
         let script = FAKE_DOCKER
             .replace("@LOG@", harness.root.join("calls.log").to_str().unwrap())
@@ -73,23 +83,40 @@ impl Harness {
     }
 
     fn run(&self, workflow: &Path, environment: &[(&str, &str)]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .env_clear()
-            .env("HOME", self.root.join("home"))
-            .env("NOKO_STATE_DIR", self.root.join("home/state"))
+        let mut config = String::new();
+        for (name, value) in environment {
+            let key = match *name {
+                "NOKO_DEFAULT_CONTAINER_RUNTIME" => Some("runtime"),
+                "NOKO_DEFAULT_CONTAINER_IMAGE" => Some("image"),
+                _ => None,
+            };
+            if let Some(key) = key {
+                config.push_str(&format!("{key} = {value:?}\n"));
+            }
+        }
+        if !config.is_empty() {
+            self.home
+                .set_config_with_extra(&format!("[sandbox.default_container]\n{config}"));
+        }
+        self.home.register_workflow_path(workflow);
+        self.home
+            .command()
             .env("PATH", self.root.join("bin"))
-            .envs(environment.iter().copied())
+            .envs(
+                environment
+                    .iter()
+                    .copied()
+                    .filter(|(name, _)| !name.starts_with("NOKO_DEFAULT_CONTAINER_")),
+            )
             .current_dir(self.root.join("work"))
             .arg("run")
-            .arg(workflow)
+            .arg("greeting-container")
             .args([
                 "--variables",
                 r#"{"name":"Ada Lovelace","greetingIndex":2,"timezone":"Asia/Tokyo"}"#,
                 "--output",
                 "json",
-                "--session-store",
             ])
-            .arg(self.root.join("sessions"))
             .output()
             .unwrap()
     }
@@ -336,7 +363,11 @@ fn a_docker_context_selects_the_engine_for_build_and_run() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let metadata = harness.root.join("home/.docker/contexts/meta").join(digest);
+    let metadata = harness
+        .home
+        .home_dir()
+        .join(".docker/contexts/meta")
+        .join(digest);
     fs::create_dir_all(&metadata).unwrap();
     fs::write(
         metadata.join("meta.json"),

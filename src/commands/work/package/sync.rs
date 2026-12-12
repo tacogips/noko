@@ -19,7 +19,7 @@ use noko_pkg::{
 use noko_registry::{IntegrityStatus, PackageManifestView, bundle::resolved::BundleSource};
 use noko_store_sqlite::workflows::{
     AdmittedWorkflow, CallerVisibility, PackageOwner, PackageScope as DbPackageScope,
-    WorkflowCatalogError, read_package_sync_state, reconcile_verified_store_sync,
+    WorkflowCatalogError, reconcile_verified_store_sync,
 };
 #[cfg(test)]
 use noko_workflow::model::PluginId;
@@ -265,12 +265,19 @@ pub(super) fn check_store_sync_hint(
             hint: UNSYNCED_HINT,
         });
     }
-    let synced = noko_store_sqlite::schema::open_db_file(&db_path)
+    let normalized = normalize_lock_digest(digest);
+    let synced = noko_store_sqlite::schema::open_db_file_strict_read_only(&db_path)
         .ok()
-        .map(noko_store_sqlite::SqliteStore::from_database)
-        .and_then(|store| read_package_sync_state(&store, scope, &root_str).ok())
-        .flatten()
-        .is_some_and(|state| state.lock_digest == digest);
+        .and_then(|db| {
+            db.connection()
+                .query_row(
+                    "SELECT lock_digest FROM package_sync_state WHERE store_scope = ?1 AND store_root = ?2",
+                    [scope.as_str(), root_str.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+        })
+        .is_some_and(|stored| stored == normalized);
     if synced {
         None
     } else {
@@ -288,7 +295,6 @@ pub(super) fn run_sync(
     scope: SyncScope,
     output_json: bool,
 ) -> Result<ExitStatus, String> {
-    let session_store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     let plugin_catalog = default_plugin_catalog_for(ctx);
     let validation_ctx = ValidationContext {
         catalog: &plugin_catalog,
@@ -307,7 +313,7 @@ pub(super) fn run_sync(
             DbPackageScope::Project => (cwd.join(".noko"), cwd.clone()),
         };
         match sync_single_store(
-            &session_store,
+            ctx,
             *target_scope,
             &store_root,
             &lockfile_root,
@@ -379,7 +385,7 @@ struct VerifiedInstalledPackage {
 }
 
 fn sync_single_store(
-    session_store: &LocalSessionStore,
+    ctx: &Composition,
     scope: DbPackageScope,
     store_root: &Path,
     lockfile_root: &Path,
@@ -423,7 +429,7 @@ fn sync_single_store(
 
     let inner = reader.with_shared_guard_and_lock_digest(|guard, observed_lock_digest| {
         let outcome = reconcile_under_shared_guard(
-            session_store,
+            ctx,
             scope,
             &canonical_store_root,
             &store_root_str,
@@ -446,7 +452,7 @@ fn sync_single_store(
 
 #[allow(clippy::too_many_arguments)]
 fn reconcile_under_shared_guard(
-    session_store: &LocalSessionStore,
+    ctx: &Composition,
     scope: DbPackageScope,
     canonical_store_root: &Path,
     store_root_str: &str,
@@ -462,6 +468,9 @@ fn reconcile_under_shared_guard(
 
     let lock = read_verified_lockfile(lockfile_root, lock_digest)
         .map_err(|reason| SyncDiagnostic::store(scope, reason))?;
+    let session_store =
+        LocalSessionStore::open(ctx).map_err(|e| SyncDiagnostic::store(scope, e.to_string()))?;
+    let session_store = &session_store;
 
     let mut verified_packages = Vec::with_capacity(lock.packages.len());
     let mut in_batch_workflows: BTreeMap<String, PathBuf> = BTreeMap::new();

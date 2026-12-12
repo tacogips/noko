@@ -1,7 +1,7 @@
 # Implementation Plan: D39-14 Dedicated D39 End-to-End Regression Suite
 
 - **Plan ID**: `d39-14-d39-e2e-regression-suite`
-- **Status**: `Ready`
+- **Status**: `In Progress`
 - **Wave**: `5`
 - **Depends On**:
   - `d39-12-cutover-archtest-and-test-helper`
@@ -64,7 +64,7 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 - [ ] Both D39 E2E regression test files implemented with all 14 named test cases.
 - [ ] All tests pass under scoped nextest, clippy `-D warnings`, and `cargo fmt --check`.
-- [ ] Each file `< 1000` lines.
+- [x] Each file `< 1000` lines.
 
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
 
@@ -72,4 +72,4 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## Progress Log
 
-- _Pending Wave 5 execution._
+- 2026-12-12: Drafted all 14 named tests; both files remain below 1000 lines. Initial nextest ran 12 tests (7 passed, 5 failed); focused rerun ran five (1 passed, 4 failed). Recovery creates an alternate database before its authority gate, and package workflow resolution encounters a lock-digest mismatch; both require production repairs outside this plan's write paths. Flag and export fixtures also need correction. Scoped clippy and format checks remain pending. Evidence: `tmp/d39-config-only-db-workflows/d39-14-d39-e2e-regression-suite/nextest-2.log` and `nextest-focused-1.log`.
