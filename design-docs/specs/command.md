@@ -49,6 +49,7 @@ Leaf commands (no nested subcommands): `gql`, `rrun`, `gc`, `version`, `call-ste
 
 - **Help (`--help` / `-h`)**: Prints clean usage text on stdout and exits `0` on **every** command path, including `noko serve --help` (an intentional Rust-idiomatic fix over the legacy Swift quirk that exited `1` with JSON, per `D15`). Tokens after `--` are never treated as help requests.
 - **Version (`--version` / `-V` / `noko version`)**: Prints the version from root `VERSION`, the binary name, and `runtime: "rust"` (for JSON output). Passing `--version` or `-V` as the sole top-level flag prints the same version string as `noko version` and exits `0`; trailing arguments after `--version` or `-V` fail with exit `2`.
+- **Agent Skill (`--skill`)**: Prints the compile-time embedded Agent Skill markdown (`skills/noko/SKILL.md` for `noko --skill`, or `skills/noko-<command>/SKILL.md` for standalone `noko <command> --skill` and exact known nested subcommands such as `noko workflow show --skill`, `noko sandbox run --skill`, or `noko gql send-manager-message --skill`) verbatim to stdout, prints nothing to stderr, and exits `0` before command parsing, config admission, filesystem I/O, database opens, or network calls ([design-cli-skills.md](design-cli-skills.md)). Recognition uses exact command-token slice matching (never flattening tokens or consulting wildcard help fallbacks) with no preceding flags or `--`, so option values such as `--message '--skill'`, positional operands such as `noko config set <key> '--skill'`, unknown/wildcard/quoted-multiword tokens (`noko workflow definition typo --skill`, `noko workflow 'definition history' --skill`), and tokens after `--` are never intercepted; `--help`/`-h` before `--` takes precedence over `--skill`; trailing arguments after leading `noko --skill` (except `--help`/`-h`) and retired/unknown/hidden commands with `--skill` exit `2`.
 - **Output format (`--output`)**: Supports `jsonl` (default for machine/streaming commands), `json`, `text`, and `table` (available on `workflow list|status`, `package search|list`, `plugin list`, `session list|latest`, `loop list|history`, and `instance` commands). Defaults: `text` for `package`, `plugin`, `doctor`, `gc`, `storage`; `json` for `cache`, `environment`, `specialist`; `json|text` for `model` and `provider`.
 - **Scope (`--scope`)**: `project | user | auto` (and `all` where noted). `direct` is rejected with exit code `2`.
 - **Working directory**: `--working-dir` (alias `--working-directory`).
@@ -640,9 +641,10 @@ External provider and service credential variables keep their established names 
 ## 8. References
 
 - [architecture.md](architecture.md) — Workspace crate graph, `D20` plugin runtime, and GPUI desktop architecture
-- [decisions.md](decisions.md) — Binding owner decisions `D1`-`D21`
+- [decisions.md](decisions.md) — Binding owner decisions `D1`-`D39`
 - [dependencies.md](dependencies.md) — Crate selection and supply-chain policy
 - [design-bot-drone-orchestration.md](design-bot-drone-orchestration.md) — Future CLI design for `noko run`, `noko send`, `noko topic`, `noko drone`, and `noko mesh`
+- [design-cli-skills.md](design-cli-skills.md) — Agent Skill markdown files (`skills/noko*/SKILL.md`), compile-time embedding (`src/skills.rs`), and `--skill` CLI option contract
 
 ## Phase 7 operational limits (2026-12-02)
 
