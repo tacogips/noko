@@ -47,7 +47,16 @@ Imitate `KiroAcp` / `OpenCodeAcp` in `src/composition/execution/host.rs:204-348,
   - Include `Vendor::MuseAcp` in `ParityAgentExecutor` sandboxed vendor check, launcher-presence check (`self.overrides.muse()`), and working-dir selection.
   - Include `(AcpBackend::Muse, overrides.muse())` in `parity_agent_executor`, mapping `"muse"`, `Vendor::MuseAcp`, and `.with_muse_acp_launcher(driver)`.
   - Include `muse_grant(&ctx.app_root, id.clone())` and `(SdkWorkerKind::Muse, overrides.muse())` in `grants(...)`.
-- `build.rs`: include `ctx.parity_overrides.muse()` in the sandbox `policy.read_paths` launcher loop (line 202).
+- `build.rs`: include `ctx.parity_overrides.muse()` in the sandbox `policy.read_paths` launcher loop (line 202) and `"noko/muse-sdk-worker"` in the built-in allowed plugin list (line 570, keeping `build.rs` at 971 lines `< 1000`).
+
+#### `src/composition/execution/resolve.rs`, `src/composition/execution_factory.rs`, and `src/commands/workflow/db_helpers.rs` (Amendment Round 1)
+**Status**: NOT_STARTED
+Imitate `"noko/kiro-sdk-worker"`, `"noko/opencode-sdk-worker"`, and `"noko/pi-sdk-worker"` in `resolve.rs:763-765`, `execution_factory.rs:250-252`, and `db_helpers.rs:86-88`.
+- Add `"noko/muse-sdk-worker"` (single-line addition per file) to each composition/workflow built-in plugin allowlist so workflows authored with `pluginId: "noko/muse-sdk-worker"` validate and dispatch consistently across inline, DB-seeded, and CLI execution paths. Keep `resolve.rs` at 971 lines (`< 1000`).
+
+## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
+Aligned with Wave 5 `muse-05-adapter-and-server` amendment registering `"noko/muse-sdk-worker"` in `noko-plugin::catalog::BUILTIN_WORKFLOW_IDS`:
+- Added exact paths `src/composition/execution/resolve.rs`, `src/composition/execution_factory.rs`, and `src/commands/workflow/db_helpers.rs` to `muse-06-composition-wiring` `writePaths` (and noted the single-line `"noko/muse-sdk-worker"` allowlist addition in already-owned `src/composition/execution/build.rs`), keeping `muse-06` 100% disjoint from `muse-05` and sibling `muse-07`.
 
 #### `src/composition/serve/acp_registry.rs`
 **Status**: NOT_STARTED
@@ -71,7 +80,7 @@ Imitate `kiro-acp`/`opencode-acp` mappings in `bots.rs:284`, `drones/worker.rs:4
 ## Key Pitfalls and What Not To Do
 - **DO NOT touch `src/composition/mesh.rs`**: It is 976 lines; keep new tests in `tests/mesh_composition_wiring.rs`.
 - **No `std::env` in `src/composition/`**: Remember `noko-archtest` enforces `EnvIsolation` on `src/**` (except `src/main.rs`). Read `NOKO_MUSE_ACP_*` exclusively from the passed `&noko_sandbox::EnvMap` in `src/composition/env.rs`.
-- **Line limits**: Keep all touched `.rs` files strictly `< 1000` lines (`build.rs` is 969 lines — add only the single line `ctx.parity_overrides.muse(),`).
+- **Line limits**: Keep all touched `.rs` files strictly `< 1000` lines (`build.rs` is 969 lines and `resolve.rs` is 970 lines — add only the exact single-line `Muse` entries so both remain <= 971 lines).
 
 ## Test Matrix
 - `src/composition/env.rs` unit test: `NOKO_MUSE_ACP_CONFINED_LAUNCHER` + `NOKO_MUSE_ACP_WORKING_DIR` rejected without `NOKO_PARITY_MODE=1`, accepted with `NOKO_PARITY_MODE=1` and absolute paths, rejected when only one is set.
@@ -86,7 +95,8 @@ Imitate `kiro-acp`/`opencode-acp` mappings in `bots.rs:284`, `drones/worker.rs:4
 | Composition env | `src/composition/env.rs` | NOT_STARTED | unit |
 | Composition providers | `src/composition/providers.rs` | NOT_STARTED | unit |
 | Composition grants | `src/composition/grants.rs` | NOT_STARTED | unit |
-| Execution host & build | `src/composition/execution/{host,build}.rs` | NOT_STARTED | unit |
+| Execution host, build & resolve | `src/composition/execution/{host,build,resolve}.rs` | NOT_STARTED | unit |
+| Execution factory & workflow DB helpers | `src/composition/execution_factory.rs`, `src/commands/workflow/db_helpers.rs` | NOT_STARTED | unit |
 | ACP registry | `src/composition/serve/acp_registry.rs` | NOT_STARTED | unit |
 | Bots & drones | `src/composition/{bots,drones/worker,drones/readonly}.rs` | NOT_STARTED | unit |
 | Mesh quota wiring test | `tests/mesh_composition_wiring.rs` | NOT_STARTED | integration |
@@ -102,7 +112,7 @@ CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check
 Expected evidence: all five commands exit `0`, composition unit tests, `mesh_composition_wiring`, and `noko-archtest` pass with zero clippy warnings and zero fmt diffs.
 
 ## Completion Criteria
-- [ ] `src/composition/{env,providers,grants,execution/host,execution/build,serve/acp_registry,bots,drones/worker,drones/readonly}.rs` wired for `MuseAcp`
+- [ ] `src/composition/{env,providers,grants,execution/host,execution/build,execution/resolve,execution_factory,serve/acp_registry,bots,drones/worker,drones/readonly}.rs` and `src/commands/workflow/db_helpers.rs` wired for `MuseAcp` and `"noko/muse-sdk-worker"`
 - [ ] `tests/mesh_composition_wiring.rs` verifies Kiro zero-capacity (both `0/0` and explicit `0%`) yields `remaining_ratio == 0.0` / `rate_limited == true` and Muse usage yields measured headroom
 - [ ] `src/composition/mesh.rs` untouched; every touched `.rs` file strictly `< 1000` lines
 - [ ] `noko-archtest`, clippy, fmt, and scoped nextest all pass with exit code `0`
