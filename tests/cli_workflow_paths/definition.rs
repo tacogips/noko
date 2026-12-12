@@ -207,22 +207,28 @@ fn definition_rejects_unbound_catalog_options_and_invalid_all_workflows() {
             );
         }
     }
-    for args in [
-        vec![
-            "workflow",
-            "definition",
-            "prune",
-            "fixture",
-            "--all-workflows",
-        ],
-        vec![
-            "workflow",
-            "definition",
-            "purge-history",
-            "--all-workflows",
+    for (args, diagnostic) in [
+        (
+            vec![
+                "workflow",
+                "definition",
+                "prune",
+                "fixture",
+                "--all-workflows",
+            ],
+            "--all-workflows cannot be combined",
+        ),
+        (
+            vec![
+                "workflow",
+                "definition",
+                "purge-history",
+                "--all-workflows",
+                "--workflow-definition-dir",
+                ".",
+            ],
             "--workflow-definition-dir",
-            ".",
-        ],
+        ),
     ] {
         let output = env
             .command()
@@ -232,7 +238,9 @@ fn definition_rejects_unbound_catalog_options_and_invalid_all_workflows() {
             .unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("--all-workflows cannot be combined")
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
@@ -258,11 +266,11 @@ fn definition_update_resolves_shared_node() {
     for (name, json) in [
         (
             "shared",
-            r#"{"id":"shared","nodeRegistry":[{"id":"run","nodeFile":"run.json"}]}"#,
+            r#"{"id":"shared","nodeRegistry":[{"id":"run","nodeFile":"run.json"}],"steps":[{"id":"run","nodeId":"run"}]}"#,
         ),
         (
             "consumer",
-            r#"{"id":"consumer","nodeRegistry":[{"id":"local","nodeRef":{"workflowId":"shared","nodeId":"run"}}]}"#,
+            r#"{"id":"consumer","nodeRegistry":[{"id":"local","nodeRef":{"workflowId":"shared","nodeId":"run"}}],"steps":[{"id":"local","nodeId":"local"}]}"#,
         ),
     ] {
         let source = root.join(name);

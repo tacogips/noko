@@ -388,20 +388,25 @@ impl Invocation for Definition {
                                     .map_err(|_| {
                                         noko_registry::definition::service::EditError::InvalidInput
                                     })?;
+                                let parent_cell = std::cell::RefCell::new(|parent_id: &str| {
+                                    super::db_helpers::resolve_db_parent(
+                                        &ctx_for_resolver,
+                                        &store_for_resolver,
+                                        &visibility_for_resolver,
+                                        parent_id,
+                                    )
+                                });
+                                let shared_nodes =
+                                    crate::composition::execution::build::db_stage::ParentBackedSharedNodes(
+                                        &parent_cell,
+                                    );
                                 load_bundle(
                                     source,
                                     workflow_id_for_resolver.as_ref(),
                                     None,
                                     16 * 1024 * 1024,
-                                    &crate::composition::execution::build::db_stage::NoSharedNodes,
-                                    |parent_ref| {
-                                        super::db_helpers::resolve_db_parent(
-                                            &ctx_for_resolver,
-                                            &store_for_resolver,
-                                            &visibility_for_resolver,
-                                            parent_ref.as_str(),
-                                        )
-                                    },
+                                    &shared_nodes,
+                                    |parent_ref| (parent_cell.borrow_mut())(parent_ref.as_str()),
                                 )
                                 .map_err(|_| {
                                     noko_registry::definition::service::EditError::InvalidInput
