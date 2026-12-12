@@ -1,4 +1,7 @@
 #![cfg(unix)]
+#![forbid(unsafe_code)]
+#[path = "common/config_db.rs"]
+mod config_db;
 #[path = "support/short_socket.rs"]
 mod short_socket;
 
@@ -6,6 +9,7 @@ use std::{path::Path, process::Command};
 
 #[test]
 fn plugin_installed_from_local_source_runs_in_standalone_workflow() {
+    let env = config_db::IsolatedNokoEnv::new();
     let root = short_socket::home();
     let home = root.path().canonicalize().unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugin-action");
@@ -13,6 +17,7 @@ fn plugin_installed_from_local_source_runs_in_standalone_workflow() {
         Command::new(env!("CARGO_BIN_EXE_noko"))
             .env_clear()
             .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", env.xdg_dir())
             .env("NOKO_STATE_DIR", home.join("state"))
             .current_dir(&home)
             .args(args)
@@ -21,9 +26,11 @@ fn plugin_installed_from_local_source_runs_in_standalone_workflow() {
     };
     let install = run(&["plugin", "install", source.to_str().unwrap()]);
     assert!(install.status.success(), "{install:?}");
-    let flow = home.join(".noko/workflows/fixture");
+    let flow = home.join("fixture");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"fixture-action/run","config":{}}],"steps":[{"id":"run","nodeId":"run"}]}"#).unwrap();
+    let register = run(&["workflow", "register", flow.to_str().unwrap()]);
+    assert!(register.status.success(), "{register:?}");
     let output = run(&["run", "fixture", "--output", "json"]);
     assert!(output.status.success(), "{output:?}");
     // One-shot hosting is silent: callers parse stderr as the error object.
@@ -36,6 +43,7 @@ fn plugin_installed_from_local_source_runs_in_standalone_workflow() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn plugin_action_receives_help_flags_after_the_terminator() {
     use std::os::unix::fs::PermissionsExt;
+    let env = config_db::IsolatedNokoEnv::new();
     let root = short_socket::home();
     let home = root.path().canonicalize().unwrap();
     let source = home.join("source");
@@ -56,6 +64,7 @@ fn plugin_action_receives_help_flags_after_the_terminator() {
         Command::new(env!("CARGO_BIN_EXE_noko"))
             .env_clear()
             .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", env.xdg_dir())
             .env("NOKO_STATE_DIR", home.join("state"))
             .current_dir(&project)
             .args(args)

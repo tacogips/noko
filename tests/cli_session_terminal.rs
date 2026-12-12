@@ -44,6 +44,8 @@ fn resume_and_continue_of_a_completed_session_report_the_terminal_state() {
     let id = json(&first)["sessionId"].as_str().unwrap().to_owned();
     // The definition is not needed to report a finished session.
     std::fs::remove_dir_all(root.join("defs")).unwrap();
+    let deleted = run(&["workflow", "delete", "synthetic-worker"]);
+    assert!(deleted.status.success(), "{deleted:?}");
     for action in ["resume", "continue"] {
         let output = run(&["session", action, &id, "--output", "json"]);
         assert!(output.status.success(), "{action}: {output:?}");

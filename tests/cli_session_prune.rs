@@ -75,6 +75,24 @@ fn skipped_artifacts_stay_listed_until_the_directory_is_gone() {
             "{value}"
         );
     }
+    let original_config = std::fs::read_to_string(env.config_path()).unwrap();
+    let other_artifacts = env.root().join("other-artifacts");
+    cli_gc_support::private_dir(&other_artifacts);
+    env.set_config(&original_config.replace(
+        &format!(
+            "artifact_root = {:?}",
+            env.artifact_root().to_string_lossy()
+        ),
+        &format!("artifact_root = {:?}", other_artifacts.to_string_lossy()),
+    ));
+    let other_value = ok(&env, &dry);
+    assert_eq!(other_value["pendingCleanup"], 1, "{other_value}");
+    assert_eq!(
+        other_value["skippedArtifacts"],
+        skipped(&kept, "done", FOREIGN),
+        "{other_value}"
+    );
+    env.set_config(&original_config);
     std::fs::remove_dir_all(kept.parent().unwrap()).unwrap();
     let resolved = ok(&env, &args);
     assert_eq!(resolved["pendingCleanup"], 0, "{resolved}");

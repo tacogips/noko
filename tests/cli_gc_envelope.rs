@@ -286,7 +286,7 @@ fn keep_forever_override_fails_before_any_target_changes() {
     .unwrap();
     let output = env
         .command()
-        .args(["gc", "--scope", "project", "--results-max-age-days", "1"])
+        .args(["gc", "--scope", "all", "--results-max-age-days", "1"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
@@ -839,7 +839,6 @@ fn bound_artifact_directories_are_still_removed() {
         &format!("database = {:?}", database.to_string_lossy()),
     ));
     let owned = artifact(env.artifact_root(), "done");
-    cli_gc_support::mark(&owned, "done", &configured);
     let value = ok(&env
         .command()
         .args([

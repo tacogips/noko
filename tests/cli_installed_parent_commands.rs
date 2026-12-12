@@ -114,31 +114,45 @@ fn stderr(output: &Output) -> String {
 #[test]
 fn history_commands_load_a_derived_workflow_through_its_installed_parent() {
     let fixture = Fixture::new();
-    let snapshot = "0".repeat(64);
-    let commands: [&[&str]; 4] = [
-        &["workflow", "versions", CHILD],
-        &["workflow", "version", "show", CHILD, &snapshot],
-        &["workflow", "version", "diff", CHILD, &snapshot, &snapshot],
-        &["workflow", "restore", CHILD, &snapshot, "--yes"],
-    ];
-    // An authored workflow has no history, so a successful load still fails,
-    // but only after the definition and its parent have been resolved.
-    let expect = |message: &str| {
-        for args in commands {
-            let output = fixture.run(args);
-            assert!(!output.status.success(), "{args:?}");
-            assert!(
-                stderr(&output).contains(message),
-                "{args:?}: {}",
-                stderr(&output)
-            );
-        }
+    let env = IsolatedNokoEnv::new();
+    let child = fixture
+        .home
+        .join(".noko/nokoapp/workflows/workflows")
+        .join(CHILD);
+    let run = |args: &[&str]| {
+        env.command()
+            .args(args)
+            .current_dir(&fixture.work)
+            .output()
+            .unwrap()
     };
-    expect("parent unavailable");
-    fixture.install();
-    expect("workflow history requires an owned mutable workflow");
-    fixture.remove();
-    expect("parent unavailable");
+    let register = run(&["workflow", "register", child.to_str().unwrap()]);
+    assert!(!register.status.success());
+    let ok = |args: &[&str]| {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        output
+    };
+    ok(&[
+        "package",
+        "install",
+        fixture.package.to_str().unwrap(),
+        "--scope",
+        "user",
+    ]);
+    ok(&["workflow", "register", child.to_str().unwrap()]);
+    let versions = ok(&["workflow", "versions", CHILD, "--output", "json"]);
+    let versions: Value = serde_json::from_slice(&versions.stdout).unwrap();
+    let snapshot = versions["snapshots"][0]["snapshotId"].as_str().unwrap();
+    let check = || {
+        ok(&["workflow", "versions", CHILD]);
+        ok(&["workflow", "version", "show", CHILD, snapshot]);
+        ok(&["workflow", "version", "diff", CHILD, snapshot, snapshot]);
+        ok(&["workflow", "restore", CHILD, snapshot, "--yes"]);
+    };
+    check();
+    ok(&["package", "remove", "parent-package", "--scope", "user"]);
+    check();
 }
 
 #[test]
@@ -395,33 +409,46 @@ fn self_improve_refuses_a_derived_child_and_accepts_a_registered_target_beside_t
 #[test]
 fn session_gates_read_the_pinned_policy_beside_an_installed_parent() {
     let fixture = Fixture::new();
+    let env = IsolatedNokoEnv::new();
+    let run = |args: &[&str]| {
+        env.command()
+            .args(args)
+            .current_dir(&fixture.work)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        output
+    };
     let source = fixture.bundle("gated", "gated", true);
-    fixture.ok(&["workflow", "register", &source, "--mutable"]);
+    env.register_workflow_path(std::path::Path::new(&source));
     let scenario = fixture.work.join("scenario.json");
     write(
         &scenario,
         &json!({"mode":"strict", "nodes":{"review":[{"output":{"decision":"accepted"}}]}}),
     );
-    let store = fixture.work.join("sessions");
-    let store = store.to_str().unwrap();
-    fixture.install();
-    let session = fixture.json(&[
+    ok(&[
+        "package",
+        "install",
+        fixture.package.to_str().unwrap(),
+        "--scope",
+        "user",
+    ]);
+    let result = ok(&[
         "workflow",
         "run",
         "gated",
-        "--from-registry",
         "--mock-scenario",
         scenario.to_str().unwrap(),
-        "--session-store",
-        store,
         "--output",
         "json",
-    ])["sessionId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    ]);
+    let result: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let session = result["sessionId"].as_str().unwrap();
     let gates = || {
-        let output = fixture.run(&["loop", "gates", &session, "--session-store", store]);
+        let output = run(&["loop", "gates", session]);
         (
             output.status.code(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -434,7 +461,7 @@ fn session_gates_read_the_pinned_policy_beside_an_installed_parent() {
         !installed.2.contains("gate policy pending"),
         "{installed:?}"
     );
-    fixture.remove();
+    ok(&["package", "remove", "parent-package", "--scope", "user"]);
     assert_eq!(gates(), installed);
 }
 

@@ -69,7 +69,7 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 ## 7. Completion Criteria
 
 - [x] `tests/work_task_support/mod.rs` and all 20 integration test files migrated to `IsolatedNokoEnv`.
-- [ ] All 20 integration test targets pass under scoped nextest.
+- [x] All 20 integration test targets pass under scoped nextest.
 - [x] Every touched `.rs` file `< 1000` lines.
 
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
@@ -102,3 +102,7 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 - 2026-12-13: At checkpoint `e2bd624`, the loop-promotion regression passed (1 test), the full 20-target nextest passed (169 tests, 1 previously ignored), and `cargo fmt -p noko -- --check` passed. Logs: `tmp/d39-config-only-db-workflows/d39-13b-tests-session-task-gc-services/loop-readiness-current-01.log`, `aggregate-current-01.log`, and `fmt-current-01.log`. All 21 assigned Rust files use isolated configuration, forbid unsafe code, and are under 1000 lines. Formal review and workflow finalization remain pending.
 
 - 2026-12-13: Addressed test-integrity revisions by removing GraphQL app-root precreation and restoring GC refusal, takeover admission, and pending-loop assertions. GC passed 1 test and session loop passed 13; format passed. Fresh-home GraphQL failed opening `.noko` (`revision-graphql-diagnostic-01.log`); `src/commands/services/graphql/schema.rs` must ensure `ctx.app_root` exists. The takeover regression reported workflow validation failure only after a `takeoverTask` request (`revision-remote-02.log`); `src/commands/work/task/remote.rs` must reject the invalid workflow before that request. Both production paths are outside this plan. After upstream repair, rerun the failing focused tests, the three GraphQL/routine/coverage targets, and the full 20-target gate. Logs are under `tmp/d39-config-only-db-workflows/d39-13b-tests-session-task-gc-services/`.
+
+- 2026-12-13: At checkpoint `c509b1a`, the current production fixes resolve the prior GraphQL and takeover failures. The full 20-target nextest passed 169 tests with one previously ignored test; package format check passed. Logs: `tmp/d39-config-only-db-workflows/d39-13b-tests-session-task-gc-services/aggregate-step6-c509b1a.log` and `tmp/d39-config-only-db-workflows/d39-13b-tests-session-task-gc-services/fmt-step6-c509b1a.log`. Formal review and workflow finalization remain pending.
+
+- 2026-12-13: Restored review-requested coverage for unmarked bound-root GC, all-scope retention prevalidation, terminal sessions after workflow deletion, and pending cleanup after an artifact-root change (d39-13b-ti-01 through ti-04). Four focused regressions passed; the final 20-target run passed 169 tests with one previously ignored, and format check passed. Logs: `tmp/d39-config-only-db-workflows/d39-13b-tests-session-task-gc-services/revision-ti01-01.log` through `revision-ti04-01.log`, `revision-aggregate-02.log`, and `revision-fmt-02.log`. Independent review remains pending.

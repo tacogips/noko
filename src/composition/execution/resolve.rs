@@ -264,6 +264,21 @@ fn ensure_staged_cache_root(
     Ok((cache_root, empty))
 }
 
+/// Map a SQLite workflow record's provenance to the catalog scope used for callee ownership
+/// authorization. User-owned and user-scoped package workflows map to `CatalogScope::User` so
+/// authenticated API-key owners can bind and invoke them; project-scoped packages map to
+/// `CatalogScope::Project`.
+#[must_use]
+fn catalog_scope_for(record: &WorkflowRecord) -> CatalogScope {
+    match record.source_kind {
+        WorkflowSourceKind::User => CatalogScope::User,
+        WorkflowSourceKind::Package => match record.source_scope {
+            Some(PackageScope::Project) => CatalogScope::Project,
+            Some(PackageScope::User) | None => CatalogScope::User,
+        },
+    }
+}
+
 /// Resolve a target workflow from SQLite (plus caller-visible active DB workflows for external
 /// callees) and materialize them into a private `0700` staged catalog with ZERO filesystem scanning.
 pub(crate) fn stage_db_catalog(
@@ -281,7 +296,7 @@ pub(crate) fn stage_db_catalog(
     let mut sources = Vec::new();
     let primary_dir = ensure_content_addressed_bundle(&cache_root, &primary)?;
     sources.push(DirectSource {
-        scope: CatalogScope::Project,
+        scope: catalog_scope_for(&primary.record),
         name: primary.record.id.clone(),
         directory: primary_dir,
     });
@@ -312,7 +327,7 @@ pub(crate) fn stage_db_catalog(
         };
         if let Ok(dir) = ensure_content_addressed_bundle(&cache_root, &snapshot) {
             sources.push(DirectSource {
-                scope: CatalogScope::Project,
+                scope: catalog_scope_for(&snapshot.record),
                 name: snapshot.record.id,
                 directory: dir,
             });
@@ -385,7 +400,7 @@ pub(crate) fn stage_visible_db_catalog(
         };
         if let Ok(dir) = ensure_content_addressed_bundle(&cache_root, &snapshot) {
             sources.push(DirectSource {
-                scope: CatalogScope::Project,
+                scope: catalog_scope_for(&snapshot.record),
                 name: snapshot.record.id,
                 directory: dir,
             });

@@ -62,7 +62,7 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## 7. Completion Criteria
 
-- [ ] Both D39 E2E regression test files implemented with all 14 named test cases.
+- [x] Both D39 E2E regression test files implemented with all 14 named test cases.
 - [ ] All tests pass under scoped nextest, clippy `-D warnings`, and `cargo fmt --check`.
 - [x] Each file `< 1000` lines.
 
@@ -81,3 +81,7 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 - 2026-12-13: Scoped clippy passed. The required `cargo fmt -p noko -- --check` failed on sibling-owned `tests/cli_session_loop.rs:40`; serial reconciliation is needed. Evidence: `tmp/d39-config-only-db-workflows/d39-14-d39-e2e-regression-suite/clippy-20261213-verification.log` and `fmt-20261213-verification.log`.
 
 - 2026-12-13: Current scoped nextest ran 14 tests: 13 passed and `d39_package_temp_run_uses_ephemeral_sqlite_zero_pollution` failed with `EXECUTION_FAILED`. Scoped clippy and format checks passed. The temporary package execution route appears to use an unbound native host for container command nodes; confirming and repairing production execution may require files outside this plan's write paths. Completion remains blocked on a classified repair and passing suite. Evidence: `tmp/d39-config-only-db-workflows/d39-14-d39-e2e-regression-suite/nextest-current-20261213.log`, `clippy-current-20261213.log`, and `fmt-current-20261213.log`.
+
+- 2026-12-13: The current shared tree passes the previously failing temporary package test (1/1), the assigned suite (14/14), and scoped clippy. The required format check fails on sibling-owned `tests/cli_session_prune.rs:79`; serial reconciliation and a fresh format check are required. Evidence: `tmp/d39-config-only-db-workflows/d39-14-d39-e2e-regression-suite/focused-dispatch-20261213.log`, `nextest-dispatch-20261213.log`, `clippy-dispatch-20261213.log`, and `fmt-dispatch-20261213.log`. These results are from a moving shared tree.
+
+- 2026-12-13 redispatch: Scoped nextest passed 14/14 and clippy passed. The required format check failed on sibling-owned `tests/cli_installed_parent_commands.rs:411`; the sibling or serial join must format that file and rerun the check. Evidence: `tmp/d39-config-only-db-workflows/d39-14-d39-e2e-regression-suite/nextest-redispatch-01.log`, `clippy-redispatch-01.log`, and `fmt-redispatch-01.log`. Results are from a shared tree.

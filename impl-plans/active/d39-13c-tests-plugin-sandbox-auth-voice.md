@@ -66,7 +66,7 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 ## 7. Completion Criteria
 
 - [x] All 15 files migrated to `IsolatedNokoEnv` and D39 `config.toml` / DB workflow registration.
-- [ ] All 14 integration test targets pass under scoped nextest on a stable shared tree.
+- [x] All 14 integration test targets pass under scoped nextest on a stable shared tree.
 - [x] Every touched `.rs` file `< 1000` lines.
 
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
@@ -140,3 +140,8 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 - Removed the test's manual application-directory creation; assertions remain intact. The focused nextest run failed (exit 100; one test failed) with `Trusted built-in configuration unavailable`; see `ti-002-focused-current.log` in the plan-local evidence directory. Earlier aggregate passes included the workaround and do not verify this source.
 - Blocked on the out-of-scope `src/commands/services/graphql/schema.rs` `build_schema` prerequisite: it does not ensure `ctx.app_root` exists. Request a coordinator checkpoint fix or a scope amendment. After repair, rerun the focused test, both 14-target aggregates (default and `voice-test-support`), and the formatting check.
+
+### Session 2026-12-13: checkpoint c509b1a verification
+
+- The GraphQL application-directory prerequisite is present. The TI-002 focused regression passed one test; the default 14-target aggregate passed 119 tests and the voice-enabled aggregate passed 124 tests. The package formatting check passed. Logs: `c509-focused.log`, `c509-nextest.log`, `c509-voice.log`, and `c509-fmt.log` in the plan-local evidence directory.
+- Formal reviews and workflow finalization remain downstream.

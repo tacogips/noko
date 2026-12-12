@@ -249,7 +249,7 @@ fn external_callee_resolves_catalog_bundle_and_rejects_missing() {
     };
     let loaded = resolver.resolve(&request).unwrap();
     assert_eq!(loaded.definition.authored().id, worker);
-    assert!(loaded.authority.starts_with("Project:"));
+    assert!(loaded.authority.starts_with("User:"));
     let missing = WorkflowId::new("missing").unwrap();
     let request = CalleeRequest {
         callee_workflow_id: &missing,
