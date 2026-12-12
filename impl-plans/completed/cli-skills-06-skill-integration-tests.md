@@ -1,7 +1,7 @@
 # Implementation Plan: CLI-SKILLS-06 Integration and Contract Tests (`tests/cli_skill_option.rs`)
 
 - **Plan ID**: `cli-skills-06-skill-integration-tests`
-- **Status**: `Ready`
+- **Status**: `Completed`
 - **Wave**: `3`
 - **Depends On**:
   - `cli-skills-05-embed-and-cli-dispatch`
@@ -85,10 +85,13 @@ Expected: all 3 commands exit `0`, every test in `cli_skill_option` plus the Gra
 
 ## 6. Completion Criteria
 
-- [ ] `tests/cli_skill_option.rs` implements all 7 test groups covering exact match, YAML frontmatter, `gql` 5 manager routes, nested routes (including `sandbox run` and both registry-remove spellings), zero side effects, literal `--message '--skill'` on both aliases, observable linked-plugin forwarding after `--`, wildcard/quoted-token rejection, precedence/retired rejection, and 43-file bijection + hygiene.
-- [ ] File is `< 1000` lines with `#![forbid(unsafe_code)]`.
-- [ ] All verification commands exit `0`.
+- [x] `tests/cli_skill_option.rs` implements all 7 test groups covering exact match, YAML frontmatter, `gql` 5 manager routes, nested routes (including `sandbox run` and both registry-remove spellings), zero side effects, literal `--message '--skill'` on both aliases, observable linked-plugin forwarding after `--`, wildcard/quoted-token rejection, precedence/retired rejection, and 43-file bijection + hygiene.
+- [x] File is `< 1000` lines with `#![forbid(unsafe_code)]`.
+- [x] All verification commands exit `0`.
 
 ## 7. Progress Log
 
 - Plan created: 2026-12-13 (Status: `Ready`).
+
+- 2026-12-13: Implemented the seven integration test groups in `tests/cli_skill_option.rs` (367 lines, unsafe forbidden). Formal reviews and finalization remain downstream.
+- Verification: scoped nextest passed 9/9; `cargo fmt -p noko -- --check` and scoped clippy passed. Evidence: `tmp/noko-cli-skills/cli-skills-06-skill-integration-tests/` (nextest-agent-1.log, fmt-agent-1.log, clippy-agent-1.log). Formal review remains downstream.

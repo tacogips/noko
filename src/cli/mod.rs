@@ -1,4 +1,5 @@
 //! CLI argument dispatch.
+#![forbid(unsafe_code)]
 pub mod exit;
 mod help;
 mod hidden;
@@ -44,6 +45,18 @@ pub async fn main_entry(argv: Vec<String>) -> ExitStatus {
         }
         println!("{}", noko_buildinfo::format_version("noko"));
         return ExitStatus::Success;
+    }
+    if word == "--skill" {
+        if args.len() == 1 {
+            print!("{}", crate::skills::root());
+            return ExitStatus::Success;
+        }
+        if help_follows_flags(args) {
+            help::print();
+            return ExitStatus::Success;
+        }
+        eprintln!("unexpected argument to {word}\n{USAGE_HINT}");
+        return ExitStatus::Usage;
     }
     if word == "intent" {
         return intent_compat::reject(args);
@@ -106,6 +119,10 @@ pub async fn main_entry(argv: Vec<String>) -> ExitStatus {
             }
         }
     }
+    if is_standalone_skill_request(args) {
+        print!("{}", crate::skills::for_command(top));
+        return ExitStatus::Success;
+    }
     let invocation = match crate::commands::parse(top, &args[1..]) {
         Ok(invocation) => invocation,
         Err(error) => {
@@ -163,6 +180,46 @@ pub async fn main_entry(argv: Vec<String>) -> ExitStatus {
         SignalPolicy::Server => signals::run_serve(future, cancel).await,
         SignalPolicy::OneShot => signals::run(future, cancel).await,
     }
+}
+
+const NON_CATALOGUED_SKILL_PATHS: &[&[&str]] = &[
+    &["sandbox", "run"],
+    &["package", "registry", "remove"],
+    &["hook", "gemini"],
+    &["model", "show"],
+    &["provider", "save"],
+];
+
+fn is_standalone_skill_request(args: &[String]) -> bool {
+    if args.len() < 2 || args.last().map(String::as_str) != Some("--skill") {
+        return false;
+    }
+    let prefix = &args[..args.len() - 1];
+    if prefix.iter().any(|token| {
+        token.is_empty() || token.starts_with('-') || token.chars().any(|c| c.is_ascii_whitespace())
+    }) {
+        return false;
+    }
+    if prefix.len() == 1 {
+        return true;
+    }
+    let mut tokens: Vec<&str> = prefix.iter().map(String::as_str).collect();
+    if tokens[0] == "gql" {
+        tokens[0] = "graphql";
+    } else if tokens.len() > 2 && tokens[0] == "workflow" && tokens[1] == "package" {
+        tokens.remove(0);
+    }
+    if NON_CATALOGUED_SKILL_PATHS.contains(&tokens.as_slice()) {
+        return true;
+    }
+    inventory::cli_inventory().iter().any(|(path, _)| {
+        let route: Vec<&str> = path
+            .split_ascii_whitespace()
+            .skip(1)
+            .take_while(|token| !token.starts_with('-'))
+            .collect();
+        route.starts_with(&tokens)
+    })
 }
 
 fn is_help(arg: &str) -> bool {
@@ -233,6 +290,40 @@ mod dispatch_tests {
             // tests/cli_routine.rs); other parse errors are usage errors.
             assert_ne!(main_entry(argv).await, ExitStatus::Success, "{line}");
         }
+    }
+
+    #[test]
+    fn standalone_skill_requests_match_only_known_token_paths() {
+        for line in [
+            "workflow --skill",
+            "workflow show --skill",
+            "workflow definition history --skill",
+            "workflow package install --skill",
+            "package registry remove --skill",
+            "workflow package registry remove --skill",
+            "sandbox run --skill",
+            "graphql send-manager-message --skill",
+            "gql send-manager-message --skill",
+            "config set --skill",
+            "hook gemini --skill",
+            "model show --skill",
+            "provider save --skill",
+        ] {
+            assert!(is_standalone_skill_request(&args(line)), "{line}");
+        }
+        for line in [
+            "graphql send-manager-message --workflow w --execution e --message --skill",
+            "gql send-manager-message --workflow w --execution e --message --skill",
+            "config set paths.database --skill",
+            "workflow definition typo --skill",
+            "board unknown --skill",
+            "workflow show --skill extra",
+            "plugin exec reader -- --skill",
+        ] {
+            assert!(!is_standalone_skill_request(&args(line)), "{line}");
+        }
+        let quoted = ["workflow", "definition history", "--skill"].map(str::to_owned);
+        assert!(!is_standalone_skill_request(&quoted));
     }
 
     #[test]

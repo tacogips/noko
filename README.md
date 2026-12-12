@@ -453,9 +453,19 @@ All durable workflows live exclusively in the configured SQLite database (schema
 - Manage DB-backed workflows with `noko workflow {list, show, register, import, update, delete, validate, export}` (`noko workflow show <id>` pretty-prints by default and supports `--compact`).
 - Installed work packages synchronize their workflows atomically into SQLite on `noko package {install, update, ci, checkout, remove}` and can be reconciled idempotently with `noko package sync`. Direct directory or archive `noko package {run, temp-run}` stages workflows into connection-scoped `temp.ephemeral_workflows` without mutating durable tables.
 
+## Agent Skills (`--skill`)
+
+`noko` embeds 43 Agent Skill markdown documents (`skills/noko/SKILL.md` for root overview and intent routing, plus `skills/noko-<command>/SKILL.md` for all 42 public top-level commands) at compile time in `src/skills.rs`.
+
+- `noko --skill` prints the embedded root skill (`skills/noko/SKILL.md`).
+- `noko <command> --skill` and standalone nested subcommand invocations (for example, `noko workflow show --skill`, `noko sandbox run --skill`, or `noko gql send-manager-message --skill`) print the owning top-level command family's embedded `skills/noko-<command>/SKILL.md`.
+- `--skill` runs pre-dispatch before command parsing, config admission, filesystem I/O, SQLite database opens/migrations, or network calls, printing exact LF-terminated markdown to stdout and exiting `0` even without a `config.toml` or with a malformed config.
+- Literal option values (such as `--message '--skill'`), positional operands (such as `noko config set <key> '--skill'`), and passthrough arguments after `--` (such as `noko plugin exec <name> -- --skill`) are not intercepted. `--help`/`-h` before `--` takes precedence over `--skill`; unknown, wildcard, quoted-multiword, or retired commands with `--skill` exit `2`.
+
 ## Documentation and Specifications
 
-- Design specifications: [`design-docs/specs/`](design-docs/specs/) (`architecture.md`, `command.md`, `dependencies.md`, `decisions.md`, `design-aiagents-acp.md`, `design-config-db-workflows.md`, `design-lean-verification.md`)
+- Design specifications: [`design-docs/specs/`](design-docs/specs/) (`architecture.md`, `command.md`, `dependencies.md`, `decisions.md`, `design-aiagents-acp.md`, `design-cli-skills.md`, `design-config-db-workflows.md`, `design-lean-verification.md`)
+- Embedded Agent Skills: [`skills/noko/SKILL.md`](skills/noko/SKILL.md) (`skills/noko*/SKILL.md`)
 - Formal Lean 4 models: [`formal/NokoSpec/`](formal/NokoSpec/)
 - Implementation plans and schedule: [`impl-plans/README.md`](impl-plans/README.md) and [`impl-plans/SCHEDULE.md`](impl-plans/SCHEDULE.md)
 

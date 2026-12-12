@@ -1,7 +1,7 @@
 # Implementation Plan: CLI-SKILLS-04 Extension Command Family Agent Skills
 
 - **Plan ID**: `cli-skills-04-extensions`
-- **Status**: `Ready`
+- **Status**: `Completed`
 - **Wave**: `1`
 - **Depends On**: `[]`
 - **Design References**:
@@ -80,10 +80,12 @@ Expected: exits `0`, prints `OK 8`. Also verify `git -c core.fsmonitor=false dif
 
 ## 6. Completion Criteria
 
-- [ ] All 8 owned `SKILL.md` files created with valid YAML frontmatter, LF endings, single trailing `\n`, zero emojis, and zero prohibited terms (`gateway`, `riela`, `addon`, `kaiba`, `monja`).
-- [ ] All 8 skills accurately match live post-`D38`/`D39` parsers in `src/commands/`.
-- [ ] Verification Python check and `git diff --check` exit `0`.
+- [x] All 8 owned `SKILL.md` files created with valid YAML frontmatter, LF endings, single trailing `\n`, zero emojis, and zero prohibited terms (`gateway`, `riela`, `addon`, `kaiba`, `monja`).
+- [x] All 8 skills accurately match live post-`D38`/`D39` parsers in `src/commands/`.
+- [x] Verification Python check and `git diff --check` exit `0`.
 
 ## 7. Progress Log
 
 - Plan created: 2026-12-13 (Status: `Ready`).
+
+- 2026-12-13: Authored eight extension skills against live parsers. Hygiene and diff checks passed; formal review and embedding remain downstream.

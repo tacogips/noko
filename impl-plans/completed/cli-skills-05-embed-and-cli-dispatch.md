@@ -1,7 +1,7 @@
 # Implementation Plan: CLI-SKILLS-05 Compile-Time Skill Embedding, CLI `--skill` Dispatch, and Global Help
 
 - **Plan ID**: `cli-skills-05-embed-and-cli-dispatch`
-- **Status**: `Ready`
+- **Status**: `Completed`
 - **Wave**: `2`
 - **Depends On**:
   - `cli-skills-01-root-and-workflow`
@@ -151,12 +151,14 @@ Expected: all 4 commands exit `0`, zero clippy warnings, zero archtest violation
 
 ## 7. Completion Criteria
 
-- [ ] `src/skills.rs` embeds all 43 `SKILL.md` files via `include_str!` with exhaustive `for_command(TopLevel)`.
-- [ ] `src/lib.rs` exports `pub mod skills;`.
-- [ ] `src/cli/mod.rs` handles root `--skill` and exact token-slice `is_standalone_skill_request` before `parse`/`env::capture`/`runtime_config`, using `print!`.
-- [ ] `src/cli/help.rs` documents `--skill` cleanly without prohibited terms.
-- [ ] Scoped unit tests, `cargo fmt --check`, `clippy -D warnings`, and `noko-archtest` all pass.
+- [x] `src/skills.rs` embeds all 43 `SKILL.md` files via `include_str!` with exhaustive `for_command(TopLevel)`.
+- [x] `src/lib.rs` exports `pub mod skills;`.
+- [x] `src/cli/mod.rs` handles root `--skill` and exact token-slice `is_standalone_skill_request` before `parse`/`env::capture`/`runtime_config`, using `print!`.
+- [x] `src/cli/help.rs` documents `--skill` cleanly without prohibited terms.
+- [x] Scoped unit tests, `cargo fmt --check`, `clippy -D warnings`, and `noko-archtest` all pass.
 
 ## 8. Progress Log
 
 - Plan created: 2026-12-13 (Status: `Ready`).
+
+- 2026-12-13: Implemented compile-time embeddings, exact pre-dispatch routing, unit coverage, and global help. Scoped unit tests passed (7/7), formatting and Clippy passed, and architecture tests passed (45/45). Formal review and downstream integration remain pending.

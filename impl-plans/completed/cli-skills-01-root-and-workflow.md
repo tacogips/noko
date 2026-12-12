@@ -1,7 +1,7 @@
 # Implementation Plan: CLI-SKILLS-01 Root and Workflow Command Family Agent Skills
 
 - **Plan ID**: `cli-skills-01-root-and-workflow`
-- **Status**: `Ready`
+- **Status**: `Completed`
 - **Wave**: `1`
 - **Depends On**: `[]`
 - **Design References**:
@@ -108,11 +108,15 @@ Expected: exits `0`, prints `OK 12`. Also verify `git -c core.fsmonitor=false di
 
 ## 6. Completion Criteria
 
-- [ ] All 12 owned `SKILL.md` files created under `skills/` with valid YAML frontmatter (`name`, `description`), LF endings, and single trailing `\n`.
-- [ ] `skills/noko/SKILL.md` documents post-`D39` config/DB architecture, global options (`--skill`), all 7 exit codes, all 42 `TopLevel::ALL` commands, and intent routing for `plugin exec`, `session monitor`, and `send`/`research`/`tui`.
-- [ ] All 11 Workflow-family skills match live post-`D39` `src/commands/` parsers with zero removed flags, zero prohibited terms, and zero emojis.
-- [ ] Verification Python check and `git diff --check` exit `0`.
+- [x] All 12 owned `SKILL.md` files created under `skills/` with valid YAML frontmatter (`name`, `description`), LF endings, and single trailing `\n`.
+- [x] `skills/noko/SKILL.md` documents post-`D39` config/DB architecture, global options (`--skill`), all 7 exit codes, all 42 `TopLevel::ALL` commands, and intent routing for `plugin exec`, `session monitor`, and `send`/`research`/`tui`.
+- [x] All 11 Workflow-family skills match live post-`D39` `src/commands/` parsers with zero removed flags, zero prohibited terms, and zero emojis.
+- [x] Verification Python check and `git diff --check` exit `0`.
 
 ## 7. Progress Log
 
 - Plan created: 2026-12-13 (Status: `Ready`).
+
+- Implementation session 2026-12-13: authored the 12 owned skill files against the live parsers and catalog; corrected catalog entries contradicted by parser validation. Verification and formal review are recorded separately; embedding and dispatch remain downstream.
+
+- Review revision 2026-12-13: corrected session and loop action-specific documentation for findings CS01-TI-01 and CS01-TI-02; independent re-review remains pending.

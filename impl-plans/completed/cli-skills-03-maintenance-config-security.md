@@ -1,7 +1,7 @@
 # Implementation Plan: CLI-SKILLS-03 Maintenance, Config, and Security Command Family Agent Skills
 
 - **Plan ID**: `cli-skills-03-maintenance-config-security`
-- **Status**: `Ready`
+- **Status**: `Completed`
 - **Wave**: `1`
 - **Depends On**: `[]`
 - **Design References**:
@@ -87,11 +87,13 @@ Expected: exits `0`, prints `OK 11`. Also verify `git -c core.fsmonitor=false di
 
 ## 6. Completion Criteria
 
-- [ ] All 11 owned `SKILL.md` files created with valid YAML frontmatter, LF endings, single trailing `\n`, zero emojis, and zero prohibited terms.
-- [ ] `skills/noko-config/SKILL.md` accurately documents all 5 subcommands, 10 allowlisted keys, and Stage A/B exit codes.
-- [ ] `skills/noko-sandbox/SKILL.md` covers both `sandbox container` and `sandbox run` (with exit `125`).
-- [ ] Verification Python check and `git diff --check` exit `0`.
+- [x] All 11 owned `SKILL.md` files created with valid YAML frontmatter, LF endings, single trailing `\n`, zero emojis, and zero prohibited terms.
+- [x] `skills/noko-config/SKILL.md` accurately documents all 5 subcommands, 10 allowlisted keys, and Stage A/B exit codes.
+- [x] `skills/noko-sandbox/SKILL.md` covers both `sandbox container` and `sandbox run` (with exit `125`).
+- [x] Verification Python check and `git diff --check` exit `0`.
 
 ## 7. Progress Log
 
 - Plan created: 2026-12-13 (Status: `Ready`).
+
+- 2026-12-13: Authored the 11 assigned skills against live parsers; hygiene check reported OK 11 and diff check passed. Formal review, embedding, and integration are downstream.

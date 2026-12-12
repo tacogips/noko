@@ -1,7 +1,7 @@
 # Implementation Plan: CLI-SKILLS-02 Services and Catalog Command Family Agent Skills
 
 - **Plan ID**: `cli-skills-02-services-and-catalog`
-- **Status**: `Ready`
+- **Status**: `Completed`
 - **Wave**: `1`
 - **Depends On**: `[]`
 - **Design References**:
@@ -97,11 +97,15 @@ Expected: exits `0`, prints `OK 12`. Also verify `git -c core.fsmonitor=false di
 
 ## 6. Completion Criteria
 
-- [ ] All 12 owned `SKILL.md` files created with valid YAML frontmatter, LF endings, single trailing `\n`, zero emojis, and zero prohibited terms.
-- [ ] Both `skills/noko-graphql/SKILL.md` and `skills/noko-gql/SKILL.md` explicitly cover all 13 shared routes (including all 5 manager routes).
-- [ ] All 12 skills accurately reflect post-`D39` live parsers (`src/commands/`).
-- [ ] Verification Python check and `git diff --check` exit `0`.
+- [x] All 12 owned `SKILL.md` files created with valid YAML frontmatter, LF endings, single trailing `\n`, zero emojis, and zero prohibited terms.
+- [x] Both `skills/noko-graphql/SKILL.md` and `skills/noko-gql/SKILL.md` explicitly cover all 13 shared routes (including all 5 manager routes).
+- [x] All 12 skills accurately reflect post-`D39` live parsers (`src/commands/`).
+- [x] Verification Python check and `git diff --check` exit `0`.
 
 ## 7. Progress Log
 
 - Plan created: 2026-12-13 (Status: `Ready`).
+
+- 2026-12-13: Authored the 12 assigned skills against the live parsers, including all 13 routes for both GraphQL names. The plan Python check and `git diff --check` passed on the shared working tree. Formal review and downstream integration remain pending.
+
+- 2026-12-13: Addressed adversarial finding CLI-SKILLS-02-PLUGIN-SCOPE-POSITION by correcting plugin operation ordering and the exec command synopsis and options. Fresh static verification follows in plan-local evidence; independent re-review remains pending.

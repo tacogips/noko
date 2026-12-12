@@ -1,7 +1,7 @@
 # Implementation Plan: CLI-SKILLS-07 CLI Help Contract Snapshots and Command Reference Sync
 
 - **Plan ID**: `cli-skills-07-help-contract-and-docs-sync`
-- **Status**: `Ready`
+- **Status**: `Completed`
 - **Wave**: `3`
 - **Depends On**:
   - `cli-skills-05-embed-and-cli-dispatch`
@@ -66,11 +66,13 @@ Expected: both commands exit `0` (without `NOKO_BLESS_CONTRACTS`), confirming `c
 
 ## 6. Completion Criteria
 
-- [ ] `testdata/contracts/cli-help-tree.txt` refreshed and matches live `--help` without `NOKO_BLESS_CONTRACTS`.
-- [ ] `testdata/contracts/gaps.toml` synchronized (if needed) with `[help_failures]` empty.
-- [ ] `docs/commands/noko.md` matches live `--help` (`tests/cli_docs_drift.rs` passes) and passes `noko-archtest` wording checks.
-- [ ] All 6 CLI contract test binaries and `noko-archtest` pass with exit `0`.
+- [x] `testdata/contracts/cli-help-tree.txt` refreshed and matches live `--help` without `NOKO_BLESS_CONTRACTS`.
+- [x] `testdata/contracts/gaps.toml` synchronized (if needed) with `[help_failures]` empty.
+- [x] `docs/commands/noko.md` matches live `--help` (`tests/cli_docs_drift.rs` passes) and passes `noko-archtest` wording checks.
+- [x] All 6 CLI contract test binaries and `noko-archtest` pass with exit `0`.
 
 ## 7. Progress Log
 
 - Plan created: 2026-12-13 (Status: `Ready`).
+
+- 2026-12-13: Refreshed the help tree with the scoped `cli_help_tree_contract` blessing (1 passed), regenerated 329 reference sections from live help, and confirmed the existing gap ledger remains valid with empty `[help_failures]`. Unblessed six-binary nextest: 49 passed; offline `noko-archtest`: 45 passed. Formal review and final integration remain pending.
