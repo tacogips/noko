@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 use noko_adapter::NativeLifecycle;
 use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult};
@@ -98,7 +100,7 @@ async fn apple_admission_checks_node_and_clones_authority() {
     let host = ServerNativeHost::from_host_config(
         [(known.clone(), config)].into(),
         ContainerInventory::default(),
-        EnvMap::new(),
+        DefaultContainerOverrides::default(),
     )
     .with_apple_admission(admission.clone());
     assert!(host.apple_admission(&unknown).is_err());

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use noko_adapter::agent_routes::AgentRouteHost;
 use noko_ai_agents::executor::ScriptedExecutor;
 use noko_clock::SystemClock;
@@ -819,7 +821,7 @@ impl Fixture {
                 native: noko_server::builtin_execution::NativeServerConfig {
                     nodes: BTreeMap::new(),
                     inventory: noko_sandbox::ContainerInventory::default(),
-                    environment: noko_sandbox::EnvMap::new(),
+                    default_container: noko_sandbox::DefaultContainerOverrides::default(),
                     #[cfg(target_os = "linux")]
                     linux_brokers: BTreeMap::new(),
                 },

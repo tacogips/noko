@@ -281,7 +281,7 @@ async fn remote_mismatch_or_multiple_push_origins_is_sanitized_and_denied_before
         fs::write(fixture.request.working_directory.join("sentinel"), b"working bytes").unwrap();
         let executable = fixture.root.join("fake-git");
         fs::write(&executable, b"fixture process runner only").unwrap();
-        let env = GitEnvironment { noko_git_executable: Some(executable.into_os_string()), ..Default::default() };
+        let env = GitEnvironment { configured_git_executable: Some(executable), ..Default::default() };
         let git = OriginGit { fetch, push, calls: Mutex::new(Vec::new()) };
         let before = snapshot(&fixture.root);
         let error = publish(&fixture.request, &clock(), &git, &env, &NoTransport, &CancellationToken::new()).await.unwrap_err();
@@ -447,7 +447,7 @@ async fn publication_never_recursively_deletes_independently_changed_trees() {
             affected: Mutex::new(None),
         };
         let env = GitEnvironment {
-            noko_git_executable: Some(executable.into_os_string()),
+            configured_git_executable: Some(executable),
             ..Default::default()
         };
         let result = publish(
@@ -501,7 +501,7 @@ async fn post_push_projection_preserves_leaf_and_staging_substitutions() {
             affected: Mutex::new(None),
         };
         let env = GitEnvironment {
-            noko_git_executable: Some(executable.into_os_string()),
+            configured_git_executable: Some(executable),
             ..Default::default()
         };
         let result = publish(

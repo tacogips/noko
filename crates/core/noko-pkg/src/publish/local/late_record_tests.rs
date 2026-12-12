@@ -274,7 +274,7 @@ impl Fixture {
             _temporary: temporary,
             request,
             environment: GitEnvironment {
-                noko_git_executable: Some(git.into_os_string()),
+                configured_git_executable: Some(git),
                 ..GitEnvironment::default()
             },
             package_inode: fs::metadata(&package).unwrap().ino(),

@@ -171,7 +171,7 @@ async fn cancelled_checkout_entry_points_start_no_further_git_command() {
     let git = base.join("git");
     fs::write(&git, b"fake").unwrap();
     let environment = GitEnvironment {
-        noko_git_executable: Some(git.clone().into_os_string()),
+        configured_git_executable: Some(git.clone()),
         ..Default::default()
     };
 
@@ -241,7 +241,7 @@ impl Publication {
             root,
             request,
             environment: GitEnvironment {
-                noko_git_executable: Some(git.into_os_string()),
+                configured_git_executable: Some(git),
                 ..Default::default()
             },
         }

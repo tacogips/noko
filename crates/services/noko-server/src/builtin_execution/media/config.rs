@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Operator-owned settings for containerized media tools.
 use serde::Deserialize;
 
@@ -103,7 +105,7 @@ mod registry_tests {
     use super::MediaToolsConfig;
     use noko_sandbox::{
         ContainerInventory, ContainerRegistry, ContainerRuntime, ContainerSelection,
-        ContainerTarget, EnvMap, ToolContainerProfile,
+        ContainerTarget, DefaultContainerOverrides, ToolContainerProfile,
     };
     use std::path::PathBuf;
     fn select(name: &str) -> ContainerSelection {
@@ -114,7 +116,7 @@ mod registry_tests {
         })
     }
     #[test]
-    fn media_tools_config_ignores_default_container_environment() {
+    fn media_tools_config_ignores_default_container_overrides() {
         let image = format!("sha256:{}", "a".repeat(64));
         let other = format!("sha256:{}", "b".repeat(64));
         let registry = ContainerRegistry::parse_toml(&format!(
@@ -129,8 +131,10 @@ mod registry_tests {
                 [image.clone(), other.clone()],
             )
             .unwrap();
-        let mut env = EnvMap::new();
-        env.insert("NOKO_DEFAULT_CONTAINER_IMAGE".into(), other);
+        let env = DefaultContainerOverrides {
+            image: Some(other),
+            ..Default::default()
+        };
         let resolved = registry
             .resolve(&select("media"), &env, &inventory)
             .unwrap();
@@ -161,7 +165,11 @@ mod registry_tests {
             };
             let registry = ContainerRegistry::parse_toml(&format!("[profiles.media]\nruntime='{runtime_name}'\nimage='{image}'\nrunnerPath='/usr/bin/runtime'\n")).unwrap();
             let resolved = registry
-                .resolve(&select("media"), &EnvMap::new(), &inventory)
+                .resolve(
+                    &select("media"),
+                    &DefaultContainerOverrides::default(),
+                    &inventory,
+                )
                 .unwrap();
             let profile = config.profile(resolved).unwrap();
             assert_eq!(
@@ -180,7 +188,7 @@ mod registry_tests {
             ContainerRegistry::default()
                 .resolve(
                     &select("missing"),
-                    &EnvMap::new(),
+                    &DefaultContainerOverrides::default(),
                     &ContainerInventory::default()
                 )
                 .is_err()
@@ -198,7 +206,11 @@ mod registry_tests {
             )
             .unwrap();
         let resolved = registry
-            .resolve(&select("media"), &EnvMap::new(), &inventory)
+            .resolve(
+                &select("media"),
+                &DefaultContainerOverrides::default(),
+                &inventory,
+            )
             .unwrap();
         let config: MediaToolsConfig = serde_json::from_str(r#"{"container":"media"}"#).unwrap();
         assert!(ToolContainerProfile::new(resolved, config.limits().unwrap()).is_err());

@@ -136,4 +136,4 @@ Patterns to imitate: `crates/services/noko-sandbox/src/registry.rs:ContainerRegi
 
 ## Progress Log
 
-- _Pending Wave 1 execution._
+- 2026-12-12: Implemented typed sandbox container overrides and propagated them through adapter, GraphQL, and server callers; replaced editable workflow filesystem storage with an in-memory adapter. Focused app-core tests passed (13 tests) and five-crate fmt passed. Four-crate nextest is blocked by an include! of apple_container_admission.rs in the unauthorized crates/services/noko-sandbox/src/container_run/apple/launch_drift_tests.rs; its required inner forbid attribute is invalid in that expansion. Authorize the drift-test file and repair the inclusion before rerunning nextest and clippy. Completion criteria remain open.

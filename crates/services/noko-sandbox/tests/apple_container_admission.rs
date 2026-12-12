@@ -2,9 +2,9 @@ use std::{collections::HashMap, future::Future, pin::Pin};
 
 use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult};
 use noko_sandbox::{
-    ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime, EnvMap, HostPaths,
-    NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy,
-    run_workflow_container_admitted,
+    ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime,
+    DefaultContainerOverrides, HostPaths, NetworkPolicy, SandboxBackend, SandboxIpcProfile,
+    SandboxPolicy, run_workflow_container_admitted,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -19,7 +19,6 @@ impl ProcessRunner for NoSpawn {
         panic!("an unadmitted Apple container must never launch a process")
     }
 }
-
 async fn assert_blocked(runner: &dyn ProcessRunner, cli: &std::path::Path) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -52,7 +51,10 @@ async fn assert_blocked(runner: &dyn ProcessRunner, cli: &std::path::Path) {
         cli.display()
     ))
     .unwrap();
-    let env = EnvMap::from([("NOKO_DEFAULT_CONTAINER_PROFILE".into(), "fixture".into())]);
+    let env = DefaultContainerOverrides {
+        profile: Some("fixture".into()),
+        ..Default::default()
+    };
     let sandbox = serde_json::from_str(r#"{"backend":"container"}"#).unwrap();
     let decision = registry
         .resolve_workflow_sandbox(&sandbox, &env, &inventory)
@@ -77,12 +79,10 @@ async fn assert_blocked(runner: &dyn ProcessRunner, cli: &std::path::Path) {
             .contains("Apple Container is not admitted on this host")
     );
 }
-
 #[tokio::test]
 async fn apple_blocked_without_admission() {
     assert_blocked(&NoSpawn, std::path::Path::new("/usr/bin/true")).await;
 }
-
 #[test]
 fn apple_blocked_on_linux_cfg() {
     use noko_sandbox::{HostOs, container_runtime_admitted as admitted};
@@ -112,7 +112,6 @@ fn apple_blocked_on_linux_cfg() {
         assert!(!admitted(runtime, HostOs::Other, true));
     }
 }
-
 #[test]
 fn mountless_route_admits_docker_on_macos_and_linux_only_without_mounts_or_ipc() {
     use noko_sandbox::{HostOs, mountless_route_admitted as admitted};
@@ -130,7 +129,6 @@ fn mountless_route_admits_docker_on_macos_and_linux_only_without_mounts_or_ipc()
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct RecordingRunner(std::sync::Mutex<Vec<CommandSpec>>, Option<Vec<u8>>);
-
 #[cfg(target_os = "macos")]
 impl ProcessRunner for RecordingRunner {
     fn run<'a>(
@@ -263,7 +261,6 @@ async fn verified_cli_alone_does_not_admit() {
     assert_eq!(calls[0].path, path);
     assert_eq!(calls[0].args, ["--version"]);
 }
-
 #[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn apple_unavailable_on_other_hosts() {
@@ -295,7 +292,6 @@ async fn admission_rejects_writable_parent() {
     }
     assert!(runner.0.lock().unwrap().is_empty());
 }
-
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn admission_rejects_script_cli() {
@@ -318,7 +314,6 @@ async fn admission_rejects_script_cli() {
     );
     assert!(runner.0.lock().unwrap().is_empty());
 }
-
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn admission_accepts_real_version_format() {
@@ -361,7 +356,6 @@ async fn admission_accepts_real_version_format() {
     );
     assert_eq!(calls[0].output_limit, Some(4096));
 }
-
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn custody_layout_private_and_no_follow() {
@@ -435,7 +429,6 @@ async fn custody_layout_private_and_no_follow() {
         .is_err()
     );
 }
-
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn custody_recovers_orphan_attempt() {
@@ -589,7 +582,10 @@ async fn launch_rebinds_cli_identity() {
         path.display()
     ))
     .unwrap();
-    let env = EnvMap::from([("NOKO_DEFAULT_CONTAINER_PROFILE".into(), "fixture".into())]);
+    let env = DefaultContainerOverrides {
+        profile: Some("fixture".into()),
+        ..Default::default()
+    };
     let sandbox = serde_json::from_str(r#"{"backend":"container"}"#).unwrap();
     let decision = registry
         .resolve_workflow_sandbox(&sandbox, &env, &inventory)
@@ -636,18 +632,18 @@ async fn launch_rebinds_cli_identity() {
 }
 
 #[cfg(target_os = "macos")]
-struct AdmittedFixture {
+pub(crate) struct AdmittedFixture {
     _cli_dir: tempfile::TempDir,
-    _temp: tempfile::TempDir,
+    pub(crate) _temp: tempfile::TempDir,
     host: HostPaths,
     policy: SandboxPolicy,
-    admission: noko_sandbox::AppleContainerAdmission,
+    pub(crate) admission: noko_sandbox::AppleContainerAdmission,
     decision: noko_sandbox::WorkflowContainer<'static>,
 }
 
 #[cfg(target_os = "macos")]
 impl AdmittedFixture {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let (cli_dir, cli_path) = cli_fixture(0o755);
         let version_runner = RecordingRunner::default();
         let config = noko_sandbox::AppleCliConfig {
@@ -701,7 +697,10 @@ impl AdmittedFixture {
             )
             .unwrap();
         let registry = ContainerRegistry::parse_toml(&format!("[profiles.fixture]\nruntime='apple-container'\nimage='synthetic:local'\nrunnerPath='{}'\n", cli_path.display())).unwrap();
-        let env = EnvMap::from([("NOKO_DEFAULT_CONTAINER_PROFILE".into(), "fixture".into())]);
+        let env = DefaultContainerOverrides {
+            profile: Some("fixture".into()),
+            ..Default::default()
+        };
         let sandbox = serde_json::from_str(r#"{"backend":"container"}"#).unwrap();
         let resolved = match registry
             .resolve_workflow_sandbox(&sandbox, &env, &inventory)
@@ -731,7 +730,7 @@ impl AdmittedFixture {
             decision: noko_sandbox::WorkflowContainer::Resolved(resolved),
         }
     }
-    async fn launch(&self, runner: &dyn ProcessRunner) -> noko_sandbox::OciRunError {
+    pub(crate) async fn launch(&self, runner: &dyn ProcessRunner) -> noko_sandbox::OciRunError {
         run_workflow_container_admitted(
             &self.decision,
             &self.policy,

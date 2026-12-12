@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "db_sync_tests.rs"]
+mod db_sync_tests;
 #[path = "preparation_tests.rs"]
 mod preparation_tests;
 use crate::{pkgtxn::LockSelector, skills::SkillScope};
@@ -136,6 +138,7 @@ fn prepare(roots: &TransactionRoots<'_>, before: &[u8], after: &[u8]) -> (Record
     let mut record = Record {
         transaction_id: id,
         phase: Phase::Preparing,
+        db_sync_intent: None,
         lock_changed: before != after,
         before_lock_digest: Some(hash(before)),
         after_lock_digest: hash(after),
@@ -346,6 +349,7 @@ fn prepared_mixed_restart_rejects_rebound_codex_and_admin_parents() {
     let mut record = Record {
         transaction_id: id,
         phase: Phase::Preparing,
+        db_sync_intent: None,
         lock_changed: false,
         before_lock_digest: Some(hash(&selected)),
         after_lock_digest: hash(&selected),

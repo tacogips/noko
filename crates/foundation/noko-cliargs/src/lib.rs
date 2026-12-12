@@ -1,6 +1,9 @@
 //! Shared, environment-independent CLI argument primitives.
 
+#![forbid(unsafe_code)]
+
 pub mod common;
+pub mod config_paths;
 pub mod error;
 pub mod remote;
 pub mod scanner;

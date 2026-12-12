@@ -127,4 +127,16 @@ Patterns to imitate: `formal/NokoSpec/Foundation/CliArgs.lean`, `formal/NokoSpec
 
 ## Progress Log
 
-- _Pending Wave 1 execution._
+- 2026-12-12: Updated SessionStore to generation 15 and aligned container override type with configuration. ConfigPaths and WorkflowRegistryDb are partial; Oracle wiring, proofs and final verification remain pending. The first prescribed build could not select Lean because Homebrew elan precedes the mise-managed toolchain on PATH.
+
+- Current partial models: ConfigPaths rejects all configured catalog URLs and lacks full oracle wiring; WorkflowRegistryDb lacks a total JSON parser, admission, complete mutations, the required proofs, and oracle wiring. The first build with corrected PATH observed a moving tree and failed when the newly imported ConfigPaths object had not been scheduled; a stable-tree rerun is required.
+
+- Stable Lean build passed after updating generation 15 oracle examples. Scanner regression tests passed (4 tests); coverage failed with two missing ConfigPaths functions (resolveConfigPath and resolveRuntimePaths), so the chained fixture and Audit.lean commands did not run. Complete the registry model and oracle wiring, then rerun both required commands.
+
+- Continuation 1: imported the partial registry model and added Oracle ID/digest validators; added ConfigPaths location/runtime Oracle codecs and cases, URL validation, stronger invalid-home proof, registry shape and conservative payload checks, ownership validation, and user-delete proof. Full JSON parser/serializer, exact payload semantics, registry admission/mutations and required proofs remain open; IPv4-embedded IPv6 URL parity remains open. Verification must be rerun against these changes.
+
+- Continuation 1 verification: Lake build passed (1130 jobs); scanner tests passed (4). Coverage reports 14 missing registry declarations now that the model is imported; the chained audit fixture and Audit.lean did not execute. Registry completion and coverage remain required.
+
+- Continuation 2: added fuel-bounded JSON parsing, terminating compact rendering, a shape decoder and conservative admission; expanded registry Oracle examples and IPv4-embedded IPv6 URL handling. JSON number canonicalization, duplicate-key parity, full workflow/payload validation, remaining DB mutations and required round-trip/invariant proofs remain incomplete. Required aggregate verification is pending.
+
+- Continuation 2 verification: final Lake build passed; scanner tests passed (4), and Oracle coverage failed with 9 missing declarations (five registry functions and four compiler-generated JsonVal recursion helpers). Audit fixture and Audit.lean were not reached. Required registry semantics, mutations, proofs, and final verification remain open.

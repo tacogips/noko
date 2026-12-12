@@ -26,29 +26,29 @@ fn fixture(root: &TempDir, generation: u32) -> std::path::PathBuf {
 }
 #[test]
 fn ordinary_delete_migrations_enter_wal_in_autocommit() {
-    for generation in 9..=13 {
+    for generation in 9..=14 {
         let root = temp_root();
         fixture(&root, generation);
         let db = schema::open(&root.path().canonicalize().expect("resolved root"))
             .expect("open and migrate");
-        assert_eq!(db.user_version().expect("version"), 14);
+        assert_eq!(db.user_version().expect("version"), 15);
         assert_eq!(db.journal_mode().expect("mode").to_ascii_lowercase(), "wal");
     }
 }
 #[test]
-fn new_store_initializes_generation_fourteen() {
+fn new_store_initializes_generation_fifteen() {
     let root = temp_root();
     let db = schema::open(&root.path().canonicalize().expect("resolved root")).expect("create");
-    assert_eq!(db.user_version().expect("version"), 14);
+    assert_eq!(db.user_version().expect("version"), 15);
 }
 #[test]
 fn newer_store_and_orphan_journal_remain_untouched() {
     let root = temp_root();
-    let path = fixture(&root, 15);
+    let path = fixture(&root, 16);
     let before = std::fs::read(&path).expect("before");
     assert!(matches!(
         schema::open(&root.path().canonicalize().expect("resolved root")),
-        Err(StoreError::FutureSchemaVersion { found: 15, .. })
+        Err(StoreError::FutureSchemaVersion { found: 16, .. })
     ));
     assert_eq!(std::fs::read(&path).expect("after"), before);
     let root = temp_root();
@@ -84,7 +84,7 @@ fn populated_generation_thirteen_migrates_and_reopens() {
     conn.execute_batch("CREATE TABLE preserved_data(value TEXT); INSERT INTO preserved_data VALUES('retained'); DROP TABLE workflow_git_attempts; PRAGMA user_version=13;").expect("older fixture");
     drop(conn);
     let db = schema::open(&path).expect("migrate");
-    assert_eq!(db.user_version().expect("version"), 14);
+    assert_eq!(db.user_version().expect("version"), 15);
     drop(db);
     let db = schema::open(&path).expect("reopen");
     let value: String = db

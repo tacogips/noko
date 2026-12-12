@@ -15,8 +15,21 @@ pub(super) fn clear(
     record: &Record,
     claimed: &HashSet<String>,
     authorized: &HashSet<String>,
+    hook: Option<&dyn crate::PackageDbSyncHook>,
 ) -> Result<(), TransactionError> {
-    let (targets, _) = verify_settled(guard, roots, record, claimed, authorized)?;
+    let (targets, _, forward) = verify_settled(guard, roots, record, claimed, authorized)?;
+    if let Some(intent) = &record.db_sync_intent {
+        if (forward && record.phase != crate::pkgtxn::Phase::Committed)
+            || (!forward && record.target_retirement.is_none() && !record.assembly_retiring())
+        {
+            return Err(TransactionError::Unsafe);
+        }
+        guard.require_current_lock()?;
+        require_journal(guard, record, claimed)?;
+        let hook = hook.ok_or(TransactionError::Unsafe)?;
+        hook.verify_recovery_authority(intent)
+            .map_err(TransactionError::DbSync)?;
+    }
     for target in &targets {
         target.layout.require_current_parent()?;
         target.layout.parent.sync_dir(SyncMode::FullBarrier)?;
@@ -25,9 +38,22 @@ pub(super) fn clear(
     let packages = guard.root();
     packages.sync_dir(SyncMode::FullBarrier)?;
     // Recheck the selected lock, target bindings and exact absence after barriers.
-    let (_, unlisted_package) = verify_settled(guard, roots, record, claimed, authorized)?;
+    let (_, unlisted_package, confirmed_forward) =
+        verify_settled(guard, roots, record, claimed, authorized)?;
+    if confirmed_forward != forward {
+        return Err(TransactionError::Unsafe);
+    }
     guard.require_current_lock()?;
     require_journal(guard, record, claimed)?;
+    if let Some(intent) = &record.db_sync_intent {
+        let hook = hook.ok_or(TransactionError::Unsafe)?;
+        if forward {
+            hook.on_roll_forward(intent)
+        } else {
+            hook.on_roll_back(intent)
+        }
+        .map_err(TransactionError::DbSync)?;
+    }
 
     if record.assembly_retiring() && !unlisted_package {
         return finish_retirement(guard, roots, record, claimed);
@@ -43,7 +69,7 @@ fn verify_settled(
     record: &Record,
     claimed: &HashSet<String>,
     authorized: &HashSet<String>,
-) -> Result<(Vec<BoundTarget>, bool), TransactionError> {
+) -> Result<(Vec<BoundTarget>, bool, bool), TransactionError> {
     let targets = bind_targets(guard, roots, record, claimed)?;
     let forward = match classify(guard, roots, record, claimed, &targets)? {
         Recovery::RollForward => true,
@@ -128,7 +154,7 @@ fn verify_settled(
     {
         return Err(TransactionError::Unsafe);
     }
-    Ok((targets, unlisted_package))
+    Ok((targets, unlisted_package, forward))
 }
 
 fn receipt_matches_unlisted_package(
@@ -178,7 +204,137 @@ mod tests {
         store_txn::persist_journal,
         txn_target_digest::observe_target,
     };
-    use std::{fs, os::unix::fs::MetadataExt};
+    use std::{cell::Cell, fs, os::unix::fs::MetadataExt};
+
+    struct RecoveryHook {
+        deny: Cell<bool>,
+        fail: Cell<bool>,
+        rollbacks: Cell<usize>,
+        forwards: Cell<usize>,
+    }
+
+    impl crate::PackageDbSyncHook for RecoveryHook {
+        fn prepare_intent(
+            &self,
+            _: &StoreGuard,
+            _: &str,
+        ) -> Result<Option<crate::DbSyncIntent>, String> {
+            unreachable!()
+        }
+        fn verify_recovery_authority(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
+            if self.deny.get() {
+                Err("denied".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn on_roll_forward(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
+            self.forwards.set(self.forwards.get() + 1);
+            if self.fail.get() {
+                Err("failed".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn on_roll_back(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
+            self.rollbacks.set(self.rollbacks.get() + 1);
+            if self.fail.get() {
+                Err("failed".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn on_clean_store_startup(&self, _: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn committed_removal_replays_hook_but_syncing_db_is_not_terminal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().canonicalize().unwrap();
+        let scope_path = project.join("scope");
+        let lock_path = project.join("lock");
+        fs::create_dir_all(scope_path.join("packages")).unwrap();
+        fs::create_dir(&lock_path).unwrap();
+        let scope = Root::open(&scope_path, true, None).unwrap();
+        let lock = Root::open(&lock_path, true, None).unwrap();
+        let guard = StoreGuard::exclusive(scope.open_dir("packages").unwrap()).unwrap();
+        let roots = TransactionRoots::new(&scope, &lock, LockSelector::Canonical).with_skill_scope(
+            SkillScope::Project {
+                working_directory: &project,
+            },
+        );
+        let lock_bytes = b"{\"lockfileVersion\":1,\"generatedBy\":\"noko\",\"packages\":{}}\n";
+        lock.write_atomic("noko-lock.json", lock_bytes, 0o600)
+            .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut record = Record {
+            transaction_id: id.clone(),
+            phase: Phase::Preparing,
+            db_sync_intent: Some(crate::DbSyncIntent {
+                sync_tx_id: "sync".into(),
+                target_db_authority_id: "authority".into(),
+                target_db_path: "/database".into(),
+                intent_digest: "digest".into(),
+                store_scope: "project".into(),
+                canonical_store_root: "/scope".into(),
+                after_lock_digest: digest(lock_bytes),
+            }),
+            lock_changed: true,
+            before_lock_digest: None,
+            after_lock_digest: digest(lock_bytes),
+            lock_authority: Some(roots.authority().unwrap()),
+            flat_authority: None,
+            assembly: None,
+            target_retirement: None,
+            targets: vec![Target {
+                kind: TargetKind::Package,
+                live_path: "packages/fixture".into(),
+                backup_path: format!("packages/.noko-pkg-backup-{id}/fixture"),
+                before_digest: Some(digest(b"old")),
+                after_digest: None,
+            }],
+        };
+        let claimed = HashSet::from(["packages/fixture".to_owned()]);
+        roots
+            .bind_flat_authority(&guard, &mut record, &claimed)
+            .unwrap();
+        record.target_retirement = Some(Default::default());
+        record.phase = Phase::SyncingDb;
+        persist_journal(&guard, &record, &claimed).unwrap();
+        let hook = RecoveryHook {
+            deny: Cell::new(false),
+            fail: Cell::new(false),
+            rollbacks: Cell::new(0),
+            forwards: Cell::new(0),
+        };
+        let empty = HashSet::new();
+        let pending = fs::read(scope_path.join("packages").join(JOURNAL_NAME)).unwrap();
+        assert!(matches!(
+            clear(&guard, &roots, &record, &claimed, &empty, Some(&hook)),
+            Err(TransactionError::Unsafe)
+        ));
+        assert_eq!(
+            fs::read(scope_path.join("packages").join(JOURNAL_NAME)).unwrap(),
+            pending
+        );
+        assert_eq!(hook.forwards.get(), 0);
+        record.phase = Phase::Committed;
+        persist_journal(&guard, &record, &claimed).unwrap();
+        let pending = fs::read(scope_path.join("packages").join(JOURNAL_NAME)).unwrap();
+        hook.fail.set(true);
+        assert!(clear(&guard, &roots, &record, &claimed, &empty, Some(&hook)).is_err());
+        assert_eq!(
+            fs::read(scope_path.join("packages").join(JOURNAL_NAME)).unwrap(),
+            pending
+        );
+        hook.fail.set(false);
+        clear(&guard, &roots, &record, &claimed, &empty, Some(&hook)).unwrap();
+        assert_eq!(hook.forwards.get(), 2);
+        assert_eq!(hook.rollbacks.get(), 0);
+        assert!(!scope_path.join("packages").join(JOURNAL_NAME).exists());
+    }
 
     #[test]
     fn public_mixed_rollback_can_retire_its_journal_after_restoring_a_standalone_skill() {
@@ -223,6 +379,7 @@ mod tests {
         let mut record = Record {
             transaction_id: id.clone(),
             phase: Phase::Preparing,
+            db_sync_intent: None,
             lock_changed: true,
             before_lock_digest: None,
             after_lock_digest: digest(b"retired staged lock bytes"),
@@ -263,6 +420,43 @@ mod tests {
             retiring: true,
             ..assembly
         });
+        let mut hooked = record.clone();
+        hooked.target_retirement = Some(Default::default());
+        hooked.db_sync_intent = Some(crate::DbSyncIntent {
+            sync_tx_id: "sync".into(),
+            target_db_authority_id: "authority".into(),
+            target_db_path: "/database".into(),
+            intent_digest: "digest".into(),
+            store_scope: "project".into(),
+            canonical_store_root: "/scope".into(),
+            after_lock_digest: hooked.after_lock_digest.clone(),
+        });
+        persist_journal(&guard, &hooked, &allowed).unwrap();
+        let pending = fs::read(packages.join(JOURNAL_NAME)).unwrap();
+        let empty = HashSet::new();
+        let hook = RecoveryHook {
+            deny: Cell::new(true),
+            fail: Cell::new(false),
+            rollbacks: Cell::new(0),
+            forwards: Cell::new(0),
+        };
+        assert!(matches!(
+            clear(&guard, &roots, &hooked, &allowed, &empty, None),
+            Err(TransactionError::Unsafe)
+        ));
+        assert!(clear(&guard, &roots, &hooked, &allowed, &empty, Some(&hook)).is_err());
+        assert_eq!(fs::read(packages.join(JOURNAL_NAME)).unwrap(), pending);
+        assert_eq!(hook.rollbacks.get(), 0);
+        hook.deny.set(false);
+        hook.fail.set(true);
+        assert!(clear(&guard, &roots, &hooked, &allowed, &empty, Some(&hook)).is_err());
+        assert_eq!(fs::read(packages.join(JOURNAL_NAME)).unwrap(), pending);
+        assert_eq!(hook.rollbacks.get(), 1);
+        hook.fail.set(false);
+        clear(&guard, &roots, &hooked, &allowed, &empty, Some(&hook)).unwrap();
+        assert_eq!(hook.rollbacks.get(), 2);
+        assert_eq!(hook.forwards.get(), 0);
+        assert!(!packages.join(JOURNAL_NAME).exists());
         persist_journal(&guard, &record, &allowed).unwrap();
         drop(guard);
         let store = PackageStore::new(

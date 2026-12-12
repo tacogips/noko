@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use noko_adapter::{NativeHostConfig, NativeLifecycle};
@@ -5,8 +7,8 @@ use noko_graphql::execution::NativeHost;
 use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult};
 use noko_redact::Redactor;
 use noko_sandbox::{
-    AdmissionPool, ContainerInventory, ContainerLimits, EnvMap, HostPaths, NetworkPolicy,
-    SandboxBackend, SandboxIpcProfile, SandboxPolicy,
+    AdmissionPool, ContainerInventory, ContainerLimits, DefaultContainerOverrides, HostPaths,
+    NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy,
 };
 use noko_server::builtin_execution::{NativeNodeKey, ServerNativeHost};
 use noko_workflow::model::{NodeId, WorkflowId};
@@ -92,7 +94,7 @@ fn native_workflow_keys_select_distinct_configs() {
     let host = ServerNativeHost::from_qualified_host_config(
         nodes,
         ContainerInventory::default(),
-        EnvMap::new(),
+        DefaultContainerOverrides::default(),
     );
     assert_eq!(
         (host
@@ -145,7 +147,7 @@ fn native_unqualified_lookup_requires_explicit_legacy_opt_in() {
         ServerNativeHost::from_host_config(
             [(node.clone(), config(dir.path(), "legacy"))].into(),
             ContainerInventory::default(),
-            EnvMap::new(),
+            DefaultContainerOverrides::default(),
         )
     };
     assert!(make_host().inputs_for_workflow(&workflow, &node).is_err());

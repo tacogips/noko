@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -22,9 +24,16 @@ pub const REGISTRY_FILE: &str = "containers.toml";
 
 const REGISTRY_BYTES: u64 = 256 * 1024;
 const MAX_PROFILES: usize = 256;
-const DEFAULT_RUNTIME: &str = "NOKO_DEFAULT_CONTAINER_RUNTIME";
-const DEFAULT_IMAGE: &str = "NOKO_DEFAULT_CONTAINER_IMAGE";
-const DEFAULT_PROFILE: &str = "NOKO_DEFAULT_CONTAINER_PROFILE";
+/// Container defaults captured from the admitted host configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultContainerOverrides {
+    /// Optional named profile.
+    pub profile: Option<String>,
+    /// Optional runtime name.
+    pub runtime: Option<String>,
+    /// Optional container image.
+    pub image: Option<String>,
+}
 
 /// The approved container defaults and named profiles for one environment.
 ///
@@ -145,16 +154,16 @@ impl ContainerRegistry {
 
     /// Resolve a typed request against the supplied host registry and inventory.
     ///
-    /// Environment overrides apply only to `Default`. They may select a named
+    /// Configuration overrides apply only to `Default`. They may select a named
     /// profile, override its image, or supply a concrete runtime and image.
     pub fn resolve(
         &self,
         selection: &ContainerSelection,
-        env: &EnvMap,
+        overrides: &DefaultContainerOverrides,
         inventory: &ContainerInventory,
     ) -> Result<ResolvedContainer, ContainerError> {
         match selection {
-            ContainerSelection::Default => self.resolve_default(env, inventory),
+            ContainerSelection::Default => self.resolve_default(overrides, inventory),
             ContainerSelection::Concrete(ContainerTarget::Runtime {
                 runtime,
                 image,
@@ -187,7 +196,7 @@ impl ContainerRegistry {
     pub fn selected_runtime(
         &self,
         selection: &ContainerSelection,
-        env: &EnvMap,
+        overrides: &DefaultContainerOverrides,
     ) -> Option<ContainerRuntime> {
         let profile = |name: &str| self.profile(name).ok().map(|target| target.runtime);
         match selection {
@@ -197,10 +206,10 @@ impl ContainerRegistry {
             ContainerSelection::Concrete(ContainerTarget::Profile { name, .. }) => profile(name),
             ContainerSelection::Default => {
                 // The same precedence as `resolve_default`.
-                if let Some(name) = env.get(DEFAULT_PROFILE) {
+                if let Some(name) = overrides.profile.as_ref() {
                     return profile(name);
                 }
-                if let Some(value) = env.get(DEFAULT_RUNTIME) {
+                if let Some(value) = overrides.runtime.as_ref() {
                     return ContainerRuntime::parse(value);
                 }
                 match self.default.as_ref()? {
@@ -222,24 +231,25 @@ impl ContainerRegistry {
 
     fn resolve_default(
         &self,
-        env: &EnvMap,
+        overrides: &DefaultContainerOverrides,
         inventory: &ContainerInventory,
     ) -> Result<ResolvedContainer, ContainerError> {
-        let runtime = env
-            .get(DEFAULT_RUNTIME)
+        let runtime = overrides
+            .runtime
+            .as_ref()
             .map(|value| {
                 ContainerRuntime::parse(value)
-                    .ok_or(ContainerError::InvalidDefaultEnvironment(DEFAULT_RUNTIME))
+                    .ok_or(ContainerError::InvalidDefaultEnvironment("runtime"))
             })
             .transpose()?;
-        let image = env.get(DEFAULT_IMAGE).map(String::as_str);
+        let image = overrides.image.as_ref().map(String::as_str);
         if image.is_some_and(|image| !valid_image(image)) {
-            return Err(ContainerError::InvalidDefaultEnvironment(DEFAULT_IMAGE));
+            return Err(ContainerError::InvalidDefaultEnvironment("image"));
         }
 
-        if let Some(name) = env.get(DEFAULT_PROFILE) {
+        if let Some(name) = overrides.profile.as_ref() {
             if !valid_profile(name) {
-                return Err(ContainerError::InvalidDefaultEnvironment(DEFAULT_PROFILE));
+                return Err(ContainerError::InvalidDefaultEnvironment("profile"));
             }
             let profile = self.profile(name)?;
             if runtime.is_some_and(|runtime| profile.runtime != runtime) {
@@ -267,7 +277,7 @@ impl ContainerRegistry {
         let selected = runtime.or(stored.map(|target| target.runtime));
         let Some(runtime) = selected else {
             return Err(if image.is_some() {
-                ContainerError::InvalidDefaultEnvironment(DEFAULT_RUNTIME)
+                ContainerError::InvalidDefaultEnvironment("runtime")
             } else {
                 ContainerError::DefaultUnavailable
             });
@@ -275,7 +285,7 @@ impl ContainerRegistry {
         let same_runtime = stored.filter(|target| target.runtime == runtime);
         let image = image
             .or(same_runtime.map(|target| target.image.as_str()))
-            .ok_or(ContainerError::InvalidDefaultEnvironment(DEFAULT_IMAGE))?;
+            .ok_or(ContainerError::InvalidDefaultEnvironment("image"))?;
         let runner = same_runtime.and_then(|target| target.runner_path.as_deref());
         inventory
             .resolve(runtime, Some(image), runner)

@@ -1,6 +1,9 @@
+#![forbid(unsafe_code)]
+
 use noko_sandbox::{
     ContainerError, ContainerInventory, ContainerRegistry, ContainerRegistryStore,
-    ContainerRuntime, ContainerSelection, ContainerTarget, DefaultSelection, EnvMap, REGISTRY_FILE,
+    ContainerRuntime, ContainerSelection, ContainerTarget, DefaultContainerOverrides,
+    DefaultSelection, REGISTRY_FILE,
 };
 const MAX_PROFILES: usize = 256;
 use tempfile::TempDir;
@@ -123,7 +126,11 @@ fn written_file_parses_with_reader() {
         .unwrap();
     for registry in [parsed, loaded] {
         let resolved = registry
-            .resolve(&ContainerSelection::Default, &EnvMap::new(), &inventory)
+            .resolve(
+                &ContainerSelection::Default,
+                &DefaultContainerOverrides::default(),
+                &inventory,
+            )
             .unwrap();
         assert_eq!(resolved.runner_path(), std::path::Path::new("/opt/runner"));
         assert_eq!(resolved.image(), "image:v1");
@@ -234,7 +241,11 @@ async fn apple_registration_still_resolves_blocked() {
         runner_path: None,
     });
     assert!(matches!(
-        registry.resolve(&selection, &EnvMap::new(), &ContainerInventory::default()),
+        registry.resolve(
+            &selection,
+            &DefaultContainerOverrides::default(),
+            &ContainerInventory::default()
+        ),
         Err(ContainerError::RuntimeUnavailable)
     ));
     let mut inventory = ContainerInventory::default();
@@ -246,7 +257,11 @@ async fn apple_registration_still_resolves_blocked() {
         )
         .unwrap();
     let resolved = registry
-        .resolve(&selection, &EnvMap::new(), &inventory)
+        .resolve(
+            &selection,
+            &DefaultContainerOverrides::default(),
+            &inventory,
+        )
         .unwrap();
     assert_eq!(resolved.runtime(), ContainerRuntime::AppleContainer);
     let policy = SandboxPolicy {

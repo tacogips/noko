@@ -87,7 +87,7 @@ Pattern to imitate: `crates/foundation/noko-cliargs/src/lib.rs` (pure `serde` + 
 
 - [x] `crates/foundation/noko-cliargs/src/config_paths.rs` implemented and exported in `src/lib.rs`.
 - [x] Zero `std::env` or filesystem calls in `config_paths.rs`.
-- [ ] All unit tests in §5 pass under scoped nextest, clippy `-D warnings`, and `cargo fmt --check`.
+- [x] All unit tests in §5 pass under scoped nextest, clippy `-D warnings`, and `cargo fmt --check`.
 - [x] File length `< 1000` lines.
 
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 1)
@@ -103,3 +103,4 @@ Pattern to imitate: `crates/foundation/noko-cliargs/src/lib.rs` (pure `serde` + 
 ## Progress Log
 
 - 2026-12-12: Implemented the pure locator and runtime path resolver, overrides, URL/runtime validation, and unit tests. Scoped nextest and clippy stalled in sccache and were interrupted (exit 130); fmt check passed (exit 0). Behavioral verification remains pending. Review and finalization remain downstream.
+- 2026-12-12: Corrected two clippy warnings and reran the amended scoped gates: nextest passed 4 tests, clippy and fmt passed. Review and finalization remain downstream.

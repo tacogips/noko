@@ -210,3 +210,43 @@ fn read_only_never_upgrades_to_read_write_when_it_cannot_open() {
         );
     }
 }
+
+#[test]
+fn read_write_existing_never_creates_missing_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in [dir.path().join("missing"), dir.path().join("absent/db")] {
+        let result = Database::open(
+            &path,
+            OpenMode::ReadWriteExisting,
+            &SqliteOptions::default(),
+            CancellationToken::new(),
+        );
+        assert!(matches!(result, Err(SqlitexError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound));
+        assert!(!path.exists());
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(!std::path::PathBuf::from(format!("{}{suffix}", path.display())).exists());
+        }
+    }
+    assert!(!dir.path().join("absent").exists());
+}
+
+#[test]
+fn read_write_existing_opens_existing_database_writable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    Connection::open(&path).unwrap().execute_batch("CREATE TABLE t(v)").unwrap();
+    let db = Database::open(&path, OpenMode::ReadWriteExisting, &SqliteOptions::default(), CancellationToken::new()).unwrap();
+    db.connection().execute("INSERT INTO t VALUES (1)", []).unwrap();
+    assert_eq!(db.connection().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_write_existing_rejects_symlinks_with_nofollow() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    Connection::open(&path).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert!(matches!(Database::open(&link, OpenMode::ReadWriteExisting, &SqliteOptions::default(), CancellationToken::new()), Err(SqlitexError::SymlinkRejected(_))));
+}

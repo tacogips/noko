@@ -1,6 +1,8 @@
+#![forbid(unsafe_code)]
+
 use noko_sandbox::{
     CgroupManager, ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime,
-    ContainerSelection, ContainerTarget, EnvMap, ToolContainerProfile,
+    ContainerSelection, ContainerTarget, DefaultContainerOverrides, ToolContainerProfile,
 };
 use std::path::PathBuf;
 
@@ -37,7 +39,7 @@ fn engine_profile_docker_rejects_cgroup_override() {
                 image: Some(image),
                 runner_path: Some(path),
             }),
-            &EnvMap::new(),
+            &DefaultContainerOverrides::default(),
             &inventory,
         )
         .unwrap();

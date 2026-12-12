@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use noko_surface::{
     Availability, Binding, Operation, SurfaceKind, catalog, check_surface, check_surface_against,
     invariant_violations,
@@ -249,7 +251,6 @@ fn cli_shared_options_match_documented_commands() {
     for option in [
         "--scope",
         "--output",
-        "--workflow-definition-dir",
         "--executable",
         "--structure",
         "--host",
@@ -285,7 +286,7 @@ fn session_latest_and_workflow_definition_options_are_present() {
     for option in ["--workflow", "--scope", "--output"] {
         assert!(cli_options("session.latest").contains(&option), "{option}");
     }
-    let common = ["--output", "--session-store", "--workflow-definition-dir"];
+    let common = ["--output"];
     let mutation = [
         "--actor",
         "--actor-kind",
@@ -376,7 +377,7 @@ fn bot_suggestion_options_are_action_specific() {
     ] {
         let id = format!("bot.suggestion.{action}");
         let options = cli_options(&id);
-        for shared in ["--scope", "--session-store", "--working-dir", "--output"] {
+        for shared in ["--scope", "--working-dir", "--output"] {
             assert!(options.contains(&shared), "{id}: {shared}");
         }
         for option in ["--status", "--run", "--mock-scenario", "--reason"] {
@@ -387,4 +388,65 @@ fn bot_suggestion_options_are_action_specific() {
             );
         }
     }
+}
+
+#[test]
+fn d39_operations_and_options_are_present() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("config.path", "noko config path", &["--output"]),
+        (
+            "config.show",
+            "noko config show",
+            &["--effective", "--output"],
+        ),
+        ("config.init", "noko config init", &["--force", "--output"]),
+        ("config.validate", "noko config validate", &["--output"]),
+        ("config.set", "noko config set", &["--output"]),
+        (
+            "workflow.show",
+            "noko workflow show",
+            &["--compact", "--scope", "--output"],
+        ),
+        (
+            "workflow.import",
+            "noko workflow import",
+            &["--overwrite", "--output"],
+        ),
+        (
+            "workflow.export",
+            "noko workflow export",
+            &["--file", "--dir", "--compact", "--scope", "--output"],
+        ),
+        (
+            "package.sync",
+            "noko package sync",
+            &["--scope", "--output"],
+        ),
+    ];
+    for &(id, path, expected) in cases {
+        let op = catalog().iter().find(|op| op.id == id).expect("operation");
+        assert!(
+            op.availability
+                .contains(&(SurfaceKind::Cli, Availability::Implemented)),
+            "{id}"
+        );
+        assert!(op.bindings.iter().any(|binding| matches!(binding, Binding::Cli { path: actual, options } if *actual == path && *options == expected)), "{id}");
+    }
+    assert_eq!(
+        cli_options("workflow.list"),
+        &[
+            "--source",
+            "--package",
+            "--scope",
+            "--activation",
+            "--description",
+            "--output"
+        ]
+    );
+    assert_eq!(
+        cli_options("workflow.register"),
+        &["--id", "--overwrite", "--output"]
+    );
+    assert!(cli_options("workflow.validate").contains(&"--file"));
+    assert!(cli_options("workflow.update").contains(&"--expected-revision"));
 }

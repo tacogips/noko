@@ -8,6 +8,7 @@ mod hex;
 pub mod index;
 pub mod install_plan;
 pub mod installed;
+pub use package_store::{DbSyncIntent, PackageDbSyncHook};
 pub mod integrity;
 pub mod legacy_md5;
 pub mod lockfile;

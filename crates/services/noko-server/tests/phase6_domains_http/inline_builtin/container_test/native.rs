@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Opt-in privileged acceptance contract: run only in a disposable Linux mount and
 //! network namespace as root, with an empty private source and protected stage and
 //! journal directories. The engine must be local, isolated and preloaded; no pulls.
@@ -377,7 +379,7 @@ async fn real_catalog_server_engine_fixture(interrupt: bool) {
     let unavailable_config = noko_server::builtin_execution::ServerNativeHost::from_host_config(
         [(unavailable_id.clone(), config)].into(),
         inventory.clone(),
-        EnvMap::new(),
+        DefaultContainerOverrides::default(),
     );
     let config = unavailable_config.inputs(&unavailable_id).unwrap().config;
     let second_config = unavailable_config.inputs(&unavailable_id).unwrap().config;
@@ -609,7 +611,7 @@ async fn real_catalog_server_engine_fixture(interrupt: bool) {
             ]
             .into(),
             inventory: inventory.clone(),
-            environment: EnvMap::new(),
+            default_container: DefaultContainerOverrides::default(),
         },
         builtins,
         restricted_machine: false,
@@ -646,7 +648,7 @@ async fn real_catalog_server_engine_fixture(interrupt: bool) {
             serde_json::from_str(r#"{"backend":"container"}"#).unwrap();
         let selected = ContainerRegistry::parse_toml(&registry_text(image))
             .unwrap()
-            .resolve_workflow_sandbox(&spec, &EnvMap::new(), &inventory)
+            .resolve_workflow_sandbox(&spec, &DefaultContainerOverrides::default(), &inventory)
             .unwrap()
             .unwrap();
         let target = match selected {

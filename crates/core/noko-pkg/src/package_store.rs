@@ -4,6 +4,21 @@ mod operations;
 mod recovery;
 mod staging;
 
+pub use crate::pkgtxn::DbSyncIntent;
+
+/// Database synchronization operations invoked while the package store is exclusively guarded.
+pub trait PackageDbSyncHook {
+    fn prepare_intent(
+        &self,
+        guard: &StoreGuard,
+        after_lock_digest: &str,
+    ) -> Result<Option<DbSyncIntent>, String>;
+    fn verify_recovery_authority(&self, intent: &DbSyncIntent) -> Result<(), String>;
+    fn on_roll_forward(&self, intent: &DbSyncIntent) -> Result<(), String>;
+    fn on_roll_back(&self, intent: &DbSyncIntent) -> Result<(), String>;
+    fn on_clean_store_startup(&self, canonical_store_root: &Path) -> Result<(), String>;
+}
+
 pub use operations::{
     InstallSource, LockMigration, MigratedEntry, OperationOptions, OperationResult, PackageStore,
     ReplayRequests, SkippedEntry,

@@ -118,10 +118,10 @@ Patterns to imitate: `crates/core/noko-pkg/src/store_lock.rs:StoreGuard::shared`
 
 ## 7. Completion Criteria
 
-- [ ] `StoreGuard::try_shared`, `Phase::SyncingDb`, `DbSyncIntent`, `PackageDbSyncHook`, and `InstalledReader::with_shared_guard_and_lock_digest` implemented.
-- [ ] `store_txn/flat.rs` split so every file under `crates/core/noko-pkg/src/` is `< 1000` lines.
-- [ ] `GitEnvironment` uses `configured_git_executable` with zero `NOKO_GIT_EXECUTABLE`/`RIELA_GIT_EXECUTABLE` env semantics.
-- [ ] Scoped nextest, clippy, and fmt pass.
+- [x] `StoreGuard::try_shared`, `Phase::SyncingDb`, `DbSyncIntent`, `PackageDbSyncHook`, and `InstalledReader::with_shared_guard_and_lock_digest` implemented.
+- [x] `store_txn/flat.rs` split so every file under `crates/core/noko-pkg/src/` is `< 1000` lines.
+- [x] `GitEnvironment` uses `configured_git_executable` with zero `NOKO_GIT_EXECUTABLE`/`RIELA_GIT_EXECUTABLE` env semantics.
+- [x] Scoped nextest, clippy, and fmt pass.
 
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 1)
 
@@ -138,3 +138,17 @@ Patterns to imitate: `crates/core/noko-pkg/src/store_lock.rs:StoreGuard::shared`
 - 2026-12-12: Partial implementation added shared-guard, Git configuration, journal and hook changes, and split the flat transaction implementation. These changes are unverified and all completion criteria remain open.
 - Blocked: design §5.2.3 requires a non-mutating database authority check before filesystem rollback and claim deletion after rollback; the specified hook exposes only `on_roll_back`, which combines these operations. Reconcile the hook interface and design before resuming.
 - Remaining work includes correcting the clean-start hook's canonical store root, completing crash/recovery tests, and running the required scoped verification.
+
+- 2026-12-12 (round 4): Added the amended recovery authority preflight, canonical scope-root startup, and changed/unchanged-lock recovery tests. Initial verification identified test compilation, lint, and formatting issues; corrections were applied and verification is in progress. Completion criteria remain open pending passing checks.
+
+- 2026-12-12 (verification): Scoped nextest passed 90 tests; installed_integrity and github_contract passed 22 tests; clippy and fmt passed. One scoped test was reported leaky. Review and workflow finalization remain downstream.
+
+- 2026-12-12 (test integrity revision): Added reader-fence, pending-journal, recovery-phase, missing-hook, lock inode, callback and classification assertions for TEST-002/003. TEST-001 executes all seven integration binaries. Scoped Rust source SHA-256 (sorted path, NUL, file SHA-256 bytes): `c11081173f7a9ea14729a09d0217964768f7f71dff18f5c86852d348fa3213d2`.
+  - `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-pkg -E 'test(store_txn) | test(pkgtxn) | test(store_lock) | test(installed_integrity) | test(github_contract) | test(publish) | test(recovery)'`: exit 0, 91 passed; log `tmp/d39-config-only-db-workflows/d39-03b-noko-pkg-sync-txn/nextest-review-agent-20261212115359.log`.
+  - `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-pkg --test installed_integrity --test github_contract --test publish_contract --test publish_admission_contract --test publish_git_ownership_contract --test git_cancellation_contract --test store_lock_contract`: exit 0, 62 passed; log `tmp/d39-config-only-db-workflows/d39-03b-noko-pkg-sync-txn/seven-review-agent-20261212115439.log`.
+  - `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn/build" mise exec -- cargo clippy -p noko-pkg --all-targets -- -D warnings`: exit 0, passed; log `tmp/d39-config-only-db-workflows/d39-03b-noko-pkg-sync-txn/clippy-review-agent-20261212115449.log`.
+  - `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-pkg -- --check`: exit 0, passed; log `tmp/d39-config-only-db-workflows/d39-03b-noko-pkg-sync-txn/fmt-review-agent-20261212115457.log`.
+  - `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-pkg --test installed_integrity`: exit 0, 15 passed; log `tmp/d39-config-only-db-workflows/d39-03b-noko-pkg-sync-txn/installed-review-agent-20261212115503.log`.
+  - `CARGO_TERM_QUIET=true NOKO_SCCACHE=0 CARGO_TARGET_DIR="$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn" CARGO_BUILD_BUILD_DIR="$PWD/target/d39-build/d39-03b-noko-pkg-sync-txn/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-pkg -E 'test(store_lock)'`: exit 0, 3 passed; log `tmp/d39-config-only-db-workflows/d39-03b-noko-pkg-sync-txn/lock-review-agent-20261212115512.log`.
+
+- 2026-12-12 (adversarial revision): Corrected checkpoint intent handoff, settled terminal replay, and recovery diagnostic propagation; added lifecycle and crash-recovery regressions. Final scoped Rust source SHA-256: `76277292668f0d4504060cc57142b37e212dfa01a4888f456b35ea2a6250ca1f`. Assigned nextest: 94 passed; seven integration binaries: 62 passed; clippy and fmt: exit 0. Complete logs: `tmp/d39-config-only-db-workflows/d39-03b-noko-pkg-sync-txn/nextest-final2-agent-20261212121249.log`, `seven-final2-agent-20261212121342.log`, `clippy-final2-agent-20261212121328.log`, `fmt-final2-agent-20261212121336.log`.

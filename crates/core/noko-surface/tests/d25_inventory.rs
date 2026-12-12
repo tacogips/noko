@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use noko_surface::{
     Availability, Binding, SurfaceKind, catalog, check_surface, invariant_violations,
 };
@@ -81,8 +83,6 @@ fn run_direct_row_present() {
             "--variables-file",
             "--working-dir",
             "--output",
-            "--session-store",
-            "--artifact-root",
             "--max-steps",
             "--max-concurrency",
             "--max-loop-iterations",
@@ -92,7 +92,6 @@ fn run_direct_row_present() {
             "--entry-step",
             "--resume-session-id",
             "--instance",
-            "--workflow-definition-dir",
             "--stall-recovery",
             "--no-stall-recovery",
             "--stall-check-interval-seconds",
@@ -315,6 +314,29 @@ fn extension_rows_have_no_remote_or_bot() {
                 !options.contains(&"--remote") && !options.contains(&"--bot"),
                 "{path}"
             );
+        }
+    }
+}
+
+#[test]
+fn d39_retired_options_are_absent_from_every_cli_binding() {
+    let retired = [
+        "--session-store",
+        "--artifact-root",
+        "--workflow-definition-dir",
+        "--event-root",
+        "--runtime-environment-file",
+        "--from-registry",
+        "--mutable",
+        "--exclude-mutable",
+    ];
+    for op in catalog() {
+        for binding in op.bindings {
+            if let Binding::Cli { path, options } = binding {
+                for flag in retired {
+                    assert!(!options.contains(&flag), "{path}: {flag}");
+                }
+            }
         }
     }
 }

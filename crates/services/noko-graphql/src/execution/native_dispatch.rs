@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Host-supplied native dispatch composition for direct container nodes.
 
 use std::{
@@ -17,7 +19,7 @@ use noko_runner::{
         },
     },
 };
-use noko_sandbox::{ContainerInventory, EnvMap};
+use noko_sandbox::{ContainerInventory, DefaultContainerOverrides};
 use noko_session::{ExecutionId, SessionSnapshot, StepExecution};
 use noko_workflow::{
     model::{NodeId, NodeKind, StepId, WorkflowId},
@@ -32,7 +34,7 @@ use super::{ExecutionFactory, ExecutionRejection, TrustedWorkflow};
 pub struct NativeInputs {
     pub config: NativeHostConfig,
     pub inventory: ContainerInventory,
-    pub environment: EnvMap,
+    pub default_container: DefaultContainerOverrides,
 }
 
 pub trait NativeHost: Send + Sync + 'static {
@@ -165,14 +167,14 @@ impl NativeDispatchFactory {
                 Some(admission) => noko_adapter::bind_native_node_with_apple_admission(
                     payload,
                     inputs.config,
-                    &inputs.environment,
+                    &inputs.default_container,
                     &inputs.inventory,
                     admission,
                 ),
                 None => bind_native_node(
                     payload,
                     inputs.config,
-                    &inputs.environment,
+                    &inputs.default_container,
                     &inputs.inventory,
                 ),
             };
@@ -180,7 +182,7 @@ impl NativeDispatchFactory {
             let result = bind_native_node(
                 payload,
                 inputs.config,
-                &inputs.environment,
+                &inputs.default_container,
                 &inputs.inventory,
             );
             let adapter = result.map_err(|error| match error {

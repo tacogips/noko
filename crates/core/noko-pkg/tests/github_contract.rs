@@ -69,18 +69,21 @@ fn strict_url_grammar() {
 fn override_precedence() {
     let tmp = tempfile::tempdir().unwrap();
     let first = tmp.path().join("first");
-    let second = tmp.path().join("second");
+    let second = tmp.path().join("git");
     std::fs::write(&first, "").unwrap();
     std::fs::write(&second, "").unwrap();
     assert_eq!(
         git_executable(
-            Some(first.clone().into()),
-            Some(second.into()),
-            None,
+            Some(&first),
+            Some(tmp.path().as_os_str().to_owned()),
             tmp.path()
         )
         .unwrap(),
         first.canonicalize().unwrap()
+    );
+    assert_eq!(
+        git_executable(None, Some(tmp.path().as_os_str().to_owned()), tmp.path()).unwrap(),
+        second.canonicalize().unwrap()
     );
 }
 
@@ -321,8 +324,7 @@ async fn checkout_uses_injected_git_override() {
     std::fs::write(&selected, "").unwrap();
     std::fs::write(&fallback, "").unwrap();
     let config = github::GitEnvironment {
-        noko_git_executable: Some(selected.clone().into()),
-        riela_git_executable: Some(fallback.into()),
+        configured_git_executable: Some(selected.clone()),
         path: None,
     };
     let source = GitHubSource::parse("https://github.com/owner/repo/tree/main/pkg/sub").unwrap();

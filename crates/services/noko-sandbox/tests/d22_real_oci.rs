@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
 use std::{
@@ -13,8 +14,8 @@ use std::{
 use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult, SystemProcessRunner};
 use noko_sandbox::{
     ContainerError, ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime,
-    EnvMap, HostPaths, NetworkPolicy, REGISTRY_FILE, SandboxBackend, SandboxIpcProfile,
-    SandboxPolicy, WorkflowContainerError, run_workflow_container,
+    DefaultContainerOverrides, HostPaths, NetworkPolicy, REGISTRY_FILE, SandboxBackend,
+    SandboxIpcProfile, SandboxPolicy, WorkflowContainerError, run_workflow_container,
 };
 use noko_workflow::{instance::sandbox::Sandbox, model::execution::decode_container};
 use serde_json::json;
@@ -105,7 +106,7 @@ async fn d22_real_oci_selection_and_removal() {
             [image_a.clone(), image_b.clone()],
         )
         .unwrap();
-    let env = EnvMap::new();
+    let env = DefaultContainerOverrides::default();
     write_registry(&host.app_root, &docker, &image_a, &image_b, "a");
     let registry = ContainerRegistry::load(&host.app_root).unwrap();
     let sandbox: Sandbox = serde_json::from_value(json!({"backend":"container"})).unwrap();

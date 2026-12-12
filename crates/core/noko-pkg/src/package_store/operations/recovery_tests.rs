@@ -2,6 +2,177 @@ use super::*;
 use std::fs;
 
 #[test]
+fn package_store_db_sync_hook_lifecycle() {
+    use std::cell::RefCell;
+
+    struct Hook {
+        events: RefCell<Vec<&'static str>>,
+        scope: std::path::PathBuf,
+    }
+    impl crate::PackageDbSyncHook for Hook {
+        fn prepare_intent(
+            &self,
+            guard: &StoreGuard,
+            digest: &str,
+        ) -> Result<Option<crate::DbSyncIntent>, String> {
+            guard.require_current_lock().unwrap();
+            self.events.borrow_mut().push("prepare");
+            Ok(Some(crate::DbSyncIntent {
+                sync_tx_id: "sync".into(),
+                target_db_authority_id: "authority".into(),
+                target_db_path: "/database".into(),
+                intent_digest: "digest".into(),
+                store_scope: "project".into(),
+                canonical_store_root: self.scope.to_string_lossy().into_owned(),
+                after_lock_digest: digest.into(),
+            }))
+        }
+        fn verify_recovery_authority(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
+            panic!("unexpected recovery")
+        }
+        fn on_roll_forward(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
+            let bytes = fs::read(self.scope.join("packages/.pkg-txn.json")).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                String::from_utf8_lossy(&bytes).contains("SyncingDb"),
+                "{value}"
+            );
+            self.events.borrow_mut().push("forward");
+            Ok(())
+        }
+        fn on_roll_back(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
+            panic!("unexpected rollback")
+        }
+        fn on_clean_store_startup(&self, root: &std::path::Path) -> Result<(), String> {
+            assert_eq!(root, self.scope);
+            self.events.borrow_mut().push("clean");
+            Ok(())
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().canonicalize().unwrap();
+    let scope = project.join(".noko");
+    let admin = project.join("admin");
+    let source = project.join("source");
+    fs::create_dir(&admin).unwrap();
+    fs::create_dir(&source).unwrap();
+    let write_version = |version: &str| {
+        fs::write(
+            source.join("noko-plugin.toml"),
+            format!("id='fixture'\nname='Fixture'\nversion='{version}'\n"),
+        )
+        .unwrap()
+    };
+    write_version("1.0.0");
+    let first = crate::materialize::source(&source, &project, None).unwrap();
+    let hook = Hook {
+        events: RefCell::new(Vec::new()),
+        scope: scope.clone(),
+    };
+    let store = PackageStore::new(
+        StoreConfig::with_lockfile_root(scope.clone(), admin.clone()),
+        SkillScope::Project {
+            working_directory: &project,
+        },
+    )
+    .with_db_sync_hook(&hook);
+    let assert_commit = || {
+        assert_eq!(&*hook.events.borrow(), &["clean", "prepare", "forward"]);
+        hook.events.borrow_mut().clear();
+        assert!(!scope.join("packages/.pkg-txn.json").exists());
+    };
+    store
+        .install(
+            &[InstallSource {
+                materialized: &first,
+                expected_digest: first.inspection().digest(),
+                branch: None,
+            }],
+            OperationOptions::default(),
+            |_| true,
+        )
+        .unwrap();
+    assert_commit();
+    let initial_lock = fs::read(admin.join("noko-lock.json")).unwrap();
+    write_version("2.0.0");
+    let second = crate::materialize::source(&source, &project, None).unwrap();
+    store
+        .update(
+            "fixture",
+            &[InstallSource {
+                materialized: &second,
+                expected_digest: second.inspection().digest(),
+                branch: None,
+            }],
+            OperationOptions::default(),
+            |_| true,
+        )
+        .unwrap();
+    assert_commit();
+    let updated_lock = fs::read(admin.join("noko-lock.json")).unwrap();
+    assert_ne!(initial_lock, updated_lock);
+    let requests = store.replay_requests(false).unwrap();
+    store
+        .ci(&requests, &[&second], OperationOptions::default(), |_| true)
+        .unwrap();
+    assert_commit();
+    assert_eq!(
+        fs::read(admin.join("noko-lock.json")).unwrap(),
+        updated_lock
+    );
+    store.remove("fixture").unwrap();
+    assert_commit();
+    assert!(!scope.join("packages/fixture").exists());
+}
+
+#[test]
+fn clean_startup_hook_receives_canonical_scope_root() {
+    struct Hook(std::cell::RefCell<Option<std::path::PathBuf>>);
+    impl crate::PackageDbSyncHook for Hook {
+        fn prepare_intent(
+            &self,
+            _: &StoreGuard,
+            _: &str,
+        ) -> Result<Option<crate::DbSyncIntent>, String> {
+            Ok(None)
+        }
+        fn verify_recovery_authority(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_roll_forward(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_roll_back(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_clean_store_startup(&self, root: &std::path::Path) -> Result<(), String> {
+            *self.0.borrow_mut() = Some(root.to_path_buf());
+            Ok(())
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().canonicalize().unwrap();
+    let scope = project.join(".noko");
+    fs::create_dir_all(scope.join("packages")).unwrap();
+    let hook = Hook(std::cell::RefCell::new(None));
+    let store = PackageStore::new(
+        StoreConfig::new(scope.clone()),
+        SkillScope::Project {
+            working_directory: &project,
+        },
+    )
+    .with_db_sync_hook(&hook);
+    let scope_root = Root::open(&scope, true, None).unwrap();
+    let guard = StoreGuard::exclusive(scope_root.open_dir("packages").unwrap()).unwrap();
+    store.recover(&scope_root, &scope_root, &guard).unwrap();
+    assert_eq!(
+        hook.0.borrow().as_deref(),
+        Some(scope.canonicalize().unwrap().as_path())
+    );
+}
+
+#[test]
 fn public_writable_read_recovers_a_prepared_install_without_materializations() {
     let temporary = tempfile::tempdir().unwrap();
     let project = temporary.path().canonicalize().unwrap();
@@ -55,6 +226,7 @@ fn public_writable_read_recovers_a_prepared_install_without_materializations() {
     let mut record = Record {
         transaction_id: id,
         phase: Phase::Preparing,
+        db_sync_intent: None,
         lock_changed: true,
         before_lock_digest: None,
         after_lock_digest: raw_digest(&plan.lock_bytes),
@@ -74,6 +246,56 @@ fn public_writable_read_recovers_a_prepared_install_without_materializations() {
         })
         .bind_flat_authority(&guard, &mut record, &authorized)
         .unwrap();
+    struct DeniedHook;
+    impl crate::PackageDbSyncHook for DeniedHook {
+        fn prepare_intent(
+            &self,
+            _: &StoreGuard,
+            _: &str,
+        ) -> Result<Option<crate::DbSyncIntent>, String> {
+            unreachable!()
+        }
+        fn verify_recovery_authority(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
+            Err("database authority mismatch".into())
+        }
+        fn on_roll_forward(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
+            unreachable!()
+        }
+        fn on_roll_back(&self, _: &crate::DbSyncIntent) -> Result<(), String> {
+            unreachable!()
+        }
+        fn on_clean_store_startup(&self, _: &std::path::Path) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+    record.db_sync_intent = Some(crate::DbSyncIntent {
+        sync_tx_id: "sync".into(),
+        target_db_authority_id: "authority".into(),
+        target_db_path: "/database".into(),
+        intent_digest: "digest".into(),
+        store_scope: "project".into(),
+        canonical_store_root: scope.to_string_lossy().into_owned(),
+        after_lock_digest: record.after_lock_digest.clone(),
+    });
+    store_txn::persist_journal(&guard, &record, &authorized).unwrap();
+    let denied_journal = fs::read(packages.join(".pkg-txn.json")).unwrap();
+    assert!(matches!(
+        recover_transaction(
+            &scope_root,
+            &lock_root,
+            &guard,
+            &authorized,
+            LockSelector::Canonical,
+            SkillScope::Project { working_directory: &project },
+            Some(&DeniedHook),
+        ),
+        Err(StoreError::Transaction(message)) if message == "database authority mismatch"
+    ));
+    assert_eq!(
+        fs::read(packages.join(".pkg-txn.json")).unwrap(),
+        denied_journal
+    );
+    record.db_sync_intent = None;
     store_txn::persist_journal(&guard, &record, &authorized).unwrap();
     drop(guard);
     drop(materialized);

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     collections::HashMap,
     fs,
@@ -69,10 +71,10 @@ fn d22_default_is_resolved_exactly_and_legacy_or_missing_guards_fail_closed() {
         )
         .unwrap();
     let registry = ContainerRegistry::parse_toml("[profiles.default-local]\nruntime='docker'\nimage='workflow:invented'\nrunnerPath='/usr/bin/docker'\n").unwrap();
-    let env = crate::EnvMap::from([(
-        "NOKO_DEFAULT_CONTAINER_PROFILE".into(),
-        "default-local".into(),
-    )]);
+    let env = crate::DefaultContainerOverrides {
+        profile: Some("default-local".into()),
+        ..Default::default()
+    };
     let workflow: noko_workflow::instance::sandbox::Sandbox =
         serde_json::from_str(r#"{"backend":"container"}"#).unwrap();
     let decision = registry

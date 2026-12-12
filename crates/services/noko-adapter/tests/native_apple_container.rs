@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use noko_adapter::{NativeAdapter, NativeHostConfig, NativeLifecycle};
 use noko_procrun::{
     CommandSpec, ProcessReport, ProcessRunner, ProcrunError, RunResult, ShutdownProof,
@@ -8,8 +10,8 @@ use noko_runner::dispatch::{
 };
 use noko_sandbox::{
     AdmissionPool, ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime,
-    EnvMap, HostPaths, NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy,
-    WorkflowContainer,
+    DefaultContainerOverrides, HostPaths, NetworkPolicy, SandboxBackend, SandboxIpcProfile,
+    SandboxPolicy, WorkflowContainer,
 };
 use noko_session::{AdapterFuture, NodePayload, ToolPolicy, ToolPolicyPreset};
 use serde_json::{Value, json};
@@ -104,7 +106,10 @@ fn config(
         cli.display()
     ))
     .unwrap();
-    let env = EnvMap::from([("NOKO_DEFAULT_CONTAINER_PROFILE".into(), "fixture".into())]);
+    let env = DefaultContainerOverrides {
+        profile: Some("fixture".into()),
+        ..Default::default()
+    };
     let sandbox = serde_json::from_value(json!({"backend":"container"})).unwrap();
     let container = match registry
         .resolve_workflow_sandbox(&sandbox, &env, &inventory)
@@ -300,7 +305,7 @@ async fn binding_apple_nodes_requires_admission_and_dispatches_both_forms() {
                 ["synthetic:local".into()],
             )
             .unwrap();
-        let env = EnvMap::new();
+        let env = DefaultContainerOverrides::default();
         let unadmitted = config(&root, &cli_path, runner.clone(), lifecycle);
         let error = match bind_native_node(&node, unadmitted, &env, &inventory) {
             Ok(_) => panic!("Apple Container must require admission"),

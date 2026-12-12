@@ -131,3 +131,5 @@ Patterns to imitate: `crates/core/noko-store-sqlite/src/schema/mod.rs:open_stric
 - 2026-12-12: Added the design-section 4.2 DDL as an unwired schema constant and generalized pinned inspection, staged copies, and discard for configurable basenames. The DDL was checked in an in-memory SQLite database; Rust verification and all completion criteria remain pending.
 
 - 2026-12-12: Added configured-path read-write and strict read-only opener scaffolding. Blocked: `noko-sqlitex::Database` only exposes `OpenMode::ReadWriteCreate`, which unconditionally permits creation; the required no-create gen-15 opener needs a new API in `crates/foundation/noko-sqlitex/src/{options,conn}.rs`, outside this plan’s write paths. Required Rust verification remains pending.
+
+- 2026-12-12: Implemented partial no-create SQLite mode, recovery opener, generation updates and configured-file retention admission. History publication lacks trusted validation context and payload inputs; the callers or a context-injection seam need an explicit ownership and scope decision. Catalog implementation and final verification remain incomplete. Existing completion criteria remain open.

@@ -1,9 +1,11 @@
+#![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
 //! Native privileged staging prerequisite for the D22 service fixture.
 use noko_sandbox::{
-    ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime, EnvMap, HostPaths,
-    NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy, WorkflowContainer,
+    ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime,
+    DefaultContainerOverrides, HostPaths, NetworkPolicy, SandboxBackend, SandboxIpcProfile,
+    SandboxPolicy, WorkflowContainer,
     mount_broker::{Custody, DirectorySlot, Rights, receive},
     mount_stage::MountStageRoot,
     validate_sandbox_policy,
@@ -184,7 +186,7 @@ fn real_registered_principal_and_stage_retirement() {
     let spec: noko_workflow::instance::sandbox::Sandbox =
         serde_json::from_str(r#"{"backend":"container"}"#).unwrap();
     let target = match registry
-        .resolve_workflow_sandbox(&spec, &EnvMap::new(), &inventory)
+        .resolve_workflow_sandbox(&spec, &DefaultContainerOverrides::default(), &inventory)
         .unwrap()
         .unwrap()
     {

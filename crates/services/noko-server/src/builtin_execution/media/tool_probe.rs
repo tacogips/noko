@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Bounded parsers for the capability listings emitted by the media image.
 use std::sync::Arc;
 
@@ -602,7 +604,7 @@ mod suite_tests {
                         runner_path: Some(runner_path),
                     },
                 ),
-                &noko_sandbox::EnvMap::new(),
+                &noko_sandbox::DefaultContainerOverrides::default(),
                 &inventory,
             )
             .unwrap();

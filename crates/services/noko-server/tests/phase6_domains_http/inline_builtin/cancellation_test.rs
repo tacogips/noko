@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 use noko_adapter::{NativeHostConfig, NativeLifecycle};
 use noko_graphql::execution::{ExecutionPrincipal, ExecutionProvider, StopSessionInput};
@@ -7,8 +9,9 @@ use noko_procrun::{
 use noko_redact::Redactor;
 use noko_runner::dispatch::MonitoredStdioExecutor;
 use noko_sandbox::{
-    AdmissionPool, ContainerInventory, ContainerLimits, ContainerRuntime, EnvMap, HostPaths,
-    NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy,
+    AdmissionPool, ContainerInventory, ContainerLimits, ContainerRuntime,
+    DefaultContainerOverrides, HostPaths, NetworkPolicy, SandboxBackend, SandboxIpcProfile,
+    SandboxPolicy,
 };
 use std::{path::PathBuf, sync::atomic::Ordering};
 
@@ -47,7 +50,7 @@ impl NativeHost for NativeFixture {
             unverified: self.unverified,
         });
         Ok(NativeInputs {
-            environment: EnvMap::new(),
+            default_container: DefaultContainerOverrides::default(),
             inventory,
             config: NativeHostConfig {
                 command: Arc::new(move || {
@@ -230,7 +233,7 @@ async fn cancellation_fixture(unverified: bool) {
     let server_native = noko_server::builtin_execution::ServerNativeHost::from_host_config(
         [(native_id.clone(), trusted.config)].into_iter().collect(),
         trusted.inventory,
-        trusted.environment,
+        trusted.default_container,
     );
     let first = server_native.inputs(&native_id).unwrap();
     let second = server_native.inputs(&native_id).unwrap();
@@ -423,7 +426,7 @@ async fn cancellation_fixture(unverified: bool) {
                 .inputs(&NodeId::new("native").unwrap())
                 .unwrap()
                 .inventory,
-            environment: EnvMap::new(),
+            default_container: DefaultContainerOverrides::default(),
         },
         builtins,
         restricted_machine: false,

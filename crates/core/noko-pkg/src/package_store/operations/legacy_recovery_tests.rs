@@ -60,6 +60,7 @@ fn prepared_canonical_migration_rejects_changed_legacy_bytes_before_cleanup() {
     let mut record = Record {
         transaction_id: id,
         phase: Phase::Preparing,
+        db_sync_intent: None,
         lock_changed: true,
         before_lock_digest: None,
         after_lock_digest: raw_digest(&next.lock_bytes),

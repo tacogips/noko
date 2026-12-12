@@ -1,9 +1,11 @@
+#![forbid(unsafe_code)]
+
 //! Server-owned native policy and lifecycle bindings.
 use std::{collections::BTreeMap, sync::Arc};
 
 use noko_adapter::{NativeHostConfig, NativeLifecycle};
 use noko_graphql::execution::{ExecutionRejection, NativeHost, NativeInputs};
-use noko_sandbox::{ContainerInventory, EnvMap, HostPaths, SandboxPolicy};
+use noko_sandbox::{ContainerInventory, DefaultContainerOverrides, HostPaths, SandboxPolicy};
 use noko_workflow::model::{NodeId, WorkflowId};
 
 use super::invalid;
@@ -61,12 +63,12 @@ impl ServerNativeHost {
     }
 
     /// Build bindings from owner-provisioned node authority and host inventory.
-    /// Inventory and environment are trusted inputs, never workflow data.
+    /// Inventory and container defaults are trusted inputs, never workflow data.
     #[must_use]
     pub fn from_host_config(
         nodes: BTreeMap<NodeId, NativeHostConfig>,
         inventory: ContainerInventory,
-        environment: EnvMap,
+        default_container: DefaultContainerOverrides,
     ) -> Self {
         Self::new(
             nodes
@@ -77,7 +79,7 @@ impl ServerNativeHost {
                         NativeInputs {
                             config,
                             inventory: inventory.clone(),
-                            environment: environment.clone(),
+                            default_container: default_container.clone(),
                         },
                     )
                 })
@@ -89,7 +91,7 @@ impl ServerNativeHost {
     pub fn from_qualified_host_config(
         nodes: BTreeMap<NativeNodeKey, NativeHostConfig>,
         inventory: ContainerInventory,
-        environment: EnvMap,
+        default_container: DefaultContainerOverrides,
     ) -> Self {
         let mut host = Self::new(BTreeMap::new());
         host.qualified_nodes = nodes
@@ -100,7 +102,7 @@ impl ServerNativeHost {
                     NativeInputs {
                         config,
                         inventory: inventory.clone(),
-                        environment: environment.clone(),
+                        default_container: default_container.clone(),
                     },
                 )
             })
@@ -305,7 +307,7 @@ fn copy_inputs(input: &NativeInputs) -> Result<NativeInputs, ExecutionRejection>
     lifecycle.retain_resource(Arc::clone(&config.lifecycle));
     Ok(NativeInputs {
         inventory: input.inventory.clone(),
-        environment: input.environment.clone(),
+        default_container: input.default_container.clone(),
         config: NativeHostConfig {
             command: Arc::clone(&config.command),
             policy: SandboxPolicy {

@@ -3,6 +3,7 @@ import Oracle.Groups.Foundation.Eval
 import Oracle.Groups.Foundation.Retry
 import Oracle.Groups.Foundation.Cron
 import Oracle.Groups.Foundation.CliArgs
+import Oracle.Groups.Foundation.ConfigPaths
 import Oracle.Groups.Foundation.Flock
 import Oracle.Groups.Foundation.Fsafe
 import Oracle.Groups.Foundation.Httpx
@@ -169,7 +170,7 @@ private def cli_isHelpToken (args : Json) : Except String Json := do
 private def tokenJson (kind : String) (fields : List (String × Json)) : Json :=
   obj [("kind", s kind), ("fields", obj fields)]
 
-def entries : List OracleEntry := Retry.entries ++ Cron.entries ++ CliArgs.entries ++ Flock.entries ++ Fsafe.entries ++ Httpx.entries ++ Routine.entries ++ [
+def entries : List OracleEntry := Retry.entries ++ Cron.entries ++ CliArgs.entries ++ ConfigPaths.entries ++ Flock.entries ++ Fsafe.entries ++ Httpx.entries ++ Routine.entries ++ [
   ⟨"Foundation.CliArgs", "classifyArg", ``NokoSpec.Foundation.CliArgs.classifyArg, cli_classifyArg,
     [(obj [("arg", s "")], tokenJson "positional" [("value", s "")]),
      (obj [("arg", s "--name=value")], tokenJson "attachedValue" [("flag", s "name"), ("value", s "value")])]⟩,

@@ -10,6 +10,7 @@ import Oracle.Groups.Core.LoopPolicy
 import Oracle.Groups.Core.NodeStallWatchdog
 import Oracle.Groups.Core.WorkflowGraph
 import Oracle.Groups.Core.WorkflowValidate
+import Oracle.Groups.Core.WorkflowRegistryDb
 import Oracle.Groups.Core.Eval
 
 namespace Oracle.Groups.Core
@@ -19,7 +20,7 @@ private def s := Json.str
 private def state (pending accepted : Bool) (count : String) : Json :=
   obj [("hasPendingRoute", toJson pending), ("hasAcceptedOutput", toJson accepted), ("adapterDispatches", s count)]
 
-def entries : List OracleEntry := LoopConvergence.entries ++ CacheBoundIO.entries ++ MemorySearch.entries ++ NodeStallWatchdog.entries ++ WorkflowGraph.entries ++ WorkflowValidate.entries ++ RunnerCore.entries ++ LoopPolicy.entries ++ DistributedLeaseFence.entries ++ SessionStore.entries ++ NestedFanout.entries ++ SpecialistStore.entries ++ [
+def entries : List OracleEntry := WorkflowRegistryDb.entries ++ LoopConvergence.entries ++ CacheBoundIO.entries ++ MemorySearch.entries ++ NodeStallWatchdog.entries ++ WorkflowGraph.entries ++ WorkflowValidate.entries ++ RunnerCore.entries ++ LoopPolicy.entries ++ DistributedLeaseFence.entries ++ SessionStore.entries ++ NestedFanout.entries ++ SpecialistStore.entries ++ [
   ⟨"Core.NestedFanout", "canSettleLocalBoundary", ``NokoSpec.Core.NestedFanout.canSettleLocalBoundary, canSettleLocalBoundary,
     [(obj [("atJoinStep", toJson true), ("innerHandoffsDelivered", toJson ([true] : List Bool))], toJson true),
      (obj [("atJoinStep", toJson false), ("innerHandoffsDelivered", toJson ([] : List Bool))], toJson false),
@@ -33,8 +34,8 @@ def entries : List OracleEntry := LoopConvergence.entries ++ CacheBoundIO.entrie
      (obj [("ws", .arr #[obj [("fenced", toJson true), ("pinned", toJson true)]])], toJson false)]⟩,
   ⟨"Core.NestedFanout", "effectiveBudget", ``NokoSpec.Core.NestedFanout.effectiveBudget, effectiveBudget, [(obj [("max", s "3"), ("epoch", s "2")], s "9")]⟩,
   ⟨"Core.LoopConvergence", "sameSet", ``NokoSpec.Core.LoopConvergence.sameSet, sameSet, [(obj [("a", toJson (["x", "y"] : List String)), ("b", toJson (["y", "x"] : List String))], toJson true), (obj [("a", toJson (["x"] : List String)), ("b", toJson ([] : List String))], toJson false)]⟩,
-  ⟨"Core.SessionStore", "currentGeneration", ``NokoSpec.Core.SessionStore.currentGeneration, currentGeneration, [(obj [], s "14")]⟩,
-  ⟨"Core.SessionStore", "registeredSources", ``NokoSpec.Core.SessionStore.registeredSources, registeredSources, [(obj [], toJson (["2", "3", "9", "10", "11", "12", "13"] : List String))]⟩,
+  ⟨"Core.SessionStore", "currentGeneration", ``NokoSpec.Core.SessionStore.currentGeneration, currentGeneration, [(obj [], s "15")]⟩,
+  ⟨"Core.SessionStore", "registeredSources", ``NokoSpec.Core.SessionStore.registeredSources, registeredSources, [(obj [], toJson (["2", "3", "9", "10", "11", "12", "13", "14"] : List String))]⟩,
   ⟨"Core.SpecialistStore", "clampBackoff", ``NokoSpec.Core.SpecialistStore.clampBackoff, clampBackoff, [(obj [("secs", s "5")], s "5"), (obj [("secs", s "100")], s "60"), (obj [("secs", s "0")], s "1")]⟩,
   ⟨"Core.LoopConvergence", "terminalReserve", ``NokoSpec.Core.LoopConvergence.terminalReserve, terminalReserve, [(obj [("corridorLen", s "0")], s "3"), (obj [("corridorLen", s "5")], s "5")]⟩,
   ⟨"Core.DistributedLeaseFence", "canClaim", ``NokoSpec.Core.DistributedLeaseFence.canClaim, canClaim, [(obj [("activeCount", s "1"), ("capacity", s "2")], toJson true), (obj [("activeCount", s "2"), ("capacity", s "2")], toJson false)]⟩]

@@ -1,9 +1,11 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 use crate::{
     LinuxBroker, LinuxBrokerExecution, LinuxBrokerPort, LinuxBrokerReport, bind_native_node,
 };
 use noko_sandbox::{
-    ContainerRuntime, EnvMap,
+    ContainerRuntime, DefaultContainerOverrides,
     mount_broker::{EngineGeneration, HostEngineConfig},
 };
 use std::{
@@ -132,7 +134,7 @@ async fn broker_output_limits_in_child() {
     let mut adapter = bind_native_node(
         &json!({"nodeType":"container","container":{"command":["/bin/cat"]}}),
         config,
-        &EnvMap::new(),
+        &DefaultContainerOverrides::default(),
         &inventory,
     )
     .unwrap();
@@ -182,7 +184,7 @@ async fn dispatch_checks_broker_in_child() {
     let adapter = bind_native_node(
         &json!({"nodeType":"container","container":{"command":["/bin/cat"]}}),
         config,
-        &EnvMap::new(),
+        &DefaultContainerOverrides::default(),
         &inventory,
     )
     .unwrap();
@@ -231,7 +233,10 @@ async fn dispatch_checks_broker_in_child() {
     assert!(!adapter.config.lifecycle.is_fenced());
     let f2 = Fixture::new();
     let (config, inventory) = binding_tests::setup(&f2);
-    let env = EnvMap::from([("NOKO_DEFAULT_CONTAINER_PROFILE".into(), "two".into())]);
+    let env = DefaultContainerOverrides {
+        profile: Some("two".into()),
+        ..Default::default()
+    };
     let concrete = bind_native_node(
         &json!({"nodeType":"container","container":{"profile":"one","command":["/bin/cat"]}}),
         config,

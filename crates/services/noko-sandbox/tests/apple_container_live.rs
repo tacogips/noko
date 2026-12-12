@@ -1,4 +1,6 @@
 //! Explicitly opted-in live Apple Container acceptance test.
+#![forbid(unsafe_code)]
+
 use std::{fs, path::PathBuf};
 
 #[cfg(target_os = "macos")]
@@ -61,8 +63,9 @@ async fn live(evidence: &mut String) -> Result<(), String> {
     use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult, SystemProcessRunner};
     use noko_sandbox::{
         AppleCliConfig, AppleContainerAdmission, ContainerInventory, ContainerLimits,
-        ContainerRegistry, ContainerRuntime, EnvMap, HostPaths, MountStagingCustody, NetworkPolicy,
-        SandboxBackend, SandboxIpcProfile, SandboxPolicy, run_workflow_container_admitted,
+        ContainerRegistry, ContainerRuntime, DefaultContainerOverrides, HostPaths,
+        MountStagingCustody, NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy,
+        run_workflow_container_admitted,
     };
     use std::{
         collections::HashMap, future::Future, io::Write, os::unix::fs::OpenOptionsExt, path::Path,
@@ -180,7 +183,10 @@ async fn live(evidence: &mut String) -> Result<(), String> {
         serde_json::to_string(&cli_path.to_string_lossy()).map_err(|e| e.to_string())?
     );
     let registry = ContainerRegistry::parse_toml(&registry_text).map_err(|e| e.to_string())?;
-    let env = EnvMap::from([("NOKO_DEFAULT_CONTAINER_PROFILE".into(), "live".into())]);
+    let env = DefaultContainerOverrides {
+        profile: Some("live".into()),
+        ..Default::default()
+    };
     let sandbox = serde_json::from_str(r#"{"backend":"container"}"#).map_err(|e| format!("{e}"))?;
     let decision = registry
         .resolve_workflow_sandbox(&sandbox, &env, &inventory)

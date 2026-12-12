@@ -8,6 +8,7 @@ pub enum OpenMode {
     StrictReadOnlyImmutableFallback,
     ImmutableReadOnly,
     ReadWriteCreate,
+    ReadWriteExisting,
 }
 
 pub type AfterOpen = Arc<dyn Fn(&rusqlite::Connection) -> Result<(), SqlitexError> + Send + Sync>;

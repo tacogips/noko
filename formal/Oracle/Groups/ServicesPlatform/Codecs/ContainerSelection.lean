@@ -107,7 +107,7 @@ def selectionCodec : Codec.ObjectCodec Selection :=
     ⟨"concrete", ["target"], fun j => do return .concrete (← targetCodec.decode (← j.getObjVal? "target"))⟩,
     ⟨"profile", ["name", "overrides"], fun j => do return .profile (← j.getObjValAs? String "name") (← overridesCodec.decode (← j.getObjVal? "overrides"))⟩]
 
-def envCodec : Codec.ObjectCodec EnvironmentOverrides :=
+def envCodec : Codec.ObjectCodec ConfigOverrides :=
   Codec.struct [⟨"profile", fun x => toJson x.profile⟩,
     ⟨"runtime", fun x => x.runtime.elim Json.null runtimeCodec.encode⟩,
     ⟨"image", fun x => toJson x.image⟩] fun j => do

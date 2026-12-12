@@ -1,4 +1,5 @@
 //! Isolated copy used for WAL and rollback-journal admission probes.
+#![forbid(unsafe_code)]
 use super::preflight::PinnedInspection;
 use noko_session::store::StoreError;
 use ring::{
@@ -11,12 +12,6 @@ use std::{
     path::PathBuf,
 };
 
-const ENTRIES: [&str; 4] = [
-    "runtime-message-log.sqlite",
-    "runtime-message-log.sqlite-wal",
-    "runtime-message-log.sqlite-shm",
-    "runtime-message-log.sqlite-journal",
-];
 fn backend(error: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(error.to_string())
 }
@@ -25,6 +20,7 @@ fn backend(error: impl std::fmt::Display) -> StoreError {
 pub(crate) struct StagedCopy {
     pub(crate) main: PathBuf,
     dir: PathBuf,
+    names: [String; 4],
 }
 impl StagedCopy {
     pub(crate) fn create(pinned: &PinnedInspection) -> Result<Self, StoreError> {
@@ -42,16 +38,17 @@ impl StagedCopy {
         let dir = tmp_root.join(format!("noko-schema-{name}"));
         fs::mkdir(&dir, Mode::from_raw_mode(0o700)).map_err(backend)?;
         let copy = Self {
-            main: dir.join(ENTRIES[0]),
+            main: dir.join(&pinned.names[0]),
             dir,
+            names: pinned.names.clone(),
         };
-        for (index, name) in ENTRIES.iter().enumerate() {
+        for (index, name) in pinned.names.iter().enumerate() {
             let Some(expected) = &pinned.entries[index] else {
                 continue;
             };
             let fd = fs::openat(
                 &pinned.dir,
-                *name,
+                name.as_str(),
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
             )
@@ -93,7 +90,7 @@ impl StagedCopy {
 }
 impl Drop for StagedCopy {
     fn drop(&mut self) {
-        for name in ENTRIES {
+        for name in &self.names {
             let _ = std::fs::remove_file(self.dir.join(name));
         }
         let _ = std::fs::remove_dir(&self.dir);

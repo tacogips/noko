@@ -1,4 +1,6 @@
 //! Explicitly opted-in live Apple Container acceptance test.
+#![forbid(unsafe_code)]
+
 use std::{fs, path::PathBuf};
 
 #[cfg(target_os = "macos")]
@@ -61,8 +63,9 @@ async fn live(evidence: &mut String) -> Result<(), String> {
     use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult, SystemProcessRunner};
     use noko_sandbox::{
         AppleCliConfig, AppleContainerAdmission, ContainerInventory, ContainerLimits,
-        ContainerRegistry, ContainerRuntime, EnvMap, HostPaths, MountStagingCustody, NetworkPolicy,
-        SandboxBackend, SandboxIpcProfile, SandboxPolicy, run_workflow_container_admitted,
+        ContainerRegistry, ContainerRuntime, DefaultContainerOverrides, HostPaths,
+        MountStagingCustody, NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy,
+        run_workflow_container_admitted,
     };
     use std::{
         collections::HashMap, future::Future, io::Write, os::unix::fs::OpenOptionsExt, path::Path,
@@ -227,7 +230,10 @@ async fn live(evidence: &mut String) -> Result<(), String> {
         serde_json::to_string(&cli_path.to_string_lossy()).map_err(|e| e.to_string())?
     );
     let registry = ContainerRegistry::parse_toml(&registry_text).map_err(|e| e.to_string())?;
-    let env = EnvMap::from([("NOKO_DEFAULT_CONTAINER_PROFILE".into(), "live".into())]);
+    let env = DefaultContainerOverrides {
+        profile: Some("live".into()),
+        ..Default::default()
+    };
     let sandbox = serde_json::from_str(r#"{"backend":"container"}"#).map_err(|e| format!("{e}"))?;
     let decision = registry
         .resolve_workflow_sandbox(&sandbox, &env, &inventory)
@@ -348,10 +354,19 @@ async fn live(evidence: &mut String) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
+#[path = "apple_container_admission.rs"]
+mod admission;
+
+#[cfg(target_os = "macos")]
 mod fake_cli {
-    include!("apple_container_admission.rs");
+    use super::admission::AdmittedFixture;
+    use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult};
     use noko_sandbox::plugin_projection::{PluginExecutable, PluginProjectionPolicy};
-    use std::{collections::BTreeSet, io::Read, os::unix::fs::PermissionsExt, path::Path};
+    use std::{
+        collections::BTreeSet, future::Future, io::Read, os::unix::fs::PermissionsExt, path::Path,
+        pin::Pin,
+    };
+    use tokio_util::sync::CancellationToken;
 
     fn projection(mut fixture: AdmittedFixture) -> (AdmittedFixture, std::path::PathBuf) {
         let root = fixture._temp.path().join("catalog");

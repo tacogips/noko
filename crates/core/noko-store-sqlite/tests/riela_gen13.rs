@@ -165,7 +165,7 @@ fn file_backed_migration(sql: &str, expected: &str) {
         db.connection()
             .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        14
+        15
     );
     let after: i64 = db
         .connection()

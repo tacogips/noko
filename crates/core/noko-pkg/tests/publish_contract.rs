@@ -293,7 +293,7 @@ async fn private_index_seed_failure_restores_previous_publication() {
     let executable = root.join("fake-git");
     std::fs::write(&executable, b"fake").unwrap();
     let environment = GitEnvironment {
-        noko_git_executable: Some(executable.into_os_string()),
+        configured_git_executable: Some(executable),
         ..Default::default()
     };
     input.force = true;
@@ -357,7 +357,7 @@ async fn failed_add_restores_previous_publication() {
     let executable = root.join("fake-git");
     std::fs::write(&executable, b"fake").unwrap();
     let environment = GitEnvironment {
-        noko_git_executable: Some(executable.into_os_string()),
+        configured_git_executable: Some(executable),
         ..Default::default()
     };
     input.force = true;
@@ -403,7 +403,7 @@ async fn private_index_seed_failure_removes_created_empty_directories() {
     let executable = root.join("fake-git");
     std::fs::write(&executable, b"fake").unwrap();
     let environment = GitEnvironment {
-        noko_git_executable: Some(executable.into_os_string()),
+        configured_git_executable: Some(executable),
         ..Default::default()
     };
     let mut input = request(&root, digest);
@@ -440,7 +440,7 @@ async fn transport_failures_report_confirmed_state() {
         let executable = root.join("fake-git");
         std::fs::write(&executable, b"fake").unwrap();
         let environment = GitEnvironment {
-            noko_git_executable: Some(executable.into_os_string()),
+            configured_git_executable: Some(executable),
             ..Default::default()
         };
         let mut input = request(&root, digest.clone());
@@ -530,7 +530,7 @@ async fn direct_publication_writes_plugin_record_and_uses_injected_git() {
     let executable = root.join("fake-git");
     std::fs::write(&executable, b"fake").unwrap();
     let environment = GitEnvironment {
-        noko_git_executable: Some(executable.into_os_string()),
+        configured_git_executable: Some(executable),
         ..Default::default()
     };
     let git = FakeGit::default();
@@ -688,7 +688,7 @@ async fn pull_request_publication_uses_injected_transport() {
     let executable = root.join("fake-git");
     std::fs::write(&executable, b"fake").unwrap();
     let environment = GitEnvironment {
-        noko_git_executable: Some(executable.into_os_string()),
+        configured_git_executable: Some(executable),
         ..Default::default()
     };
     let git = FakeGit::default();
@@ -894,7 +894,7 @@ async fn failed_git_preflight_does_not_mutate_local_registry() {
     let executable = root.join("fake-git");
     std::fs::write(&executable, b"fake").unwrap();
     let environment = GitEnvironment {
-        noko_git_executable: Some(executable.into_os_string()),
+        configured_git_executable: Some(executable),
         ..Default::default()
     };
     let mut input = request(&root, digest);
@@ -931,7 +931,7 @@ async fn projection_failure_after_push_reports_confirmed_state() {
     let executable = root.join("fake-git");
     std::fs::write(&executable, b"fake").unwrap();
     let environment = GitEnvironment {
-        noko_git_executable: Some(executable.into_os_string()),
+        configured_git_executable: Some(executable),
         ..Default::default()
     };
     let mut input = request(&root, digest);

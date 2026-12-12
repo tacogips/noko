@@ -1,59 +1,85 @@
-//! Editable workflow copies, stored separately from registered definitions.
+//! In-memory editable workflow copies, separate from registered definitions.
+#![forbid(unsafe_code)]
+
 use crate::error::HostPathError;
-use noko_fsafe::{FsafeError, Root};
-use std::path::PathBuf;
-#[derive(Debug, Clone)]
+use noko_fsafe::FsafeError;
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Arc, RwLock},
+};
+
+#[derive(Debug, Clone, Default)]
 pub struct EditableCopies {
-    app_root: PathBuf,
+    copies: Arc<RwLock<BTreeMap<String, Vec<u8>>>>,
 }
+
 impl EditableCopies {
-    pub fn new(app_root: PathBuf) -> Self {
-        Self { app_root }
+    pub fn new() -> Self {
+        Self::default()
     }
-    fn root(&self) -> Result<Root, HostPathError> {
-        let dir = self.app_root.join("workflows/editable");
-        noko_fsafe::ensure_private_dir(&dir, &Default::default())?;
-        Ok(Root::open(&dir, true, None)?)
-    }
+
     fn validate(id: &str) -> Result<(), HostPathError> {
         if !noko_fsafe::valid_component(id.as_bytes()) {
             return Err(FsafeError::InvalidPath.into());
         }
         Ok(())
     }
+
     pub fn create(
         &self,
         id: &str,
         lookup: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) -> Result<(), HostPathError> {
         Self::validate(id)?;
-        let definition =
-            lookup(id).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-        let root = self.root()?;
-        root.mkdir_at(id, 0o700)?;
-        let dir = root.open_dir(id)?;
-        if let Err(error) = dir.write_atomic("definition.toml", &definition, 0o600) {
-            root.remove_private_empty_dir_at(id, dir.identity())?;
-            return Err(error.into());
+        let definition = lookup(id).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let mut copies = self
+            .copies
+            .write()
+            .map_err(|_| io::Error::other("editable copies lock poisoned"))?;
+        match copies.entry(id.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(_) => {
+                Err(io::Error::from(io::ErrorKind::AlreadyExists).into())
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(definition);
+                Ok(())
+            }
         }
-        Ok(())
     }
+
     pub fn list(&self) -> Result<Vec<String>, HostPathError> {
-        Ok(self.root()?.names_at("")?)
+        let copies = self
+            .copies
+            .read()
+            .map_err(|_| io::Error::other("editable copies lock poisoned"))?;
+        Ok(copies.keys().cloned().collect())
     }
+
     pub fn read(&self, id: &str) -> Result<Vec<u8>, HostPathError> {
         Self::validate(id)?;
-        Ok(self
-            .root()?
-            .open_dir(id)?
-            .read_file("definition.toml", 16 * 1024 * 1024)?)
+        let copies = self
+            .copies
+            .read()
+            .map_err(|_| io::Error::other("editable copies lock poisoned"))?;
+        let definition = copies
+            .get(id)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        if definition.len() > 16 * 1024 * 1024 {
+            return Err(FsafeError::TooLarge.into());
+        }
+        Ok(definition.clone())
     }
+
     pub fn remove(&self, id: &str) -> Result<(), HostPathError> {
         Self::validate(id)?;
-        let root = self.root()?;
-        let dir = root.open_dir(id)?;
-        dir.remove_file("definition.toml")?;
-        root.remove_private_empty_dir_at(id, dir.identity())?;
+        let mut copies = self
+            .copies
+            .write()
+            .map_err(|_| io::Error::other("editable copies lock poisoned"))?;
+        copies
+            .remove(id)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         Ok(())
     }
 }

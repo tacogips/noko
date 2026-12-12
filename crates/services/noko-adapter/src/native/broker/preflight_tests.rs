@@ -1,10 +1,12 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 use crate::native::{NativeHostConfig, NativeLifecycle};
 use noko_procrun::SystemProcessRunner;
 use noko_redact::Redactor;
 use noko_sandbox::{
-    ContainerInventory, EnvMap, NetworkPolicy, SandboxBackend, SandboxIpcProfile,
-    mount_broker::EngineGeneration,
+    ContainerInventory, DefaultContainerOverrides, NetworkPolicy, SandboxBackend,
+    SandboxIpcProfile, mount_broker::EngineGeneration,
 };
 use std::collections::HashMap;
 use std::{
@@ -154,7 +156,7 @@ async fn withheld(mode: u8) {
     let adapter = crate::bind_native_node(
         &serde_json::json!({"nodeType":"container","container":{"command":["/bin/cat"]}}),
         native,
-        &EnvMap::new(),
+        &DefaultContainerOverrides::default(),
         &inventory,
     )
     .unwrap()

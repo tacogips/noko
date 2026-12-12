@@ -2,7 +2,7 @@
 
 use super::{
     TransactionError, TransactionRoots, check_guard, digest_of, early_transfer, execute_staged,
-    hash, journal_bytes, missing, recover, seen,
+    hash, journal_bytes, missing, seen,
 };
 use crate::{
     index::package_filesystem_key,
@@ -43,10 +43,21 @@ pub(in crate::store_txn) fn publish_batch(
     recovery_authorized: &HashSet<String>,
     new_lock: &[u8],
 ) -> Result<(), TransactionError> {
+    publish_batch_with_hook(guard, roots, batch, recovery_authorized, new_lock, None)
+}
+
+pub(in crate::store_txn) fn publish_batch_with_hook(
+    guard: &StoreGuard,
+    roots: &TransactionRoots<'_>,
+    batch: &StagedBatch,
+    recovery_authorized: &HashSet<String>,
+    new_lock: &[u8],
+    hook: Option<&dyn crate::PackageDbSyncHook>,
+) -> Result<(), TransactionError> {
     if new_lock.len() as u64 > LOCK_LIMIT {
         return Err(TransactionError::Unsafe);
     }
-    recover(guard, roots, recovery_authorized)?;
+    super::recover_with_hook(guard, roots, recovery_authorized, hook)?;
     check_guard(guard, roots)?;
     if batch.packages.is_empty() {
         return Err(TransactionError::Unsafe);
@@ -71,6 +82,7 @@ pub(in crate::store_txn) fn publish_batch(
     let mut record = Record {
         transaction_id: id.clone(),
         phase: Phase::Preparing,
+        db_sync_intent: None,
         lock_changed: before.as_ref() != Some(&after),
         before_lock_digest: before,
         after_lock_digest: after,
@@ -147,8 +159,8 @@ pub(in crate::store_txn) fn publish_batch(
             &mut record,
             &allowed,
             new_lock,
-            Some(&writer_stages),
-            Some(&mut checkpoint),
+            (Some(&writer_stages), Some(&mut checkpoint)),
+            hook,
         )
     })();
     if started.is_err()

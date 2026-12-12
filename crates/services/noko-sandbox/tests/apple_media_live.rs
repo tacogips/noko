@@ -1,5 +1,7 @@
 //! Opt-in live FFmpeg execution through the Apple Container tool lifecycle.
 
+#![forbid(unsafe_code)]
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 #[ignore = "requires an explicitly configured Apple Container runtime"]
@@ -7,9 +9,9 @@ async fn live_apple_media_ffmpeg() {
     use noko_procrun::SystemProcessRunner;
     use noko_sandbox::{
         AppleCliConfig, AppleContainerAdmission, ContainerInventory, ContainerLimits,
-        ContainerRegistry, ContainerRuntime, ContainerSelection, ContainerTarget, EnvMap,
-        HostPaths, MountStagingCustody, ToolContainerProfile, ToolInvocation,
-        inspect_tool_container, run_tool_container,
+        ContainerRegistry, ContainerRuntime, ContainerSelection, ContainerTarget,
+        DefaultContainerOverrides, HostPaths, MountStagingCustody, ToolContainerProfile,
+        ToolInvocation, inspect_tool_container, run_tool_container,
     };
     use std::{
         os::unix::fs::{MetadataExt, PermissionsExt},
@@ -95,7 +97,7 @@ async fn live_apple_media_ffmpeg() {
                 image: Some(image.clone()),
                 runner_path: Some(cli_path),
             }),
-            &EnvMap::new(),
+            &DefaultContainerOverrides::default(),
             &inventory,
         )
         .unwrap();

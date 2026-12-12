@@ -57,6 +57,7 @@ fn public_recovery_rejects_a_retired_inode_that_copies_the_expected_slot() {
     let mut record = Record {
         transaction_id: id.clone(),
         phase: Phase::Preparing,
+        db_sync_intent: None,
         lock_changed: true,
         before_lock_digest: None,
         after_lock_digest: hash(&next.lock_bytes),

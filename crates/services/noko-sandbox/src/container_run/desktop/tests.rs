@@ -1,7 +1,9 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 use crate::{
-    ContainerInventory, ContainerRegistry, ContainerSelection, ContainerTarget, EnvMap,
-    GuestSettings, NetworkPolicy, SandboxBackend,
+    ContainerInventory, ContainerRegistry, ContainerSelection, ContainerTarget,
+    DefaultContainerOverrides, GuestSettings, NetworkPolicy, SandboxBackend,
 };
 use std::{future::Future, os::unix::fs::PermissionsExt, pin::Pin, sync::Mutex};
 
@@ -133,7 +135,7 @@ fn target(fixture: &Fixture, endpoint: Option<&str>, guest: GuestSettings) -> Re
                 image: Some("image:local".into()),
                 runner_path: None,
             }),
-            &EnvMap::new(),
+            &DefaultContainerOverrides::default(),
             &inventory,
         )
         .unwrap()
@@ -289,7 +291,7 @@ async fn podman_runs_on_a_selected_endpoint_and_locally_without_host_mounts() {
                     image: Some("image:local".into()),
                     runner_path: None,
                 }),
-                &EnvMap::new(),
+                &DefaultContainerOverrides::default(),
                 &inventory,
             )
             .unwrap()

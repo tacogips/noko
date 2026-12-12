@@ -1,4 +1,5 @@
 //! Admission of a session store before retention reads or changes it.
+#![forbid(unsafe_code)]
 use noko_session::store::StoreError;
 use std::path::{Path, PathBuf};
 
@@ -21,14 +22,14 @@ pub enum StoreLayoutError {
     #[error(
         "unsupported Riela session store layout (generation 13): {}; nothing was removed or \
          migrated. To migrate it to Noko (irreversible), make the directory mode 0700 and the \
-         database files mode 0600, run `noko session list --session-store <directory>`, then \
-         run gc with that directory",
+         database files mode 0600, configure [paths].database in ~/.config/noko/config.toml, \
+         then run `noko session list` and gc",
         .store.display()
     )]
     RielaGeneration13 { store: PathBuf },
     #[error(
-        "session store keeps its runtime database in a subdirectory: pass --session-store {}; \
-         nothing was removed",
+        "session store keeps its runtime database in a subdirectory: configure [paths].database \
+         in ~/.config/noko/config.toml to point to the database under {}; nothing was removed",
         .store.display()
     )]
     NestedDatabase { store: PathBuf },
@@ -78,6 +79,29 @@ fn exists(store: &Path) -> Result<bool, StoreLayoutError> {
         })
 }
 
+/// Inspect a configured database file without creating or migrating it.
+pub fn admit_db_file(db_path: &Path) -> Result<StoreLayout, StoreLayoutError> {
+    if db_path.is_absolute() && let Some(parent) = db_path.parent() {
+        match std::fs::symlink_metadata(parent) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(StoreLayout::Absent);
+            }
+            Err(source) => return Err(StoreLayoutError::Io { store: db_path.to_owned(), source }),
+            Ok(_) => {}
+        }
+    }
+    let db = match noko_store_sqlite::schema::open_db_file_strict_read_only(db_path) {
+        Ok(db) => db,
+        Err(StoreError::NotFound) => return Ok(StoreLayout::Absent),
+        Err(source) => return Err(StoreLayoutError::Inspect { store: db_path.to_owned(), source }),
+    };
+    if is_riela_connection(db.connection(), db_path)? {
+        Err(StoreLayoutError::RielaGeneration13 { store: db_path.to_owned() })
+    } else {
+        Ok(StoreLayout::Noko)
+    }
+}
+
 fn is_riela_generation13(store: &Path) -> Result<bool, StoreLayoutError> {
     let db = noko_store_sqlite::schema::open_strict_read_only(store).map_err(|source| {
         StoreLayoutError::Inspect {
@@ -85,7 +109,11 @@ fn is_riela_generation13(store: &Path) -> Result<bool, StoreLayoutError> {
             source,
         }
     })?;
-    db.connection()
+    is_riela_connection(db.connection(), store)
+}
+
+fn is_riela_connection(conn: &rusqlite::Connection, store: &Path) -> Result<bool, StoreLayoutError> {
+    conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workflow_runtime_snapshots') WHERE name='workflow_execution_id')",
             [],
@@ -95,4 +123,38 @@ fn is_riela_generation13(store: &Path) -> Result<bool, StoreLayoutError> {
             store: store.to_owned(),
             source,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_layout_absent_configured_database_does_not_create_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing/custom.sqlite");
+        assert_eq!(admit_db_file(&path).unwrap(), StoreLayout::Absent);
+        assert!(!path.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn store_layout_existing_configured_database_is_admitted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("custom.sqlite");
+        drop(noko_store_sqlite::schema::open_db_file(&path).unwrap());
+        assert_eq!(admit_db_file(&path).unwrap(), StoreLayout::Noko);
+    }
+
+    #[test]
+    fn store_layout_diagnostics_point_to_configuration() {
+        let path = PathBuf::from("/example");
+        for error in [StoreLayoutError::RielaGeneration13 { store: path.clone() }, StoreLayoutError::NestedDatabase { store: path }] {
+            let text = error.to_string();
+            assert!(text.contains("[paths].database"));
+            assert!(!text.contains("--session-store"));
+        }
+    }
 }

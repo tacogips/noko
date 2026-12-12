@@ -29,6 +29,7 @@ pub mod schema;
 pub mod session;
 pub mod tx;
 pub mod workflow_context_history;
+pub mod workflows;
 
 pub use local_fanout_cancel::end_descendants_after_owner_loss;
 pub use rusqlite::Connection;

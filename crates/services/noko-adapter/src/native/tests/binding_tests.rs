@@ -1,6 +1,8 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 use crate::{NativeBindError, bind_native_node};
-use noko_sandbox::{ContainerInventory, ContainerRuntime, EnvMap};
+use noko_sandbox::{ContainerInventory, ContainerRuntime, DefaultContainerOverrides};
 use std::{os::unix::fs::PermissionsExt, path::Path};
 
 pub(super) fn setup(f: &Fixture) -> (NativeHostConfig, ContainerInventory) {
@@ -49,9 +51,9 @@ fn binds_default_concrete_and_trusted_override_per_node() {
     ] {
         let f = Fixture::new();
         let (config, inventory) = setup(&f);
-        let mut env = EnvMap::new();
+        let mut env = DefaultContainerOverrides::default();
         if override_default {
-            env.insert("NOKO_DEFAULT_CONTAINER_PROFILE".into(), "two".into());
+            env.profile = Some("two".into());
         }
         let result = bind_native_node(
             &json!({"nodeType":"container", "container":declaration}),
@@ -78,7 +80,7 @@ fn command_sandbox_and_failures_are_closed_before_command_factory() {
         counted.fetch_add(1, Ordering::SeqCst);
         CommandSpec::new("/bin/cat")
     });
-    let result = bind_native_node(&json!({"nodeType":"command", "command":{"executable":"/bin/cat"}, "sandbox":{"backend":"container"}}), config, &EnvMap::new(), &inventory).unwrap();
+    let result = bind_native_node(&json!({"nodeType":"command", "command":{"executable":"/bin/cat"}, "sandbox":{"backend":"container"}}), config, &DefaultContainerOverrides::default(), &inventory).unwrap();
     assert_eq!(
         result.config.container.as_ref().unwrap().image(),
         "fixture:one"
@@ -98,7 +100,15 @@ fn command_sandbox_and_failures_are_closed_before_command_factory() {
             counted.fetch_add(1, Ordering::SeqCst);
             CommandSpec::new("/bin/cat")
         });
-        assert!(bind_native_node(&payload, config, &EnvMap::new(), &inventory).is_err());
+        assert!(
+            bind_native_node(
+                &payload,
+                config,
+                &DefaultContainerOverrides::default(),
+                &inventory
+            )
+            .is_err()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }
@@ -113,7 +123,13 @@ fn noncontainer_policy_and_missing_default_fail_closed() {
         .environment
         .insert("MODE".into(), "trusted".into());
     let node = json!({"nodeType":"command", "timeoutMs":1000, "command":{"executable":"/bin/cat","environment":{"MODE":"trusted"}}, "sandbox":{"backend":"seatbelt"}});
-    let bound = bind_native_node(&node, config, &EnvMap::new(), &inventory).unwrap();
+    let bound = bind_native_node(
+        &node,
+        config,
+        &DefaultContainerOverrides::default(),
+        &inventory,
+    )
+    .unwrap();
     assert!(bound.config.container.is_none());
     assert_eq!(bound.config.timeout, Duration::from_secs(1));
 
@@ -124,7 +140,7 @@ fn noncontainer_policy_and_missing_default_fail_closed() {
         bind_native_node(
             &json!({"nodeType":"container","container":{"command":["/bin/cat"]}}),
             config,
-            &EnvMap::new(),
+            &DefaultContainerOverrides::default(),
             &inventory
         )
         .is_err()
@@ -136,7 +152,7 @@ fn noncontainer_policy_and_missing_default_fail_closed() {
         .policy
         .environment
         .insert("MODE".into(), "trusted".into());
-    assert!(bind_native_node(&json!({"nodeType":"container","container":{"command":["/bin/cat"],"environment":{"MODE":"different"}}}), config, &EnvMap::new(), &inventory).is_err());
+    assert!(bind_native_node(&json!({"nodeType":"container","container":{"command":["/bin/cat"],"environment":{"MODE":"different"}}}), config, &DefaultContainerOverrides::default(), &inventory).is_err());
 }
 
 #[test]
@@ -190,7 +206,12 @@ fn explicit_container_defaults_inherit_the_outer_network_ceiling() {
         if let Some(requested) = requested {
             payload["sandbox"]["networkPolicy"] = json!(requested);
         }
-        let bound = bind_native_node(&payload, config, &EnvMap::new(), &inventory);
+        let bound = bind_native_node(
+            &payload,
+            config,
+            &DefaultContainerOverrides::default(),
+            &inventory,
+        );
         if let Some(expected) = expected {
             let bound = bound.unwrap();
             assert_eq!(bound.config.policy.network, expected);
@@ -216,7 +237,13 @@ fn host_termination_is_retained_and_unsupported_controls_are_rejected() {
         spec.termination = TerminationProfile::KillGroupAlways;
         spec
     });
-    let bound = bind_native_node(&node, config, &EnvMap::new(), &inventory).unwrap();
+    let bound = bind_native_node(
+        &node,
+        config,
+        &DefaultContainerOverrides::default(),
+        &inventory,
+    )
+    .unwrap();
     for _ in 0..2 {
         let command = (bound.config.command)();
         assert_eq!(command.termination, TerminationProfile::KillGroupAlways);
@@ -241,7 +268,15 @@ fn host_termination_is_retained_and_unsupported_controls_are_rejected() {
             set_option(&mut spec);
             spec
         });
-        assert!(bind_native_node(&node, config, &EnvMap::new(), &inventory).is_err());
+        assert!(
+            bind_native_node(
+                &node,
+                config,
+                &DefaultContainerOverrides::default(),
+                &inventory
+            )
+            .is_err()
+        );
     }
 }
 
@@ -268,7 +303,12 @@ fn read_only_paths_must_be_disjoint_from_explicit_and_implicit_writes() {
             "command": {"executable": "/bin/cat"},
             "sandbox": {"backend":"container","readPaths":[read_path]},
         });
-        let bound = bind_native_node(&node, config, &EnvMap::new(), &inventory);
+        let bound = bind_native_node(
+            &node,
+            config,
+            &DefaultContainerOverrides::default(),
+            &inventory,
+        );
         if accepted {
             assert!(bound.is_ok());
         } else {
@@ -321,7 +361,12 @@ fn apple_container_is_rejected_at_binding_for_both_node_forms() {
                 ["fixture:apple".into()],
             )
             .unwrap();
-        let error = match bind_native_node(&node, config, &EnvMap::new(), &inventory) {
+        let error = match bind_native_node(
+            &node,
+            config,
+            &DefaultContainerOverrides::default(),
+            &inventory,
+        ) {
             Ok(_) => panic!("Apple Container must be rejected"),
             Err(error) => error,
         };
@@ -339,7 +384,13 @@ fn a_container_node_type_with_sandbox_container_names_the_conflicting_selectors(
         "sandbox":{"backend":"container","container":{"profile":"one"}}
     });
     assert_eq!(
-        bind_native_node(&node, config, &EnvMap::new(), &inventory).err(),
+        bind_native_node(
+            &node,
+            config,
+            &DefaultContainerOverrides::default(),
+            &inventory
+        )
+        .err(),
         Some(NativeBindError::ConflictingContainerSelectors)
     );
 }
@@ -352,7 +403,13 @@ fn a_templated_container_executable_is_rejected_whether_absolute_or_not() {
         config.command = Arc::new(move || CommandSpec::new(program));
         let node = json!({"nodeType":"container","container":{"command":[program]}});
         assert_eq!(
-            bind_native_node(&node, config, &EnvMap::new(), &inventory).err(),
+            bind_native_node(
+                &node,
+                config,
+                &DefaultContainerOverrides::default(),
+                &inventory
+            )
+            .err(),
             Some(NativeBindError::Invalid(
                 "the container executable cannot be a template".into()
             ))
