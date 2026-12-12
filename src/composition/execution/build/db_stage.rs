@@ -709,10 +709,21 @@ fn collect_asset_refs(
                     let rel = normalize_relative_ref(raw);
                     match k.as_str() {
                         "executable" => {
+                            if let Some((parent, _)) = rel.rsplit_once('/')
+                                && !parent.is_empty()
+                            {
+                                dir_refs.insert(parent.to_owned());
+                            }
                             file_refs.insert(rel, true);
                             continue;
                         }
                         "scriptPath" | "containerfilePath" => {
+                            if k == "scriptPath"
+                                && let Some((parent, _)) = rel.rsplit_once('/')
+                                && !parent.is_empty()
+                            {
+                                dir_refs.insert(parent.to_owned());
+                            }
                             file_refs.entry(rel).or_insert(false);
                             continue;
                         }

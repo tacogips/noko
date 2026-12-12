@@ -77,6 +77,30 @@ impl LocalExecution {
         }
     }
 
+    /// Validate a resolved workflow definition and its node payloads before reserving a remote
+    /// takeover attempt.
+    pub(crate) fn validate_workflow(&self, name: &str) -> Result<(), ExecutionRejection> {
+        let trusted = self.factory.resolve(name, None)?;
+        let context = noko_workflow::validate::ValidationContext {
+            catalog: &trusted.catalog,
+            actions: &trusted.actions,
+        };
+        noko_workflow::validate::DefaultValidator
+            .validate_with_payloads(trusted.definition, &trusted.payloads, &context)
+            .map(|_| ())
+            .map_err(|issues| ExecutionRejection {
+                code: "INVALID_WORKFLOW".into(),
+                message: format!(
+                    "workflow validation failed: invalid workflow ({})",
+                    issues
+                        .iter()
+                        .map(|issue| format!("{}: {}", issue.code, issue.message))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            })
+    }
+
     /// Prepare the cross-workflow and external callees of a claimed work run, as
     /// a launch does, and admit the whole graph before any row. `None` when the workflow calls no other workflow; else
     /// the returned execution owns the prepared drivers and must run the attempt.

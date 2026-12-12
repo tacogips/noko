@@ -61,6 +61,8 @@ pub(in crate::commands::services) async fn build_schema(
     event_root: std::path::PathBuf,
     routine_root: String,
 ) -> Result<noko_graphql::GraphqlSchema, String> {
+    noko_fsafe::ensure_private_dir(&ctx.app_root, &Default::default())
+        .map_err(|e| e.to_string())?;
     let mutable = noko_registry::mutable::MutableRegistry::new(
         ctx.app_root.join("tmp/graphql-registry"),
         ctx.app_root.join("tmp"),

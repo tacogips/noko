@@ -402,7 +402,21 @@ fn riela_store_is_refused_with_a_typed_message_and_left_unchanged() {
             command.arg("--dry-run");
         }
         let output = command.output().unwrap();
-        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("unsupported Riela session store layout (generation 13)"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("nothing was removed or migrated"),
+            "{stderr}"
+        );
+        let value = report(&output);
+        let user = target(&value, "user");
+        assert_eq!(user["status"], "failed");
+        assert_eq!(user["results"]["removedCount"], 0);
+        assert_eq!(user["reclamation"], json!([]));
         assert_eq!(std::fs::read(&database).unwrap(), before);
         assert!(!records.join(".noko").exists());
     }

@@ -287,7 +287,10 @@ async fn do_takeover(
         scope,
     };
     let (execution, name, _) = build_for_work(ctx, config).await.map_err(failure)?;
-    // Callees are admitted before the takeover, as `noko run` admits them.
+    // Validate the workflow definition and admit callees before reserving a takeover attempt.
+    execution
+        .validate_workflow(&name)
+        .map_err(|e| failure(e.message))?;
     let prepared = execution
         .prepare_work_callees(&name)
         .await

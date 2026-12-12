@@ -317,6 +317,12 @@ fn loop_status_direct_run_without_registry_pin() {
     );
     let result: serde_json::Value = serde_json::from_slice(&started.stdout).unwrap();
     let id = result["sessionId"].as_str().unwrap();
+    let deleted = run(&home, &["workflow", "delete", "simple"]);
+    assert!(
+        deleted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deleted.stderr)
+    );
     for action in ["status", "evidence"] {
         let output = run(&home, &["loop", action, id]);
         assert!(
@@ -334,12 +340,18 @@ fn loop_status_direct_run_without_registry_pin() {
     let gates = run(&home, &["loop", "gates", id, "--check"]);
     assert_eq!(
         gates.status.code(),
-        Some(4),
+        Some(1),
         "{}",
         String::from_utf8_lossy(&gates.stderr)
     );
-    let decisions: serde_json::Value = serde_json::from_slice(&gates.stdout).unwrap();
-    assert_eq!(decisions, serde_json::json!([]));
+    let decision: serde_json::Value = serde_json::from_slice(&gates.stdout).unwrap();
+    assert_eq!(decision["status"], "pending");
+    assert!(
+        decision["reason"]
+            .as_str()
+            .unwrap()
+            .contains("gate policy pending")
+    );
 }
 
 #[test]

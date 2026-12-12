@@ -601,13 +601,6 @@ fn routine_provider_topic_board_and_workflow_envelopes_have_rows() {
     let env = IsolatedNokoEnv::new();
     let home = env.home_dir();
     let root = home.canonicalize().unwrap();
-    let app_root = root.join(".noko/nokoapp");
-    std::fs::create_dir_all(&app_root).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
     let invoke = |args: &[&str]| {
         let output = env
             .command()

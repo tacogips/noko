@@ -302,21 +302,35 @@ async fn task_takeover_build_failure_does_not_reserve_attempt() {
     let before = store_state(&store);
     // Corrupt the stored workflow to exercise admission failure; registration rejects invalid definitions.
     let db = noko_store_sqlite::schema::open(&store).unwrap();
-    let definition: String = db
+    let (definition, payloads): (String, String) = db
         .connection()
         .query_row(
-            "SELECT definition_json FROM workflows WHERE id='fixture'",
+            "SELECT definition_json, payloads_json FROM workflows WHERE id='fixture'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let asset_count: i64 = db
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM workflow_assets WHERE workflow_id='fixture'",
             [],
             |row| row.get(0),
         )
         .unwrap();
+    assert_eq!(asset_count, 0);
     let mut definition: serde_json::Value = serde_json::from_str(&definition).unwrap();
     definition["steps"][0]["nodeId"] = serde_json::json!("missing");
     let definition = serde_json::to_string(&definition).unwrap();
+    let digest = noko_store_sqlite::workflows::admission::compute_workflow_digest(
+        &definition,
+        &payloads,
+        &[],
+    );
     db.connection()
         .execute(
-            "UPDATE workflows SET definition_json=?1 WHERE id='fixture'",
-            [&definition],
+            "UPDATE workflows SET definition_json=?1, digest=?2 WHERE id='fixture'",
+            [&definition, &digest],
         )
         .unwrap();
     drop(db);
@@ -326,7 +340,16 @@ async fn task_takeover_build_failure_does_not_reserve_attempt() {
         &server.uri(),
         &["task", "takeover", "task-1", "--handover-id", &id],
     );
-    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        !stderr.contains("stored workflow digest mismatch"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("workflow validation failed: invalid workflow"),
+        "{stderr}"
+    );
     assert_no_takeover(&seen);
     assert_eq!(store_state(&store), before);
 }

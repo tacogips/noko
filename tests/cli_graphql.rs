@@ -6,15 +6,6 @@ use common::config_db::IsolatedNokoEnv;
 use std::{collections::BTreeSet, path::Path, process::Output};
 
 fn run(home: &IsolatedNokoEnv, args: &[&str]) -> Output {
-    let app_root = home.home_dir().join(".noko/nokoapp");
-    std::fs::create_dir_all(&app_root).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for path in [app_root.parent().unwrap(), app_root.as_path()] {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-    }
     home.command().args(args).output().unwrap()
 }
 

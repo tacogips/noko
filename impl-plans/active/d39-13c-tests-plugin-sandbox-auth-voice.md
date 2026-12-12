@@ -130,3 +130,13 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 ### Session 2026-12-13: continuation blocked
 
 - The formatting gate still fails on sibling-owned `tests/cli_gc_envelope.rs`, `tests/cli_installed_parent_commands.rs`, and `tests/cli_session_loop.rs`; see `continuation-05-fmt.log` in the plan-local evidence directory. Resume after their owners format them and the shared tree settles, then rerun the required gates.
+
+### Session 2026-12-13: verification resumed
+
+- The default aggregate passed 119 tests, the voice-enabled aggregate passed 124 tests, and package formatting passed. Logs: `step6-current-nextest-06.log`, `step6-current-voice-06.log`, and `step6-current-fmt-06.log` in the plan-local evidence directory.
+- All 15 assigned Rust files remain below 1000 lines. Formal reviews and workflow finalization remain downstream.
+
+### Session 2026-12-13: test-integrity finding D39-13C-TI-002
+
+- Removed the test's manual application-directory creation; assertions remain intact. The focused nextest run failed (exit 100; one test failed) with `Trusted built-in configuration unavailable`; see `ti-002-focused-current.log` in the plan-local evidence directory. Earlier aggregate passes included the workaround and do not verify this source.
+- Blocked on the out-of-scope `src/commands/services/graphql/schema.rs` `build_schema` prerequisite: it does not ensure `ctx.app_root` exists. Request a coordinator checkpoint fix or a scope amendment. After repair, rerun the focused test, both 14-target aggregates (default and `voice-test-support`), and the formatting check.

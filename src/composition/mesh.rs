@@ -805,9 +805,8 @@ pub async fn serve_sub(ctx: &super::Composition, cancel: CancellationToken) -> R
         ctx.app_root.clone(),
         HandshakeStore::open(&ctx.app_root, config.role, &config.env_id)
             .map_err(|e| e.to_string())?,
-        Arc::new(super::drones::CompositionWorkflowCatalog::new(
-            ctx.cwd.clone(),
-            ctx.app_root.clone(),
+        Arc::new(super::drones::CompositionWorkflowCatalog::from_composition(
+            ctx,
         )),
         cache.clone(),
     ));

@@ -301,8 +301,7 @@ async fn run(
         turns.clone(),
         Duration::from_secs(persona.router_timeout_s),
     );
-    let catalog =
-        super::drones::CompositionWorkflowCatalog::new(ctx.cwd.clone(), ctx.app_root.clone());
+    let catalog = super::drones::CompositionWorkflowCatalog::from_composition(&ctx);
     let threads = Arc::new(
         noko_orchestrator::research::ResearchThreadStore::new(
             odb()?,

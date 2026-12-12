@@ -97,15 +97,6 @@ fn plugin_link_config_dir_log_unlink() {
 #[test]
 fn graphql_document_success() {
     let env = IsolatedNokoEnv::new();
-    let app_root = env.home_dir().join(".noko/nokoapp");
-    fs::create_dir_all(&app_root).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for path in [app_root.parent().unwrap(), app_root.as_path()] {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-    }
     let out = run(&env, &["graphql", "document", "--query", "{ __typename }"]);
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["data"]["__typename"], "Query");
