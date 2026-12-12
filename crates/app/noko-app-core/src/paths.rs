@@ -1,4 +1,5 @@
 //! Paths and private host layout.
+#![forbid(unsafe_code)]
 use crate::error::HostPathError;
 use std::path::PathBuf;
 
@@ -53,8 +54,6 @@ impl HostPaths {
             self.logs_dir(),
             self.app_root.join("profiles"),
             self.app_root.join("containers"),
-            self.app_root.join("workflows"),
-            self.app_root.join("workflows/editable"),
         ] {
             noko_fsafe::ensure_private_dir(&dir, &Default::default())?;
         }

@@ -34,19 +34,35 @@ async fn launch(
     }
     std::fs::set_permissions(root.join("app"), std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(root.join("flow/workflow.json"), request.definition).unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: [("PATH", "/usr/bin:/bin")]
-            .iter()
-            .chain(request.env)
-            .map(|(key, value)| ((*key).into(), (*value).into()))
-            .collect(),
-        home: root.join("home"),
-        cwd: repository.work.clone(),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
-    let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
+    let mut env =
+        crate::composition::execution::resolve::test_support::isolated_config_env(root, "");
+    env.insert("PATH".into(), "/usr/bin:/bin".into());
+    for (key, value) in request.env {
+        env.insert((*key).into(), (*value).into());
+    }
+    let ctx = Composition::from_parts(
+        Default::default(),
+        env,
+        root.join("home"),
+        repository.work.clone(),
+        root.join("app"),
+        root.join("noko"),
+    );
+    let store = LocalSessionStore::open(&ctx).unwrap();
+    if let Ok(entries) = std::fs::read_dir(root.join("app/workflows/workflows")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.join("workflow.json").is_file() {
+                crate::composition::execution::resolve::test_support::register_bundle(
+                    &store, &path,
+                );
+            }
+        }
+    }
+    let wf_id = crate::composition::execution::resolve::test_support::register_bundle(
+        &store,
+        &root.join("flow"),
+    );
     let (execution, name, _) = build_with_overrides(
         &ctx,
         LocalExecutionConfig {
@@ -55,7 +71,7 @@ async fn launch(
             store,
             artifact_root: ctx.app_root.join("artifacts"),
             scenario: None,
-            workflow_ref: WorkflowRef::Path(root.join("flow")),
+            workflow_ref: WorkflowRef::Registered(wf_id),
             scope: WorkflowScope::Auto,
         },
         &HostOverrides {

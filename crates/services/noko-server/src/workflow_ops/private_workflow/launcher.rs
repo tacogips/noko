@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Host-provisioned container launcher. No production composition is enabled yet.
 use super::{
     host::{PrivateWorkerLauncher, WorkerFailure, WorkerOutput, WorkerRequest},
@@ -6,9 +8,9 @@ use super::{
 use crate::workflow_ops::PrivateBackend;
 use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult};
 use noko_sandbox::{
-    AdmissionPool, ContainerInventory, ContainerLimits, ContainerRegistry, EnvMap, HostPaths,
-    NetworkPolicy, OciRunError, SandboxBackend, SandboxIpcProfile, SandboxPolicy,
-    WorkflowContainer, run_workflow_container,
+    AdmissionPool, ContainerInventory, ContainerLimits, ContainerRegistry,
+    DefaultContainerOverrides, HostPaths, NetworkPolicy, OciRunError, SandboxBackend,
+    SandboxIpcProfile, SandboxPolicy, WorkflowContainer, run_workflow_container,
 };
 use noko_workflow::instance::sandbox::{Backend, Network, Sandbox};
 use std::{
@@ -75,7 +77,7 @@ impl ContainerLauncher {
         backend: Arc<dyn PrivateBackend>,
         sandbox: Sandbox,
         registry: &ContainerRegistry,
-        env: &EnvMap,
+        overrides: &DefaultContainerOverrides,
         inventory: &ContainerInventory,
         policy: SandboxPolicy,
         host: HostPaths,
@@ -120,7 +122,7 @@ impl ContainerLauncher {
         {
             return Err(WorkerFailure::Transport);
         }
-        let decision = match registry.resolve_workflow_sandbox(&sandbox, env, inventory) {
+        let decision = match registry.resolve_workflow_sandbox(&sandbox, overrides, inventory) {
             Ok(Some(WorkflowContainer::Resolved(value))) => value,
             _ => return Err(WorkerFailure::Transport),
         };

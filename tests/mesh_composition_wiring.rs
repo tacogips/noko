@@ -10,19 +10,19 @@ use tokio_util::sync::CancellationToken;
 fn context() -> (tempfile::TempDir, Composition) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: [
+    let ctx = Composition::from_parts(
+        Default::default(),
+        [
             ("PATH".into(), "/usr/bin:/bin".into()),
             ("HOME".into(), root.to_string_lossy().into_owned()),
         ]
         .into_iter()
         .collect(),
-        home: root.clone(),
-        cwd: root.clone(),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
+        root.clone(),
+        root.clone(),
+        root.join("app"),
+        root.join("noko"),
+    );
     (temp, ctx)
 }
 

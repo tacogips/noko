@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 use noko_clock::{FakeClock, InstantUtc};
 use noko_graphql::{
@@ -592,7 +594,7 @@ async fn serve_work(
     host: Arc<RuntimeHandoverHost>,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<Result<(), noko_server::builtin_execution::CatalogServeError>> {
-    use noko_sandbox::{ContainerInventory, EnvMap};
+    use noko_sandbox::{ContainerInventory, DefaultContainerOverrides};
     use noko_server::builtin_execution::{
         CatalogServerPorts, NativeServerConfig, serve_catalog_with_work,
     };
@@ -637,7 +639,7 @@ async fn serve_work(
             linux_brokers: BTreeMap::new(),
             nodes: BTreeMap::new(),
             inventory: ContainerInventory::default(),
-            environment: EnvMap::new(),
+            default_container: DefaultContainerOverrides::default(),
         },
         builtins,
         restricted_machine: false,

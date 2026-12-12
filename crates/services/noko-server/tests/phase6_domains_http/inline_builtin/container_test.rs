@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 #[cfg(target_os = "linux")]
 #[path = "container_test/native.rs"]
 mod native;
@@ -8,8 +10,9 @@ use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult};
 use noko_redact::Redactor;
 use noko_runner::dispatch::MonitoredStdioExecutor;
 use noko_sandbox::{
-    AdmissionPool, ContainerInventory, ContainerLimits, ContainerRuntime, EnvMap, HostPaths,
-    NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy,
+    AdmissionPool, ContainerInventory, ContainerLimits, ContainerRuntime,
+    DefaultContainerOverrides, HostPaths, NetworkPolicy, SandboxBackend, SandboxIpcProfile,
+    SandboxPolicy,
 };
 use std::{path::PathBuf, sync::atomic::Ordering};
 
@@ -42,7 +45,7 @@ impl NativeHost for NativeFixture {
             fallback: self.fallback.clone(),
         });
         Ok(NativeInputs {
-            environment: EnvMap::new(),
+            default_container: DefaultContainerOverrides::default(),
             inventory,
             config: NativeHostConfig {
                 command: Arc::new(move || {
@@ -187,7 +190,7 @@ async fn authored_registry_container_launch_rejects_unadmitted_apple_default_and
     let server_native = noko_server::builtin_execution::ServerNativeHost::from_host_config(
         [(native_id.clone(), trusted.config)].into_iter().collect(),
         trusted.inventory,
-        trusted.environment,
+        trusted.default_container,
     );
     let first = server_native.inputs(&native_id).unwrap();
     let second = server_native.inputs(&native_id).unwrap();
@@ -229,7 +232,7 @@ async fn authored_registry_container_launch_rejects_unadmitted_apple_default_and
                 ]
                 .into(),
                 first.inventory,
-                first.environment,
+                first.default_container,
             )
         };
         assert!(
@@ -411,7 +414,7 @@ async fn authored_registry_container_launch_rejects_unadmitted_apple_default_and
                 .inputs(&NodeId::new("native").unwrap())
                 .unwrap()
                 .inventory,
-            environment: EnvMap::new(),
+            default_container: DefaultContainerOverrides::default(),
         },
         builtins,
         restricted_machine: false,

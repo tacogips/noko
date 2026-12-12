@@ -1,5 +1,8 @@
-#[path = "support/short_socket.rs"]
-mod short_socket;
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 
 use std::{
     collections::BTreeSet,
@@ -10,23 +13,19 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
 
-fn run(home: &Path, args: &[&str]) -> Output {
-    let home = home.canonicalize().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_noko"))
+fn run(home: &IsolatedNokoEnv, args: &[&str]) -> Output {
+    home.command()
         .args(args)
-        .env("HOME", &home)
-        .env("NOKO_STATE_DIR", home.join(".noko"))
-        .current_dir(&home)
+        .current_dir(home.home_dir())
         .output()
         .unwrap()
 }
 
 #[test]
 fn serve_help_stdout_exit_0() {
-    let home = short_socket::home();
-    let output = run(home.path(), &["serve", "--help"]);
+    let home = IsolatedNokoEnv::new();
+    let output = run(&home, &["serve", "--help"]);
     assert!(output.status.success());
     assert!(!output.stdout.is_empty());
     assert!(output.stderr.is_empty());
@@ -34,7 +33,7 @@ fn serve_help_stdout_exit_0() {
 
 #[test]
 fn serve_paths_match_catalog() {
-    let home = short_socket::home();
+    let home = IsolatedNokoEnv::new();
     let entries: Vec<_> = noko::cli::inventory::cli_inventory()
         .into_iter()
         .filter(|(path, _)| *path == "noko serve" || path.starts_with("noko serve "))
@@ -55,7 +54,7 @@ fn serve_paths_match_catalog() {
     for (path, options) in entries {
         let mut args: Vec<_> = path.split_whitespace().skip(1).collect();
         args.push("--help");
-        let output = run(home.path(), &args);
+        let output = run(&home, &args);
         assert!(
             output.status.success(),
             "{path}: {}",
@@ -71,18 +70,18 @@ fn serve_paths_match_catalog() {
 
 #[test]
 fn serve_rejects_pairing_options_exit_2() {
-    let home = short_socket::home();
+    let home = IsolatedNokoEnv::new();
     for option in ["--pairing-address", "--pairing-scope"] {
-        let output = run(home.path(), &["serve", option, "value"]);
+        let output = run(&home, &["serve", option, "value"]);
         assert_eq!(output.status.code(), Some(2));
     }
 }
 
 #[test]
 fn serve_rejects_before_snapshot() {
-    let home = short_socket::home();
+    let home = IsolatedNokoEnv::new();
     for flag in ["--before-snapshot", "--before-snapshot=true"] {
-        let output = run(home.path(), &["serve", flag]);
+        let output = run(&home, &["serve", flag]);
         assert_eq!(output.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&output.stderr).contains(
             "--before-snapshot pages workflow snapshot history; use noko workflow versions --before-snapshot"
@@ -92,9 +91,9 @@ fn serve_rejects_before_snapshot() {
 
 #[test]
 fn serve_rejects_invalid_profile_names() {
-    let home = short_socket::home();
+    let home = IsolatedNokoEnv::new();
     for name in ["..", "bad/name", "bad name"] {
-        let output = run(home.path(), &["serve", "--profile", name]);
+        let output = run(&home, &["serve", "--profile", name]);
         assert_eq!(output.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&output.stderr).contains("invalid profile"));
     }
@@ -102,7 +101,7 @@ fn serve_rejects_invalid_profile_names() {
 
 #[test]
 fn serve_named_profile_creates_private_control_state() {
-    let server = Server::start_with(short_socket::home(), &["--profile", "team"]);
+    let server = Server::start_with(IsolatedNokoEnv::new(), &["--profile", "team"]);
     let root = server.app_root();
     assert!(root.join("profiles/team/control.sock").exists());
     assert!(root.join("profiles/team/operator.token").exists());
@@ -165,17 +164,18 @@ fn default_server_mounts_overview_passkeys_and_bootstrap() {
 
 #[test]
 fn default_server_overview_tracks_live_instance_inventory() {
-    let home = short_socket::home();
-    let flow = home.path().join(".noko/workflows/fixture");
+    let home = IsolatedNokoEnv::new();
+    let flow = home.home_dir().join(".noko/workflows/fixture");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#).unwrap();
+    home.register_workflow_path(&flow);
     let server = Server::start_with(home, &[]);
     let before = server.response("/overview");
     let body: serde_json::Value =
         serde_json::from_str(before.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(body["instances"], 0);
     let created = run(
-        server.home.path(),
+        &server.home,
         &["instance", "create", "one", "--workflow", "fixture"],
     );
     assert!(created.status.success(), "{created:?}");
@@ -185,15 +185,13 @@ fn default_server_overview_tracks_live_instance_inventory() {
 
 #[test]
 fn unavailable_passkey_store_does_not_disable_server() {
-    let home = short_socket::home();
-    let credentials = home.path().join(".noko/web-auth");
+    let home = IsolatedNokoEnv::new();
+    let credentials = home.web_auth_root().to_path_buf();
     std::fs::create_dir_all(&credentials).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for directory in [home.path().join(".noko"), credentials.clone()] {
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let path = credentials.join("credentials.json");
     std::fs::write(&path, b"invalid").unwrap();
@@ -209,7 +207,7 @@ fn unavailable_passkey_store_does_not_disable_server() {
 
 struct Server {
     child: Child,
-    home: TempDir,
+    home: IsolatedNokoEnv,
     host: String,
     port: u16,
 }
@@ -221,21 +219,20 @@ impl Drop for Server {
 }
 impl Server {
     fn start() -> Self {
-        Self::start_with(short_socket::home(), &[])
+        Self::start_with(IsolatedNokoEnv::new(), &[])
     }
-    fn start_with(home: TempDir, args: &[&str]) -> Self {
-        let canonical_home = home.path().canonicalize().unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
+    fn start_with(home: IsolatedNokoEnv, args: &[&str]) -> Self {
+        let canonical_home = home.home_dir().canonicalize().unwrap();
+        let mut child = home
+            .command()
             .args(["serve", "--port", "0"])
             .args(args)
-            .env("HOME", &canonical_home)
-            .env("NOKO_STATE_DIR", canonical_home.join(".noko"))
             .current_dir(&canonical_home)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let config = home.path().join(".noko/serve-web.json");
+        let config = home.home_dir().join(".noko/serve-web.json");
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             if let Ok(bytes) = std::fs::read(&config)
@@ -282,7 +279,7 @@ impl Server {
     }
     fn graphql(&self, query: &str) -> serde_json::Value {
         use noko_server::api_keys::{ApiKeyIssue, ApiKeyStore, KeyPurpose};
-        let key = ApiKeyStore::new(&self.home.path().canonicalize().unwrap())
+        let key = ApiKeyStore::new(&self.home.home_dir().canonicalize().unwrap())
             .unwrap()
             .issue(
                 ApiKeyIssue {
@@ -311,33 +308,25 @@ impl Server {
             .unwrap()
     }
     fn app_root(&self) -> PathBuf {
-        self.home.path().join(".noko/nokoapp")
+        self.home.home_dir().join(".noko/nokoapp")
     }
 }
 
 #[test]
-fn serve_uses_custom_session_store_and_working_dir() {
-    let home = short_socket::home();
-    let base = home.path().canonicalize().unwrap();
-    let store = base.join("s");
-    let working_dir = base.join("w");
+fn serve_uses_configured_database_and_working_dir() {
+    let home = IsolatedNokoEnv::new();
+    let working_dir = home.root().join("w");
     std::fs::create_dir(&working_dir).unwrap();
-    let server = Server::start_with(
-        home,
-        &[
-            "--session-store",
-            store.to_str().unwrap(),
-            "--working-dir",
-            working_dir.to_str().unwrap(),
-        ],
-    );
-    assert!(store.join(".noko/session-locks").is_dir());
+    let rejected = run(&home, &["serve", "--session-store", "elsewhere"]);
+    assert_eq!(rejected.status.code(), Some(2));
+    let server = Server::start_with(home, &["--working-dir", working_dir.to_str().unwrap()]);
+    assert!(server.home.database_path().exists());
     assert_eq!(server.request("/healthz"), 200);
 }
 
 #[test]
 fn serve_exposes_server_name_in_authenticated_response() {
-    let server = Server::start_with(short_socket::home(), &["--server-name", "test-server"]);
+    let server = Server::start_with(IsolatedNokoEnv::new(), &["--server-name", "test-server"]);
     let response = server.graphql("{ __typename }");
     assert_eq!(
         response["extensions"]["origin"]["serverName"],
@@ -347,8 +336,8 @@ fn serve_exposes_server_name_in_authenticated_response() {
 
 #[test]
 fn serve_resolves_workflow_in_working_directory() {
-    let home = short_socket::home();
-    let working = home.path().join("work");
+    let home = IsolatedNokoEnv::new();
+    let working = home.home_dir().join("work");
     let flow = working.join(".noko/workflows/fixture");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(
@@ -356,6 +345,7 @@ fn serve_resolves_workflow_in_working_directory() {
         r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
+    home.register_workflow_path(&flow);
     let server = Server::start_with(home, &["--working-dir", working.to_str().unwrap()]);
     let response = server.graphql(r#"mutation { executeWorkflow(input: {workflowName: "fixture", maxSteps: 1}) { sessionId status } }"#);
     assert!(
@@ -366,8 +356,8 @@ fn serve_resolves_workflow_in_working_directory() {
 
 #[test]
 fn serve_without_typesafe_does_not_discover_providers() {
-    let home = short_socket::home();
-    let working = home.path().join("work");
+    let home = IsolatedNokoEnv::new();
+    let working = home.home_dir().join("work");
     let flow = working.join(".noko/workflows/fixture");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(
@@ -375,7 +365,7 @@ fn serve_without_typesafe_does_not_discover_providers() {
         r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
-    let app_root = home.path().join(".noko/nokoapp");
+    let app_root = home.home_dir().join(".noko/nokoapp");
     std::fs::create_dir_all(&app_root).unwrap();
     #[cfg(unix)]
     {
@@ -384,6 +374,7 @@ fn serve_without_typesafe_does_not_discover_providers() {
     }
     // Any provider discovery must fail, making the startup assertion meaningful.
     std::fs::write(app_root.join("providers.json"), "invalid json").unwrap();
+    home.register_workflow_path(&flow);
     let server = Server::start_with(home, &["--working-dir", working.to_str().unwrap()]);
     assert_eq!(server.request("/healthz"), 200);
     let response = server.graphql(r#"mutation { executeWorkflow(input: {workflowName: "fixture", maxSteps: 1}) { sessionId status } }"#);
@@ -399,15 +390,15 @@ fn serve_accepts_openrouter_decisions_provider() {
         DecisionEngine, EnvVarName, ExecutionBackend, FileProviderRegistry, ProviderId,
         ProviderInstance, ProviderKind,
     };
-    let home = short_socket::home();
-    let working = home.path().join("work");
+    let home = IsolatedNokoEnv::new();
+    let working = home.home_dir().join("work");
     let flow = working.join(".noko/workflows/fixture");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(
         flow.join("workflow.json"),
         r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/typesafe-decision","version":"1","config":{}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     ).unwrap();
-    let app_root = home.path().join(".noko/nokoapp");
+    let app_root = home.home_dir().join(".noko/nokoapp");
     std::fs::create_dir_all(&app_root).unwrap();
     #[cfg(unix)]
     {
@@ -429,14 +420,15 @@ fn serve_accepts_openrouter_decisions_provider() {
             custom_models: vec![],
         })
         .unwrap();
+    home.register_workflow_path(&flow);
     let server = Server::start_with(home, &["--working-dir", working.to_str().unwrap()]);
     assert_eq!(server.request("/healthz"), 200);
 }
 
 #[test]
 fn serve_uses_custom_web_root() {
-    let home = short_socket::home();
-    let web_root = home.path().join("web");
+    let home = IsolatedNokoEnv::new();
+    let web_root = home.home_dir().join("web");
     std::fs::create_dir(&web_root).unwrap();
     std::fs::write(web_root.join("index.html"), "custom page").unwrap();
     let web_root = web_root.canonicalize().unwrap();
@@ -476,7 +468,7 @@ fn serve_binds_control_and_plugin_sockets_0600() {
         assert_eq!(parent.uid(), noko_fsafe::current_euid());
     }
     assert_eq!(
-        std::fs::metadata(server.home.path().join(".noko/serve-web.json"))
+        std::fs::metadata(server.home.home_dir().join(".noko/serve-web.json"))
             .unwrap()
             .permissions()
             .mode()
@@ -496,7 +488,7 @@ fn serve_binds_control_and_plugin_sockets_0600() {
 #[test]
 fn serve_health_probe_against_running_server() {
     let server = Server::start();
-    let output = run(server.home.path(), &["serve", "health"]);
+    let output = run(&server.home, &["serve", "health"]);
     assert!(
         output.status.success(),
         "{}",
@@ -519,7 +511,7 @@ fn serve_sigint_exits_0() {
     loop {
         if let Some(status) = server.child.try_wait().unwrap() {
             assert_eq!(status.code(), Some(0));
-            assert!(!server.home.path().join(".noko/serve-web.json").exists());
+            assert!(!server.home.home_dir().join(".noko/serve-web.json").exists());
             break;
         }
         assert!(Instant::now() < deadline, "server did not exit");
@@ -531,8 +523,8 @@ fn serve_sigint_exits_0() {
 fn csrf_token_bootstrap_protects_browser_mutations_and_is_process_local() {
     use noko_server::api_keys::{ApiKeyIssue, ApiKeyStore, KeyPurpose};
     fn start() -> Server {
-        let home = short_socket::home();
-        let root = home.path().join("web");
+        let home = IsolatedNokoEnv::new();
+        let root = home.home_dir().join("web");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(
             root.join("index.html"),
@@ -569,7 +561,7 @@ fn csrf_token_bootstrap_protects_browser_mutations_and_is_process_local() {
     let secret = token(&first);
     assert_eq!(secret.len(), 64);
     assert_ne!(secret, token(&second));
-    let key = ApiKeyStore::new(&first.home.path().canonicalize().unwrap())
+    let key = ApiKeyStore::new(&first.home.home_dir().canonicalize().unwrap())
         .unwrap()
         .issue(
             ApiKeyIssue {
@@ -637,13 +629,14 @@ fn csrf_token_bootstrap_protects_browser_mutations_and_is_process_local() {
 #[test]
 fn serve_probes_work_for_loopback_ipv6_and_wildcard() {
     for host in ["127.0.0.1", "::1", "0.0.0.0"] {
-        let home = short_socket::home();
+        let home = IsolatedNokoEnv::new();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
+        home.register_workflow_path(&fixture);
         let result = run(
-            home.path(),
+            &home,
             &[
                 "run",
-                fixture.to_str().unwrap(),
+                "simple",
                 "--mock-scenario",
                 fixture.join("scenario.json").to_str().unwrap(),
             ],
@@ -653,13 +646,13 @@ fn serve_probes_work_for_loopback_ipv6_and_wildcard() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let listing = run(home.path(), &["session", "list", "--output", "json"]);
+        let listing = run(&home, &["session", "list", "--output", "json"]);
         assert!(listing.status.success());
         let sessions: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
         let id = sessions[0]["sessionId"].as_str().unwrap();
         let server = Server::start_with(home, &["--host", host]);
         for operation in ["status", "health", "overview", "graphql"] {
-            let output = run(server.home.path(), &["serve", operation]);
+            let output = run(&server.home, &["serve", operation]);
             assert!(
                 output.status.success(),
                 "{host} {operation}: {}",
@@ -675,7 +668,7 @@ fn serve_probes_work_for_loopback_ipv6_and_wildcard() {
         stream.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 401"), "{host}: {response}");
         let config: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(server.home.path().join(".noko/serve-web.json")).unwrap(),
+            &std::fs::read(server.home.home_dir().join(".noko/serve-web.json")).unwrap(),
         )
         .unwrap();
         let token = config["probe_token"].as_str().unwrap();
@@ -710,8 +703,8 @@ fn serve_probes_work_for_loopback_ipv6_and_wildcard() {
 #[test]
 fn graphql_probe_rejects_non_loopback_and_private_state_is_required() {
     use std::os::unix::fs::PermissionsExt;
-    let home = short_socket::home();
-    let dir = home.path().join(".noko");
+    let home = IsolatedNokoEnv::new();
+    let dir = home.home_dir().join(".noko");
     std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.join("serve-web.json");
@@ -721,12 +714,12 @@ fn graphql_probe_rejects_non_loopback_and_private_state_is_required() {
     )
     .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let output = run(home.path(), &["serve", "graphql"]);
+    let output = run(&home, &["serve", "graphql"]);
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains("local GraphQL probing requires a loopback or wildcard listener")
     );
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(!run(home.path(), &["serve", "health"]).status.success());
+    assert!(!run(&home, &["serve", "health"]).status.success());
 }

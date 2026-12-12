@@ -1,7 +1,13 @@
+#![forbid(unsafe_code)]
+
+#[cfg(all(target_os = "macos", feature = "voice-test-support", debug_assertions))]
+mod common;
+
 #[cfg(all(target_os = "macos", feature = "voice-test-support", debug_assertions))]
 #[test]
 fn voice_devices_success_with_verified_helper() {
-    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    use common::config_db::IsolatedNokoEnv;
+    use std::{fs, os::unix::fs::PermissionsExt};
     let home = tempfile::tempdir().unwrap();
     let root = home.path().canonicalize().unwrap();
     let helper = root.join("noko-voice-capture");
@@ -17,14 +23,12 @@ fn voice_devices_success_with_verified_helper() {
     let digest = ring::digest::digest(&ring::digest::SHA256, &fs::read(&helper).unwrap());
     let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     fs::write(format!("{}.sha256", helper.display()), hex).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .args(["voice", "devices"])
-        .env("HOME", &root)
-        .env("NOKO_STATE_DIR", root.join("state"))
-        .env("NOKO_VOICE_HELPER_PATH", helper)
-        .current_dir(&root)
-        .output()
-        .unwrap();
+    let env = IsolatedNokoEnv::new();
+    env.set_config_with_extra(&format!(
+        "[tools]\nvoice_helper_path = {:?}\n",
+        helper.to_string_lossy()
+    ));
+    let output = env.command().args(["voice", "devices"]).output().unwrap();
     assert!(
         output.status.success(),
         "{}",

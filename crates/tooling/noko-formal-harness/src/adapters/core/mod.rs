@@ -9,6 +9,7 @@ pub mod runner_core;
 pub mod session_store;
 pub mod specialist_store;
 pub mod workflow_graph;
+pub mod workflow_registry_db;
 pub mod workflow_validate;
 
 pub fn entries() -> Vec<crate::adapter::AdapterEntry> {
@@ -24,6 +25,7 @@ pub fn entries() -> Vec<crate::adapter::AdapterEntry> {
     entries.extend_from_slice(session_store::ENTRIES);
     entries.extend_from_slice(specialist_store::ENTRIES);
     entries.extend_from_slice(workflow_graph::ENTRIES);
+    entries.extend_from_slice(workflow_registry_db::ENTRIES);
     entries.extend_from_slice(workflow_validate::ENTRIES);
     entries
 }

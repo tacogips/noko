@@ -48,7 +48,7 @@ pub(crate) fn parse(_: TopLevel, argv: &[String]) -> Parsed {
     }))
 }
 pub(crate) fn help(_: TopLevel) -> &'static str {
-    "Usage: noko call-step <workflow> <step-id> [options]\nOptions: --workflow-definition-dir DIR --variables JSON|@FILE --message-json JSON --message-file FILE --session-store DIR --artifact-root DIR --timeout-ms N --max-steps N --mock-scenario FILE --resume-step-exec ID --continue-session ID --prompt-variant NAME"
+    "Usage: noko call-step <workflow> <step-id> [options]\nOptions: --variables JSON|@FILE --message-json JSON --message-file FILE --timeout-ms N --max-steps N --mock-scenario FILE --resume-step-exec ID --continue-session ID --prompt-variant NAME"
 }
 impl Invocation for CallStep {
     fn execute<'a>(
@@ -71,5 +71,25 @@ impl Invocation for CallStep {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_step_rejects_removed_path_flags() {
+        for argv in [
+            vec!["wf", "step", "--workflow-definition-dir", "/tmp/w"],
+            vec!["wf", "step", "--session-store", "/tmp/s"],
+            vec!["wf", "step", "--artifact-root", "/tmp/a"],
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+            assert!(
+                matches!(parse(TopLevel::CallStep, &argv), Err(UsageError(_))),
+                "expected UsageError for {argv:?}"
+            );
+        }
     }
 }

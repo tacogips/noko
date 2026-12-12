@@ -270,14 +270,14 @@ fn validate(
     scope: &str,
     args: &Value,
 ) -> Result<(), String> {
-    let dir = field(args, "workflowDefinitionDir").map(Path::new);
-    let reference = resolve::classify(&def.workflow_id, dir, &ctx.cwd);
+    let _ = args;
+    let reference = resolve::WorkflowRef::Registered(def.workflow_id.clone());
     let working_dir = def
         .configuration
         .working_directory
         .as_ref()
         .map_or_else(|| ctx.cwd.clone(), |p| ctx.cwd.join(p));
-    let store = LocalSessionStore::open(None, ctx).map_err(|e| e.to_string())?;
+    let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     let config = LocalExecutionConfig {
         sandbox_policy: None,
         working_dir,
@@ -425,14 +425,14 @@ async fn run(
         .working_directory
         .as_ref()
         .map_or_else(|| ctx.cwd.clone(), |p| ctx.cwd.join(p));
-    let reference = resolve::classify(&def.workflow_id, None, &ctx.cwd);
+    let reference = resolve::WorkflowRef::Registered(def.workflow_id.clone());
     let overrides = HostOverrides {
         env: resolved_env,
         ..Default::default()
     };
     let patches =
         serde_json::to_value(&def.configuration.node_patches).map_err(|e| e.to_string())?;
-    let store = LocalSessionStore::open(None, &ctx).map_err(|e| e.to_string())?;
+    let store = LocalSessionStore::open(&ctx).map_err(|e| e.to_string())?;
     let config = LocalExecutionConfig {
         sandbox_policy: None,
         working_dir,
@@ -655,14 +655,14 @@ mod tests {
     async fn instance_run_keys_are_isolated_by_profile() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: root.join("home"),
-            cwd: root.join("work"),
-            app_root: root.join("app"),
-            executable: root.join("noko"),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            root.join("home"),
+            root.join("work"),
+            root.join("app"),
+            root.join("noko"),
+        );
         let default = key(&ctx, "same-instance");
         let a = super::super::profile::scope(Some(root.join("a")), async {
             key(&ctx, "same-instance")

@@ -1,10 +1,15 @@
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
 #[path = "support/short_socket.rs"]
 mod short_socket;
 
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 #[test]
 fn run_renders_json_compose_input_template() {
+    let env = config_db::IsolatedNokoEnv::new();
     let home = tempfile::tempdir().unwrap();
     let root = home.path().canonicalize().unwrap();
     let socket_home = short_socket::home();
@@ -21,11 +26,11 @@ fn run_renders_json_compose_input_template() {
     )
     .unwrap();
     std::fs::copy(example.join("scenario.json"), bundle.join("scenario.json")).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let output = env
+        .command()
         .env("HOME", &socket_home)
-        .env("NOKO_STATE_DIR", root.join("state"))
         .current_dir(&root)
-        .args(["workflow", "validate"])
+        .args(["workflow", "validate", "--file"])
         .arg(&bundle)
         .output()
         .unwrap();
@@ -34,12 +39,13 @@ fn run_renders_json_compose_input_template() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    env.register_workflow_path(&bundle);
+    let output = env
+        .command()
         .env("HOME", &socket_home)
-        .env("NOKO_STATE_DIR", root.join("state"))
         .current_dir(&root)
         .arg("run")
-        .arg(&bundle)
+        .arg("simple")
         .arg("--mock-scenario")
         .arg(bundle.join("scenario.json"))
         .args(["--output", "json"])

@@ -42,13 +42,14 @@ def Registry.defaultTarget (registry : Registry) : Option Target :=
     | .target target => some target
     | .profile name => registry.profiles name
 
-structure EnvironmentOverrides where
+/-- Overrides from the admitted [sandbox.default_container] configuration. -/
+structure ConfigOverrides where
   profile : Option String := none
   runtime : Option Runtime := none
   image : Option String := none
   deriving DecidableEq, Repr
 
-def selectDefault (registry : Registry) (env : EnvironmentOverrides) : Option Target := do
+def selectDefault (registry : Registry) (env : ConfigOverrides) : Option Target := do
   match env.profile with
   | some name =>
     let profile ← registry.profiles name
@@ -63,34 +64,34 @@ def selectDefault (registry : Registry) (env : EnvironmentOverrides) : Option Ta
     let image ← env.image.or (sameRuntime.map (·.image))
     some ⟨runtime, image, sameRuntime.bind (·.runnerPath)⟩
 
--- `none` represents rejected environment syntax. Concrete selections never inspect it.
-def selectTarget (registry : Registry) (env : Option EnvironmentOverrides) :
+-- `none` represents rejected configuration syntax. Concrete selections never inspect it.
+def selectTarget (registry : Registry) (env : Option ConfigOverrides) :
     Selection → Option Target
   | .concrete target => some target
   | .profile name overrides => (registry.profiles name).map (·.apply overrides)
   | .default => env.bind (selectDefault registry)
 
-def resolve (registry : Registry) (env : Option EnvironmentOverrides)
+def resolve (registry : Registry) (env : Option ConfigOverrides)
     (available : Target → Bool) (selection : Selection) : Option Target :=
   (selectTarget registry env selection).filter available
 
 -- Container mode is already selected. An omitted selector is the registered default.
-def resolveContainerMode (registry : Registry) (env : Option EnvironmentOverrides)
+def resolveContainerMode (registry : Registry) (env : Option ConfigOverrides)
     (available : Target → Bool) (selection : Option Selection) : Option Target :=
   resolve registry env available (selection.getD .default)
 
 theorem implicit_default_matches_explicit_default (registry : Registry)
-    (env : Option EnvironmentOverrides) (available : Target → Bool) :
+    (env : Option ConfigOverrides) (available : Target → Bool) :
     resolveContainerMode registry env available none =
       resolveContainerMode registry env available (some .default) := by rfl
 
 theorem concrete_ignores_defaults (first second : Registry)
-    (env₁ env₂ : Option EnvironmentOverrides) (available : Target → Bool) (target : Target) :
+    (env₁ env₂ : Option ConfigOverrides) (available : Target → Bool) (target : Target) :
     resolve first env₁ available (.concrete target) =
       resolve second env₂ available (.concrete target) := by rfl
 
 theorem profile_ignores_environment_default (registry : Registry)
-    (env₁ env₂ : Option EnvironmentOverrides) (available : Target → Bool)
+    (env₁ env₂ : Option ConfigOverrides) (available : Target → Bool)
     (name : String) (overrides : Overrides) :
     resolve registry env₁ available (.profile name overrides) =
       resolve registry env₂ available (.profile name overrides) := by rfl
@@ -135,7 +136,7 @@ theorem different_runtime_discards_stored_runner (registry : Registry) (runtime 
       some ⟨runtime, image, none⟩ := by
   simp [selectDefault, stored, different]
 
-theorem unavailable_target_denied (registry : Registry) (env : Option EnvironmentOverrides)
+theorem unavailable_target_denied (registry : Registry) (env : Option ConfigOverrides)
     (available : Target → Bool) (selection : Selection) (target : Target)
     (selected : selectTarget registry env selection = some target)
     (unavailable : available target = false) :

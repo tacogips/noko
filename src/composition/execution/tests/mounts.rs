@@ -59,26 +59,30 @@ async fn native_workspace_read_paths_require_read_only_declaration() {
         };
         let payload = serde_json::json!({"nodeType":"container", "container":{"runtime":"default", "command":["/bin/echo", "hello"]}, "sandbox":{"backend":"container", "container":container}});
         std::fs::write(root.join("workflow/node.json"), payload.to_string()).unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: [
-                (
-                    "PATH".into(),
-                    root.join("bin").to_string_lossy().into_owned(),
-                ),
-                ("NOKO_DEFAULT_CONTAINER_RUNTIME".into(), engine.into()),
-                (
-                    "NOKO_DEFAULT_CONTAINER_IMAGE".into(),
-                    "fixture:latest".into(),
-                ),
-            ]
-            .into(),
-            home: root.join("home"),
-            cwd: cwd.clone(),
-            app_root: root.join("app"),
-            executable: root.join("noko"),
-        };
-        let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
+        let mut env = crate::composition::execution::resolve::test_support::isolated_config_env(
+            &root,
+            &format!(
+                "[sandbox.default_container]\nruntime = {:?}\nimage = \"fixture:latest\"\n",
+                engine
+            ),
+        );
+        env.insert(
+            "PATH".into(),
+            root.join("bin").to_string_lossy().into_owned(),
+        );
+        let ctx = Composition::from_parts(
+            Default::default(),
+            env,
+            root.join("home"),
+            cwd.clone(),
+            root.join("app"),
+            root.join("noko"),
+        );
+        let store = LocalSessionStore::open(&ctx).unwrap();
+        let wf_id = crate::composition::execution::resolve::test_support::register_bundle(
+            &store,
+            &root.join("workflow"),
+        );
         let observed = Arc::new(Mutex::new(vec![root.join("not-observed")]));
         let result = build_with_actions(
             &ctx,
@@ -88,7 +92,7 @@ async fn native_workspace_read_paths_require_read_only_declaration() {
                 store,
                 artifact_root: ctx.app_root.join("artifacts"),
                 scenario: None,
-                workflow_ref: WorkflowRef::Path(root.join("workflow")),
+                workflow_ref: WorkflowRef::Registered(wf_id),
                 scope: WorkflowScope::Auto,
             },
             vec![],

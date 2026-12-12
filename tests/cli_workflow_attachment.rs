@@ -1,4 +1,9 @@
-use std::process::Command;
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
+
+use config_db::IsolatedNokoEnv;
 
 #[cfg(not(target_os = "linux"))]
 #[test]
@@ -8,11 +13,12 @@ fn cli_media_workflow_accepts_node_bound_attachment() {
 
 #[test]
 fn workflow_attachment_rejects_path_escape_and_resume_override() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let workflow = root.join("workflow");
     std::fs::create_dir(&workflow).unwrap();
     std::fs::write(workflow.join("workflow.json"), br#"{"id":"fixture","nodes":[{"id":"compose","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{}}}],"steps":[{"id":"run","nodeId":"compose"}]}"#).unwrap();
+    env.register_workflow_path(&workflow);
     for (extra, message) in [
         (
             vec!["--attach", "compose=../input.mp4"],
@@ -28,13 +34,10 @@ fn workflow_attachment_rejects_path_escape_and_resume_override() {
             "--attach is supported only for fresh local runs",
         ),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(["workflow", "run"])
-            .arg(&workflow)
+        let output = env
+            .command()
+            .args(["workflow", "run", "fixture"])
             .args(extra)
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
-            .current_dir(&root)
             .output()
             .unwrap();
         assert_eq!(
@@ -53,16 +56,11 @@ fn workflow_attachment_rejects_path_escape_and_resume_override() {
 
 #[cfg(target_os = "linux")]
 mod media_container {
-    use std::{os::unix::fs::PermissionsExt, path::Path, process::Command};
+    use super::IsolatedNokoEnv;
+    use std::path::Path;
 
-    fn run(home: &Path, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .env("HOME", home)
-            .env("NOKO_STATE_DIR", home.join("state"))
-            .current_dir(home)
-            .args(args)
-            .output()
-            .unwrap()
+    fn run(env: &IsolatedNokoEnv, args: &[&str]) -> std::process::Output {
+        env.command().args(args).output().unwrap()
     }
 
     #[test]
@@ -78,15 +76,11 @@ mod media_container {
         }
         assert!(std::fs::metadata(&socket).unwrap().file_type().is_socket());
         eprintln!("RUN: real Docker media attachment via {socket}");
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().canonicalize().unwrap();
-        let config = home.join(".noko");
-        std::fs::create_dir(&config).unwrap();
-        let config = config.join("config.toml");
-        std::fs::write(&config, "[media.tools]\ncontainer = 'media'\n").unwrap();
-        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let env = IsolatedNokoEnv::new();
+        let home = env.root();
+        env.set_config_with_extra("[media.tools]\ncontainer = 'media'\n");
         let output = run(
-            &home,
+            &env,
             &[
                 "sandbox",
                 "container",
@@ -108,6 +102,7 @@ mod media_container {
         let workflow = home.join("workflow");
         std::fs::create_dir(&workflow).unwrap();
         std::fs::write(workflow.join("workflow.json"), br#"{"id":"fixture","nodes":[{"id":"audio","kind":"plugin","pluginId":"noko/audio-segments","version":"1","config":{"segmentSeconds":30}}],"steps":[{"id":"run","nodeId":"audio"}]}"#).unwrap();
+        env.register_workflow_path(&workflow);
         let samples = vec![0_u8; 16000 * 2];
         let mut wav = Vec::new();
         wav.extend_from_slice(b"RIFF");
@@ -125,11 +120,11 @@ mod media_container {
         wav.extend_from_slice(&samples);
         std::fs::write(home.join("input.wav"), wav).unwrap();
         let denied = run(
-            &home,
+            &env,
             &[
                 "workflow",
                 "run",
-                "workflow",
+                "fixture",
                 "--attach",
                 "unbound=input.wav:source",
             ],
@@ -142,11 +137,11 @@ mod media_container {
             "denied attach must report the node binding error: {denied_stderr}"
         );
         let output = run(
-            &home,
+            &env,
             &[
                 "workflow",
                 "run",
-                "workflow",
+                "fixture",
                 "--attach",
                 "audio=input.wav:source",
                 "--output",

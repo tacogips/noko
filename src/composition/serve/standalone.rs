@@ -114,12 +114,8 @@ fn build_plugin_application(
     api_url: &url::Url,
 ) -> Result<noko_server::HttpApplication, String> {
     let plugin_ctx = Composition {
-        parity_overrides: ctx.parity_overrides.clone(),
-        env: ctx.env.clone(),
-        home: ctx.home.clone(),
         cwd: working.to_owned(),
-        app_root: ctx.app_root.clone(),
-        executable: ctx.executable.clone(),
+        ..ctx.clone()
     };
     let provider = crate::composition::graphql_bundle::plugin_provider(
         &plugin_ctx,
@@ -199,14 +195,14 @@ mod tests {
         noko_plugin::lifecycle::PluginLifecycle::new(&store, &admission)
             .link(&plugin, "2025-01-02T03:04:05Z".parse().unwrap())
             .unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: home.clone(),
-            cwd: work.clone(),
-            app_root: home.join(".noko/nokoapp"),
-            executable: std::env::current_exe().unwrap(),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            home.clone(),
+            work.clone(),
+            home.join(".noko/nokoapp"),
+            std::env::current_exe().unwrap(),
+        );
         let listener = PluginListener::start(&ctx, &work, None).await.unwrap();
         let manifest = PluginManifest::parse(manifest_text).unwrap();
         let now = Instant::now();
@@ -261,14 +257,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let home = root.path().canonicalize().unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: home.clone(),
-            cwd: home.clone(),
-            app_root: home.join(".noko/nokoapp"),
-            executable: std::env::current_exe().unwrap(),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            home.clone(),
+            home.clone(),
+            home.join(".noko/nokoapp"),
+            std::env::current_exe().unwrap(),
+        );
         let listener = PluginListener::start(&ctx, &home, None).await.unwrap();
         let address = ("127.0.0.1", listener.api_url.port().unwrap());
         for (method, path, extra) in [

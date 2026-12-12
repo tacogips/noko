@@ -1,4 +1,6 @@
+#![forbid(unsafe_code)]
 #![allow(dead_code)]
+use crate::common::config_db::IsolatedNokoEnv;
 use noko_work::{
     enums::TaskState,
     ids::{IntentId, TaskId},
@@ -8,23 +10,9 @@ use noko_work::{
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
-#[path = "../support/isolated_home.rs"]
-pub mod isolated_home;
-
-pub fn task(root: &Path, args: &[&str]) -> Output {
-    isolated_home::assert_isolated(root);
-    Command::new(env!("CARGO_BIN_EXE_noko"))
-        .current_dir(root)
-        .env("HOME", root.canonicalize().unwrap())
-        .env("NOKO_STATE_DIR", root.join("state"))
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-pub fn seed_store(root: &Path, ready: bool, handovers: usize) -> PathBuf {
+pub fn seed_store(env: &IsolatedNokoEnv, ready: bool, handovers: usize) -> PathBuf {
+    let root = env.root();
     let store = root.canonicalize().unwrap().join("store");
     std::fs::create_dir(&store).unwrap();
     #[cfg(unix)]
@@ -76,7 +64,7 @@ pub fn seed_store(root: &Path, ready: bool, handovers: usize) -> PathBuf {
             workflow: WorkflowReference {
                 name: "fixture".into(),
                 scope: None,
-                workflow_definition_dir: Some(workflow.to_string_lossy().into_owned()),
+                workflow_definition_dir: None,
             },
         });
     }
@@ -91,28 +79,12 @@ pub fn seed_store(root: &Path, ready: bool, handovers: usize) -> PathBuf {
     )
     .unwrap();
     txn.commit().unwrap();
+    let database = store.join("runtime-message-log.sqlite");
+    env.set_config(&env.default_config_toml().replace(
+        &format!("database = {:?}", env.database_path().to_string_lossy()),
+        &format!("database = {:?}", database.to_string_lossy()),
+    ));
     store
-}
-
-pub fn run_handover(root: &Path, store: &Path) -> String {
-    let output = task(
-        root,
-        &[
-            "task",
-            "run",
-            "task-1",
-            "--session-store",
-            store.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(output.status.code(), Some(5), "{output:?}");
-    let text = String::from_utf8(output.stdout).unwrap();
-    let value: serde_json::Value = text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find(|value| value["handoverId"].is_string())
-        .unwrap();
-    value["handoverId"].as_str().unwrap().to_owned()
 }
 
 pub fn compose(id: &str, from: &str) -> Value {

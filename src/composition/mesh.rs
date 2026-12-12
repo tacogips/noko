@@ -773,14 +773,7 @@ pub async fn serve_sub(ctx: &super::Composition, cancel: CancellationToken) -> R
         )
         .map_err(|e| e.to_string())?,
     ));
-    let context = super::Composition {
-        parity_overrides: ctx.parity_overrides.clone(),
-        env: ctx.env.clone(),
-        home: ctx.home.clone(),
-        cwd: ctx.cwd.clone(),
-        app_root: ctx.app_root.clone(),
-        executable: ctx.executable.clone(),
-    };
+    let context = ctx.clone();
     let launcher = Arc::new(super::drones::LocalDroneLauncher::new(
         context,
         ctx.cwd.clone(),
@@ -814,9 +807,8 @@ pub async fn serve_sub(ctx: &super::Composition, cancel: CancellationToken) -> R
         ctx.app_root.clone(),
         HandshakeStore::open(&ctx.app_root, config.role, &config.env_id)
             .map_err(|e| e.to_string())?,
-        Arc::new(super::drones::CompositionWorkflowCatalog::new(
-            ctx.cwd.clone(),
-            ctx.app_root.clone(),
+        Arc::new(super::drones::CompositionWorkflowCatalog::from_composition(
+            ctx,
         )),
         cache.clone(),
     ));
@@ -917,14 +909,14 @@ mod tests {
         );
         let mut env = EnvMap::new();
         env.insert("PATH".into(), bin.to_string_lossy().into_owned());
-        let ctx = super::super::Composition {
-            parity_overrides: Default::default(),
+        let ctx = super::super::Composition::from_parts(
+            Default::default(),
             env,
-            home: root.clone(),
-            cwd: root.clone(),
-            app_root: root.clone(),
-            executable: root.join("noko"),
-        };
+            root.clone(),
+            root.clone(),
+            root.clone(),
+            root.join("noko"),
+        );
         let caps = operator_capabilities(&ctx).await.unwrap();
         let snapshot = noko_mesh::telemetry::build_snapshot(
             &Host,
@@ -968,14 +960,14 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let mesh = root.join("mesh");
         std::fs::create_dir(&mesh).unwrap();
-        let ctx = super::super::Composition {
-            parity_overrides: Default::default(),
-            env: EnvMap::new(),
-            home: root.clone(),
-            cwd: root.clone(),
-            app_root: root,
-            executable: mesh.join("noko"),
-        };
+        let ctx = super::super::Composition::from_parts(
+            Default::default(),
+            EnvMap::new(),
+            root.clone(),
+            root.clone(),
+            root,
+            mesh.join("noko"),
+        );
         let path = mesh.join("capabilities.toml");
         write_private(&path, "secret_value = 'synthetic-secret'\n");
         let error = operator_capabilities(&ctx).await.unwrap_err();

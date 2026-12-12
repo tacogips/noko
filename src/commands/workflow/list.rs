@@ -1,57 +1,83 @@
-//! List locally discoverable workflows.
+//! List caller-visible workflows from SQLite (`noko workflow list`, D39 §5.1).
+#![forbid(unsafe_code)]
+
+use std::{future::Future, pin::Pin};
+
+use noko_cliargs::{Scanner, Token};
+use noko_store_sqlite::workflows::{
+    PackageScope, WorkflowListFilter, WorkflowSourceKind, list_visible_workflows,
+};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
 use crate::{
     cli::exit::ExitStatus,
     commands::{Invocation, Parsed, UsageError},
-    composition::Composition,
+    composition::{
+        Composition, execution::resolve::caller_visibility_for, session_store::LocalSessionStore,
+    },
 };
-use noko_cliargs::{Scanner, Token};
-use noko_registry::{
-    catalog::{Catalog, CatalogScope, CatalogSource, WorkflowQuery, WorkflowScope},
-    mutable::MutableRegistry,
-};
-use std::{future::Future, pin::Pin};
-use tokio_util::sync::CancellationToken;
+
+use super::db_helpers::{check_removed_flag, parse_package_scope};
 
 struct List {
     query: Option<String>,
-    scope: String,
-    output: String,
-    activation: Option<String>,
-    provenance: Option<String>,
-    exclude_mutable: bool,
+    source: Option<WorkflowSourceKind>,
+    package: Option<String>,
+    scope: Option<PackageScope>,
+    activation: Option<bool>,
     description: Option<String>,
+    output: String,
 }
+
 pub(super) fn parse(argv: &[String]) -> Parsed {
     let mut scan = Scanner::new(argv);
     let mut args = List {
         query: None,
-        scope: "auto".into(),
-        output: "text".into(),
+        source: None,
+        package: None,
+        scope: None,
         activation: None,
-        provenance: None,
-        exclude_mutable: false,
         description: None,
+        output: "text".into(),
     };
+
     while let Some(token) = scan.next_token() {
         match token {
             Token::Positional(v) if args.query.is_none() => args.query = Some(v),
-            Token::LongFlag(flag) if flag == "exclude-mutable" => args.exclude_mutable = true,
             Token::LongFlag(flag) => {
+                check_removed_flag(&flag)?;
                 let value = scan
                     .consume_value(true)
                     .map_err(|e| UsageError(e.to_string()))?;
                 match flag.as_str() {
-                    "scope" if matches!(value.as_str(), "auto" | "project" | "user") => {
-                        args.scope = value
+                    "source" => {
+                        args.source = match value.as_str() {
+                            "user" => Some(WorkflowSourceKind::User),
+                            "package" => Some(WorkflowSourceKind::Package),
+                            _ => {
+                                return Err(UsageError(
+                                    "invalid --source (expected user|package)".into(),
+                                ));
+                            }
+                        };
                     }
+                    "package" => args.package = Some(value),
+                    "scope" => args.scope = parse_package_scope(&value)?,
                     "output" if matches!(value.as_str(), "text" | "json" | "jsonl" | "table") => {
-                        args.output = value
+                        args.output = value;
                     }
-                    "activation" if matches!(value.as_str(), "active" | "deactivated") => {
-                        args.activation = Some(value)
-                    }
-                    "provenance" if matches!(value.as_str(), "mutable" | "immutable") => {
-                        args.provenance = Some(value)
+                    "output" => return Err(UsageError("invalid output format".into())),
+                    "activation" => {
+                        args.activation = match value.as_str() {
+                            "active" => Some(true),
+                            "deactivated" => Some(false),
+                            _ => {
+                                return Err(UsageError(
+                                    "invalid --activation (expected active|deactivated)".into(),
+                                ));
+                            }
+                        };
                     }
                     "description" => args.description = Some(value),
                     _ => return Err(UsageError(format!("unsupported option --{flag}"))),
@@ -60,8 +86,10 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
             _ => return Err(UsageError("invalid workflow list arguments".into())),
         }
     }
+
     Ok(Box::new(args))
 }
+
 impl Invocation for List {
     fn execute<'a>(
         self: Box<Self>,
@@ -69,58 +97,101 @@ impl Invocation for List {
         _: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
-            let home = ctx.app_root.join("workflows");
-            let registry =
-                MutableRegistry::new(home.join("temporary-workflows"), ctx.app_root.join("tmp"));
-            let catalog = crate::composition::parents::with_installed_parents(
-                Catalog::new(ctx.cwd.clone(), home, registry),
-                &ctx.app_root,
-                &ctx.cwd,
-            );
-            let entries = match catalog.list() {
-                Ok(entries) => entries,
-                Err(e) => {
-                    eprintln!("{e}");
+            let store = match LocalSessionStore::open(ctx) {
+                Ok(store) => store,
+                Err(err) => {
+                    eprintln!("{err}");
                     return ExitStatus::Failure;
                 }
             };
-            let mut items: Vec<_> = entries.into_iter().filter(|e| {
-                self.query.as_ref().is_none_or(|q| e.candidate.workflow_name.contains(q))
-                    && match self.scope.as_str() { "project" => e.scope == CatalogScope::Project, "user" => e.scope == CatalogScope::User, _ => true }
-                    && self.activation.as_ref().is_none_or(|v| e.candidate.active == (v == "active"))
-                    && self.provenance.as_ref().is_none_or(|v| e.mutable == (v == "mutable"))
-                    && !(self.exclude_mutable && e.source == CatalogSource::Mutable)
-                    && self.description.as_ref().is_none_or(|needle| {
-                        let query = WorkflowQuery { name: e.candidate.workflow_name.clone(), scope: WorkflowScope::Auto, origin_id: Some(e.candidate.origin_id.clone()), include_deactivated: true };
-                        catalog.load_resolved(&query).ok().and_then(|(_, bundle)| bundle.workflow.description).is_some_and(|description| description.contains(needle))
+            let filter = WorkflowListFilter {
+                visibility: caller_visibility_for(&ctx.cwd, self.scope),
+                source_kind: self.source,
+                package_name: self.package,
+                active: self.activation,
+                query: self.query,
+            };
+            let records = match list_visible_workflows(&store.store, &filter) {
+                Ok(records) => records,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitStatus::Failure;
+                }
+            };
+            let items: Vec<Value> = records
+                .into_iter()
+                .filter(|rec| {
+                    self.description.as_ref().is_none_or(|needle| {
+                        serde_json::from_str::<Value>(&rec.definition_json)
+                            .ok()
+                            .and_then(|v| v.get("description")?.as_str().map(str::to_owned))
+                            .is_some_and(|desc| desc.contains(needle))
                     })
-            }).map(|e| serde_json::json!({"id":e.workflow_id,"name":e.candidate.workflow_name,"originId":e.candidate.origin_id,"active":e.candidate.active,"mutable":e.mutable,"scope":e.scope,"source":e.source})).collect();
-            for item in &mut items {
-                item.sort_all_objects();
-            }
+                })
+                .map(|rec| {
+                    let scope_label = rec.source_scope.map_or("user", PackageScope::as_str);
+                    let mut item = json!({
+                        "id": rec.id,
+                        "name": rec.id,
+                        "digest": rec.digest,
+                        "source": rec.source_kind.as_str(),
+                        "sourceKind": rec.source_kind.as_str(),
+                        "scope": scope_label,
+                        "sourceScope": rec.source_scope.map(PackageScope::as_str),
+                        "sourceStoreRoot": rec.source_store_root,
+                        "package": rec.source_package,
+                        "sourcePackage": rec.source_package,
+                        "active": rec.active,
+                        "revision": rec.revision,
+                        "updatedAt": rec.updated_at,
+                    });
+                    item.sort_all_objects();
+                    item
+                })
+                .collect();
+
             if self.output == "json" {
-                println!("{}", serde_json::json!({"workflows": items}));
+                println!("{}", json!({"workflows": items}));
             } else if self.output == "jsonl" {
                 for item in items {
                     println!("{item}");
                 }
             } else if self.output == "table" {
-                println!("NAME\tID\tSCOPE\tACTIVE");
+                println!("NAME\tID\tSOURCE\tSCOPE\tACTIVE");
                 for item in items {
                     println!(
-                        "{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}",
                         item["name"].as_str().unwrap_or_default(),
                         item["id"].as_str().unwrap_or_default(),
+                        item["sourceKind"].as_str().unwrap_or_default(),
                         item["scope"].as_str().unwrap_or_default(),
                         item["active"]
                     );
                 }
             } else {
                 for item in items {
-                    println!("{}", item["name"].as_str().unwrap_or_default());
+                    println!("{}", item["id"].as_str().unwrap_or_default());
                 }
             }
             ExitStatus::Success
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_rejects_removed_flags() {
+        for flag in [
+            "--exclude-mutable",
+            "--workflow-definition-dir",
+            "--session-store",
+            "--mutable",
+        ] {
+            let argv = vec![flag.into()];
+            assert!(parse(&argv).is_err(), "{flag} must be rejected");
+        }
     }
 }

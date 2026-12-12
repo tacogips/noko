@@ -198,6 +198,81 @@ fn pending_journal_denies_before_reading_lockfile() {
 }
 
 #[test]
+fn shared_guard_lock_digest_matches_selected_bytes_and_fences_writer() {
+    use std::fmt::Write;
+    let fixture = Fixture::new(false);
+    let bytes = fs::read(fixture.lock_root.join("noko-lock.json")).unwrap();
+    let mut expected = String::from("sha256:");
+    for byte in ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref() {
+        write!(expected, "{byte:02x}").unwrap();
+    }
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut writer = None;
+    fixture
+        .reader
+        .with_shared_guard_and_lock_digest(|guard, digest| {
+            assert_eq!(digest, Some(expected.as_str()));
+            assert!(guard.require_exclusive().is_err());
+            let other = Root::open(&fixture.packages, true, None).unwrap();
+            drop(StoreGuard::try_shared(other).unwrap());
+            let path = fixture.packages.clone();
+            writer = Some(std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let _guard = StoreGuard::exclusive(Root::open(&path, true, None).unwrap()).unwrap();
+                done_tx.send(()).unwrap();
+            }));
+            started_rx.recv().unwrap();
+            assert!(done_rx.recv_timeout(Duration::from_millis(100)).is_err());
+            Ok(())
+        })
+        .unwrap();
+    done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    writer.unwrap().join().unwrap();
+}
+
+#[test]
+fn shared_guard_lock_digest_handles_absence_and_rejects_pending_journal() {
+    let fixture = Fixture::new(false);
+    fs::remove_file(fixture.lock_root.join("noko-lock.json")).unwrap();
+    fixture
+        .reader
+        .with_shared_guard_and_lock_digest(|_, digest| {
+            assert_eq!(digest, None);
+            Ok(())
+        })
+        .unwrap();
+    fs::write(fixture.packages.join(".pkg-txn.json"), b"pending").unwrap();
+    assert!(matches!(
+        fixture
+            .reader
+            .with_shared_guard_and_lock_digest::<()>(|_, _| panic!("callback must not run")),
+        Err(InstalledError::PendingPackageTransaction)
+    ));
+}
+
+#[test]
+fn shared_guard_lock_digest_rejects_callback_mutations() {
+    let fixture = Fixture::new(false);
+    let lock = fixture.lock_root.join("noko-lock.json");
+    let result = fixture.reader.with_shared_guard_and_lock_digest(|_, _| {
+        let mut bytes = fs::read(&lock).unwrap();
+        bytes.push(b'\n');
+        fs::write(&lock, bytes).unwrap();
+        Ok(())
+    });
+    assert!(matches!(result, Err(InstalledError::DigestMismatch)));
+    let result = fixture.reader.with_shared_guard_and_lock_digest(|_, _| {
+        fs::write(fixture.packages.join(".pkg-txn.json"), b"pending").unwrap();
+        Ok(())
+    });
+    assert!(matches!(
+        result,
+        Err(InstalledError::PendingPackageTransaction)
+    ));
+}
+
+#[test]
 fn callback_holds_same_shared_guard_until_return() {
     let fixture = Fixture::new(false);
     let package = fixture

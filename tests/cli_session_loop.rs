@@ -1,29 +1,25 @@
-use std::{
-    path::Path,
-    process::{Command, Output},
-};
+#![forbid(unsafe_code)]
 
-fn run(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", home)
-        .env("NOKO_STATE_DIR", home.join("state"))
-        .current_dir(home)
-        .args(args)
-        .output()
-        .unwrap()
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
+use std::{path::Path, process::Output};
+
+fn run(env: &IsolatedNokoEnv, args: &[&str]) -> Output {
+    env.command().args(args).output().unwrap()
 }
 
 #[test]
 fn session_paths_match_catalog() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let home = IsolatedNokoEnv::new();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
+    home.register_workflow_path(&fixture);
     let scenario = fixture.join("scenario.json");
     let initial = run(
-        &root,
+        &home,
         &[
             "run",
-            fixture.to_str().unwrap(),
+            "simple",
             "--mock-scenario",
             scenario.to_str().unwrap(),
         ],
@@ -33,7 +29,7 @@ fn session_paths_match_catalog() {
         "{}",
         String::from_utf8_lossy(&initial.stderr)
     );
-    let listed = run(&root, &["session", "list", "--output", "json"]);
+    let listed = run(&home, &["session", "list", "--output", "json"]);
     let sessions: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
     let id = sessions[0]["sessionId"].as_str().unwrap();
     let mut failures = Vec::new();
@@ -44,11 +40,9 @@ fn session_paths_match_catalog() {
         let args: Vec<_> = path.split_whitespace().skip(1).collect();
         let mut dispatch = args.clone();
         match path {
-            "noko loop start" => dispatch.extend([
-                fixture.to_str().unwrap(),
-                "--mock-scenario",
-                scenario.to_str().unwrap(),
-            ]),
+            "noko loop start" => {
+                dispatch.extend(["simple", "--mock-scenario", scenario.to_str().unwrap()])
+            }
             "noko session rerun" => dispatch.extend([id, "first"]),
             "noko session status"
             | "noko session progress"
@@ -69,10 +63,9 @@ fn session_paths_match_catalog() {
             "noko loop promote" | "noko loop history" => dispatch.push("simple"),
             _ => {}
         }
-        let dispatched = run(&root, &dispatch);
+        let dispatched = run(&home, &dispatch);
         let expected = match path {
-            "noko loop gates"
-            | "noko loop recover"
+            "noko loop recover"
             | "noko loop diff"
             | "noko loop promote"
             | "noko loop baseline set"
@@ -96,7 +89,7 @@ fn session_paths_match_catalog() {
         }
         let mut help_args = args;
         help_args.push("--help");
-        let output = run(&root, &help_args);
+        let output = run(&home, &help_args);
         assert!(
             output.status.success(),
             "{path}: {}",
@@ -112,7 +105,7 @@ fn session_paths_match_catalog() {
 
 #[test]
 fn loop_start_rejects_endpoint() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
     for name in ["endpoint", "remote", "bot"] {
         for attached in [false, true] {
@@ -125,7 +118,7 @@ fn loop_start_rejects_endpoint() {
             if !attached {
                 args.push("example");
             }
-            let output = run(home.path(), &args);
+            let output = run(&home, &args);
             assert_eq!(output.status.code(), Some(2), "{option}");
             assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("--{name}")));
         }
@@ -134,18 +127,16 @@ fn loop_start_rejects_endpoint() {
 
 #[test]
 fn session_list_after_run() {
-    let home = tempfile::tempdir().unwrap();
-    let store = home.path().canonicalize().unwrap().join("sessions");
+    let home = IsolatedNokoEnv::new();
+
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", home.path().canonicalize().unwrap())
-        .current_dir(home.path().canonicalize().unwrap())
+    home.register_workflow_path(&fixture);
+    let output = home
+        .command()
         .arg("run")
-        .arg(&fixture)
+        .arg("simple")
         .arg("--mock-scenario")
         .arg(fixture.join("scenario.json"))
-        .arg("--session-store")
-        .arg(&store)
         .output()
         .unwrap();
     assert!(
@@ -153,17 +144,7 @@ fn session_list_after_run() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let output = run(
-        home.path(),
-        &[
-            "session",
-            "list",
-            "--session-store",
-            store.to_str().unwrap(),
-            "--output",
-            "json",
-        ],
-    );
+    let output = run(&home, &["session", "list", "--output", "json"]);
     assert!(
         output.status.success(),
         "{}",
@@ -175,8 +156,7 @@ fn session_list_after_run() {
 
 #[test]
 fn loop_no_evidence_exit_4() {
-    let home = tempfile::tempdir().unwrap();
-    let home = home.path().canonicalize().unwrap();
+    let home = IsolatedNokoEnv::new();
     let output = run(&home, &["loop", "regress"]);
     assert_eq!(
         output.status.code(),
@@ -186,21 +166,15 @@ fn loop_no_evidence_exit_4() {
     );
 }
 
-fn registered_gate_fixture(root: &Path, gates: bool) -> String {
-    registered_gate_fixture_with_decision(root, gates, "rejected")
+fn registered_gate_fixture(env: &IsolatedNokoEnv, gates: bool) -> String {
+    registered_gate_fixture_with_decision(env, gates, "rejected")
 }
 
 #[test]
 fn loop_list_json_envelopes_populated_rows() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    let id = registered_gate_fixture(&root, true);
-    let default_store = root.join(".noko/nokoapp/sessions");
-    if default_store.exists() {
-        std::fs::remove_dir(&default_store).unwrap();
-    }
-    std::fs::rename(root.join("sessions"), default_store).unwrap();
-    let output = run(&root, &["loop", "list", "--output", "json"]);
+    let home = IsolatedNokoEnv::new();
+    let id = registered_gate_fixture(&home, true);
+    let output = run(&home, &["loop", "list", "--output", "json"]);
     assert!(output.status.success(), "{output:?}");
     let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(
@@ -212,7 +186,12 @@ fn loop_list_json_envelopes_populated_rows() {
     );
 }
 
-fn registered_gate_fixture_with_decision(root: &Path, gates: bool, decision: &str) -> String {
+fn registered_gate_fixture_with_decision(
+    env: &IsolatedNokoEnv,
+    gates: bool,
+    decision: &str,
+) -> String {
+    let root = env.root();
     let source = root.join("review-workflow");
     std::fs::create_dir(&source).unwrap();
     let mut definition = serde_json::json!({
@@ -238,31 +217,20 @@ fn registered_gate_fixture_with_decision(root: &Path, gates: bool, decision: &st
         .to_string(),
     )
     .unwrap();
-    let registered = run(
-        root,
-        &[
-            "workflow",
-            "register",
-            source.to_str().unwrap(),
-            "--mutable",
-        ],
-    );
+    let registered = run(env, &["workflow", "register", source.to_str().unwrap()]);
     assert!(
         registered.status.success(),
         "{}",
         String::from_utf8_lossy(&registered.stderr)
     );
     let started = run(
-        root,
+        env,
         &[
             "workflow",
             "run",
             "review-workflow",
-            "--from-registry",
             "--mock-scenario",
             scenario.to_str().unwrap(),
-            "--session-store",
-            root.join("sessions").to_str().unwrap(),
             "--output",
             "json",
         ],
@@ -278,20 +246,9 @@ fn registered_gate_fixture_with_decision(root: &Path, gates: bool, decision: &st
 
 #[test]
 fn loop_gates_without_authored_gates_exit_4() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    let id = registered_gate_fixture(&root, false);
-    let gates = run(
-        &root,
-        &[
-            "loop",
-            "gates",
-            &id,
-            "--check",
-            "--session-store",
-            root.join("sessions").to_str().unwrap(),
-        ],
-    );
+    let home = IsolatedNokoEnv::new();
+    let id = registered_gate_fixture(&home, false);
+    let gates = run(&home, &["loop", "gates", &id, "--check"]);
     assert_eq!(
         gates.status.code(),
         Some(4),
@@ -303,12 +260,11 @@ fn loop_gates_without_authored_gates_exit_4() {
 #[test]
 fn loop_gate_exit_3() {
     use noko_session::{ReviewPublisher, SessionId, SessionStore};
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    let id = SessionId::new(registered_gate_fixture(&root, true)).unwrap();
-    let store_path = root.join("sessions");
+    let home = IsolatedNokoEnv::new();
+    let id = SessionId::new(registered_gate_fixture(&home, true)).unwrap();
+    let store_path = home.database_path();
     let store = noko_store_sqlite::SqliteStore::from_database(
-        noko_store_sqlite::schema::open(&store_path).unwrap(),
+        noko_store_sqlite::schema::open_db_file(store_path).unwrap(),
     );
     let snapshot = store.load(&id).unwrap();
     let execution = &snapshot.executions[0];
@@ -328,17 +284,7 @@ fn loop_gate_exit_3() {
         Some(receipt)
     );
     drop(store);
-    let gates = run(
-        &root,
-        &[
-            "loop",
-            "gates",
-            id.as_str(),
-            "--check",
-            "--session-store",
-            store_path.to_str().unwrap(),
-        ],
-    );
+    let gates = run(&home, &["loop", "gates", id.as_str(), "--check"]);
     assert_eq!(
         gates.status.code(),
         Some(3),
@@ -349,19 +295,17 @@ fn loop_gate_exit_3() {
 
 #[test]
 fn loop_status_direct_run_without_registry_pin() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let home = IsolatedNokoEnv::new();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
-    let store = root.join("sessions");
+    home.register_workflow_path(&fixture);
+
     let started = run(
-        &root,
+        &home,
         &[
             "run",
-            fixture.to_str().unwrap(),
+            "simple",
             "--mock-scenario",
             fixture.join("scenario.json").to_str().unwrap(),
-            "--session-store",
-            store.to_str().unwrap(),
             "--output",
             "json",
         ],
@@ -373,17 +317,14 @@ fn loop_status_direct_run_without_registry_pin() {
     );
     let result: serde_json::Value = serde_json::from_slice(&started.stdout).unwrap();
     let id = result["sessionId"].as_str().unwrap();
+    let deleted = run(&home, &["workflow", "delete", "simple"]);
+    assert!(
+        deleted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deleted.stderr)
+    );
     for action in ["status", "evidence"] {
-        let output = run(
-            &root,
-            &[
-                "loop",
-                action,
-                id,
-                "--session-store",
-                store.to_str().unwrap(),
-            ],
-        );
+        let output = run(&home, &["loop", action, id]);
         assert!(
             output.status.success(),
             "{action}: {}",
@@ -396,36 +337,31 @@ fn loop_status_direct_run_without_registry_pin() {
             assert!(value.is_object());
         }
     }
-    let gates = run(
-        &root,
-        &[
-            "loop",
-            "gates",
-            id,
-            "--check",
-            "--session-store",
-            store.to_str().unwrap(),
-        ],
-    );
+    let gates = run(&home, &["loop", "gates", id, "--check"]);
     assert_eq!(
         gates.status.code(),
         Some(1),
         "{}",
         String::from_utf8_lossy(&gates.stderr)
     );
-    let pending: serde_json::Value = serde_json::from_slice(&gates.stdout).unwrap();
-    assert_eq!(pending["status"], "pending");
+    let decision: serde_json::Value = serde_json::from_slice(&gates.stdout).unwrap();
+    assert_eq!(decision["status"], "pending");
+    assert!(
+        decision["reason"]
+            .as_str()
+            .unwrap()
+            .contains("gate policy pending")
+    );
 }
 
 #[test]
 fn loop_gates_with_missing_decision_are_pending() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    let id = registered_gate_fixture_with_decision(&root, true, "approved");
+    let home = IsolatedNokoEnv::new();
+    let id = registered_gate_fixture_with_decision(&home, true, "approved");
     // The runner may publish a receipt during execution; remove it to model an
     // authored gate whose decision has not yet been published.
     let store = noko_store_sqlite::SqliteStore::from_database(
-        noko_store_sqlite::schema::open(&root.join("sessions")).unwrap(),
+        noko_store_sqlite::schema::open_db_file(home.database_path()).unwrap(),
     );
     store
         .transaction(|tx| {
@@ -450,40 +386,27 @@ fn loop_gates_with_missing_decision_are_pending() {
         );
     }
     drop(store);
-    let output = run(
-        &root,
-        &[
-            "loop",
-            "gates",
-            &id,
-            "--check",
-            "--session-store",
-            root.join("sessions").to_str().unwrap(),
-        ],
-    );
+    let output = run(&home, &["loop", "gates", &id, "--check"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("gate decisions pending"));
 }
 
 #[test]
 fn workflow_run_accepts_catalog_overrides() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    registered_gate_fixture(&root, false);
+    let home = IsolatedNokoEnv::new();
+    let root = home.root().to_path_buf();
+    registered_gate_fixture(&home, false);
     for prefix in [["workflow", "run"], ["loop", "start"]] {
         let output = run(
-            &root,
+            &home,
             &[
                 prefix[0],
                 prefix[1],
                 "review-workflow",
-                "--from-registry",
                 "--max-loop-iterations",
                 "7",
                 "--mock-scenario",
                 root.join("scenario.json").to_str().unwrap(),
-                "--session-store",
-                root.join("sessions").to_str().unwrap(),
                 "--output",
                 "json",
             ],
@@ -497,7 +420,7 @@ fn workflow_run_accepts_catalog_overrides() {
         let id = result["sessionId"].as_str().unwrap();
         use noko_session::{SessionId, SessionStore};
         let store = noko_store_sqlite::SqliteStore::from_database(
-            noko_store_sqlite::schema::open(&root.join("sessions")).unwrap(),
+            noko_store_sqlite::schema::open_db_file(home.database_path()).unwrap(),
         );
         let snapshot = store.load(&SessionId::new(id).unwrap()).unwrap();
         assert_eq!(
@@ -506,20 +429,17 @@ fn workflow_run_accepts_catalog_overrides() {
         );
         drop(store);
         let output = run(
-            &root,
+            &home,
             &[
                 prefix[0],
                 prefix[1],
                 "review-workflow",
-                "--from-registry",
                 "--instance-scope",
                 "project",
                 "--save-instance",
                 "example",
                 "--mock-scenario",
                 root.join("scenario.json").to_str().unwrap(),
-                "--session-store",
-                root.join("sessions").to_str().unwrap(),
             ],
         );
         assert!(
@@ -537,7 +457,7 @@ fn workflow_run_accepts_catalog_overrides() {
             if let Some(value) = value {
                 args.push(value);
             }
-            let output = run(&root, &args);
+            let output = run(&home, &args);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(2), "{flag}: {stderr}");
             assert!(
@@ -551,23 +471,20 @@ fn workflow_run_accepts_catalog_overrides() {
 #[test]
 fn workflow_run_applies_runner_overrides() {
     use noko_session::{SessionId, SessionStore};
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    registered_gate_fixture(&root, false);
+    let home = IsolatedNokoEnv::new();
+    let root = home.root().to_path_buf();
+    registered_gate_fixture(&home, false);
     let scenario = root.join("scenario.json");
-    let store_path = root.join("sessions");
+    let store_path = home.database_path();
     for prefix in [["workflow", "run"], ["loop", "start"]] {
         let output = run(
-            &root,
+            &home,
             &[
                 prefix[0],
                 prefix[1],
                 "review-workflow",
-                "--from-registry",
                 "--mock-scenario",
                 scenario.to_str().unwrap(),
-                "--session-store",
-                store_path.to_str().unwrap(),
                 "--output",
                 "json",
                 "--node-patch",
@@ -585,7 +502,7 @@ fn workflow_run_applies_runner_overrides() {
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let id = SessionId::new(result["sessionId"].as_str().unwrap()).unwrap();
         let store = noko_store_sqlite::SqliteStore::from_database(
-            noko_store_sqlite::schema::open(&store_path).unwrap(),
+            noko_store_sqlite::schema::open_db_file(store_path).unwrap(),
         );
         let snapshot = store.load(&id).unwrap();
         let witness = &snapshot.metadata["_nokoRecoveryWitness"];
@@ -601,15 +518,15 @@ fn workflow_run_applies_runner_overrides() {
 
 #[test]
 fn run_and_status_expose_riela_session_id_alias() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let home = IsolatedNokoEnv::new();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
+    home.register_workflow_path(&fixture);
     let scenario = fixture.join("scenario.json");
     let output = run(
-        &root,
+        &home,
         &[
             "run",
-            fixture.to_str().unwrap(),
+            "simple",
             "--mock-scenario",
             scenario.to_str().unwrap(),
             "--output",
@@ -624,7 +541,7 @@ fn run_and_status_expose_riela_session_id_alias() {
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let id = result["sessionId"].as_str().unwrap();
     assert_eq!(result["session"]["sessionId"], id);
-    let output = run(&root, &["session", "status", id, "--output", "json"]);
+    let output = run(&home, &["session", "status", id, "--output", "json"]);
     assert!(
         output.status.success(),
         "{}",
@@ -637,16 +554,17 @@ fn run_and_status_expose_riela_session_id_alias() {
 
 #[test]
 fn run_accepts_riela_node_keyed_scenario() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let home = IsolatedNokoEnv::new();
+    let root = home.root().to_path_buf();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
+    home.register_workflow_path(&fixture);
     let scenario = root.join("riela-scenario.json");
     std::fs::write(&scenario, r#"{"one":{"provider":"scenario-mock","model":"synthetic","when":{"always":true},"payload":{"value":1}},"two":{"provider":"scenario-mock","model":"synthetic","when":{"always":true},"payload":{"value":42}}}"#).unwrap();
     let output = run(
-        &root,
+        &home,
         &[
             "run",
-            fixture.to_str().unwrap(),
+            "simple",
             "--mock-scenario",
             scenario.to_str().unwrap(),
             "--output",

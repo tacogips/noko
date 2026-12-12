@@ -47,7 +47,7 @@ private def sweepHandler (j : Json) : Except String Json := do
   Codec.object ["directRefs", "payloads", "fragEdges"] j
   let (ps, es) := sweepStep (← ids (← j.getObjVal? "directRefs")) (← ids (← j.getObjVal? "payloads")) (← edges (← j.getObjVal? "fragEdges"))
   return toJson [toJson (ps.map Codec.encodeU64), toJson (es.map fun (a, b) => toJson [Codec.encodeU64 a, Codec.encodeU64 b])]
--- The generation comparison limits the range in decideDiscard to fewer than 14 steps.
+-- The generation comparison limits the range in decideDiscard to at most 15 steps.
 private def discardHandler (j : Json) : Except String Json := do
   Codec.object ["writable", "stamped", "sources", "hasDefinitionHeads", "hasQualifyingLegacyTable"] j
   return toJson (decideDiscard (← j.getObjValAs? Bool "writable") (← Codec.u64 (← j.getObjVal? "stamped"))
@@ -71,7 +71,7 @@ private def pathHandler (j : Json) : Except String Json := do
   Codec.object ["stamped", "target", "sources"] j
   return toJson (Oracle.Groups.Core.hasCompletePathSafe (← Codec.u64 (← j.getObjVal? "stamped"))
     (← Codec.u64 (← j.getObjVal? "target")) (← ids (← j.getObjVal? "sources")))
-private def pathArgs (stamped : String) := obj [("stamped", toJson stamped), ("target", toJson "14"),
+private def pathArgs (stamped : String) := obj [("stamped", toJson stamped), ("target", toJson "15"),
   ("sources", toJson (NokoSpec.Core.SessionStore.registeredSources.map Codec.encodeU64))]
 private def gitHandler (j : Json) : Except String Json := do
   Codec.object ["rootRun", "liveClaim", "requestedClaim", "persisted", "requested"] j
@@ -116,9 +116,10 @@ private def terminalArgs (attempt : Bool) := obj [("hasAttempt", toJson attempt)
 -- Completed is terminal but running is not. A fresh store requires all three files absent.
 -- An admitted attributed commit settles; an unadmitted attempt always remains pending.
 def entries : List OracleEntry := [
-  -- Sources 9 through 13 exist; source 4 is missing from the path starting at 2.
+  -- Sources 9 through 14 exist; source 4 is missing from the path starting at 2.
   ⟨"Core.SessionStore", "hasCompletePath", ``NokoSpec.Core.SessionStore.hasCompletePath, pathHandler,
-    [(pathArgs "9", toJson true), (pathArgs "2", toJson false)]⟩,
+    [(pathArgs "9", toJson true), (pathArgs "14", toJson true), (pathArgs "15", toJson true),
+     (pathArgs "2", toJson false)]⟩,
   -- Zero sweeps preserve both payloads; one sweep keeps only the direct reference.
   ⟨"Core.SessionStore", "releaseFuel", ``NokoSpec.Core.SessionStore.releaseFuel, fuelHandler,
     [(fuelArgs "0", toJson [toJson "1", toJson "2"]), (fuelArgs "1", one)]⟩,

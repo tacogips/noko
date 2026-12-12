@@ -1,40 +1,33 @@
 //! `package run` resolves cross-workflow callees and parent `nodeRef`s through
 //! the user's installed packages. Every node is a built-in add-on.
-#[path = "support/isolated_home.rs"]
-mod isolated_home;
+#![forbid(unsafe_code)]
 
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 struct Host {
-    _temp: tempfile::TempDir,
-    home: PathBuf,
+    env: IsolatedNokoEnv,
     cwd: PathBuf,
 }
 
 impl Host {
     fn new() -> Self {
-        let temp = isolated_home::socket_root();
-        let root = temp.path().canonicalize().unwrap();
-        let (home, cwd) = (root.join("home"), root.join("work"));
-        std::fs::create_dir(&home).unwrap();
+        let env = IsolatedNokoEnv::new();
+        let cwd = env.root().join("work");
         std::fs::create_dir(&cwd).unwrap();
-        isolated_home::assert_isolated(&home);
-        Self {
-            _temp: temp,
-            home,
-            cwd,
-        }
+        Self { env, cwd }
     }
 
     fn noko(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        self.env
+            .command()
             .current_dir(&self.cwd)
-            .env("HOME", &self.home)
-            .env("NOKO_STATE_DIR", self.home.join("state"))
             .args(args)
             .output()
             .unwrap()
@@ -46,6 +39,11 @@ impl Host {
     }
 
     fn install_with(&self, id: &str, workflow: &Value, files: &[(&str, Value)]) {
+        let output = self.try_install_with(id, workflow, files);
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn try_install_with(&self, id: &str, workflow: &Value, files: &[(&str, Value)]) -> Output {
         let name = format!("{id}-package");
         let package = self.cwd.join(&name);
         write(
@@ -70,14 +68,13 @@ impl Host {
             .digest()
             .to_owned();
         write(&path, &manifest(&digest));
-        let output = self.noko(&[
+        self.noko(&[
             "package",
             "install",
             &format!("./{name}"),
             "--scope",
             "user",
-        ]);
-        assert!(output.status.success(), "{output:?}");
+        ])
     }
 
     fn run(&self, id: &str) -> Output {
@@ -87,13 +84,11 @@ impl Host {
             &format!("{id}-package"),
             "--scope",
             "user",
-            "--session-store",
-            "sessions",
         ])
     }
 
     fn sessions_of_callees(&self) -> i64 {
-        noko_store_sqlite::schema::open(&self.cwd.join("sessions"))
+        noko_store_sqlite::schema::open_db_file(self.env.database_path())
             .unwrap()
             .connection()
             .query_row(
@@ -199,8 +194,6 @@ fn package_run_of_an_agent_caller_reads_its_installed_callee() {
         "user",
         "--mock-scenario",
         "scenario.json",
-        "--session-store",
-        "sessions",
     ]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(host.sessions_of_callees(), 1);
@@ -209,37 +202,13 @@ fn package_run_of_an_agent_caller_reads_its_installed_callee() {
 #[test]
 fn package_run_resolves_a_node_ref_inside_a_parent() {
     let host = Host::new();
-    host.install(
-        "pkg-base",
-        &json!({
-            "workflowId": "pkg-base",
-            "entryStepId": "work",
-            "nodes": [{"id": "work", "nodeRef": {"workflowId": "pkg-lender", "nodeId": "work"}}],
-            "steps": [{"id": "work", "nodeId": "work"}]
-        }),
-    );
-    host.install(
-        "pkg-derived",
-        &json!({"workflowId": "pkg-derived", "extends": {"workflowId": "pkg-base"}}),
-    );
-    write(
-        &host.cwd.join("scenario.json"),
-        &json!({"mode": "strict", "nodes": {"work": [{"output": {"value": 1}}]}}),
-    );
-    let run = || {
-        host.noko(&[
-            "package",
-            "run",
-            "pkg-derived-package",
-            "--scope",
-            "user",
-            "--mock-scenario",
-            "scenario.json",
-            "--session-store",
-            "sessions",
-        ])
-    };
-    let missing = run();
+    let base = json!({
+        "workflowId": "pkg-base",
+        "entryStepId": "work",
+        "nodes": [{"id": "work", "nodeRef": {"workflowId": "pkg-lender", "nodeId": "work"}}],
+        "steps": [{"id": "work", "nodeId": "work"}]
+    });
+    let missing = host.try_install_with("pkg-base", &base, &[]);
     assert!(!missing.status.success(), "{missing:?}");
 
     // The lender's node keeps its payload file inside the lender's package.
@@ -257,6 +226,23 @@ fn package_run_resolves_a_node_ref_inside_a_parent() {
                 "promptTemplate": "synthetic"}),
         )],
     );
-    let output = run();
+    host.install("pkg-base", &base);
+    host.install(
+        "pkg-derived",
+        &json!({"workflowId": "pkg-derived", "extends": {"workflowId": "pkg-base"}}),
+    );
+    write(
+        &host.cwd.join("scenario.json"),
+        &json!({"mode": "strict", "nodes": {"work": [{"output": {"value": 1}}]}}),
+    );
+    let output = host.noko(&[
+        "package",
+        "run",
+        "pkg-derived-package",
+        "--scope",
+        "user",
+        "--mock-scenario",
+        "scenario.json",
+    ]);
     assert!(output.status.success(), "{output:?}");
 }

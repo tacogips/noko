@@ -67,6 +67,7 @@ pub(crate) fn prepare_external_callees_for_principal(
         store: LocalSessionStore {
             store: store.store.clone(),
             locks: store.locks.clone(),
+            database_path: store.database_path.clone(),
         },
         artifact_root: artifact_root.to_owned(),
         scenario: scenario_path,

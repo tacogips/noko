@@ -129,8 +129,13 @@ impl TurnRunner for CompositionTurnRunner {
             } else {
                 None
             };
-            let store = LocalSessionStore::open(Some(&temp.path().join("sessions")), &self.context)
-                .map_err(|e| TurnError(e.to_string()))?;
+            let store = LocalSessionStore::open_db_file(
+                &temp.path().join("sessions/runtime-message-log.sqlite"),
+            )
+            .map_err(|e| TurnError(e.to_string()))?;
+            let workflow_id =
+                crate::composition::execution::resolve::seed_bundle_into_db(&store, &workflow)
+                    .map_err(TurnError)?;
             let build = build::build_with_identity(
                 &self.context,
                 LocalExecutionConfig {
@@ -139,7 +144,7 @@ impl TurnRunner for CompositionTurnRunner {
                     store,
                     artifact_root: temp.path().join("artifacts"),
                     scenario,
-                    workflow_ref: WorkflowRef::DefinitionDir(workflow),
+                    workflow_ref: WorkflowRef::Registered(workflow_id),
                     scope: noko_registry::catalog::WorkflowScope::Auto,
                 },
             );

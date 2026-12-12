@@ -286,14 +286,14 @@ impl Invocation for PluginCommand {
                     }
                     Err(error) => return Err(error.to_string()),
                 };
-                Ok(Composition {
-                    parity_overrides: ctx.parity_overrides.clone(),
-                    env: ctx.env.clone(),
+                Ok(Composition::from_parts(
+                    ctx.parity_overrides.clone(),
+                    ctx.env.clone(),
                     home,
-                    cwd: ctx.cwd.canonicalize().map_err(|e| e.to_string())?,
+                    ctx.cwd.canonicalize().map_err(|e| e.to_string())?,
                     app_root,
-                    executable: ctx.executable.clone(),
-                })
+                    ctx.executable.clone(),
+                ))
             };
             let ctx = match canonical() {
                 Ok(ctx) => ctx,
@@ -750,7 +750,7 @@ pub(crate) fn store_exists(root: &Path) -> bool {
 }
 
 fn admission(ctx: &Composition) -> Result<PluginAdmission, String> {
-    crate::composition::execution::host::plugin_admission(&ctx.home).map_err(|e| e.message)
+    crate::composition::execution::host::plugin_admission_for(ctx).map_err(|e| e.message)
 }
 
 /// Install a signed release from the selected trusted catalog.

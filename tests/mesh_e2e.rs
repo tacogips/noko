@@ -250,14 +250,14 @@ async fn run_delegated_drone(cancel: bool, offline: bool, question: bool) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let ctx = noko::composition::Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.clone(),
-        cwd: root.clone(),
+    let ctx = noko::composition::Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        root.clone(),
+        root.clone(),
         app_root,
-        executable: root.join("noko"),
-    };
+        root.join("noko"),
+    );
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(if cancel {
         "tests/fixtures/orchestration/mesh-stall"
     } else if offline {

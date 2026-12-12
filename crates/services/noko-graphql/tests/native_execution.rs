@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 
 use std::{
@@ -37,8 +38,9 @@ use noko_runner::{
     },
 };
 use noko_sandbox::{
-    AdmissionPool, ContainerInventory, ContainerLimits, ContainerRuntime, EnvMap, HostPaths,
-    NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy,
+    AdmissionPool, ContainerInventory, ContainerLimits, ContainerRuntime,
+    DefaultContainerOverrides, HostPaths, NetworkPolicy, SandboxBackend, SandboxIpcProfile,
+    SandboxPolicy,
 };
 use noko_session::{
     AdapterError, AdapterFuture, Attachment, AttachmentProjector, ExecutionId, NodeOutcome,
@@ -158,7 +160,7 @@ impl NativeHost for FixtureHost {
             .unwrap();
         let seen = self.seen.clone();
         Ok(NativeInputs {
-            environment: EnvMap::new(),
+            default_container: DefaultContainerOverrides::default(),
             inventory,
             config: NativeHostConfig {
                 command: Arc::new(move || {

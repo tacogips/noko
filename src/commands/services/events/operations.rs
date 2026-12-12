@@ -19,9 +19,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-fn root(cmd: &Command, ctx: &Composition) -> PathBuf {
-    cmd.option("event-root")
-        .map_or_else(|| ctx.cwd.join(".noko/events"), |v| ctx.cwd.join(v))
+fn root(ctx: &Composition) -> Result<PathBuf, String> {
+    ctx.runtime_config()
+        .map(|cfg| cfg.paths.event_root.clone())
+        .map_err(|e| e.to_string())
 }
 fn config(path: &Path) -> Result<ValidatedConfig, Vec<String>> {
     let bytes = std::fs::read(path.join("events.json"))
@@ -37,24 +38,26 @@ fn dispatcher(
     cfg: &ValidatedConfig,
     allow_reply: bool,
 ) -> Result<LocalEventDispatcher, String> {
-    let persona_grants =
-        crate::composition::events_dispatch::persona_grants::load(&ctx.home, &Default::default())
-            .map_err(str::to_owned)?;
+    let persona_grants = crate::composition::events_dispatch::persona_grants::load_at(
+        &ctx.config_location().path,
+        &Default::default(),
+    )
+    .map_err(str::to_owned)?;
+    let artifact_root = ctx
+        .runtime_config()
+        .map_err(|e| e.to_string())?
+        .paths
+        .artifact_root
+        .clone();
     let path = |key| cmd.option(key).map(|p| ctx.cwd.join(p));
     Ok(LocalEventDispatcher {
         persona_grants,
         ctx: Arc::new(Composition {
             parity_overrides: Default::default(),
-            env: ctx.env.clone(),
-            home: ctx.home.clone(),
-            cwd: ctx.cwd.clone(),
-            app_root: ctx.app_root.clone(),
-            executable: ctx.executable.clone(),
+            ..ctx.clone()
         }),
         sources: cfg.0.sources.clone(),
-        definition_dir: path("workflow-definition-dir"),
-        session_store: path("session-store"),
-        artifact_root: path("artifact-root"),
+        artifact_root: Some(artifact_root),
         scenario: path("mock-scenario"),
         scope: match cmd.option("scope") {
             Some("project") => WorkflowScope::Project,
@@ -95,31 +98,27 @@ pub(super) async fn run(
     ctx: &Composition,
     cancel: CancellationToken,
 ) -> Result<(Value, bool), String> {
-    let root = root(cmd, ctx);
+    let root = root(ctx)?;
     if cmd.op == "validate" {
         return Ok(match config(&root) {
             Ok(cfg) => {
                 let scope = match cmd.option("scope") {
-                    Some("project") => WorkflowScope::Project,
-                    Some("user") => WorkflowScope::User,
-                    _ => WorkflowScope::Auto,
+                    Some("project") => Some(noko_store_sqlite::workflows::PackageScope::Project),
+                    Some("user") => Some(noko_store_sqlite::workflows::PackageScope::User),
+                    _ => None,
                 };
-                let dir = cmd.option("workflow-definition-dir").map(Path::new);
+                let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
                 let errors: Vec<String> = cfg
                     .0
                     .rules
                     .iter()
                     .filter_map(|rule| {
-                        let reference = crate::composition::execution::resolve::classify(
+                        crate::composition::execution::resolve::resolve_db_workflow(
+                            ctx,
+                            &store,
                             &rule.workflow,
-                            dir,
-                            &ctx.cwd,
-                        );
-                        crate::composition::execution::resolve::resolve(
-                            reference,
-                            &ctx.cwd,
-                            &ctx.app_root,
                             scope,
+                            false,
                         )
                         .err()
                         .map(|error| format!("rule {}: {error}", rule.id))
@@ -148,8 +147,7 @@ pub(super) async fn run(
         return Ok((value(&rows)?, true));
     }
     if cmd.op == "replies" {
-        let path = cmd.option("session-store").map(Path::new);
-        let store = LocalSessionStore::open(path, ctx).map_err(|e| e.to_string())?;
+        let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
         let rows = store
             .store
             .list_inbound_receipts(limit(cmd) as u32)
@@ -431,62 +429,16 @@ async fn serve(
     } else {
         None
     };
+    let _ = temporary_store;
     let options = crate::composition::serve::ServeOptions {
         port: 0,
-        session_store: temporary_store
-            .as_ref()
-            .map(|dir| dir.path().canonicalize())
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .or_else(|| cmd.option("session-store").map(PathBuf::from)),
         working_dir: Some(ctx.cwd.clone()),
         events: Some((cfg, dispatcher)),
         event_serve_plugins: Some(serve_plugins),
-        event_runtime_environment: runtime_environment(cmd, ctx)?,
+        event_runtime_environment: Default::default(),
         event_runtime_stdin: stdin,
         ..Default::default()
     };
     crate::composition::serve::run(ctx, options, cancel).await?;
     Ok((json!({"stopped":true}), true))
-}
-
-fn runtime_environment(
-    cmd: &Command,
-    ctx: &Composition,
-) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let Some(path) = cmd.option("runtime-environment-file") else {
-        return Ok(Default::default());
-    };
-    let bytes =
-        std::fs::read(ctx.cwd.join(path)).map_err(|_| "cannot read runtime environment file")?;
-    if bytes.len() > 1024 * 1024 {
-        return Err("runtime environment file exceeds limit".into());
-    }
-    let text = std::str::from_utf8(&bytes).map_err(|_| "invalid runtime environment file")?;
-    let values: std::collections::BTreeMap<String, String> = if text.trim_start().starts_with('{') {
-        serde_json::from_str(text).map_err(|_| "invalid runtime environment file")?
-    } else {
-        let mut values = std::collections::BTreeMap::new();
-        for line in text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        {
-            let (name, value) = line
-                .split_once('=')
-                .ok_or("invalid runtime environment file")?;
-            if values.insert(name.to_owned(), value.to_owned()).is_some() {
-                return Err("duplicate runtime environment name".into());
-            }
-        }
-        values
-    };
-    if values.len() > 4096
-        || values.iter().any(|(name, value)| {
-            name.is_empty() || name.contains(['=', '\0']) || value.contains('\0')
-        })
-    {
-        return Err("invalid runtime environment file".into());
-    }
-    Ok(values)
 }

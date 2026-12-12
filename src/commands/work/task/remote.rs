@@ -235,28 +235,62 @@ async fn do_takeover(
     } else {
         ctx.cwd.clone()
     };
-    let scope = match workflow.scope.as_deref() {
-        None | Some("auto") => noko_registry::catalog::WorkflowScope::Auto,
-        Some("project") => noko_registry::catalog::WorkflowScope::Project,
-        Some("user") => noko_registry::catalog::WorkflowScope::User,
+    let (scope, db_scope) = match workflow.scope.as_deref() {
+        None | Some("auto") => (noko_registry::catalog::WorkflowScope::Auto, None),
+        Some("project") => (
+            noko_registry::catalog::WorkflowScope::Project,
+            Some(noko_store_sqlite::workflows::PackageScope::Project),
+        ),
+        Some("user") => (
+            noko_registry::catalog::WorkflowScope::User,
+            Some(noko_store_sqlite::workflows::PackageScope::User),
+        ),
         _ => return Err(failure("invalid workflow scope")),
     };
-    let store = LocalSessionStore::open(Some(root), ctx).map_err(failure)?;
+    let runtime_cfg = ctx.runtime_config().map_err(usage)?;
+    let store = LocalSessionStore::open(ctx).map_err(failure)?;
+    let working_ctx = Composition {
+        cwd: working_dir.clone(),
+        ..ctx.clone()
+    };
+    let snapshot =
+        resolve::resolve_db_workflow(&working_ctx, &store, &workflow.name, db_scope, false)
+            .map_err(failure)?;
+    let expected_digest = noko_store_sqlite::workflows::admission::compute_workflow_digest(
+        &snapshot.record.definition_json,
+        &snapshot.record.payloads_json,
+        &snapshot.assets,
+    );
+    if expected_digest != snapshot.record.digest {
+        return Err(failure("stored workflow digest mismatch"));
+    }
+    let authored = noko_workflow::validate::validate_authored_bytes(
+        snapshot.record.definition_json.as_bytes(),
+    )
+    .map_err(|issues| {
+        failure(
+            issues
+                .iter()
+                .map(|i| format!("{}: {}", i.code, i.message))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    })?;
+    noko_workflow::model::WorkflowDefinition::materialize(authored).map_err(failure)?;
     let config = LocalExecutionConfig {
         sandbox_policy: None,
         working_dir: working_dir.clone(),
         store,
-        artifact_root: ctx.app_root.join("artifacts"),
+        artifact_root: runtime_cfg.paths.artifact_root.clone(),
         scenario: None,
-        workflow_ref: resolve::classify(
-            &workflow.name,
-            workflow.workflow_definition_dir.as_deref().map(Path::new),
-            &working_dir,
-        ),
+        workflow_ref: resolve::WorkflowRef::Registered(snapshot.record.id),
         scope,
     };
     let (execution, name, _) = build_for_work(ctx, config).await.map_err(failure)?;
-    // Callees are admitted before the takeover, as `noko run` admits them.
+    // Validate the workflow definition and admit callees before reserving a takeover attempt.
+    execution
+        .validate_workflow(&name)
+        .map_err(|e| failure(e.message))?;
     let prepared = execution
         .prepare_work_callees(&name)
         .await

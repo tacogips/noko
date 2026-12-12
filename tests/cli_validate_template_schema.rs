@@ -1,6 +1,10 @@
 //! Plain `workflow validate` applies the plugin-template schema dependency.
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
 fn validate(root: &Path, schema: Option<Value>) -> (bool, Value) {
     let mut agent = json!({"id":"producer", "kind":"agent"});
@@ -19,10 +23,17 @@ fn validate(root: &Path, schema: Option<Value>) -> (bool, Value) {
         serde_json::to_vec(&workflow).unwrap(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .args(["workflow", "validate", "workflow.json", "--output", "json"])
-        .env("HOME", root)
-        .env("NOKO_STATE_DIR", root.join("state"))
+    let env = config_db::IsolatedNokoEnv::new();
+    let output = env
+        .command()
+        .args([
+            "workflow",
+            "validate",
+            "--file",
+            "workflow.json",
+            "--output",
+            "json",
+        ])
         .current_dir(root)
         .output()
         .unwrap();

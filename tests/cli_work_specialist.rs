@@ -1,13 +1,35 @@
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
+
+use config_db::IsolatedNokoEnv;
 use std::{
     collections::BTreeSet,
     path::Path,
     process::{Command, Output},
 };
 
+fn command(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_noko"));
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|name| name.starts_with("NOKO_") || name == "RIELA_GIT_EXECUTABLE")
+        {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("xdg"))
+        .current_dir(home);
+    command
+}
+
 fn run(home: &Path, args: &[&str]) -> Output {
     let home = home.canonicalize().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", &home)
+    command(&home)
         .env("NOKO_STATE_DIR", home.join("state-dir"))
         .env("NOKO_SPECIALIST_TEST_RUNNER", "1")
         .current_dir(&home)
@@ -26,20 +48,42 @@ fn json(home: &Path, args: &[&str]) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn fixture() -> tempfile::TempDir {
-    let home = tempfile::tempdir().unwrap();
+struct TestHome(IsolatedNokoEnv);
+
+impl TestHome {
+    fn path(&self) -> &Path {
+        self.0.root()
+    }
+}
+
+fn fixture() -> TestHome {
+    let home = TestHome(IsolatedNokoEnv::new());
     std::fs::write(home.path().join("config.json"), "{} ").unwrap();
     home
 }
 
 fn register_workflow(home: &Path) {
-    let workflow = home.join(".noko/workflows/flow");
+    let workflow = home.join("workflow-fixture");
     std::fs::create_dir_all(&workflow).unwrap();
     std::fs::write(
         workflow.join("workflow.json"),
-        r#"{"id":"example","description":"hello world","nodes":[]}"#,
+        r#"{"id":"example","description":"hello world","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
+    let output = run(
+        home,
+        &[
+            "workflow",
+            "register",
+            "--overwrite",
+            workflow.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn submit(home: &Path) -> serde_json::Value {
@@ -68,7 +112,7 @@ fn submit(home: &Path) -> serde_json::Value {
 
 #[test]
 fn specialist_paths_match_catalog() {
-    let home = tempfile::tempdir().unwrap();
+    let home = fixture();
     let entries: Vec<_> = noko::cli::inventory::cli_inventory()
         .into_iter()
         .filter(|(path, _)| path.starts_with("noko specialist "))
@@ -140,6 +184,11 @@ fn specialist_catalog_refresh() {
             .iter()
             .any(|card| card["card"]["workflowId"] == "example")
     );
+    let listed = json(
+        home.path(),
+        &["specialist", "catalog", "--working-dir", "."],
+    );
+    assert_eq!(listed["cards"], refreshed["cards"]);
     assert!(home.path().join(".noko/specialist-catalog.json").is_file());
 }
 
@@ -297,8 +346,7 @@ fn specialist_execute() {
     let home_path = home.path().canonicalize().unwrap();
     let work = home_path.join("work");
     std::fs::create_dir(&work).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", &home_path)
+    let output = command(&home_path)
         .env("NOKO_SPECIALIST_TEST_RUNNER", "1")
         .current_dir(&home_path)
         .args([
@@ -453,8 +501,7 @@ fn specialist_execute_without_test_runner() {
             Ok(())
         })
         .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", home.path())
+    let output = command(home.path())
         .env_remove("NOKO_SPECIALIST_TEST_RUNNER")
         .current_dir(home.path())
         .args([
@@ -848,8 +895,7 @@ fn specialist_serve_without_test_runner() {
     let home = fixture();
     let home_path = home.path().canonicalize().unwrap();
     scenario(&home_path);
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", &home_path)
+    let output = command(&home_path)
         .env_remove("NOKO_SPECIALIST_TEST_RUNNER")
         .current_dir(&home_path)
         .args([

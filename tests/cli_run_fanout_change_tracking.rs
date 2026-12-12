@@ -1,5 +1,10 @@
 #![cfg(unix)]
 //! `workflow run` with fanout `changeTracking`, and the read-only fanout rejection.
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 use serde_json::{Value, json};
 use std::{
     os::unix::fs::PermissionsExt,
@@ -8,22 +13,18 @@ use std::{
 };
 
 struct Sandbox {
-    _temp: tempfile::TempDir,
+    env: IsolatedNokoEnv,
     root: PathBuf,
 }
 
 impl Sandbox {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        for name in ["home", "state", "work", "defs/fanned"] {
+        let env = IsolatedNokoEnv::new();
+        let root = env.root().to_path_buf();
+        for name in ["work", "defs/fanned"] {
             std::fs::create_dir_all(root.join(name)).unwrap();
         }
-        for name in ["home", "state"] {
-            std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o700))
-                .unwrap();
-        }
-        Self { _temp: temp, root }
+        Self { env, root }
     }
 
     fn path(&self, name: &str) -> String {
@@ -35,27 +36,16 @@ impl Sandbox {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_noko"));
+        let mut command = self.env.command();
         command
             .args(args)
             .current_dir(self.root.join("work"))
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", self.root.join("home"))
-            .env("NOKO_STATE_DIR", self.root.join("state"));
+            .env("PATH", "/usr/bin:/bin");
         command
     }
 
     fn export(&self, session: &str) -> Value {
-        let export = self.noko(&[
-            "session",
-            "export",
-            session,
-            "--session-store",
-            &self.path("sessions"),
-            "--output",
-            "json",
-        ]);
+        let export = self.noko(&["session", "export", session, "--output", "json"]);
         assert!(export.status.success(), "{}", text(&export));
         serde_json::from_slice(&export.stdout).unwrap()
     }
@@ -63,14 +53,7 @@ impl Sandbox {
     /// The failed session, found through `session list` because a failed run
     /// prints no session identifier.
     fn failed_session(&self) -> Value {
-        let list = self.noko(&[
-            "session",
-            "list",
-            "--session-store",
-            &self.path("sessions"),
-            "--output",
-            "json",
-        ]);
+        let list = self.noko(&["session", "list", "--output", "json"]);
         assert!(list.status.success(), "{}", text(&list));
         let list: Value = serde_json::from_slice(&list.stdout).unwrap();
         let root = list
@@ -102,6 +85,7 @@ impl Sandbox {
             }
             std::fs::write(bundle.join(format!("{id}.json")), node.to_string()).unwrap();
         }
+        self.env.register_workflow_path(&bundle);
         // The reply is a JSON string inside a JSON line inside a shell literal.
         let items = json!({ "items": items }).to_string();
         let items = Value::String(items).to_string();
@@ -144,21 +128,9 @@ IFS= read -r shutdown || :
     }
 
     fn run_args(&self, extra: &[&str]) -> Vec<String> {
-        let mut args: Vec<String> = [
-            "workflow",
-            "run",
-            "fanned",
-            "--workflow-definition-dir",
-            &self.path("defs"),
-            "--session-store",
-            &self.path("sessions"),
-            "--artifact-root",
-            &self.path("artifacts"),
-            "--output",
-            "json",
-        ]
-        .map(str::to_owned)
-        .into();
+        let mut args: Vec<String> = ["workflow", "run", "fanned", "--output", "json"]
+            .map(str::to_owned)
+            .into();
         args.extend(extra.iter().map(|arg| (*arg).to_owned()));
         args
     }
@@ -177,6 +149,7 @@ IFS= read -r shutdown || :
             "join": [{"output":{"result":"join"}}]
         }});
         std::fs::write(bundle.join("mock-scenario.json"), scenario.to_string()).unwrap();
+        self.env.register_workflow_path(&bundle);
         let scenario = self.path("defs/fanned/mock-scenario.json");
         let args = self.run_args(&["--mock-scenario", &scenario]);
         self.noko(&args.iter().map(String::as_str).collect::<Vec<_>>())

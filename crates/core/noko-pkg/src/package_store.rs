@@ -4,6 +4,54 @@ mod operations;
 mod recovery;
 mod staging;
 
+pub use crate::pkgtxn::DbSyncIntent;
+
+/// Kind of package-store mutation being prepared for database synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbSyncOperation {
+    Install { overwrite: bool },
+    Update,
+    Remove,
+}
+
+/// Verified staged package tree ready to be materialized into SQLite during `Preparing`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedSyncPackage {
+    pub name: String,
+    pub version: Option<String>,
+    /// Relative path to the verified staged package directory under `guard.root()` (`packages/`).
+    pub staged_relative_path: String,
+    /// Absolute canonical path to the verified staged package directory.
+    pub staged_root_path: PathBuf,
+    pub before_digest: Option<String>,
+    pub after_digest: String,
+}
+
+/// Verified proposed package-store mutation passed to [`PackageDbSyncHook::prepare_intent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbSyncPrepareContext {
+    pub transaction_id: String,
+    pub operation: DbSyncOperation,
+    pub canonical_store_root: PathBuf,
+    pub before_lock_digest: Option<String>,
+    pub after_lock_digest: String,
+    pub staged_packages: Vec<PreparedSyncPackage>,
+    pub removed_packages: Vec<String>,
+}
+
+/// Database synchronization operations invoked while the package store is exclusively guarded.
+pub trait PackageDbSyncHook {
+    fn prepare_intent(
+        &self,
+        guard: &StoreGuard,
+        context: &DbSyncPrepareContext,
+    ) -> Result<Option<DbSyncIntent>, String>;
+    fn verify_recovery_authority(&self, intent: &DbSyncIntent) -> Result<(), String>;
+    fn on_roll_forward(&self, intent: &DbSyncIntent) -> Result<(), String>;
+    fn on_roll_back(&self, intent: &DbSyncIntent) -> Result<(), String>;
+    fn on_clean_store_startup(&self, canonical_store_root: &Path) -> Result<(), String>;
+}
+
 pub use operations::{
     InstallSource, LockMigration, MigratedEntry, OperationOptions, OperationResult, PackageStore,
     ReplayRequests, SkippedEntry,

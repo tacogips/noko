@@ -17,7 +17,7 @@ struct Command {
 }
 
 pub(crate) fn help(_: TopLevel) -> &'static str {
-    "Usage: noko routine <create|list|inspect|enable|disable|complete|set-overlap-policy|delete> [options]\n\nOptions: --routine-store --name --task --schedule --every --workflow --completion-criteria --timezone --deactivate-workflow-on-completion --instruction --event-root --working-dir --status --limit --output json --note --overlap-policy --max-queued-runs --max-concurrent-runs --clear-overlap-policy"
+    "Usage: noko routine <create|list|inspect|enable|disable|complete|set-overlap-policy|delete> [options]\n\nOptions: --routine-store --name --task --schedule --every --workflow --completion-criteria --timezone --deactivate-workflow-on-completion --instruction --working-dir --status --limit --output json --note --overlap-policy --max-queued-runs --max-concurrent-runs --clear-overlap-policy"
 }
 
 pub(crate) fn parse(_: TopLevel, argv: &[String]) -> Parsed {
@@ -57,7 +57,7 @@ pub(crate) fn parse(_: TopLevel, argv: &[String]) -> Parsed {
             continue;
         }
         let allowed = match arg.as_str() {
-            "--routine-store" | "--event-root" | "--working-dir" => true,
+            "--routine-store" | "--working-dir" => true,
             "--name"
             | "--task"
             | "--schedule"
@@ -164,10 +164,13 @@ impl Invocation for Command {
                 .options
                 .get("--working-dir")
                 .map_or_else(|| ctx.cwd.clone(), |p| resolve(&ctx.cwd, p));
-            let event_root = self
-                .options
-                .get("--event-root")
-                .map_or_else(|| working.clone(), |p| resolve(&working, p));
+            let event_root = match ctx.runtime_config() {
+                Ok(cfg) => cfg.paths.event_root.clone(),
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitStatus::Usage;
+                }
+            };
             let store = self
                 .options
                 .get("--routine-store")
@@ -277,5 +280,21 @@ impl Command {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_removed_event_root_flag() {
+        assert!(
+            parse(
+                TopLevel::Routine,
+                &["list".into(), "--event-root".into(), "/tmp".into()]
+            )
+            .is_err()
+        );
     }
 }

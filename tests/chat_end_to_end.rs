@@ -1,4 +1,10 @@
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 use std::{
+    io::Write,
     path::PathBuf,
     process::{Command, Output, Stdio},
     sync::{Arc, Mutex},
@@ -6,26 +12,20 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
     matchers::{method, path, query_param},
 };
 
 struct Harness {
-    home: TempDir,
+    home: IsolatedNokoEnv,
     root: PathBuf,
 }
 
 impl Harness {
     fn new(platform: &str, uri: &str, cursor: &str) -> Self {
-        let home = tempfile::tempdir_in("target").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let root = home.path().canonicalize().unwrap();
+        let home = IsolatedNokoEnv::new();
+        let root = home.event_root().to_path_buf();
         let workflow = root.join("workflow");
         std::fs::create_dir(&workflow).unwrap();
         std::fs::write(
@@ -33,14 +33,10 @@ impl Harness {
             include_str!("fixtures/chat/workflow/workflow.json"),
         )
         .unwrap();
+        home.register_workflow_path(&workflow);
         std::fs::write(
             root.join("scenario.json"),
             include_str!("fixtures/chat/scenario.json"),
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("environment.json"),
-            r#"{"CHAT_TOKEN":"123:synthetic-token"}"#,
         )
         .unwrap();
         let fixture: Value =
@@ -60,7 +56,7 @@ impl Harness {
             .find(|v| v["source"] == platform)
             .unwrap()
             .clone();
-        rule["workflow"] = json!(workflow);
+        rule["workflow"] = json!("chat-test");
         std::fs::write(
             root.join("events.json"),
             json!({"sources":[source], "rules":[rule]}).to_string(),
@@ -70,28 +66,25 @@ impl Harness {
         Self { home, root }
     }
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_noko"));
-        command
-            .env_clear()
-            .env("HOME", self.home.path())
-            .current_dir(&self.root);
-        command
+        self.home.command()
     }
     fn serve(&self) -> Output {
         let mut command = self.command();
         command
-            .args(["events", "serve", "--event-root"])
-            .arg(&self.root)
-            .arg("--session-store")
-            .arg(self.root.join("sessions"))
-            .arg("--runtime-environment-file")
-            .arg(self.root.join("environment.json"))
+            .args(["events", "serve", "--runtime-environment-channel", "stdin"])
             .arg("--mock-scenario")
             .arg(self.root.join("scenario.json"))
             .args(["--limit", "1"])
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({"generation": 1, "values": {"CHAT_TOKEN": "123:synthetic-token"}})
+        )
+        .unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if child.try_wait().unwrap().is_some() {
@@ -274,8 +267,7 @@ async fn read_only_replay_sends_nothing() {
     let count = server.received_requests().await.unwrap().len();
     let output = h
         .command()
-        .args(["events", "replay", &receipt, "--event-root"])
-        .arg(&h.root)
+        .args(["events", "replay", &receipt])
         .args(["--read-only", "--output", "json"])
         .output()
         .unwrap();
@@ -295,7 +287,7 @@ async fn read_only_replay_sends_nothing() {
 async fn uncertain_reply_not_retried() {
     let (h, _, _) = exercise("telegram", true).await;
     let store = noko_store_sqlite::SqliteStore::from_database(
-        noko_store_sqlite::schema::open(&h.root.join("sessions")).unwrap(),
+        noko_store_sqlite::schema::open_db_file(h.home.database_path()).unwrap(),
     );
     let inbound = store.list_inbound_receipts(10).unwrap();
     assert_eq!(inbound.len(), 1);

@@ -1,4 +1,5 @@
 //! Construct local execution capabilities before creating a session.
+pub(crate) mod db_stage;
 pub(crate) mod external;
 mod mod_inbound;
 mod native_state;
@@ -138,14 +139,7 @@ pub(crate) async fn build_for_work(
 pub(super) fn overlay_composition(ctx: &Composition, overrides: &HostOverrides) -> Composition {
     let mut env = ctx.env.clone();
     env.extend(overrides.env.clone());
-    Composition {
-        parity_overrides: ctx.parity_overrides.clone(),
-        env,
-        home: ctx.home.clone(),
-        cwd: ctx.cwd.clone(),
-        app_root: ctx.app_root.clone(),
-        executable: ctx.executable.clone(),
-    }
+    Composition { env, ..ctx.clone() }
 }
 pub(super) async fn build_with_actions(
     ctx: &Composition,
@@ -259,9 +253,14 @@ pub(super) async fn build_with_actions(
         };
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let selected_catalog = selected.is_some();
-    let resolved = match selected {
-        Some(selected) => selected,
-        None => resolve::resolve(config.workflow_ref, &working_dir, &app_root, config.scope)?,
+    let WorkflowRef::Registered(workflow_id) = config.workflow_ref;
+    let (resolved, staged_temp) = match selected {
+        Some(selected) => (selected, None),
+        None => {
+            let (resolved, stage) =
+                resolve::stage_db_catalog(ctx, &config.store, &workflow_id, config.scope, true)?;
+            (resolved, Some(stage))
+        }
     };
     let ResolvedCatalog {
         catalog,
@@ -407,13 +406,23 @@ pub(super) async fn build_with_actions(
             defaults,
         )?;
     }
-    let mut container_use =
-        container::precheck(&definition, &registry, &inventory, &ctx.env, defaults)?;
+    let default_container = ctx
+        .default_container_overrides()
+        .map_err(|e| rejected(e.to_string()))?;
+    let mut container_use = container::precheck(
+        &definition,
+        &registry,
+        &inventory,
+        &default_container,
+        &ctx.env,
+        defaults,
+    )?;
     if let Some(payload_definition) = &payload_definition {
         container_use.merge(container::precheck(
             payload_definition,
             &registry,
             &inventory,
+            &default_container,
             &ctx.env,
             defaults,
         )?);
@@ -608,6 +617,7 @@ pub(super) async fn build_with_actions(
             payloads: &images.payloads,
             inventory: &inventory,
             registry: &registry,
+            default_container: &default_container,
             env: &ctx.env,
             host: &host_paths,
             pool,
@@ -692,9 +702,15 @@ pub(super) async fn build_with_actions(
             .as_ref()
             .is_some_and(|lifecycle| Arc::ptr_eq(lifecycle, &node.lifecycle))
     }));
-    let native =
-        ServerNativeHost::from_qualified_host_config(nodes, inventory.clone(), ctx.env.clone())
-            .with_built_images(images.tags);
+    let default_container_overrides = ctx
+        .default_container_overrides()
+        .map_err(|e| rejected(e.to_string()))?;
+    let native = ServerNativeHost::from_qualified_host_config(
+        nodes,
+        inventory.clone(),
+        default_container_overrides,
+    )
+    .with_built_images(images.tags);
     #[cfg(target_os = "linux")]
     let native = native
         .with_linux_brokers(overrides.linux_brokers.clone())
@@ -715,8 +731,8 @@ pub(super) async fn build_with_actions(
         clock: clock.clone(),
         stores: host::plugin_stores(ctx, &working_dir)?,
         admission: {
-            let home = ctx.home.clone();
-            Arc::new(move || host::plugin_admission(&home))
+            let config_path = ctx.config_location().path.clone();
+            Arc::new(move || host::plugin_admission_at(&config_path))
         },
         grants: host::grants_with_inbound(
             ctx,
@@ -921,6 +937,7 @@ pub(super) async fn build_with_actions(
             monitored,
             identity,
             temporary: None,
+            staged_catalog: staged_temp,
             callee_preparer: Some(preparer),
             native_lifecycle,
         },

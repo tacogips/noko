@@ -42,7 +42,6 @@ impl RequestExecutionFactory {
 
 struct ServeCalleePreflight {
     context: Composition,
-    catalog: Arc<noko_registry::catalog::Catalog>,
     allowed: std::collections::BTreeSet<noko_workflow::model::PluginId>,
     actions: Vec<noko_workflow::validate::ResolvedPluginAction>,
     working_dir: std::path::PathBuf,
@@ -69,12 +68,21 @@ impl noko_graphql::execution::ExternalCalleePreflight for ServeCalleePreflight {
                 }),
                 ..HostOverrides::default()
             };
+            let (fresh_catalog, _, _fresh_stage) =
+                crate::composition::execution::resolve::stage_visible_db_catalog(
+                    &self.context,
+                    &self.store,
+                )
+                .map_err(|e| noko_graphql::execution::ExecutionRejection {
+                    code: "INVALID_EXECUTION".into(),
+                    message: e.to_string(),
+                })?;
             let artifact_root = self.context.app_root.join("artifacts");
             let preparer = prepare_external_callees_for_principal(
                 ExternalInputs {
                     ctx: &self.context,
                     sandbox_policy: None,
-                    catalog: &self.catalog,
+                    catalog: &fresh_catalog,
                     allowed: &self.allowed,
                     actions: &self.actions,
                     working_dir: &self.working_dir,
@@ -132,38 +140,10 @@ pub(crate) async fn build_with_cancel(
     let working_dir = working_dir.to_path_buf();
     let clock: Arc<dyn noko_clock::Clock> = Arc::new(noko_clock::SystemClock);
     let mut inventory = host::container_inventory(ctx).await;
-    let mutable = noko_registry::mutable::MutableRegistry::new(
-        ctx.app_root.join("workflows/temporary-workflows"),
-        ctx.app_root.join("tmp"),
-    );
-    let catalog = Arc::new(super::parents::with_installed_parents(
-        noko_registry::catalog::Catalog::new(
-            working_dir.clone(),
-            ctx.app_root.join("workflows"),
-            mutable.clone(),
-        ),
-        &ctx.app_root,
-        &working_dir,
-    ));
-    let mut selectors = BTreeMap::new();
-    for entry in catalog.list().map_err(|e| e.to_string())? {
-        let name = entry.candidate.workflow_name;
-        let query = noko_registry::catalog::WorkflowQuery {
-            scope: noko_registry::catalog::WorkflowScope::Auto,
-            name: name.clone(),
-            origin_id: None,
-            include_deactivated: false,
-        };
-        match catalog.resolve(&query) {
-            Ok(selected) => match noko_workflow::model::WorkflowId::new(&selected.workflow_id) {
-                Ok(id) => {
-                    selectors.insert(name, (selected.candidate.origin_id, id));
-                }
-                Err(error) => eprintln!("omitting workflow {name}: invalid workflow id: {error}"),
-            },
-            Err(error) => eprintln!("omitting workflow {name}: failed to resolve: {error}"),
-        }
-    }
+    let (catalog, mut selectors, staged_catalog_dir) =
+        crate::composition::execution::resolve::stage_visible_db_catalog(ctx, store)
+            .map_err(|e| e.to_string())?;
+    let staged_catalog_lease = Arc::new(staged_catalog_dir);
     let mut workflows = Vec::new();
     for (name, (origin, _)) in &selectors {
         let query = noko_registry::catalog::WorkflowQuery {
@@ -326,6 +306,7 @@ pub(crate) async fn build_with_cancel(
             clock: clock.clone(),
             monitored: monitored.clone(),
             monitored_factory: Some(Arc::new(move |w, p| {
+                let _keep_staged = &staged_catalog_lease;
                 let mut driver = execution::monitored_routes(
                     &dynamic_source,
                     w.definition.authored(),
@@ -344,10 +325,13 @@ pub(crate) async fn build_with_cancel(
             inputs: BTreeMap::new(),
         },
     });
+    let default_container_overrides = ctx
+        .default_container_overrides()
+        .map_err(|e| e.to_string())?;
     let native = execution::ServerNativeHost::from_qualified_host_config(
         provider_native_nodes,
         inventory.clone(),
-        ctx.env.clone(),
+        default_container_overrides,
     );
     #[cfg(target_os = "macos")]
     let native = match crate::composition::apple::admission(
@@ -383,21 +367,14 @@ pub(crate) async fn build_with_cancel(
     )
     .map_err(str::to_owned)?;
     let preflight = ServeCalleePreflight {
-        context: Composition {
-            parity_overrides: ctx.parity_overrides.clone(),
-            env: ctx.env.clone(),
-            home: ctx.home.clone(),
-            cwd: ctx.cwd.clone(),
-            app_root: ctx.app_root.clone(),
-            executable: ctx.executable.clone(),
-        },
-        catalog,
+        context: ctx.clone(),
         allowed,
         actions,
         working_dir,
         store: LocalSessionStore {
             store: store.store.clone(),
             locks: store.locks.clone(),
+            database_path: store.database_path.clone(),
         },
         registry: registry.clone(),
     };
@@ -431,8 +408,8 @@ fn make_ports(
         clock,
         stores: host::plugin_stores(ctx, working_dir).map_err(|e| e.to_string())?,
         admission: {
-            let home = ctx.home.clone();
-            Arc::new(move || host::plugin_admission(&home))
+            let config_path = ctx.config_location().path.clone();
+            Arc::new(move || host::plugin_admission_at(&config_path))
         },
         grants,
     });
@@ -507,6 +484,9 @@ fn native_nodes(
         )
         .map_err(|e| e.to_string())?,
     );
+    let default_container = ctx
+        .default_container_overrides()
+        .map_err(|e| e.to_string())?;
     let mut admitted = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     for (name, definition, payloads) in &workflows {
@@ -515,6 +495,7 @@ fn native_nodes(
             payloads,
             inventory,
             registry: &registry,
+            default_container: &default_container,
             env: &ctx.env,
             host: &host,
             pool: pool.clone(),
@@ -554,11 +535,9 @@ mod instance_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use noko_registry::catalog::{
-        Catalog, CatalogScope, DirectSource, WorkflowQuery, WorkflowScope,
-    };
-    use noko_registry::mutable::MutableRegistry;
     use noko_sandbox::{ContainerInventory, ContainerRuntime};
+    use noko_store_sqlite::workflows::register_user_workflow;
+    use noko_workflow::validate::{PluginCatalog, ValidationContext};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -567,57 +546,53 @@ mod tests {
         let root = temp.path().canonicalize().unwrap();
         let app = root.join("app");
         let home = root.join("home");
+        let xdg = root.join("xdg");
+        let noko_cfg = xdg.join("noko");
         let workflow = root.join("workflow");
-        for dir in [&app, &home, &workflow] {
-            std::fs::create_dir(dir).unwrap();
+        for dir in [&app, &home, &noko_cfg, &workflow] {
+            std::fs::create_dir_all(dir).unwrap();
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+        let db_path = root.join("data/db/noko.sqlite");
+        let cfg_path = noko_cfg.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[paths]\ndatabase = {:?}\n\n[sandbox.default_container]\nruntime = \"apple-container\"\nimage = \"fixture:latest\"\n",
+                db_path.to_string_lossy().as_ref()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(workflow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"n","nodeFile":"node.json"}],"steps":[{"id":"s","nodeId":"n"}]}"#).unwrap();
         std::fs::write(workflow.join("node.json"), r#"{"nodeType":"container","container":{"runtime":"default","command":["/bin/echo","hello"]}}"#).unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: [
-                (
-                    "NOKO_DEFAULT_CONTAINER_RUNTIME".into(),
-                    "apple-container".into(),
-                ),
-                (
-                    "NOKO_DEFAULT_CONTAINER_IMAGE".into(),
-                    "fixture:latest".into(),
-                ),
-            ]
-            .into(),
+        let ctx = Composition::from_parts(
+            Default::default(),
+            [("XDG_CONFIG_HOME".into(), xdg.to_string_lossy().into_owned())].into(),
             home,
-            cwd: root.clone(),
-            app_root: app.clone(),
-            executable: root.join("noko"),
-        };
-        let catalog = Catalog::new(
             root.clone(),
-            app.join("workflows"),
-            MutableRegistry::new(app.join("workflows/temporary-workflows"), app.join("tmp")),
+            app.clone(),
+            root.join("noko"),
+        );
+        let store = LocalSessionStore::open(&ctx).unwrap();
+        let plugin_catalog = PluginCatalog::default();
+        let vctx = ValidationContext {
+            catalog: &plugin_catalog,
+            actions: &[],
+        };
+        let wf = crate::composition::execution::build::db_stage::materialize_bundle_for_db(
+            &workflow,
+            |_| {
+                Err(noko_registry::bundle::resolved::BundleError::Shared(
+                    noko_registry::bundle::noderef::NodeRefError::Source("no parent".into()),
+                ))
+            },
+            &vctx,
         )
-        .with_direct_sources(vec![DirectSource {
-            scope: CatalogScope::User,
-            name: "fixture".into(),
-            directory: workflow,
-        }]);
-        let selected = catalog
-            .resolve(&WorkflowQuery {
-                scope: WorkflowScope::Auto,
-                name: "fixture".into(),
-                origin_id: None,
-                include_deactivated: false,
-            })
-            .unwrap();
-        let selectors = [(
-            "fixture".into(),
-            (
-                selected.candidate.origin_id,
-                noko_workflow::model::WorkflowId::new("fixture").unwrap(),
-            ),
-        )]
-        .into();
+        .unwrap();
+        register_user_workflow(&store.store, &wf, false).unwrap();
+        let (catalog, selectors, _stage) =
+            crate::composition::execution::resolve::stage_visible_db_catalog(&ctx, &store).unwrap();
         let mut inventory = ContainerInventory::default();
         inventory
             .register(

@@ -21,15 +21,7 @@ impl Command {
         if !manifest::valid_package_name(name) {
             return Err("invalid package name".into());
         }
-        let workflow = self.option("workflow-definition-dir").unwrap_or(".");
-        let workflow_path = Path::new(workflow);
-        if workflow_path.is_absolute()
-            || workflow_path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(support::DEFINITION_DIR_ERROR.into());
-        }
+        let workflow = ".";
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
         let path = directory.join("noko-package.json");
         if path.exists() && !self.flag("overwrite") {
@@ -236,6 +228,7 @@ impl Command {
             limit: None,
         };
         let mut entries = Vec::new();
+        let mut sync_hints = Vec::new();
         let scopes: &[&str] = if self.flag("all") {
             &["project", "user"]
         } else {
@@ -251,9 +244,20 @@ impl Command {
                 continue;
             }
             let store = target.store();
-            let lock = store
-                .read(false, |_, _, _, snap| snap.decoded_or_default())
+            let (lock, lock_digest) = store
+                .read(false, |_, _, _, snap| {
+                    let digest = snap.selected_bytes.as_deref().map(sync::sha256_hex);
+                    Ok((snap.decoded_or_default()?, digest))
+                })
                 .map_err(|e| e.to_string())?;
+            if let Some(hint) = sync::check_store_sync_hint(
+                ctx,
+                target.db_scope(),
+                &target.root,
+                lock_digest.as_deref(),
+            ) {
+                sync_hints.push(hint);
+            }
             let config_root = if *selected_scope == "user" {
                 &ctx.home
             } else {
@@ -292,16 +296,26 @@ impl Command {
         entries.truncate(limit);
         let empty_list = self.operation == "list" && entries.is_empty();
         match self.option("output").unwrap_or("text") {
-            "json" if empty_list => println!(
-                "{}",
-                super::sorted(
-                    serde_json::json!({"command": "list", "dryRun": false, "message": "no packages found", "packages": [], "scope": self.group})
-                )
-            ),
-            "text" if empty_list => println!("no packages found"),
+            "json" if empty_list => {
+                let mut value = serde_json::json!({"command": "list", "dryRun": false, "message": "no packages found", "packages": [], "scope": self.group});
+                if !sync_hints.is_empty() {
+                    value["syncWarnings"] = serde_json::json!(sync_hints);
+                }
+                println!("{}", super::sorted(value));
+            }
+            "text" if empty_list => {
+                println!("no packages found");
+                for hint in &sync_hints {
+                    eprintln!("package: warning ({}): {}", hint.scope, hint.hint);
+                }
+            }
             "json" => {
                 let packages: Vec<_> = entries.iter().map(|(_, entry)| entry).collect();
-                let value = super::sorted(serde_json::json!({"packages": packages}));
+                let mut value = serde_json::json!({"packages": packages});
+                if !sync_hints.is_empty() {
+                    value["syncWarnings"] = serde_json::json!(sync_hints);
+                }
+                let value = super::sorted(value);
                 println!(
                     "{}",
                     serde_json::to_string(&value).map_err(|e| e.to_string())?
@@ -314,6 +328,9 @@ impl Command {
                 for (name, entry) in entries {
                     println!("{name}\t{}", entry.version.unwrap_or_default());
                 }
+                for hint in &sync_hints {
+                    eprintln!("package: warning ({}): {}", hint.scope, hint.hint);
+                }
             }
             _ => return Err("invalid output format".into()),
         }
@@ -325,7 +342,8 @@ impl Command {
         }
         let target = scope(ctx, cwd, self.option("scope"))?;
         let packages_root = target.root.join("packages");
-        let store = target.store();
+        let hook = sync::build_sync_hook(ctx, target.db_scope())?;
+        let store = target.store().with_db_sync_hook(&hook);
         let base = target.lock_root.as_path();
         // A typed path is relative to the working directory; a recorded local
         // reference is relative to the lockfile root.
@@ -443,9 +461,9 @@ impl Command {
                 "GitHub" => {
                     let github = noko_pkg::github::GitHubSource::parse(reference)
                         .map_err(|e| e.to_string())?;
+                    let configured_git = ctx.git_executable().map_err(|e| e.to_string())?;
                     let git = noko_pkg::github::git_executable(
-                        ctx.env.get("NOKO_GIT_EXECUTABLE").map(Into::into),
-                        ctx.env.get("RIELA_GIT_EXECUTABLE").map(Into::into),
+                        configured_git.as_deref(),
                         ctx.env.get("PATH").map(Into::into),
                         cwd,
                     )
@@ -499,7 +517,8 @@ impl Command {
     pub(super) async fn update(&self, ctx: &Composition, cwd: &Path) -> Result<(), String> {
         let name = self.one()?;
         let target = scope(ctx, cwd, self.option("scope"))?;
-        let store = target.store();
+        let hook = sync::build_sync_hook(ctx, target.db_scope())?;
+        let store = target.store().with_db_sync_hook(&hook);
         let base = target.lock_root.as_path();
         let lock = store
             .read(false, |_, _, _, snapshot| snapshot.decoded_or_default())
@@ -544,9 +563,9 @@ impl Command {
             "GitHub" => {
                 let github =
                     noko_pkg::github::GitHubSource::parse(reference).map_err(|e| e.to_string())?;
+                let configured_git = ctx.git_executable().map_err(|e| e.to_string())?;
                 let git = noko_pkg::github::git_executable(
-                    ctx.env.get("NOKO_GIT_EXECUTABLE").map(Into::into),
-                    ctx.env.get("RIELA_GIT_EXECUTABLE").map(Into::into),
+                    configured_git.as_deref(),
                     ctx.env.get("PATH").map(Into::into),
                     cwd,
                 )
@@ -650,9 +669,9 @@ impl Command {
     pub(super) async fn checkout(&self, ctx: &Composition, cwd: &Path) -> Result<(), String> {
         let source =
             noko_pkg::github::GitHubSource::parse(self.one()?).map_err(|e| e.to_string())?;
+        let configured_git = ctx.git_executable().map_err(|e| e.to_string())?;
         let git = noko_pkg::github::git_executable(
-            ctx.env.get("NOKO_GIT_EXECUTABLE").map(Into::into),
-            ctx.env.get("RIELA_GIT_EXECUTABLE").map(Into::into),
+            configured_git.as_deref(),
             ctx.env.get("PATH").map(Into::into),
             cwd,
         )
@@ -670,7 +689,8 @@ impl Command {
         .await
         .map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&target.root).map_err(|e| e.to_string())?;
-        let store = target.store();
+        let hook = sync::build_sync_hook(ctx, target.db_scope())?;
+        let store = target.store().with_db_sync_hook(&hook);
         let scan_mode = match self.option("pre-install-check").unwrap_or("off") {
             "off" => Mode::Off,
             "warn" => Mode::Warn,
@@ -833,14 +853,14 @@ mod tests {
         std::fs::write(root.join("registry/registry-index.json"), serde_json::to_vec(&serde_json::json!({"packages":[{"name":"fixture","version":"1.0.0","directory":"packages/fixture","archiveURL":"https://example.invalid/fixture.nokopkg","archiveSHA256":hash}]})).unwrap()).unwrap();
         std::fs::create_dir_all(root.join(".noko/workflow-packages")).unwrap();
         std::fs::write(root.join(".noko/workflow-packages/registries.json"), r#"{"registries":[{"id":"local","url":"https://github.com/example/registry","localPath":"registry"}]}"#).unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: root.clone(),
-            cwd: root.clone(),
-            app_root: root.join(".noko"),
-            executable: root.join("noko"),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            root.clone(),
+            root.clone(),
+            root.join(".noko"),
+            root.join("noko"),
+        );
         TEST_ARCHIVE_ORIGIN
             .scope(url::Url::parse(&server.uri()).unwrap(), async {
                 for args in [

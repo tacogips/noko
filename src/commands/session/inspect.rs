@@ -4,7 +4,6 @@ use crate::{
     composition::{Composition, session_store::LocalSessionStore},
 };
 use noko_session::{SessionId, SessionStore};
-use std::path::Path;
 
 fn sorted(mut value: serde_json::Value) -> serde_json::Value {
     value.sort_all_objects();
@@ -30,8 +29,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
     if command.top != TopLevel::Session {
         return Err(format!("loop {} is not yet available", command.action));
     }
-    let store = LocalSessionStore::open(command.value("session-store").map(Path::new), ctx)
-        .map_err(|e| e.to_string())?;
+    let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     match command.action.as_str() {
         "list" | "latest" => {
             let mut sessions = snapshots(&store)?;
@@ -194,8 +192,12 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
             }
         }
         "monitor" => {
+            let _event_root = &ctx
+                .runtime_config()
+                .map_err(|e| e.to_string())?
+                .paths
+                .event_root;
             for option in [
-                "event-root",
                 "event-source",
                 "scheduler-max-silence-seconds",
                 "require-app",

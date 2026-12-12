@@ -1,7 +1,9 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 use noko_sandbox::{
     ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime, ContainerSelection,
-    ContainerTarget, EnvMap, HostPaths, ToolContainerProfile, ToolInvocation,
+    ContainerTarget, DefaultContainerOverrides, HostPaths, ToolContainerProfile, ToolInvocation,
 };
 use std::path::Path;
 
@@ -23,7 +25,7 @@ pub(super) fn grant(root: &Path, digit: char) -> MediaToolGrant {
                 image: Some(image),
                 runner_path: Some("/usr/bin/docker".into()),
             }),
-            &EnvMap::new(),
+            &DefaultContainerOverrides::default(),
             &inventory,
         )
         .unwrap();

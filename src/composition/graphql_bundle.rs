@@ -29,6 +29,77 @@ use super::{
     session_store::LocalSessionStore,
 };
 
+struct DbRoutineActivator {
+    store: Arc<noko_store_sqlite::SqliteStore>,
+    cwd: PathBuf,
+    authority: noko_server::builtin_execution::HostRoutineAuthority,
+}
+
+impl DbRoutineActivator {
+    fn check_owner(&self, principal: &str, owner: Option<&str>) -> Result<(), String> {
+        match self.authority {
+            noko_server::builtin_execution::HostRoutineAuthority::TrustedLocal => Ok(()),
+            noko_server::builtin_execution::HostRoutineAuthority::AuthenticatedOwner => {
+                if owner.is_some_and(|o| o != principal) {
+                    return Err("routine deactivation requires owner authority".into());
+                }
+                Ok(())
+            }
+            noko_server::builtin_execution::HostRoutineAuthority::Deny => {
+                Err("routine deactivation is denied".into())
+            }
+        }
+    }
+
+    fn require_user_workflow(&self, workflow: &str) -> Result<(), String> {
+        let vis = super::execution::resolve::caller_visibility_for(&self.cwd, None);
+        let record =
+            noko_store_sqlite::workflows::lookup_visible_workflow(&self.store, workflow, &vis)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("unknown workflow '{workflow}'"))?;
+        if record.source_kind != noko_store_sqlite::workflows::WorkflowSourceKind::User
+            || !record.active
+        {
+            return Err("workflow is not an active user workflow".into());
+        }
+        Ok(())
+    }
+}
+
+impl noko_registry::routine::Activator for DbRoutineActivator {
+    fn deactivate(&self, workflow: &str) -> Result<(), String> {
+        self.require_user_workflow(workflow)?;
+        let vis = super::execution::resolve::caller_visibility_for(&self.cwd, None);
+        noko_store_sqlite::workflows::set_workflow_active(&self.store, workflow, false, &vis)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn validate_deactivation_target(&self, workflow: &str) -> Result<(), String> {
+        self.require_user_workflow(workflow)
+    }
+
+    fn authorize_owned_deactivation(
+        &self,
+        workflow: &str,
+        principal: &str,
+        owner: Option<&str>,
+    ) -> Result<(), String> {
+        self.check_owner(principal, owner)?;
+        self.require_user_workflow(workflow)
+    }
+
+    fn deactivate_owned(
+        &self,
+        workflow: &str,
+        principal: &str,
+        owner: Option<&str>,
+    ) -> Result<(), String> {
+        self.check_owner(principal, owner)?;
+        self.deactivate(workflow)
+    }
+}
+
 pub(crate) struct DefinitionPolicy;
 impl noko_graphql::definition::host::DefinitionHostPolicy for DefinitionPolicy {
     fn authorize(
@@ -200,26 +271,12 @@ fn bundle_with_routine_authority(
         Arc::new(noko_clock::SystemClock),
         NonZeroUsize::new(2).ok_or("invalid handover capacity")?,
     );
-    let mutable = noko_registry::mutable::MutableRegistry::new(
-        ctx.app_root.join("workflows/temporary-workflows"),
-        ctx.app_root.join("tmp"),
-    );
-    let catalog = Arc::new(super::parents::with_installed_parents(
-        noko_registry::catalog::Catalog::new(
-            roots.event_root.clone(),
-            ctx.app_root.join("workflows"),
-            mutable.clone(),
-        ),
-        &ctx.app_root,
-        &ctx.cwd,
-    ));
-    let activator = noko_server::builtin_execution::host_routine_activator(
-        Arc::new(
-            noko_registry::service::RegistryService::with_shared_catalog(mutable, catalog.clone()),
-        ),
-        catalog,
-        authority,
-    );
+    let activator: Arc<dyn noko_registry::routine::Activator + Send + Sync> =
+        Arc::new(DbRoutineActivator {
+            store: store.store.clone(),
+            cwd: ctx.cwd.clone(),
+            authority,
+        });
     Ok(GraphqlProviderBundle {
         registry: Arc::new(registry),
         plugins: Arc::new(plugins),
@@ -263,7 +320,7 @@ pub(crate) fn plugin_provider(
     .map_err(|e| e.to_string())?;
     Ok(HostPluginProvider::new(
         stores,
-        super::execution::host::plugin_admission(&ctx.home).map_err(|e| e.message)?,
+        super::execution::host::plugin_admission_for(ctx).map_err(|e| e.message)?,
         invocations,
         PluginLaunchHost {
             app_root: ctx.app_root.clone(),
@@ -391,14 +448,14 @@ mod tests {
         let path = dir.path().canonicalize().unwrap();
         let app_root = path.join("app");
         noko_fsafe::ensure_private_dir(&app_root, &Default::default()).unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: path.clone(),
-            cwd: path.clone(),
-            app_root: app_root.clone(),
-            executable: std::env::current_exe().unwrap(),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            path.clone(),
+            path.clone(),
+            app_root.clone(),
+            std::env::current_exe().unwrap(),
+        );
         let workflows = app_root.join("workflows/temporary-workflows");
         for path in [
             app_root.join("tmp"),
@@ -422,7 +479,7 @@ mod tests {
             br#"{"id":"flow","nodes":[{"id":"run","kind":"agent"}]}"#,
         )
         .unwrap();
-        let store = LocalSessionStore::open(None, &ctx).unwrap();
+        let store = LocalSessionStore::open(&ctx).unwrap();
         let registry = noko_registry::mutable::MutableRegistry::new(
             app_root.join("workflows"),
             app_root.join("tmp"),

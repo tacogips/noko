@@ -44,7 +44,7 @@ pub(super) fn run(
     let path = if project {
         working_dir.join(".noko/config.toml")
     } else {
-        ctx.home.join(".noko/config.toml")
+        ctx.config_location().path.clone()
     };
     let op = args[0].as_str();
     if project
@@ -102,7 +102,7 @@ pub(super) fn run(
         return noko_plugin::approval::write_receipt(&path, &kind, release, approval);
     }
     if op == "show" {
-        let user = read(&ctx.home.join(".noko/config.toml"))?;
+        let user = read(&ctx.config_location().path)?;
         let local = read(&working_dir.join(".noko/config.toml"))?;
         println!("{}", render(&effective(user, &local)?)?);
         return Ok(());
@@ -244,7 +244,7 @@ fn valid_release_id(value: &str) -> bool {
 }
 
 pub(super) fn denials(ctx: &Composition, working_dir: &Path) -> Result<Vec<String>, String> {
-    let user = read(&ctx.home.join(".noko/config.toml"))?;
+    let user = read(&ctx.config_location().path)?;
     let local = read(&working_dir.join(".noko/config.toml"))?;
     let merged = effective(user, &local)?;
     let value = merged
@@ -324,7 +324,7 @@ pub(super) fn catalog_trust(
     {
         return Err("plugin catalog enrollment is user-only".into());
     }
-    let user = read(&ctx.home.join(".noko/config.toml"))?;
+    let user = read(&ctx.config_location().path)?;
     let Some(value) = user
         .get("plugin")
         .and_then(Value::as_table)
@@ -339,9 +339,11 @@ pub(super) fn catalog_trust(
         .ok_or("invalid catalog registry_id")?
         .to_owned();
     let url = ctx
-        .env
-        .get("NOKO_PLUGIN_REGISTRY_URL")
-        .cloned()
+        .runtime_config()
+        .map_err(|e| e.to_string())?
+        .plugin_catalog
+        .url
+        .clone()
         .or_else(|| table.get("url").and_then(Value::as_str).map(str::to_owned))
         .ok_or("invalid catalog url")?;
     let keys = table
@@ -374,7 +376,7 @@ pub(super) fn auto_install(
     if offline {
         return Ok(false);
     }
-    let user = read(&ctx.home.join(".noko/config.toml"))?;
+    let user = read(&ctx.config_location().path)?;
     let local = read(&work.join(".noko/config.toml"))?;
     let merged = effective(user, &local)?;
     Ok(merged
@@ -468,5 +470,41 @@ mod final_review_tests {
         assert_eq!(trust.keys.len(), 1);
         assert_eq!(trust.keys[0].key_id(), key_id);
         assert_eq!(trust.min_serial, 8);
+    }
+
+    #[test]
+    fn catalog_trust_reads_config_location_and_ignores_env_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let xdg = root.join("xdg");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let config_path = xdg.join("noko/config.toml");
+        ensure_private_dir(config_path.parent().unwrap(), &PrivateDirOptions::default()).unwrap();
+        let key = "ed25519:0000000000000000000000000000000000000000000000000000000000000000";
+        let toml = format!(
+            "[plugin.catalog]\nregistry_id = \"custom\"\nurl = \"https://plugins.example.test/catalog.json\"\nkeys = [\"{key}\"]\n"
+        );
+        write_private(&config_path, toml.as_bytes()).unwrap();
+
+        let mut env = noko_sandbox::EnvMap::new();
+        env.insert("XDG_CONFIG_HOME".into(), xdg.display().to_string());
+        env.insert(
+            "NOKO_PLUGIN_REGISTRY_URL".into(),
+            "https://ignored-env.example.test/catalog.json".into(),
+        );
+        let ctx = Composition::from_parts(
+            Default::default(),
+            env,
+            root.clone(),
+            work.clone(),
+            root.join("app"),
+            root.join("noko"),
+        );
+
+        let catalog = catalog_trust(&ctx, &work).unwrap().unwrap();
+        assert_eq!(catalog.registry_id, "custom");
+        assert_eq!(catalog.url, "https://plugins.example.test/catalog.json");
+        assert_eq!(catalog.keys.len(), 1);
     }
 }

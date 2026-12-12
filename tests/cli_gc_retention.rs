@@ -1,19 +1,16 @@
+#![forbid(unsafe_code)]
+
+mod common;
+
 use chrono::{TimeZone, Utc};
+use common::config_db::IsolatedNokoEnv;
 use noko_session::{SessionId, SessionSnapshot, SessionStatus};
 use noko_store_sqlite::SqliteStore;
 use noko_workflow::model::WorkflowId;
-use std::{
-    path::Path,
-    process::{Command, Output},
-};
+use std::{path::Path, process::Output};
 
-fn run(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", home)
-        .current_dir(home)
-        .args(args)
-        .output()
-        .unwrap()
+fn run(env: &IsolatedNokoEnv, args: &[&str]) -> Output {
+    env.command().args(args).output().unwrap()
 }
 
 fn success(output: &Output) {
@@ -24,8 +21,8 @@ fn success(output: &Output) {
     );
 }
 
-fn fixture(home: &Path) -> std::path::PathBuf {
-    let dir = home.canonicalize().unwrap().join("sessions");
+fn fixture(env: &IsolatedNokoEnv) -> std::path::PathBuf {
+    let dir = env.root().join("sessions");
     std::fs::create_dir(&dir).unwrap();
     #[cfg(unix)]
     {
@@ -63,6 +60,15 @@ fn fixture(home: &Path) -> std::path::PathBuf {
     let connection =
         noko_store_sqlite::Connection::open(dir.join("runtime-message-log.sqlite")).unwrap();
     connection.execute_batch("CREATE TABLE workflow_messages(workflow_execution_id TEXT, payload_json TEXT, artifact_refs_json TEXT, created_at TEXT); INSERT INTO workflow_messages VALUES('completed','payload','[]','1970-01-01 00:00:01'),('running','payload','[]','1970-01-01 00:00:01'); CREATE TABLE workflow_message_payload_index(workflow_execution_id TEXT); INSERT INTO workflow_message_payload_index VALUES('completed'),('running');").unwrap();
+    let database = dir.join("runtime-message-log.sqlite");
+    let config = env.default_config_toml().replace(
+        &format!(
+            "database = {:?}",
+            env.database_path().to_string_lossy().as_ref()
+        ),
+        &format!("database = {:?}", database.to_string_lossy().as_ref()),
+    );
+    env.set_config(&config);
     dir
 }
 
@@ -85,7 +91,7 @@ fn count(store: &Path, table: &str, id: &str) -> i64 {
 
 #[test]
 fn retention_flag_bounds_are_validated() {
-    let home = tempfile::tempdir().unwrap();
+    let env = IsolatedNokoEnv::new();
     for family in ["results", "messages", "logs"] {
         for (suffix, max, bad) in [
             ("max-age-days", "36500", vec!["0", "36501", "bad"]),
@@ -97,7 +103,7 @@ fn retention_flag_bounds_are_validated() {
         ] {
             let flag = format!("--{family}-{suffix}");
             for value in bad {
-                let output = run(home.path(), &["gc", &flag, value, "--dry-run"]);
+                let output = run(&env, &["gc", &flag, value, "--dry-run"]);
                 assert_eq!(output.status.code(), Some(2), "{flag}={value}");
                 assert!(
                     String::from_utf8_lossy(&output.stderr)
@@ -109,27 +115,19 @@ fn retention_flag_bounds_are_validated() {
         }
     }
     success(&run(
-        home.path(),
+        &env,
         &["gc", "--results-max-age-days", "36500", "--dry-run"],
     ));
 }
 
 #[test]
 fn result_retention_preview_apply_and_running_protection() {
-    let home = tempfile::tempdir().unwrap();
-    let store = fixture(home.path());
-    let args = [
-        "gc",
-        "--session-store",
-        store.to_str().unwrap(),
-        "--results-max-age-days",
-        "1",
-        "--output",
-        "json",
-    ];
+    let env = IsolatedNokoEnv::new();
+    let store = fixture(&env);
+    let args = ["gc", "--results-max-age-days", "1", "--output", "json"];
     let mut preview_args = args.to_vec();
     preview_args.push("--dry-run");
-    let output = run(home.path(), &preview_args);
+    let output = run(&env, &preview_args);
     success(&output);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     for key in ["results", "messages", "logs"] {
@@ -140,7 +138,7 @@ fn result_retention_preview_apply_and_running_protection() {
     assert_eq!(report["results"]["deletedFamilies"], 0);
     assert_eq!(count(&store, "workflow_runtime_snapshots", "completed"), 1);
     assert_eq!(count(&store, "workflow_messages", "completed"), 1);
-    let output = run(home.path(), &args);
+    let output = run(&env, &args);
     success(&output);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["results"]["selectedFamilies"], 1);
@@ -158,49 +156,32 @@ fn result_retention_preview_apply_and_running_protection() {
 
 #[test]
 fn messages_retirement_blocks_resume_and_preserves_running() {
-    let home = tempfile::tempdir().unwrap();
-    let store = fixture(home.path());
-    std::fs::create_dir_all(home.path().join(".noko")).unwrap();
+    let env = IsolatedNokoEnv::new();
+    let store = fixture(&env);
+    std::fs::create_dir_all(env.home_dir().join(".noko")).unwrap();
     std::fs::write(
-        home.path().join(".noko/config.json"),
+        env.home_dir().join(".noko/config.json"),
         r#"{"retention":{"results":{"keepForever":true},"logs":{"keepForever":true}}}"#,
     )
     .unwrap();
-    let args = [
-        "gc",
-        "--session-store",
-        store.to_str().unwrap(),
-        "--messages-max-age-days",
-        "1",
-        "--output",
-        "json",
-    ];
+    let args = ["gc", "--messages-max-age-days", "1", "--output", "json"];
     let mut preview_args = args.to_vec();
     preview_args.push("--dry-run");
-    let output = run(home.path(), &preview_args);
+    let output = run(&env, &preview_args);
     success(&output);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["messages"]["selectedFamilies"], 1);
     assert_eq!(report["messages"]["protectedFamilies"], 1);
     assert_eq!(report["messages"]["deletedFamilies"], 0);
     assert_eq!(count(&store, "workflow_messages", "completed"), 1);
-    let output = run(home.path(), &args);
+    let output = run(&env, &args);
     success(&output);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["messages"]["deletedFamilies"], 1);
     assert_eq!(count(&store, "workflow_runtime_snapshots", "completed"), 1);
     assert_eq!(count(&store, "workflow_messages", "completed"), 0);
     assert_eq!(count(&store, "workflow_messages", "running"), 1);
-    let output = run(
-        home.path(),
-        &[
-            "session",
-            "resume",
-            "completed",
-            "--session-store",
-            store.to_str().unwrap(),
-        ],
-    );
+    let output = run(&env, &["session", "resume", "completed"]);
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr)
@@ -212,9 +193,8 @@ fn messages_retirement_blocks_resume_and_preserves_running() {
 
 #[test]
 fn old_project_logs_are_previewed_then_removed() {
-    let home = tempfile::tempdir().unwrap();
-    let home = home.path().canonicalize().unwrap();
-    let project = home.join("project");
+    let env = IsolatedNokoEnv::new();
+    let project = env.root().join("project");
     let logs = project.join(".noko/logs");
     std::fs::create_dir_all(&logs).unwrap();
     let old = logs.join("old.log");
@@ -226,8 +206,8 @@ fn old_project_logs_are_previewed_then_removed() {
         .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
         .unwrap();
     let invoke = |dry: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_noko"));
-        command.env("HOME", &home).current_dir(&project).args([
+        let mut command = env.command();
+        command.current_dir(&project).args([
             "gc",
             "--scope",
             "project",

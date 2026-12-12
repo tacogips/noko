@@ -657,6 +657,9 @@ impl Checkpoint {
             .as_mut()
             .and_then(|flat| flat.preparation.take())
             .ok_or_else(unsafe_entry)?;
+        if self.state.record.db_sync_intent.is_none() {
+            prepared.db_sync_intent = None;
+        }
         if self.state.retiring_assembly || prepared != self.state.record {
             return Err(unsafe_entry());
         }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Trusted server composition for workflow-bound built-in capabilities.
 use noko_adapter::command_result::{CommandLifecycle, CommandResultHost};
 use noko_adapter::workflow_plugin::{
@@ -667,7 +669,7 @@ impl crate::HttpApplication {
 pub struct NativeServerConfig {
     pub nodes: BTreeMap<NativeNodeKey, noko_adapter::NativeHostConfig>,
     pub inventory: noko_sandbox::ContainerInventory,
-    pub environment: noko_sandbox::EnvMap,
+    pub default_container: noko_sandbox::DefaultContainerOverrides,
     /// Exact per-node broker authority; each execution requires a fresh provision.
     #[cfg(target_os = "linux")]
     pub linux_brokers: BTreeMap<NativeNodeKey, Arc<LinuxNodeBroker>>,
@@ -743,7 +745,7 @@ impl crate::HttpApplication {
         let native = ServerNativeHost::from_qualified_host_config(
             ports.native.nodes,
             ports.native.inventory,
-            ports.native.environment,
+            ports.native.default_container,
         );
         #[cfg(target_os = "linux")]
         let native = native.with_qualified_linux_brokers(ports.native.linux_brokers)?;

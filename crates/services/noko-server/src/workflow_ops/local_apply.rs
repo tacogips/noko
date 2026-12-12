@@ -256,16 +256,22 @@ fn apply_local_impl(
         }
         let outcome = match &settlement {
             Some(DefinitionApplySettlement::Committed { new_revision }) => {
-                if record.fence.is_none()
-                    || apply_dispatch::committed(
-                        &resources.service,
-                        intent,
-                        resources.workflow.as_str(),
-                    )
-                    .map_err(|_| E::Unauthorized)?
-                    .as_deref()
-                        != record.fence.as_deref()
-                {
+                let db_origin = source.origin_id == format!("db:{}", resources.workflow.as_str());
+                let expected_db_fence = format!("db-{}", intent.operation_id);
+                let fence_ok = if db_origin {
+                    record.fence.as_deref() == Some(expected_db_fence.as_str())
+                } else {
+                    record.fence.is_some()
+                        && apply_dispatch::committed(
+                            &resources.service,
+                            intent,
+                            resources.workflow.as_str(),
+                        )
+                        .map_err(|_| E::Unauthorized)?
+                        .as_deref()
+                            == record.fence.as_deref()
+                };
+                if !fence_ok {
                     return Err(E::Unauthorized);
                 }
                 Some(("applied", None, Some(new_revision.clone())))
@@ -294,9 +300,14 @@ fn apply_local_impl(
         // An unfenced intent can safely retry; begin below verifies the full
         // recomputed intent before allowing publication.
     }
-    let document = catalog
-        .open_pinned_definition(&source)
-        .map_err(|_| E::PinUnavailable)?;
+    let document = match catalog.open_pinned_definition(&source) {
+        Ok(doc) => doc,
+        Err(_) if source.origin_id == format!("db:{}", resources.workflow.as_str()) => {
+            open_db_pinned_definition(store, resources.workflow.as_str(), &source)
+                .ok_or(E::PinUnavailable)?
+        }
+        Err(_) => return Err(E::PinUnavailable),
+    };
     let pending = apply_authority::resolve_pending(&document, &loaded.snapshot)
         .map_err(|_| E::Unauthorized)?;
     let context_sha256 =
@@ -436,6 +447,46 @@ fn map_publication_error(error: AdapterError) -> Result<Value, AdapterError> {
     }
 }
 
+fn open_db_pinned_definition(
+    store: &SqliteStore,
+    workflow_id: &str,
+    source: &WorkflowSourcePin,
+) -> Option<noko_registry::definition::document::Document> {
+    use noko_store_sqlite::workflows::{
+        CallerVisibility, WorkflowSourceKind, lookup_visible_workflow,
+    };
+    let record =
+        lookup_visible_workflow(store, workflow_id, &CallerVisibility::default()).ok()??;
+    if record.source_kind != WorkflowSourceKind::User || !record.active {
+        return None;
+    }
+    let raw_hash = apply_dispatch::hash(record.definition_json.as_bytes());
+    if source.definition_revision != raw_hash && source.definition_revision != record.digest {
+        return None;
+    }
+    let workflow: noko_workflow::model::AuthoredWorkflow =
+        serde_json::from_str(&record.definition_json).ok()?;
+    let payloads_val: Value = serde_json::from_str(&record.payloads_json).ok()?;
+    let mut node_payloads = noko_workflow::validate::NodePayloads::new();
+    if let Some(obj) = payloads_val.as_object() {
+        for (key, value) in obj {
+            let node_id = noko_workflow::model::NodeId::new(key).ok()?;
+            node_payloads.insert(node_id, value.clone());
+        }
+    }
+    let mut authored_files = std::collections::BTreeMap::new();
+    authored_files.insert("workflow.json".into(), record.definition_json);
+    Some(noko_registry::definition::document::Document {
+        format_version: 1,
+        runtime: noko_registry::definition::document::Runtime {
+            workflow,
+            node_payloads,
+            package_manifest: None,
+        },
+        authored_files,
+    })
+}
+
 // Local publication uses the same registry fence and receipt protocol as in-session
 // apply, but authenticates its terminal source via the local-operator store API.
 #[allow(clippy::too_many_arguments)]
@@ -452,6 +503,60 @@ fn publish_local_fenced(
 ) -> Result<String, AdapterError> {
     use noko_registry::{catalog::CatalogError, mutable::MutableError};
     let unauthorized = || AdapterError("workflow operation unauthorized".into());
+    if source.origin_id == format!("db:{workflow_id}") {
+        use noko_store_sqlite::workflows::{
+            CallerVisibility, WorkflowSourceKind, admit_workflow, lookup_visible_workflow,
+            read_workflow_assets, update_user_workflow,
+        };
+        let record = store
+            .begin_local_definition_apply(intent, &intent.owner)
+            .map_err(|_| unauthorized())?;
+        if record.settlement.is_some() || record.fence.is_some() {
+            return Err(unauthorized());
+        }
+        let current = lookup_visible_workflow(store, workflow_id, &CallerVisibility::default())
+            .map_err(|_| unauthorized())?
+            .ok_or_else(unauthorized)?;
+        if current.source_kind != WorkflowSourceKind::User || !current.active {
+            return Err(unauthorized());
+        }
+        if current.definition_json.as_bytes() != raw {
+            return Err(AdapterError("definition_conflict".into()));
+        }
+        let assets = read_workflow_assets(store, workflow_id, current.revision)
+            .map_err(|_| unauthorized())?;
+        let replacement_str = std::str::from_utf8(replacement).map_err(|_| unauthorized())?;
+        let admitted = admit_workflow(
+            replacement_str,
+            &current.payloads_json,
+            &assets,
+            &port.validation,
+        )
+        .map_err(|_| unauthorized())?;
+        if cancel.is_cancelled() {
+            return Err(unauthorized());
+        }
+        let tx_id = format!("db-{}", intent.operation_id);
+        store
+            .fence_local_definition_apply(intent, &intent.owner, &tx_id)
+            .map_err(|_| unauthorized())?;
+        update_user_workflow(store, &admitted, Some(current.revision))
+            .map_err(|_| AdapterError("definition_conflict".into()))?;
+        if cancel.is_cancelled() {
+            return Err(unauthorized());
+        }
+        store
+            .settle_fenced_local_definition_apply(
+                intent,
+                &intent.owner,
+                &tx_id,
+                &DefinitionApplySettlement::Committed {
+                    new_revision: intent.new_revision.clone(),
+                },
+            )
+            .map_err(|_| unauthorized())?;
+        return Ok(intent.new_revision.clone());
+    }
     let record = store
         .begin_local_definition_apply(intent, &intent.owner)
         .map_err(|_| unauthorized())?;

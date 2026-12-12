@@ -34,19 +34,19 @@ impl TurnRunner for BlockingTurn {
 async fn embedded_cancel_records_intent_while_model_call_is_blocked() {
     let temporary_home = test_short_socket::home();
     let home = temporary_home.path().canonicalize().unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: [
+    let ctx = Composition::from_parts(
+        Default::default(),
+        [
             ("PATH".into(), "/usr/bin:/bin".into()),
             ("HOME".into(), home.to_string_lossy().into_owned()),
         ]
         .into_iter()
         .collect(),
-        home: home.clone(),
-        cwd: home.clone(),
-        app_root: home.join(".noko/nokoapp"),
-        executable: std::env::current_exe().unwrap(),
-    };
+        home.clone(),
+        home.clone(),
+        home.join(".noko/nokoapp"),
+        std::env::current_exe().unwrap(),
+    );
     let cancel = CancellationToken::new();
     let (mut ui, worker) = connect_embedded(&ctx, cancel.clone()).await.unwrap();
     let runner = Arc::new(BlockingTurn::default());
@@ -149,14 +149,14 @@ async fn embedded_intervention_publishes_message_and_fences_stale_epoch() {
 
     let temporary_home = test_short_socket::home();
     let home = temporary_home.path().canonicalize().unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: home.clone(),
-        cwd: home.clone(),
-        app_root: home.join(".noko/nokoapp"),
-        executable: std::env::current_exe().unwrap(),
-    };
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        home.clone(),
+        home.clone(),
+        home.join(".noko/nokoapp"),
+        std::env::current_exe().unwrap(),
+    );
     let cancel = CancellationToken::new();
     let (mut ui, worker) = connect_embedded(&ctx, cancel.clone()).await.unwrap();
     let dir = noko_app_core::paths::HostPaths {

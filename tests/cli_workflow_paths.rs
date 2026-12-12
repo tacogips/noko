@@ -1,9 +1,14 @@
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 use noko_surface::{Availability, Binding, SurfaceKind, catalog};
-use std::process::Command;
 fn boolean_option(option: &str) -> bool {
     matches!(
         option,
         "--executable"
+            | "--compact"
             | "--structure"
             | "--strict-host"
             | "--exclude-mutable"
@@ -52,24 +57,19 @@ fn value(option: &str) -> &'static str {
 }
 #[test]
 fn workflow_paths_match_catalog() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let source = root.join("fixture-source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
-    let registered = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .args([
-            "workflow",
-            "register",
-            source.to_str().unwrap(),
-            "--mutable",
-        ])
-        .env("HOME", &root)
-        .current_dir(&root)
+    let registered = env
+        .command()
+        .args(["workflow", "register", source.to_str().unwrap()])
+        .current_dir(root)
         .output()
         .unwrap();
     assert!(
@@ -141,9 +141,6 @@ fn workflow_paths_match_catalog() {
                         args.push("other-snapshot");
                     }
                 }
-                if *path == "noko workflow register" && option != Some(&"--mutable") {
-                    args.push("--mutable");
-                }
                 if *path == "noko workflow restore" && option != Some(&"--yes") {
                     args.push("--yes");
                 }
@@ -153,10 +150,10 @@ fn workflow_paths_match_catalog() {
                         args.push(value(option));
                     }
                 }
-                let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+                let output = env
+                    .command()
                     .args(&args)
-                    .env("HOME", &root)
-                    .current_dir(&root)
+                    .current_dir(root)
                     .output()
                     .unwrap();
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -166,14 +163,58 @@ fn workflow_paths_match_catalog() {
                         *path,
                         "noko workflow definition prune" | "noko workflow definition purge-history"
                     ))
-                    || *path == "noko workflow list"
+                    || (*path == "noko workflow list" && option != Some(&"--source"))
                     || *path == "noko workflow package"
-                    || (*path == "noko workflow checkout"
-                        && matches!(option, Some(&"--source" | &"--destination")))
+                    || (*path == "noko workflow checkout" && option == Some(&"--source"))
                 {
                     output.status.success()
+                } else if *path == "noko workflow import" {
+                    output.status.code() == Some(1)
+                        && stderr.trim()
+                            == format!(
+                                "cannot inspect '{}': No such file or directory (os error 2)",
+                                root.join("missing-fixture").display()
+                            )
+                } else if matches!(
+                    *path,
+                    "noko workflow register" | "noko workflow update" | "noko workflow consolidate"
+                ) && option != Some(&"--expected-revision")
+                {
+                    let input = if *path == "noko workflow update" {
+                        "source"
+                    } else if option == Some(&"--replacement") {
+                        "fixture"
+                    } else {
+                        "missing-fixture"
+                    };
+                    output.status.code() == Some(1)
+                        && stderr.trim()
+                            == format!(
+                                "workflow materialization failed: cannot inspect '{}': No such file or directory (os error 2)",
+                                root.join(input).display()
+                            )
                 } else {
                     let message = match (*path, option.copied()) {
+                        ("noko workflow list", Some("--source")) => {
+                            "invalid --source (expected user|package)"
+                        }
+                        ("noko workflow update", Some("--expected-revision")) => {
+                            "invalid --expected-revision"
+                        }
+                        ("noko workflow validate", Some("--file")) => {
+                            "cannot specify both a workflow id and --file"
+                        }
+                        ("noko workflow self-improve", Some("--source-session-id")) => {
+                            "specify --dry-run or --yes"
+                        }
+                        ("noko workflow self-improve", _) => "--source-session-id is required",
+                        ("noko workflow manifest validate", Some("--working-dir")) => {
+                            "No such file or directory (os error 2)"
+                        }
+                        ("noko workflow manifest validate", _) => "Is a directory (os error 21)",
+                        ("noko workflow show" | "noko workflow export", _) => {
+                            "unknown workflow 'missing-fixture'"
+                        }
                         (
                             "noko workflow validate"
                             | "noko workflow inspect"
@@ -185,58 +226,50 @@ fn workflow_paths_match_catalog() {
                         {
                             "invalid workflow path"
                         }
+                        ("noko workflow run", _) => "unknown workflow",
                         (
-                            "noko workflow register"
-                            | "noko workflow consolidate"
-                            | "noko workflow manifest validate",
-                            _,
-                        ) => "No such file or directory (os error 2)",
-                        (
-                            "noko workflow update"
-                            | "noko workflow delete"
+                            "noko workflow delete"
                             | "noko workflow activate"
                             | "noko workflow deactivate",
-                            Some("--origin-id"),
-                        ) => "catalog selection failed: InvalidOrigin",
+                            _,
+                        ) => "workflow 'missing-fixture' not found",
                         (
-                            "noko workflow update"
-                            | "noko workflow delete"
-                            | "noko workflow activate"
-                            | "noko workflow deactivate"
-                            | "noko workflow versions"
+                            "noko workflow versions"
                             | "noko workflow versions --before-snapshot"
                             | "noko workflow version"
                             | "noko workflow restore",
                             _,
-                        ) => "catalog selection failed: NotFound",
+                        ) => "unknown workflow 'missing-fixture'",
                         ("noko workflow version show" | "noko workflow version diff", _) => {
-                            "workflow history requires an owned mutable workflow"
+                            "unknown workflow 'missing-fixture'"
                         }
-                        ("noko workflow checkout", Some("--from" | "--dest" | "--to"))
-                        | ("noko workflow create", Some("--source" | "--destination")) => {
+                        ("noko workflow checkout", Some("--from"))
+                        | ("noko workflow create", Some("--source")) => {
                             "destination already exists; use --overwrite"
-                        }
-                        ("noko workflow checkout", Some("--overwrite" | "--force" | "--yes"))
-                        | ("noko workflow create", None | Some("--overwrite")) => {
-                            "destination overlaps source workflow"
                         }
                         (
                             "noko workflow validate"
                             | "noko workflow inspect"
                             | "noko workflow usage"
-                            | "noko workflow run"
                             | "noko workflow status"
                             | "noko workflow checkout"
-                            | "noko workflow create"
-                            | "noko workflow self-improve",
+                            | "noko workflow create",
                             _,
-                        ) => "unknown workflow",
+                        ) => "unknown workflow 'missing-fixture'",
                         (path, _) if path.starts_with("noko workflow definition ") => {
-                            "unknown workflow"
+                            "unknown workflow 'missing-fixture'"
                         }
                         _ => panic!("missing expected result for {path} {option:?}"),
                     };
-                    !output.status.success() && stderr.trim() == message
+                    let usage_error = matches!(
+                        (*path, option.copied()),
+                        ("noko workflow list", Some("--source"))
+                            | ("noko workflow update", Some("--expected-revision"))
+                            | ("noko workflow validate", Some("--file"))
+                            | ("noko workflow self-improve", _)
+                    );
+                    output.status.code() == Some(if usage_error { 2 } else { 1 })
+                        && stderr.lines().next() == Some(message)
                 };
                 if !expected
                     || ["unsupported", "not supported"]
@@ -251,7 +284,7 @@ fn workflow_paths_match_catalog() {
             }
         }
     }
-    assert_eq!(paths, 35, "workflow catalog count changed");
+    assert_eq!(paths, 38, "workflow catalog count changed");
     assert!(
         errors.is_empty(),
         "workflow dispatch/option failures:\n{}",
@@ -260,26 +293,19 @@ fn workflow_paths_match_catalog() {
 }
 #[test]
 fn workflow_registration_overwrite_and_list_description() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let source = root.join("source");
     std::fs::create_dir(&source).unwrap();
     let definition = source.join("workflow.json");
     std::fs::write(
         &definition,
-        r#"{"id":"fixture","description":"original","nodes":[]}"#,
+        r#"{"id":"fixture","description":"original","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &root)
-            .current_dir(&root)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| env.command().args(args).current_dir(root).output().unwrap();
     let path = source.to_str().unwrap();
-    let first = run(&["workflow", "register", path, "--mutable"]);
+    let first = run(&["workflow", "register", path]);
     assert!(
         first.status.success(),
         "{}",
@@ -287,10 +313,10 @@ fn workflow_registration_overwrite_and_list_description() {
     );
     std::fs::write(
         &definition,
-        r#"{"id":"fixture","description":"updated","nodes":[]}"#,
+        r#"{"id":"fixture","description":"updated","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
-    let replacement = run(&["workflow", "register", path, "--mutable", "--overwrite"]);
+    let replacement = run(&["workflow", "register", path, "--overwrite"]);
     assert!(
         replacement.status.success(),
         "{}",
@@ -325,22 +351,17 @@ fn workflow_registration_overwrite_and_list_description() {
 }
 #[test]
 fn workflow_lifecycle_and_definition_operations() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let source = root.join("source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
     let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &root)
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        let output = env.command().args(args).current_dir(root).output().unwrap();
         assert!(
             output.status.success(),
             "{args:?}: {}",
@@ -348,12 +369,7 @@ fn workflow_lifecycle_and_definition_operations() {
         );
         output
     };
-    run(&[
-        "workflow",
-        "register",
-        source.to_str().unwrap(),
-        "--mutable",
-    ]);
+    run(&["workflow", "register", source.to_str().unwrap()]);
     for action in ["validate", "inspect"] {
         let warning = run(&[
             "workflow", action, "fixture", "--host", "remote1", "--output", "json",
@@ -362,7 +378,8 @@ fn workflow_lifecycle_and_definition_operations() {
             String::from_utf8_lossy(&warning.stderr)
                 .contains("warning: host inventory unavailable")
         );
-        let strict = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let strict = env
+            .command()
             .args([
                 "workflow",
                 action,
@@ -373,8 +390,7 @@ fn workflow_lifecycle_and_definition_operations() {
                 "--output",
                 "json",
             ])
-            .env("HOME", &root)
-            .current_dir(&root)
+            .current_dir(root)
             .output()
             .unwrap();
         assert!(!strict.status.success(), "{action} strict host should fail");
@@ -454,30 +470,18 @@ fn workflow_lifecycle_and_definition_operations() {
 }
 #[test]
 fn workflow_lifecycle_changes_activation_and_deletes() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let source = root.join("source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &root)
-            .current_dir(&root)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| env.command().args(args).current_dir(root).output().unwrap();
     for args in [
-        vec![
-            "workflow",
-            "register",
-            source.to_str().unwrap(),
-            "--mutable",
-        ],
+        vec!["workflow", "register", source.to_str().unwrap()],
         vec!["workflow", "deactivate", "fixture"],
         vec!["workflow", "activate", "fixture"],
         vec!["workflow", "delete", "fixture"],
@@ -494,15 +498,10 @@ fn workflow_lifecycle_changes_activation_and_deletes() {
 }
 #[test]
 fn workflow_copy_overwrite_and_consolidation() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &root)
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        let output = env.command().args(args).current_dir(root).output().unwrap();
         assert!(
             output.status.success(),
             "{args:?}: {}",
@@ -515,16 +514,11 @@ fn workflow_copy_overwrite_and_consolidation() {
         std::fs::create_dir(&source).unwrap();
         std::fs::write(
             source.join("workflow.json"),
-            format!(r#"{{"id":"{id}","nodes":[]}}"#),
+            format!(r#"{{"id":"{id}","nodes":[{{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{{"payload":{{"ok":true}}}}}}],"steps":[{{"id":"run","nodeId":"run"}}]}}"#),
         )
         .unwrap();
         if id != "replacement" {
-            run(&[
-                "workflow",
-                "register",
-                source.to_str().unwrap(),
-                "--mutable",
-            ]);
+            run(&["workflow", "register", source.to_str().unwrap()]);
         }
     }
     for (action, name, destination) in [
@@ -598,22 +592,17 @@ fn workflow_copy_overwrite_and_consolidation() {
 }
 #[test]
 fn workflow_definition_undo_redo_export_and_restore() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let source = root.join("source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
     let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &root)
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        let output = env.command().args(args).current_dir(root).output().unwrap();
         assert!(
             output.status.success(),
             "{args:?}: {}",
@@ -621,12 +610,16 @@ fn workflow_definition_undo_redo_export_and_restore() {
         );
         output
     };
-    run(&[
+    run(&["workflow", "register", source.to_str().unwrap()]);
+    let initial = run(&[
         "workflow",
-        "register",
-        source.to_str().unwrap(),
-        "--mutable",
+        "definition",
+        "show",
+        "fixture",
+        "--output",
+        "json",
     ]);
+    std::fs::write(root.join("initial-definition.json"), initial.stdout).unwrap();
     run(&[
         "workflow",
         "definition",
@@ -706,6 +699,8 @@ fn workflow_definition_undo_redo_export_and_restore() {
         "definition",
         "import",
         "fixture",
+        "--from-file",
+        "initial-definition.json",
         "--output",
         "json",
     ]);
@@ -732,6 +727,8 @@ fn workflow_definition_undo_redo_export_and_restore() {
         "definition",
         "import",
         "fixture",
+        "--from-file",
+        "initial-definition.json",
         "--force",
         "--output",
         "json",
@@ -805,19 +802,14 @@ fn workflow_definition_undo_redo_export_and_restore() {
 
 #[test]
 fn workflow_version_diff_and_restore() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let source = root.join("source");
     std::fs::create_dir(&source).unwrap();
     let definition = source.join("workflow.json");
-    std::fs::write(&definition, r#"{"id":"fixture","nodes":[]}"#).unwrap();
+    std::fs::write(&definition, r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#).unwrap();
     let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &root)
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        let output = env.command().args(args).current_dir(root).output().unwrap();
         assert!(
             output.status.success(),
             "{args:?}: {}",
@@ -825,15 +817,10 @@ fn workflow_version_diff_and_restore() {
         );
         output
     };
-    run(&[
-        "workflow",
-        "register",
-        source.to_str().unwrap(),
-        "--mutable",
-    ]);
+    run(&["workflow", "register", source.to_str().unwrap()]);
     std::fs::write(
         &definition,
-        r#"{"id":"fixture","description":"changed","nodes":[]}"#,
+        r#"{"id":"fixture","description":"changed","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
     run(&["workflow", "update", "fixture", source.to_str().unwrap()]);
@@ -854,11 +841,10 @@ fn workflow_version_diff_and_restore() {
     let inspected: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(!inspected.to_string().contains("changed"));
 }
-
 #[test]
 fn workflow_manifest_executable_and_output_formats() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let manifest = serde_json::json!({
         "name": "@owner/example", "version": "1.2.3",
         "integrity": {"algorithm": "sha256", "format": "noko-pkg-sha256-v1", "digest": format!("sha256:{}", "a".repeat(64))}
@@ -868,14 +854,7 @@ fn workflow_manifest_executable_and_output_formats() {
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &root)
-            .current_dir(&root)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| env.command().args(args).current_dir(root).output().unwrap();
     let output = run(&[
         "workflow",
         "manifest",
@@ -941,15 +920,10 @@ fn workflow_manifest_executable_and_output_formats() {
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
-    let output = run(&[
-        "workflow",
-        "register",
-        source.to_str().unwrap(),
-        "--mutable",
-    ]);
+    let output = run(&["workflow", "register", source.to_str().unwrap()]);
     assert!(
         output.status.success(),
         "{}",

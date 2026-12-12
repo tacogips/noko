@@ -24,8 +24,7 @@ pub(super) async fn prepare(
         return Err(PublishError::InvalidBranch);
     }
     let executable = git_executable(
-        environment.noko_git_executable.clone(),
-        environment.riela_git_executable.clone(),
+        environment.configured_git_executable.as_deref(),
         environment.path.clone(),
         &request.working_directory,
     )?;

@@ -1,5 +1,6 @@
 //! Exercises the real CLI with a synthetic Mach-O Apple Container executable.
 #![cfg(target_os = "macos")]
+#![forbid(unsafe_code)]
 
 use super::*;
 use std::os::unix::fs::PermissionsExt;
@@ -74,9 +75,7 @@ int main(int argc, char **argv) {
         "{}",
         String::from_utf8_lossy(&default.stderr)
     );
-    let config = h.root.join(".noko/config.toml");
-    fs::write(&config, format!("[sandbox.apple_container]\nenabled = true\ncli_path = {:?}\nallowed_versions = ['9.9.9']\ntrust_admin_group = true\n", cli.to_str().unwrap())).unwrap();
-    fs::set_permissions(config, fs::Permissions::from_mode(0o600)).unwrap();
+    h.home.set_config_with_extra(&format!("[sandbox.apple_container]\nenabled = true\ncli_path = {:?}\nallowed_versions = ['9.9.9']\ntrust_admin_group = true\n", cli.to_str().unwrap()));
     fs::create_dir_all(h.root.join("workflow")).unwrap();
     fs::write(
         h.root.join("workflow/node.json"),

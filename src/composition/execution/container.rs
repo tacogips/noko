@@ -13,7 +13,7 @@ pub(crate) fn storage_policy(
 ) -> Result<noko_sandbox::container_storage::ContainerStoragePolicy, String> {
     let mut policy = noko_sandbox::container_storage::ContainerStoragePolicy::default();
     for (path, private) in [
-        (ctx.home.join(".noko/config.toml"), true),
+        (ctx.config_location().path.clone(), true),
         (workspace.join(".noko/config.toml"), false),
     ] {
         let check = noko_fsafe::OwnerCheck {
@@ -213,38 +213,31 @@ fn default_target(
         }) => Some((runtime, image, runner_path)),
         None => None,
     };
+    let overrides = ctx.default_container_overrides().unwrap_or_default();
     if let Some(name) = name {
         profile_target(name)
-    } else if let Some(name) = ctx.env.get("NOKO_DEFAULT_CONTAINER_PROFILE") {
+    } else if let Some(name) = overrides.profile.as_deref() {
         profile_target(name).and_then(|(runtime, image, runner)| {
-            if ctx
-                .env
-                .get("NOKO_DEFAULT_CONTAINER_RUNTIME")
+            if overrides
+                .runtime
+                .as_deref()
                 .is_some_and(|r| parse_runtime(r).ok() != Some(runtime))
             {
                 return None;
             }
-            Some((
-                runtime,
-                ctx.env
-                    .get("NOKO_DEFAULT_CONTAINER_IMAGE")
-                    .cloned()
-                    .unwrap_or(image),
-                runner,
-            ))
+            Some((runtime, overrides.image.clone().unwrap_or(image), runner))
         })
     } else {
         let existing = stored();
-        let runtime = match ctx.env.get("NOKO_DEFAULT_CONTAINER_RUNTIME") {
+        let runtime = match overrides.runtime.as_deref() {
             Some(value) => parse_runtime(value).ok(),
             None => existing.as_ref().map(|entry| entry.0),
         };
         runtime.and_then(|runtime| {
             let same = existing.filter(|entry| entry.0 == runtime);
-            let image = ctx
-                .env
-                .get("NOKO_DEFAULT_CONTAINER_IMAGE")
-                .cloned()
+            let image = overrides
+                .image
+                .clone()
                 .or_else(|| same.as_ref().map(|entry| entry.1.clone()))?;
             Some((runtime, image, same.and_then(|entry| entry.2)))
         })
@@ -434,13 +427,18 @@ pub(crate) fn include_explicit_apple(
     definition: &noko_workflow::model::WorkflowDefinition,
     registry: &noko_sandbox::ContainerRegistry,
     inventory: &mut ContainerInventory,
-    env: &noko_sandbox::EnvMap,
+    _env: &noko_sandbox::EnvMap,
     defaults: &noko_workflow::model::WorkflowDefaults,
 ) -> Result<(), ContainerPrecheckError> {
     use noko_workflow::instance::sandbox::{ContainerSelection, Runtime};
     use noko_workflow::model::NodeKind;
+    let overrides = ctx.default_container_overrides().unwrap_or_default();
     let default = registry
-        .resolve(&noko_sandbox::ContainerSelection::Default, env, inventory)
+        .resolve(
+            &noko_sandbox::ContainerSelection::Default,
+            &overrides,
+            inventory,
+        )
         .ok()
         .filter(|target| target.runtime() == ContainerRuntime::AppleContainer);
     let store = ContainerRegistryStore::open(&ctx.app_root).ok();
@@ -647,11 +645,12 @@ pub(crate) async fn pre_dispatch_storage(
 /// it causes turns into a generic resolution failure.
 fn selected_engine(
     registry: &noko_sandbox::ContainerRegistry,
+    overrides: &noko_sandbox::DefaultContainerOverrides,
     env: &noko_sandbox::EnvMap,
     selection: Option<noko_workflow::instance::sandbox::ContainerSelection<'_>>,
     node: &noko_workflow::model::NodeId,
 ) -> Result<Option<ContainerRuntime>, ContainerPrecheckError> {
-    let runtime = selection.and_then(|selection| registry.workflow_runtime(selection, env));
+    let runtime = selection.and_then(|selection| registry.workflow_runtime(selection, overrides));
     if let Some(runtime) = runtime
         && let Err(message) = engine_endpoint(env, runtime)
     {
@@ -683,6 +682,7 @@ pub(crate) fn precheck(
     definition: &noko_workflow::model::WorkflowDefinition,
     registry: &noko_sandbox::ContainerRegistry,
     inventory: &ContainerInventory,
+    overrides: &noko_sandbox::DefaultContainerOverrides,
     env: &noko_sandbox::EnvMap,
     defaults: &noko_workflow::model::WorkflowDefaults,
 ) -> Result<ContainerUse, ContainerPrecheckError> {
@@ -710,8 +710,8 @@ pub(crate) fn precheck(
                 serde_json::from_value(value.clone())
                     .map_err(|_| ContainerPrecheckError::InvalidSandbox)?;
             let selection = sandbox.container_selection();
-            let runtime = selected_engine(registry, env, selection, &node.id)?;
-            let result = registry.resolve_workflow_sandbox(&sandbox, env, inventory);
+            let runtime = selected_engine(registry, overrides, env, selection, &node.id)?;
+            let result = registry.resolve_workflow_sandbox(&sandbox, overrides, inventory);
             if matches!(selection, Some(ContainerSelection::Default)) {
                 if let Some(WorkflowContainer::Resolved(target)) =
                     result.map_err(|error| unresolved_default(error, runtime, &node.id))?
@@ -735,8 +735,8 @@ pub(crate) fn precheck(
                 continue;
             };
             let selection = execution.container_selection();
-            let runtime = selected_engine(registry, env, selection, &node.id)?;
-            let result = registry.resolve_workflow_execution(&execution, env, inventory);
+            let runtime = selected_engine(registry, overrides, env, selection, &node.id)?;
+            let result = registry.resolve_workflow_execution(&execution, overrides, inventory);
             if matches!(selection, Some(ContainerSelection::Default)) {
                 if let WorkflowContainer::Resolved(target) =
                     result.map_err(|error| unresolved_default(error, runtime, &node.id))?

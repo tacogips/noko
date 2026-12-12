@@ -136,15 +136,16 @@ fn setup_with_delay(
 ) -> (LocalExecution, Arc<noko_store_sqlite::SqliteStore>) {
     let root = root.canonicalize().unwrap();
     let root = root.as_path();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.into(),
-        cwd: root.into(),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
-    let store = LocalSessionStore::open(None, &ctx).unwrap();
+    let env = crate::composition::execution::resolve::test_support::isolated_config_env(root, "");
+    let ctx = Composition::from_parts(
+        Default::default(),
+        env,
+        root.into(),
+        root.into(),
+        root.join("app"),
+        root.join("noko"),
+    );
+    let store = LocalSessionStore::open(&ctx).unwrap();
     let database = store.store.clone();
     let scenario: super::scenario::Scenario = serde_json::from_value(
         json!({"mode":"strict","nodes":{"start":[{"delayMs":delay_ms,"output":{}}]}}),

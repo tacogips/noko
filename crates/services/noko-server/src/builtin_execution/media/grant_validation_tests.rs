@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::builtin_execution::*;
 use noko_adapter::workflow_plugin::data::DataConfig;
 use noko_plugin::{lifecycle::PluginAdmission, manifest::Platform};
@@ -323,8 +325,8 @@ impl ExecutionFactory for BindFixture {
 async fn apple_container_server_grant_binds_then_rejects_before_spawn() {
     use noko_graphql::execution::NativeHost;
     use noko_sandbox::{
-        ContainerInventory, ContainerLimits, ContainerRuntime, EnvMap, HostPaths, NetworkPolicy,
-        SandboxBackend, SandboxIpcProfile, SandboxPolicy,
+        ContainerInventory, ContainerLimits, ContainerRuntime, DefaultContainerOverrides,
+        HostPaths, NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy,
     };
     use std::os::unix::fs::PermissionsExt;
 
@@ -398,15 +400,18 @@ async fn apple_container_server_grant_binds_then_rejects_before_spawn() {
         lifecycle: Arc::new(noko_adapter::NativeLifecycle::default()),
     };
     let id = noko_workflow::model::NodeId::new("apple").unwrap();
-    let host =
-        ServerNativeHost::from_host_config([(id.clone(), config)].into(), inventory, EnvMap::new());
+    let host = ServerNativeHost::from_host_config(
+        [(id.clone(), config)].into(),
+        inventory,
+        DefaultContainerOverrides::default(),
+    );
     let inputs = host.inputs(&id).unwrap();
     let payload =
         json!({"nodeType":"container","container":{"profile":"apple","command":["/bin/cat"]}});
     let rejection = match noko_adapter::bind_native_node(
         &payload,
         inputs.config,
-        &inputs.environment,
+        &inputs.default_container,
         &inputs.inventory,
     ) {
         Ok(_) => panic!("Apple Container bind must fail"),

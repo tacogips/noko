@@ -51,7 +51,7 @@ pub(super) async fn admission(
 
 #[cfg(target_os = "macos")]
 fn configured(ctx: &Composition) -> Result<Option<noko_sandbox::AppleCliConfig>, AppleConfigError> {
-    let path = ctx.home.join(".noko/config.toml");
+    let path = ctx.config_location().path.clone();
     let check = noko_fsafe::OwnerCheck {
         want_dir: false,
         require_single_link: true,
@@ -163,18 +163,18 @@ mod tests {
     }
 
     fn context(root: &Path) -> Composition {
-        Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: root.to_path_buf(),
-            cwd: root.to_path_buf(),
-            app_root: root.join("app"),
-            executable: root.join("noko"),
-        }
+        Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            root.to_path_buf(),
+            root.to_path_buf(),
+            root.join("app"),
+            root.join("noko"),
+        )
     }
 
     fn write_config(root: &Path, contents: &str, mode: u32) {
-        let dir = root.join(".noko");
+        let dir = root.join(".config/noko");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(&path, contents).unwrap();

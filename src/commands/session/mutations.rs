@@ -13,7 +13,8 @@ use crate::{
 };
 use noko_registry::catalog::WorkflowScope;
 use noko_session::SessionId;
-use std::path::{Path, PathBuf};
+use noko_store_sqlite::workflows::PackageScope;
+use std::path::PathBuf;
 
 pub(super) async fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, String> {
     let expected = if command.action == "rerun" { 2 } else { 1 };
@@ -36,8 +37,7 @@ pub(super) async fn run(command: &Command, ctx: &Composition) -> Result<ExitStat
         return Ok(ExitStatus::Usage);
     }
     let id = SessionId::new(command.positional[0].clone()).map_err(|e| e.to_string())?;
-    let store = LocalSessionStore::open(command.value("session-store").map(Path::new), ctx)
-        .map_err(|e| e.to_string())?;
+    let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     let owner = crate::composition::session_store::local_session_owner_id();
     let (workflow, snapshot) = store
         .store
@@ -55,21 +55,23 @@ pub(super) async fn run(command: &Command, ctx: &Composition) -> Result<ExitStat
         super::resume::check_not_retired(&store, &id)?;
         return Ok(super::terminal::print(&reply, true));
     }
-    let scope = match command.value("scope") {
-        None => WorkflowScope::Auto,
-        Some("project") => WorkflowScope::Project,
-        Some("user") => WorkflowScope::User,
+    let (scope, db_scope) = match command.value("scope") {
+        None => (WorkflowScope::Auto, None),
+        Some("project") => (WorkflowScope::Project, Some(PackageScope::Project)),
+        Some("user") => (WorkflowScope::User, Some(PackageScope::User)),
         Some(_) => return Err("invalid scope".into()),
     };
-    let definition = command.value("workflow-definition-dir").map(Path::new);
-    let reference = resolve::classify(&workflow, definition, &ctx.cwd);
+    let runtime_cfg = ctx.runtime_config().map_err(|e| e.to_string())?;
+    let db_snapshot = resolve::resolve_db_workflow(ctx, &store, &workflow, db_scope, false)
+        .map_err(|e| e.to_string())?;
+    let reference = resolve::WorkflowRef::Registered(db_snapshot.record.id);
     let execution = build::build(
         ctx,
         LocalExecutionConfig {
             sandbox_policy: None,
             working_dir: ctx.cwd.clone(),
             store,
-            artifact_root: ctx.app_root.join("artifacts"),
+            artifact_root: runtime_cfg.paths.artifact_root.clone(),
             scenario: command.value("mock-scenario").map(PathBuf::from),
             workflow_ref: reference,
             scope,

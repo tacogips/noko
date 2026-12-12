@@ -1,20 +1,14 @@
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 use serde_json::Value;
-use std::{
-    collections::BTreeSet,
-    path::Path,
-    process::{Command, Output},
-};
-fn run(home: &Path, args: &[&str]) -> Output {
-    let home = home.canonicalize().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", &home)
-        .env("NOKO_STATE_DIR", home.join("state"))
-        .current_dir(&home)
-        .args(args)
-        .output()
-        .unwrap()
+use std::{collections::BTreeSet, process::Output};
+fn run(home: &IsolatedNokoEnv, args: &[&str]) -> Output {
+    home.command().args(args).output().unwrap()
 }
-fn success(home: &Path, args: &[&str]) -> Value {
+fn success(home: &IsolatedNokoEnv, args: &[&str]) -> Value {
     let result = run(home, args);
     assert!(
         result.status.success(),
@@ -24,7 +18,7 @@ fn success(home: &Path, args: &[&str]) -> Value {
     );
     serde_json::from_slice(&result.stdout).unwrap()
 }
-fn create(home: &Path) -> String {
+fn create(home: &IsolatedNokoEnv) -> String {
     let value = success(
         home,
         &[
@@ -67,10 +61,10 @@ fn routine_paths_match_catalog() {
         .into_iter()
         .collect()
     );
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     for (path, options) in entries {
         let action = path.split_whitespace().last().unwrap();
-        let output = run(home.path(), &["routine", action, "--help"]);
+        let output = run(&home, &["routine", action, "--help"]);
         assert!(output.status.success());
         let help = String::from_utf8(output.stdout).unwrap();
         for option in options {
@@ -80,74 +74,71 @@ fn routine_paths_match_catalog() {
 }
 #[test]
 fn routine_create_list_inspect_roundtrip() {
-    let home = tempfile::tempdir().unwrap();
-    let id = create(home.path());
-    let listed = success(home.path(), &["routine", "list"]);
+    let home = IsolatedNokoEnv::new();
+    let id = create(&home);
+    let listed = success(&home, &["routine", "list"]);
     assert_eq!(listed["data"]["routines"]["routines"][0]["routineId"], id);
-    let enveloped = success(home.path(), &["routine", "list", "--output", "json"]);
+    let enveloped = success(&home, &["routine", "list", "--output", "json"]);
     assert_eq!(enveloped["records"][0]["routineId"], id);
     assert!(enveloped.get("data").is_none());
     let attached = run(
-        home.path(),
+        &home,
         &["routine", "list", "--extra-test-flag=synthetic-value"],
     );
     let actual: Value = serde_json::from_slice(&attached.stdout).unwrap();
     assert_eq!(actual["error"], "Unknown option '--extra-test-flag'");
     assert!(!String::from_utf8_lossy(&attached.stdout).contains("synthetic-value"));
     assert_eq!(
-        run(home.path(), &["routine", "list", "--output", "yaml"])
+        run(&home, &["routine", "list", "--output", "yaml"])
             .status
             .code(),
         Some(2)
     );
-    let inspected = success(home.path(), &["routine", "inspect", &id]);
+    let inspected = success(&home, &["routine", "inspect", &id]);
     assert_eq!(inspected["data"]["routine"]["routine"]["name"], "Example");
 }
 #[test]
 fn routine_enable_disable_complete_delete() {
-    let home = tempfile::tempdir().unwrap();
-    let id = create(home.path());
+    let home = IsolatedNokoEnv::new();
+    let id = create(&home);
     for (action, status) in [("disable", "DISABLED"), ("enable", "ACTIVE")] {
-        let value = success(home.path(), &["routine", action, &id]);
+        let value = success(&home, &["routine", action, &id]);
         assert_eq!(
             value["data"]["setRoutineStatus"]["routine"]["status"],
             status
         );
     }
-    let value = success(home.path(), &["routine", "complete", &id, "--note", "done"]);
+    let value = success(&home, &["routine", "complete", &id, "--note", "done"]);
     assert_eq!(
         value["data"]["completeRoutine"]["routine"]["completionNote"],
         "done"
     );
-    let value = success(home.path(), &["routine", "delete", &id]);
+    let value = success(&home, &["routine", "delete", &id]);
     assert_eq!(value["data"]["deleteRoutine"]["accepted"], true);
 }
 #[test]
 fn completing_routine_deactivates_workflow() {
-    let home = tempfile::tempdir().unwrap();
-    let source = home.path().canonicalize().unwrap().join("fixture-source");
+    let home = IsolatedNokoEnv::new();
+    let source = home.root().to_path_buf().join("fixture-source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodeRegistry":[{"id":"review","nodeFile":"review.json"}],"steps":[{"id":"review","nodeId":"review"}]}"#,
     )
     .unwrap();
-    let registered = run(
-        home.path(),
-        &[
-            "workflow",
-            "register",
-            source.to_str().unwrap(),
-            "--mutable",
-        ],
-    );
+    std::fs::write(
+        source.join("review.json"),
+        r#"{"nodeType":"agent","executionBackend":"codex-agent","model":"original","promptTemplate":"Return the result."}"#,
+    )
+    .unwrap();
+    let registered = run(&home, &["workflow", "register", source.to_str().unwrap()]);
     assert!(
         registered.status.success(),
         "{}",
         String::from_utf8_lossy(&registered.stderr)
     );
     let created = success(
-        home.path(),
+        &home,
         &[
             "routine",
             "create",
@@ -165,7 +156,7 @@ fn completing_routine_deactivates_workflow() {
     let id = created["data"]["createRoutine"]["routine"]["routineId"]
         .as_str()
         .unwrap();
-    let completed = success(home.path(), &["routine", "complete", id]);
+    let completed = success(&home, &["routine", "complete", id]);
     let diagnostics = completed["data"]["completeRoutine"]["diagnostics"]
         .as_array()
         .unwrap();
@@ -182,7 +173,7 @@ fn completing_routine_deactivates_workflow() {
             .contains("no activator configured")
     }));
     let listed = success(
-        home.path(),
+        &home,
         &[
             "workflow",
             "list",
@@ -202,10 +193,10 @@ fn completing_routine_deactivates_workflow() {
 }
 #[test]
 fn routine_set_overlap_policy_and_clear() {
-    let home = tempfile::tempdir().unwrap();
-    let id = create(home.path());
+    let home = IsolatedNokoEnv::new();
+    let id = create(&home);
     let value = success(
-        home.path(),
+        &home,
         &[
             "routine",
             "set-overlap-policy",
@@ -221,7 +212,7 @@ fn routine_set_overlap_policy_and_clear() {
         "queue"
     );
     let value = success(
-        home.path(),
+        &home,
         &[
             "routine",
             "set-overlap-policy",
@@ -233,9 +224,9 @@ fn routine_set_overlap_policy_and_clear() {
 }
 #[test]
 fn routine_schedule_and_every_conflict_exit_2() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     let output = run(
-        home.path(),
+        &home,
         &[
             "routine",
             "create",
@@ -255,10 +246,10 @@ fn routine_schedule_and_every_conflict_exit_2() {
 }
 #[test]
 fn routine_limit_out_of_range_exit_2() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     for limit in ["0", "1001"] {
         assert_eq!(
-            run(home.path(), &["routine", "list", "--limit", limit])
+            run(&home, &["routine", "list", "--limit", limit])
                 .status
                 .code(),
             Some(2)
@@ -268,18 +259,16 @@ fn routine_limit_out_of_range_exit_2() {
 
 #[test]
 fn routine_unknown_id_exits_1() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     assert_eq!(
-        run(home.path(), &["routine", "inspect", "missing"])
-            .status
-            .code(),
+        run(&home, &["routine", "inspect", "missing"]).status.code(),
         Some(1)
     );
 }
 
 #[test]
 fn routine_unknown_options_use_compatible_error_envelope() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     for action in [
         "create",
         "list",
@@ -290,7 +279,7 @@ fn routine_unknown_options_use_compatible_error_envelope() {
         "delete",
         "set-overlap-policy",
     ] {
-        let output = run(home.path(), &["routine", action, "--unknown-option"]);
+        let output = run(&home, &["routine", action, "--unknown-option"]);
         assert_eq!(output.status.code(), Some(1), "{action}");
         assert!(output.stderr.is_empty(), "{action}");
         let actual: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -305,7 +294,7 @@ fn routine_unknown_options_use_compatible_error_envelope() {
         );
     }
     assert_eq!(
-        run(home.path(), &["routine", "list", "--output", "yaml"])
+        run(&home, &["routine", "list", "--output", "yaml"])
             .status
             .code(),
         Some(2)
@@ -314,22 +303,21 @@ fn routine_unknown_options_use_compatible_error_envelope() {
 
 #[test]
 fn routine_event_root_actions_preserve_target_and_results() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let home = IsolatedNokoEnv::new();
+    let root = home.root().to_path_buf();
     // An explicit routine store does not initialize the application's private root.
     // The full event-backed schema still requires that host configuration root.
-    let app_root = root.join(".noko/nokoapp");
+    let app_root = home.home_dir().join(".noko/nokoapp");
     std::fs::create_dir_all(&app_root).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let events = root.join("events");
-    std::fs::create_dir(&events).unwrap();
+    let events = home.event_root();
     let working = root.to_str().unwrap();
     let created = success(
-        &root,
+        &home,
         &[
             "routine",
             "create",
@@ -343,8 +331,6 @@ fn routine_event_root_actions_preserve_target_and_results() {
             "30m",
             "--routine-store",
             "routines",
-            "--event-root",
-            "events",
             "--working-dir",
             working,
         ],
@@ -359,15 +345,13 @@ fn routine_event_root_actions_preserve_target_and_results() {
     }
     for (action, expected) in [("disable", "DISABLED"), ("enable", "ACTIVE")] {
         let result = success(
-            &root,
+            &home,
             &[
                 "routine",
                 action,
                 id,
                 "--routine-store",
                 "routines",
-                "--event-root",
-                "events",
                 "--working-dir",
                 working,
             ],
@@ -392,15 +376,13 @@ fn routine_event_root_actions_preserve_target_and_results() {
         }
     }
     let inspected = success(
-        &root,
+        &home,
         &[
             "routine",
             "inspect",
             id,
             "--routine-store",
             "routines",
-            "--event-root",
-            "events",
             "--working-dir",
             working,
         ],
@@ -411,7 +393,7 @@ fn routine_event_root_actions_preserve_target_and_results() {
         "Synthetic task"
     );
     let overlap = success(
-        &root,
+        &home,
         &[
             "routine",
             "set-overlap-policy",
@@ -422,8 +404,6 @@ fn routine_event_root_actions_preserve_target_and_results() {
             "2",
             "--routine-store",
             "routines",
-            "--event-root",
-            "events",
             "--working-dir",
             working,
         ],
@@ -434,7 +414,7 @@ fn routine_event_root_actions_preserve_target_and_results() {
         "queue"
     );
     let completed = success(
-        &root,
+        &home,
         &[
             "routine",
             "complete",
@@ -443,8 +423,6 @@ fn routine_event_root_actions_preserve_target_and_results() {
             "done",
             "--routine-store",
             "routines",
-            "--event-root",
-            "events",
             "--working-dir",
             working,
         ],
@@ -455,15 +433,13 @@ fn routine_event_root_actions_preserve_target_and_results() {
         "done"
     );
     let deleted = success(
-        &root,
+        &home,
         &[
             "routine",
             "delete",
             id,
             "--routine-store",
             "routines",
-            "--event-root",
-            "events",
             "--working-dir",
             working,
         ],

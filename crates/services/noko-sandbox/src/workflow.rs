@@ -1,5 +1,7 @@
 //! Map workflow container declarations to host-authorized selections.
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 use noko_workflow::{
@@ -9,7 +11,7 @@ use noko_workflow::{
 
 use crate::{
     ContainerError, ContainerInventory, ContainerRegistry, ContainerRuntime, ContainerSelection,
-    ContainerTarget, EnvMap, ResolvedContainer,
+    ContainerTarget, DefaultContainerOverrides, ResolvedContainer,
 };
 
 /// A workflow container decision that must be handled by container dispatch.
@@ -49,7 +51,7 @@ impl ContainerRegistry {
     pub fn resolve_workflow_sandbox<'a>(
         &self,
         sandbox: &'a Sandbox,
-        env: &EnvMap,
+        overrides: &DefaultContainerOverrides,
         inventory: &ContainerInventory,
     ) -> Result<Option<WorkflowContainer<'a>>, WorkflowContainerError> {
         sandbox
@@ -57,7 +59,7 @@ impl ContainerRegistry {
             .map_err(WorkflowContainerError::InvalidDeclaration)?;
         sandbox
             .container_selection()
-            .map(|selection| self.resolve_workflow_selection(selection, env, inventory))
+            .map(|selection| self.resolve_workflow_selection(selection, overrides, inventory))
             .transpose()
     }
 
@@ -66,7 +68,7 @@ impl ContainerRegistry {
     pub fn resolve_workflow_execution<'a>(
         &self,
         execution: &'a ContainerExecution,
-        env: &EnvMap,
+        overrides: &DefaultContainerOverrides,
         inventory: &ContainerInventory,
     ) -> Result<WorkflowContainer<'a>, WorkflowContainerError> {
         let Some(selection) = execution.container_selection() else {
@@ -97,7 +99,7 @@ impl ContainerRegistry {
                 "container profile conflicts with runtime",
             ));
         }
-        self.resolve_workflow_selection(selection, env, inventory)
+        self.resolve_workflow_selection(selection, overrides, inventory)
     }
 
     /// The runtime a workflow selection names, before any inventory lookup.
@@ -105,16 +107,16 @@ impl ContainerRegistry {
     pub fn workflow_runtime(
         &self,
         selection: WorkflowSelection<'_>,
-        env: &EnvMap,
+        overrides: &DefaultContainerOverrides,
     ) -> Option<ContainerRuntime> {
         let selection = host_selection(selection).ok()??;
-        self.selected_runtime(&selection, env)
+        self.selected_runtime(&selection, overrides)
     }
 
     fn resolve_workflow_selection<'a>(
         &self,
         selection: WorkflowSelection<'a>,
-        env: &EnvMap,
+        overrides: &DefaultContainerOverrides,
         inventory: &ContainerInventory,
     ) -> Result<WorkflowContainer<'a>, WorkflowContainerError> {
         let Some(selection) = host_selection(selection)? else {
@@ -129,7 +131,7 @@ impl ContainerRegistry {
             return Ok(WorkflowContainer::LegacyAuto { image, runner_path });
         };
         Ok(WorkflowContainer::Resolved(
-            self.resolve(&selection, env, inventory)?,
+            self.resolve(&selection, overrides, inventory)?,
         ))
     }
 }

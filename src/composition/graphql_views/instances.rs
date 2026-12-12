@@ -1,5 +1,7 @@
 use super::{err, required, string};
-use crate::composition::{execution::resolve, instances::store};
+use crate::composition::{
+    Composition, execution::resolve, instances::store, session_store::LocalSessionStore,
+};
 use noko_graphql::{
     instance_views::{InstanceViewAction, InstanceViewSource},
     session_views::SessionViewError,
@@ -9,9 +11,10 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 pub(super) struct Instances {
+    pub ctx: Composition,
+    pub store: LocalSessionStore,
     pub home: PathBuf,
     pub cwd: PathBuf,
-    pub app_root: PathBuf,
     pub profile_root: Option<PathBuf>,
 }
 fn redacted(def: &Definition) -> Result<Value, String> {
@@ -66,16 +69,19 @@ impl Instances {
                 let workflow_scope = string(input, "workflowScope");
                 if let Some(reference) = workflow {
                     let selected_scope = match workflow_scope {
-                        Some("user") => noko_registry::catalog::WorkflowScope::User,
-                        Some("project") => noko_registry::catalog::WorkflowScope::Project,
-                        None | Some("auto") => noko_registry::catalog::WorkflowScope::Auto,
+                        Some("user") => Some(noko_store_sqlite::workflows::PackageScope::User),
+                        Some("project") => {
+                            Some(noko_store_sqlite::workflows::PackageScope::Project)
+                        }
+                        None | Some("auto") => None,
                         _ => return Err("invalid workflow scope".into()),
                     };
-                    resolve::resolve(
-                        resolve::classify(reference, None, &self.cwd),
-                        &self.cwd,
-                        &self.app_root,
+                    resolve::resolve_db_workflow(
+                        &self.ctx,
+                        &self.store,
+                        reference,
                         selected_scope,
+                        false,
                     )
                     .map_err(|e| e.to_string())?;
                 }

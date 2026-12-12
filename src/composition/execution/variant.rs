@@ -15,6 +15,7 @@ pub(super) struct VariantFactory {
     pub inner: Arc<dyn ExecutionFactory>,
     pub step_id: Option<String>,
     pub variant: String,
+    pub monitored_override: Option<Arc<dyn StepExecutionDriver>>,
 }
 impl ExecutionFactory for VariantFactory {
     fn artifact_binding(
@@ -44,25 +45,57 @@ impl ExecutionFactory for VariantFactory {
         }
         .ok_or_else(|| invalid("target step not found"))?;
         let node_id = step.node_id.clone();
-        if let Some(payload) = trusted.payloads.get_mut(&node_id) {
+        let mut applied = false;
+        if let Some(payload) = trusted.payloads.get_mut(&node_id)
+            && payload.get("promptVariants").is_some()
+        {
             apply_variant(payload, &self.variant)?;
-        } else {
-            let mut authored = trusted.definition.authored().clone();
-            let node = authored
-                .nodes
-                .iter_mut()
-                .chain(&mut authored.node_registry)
-                .find(|node| node.id == node_id)
-                .ok_or_else(|| invalid("target node not found"))?;
+            applied = true;
+        }
+        let mut authored = trusted.definition.authored().clone();
+        if let Some(node) = authored
+            .nodes
+            .iter_mut()
+            .chain(&mut authored.node_registry)
+            .find(|node| node.id == node_id)
+        {
             let mut value = serde_json::to_value(&*node).map_err(|_| invalid("invalid node"))?;
-            apply_variant(&mut value, &self.variant)?;
-            *node = serde_json::from_value(value).map_err(|_| invalid("invalid prompt variant"))?;
-            let mut definition = noko_workflow::model::WorkflowDefinition::materialize(authored)
-                .map_err(|_| invalid("invalid workflow"))?;
-            if let Some(pin) = trusted.definition.source_pin() {
-                definition = definition.with_source_pin(pin.clone());
+            if value.get("promptVariants").is_some() {
+                apply_variant(&mut value, &self.variant)?;
+                *node =
+                    serde_json::from_value(value).map_err(|_| invalid("invalid prompt variant"))?;
+                applied = true;
+            } else if let Some(payload) = trusted.payloads.get(&node_id)
+                && let Some(prompt) = payload
+                    .get("promptTemplate")
+                    .or_else(|| payload.get("prompt"))
+                    .and_then(|v| v.as_str())
+                && let Some(obj) = value.as_object_mut()
+            {
+                if obj.contains_key("promptTemplate") {
+                    obj.insert(
+                        "promptTemplate".into(),
+                        serde_json::Value::String(prompt.into()),
+                    );
+                } else if obj.contains_key("prompt") {
+                    obj.insert("prompt".into(), serde_json::Value::String(prompt.into()));
+                }
+                if let Ok(updated) = serde_json::from_value(value) {
+                    *node = updated;
+                }
             }
-            trusted.definition = definition;
+            if applied {
+                let mut definition =
+                    noko_workflow::model::WorkflowDefinition::materialize(authored)
+                        .map_err(|_| invalid("invalid workflow"))?;
+                if let Some(pin) = trusted.definition.source_pin() {
+                    definition = definition.with_source_pin(pin.clone());
+                }
+                trusted.definition = definition;
+            }
+        }
+        if !applied {
+            return Err(invalid("unknown prompt variant"));
         }
         Ok(trusted)
     }
@@ -77,7 +110,11 @@ impl ExecutionFactory for VariantFactory {
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
     ) -> Result<DispatchDriver, ExecutionRejection> {
-        self.inner.driver(workflow, payloads)
+        let dispatch = self.inner.driver(workflow, payloads)?;
+        Ok(match &self.monitored_override {
+            Some(driver) => dispatch.with_monitored_driver(driver.clone()),
+            None => dispatch,
+        })
     }
     fn driver_for_owner(
         &self,
@@ -85,7 +122,11 @@ impl ExecutionFactory for VariantFactory {
         payloads: &NodePayloads,
         owner: &AuthenticatedOwner,
     ) -> Result<DispatchDriver, ExecutionRejection> {
-        self.inner.driver_for_owner(workflow, payloads, owner)
+        let dispatch = self.inner.driver_for_owner(workflow, payloads, owner)?;
+        Ok(match &self.monitored_override {
+            Some(driver) => dispatch.with_monitored_driver(driver.clone()),
+            None => dispatch,
+        })
     }
     fn selects_registered_driver(
         &self,
@@ -126,6 +167,7 @@ fn apply_variant(payload: &mut serde_json::Value, variant: &str) -> Result<(), E
     let object = payload
         .as_object_mut()
         .ok_or_else(|| invalid("invalid node payload"))?;
+    object.remove("promptVariants");
     object.extend(selected);
     Ok(())
 }

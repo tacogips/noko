@@ -41,6 +41,8 @@ pub(crate) struct LocalExecution {
     pub(super) monitored: Arc<dyn StepExecutionDriver>,
     pub(super) identity: String,
     pub(super) temporary: Option<tempfile::TempDir>,
+    #[allow(dead_code)] // Keeps staged DB catalog bundle alive for this execution.
+    pub(super) staged_catalog: Option<tempfile::TempDir>,
     pub(super) callee_preparer: Option<Arc<super::external_callee::CalleePreparer>>,
     #[allow(dead_code)] // Keeps native execution resources alive for this host.
     pub(super) native_lifecycle: Option<Arc<noko_adapter::NativeLifecycle>>,
@@ -73,6 +75,30 @@ impl LocalExecution {
             store: self.store.store.clone(),
             clock: Arc::new(noko_clock::SystemClock),
         }
+    }
+
+    /// Validate a resolved workflow definition and its node payloads before reserving a remote
+    /// takeover attempt.
+    pub(crate) fn validate_workflow(&self, name: &str) -> Result<(), ExecutionRejection> {
+        let trusted = self.factory.resolve(name, None)?;
+        let context = noko_workflow::validate::ValidationContext {
+            catalog: &trusted.catalog,
+            actions: &trusted.actions,
+        };
+        noko_workflow::validate::DefaultValidator
+            .validate_with_payloads(trusted.definition, &trusted.payloads, &context)
+            .map(|_| ())
+            .map_err(|issues| ExecutionRejection {
+                code: "INVALID_WORKFLOW".into(),
+                message: format!(
+                    "workflow validation failed: invalid workflow ({})",
+                    issues
+                        .iter()
+                        .map(|issue| format!("{}: {}", issue.code, issue.message))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            })
     }
 
     /// Prepare the cross-workflow and external callees of a claimed work run, as
@@ -140,6 +166,7 @@ impl LocalExecution {
             monitored,
             identity,
             temporary: None,
+            staged_catalog: None,
             callee_preparer: None,
             native_lifecycle: None,
         })
@@ -277,6 +304,7 @@ impl LocalExecution {
                 inner: execution.factory.clone(),
                 step_id: None,
                 variant: variant.clone(),
+                monitored_override: None,
             })
         } else {
             execution.factory.clone()
@@ -382,29 +410,55 @@ impl LocalExecution {
             None
         };
         let execution = fork.as_ref().unwrap_or(self);
-        let factory: Arc<dyn ExecutionFactory> = if let Some(variant) = host.prompt_variant {
-            Arc::new(super::variant::VariantFactory {
-                inner: execution.factory.clone(),
-                step_id: None,
-                variant,
-            })
-        } else {
-            execution.factory.clone()
-        };
+        let (factory, monitored): (Arc<dyn ExecutionFactory>, Arc<dyn StepExecutionDriver>) =
+            if let Some(variant) = host.prompt_variant {
+                let probe = super::variant::VariantFactory {
+                    inner: execution.factory.clone(),
+                    step_id: None,
+                    variant: variant.clone(),
+                    monitored_override: None,
+                };
+                let trusted = probe.resolve(&input.workflow_name, None)?;
+                let validated = noko_workflow::validate::DefaultValidator
+                    .validate_with_payloads(
+                        trusted.definition.clone(),
+                        &trusted.payloads,
+                        &noko_workflow::validate::ValidationContext {
+                            catalog: &trusted.catalog,
+                            actions: &trusted.actions,
+                        },
+                    )
+                    .map_err(|issues| ExecutionRejection {
+                        code: "INVALID_EXECUTION".into(),
+                        message: issues
+                            .iter()
+                            .map(|i| format!("{}: {}", i.code, i.message))
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    })?;
+                let rebuilt: Arc<dyn StepExecutionDriver> =
+                    Arc::new(probe.monitored_driver(&validated, &trusted.payloads)?);
+                (
+                    Arc::new(super::variant::VariantFactory {
+                        inner: execution.factory.clone(),
+                        step_id: None,
+                        variant,
+                        monitored_override: Some(rebuilt.clone()),
+                    }),
+                    rebuilt,
+                )
+            } else {
+                (execution.factory.clone(), execution.monitored.clone())
+            };
         if let Some(preparer) = &execution.callee_preparer {
             let trusted = factory.resolve(&input.workflow_name, None)?;
             preparer.prepare(&trusted.definition).await?;
         }
-        let provider = local_provider(
-            &execution.store,
-            factory,
-            &execution.identity,
-            execution.monitored.clone(),
-        )
-        .map_err(|message| ExecutionRejection {
-            code: "INVALID_EXECUTION".into(),
-            message: message.into(),
-        })?;
+        let provider = local_provider(&execution.store, factory, &execution.identity, monitored)
+            .map_err(|message| ExecutionRejection {
+                code: "INVALID_EXECUTION".into(),
+                message: message.into(),
+            })?;
         provider
             .execute_linked_workflow(
                 &local_owner(),
@@ -431,33 +485,61 @@ impl LocalExecution {
             None
         };
         let execution = fork.as_ref().unwrap_or(self);
-        let mut factory: Arc<dyn ExecutionFactory> =
+        let base_factory: Arc<dyn ExecutionFactory> =
             Arc::new(super::single_step::SingleStepFactory {
                 inner: execution.factory.clone(),
                 step_id: step_id.to_owned(),
                 config,
             });
-        if let Some(variant) = &host.prompt_variant {
-            factory = Arc::new(super::variant::VariantFactory {
-                inner: factory,
-                step_id: Some(step_id.to_owned()),
-                variant: variant.clone(),
-            });
-        }
+        let (factory, monitored): (Arc<dyn ExecutionFactory>, Arc<dyn StepExecutionDriver>) =
+            if let Some(variant) = &host.prompt_variant {
+                let probe = super::variant::VariantFactory {
+                    inner: base_factory.clone(),
+                    step_id: Some(step_id.to_owned()),
+                    variant: variant.clone(),
+                    monitored_override: None,
+                };
+                let trusted = probe.resolve(&input.workflow_name, None)?;
+                let validated = noko_workflow::validate::DefaultValidator
+                    .validate_with_payloads(
+                        trusted.definition.clone(),
+                        &trusted.payloads,
+                        &noko_workflow::validate::ValidationContext {
+                            catalog: &trusted.catalog,
+                            actions: &trusted.actions,
+                        },
+                    )
+                    .map_err(|issues| ExecutionRejection {
+                        code: "INVALID_EXECUTION".into(),
+                        message: issues
+                            .iter()
+                            .map(|i| format!("{}: {}", i.code, i.message))
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    })?;
+                let rebuilt: Arc<dyn StepExecutionDriver> =
+                    Arc::new(probe.monitored_driver(&validated, &trusted.payloads)?);
+                (
+                    Arc::new(super::variant::VariantFactory {
+                        inner: base_factory,
+                        step_id: Some(step_id.to_owned()),
+                        variant: variant.clone(),
+                        monitored_override: Some(rebuilt.clone()),
+                    }),
+                    rebuilt,
+                )
+            } else {
+                (base_factory, execution.monitored.clone())
+            };
         if let Some(preparer) = &execution.callee_preparer {
             let trusted = factory.resolve(&input.workflow_name, None)?;
             preparer.prepare(&trusted.definition).await?;
         }
-        let provider = local_provider(
-            &execution.store,
-            factory,
-            &execution.identity,
-            execution.monitored.clone(),
-        )
-        .map_err(|message| ExecutionRejection {
-            code: "INVALID_EXECUTION".into(),
-            message: message.into(),
-        })?;
+        let provider = local_provider(&execution.store, factory, &execution.identity, monitored)
+            .map_err(|message| ExecutionRejection {
+                code: "INVALID_EXECUTION".into(),
+                message: message.into(),
+            })?;
         provider
             .execute_controlled_workflow(&local_owner(), input, None, controls)
             .await

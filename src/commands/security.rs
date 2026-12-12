@@ -5,7 +5,7 @@ use crate::{
     composition::Composition,
 };
 use noko_server::passkeys::{PasskeyError, PasskeyService};
-use std::{future::Future, path::PathBuf, pin::Pin};
+use std::{future::Future, pin::Pin};
 use tokio_util::sync::CancellationToken;
 
 struct Auth {
@@ -84,13 +84,15 @@ impl Invocation for Auth {
                 eprintln!("NOKO_WEB_ORIGIN is required");
                 return ExitStatus::Usage;
             };
-            let home = ctx
-                .env
-                .get("NOKO_WEB_AUTH_ROOT")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| ctx.home.clone());
-            let result =
-                PasskeyService::new(&home, origin).and_then(|service| self.run(&service, origin));
+            let web_auth_root = match ctx.runtime_config() {
+                Ok(cfg) => cfg.paths.web_auth_root.clone(),
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitStatus::Usage;
+                }
+            };
+            let result = PasskeyService::at_root(&web_auth_root, origin)
+                .and_then(|service| self.run(&service, origin));
             match result {
                 Ok(()) => ExitStatus::Success,
                 Err(error) => {
@@ -151,5 +153,52 @@ impl Auth {
             _ => return Err(PasskeyError::InvalidRequest),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noko_fsafe::{PrivateDirOptions, ensure_private_dir, write_private};
+    use noko_sandbox::EnvMap;
+
+    #[tokio::test]
+    async fn auth_uses_configured_web_auth_root_and_ignores_env_var() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let xdg = root.join("xdg");
+        let configured_auth = root.join("configured-auth");
+        let ignored_auth = root.join("ignored-env-auth");
+        let config_path = xdg.join("noko/config.toml");
+        ensure_private_dir(config_path.parent().unwrap(), &PrivateDirOptions::default()).unwrap();
+        let toml = format!(
+            "[paths]\nweb_auth_root = {}\n",
+            toml::Value::String(configured_auth.display().to_string())
+        );
+        write_private(&config_path, toml.as_bytes()).unwrap();
+
+        let mut env = EnvMap::new();
+        env.insert("XDG_CONFIG_HOME".into(), xdg.display().to_string());
+        env.insert("NOKO_WEB_ORIGIN".into(), "https://noko.example.test".into());
+        env.insert(
+            "NOKO_WEB_AUTH_ROOT".into(),
+            ignored_auth.display().to_string(),
+        );
+
+        let ctx = Composition::from_parts(
+            Default::default(),
+            env,
+            root.clone(),
+            root.clone(),
+            root.join("app"),
+            root.join("noko"),
+        );
+
+        let cmd = parse(TopLevel::Auth, &["invite".into(), "alice".into()]).unwrap();
+        let status = cmd.execute(&ctx, CancellationToken::new()).await;
+        assert_eq!(status, ExitStatus::Success);
+        assert!(configured_auth.join("credentials.json").exists());
+        assert!(!configured_auth.join(".noko/web-auth").exists());
+        assert!(!ignored_auth.exists());
     }
 }

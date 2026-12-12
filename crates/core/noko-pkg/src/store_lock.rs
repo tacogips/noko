@@ -18,6 +18,8 @@ pub enum StoreLockError {
     Invalid,
     #[error("read-only package locking is unsupported on this platform")]
     Unsupported,
+    #[error("package store lock is already held exclusively")]
+    WouldBlock,
 }
 
 /// Holds the package-root descriptor and the corresponding advisory lock.
@@ -38,6 +40,27 @@ impl StoreGuard {
 
     #[cfg(not(unix))]
     pub fn shared(_root: Root) -> Result<Self, StoreLockError> {
+        Err(StoreLockError::Unsupported)
+    }
+
+    /// Attempt shared access without waiting for an exclusive owner.
+    #[cfg(unix)]
+    pub fn try_shared(root: Root) -> Result<Self, StoreLockError> {
+        use rustix::fs::{self, Mode, OFlags};
+        let directory = pinned_directory(&root)?;
+        require_exact_name(&root)?;
+        let file = fs::openat(
+            &directory,
+            LOCK_NAME,
+            OFlags::RDONLY | LOCK_FLAGS,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        Self::acquire_inner(root, file.into(), LockMode::Shared, true)
+    }
+
+    #[cfg(not(unix))]
+    pub fn try_shared(_root: Root) -> Result<Self, StoreLockError> {
         Err(StoreLockError::Unsupported)
     }
 
@@ -88,6 +111,16 @@ impl StoreGuard {
 
     #[cfg(unix)]
     fn acquire(root: Root, file: std::fs::File, mode: LockMode) -> Result<Self, StoreLockError> {
+        Self::acquire_inner(root, file, mode, false)
+    }
+
+    #[cfg(unix)]
+    fn acquire_inner(
+        root: Root,
+        file: std::fs::File,
+        mode: LockMode,
+        nonblocking: bool,
+    ) -> Result<Self, StoreLockError> {
         use std::os::unix::fs::MetadataExt;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.nlink() != 1 {
@@ -98,7 +131,13 @@ impl StoreGuard {
             ino: metadata.ino(),
         };
         let lock = LockFile::from_file(file);
-        lock.lock(mode)?;
+        if nonblocking {
+            if !lock.try_lock(mode)? {
+                return Err(StoreLockError::WouldBlock);
+            }
+        } else {
+            lock.lock(mode)?;
+        }
         let guard = Self {
             root,
             _lock: lock,
@@ -145,6 +184,18 @@ impl StoreGuard {
         &self.root
     }
 
+    /// Check for a pending package transaction while holding the store lock.
+    pub fn has_pending_journal(&self) -> Result<bool, StoreLockError> {
+        self.require_current_lock()?;
+        match self.root.stat_at(crate::pkgtxn::JOURNAL_NAME) {
+            Ok(_) => Ok(true),
+            Err(FsafeError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Run a consumer while retaining the guard through the callback.
     pub fn with_locked<T>(&self, consumer: impl FnOnce(&Root) -> T) -> T {
         consumer(&self.root)
@@ -189,6 +240,24 @@ fn require_exact_name(root: &Root) -> Result<(), StoreLockError> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn try_shared_reports_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = || Root::open(&dir.path().canonicalize().unwrap(), true, None).unwrap();
+        let exclusive = StoreGuard::exclusive(root()).unwrap();
+        assert!(matches!(
+            StoreGuard::try_shared(root()),
+            Err(StoreLockError::WouldBlock)
+        ));
+        drop(exclusive);
+        let shared = StoreGuard::try_shared(root()).unwrap();
+        assert!(!shared.has_pending_journal().unwrap());
+        std::fs::write(dir.path().join(crate::pkgtxn::JOURNAL_NAME), b"pending").unwrap();
+        assert!(shared.has_pending_journal().unwrap());
+        std::fs::remove_file(dir.path().join(crate::pkgtxn::JOURNAL_NAME)).unwrap();
+        assert!(!shared.has_pending_journal().unwrap());
+    }
 
     #[test]
     fn rejects_replaced_opened_inode_for_both_modes() {

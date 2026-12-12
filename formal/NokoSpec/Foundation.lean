@@ -1,4 +1,5 @@
 import NokoSpec.Foundation.CliArgs
+import NokoSpec.Foundation.ConfigPaths
 import NokoSpec.Foundation.Cron
 import NokoSpec.Foundation.Flock
 import NokoSpec.Foundation.Fsafe

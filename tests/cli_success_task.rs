@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+
+mod common;
 mod work_task_support;
 
 #[test]
@@ -8,9 +11,8 @@ fn task_decide_reject_success() {
         ids::{AttemptId, IntentId, TaskId},
         task::Task,
     };
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    let store_path = work_task_support::seed_store(&root, false, 0);
+    let env = common::config_db::IsolatedNokoEnv::new();
+    let store_path = work_task_support::seed_store(&env, false, 0);
     let db = noko_store_sqlite::schema::open(&store_path).unwrap();
     let conn = db.connection();
     let mut task = Task::new(
@@ -40,19 +42,18 @@ fn task_decide_reject_success() {
     };
     conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,payload_json,superseded_by_fence) VALUES('session','attempt','task-1','reconciled',1,?1,2)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
     drop(db);
-    let output = work_task_support::task(
-        &root,
-        &[
+    let output = env
+        .command()
+        .args([
             "task",
             "decide",
             "task-1",
             "--reject",
             "--expected-version",
             "3",
-            "--session-store",
-            store_path.to_str().unwrap(),
-        ],
-    );
+        ])
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -80,9 +81,8 @@ fn task_answer_success() {
         ids::{IntentId, TaskId},
         task::Task,
     };
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    let store_path = work_task_support::seed_store(&root, false, 0);
+    let env = common::config_db::IsolatedNokoEnv::new();
+    let store_path = work_task_support::seed_store(&env, false, 0);
     let db = noko_store_sqlite::schema::open(&store_path).unwrap();
     let conn = db.connection();
     let mut task = Task::new(
@@ -122,9 +122,9 @@ fn task_answer_success() {
     let packet = packet.sealed().unwrap();
     conn.execute("INSERT INTO work_handovers(id,task_id,session_id,payload_json,digest,status) VALUES ('handover','task-1','session',?1,?2,'sealed')", [serde_json::to_string(&packet).unwrap(), packet.digest]).unwrap();
     drop(db);
-    let output = work_task_support::task(
-        &root,
-        &[
+    let output = env
+        .command()
+        .args([
             "task",
             "answer",
             "task-1",
@@ -132,10 +132,9 @@ fn task_answer_success() {
             "approval",
             "--answer-json",
             r#"{"approved":true}"#,
-            "--session-store",
-            store_path.to_str().unwrap(),
-        ],
-    );
+        ])
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -155,24 +154,16 @@ fn task_answer_success() {
 
 #[test]
 fn session_handover_success() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    let store_path = work_task_support::seed_store(&root, false, 0);
+    let env = common::config_db::IsolatedNokoEnv::new();
+    let store_path = work_task_support::seed_store(&env, false, 0);
     let db = noko_store_sqlite::schema::open(&store_path).unwrap();
     db.connection().execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation) VALUES ('session','attempt','task-1','running',1)", []).unwrap();
     drop(db);
-    let output = work_task_support::task(
-        &root,
-        &[
-            "session",
-            "handover",
-            "session",
-            "--reason",
-            "manual",
-            "--session-store",
-            store_path.to_str().unwrap(),
-        ],
-    );
+    let output = env
+        .command()
+        .args(["session", "handover", "session", "--reason", "manual"])
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "{}",

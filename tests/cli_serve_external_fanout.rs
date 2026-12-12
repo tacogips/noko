@@ -1,11 +1,15 @@
-#[path = "support/isolated_home.rs"]
-mod isolated_home;
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
+
+use config_db::IsolatedNokoEnv;
 
 use std::{
     io::{Read, Write},
     net::TcpStream,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -46,19 +50,19 @@ fn graphql(host: &str, port: u16, token: &str, body: &str) -> serde_json::Value 
     serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
 
-fn start_server(root: &Path) -> (Server, String, u16) {
-    let child = Command::new(env!("CARGO_BIN_EXE_noko"))
+fn start_server(env: &IsolatedNokoEnv) -> (Server, String, u16) {
+    let root = env.root();
+    let child = env
+        .command()
         .args(["serve", "--port", "0", "--working-dir"])
         .arg(root)
-        .env("HOME", root)
-        .env("NOKO_STATE_DIR", root.join(".noko"))
         .current_dir(root)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut server = Server(child);
-    let config = root.join(".noko/serve-web.json");
+    let config = env.home_dir().join(".noko/serve-web.json");
     let deadline = Instant::now() + Duration::from_secs(90);
     let (host, port) = loop {
         if let Ok(bytes) = std::fs::read(&config)
@@ -88,19 +92,11 @@ fn start_server(root: &Path) -> (Server, String, u16) {
 fn run_external_fanout(nested: bool) {
     use noko_server::api_keys::{ApiKeyIssue, ApiKeyStore, KeyPurpose};
 
-    let home = isolated_home::socket_root();
-    let root = home.path().canonicalize().unwrap();
-    let project_workflows = root.join(".noko/workflows");
-    let app_root = root.join(".noko/nokoapp");
-    let user_home = app_root.join("workflows");
-    std::fs::create_dir_all(&app_root).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
+    let fixtures = root.join("fixtures");
     workflow(
-        &project_workflows,
+        &fixtures,
         "parent",
         serde_json::json!({
             "id":"parent",
@@ -129,10 +125,10 @@ fn run_external_fanout(nested: bool) {
             "steps":[{"id":"worker","nodeId":"worker"}]
         })
     };
-    workflow(&user_home.join("workflows"), "worker", worker);
+    workflow(&fixtures, "worker", worker);
     if nested {
         workflow(
-            &user_home.join("workflows"),
+            &fixtures,
             "leaf",
             serde_json::json!({
                 "id":"leaf",
@@ -141,7 +137,14 @@ fn run_external_fanout(nested: bool) {
             }),
         );
     }
-    let key = ApiKeyStore::new(&root)
+    #[cfg(unix)]
+    secure_fixture(&fixtures);
+    if nested {
+        env.register_workflow_path(&fixtures.join("leaf"));
+    }
+    env.register_workflow_path(&fixtures.join("worker"));
+    env.register_workflow_path(&fixtures.join("parent"));
+    let key = ApiKeyStore::new(env.home_dir())
         .unwrap()
         .issue(
             ApiKeyIssue {
@@ -154,15 +157,37 @@ fn run_external_fanout(nested: bool) {
             chrono::Utc::now(),
         )
         .unwrap();
-    // Provision the user-scope origin before the server admits requests.
+    let (_server, host, port) = start_server(&env);
+    // The server stages database bundles at deterministic paths. Bind those actual
+    // user-scope origins before the authenticated request is admitted.
+    let staged = env
+        .database_path()
+        .parent()
+        .unwrap()
+        .join(".noko/staged-workflows");
+    let empty = staged.join("empty");
+    let sources = std::fs::read_dir(&staged)
+        .unwrap()
+        .filter_map(|entry| {
+            let directory = entry.unwrap().path();
+            let bytes = std::fs::read(directory.join("workflow.json")).ok()?;
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            Some(noko_registry::catalog::DirectSource {
+                scope: noko_registry::catalog::CatalogScope::User,
+                name: value["id"].as_str().unwrap().to_owned(),
+                directory,
+            })
+        })
+        .collect();
     let catalog = noko_registry::catalog::Catalog::new(
-        root.clone(),
-        user_home.clone(),
+        empty.clone(),
+        empty.clone(),
         noko_registry::mutable::MutableRegistry::new(
-            user_home.join("temporary-workflows"),
-            app_root.join("tmp"),
+            empty.join("temporary-workflows"),
+            empty.join("t"),
         ),
-    );
+    )
+    .with_direct_sources(sources);
     for name in if nested {
         &["worker", "leaf"][..]
     } else {
@@ -186,9 +211,6 @@ fn run_external_fanout(nested: bool) {
             .bind_owner(&entry.candidate.origin_id, &key.record.id, &digest)
             .unwrap();
     }
-    #[cfg(unix)]
-    secure_fixture(&root.join(".noko"));
-    let (_server, host, port) = start_server(&root);
     let items = if nested {
         serde_json::json!([{ "items": ["leaf"] }])
     } else {
@@ -205,7 +227,7 @@ fn run_external_fanout(nested: bool) {
         "{value}"
     );
     let store = noko_store_sqlite::SqliteStore::from_database(
-        noko_store_sqlite::schema::open(&app_root.join("sessions")).unwrap(),
+        noko_store_sqlite::schema::open_db_file(env.database_path()).unwrap(),
     );
     let session = noko_session::SessionId::new(
         value["data"]["executeWorkflow"]["sessionId"]
@@ -224,7 +246,7 @@ fn run_external_fanout(nested: bool) {
         .unwrap();
         assert_eq!(leaf_pins.len(), 1, "nested leaf must be pinned");
     }
-    let foreign_key = ApiKeyStore::new(&root)
+    let foreign_key = ApiKeyStore::new(env.home_dir())
         .unwrap()
         .issue(
             ApiKeyIssue {

@@ -1,9 +1,15 @@
 //! Composition adapters for drone orchestration.
+use crate::composition::{
+    Composition,
+    execution::resolve::{caller_visibility_for, resolve_db_workflow},
+    session_store::LocalSessionStore,
+};
 use noko_orchestrator::launcher::{CatalogEntry, WorkflowCatalogPort};
 use noko_registry::{
     catalog::{Catalog, CatalogScope, DirectSource, WorkflowQuery, WorkflowScope},
     mutable::MutableRegistry,
 };
+use noko_store_sqlite::workflows::{WorkflowListFilter, list_visible_workflows};
 use std::{collections::BTreeSet, fmt::Write, path::PathBuf, sync::Mutex};
 
 fn sorted_json_bytes(value: &serde_json::Value) -> Result<Vec<u8>, serde_json::Error> {
@@ -12,20 +18,36 @@ fn sorted_json_bytes(value: &serde_json::Value) -> Result<Vec<u8>, serde_json::E
     serde_json::to_vec(&sorted)
 }
 
+enum CatalogBackend {
+    Db(Box<Composition>),
+    Filesystem(Box<Catalog>),
+}
+
 /// Workflow discovery using the same catalog roots and selection rules as local runs.
 pub struct CompositionWorkflowCatalog {
-    catalog: Catalog,
+    backend: CatalogBackend,
     diagnostics: Mutex<Vec<String>>,
 }
 
 impl CompositionWorkflowCatalog {
+    /// Discover workflows strictly from the configured SQLite database (D39).
+    #[must_use]
+    pub fn from_composition(ctx: &Composition) -> Self {
+        Self {
+            backend: CatalogBackend::Db(Box::new(ctx.clone())),
+            diagnostics: Mutex::new(Vec::new()),
+        }
+    }
+
     #[must_use]
     pub fn new(project: PathBuf, app_root: PathBuf) -> Self {
         let home = app_root.join("workflows");
         let registry = MutableRegistry::new(home.join("temporary-workflows"), app_root.join("tmp"));
         let catalog = Catalog::new(project.clone(), home, registry);
         Self {
-            catalog: super::parents::with_installed_parents(catalog, &app_root, &project),
+            backend: CatalogBackend::Filesystem(Box::new(super::parents::with_installed_parents(
+                catalog, &app_root, &project,
+            ))),
             diagnostics: Mutex::new(Vec::new()),
         }
     }
@@ -53,7 +75,10 @@ impl CompositionWorkflowCatalog {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        self.catalog = self.catalog.with_direct_sources(sources);
+        if let CatalogBackend::Filesystem(catalog) = self.backend {
+            self.backend =
+                CatalogBackend::Filesystem(Box::new(catalog.with_direct_sources(sources)));
+        }
         Ok(self)
     }
 
@@ -73,47 +98,111 @@ impl CompositionWorkflowCatalog {
             .push(message);
     }
 
-    fn load_name(&self, name: &str) -> Option<(serde_json::Value, String)> {
-        let (_, bundle) = self
-            .catalog
-            .load_resolved(&WorkflowQuery {
-                scope: WorkflowScope::Auto,
-                name: name.to_owned(),
-                origin_id: None,
-                include_deactivated: false,
-            })
-            .ok()?;
-        // The port cannot carry detached node payloads; do not silently discard them.
-        if !bundle.node_payloads.is_empty() {
-            self.diagnostic(format!(
-                "omitting workflow {name}: detached node payloads cannot be represented by the catalog port"
-            ));
-            return None;
-        }
-        let definition = serde_json::to_value(bundle.workflow).ok()?;
-        let bytes = sorted_json_bytes(&definition).ok()?;
+    fn digest_value(definition: &serde_json::Value) -> Option<String> {
+        let bytes = sorted_json_bytes(definition).ok()?;
         let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
         let mut hash = String::with_capacity(64);
         for byte in digest.as_ref() {
             write!(&mut hash, "{byte:02x}").ok()?;
         }
-        Some((definition, hash))
+        Some(hash)
+    }
+
+    fn load_name(&self, name: &str) -> Option<(serde_json::Value, String)> {
+        match &self.backend {
+            CatalogBackend::Db(ctx) => {
+                let store = match LocalSessionStore::open(ctx) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        self.diagnostic(format!("workflow catalog unavailable: {error}"));
+                        return None;
+                    }
+                };
+                let snapshot = resolve_db_workflow(ctx, &store, name, None, false).ok()?;
+                let has_detached_payloads =
+                    serde_json::from_str::<serde_json::Value>(&snapshot.record.payloads_json)
+                        .ok()
+                        .and_then(|value| value.as_object().map(|map| !map.is_empty()))
+                        .unwrap_or(false);
+                if has_detached_payloads {
+                    self.diagnostic(format!(
+                        "omitting workflow {name}: detached node payloads cannot be represented by the catalog port"
+                    ));
+                    return None;
+                }
+                let definition: serde_json::Value =
+                    serde_json::from_str(&snapshot.record.definition_json).ok()?;
+                let hash = Self::digest_value(&definition)?;
+                Some((definition, hash))
+            }
+            CatalogBackend::Filesystem(catalog) => {
+                let (_, bundle) = catalog
+                    .load_resolved(&WorkflowQuery {
+                        scope: WorkflowScope::Auto,
+                        name: name.to_owned(),
+                        origin_id: None,
+                        include_deactivated: false,
+                    })
+                    .ok()?;
+                // The port cannot carry detached node payloads; do not silently discard them.
+                if !bundle.node_payloads.is_empty() {
+                    self.diagnostic(format!(
+                        "omitting workflow {name}: detached node payloads cannot be represented by the catalog port"
+                    ));
+                    return None;
+                }
+                let definition = serde_json::to_value(bundle.workflow).ok()?;
+                let hash = Self::digest_value(&definition)?;
+                Some((definition, hash))
+            }
+        }
     }
 }
 
 impl WorkflowCatalogPort for CompositionWorkflowCatalog {
     fn list(&self) -> Vec<CatalogEntry> {
-        let entries = match self.catalog.list() {
-            Ok(entries) => entries,
-            Err(error) => {
-                self.diagnostic(format!("workflow catalog unavailable: {error}"));
-                return Vec::new();
+        let names: BTreeSet<String> = match &self.backend {
+            CatalogBackend::Db(ctx) => {
+                let store = match LocalSessionStore::open(ctx) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        self.diagnostic(format!("workflow catalog unavailable: {error}"));
+                        return Vec::new();
+                    }
+                };
+                let visibility = caller_visibility_for(&ctx.cwd, None);
+                let records = match list_visible_workflows(
+                    &store.store,
+                    &WorkflowListFilter {
+                        visibility,
+                        source_kind: None,
+                        package_name: None,
+                        active: Some(true),
+                        query: None,
+                    },
+                ) {
+                    Ok(records) => records,
+                    Err(error) => {
+                        self.diagnostic(format!("workflow catalog unavailable: {error}"));
+                        return Vec::new();
+                    }
+                };
+                records.into_iter().map(|record| record.id).collect()
+            }
+            CatalogBackend::Filesystem(catalog) => {
+                let entries = match catalog.list() {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        self.diagnostic(format!("workflow catalog unavailable: {error}"));
+                        return Vec::new();
+                    }
+                };
+                entries
+                    .into_iter()
+                    .map(|entry| entry.candidate.workflow_name)
+                    .collect()
             }
         };
-        let names: BTreeSet<_> = entries
-            .into_iter()
-            .map(|entry| entry.candidate.workflow_name)
-            .collect();
         names
             .into_iter()
             .filter_map(|name| {

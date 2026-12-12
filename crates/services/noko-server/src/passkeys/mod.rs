@@ -94,13 +94,17 @@ pub struct PasskeyService {
 
 impl PasskeyService {
     pub fn new(home: &Path, origin: &str) -> Result<Self, PasskeyError> {
+        Self::at_root(&home.join(".noko/web-auth"), origin)
+    }
+
+    pub fn at_root(root: &Path, origin: &str) -> Result<Self, PasskeyError> {
         let origin = validate_origin(origin)?;
         let rp_id = origin.domain().ok_or(PasskeyError::InvalidOrigin)?;
         let webauthn = WebauthnBuilder::new(rp_id, &origin)
             .and_then(|builder| builder.rp_name("Noko").build())
             .map_err(|_| PasskeyError::InvalidOrigin)?;
         let origin = origin.origin().ascii_serialization();
-        let store = Store::new(home, &origin)?;
+        let store = Store::at_root(root, &origin)?;
         store.read()?;
         Ok(Self {
             origin,

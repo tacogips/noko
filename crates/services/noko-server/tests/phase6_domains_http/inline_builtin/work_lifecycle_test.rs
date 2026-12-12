@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 
 use std::{future::Future, num::NonZeroUsize, os::unix::fs::PermissionsExt, pin::Pin, sync::Arc};
@@ -17,7 +19,7 @@ use noko_runner::{
         execution::{StagedStepOutput, StepExecutionDriver, StepFailure},
     },
 };
-use noko_sandbox::{ContainerInventory, EnvMap};
+use noko_sandbox::{ContainerInventory, DefaultContainerOverrides};
 use noko_server::builtin_execution::{NativeServerConfig, serve_catalog_with_work};
 use noko_server::work_execution::{HumanFullRerunAuthority, work_channel_with_human_authority};
 use noko_session::{
@@ -422,7 +424,7 @@ async fn graphql_request_during_step(immediate: bool, repeat: bool) {
             linux_brokers: BTreeMap::new(),
             nodes: BTreeMap::new(),
             inventory: ContainerInventory::default(),
-            environment: EnvMap::new(),
+            default_container: DefaultContainerOverrides::default(),
         },
         builtins,
         restricted_machine: false,

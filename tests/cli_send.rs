@@ -1,5 +1,11 @@
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
+
+use config_db::IsolatedNokoEnv;
 use std::process::Command;
-fn run(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+fn run(home: &IsolatedNokoEnv, args: &[&str]) -> std::process::Output {
     use std::{
         process::Stdio,
         time::{Duration, Instant},
@@ -8,8 +14,9 @@ fn run(home: &std::path::Path, args: &[&str]) -> std::process::Output {
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("HOME", home.canonicalize().unwrap())
-        .current_dir(home)
+        .env("HOME", home.home_dir())
+        .env("XDG_CONFIG_HOME", home.xdg_dir())
+        .current_dir(home.home_dir())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -28,11 +35,8 @@ fn run(home: &std::path::Path, args: &[&str]) -> std::process::Output {
 
 #[test]
 fn send_detach_without_host_exit1() {
-    let home = tempfile::Builder::new()
-        .prefix("nk-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let out = run(home.path(), &["send", "task", "--detach"]);
+    let home = IsolatedNokoEnv::new();
+    let out = run(&home, &["send", "task", "--detach"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("persistent host"));
 }
@@ -40,11 +44,8 @@ fn send_detach_without_host_exit1() {
 #[test]
 fn send_exits_when_host_fails_before_receipt() {
     use std::{os::unix::fs::PermissionsExt, sync::Arc};
-    let home = tempfile::Builder::new()
-        .prefix("nk-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let home = IsolatedNokoEnv::new();
+    let root = home.home_dir().to_path_buf();
     let bot = root.join(".noko/nokoapp/bot");
     std::fs::create_dir_all(&bot).unwrap();
     for path in [root.join(".noko"), root.join(".noko/nokoapp"), bot.clone()] {
@@ -59,7 +60,7 @@ fn send_exits_when_host_fails_before_receipt() {
             .unwrap();
     db.connection().execute_batch("CREATE TRIGGER fail_claim BEFORE UPDATE OF status ON inbox WHEN NEW.status = 'claimed' BEGIN SELECT RAISE(FAIL, 'simulated host failure'); END;").unwrap();
     drop(db);
-    let out = run(&root, &["send", "Inspect project"]);
+    let out = run(&home, &["send", "Inspect project"]);
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -77,11 +78,8 @@ fn interrupted_before_dispatch_receipt_leaves_no_active_drone() {
         process::Stdio,
         time::{Duration, Instant},
     };
-    let home = tempfile::Builder::new()
-        .prefix("nk-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let home = IsolatedNokoEnv::new();
+    let root = home.home_dir().to_path_buf();
     let bot = root.join(".noko/nokoapp/bot");
     std::fs::create_dir_all(&bot).unwrap();
     for path in [root.join(".noko"), root.join(".noko/nokoapp"), bot.clone()] {
@@ -99,22 +97,17 @@ fn interrupted_before_dispatch_receipt_leaves_no_active_drone() {
         .unwrap(),
     )
     .unwrap();
-    let config = root.join(".noko/config.toml");
-    std::fs::write(
-        &config,
-        format!(
-            "[bots]\nenabled = true\nmock_scenario = {:?}\n",
-            scenario.to_str().unwrap()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    home.set_config_with_extra(&format!(
+        "[bots]\nenabled = true\nmock_scenario = {:?}\n",
+        scenario.to_str().unwrap()
+    ));
     let lock = noko_flock::LockFile::open(&bot.join("submission.lock")).unwrap();
     lock.lock(noko_flock::LockMode::Exclusive).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
         .args(["send", "Inspect project", "--output", "jsonl"])
         .env_clear()
         .env("HOME", &root)
+        .env("XDG_CONFIG_HOME", home.xdg_dir())
         .env("PATH", "/usr/bin:/bin")
         .env("NOKO_SEND_READY_NOTIFY", "1")
         .current_dir(&root)
@@ -187,18 +180,14 @@ fn interrupted_before_dispatch_receipt_leaves_no_active_drone() {
 }
 #[test]
 fn send_bot_flag_superseded_exit2() {
-    let home = tempfile::Builder::new()
-        .prefix("nk-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let out = run(home.path(), &["send", "task", "--bot", "main"]);
+    let home = IsolatedNokoEnv::new();
+    let out = run(&home, &["send", "task", "--bot", "main"]);
     assert_eq!(out.status.code(), Some(2));
 }
 
 #[test]
 fn serve_with_bots_enabled_holds_host_lock() {
     use std::{
-        os::unix::fs::PermissionsExt,
         process::Stdio,
         time::{Duration, Instant},
     };
@@ -209,20 +198,16 @@ fn serve_with_bots_enabled_holds_host_lock() {
             let _ = self.0.wait();
         }
     }
-    let home = tempfile::Builder::new()
-        .prefix("nk-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let path = home.path().canonicalize().unwrap();
+    let home = IsolatedNokoEnv::new();
+    let path = home.home_dir().to_path_buf();
     std::fs::create_dir(path.join(".noko")).unwrap();
-    let config = path.join(".noko/config.toml");
-    std::fs::write(&config, "[bots]\nenabled = true\n").unwrap();
-    std::fs::set_permissions(config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    home.set_config_with_extra("[bots]\nenabled = true\n");
     let child = Command::new(env!("CARGO_BIN_EXE_noko"))
         .args(["serve", "--port", "0"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &path)
+        .env("XDG_CONFIG_HOME", home.xdg_dir())
         .current_dir(&path)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -244,14 +229,8 @@ fn serve_with_bots_enabled_holds_host_lock() {
 
 #[test]
 fn send_jsonl_error_frame_is_typed() {
-    let home = tempfile::Builder::new()
-        .prefix("nk-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let out = run(
-        home.path(),
-        &["send", "task", "--detach", "--output", "jsonl"],
-    );
+    let home = IsolatedNokoEnv::new();
+    let out = run(&home, &["send", "task", "--detach", "--output", "jsonl"]);
     assert_eq!(out.status.code(), Some(1));
     let frame: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(frame["type"], "error");
@@ -265,20 +244,17 @@ fn send_jsonl_error_frame_is_typed() {
 
 #[test]
 fn send_rejects_more_than_eight_dependencies() {
-    let home = tempfile::Builder::new()
-        .prefix("nk-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let home = IsolatedNokoEnv::new();
     let mut args = vec!["send", "task"];
     for _ in 0..9 {
         args.extend(["--after", "018f0000-0000-7000-8000-000000000001"]);
     }
-    let out = run(home.path(), &args);
+    let out = run(&home, &args);
     assert_eq!(out.status.code(), Some(2));
 }
 
 struct Serve {
-    home: tempfile::TempDir,
+    home: IsolatedNokoEnv,
     child: std::process::Child,
 }
 impl Serve {
@@ -288,11 +264,8 @@ impl Serve {
             process::Stdio,
             time::{Duration, Instant},
         };
-        let home = tempfile::Builder::new()
-            .prefix("nk-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let path = home.path().canonicalize().unwrap();
+        let home = IsolatedNokoEnv::new();
+        let path = home.home_dir().to_path_buf();
         std::fs::create_dir(path.join(".noko")).unwrap();
         let bot_dir = path.join(".noko/nokoapp/bot");
         std::fs::create_dir_all(&bot_dir).unwrap();
@@ -311,21 +284,16 @@ impl Serve {
             .unwrap(),
         )
         .unwrap();
-        let config = path.join(".noko/config.toml");
-        std::fs::write(
-            &config,
-            format!(
-                "[bots]\nenabled = true\nmock_scenario = {:?}\n",
-                scenario.to_str().unwrap()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        home.set_config_with_extra(&format!(
+            "[bots]\nenabled = true\nmock_scenario = {:?}\n",
+            scenario.to_str().unwrap()
+        ));
         let child = Command::new(env!("CARGO_BIN_EXE_noko"))
             .args(["serve", "--port", "0"])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &path)
+            .env("XDG_CONFIG_HOME", home.xdg_dir())
             .current_dir(&path)
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -346,7 +314,7 @@ impl Serve {
         host
     }
     fn run(&self, args: &[&str]) -> std::process::Output {
-        run(self.home.path(), args)
+        run(&self.home, args)
     }
 }
 impl Drop for Serve {
@@ -379,16 +347,15 @@ fn send_task_streams_output_to_stdout_exit0() {
 #[test]
 fn send_failed_drone_exit1() {
     let host = Serve::new(task_route());
-    let dir = host.home.path().join(".noko/workflows/failing");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/drones/complete/workflow.json"
-        ),
-        dir.join("workflow.json"),
-    )
+    let source = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/drones/complete/workflow.json"
+    ))
     .unwrap();
+    let mut workflow: serde_json::Value = serde_json::from_str(&source).unwrap();
+    workflow["id"] = "failing".into();
+    host.home
+        .register_workflow_json("failing", &workflow.to_string());
     let out = host.run(&["send", "Inspect project", "--workflow", "failing"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(

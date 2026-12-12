@@ -48,7 +48,7 @@ pub(crate) fn parse(_: TopLevel, argv: &[String]) -> Parsed {
     }))
 }
 pub(crate) fn help(_: TopLevel) -> &'static str {
-    "Usage: noko workflow-call <caller-workflow> <target-workflow> [options]\nOptions: --workflow-definition-dir DIR --variables JSON|@FILE --message-json JSON --message-file FILE --session-store DIR --artifact-root DIR --timeout-ms N --max-steps N --mock-scenario FILE --resume-step-exec ID --continue-session ID --prompt-variant NAME"
+    "Usage: noko workflow-call <caller-workflow> <target-workflow> [options]\nOptions: --variables JSON|@FILE --message-json JSON --message-file FILE --timeout-ms N --max-steps N --mock-scenario FILE --resume-step-exec ID --continue-session ID --prompt-variant NAME"
 }
 impl Invocation for WorkflowCall {
     fn execute<'a>(
@@ -57,22 +57,36 @@ impl Invocation for WorkflowCall {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
-            use crate::composition::execution::{provider::ResolvedCaller, resolve};
-            let dir = self
-                .options
-                .get("workflow-definition-dir")
-                .map(std::path::Path::new);
-            let reference = resolve::classify(&self.caller, dir, &ctx.cwd);
-            let caller = match resolve::resolve(
-                reference,
-                &ctx.cwd,
-                &ctx.app_root,
-                noko_registry::catalog::WorkflowScope::Auto,
-            ) {
-                Ok(caller) => ResolvedCaller {
-                    name: caller.name,
-                    id: caller.id,
-                },
+            use crate::composition::{
+                execution::{provider::ResolvedCaller, resolve},
+                session_store::{LocalSessionStore, SessionStoreError},
+            };
+            let store = match LocalSessionStore::open(ctx) {
+                Ok(store) => store,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return if matches!(error, SessionStoreError::Config(_)) {
+                        ExitStatus::Usage
+                    } else {
+                        ExitStatus::Failure
+                    };
+                }
+            };
+            let caller = match resolve::resolve_db_workflow(ctx, &store, &self.caller, None, false)
+            {
+                Ok(snapshot) => {
+                    let id = match noko_workflow::model::WorkflowId::new(&snapshot.record.id) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            eprintln!("{error}");
+                            return ExitStatus::Failure;
+                        }
+                    };
+                    ResolvedCaller {
+                        name: snapshot.record.id,
+                        id,
+                    }
+                }
                 Err(error) => {
                     eprintln!("{error}");
                     return ExitStatus::Failure;

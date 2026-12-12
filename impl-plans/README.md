@@ -91,6 +91,14 @@ Large features are split into multiple related plans with cross-references.
 
 | Plan | Completed | Design Reference |
 |------|-----------|------------------|
+| [cli-skills-01-root-and-workflow.md](completed/cli-skills-01-root-and-workflow.md) | 2026-12-13 | `design-docs/specs/design-cli-skills.md` (§1–§3), `design-docs/specs/command.md` (§1.1, §2–§4), `design-docs/specs/design-config-db-workflows.md` (§1–§5) |
+| [cli-skills-02-services-and-catalog.md](completed/cli-skills-02-services-and-catalog.md) | 2026-12-13 | `design-docs/specs/design-cli-skills.md` (§2.2, §3), `design-docs/specs/command.md` (§1.1, §2–§4), `design-docs/specs/design-config-db-workflows.md` (§2, §4) |
+| [cli-skills-03-maintenance-config-security.md](completed/cli-skills-03-maintenance-config-security.md) | 2026-12-13 | `design-docs/specs/design-cli-skills.md` (§2–§3), `design-docs/specs/design-config-db-workflows.md` (§2–§3), `design-docs/specs/command.md` (§1.1, §2–§4) |
+| [cli-skills-04-extensions.md](completed/cli-skills-04-extensions.md) | 2026-12-13 | `design-docs/specs/design-cli-skills.md` (§2–§3), `design-docs/specs/command.md` (§1.1, §2–§4.0), `design-docs/specs/decisions.md` (`D12`, `D25`, `D38`, `D39`) |
+| [cli-skills-05-embed-and-cli-dispatch.md](completed/cli-skills-05-embed-and-cli-dispatch.md) | 2026-12-13 | `design-docs/specs/design-cli-skills.md` (§4–§5, §6.1–§6.2, §7.1), `design-docs/specs/command.md` (§2) |
+| [cli-skills-06-skill-integration-tests.md](completed/cli-skills-06-skill-integration-tests.md) | 2026-12-13 | `design-docs/specs/design-cli-skills.md` (§5, §7.2–§7.3) |
+| [cli-skills-07-help-contract-and-docs-sync.md](completed/cli-skills-07-help-contract-and-docs-sync.md) | 2026-12-13 | `design-docs/specs/design-cli-skills.md` (§6.1, §6.3, §7.3) |
+| [d39-13a-tests-workflow-package-run.md](completed/d39-13a-tests-workflow-package-run.md) | 2026-12-13 | `design-docs/specs/design-config-db-workflows.md` (§5.1–§5.4, §8), `design-docs/specs/decisions.md` (`D39`) |
 | [d20-git-transport-no-effect.md](completed/d20-git-transport-no-effect.md) | 2026-12-01 | `design-docs/specs/design-server-cli-bots-ask.md`, `design-docs/specs/design-workflow-runner.md` |
 | [w3-lean-google-gmail-oauth.md](completed/w3-lean-google-gmail-oauth.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#3.1, #5, #6) |
 | [w3-lean-google-docs-cal-mkt-svc.md](completed/w3-lean-google-docs-cal-mkt-svc.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#3.2-#3.6, #6.2) |
@@ -220,6 +228,7 @@ This inventory includes historical and dispatch files; their presence in `active
 - [impl-04b-p4b-core-crates-dispatch.json](active/impl-04b-p4b-core-crates-dispatch.json)
 - [impl-05-cont-pkg-registry-dispatch.json](active/impl-05-cont-pkg-registry-dispatch.json)
 - [impl-05-p5-work-dirtxn-retention-pkg-registry-dispatch.json](active/impl-05-p5-work-dirtxn-retention-pkg-registry-dispatch.json)
+- [noko-cli-skills-dispatch.json](active/noko-cli-skills-dispatch.json)
 - [noko-plan-wave-1-dispatch.json](active/noko-plan-wave-1-dispatch.json)
 - [noko-plan-wave-3-dispatch.json](active/noko-plan-wave-3-dispatch.json)
 - [noko-plan-wave-6-dispatch.json](active/noko-plan-wave-6-dispatch.json)
@@ -390,8 +399,16 @@ This inventory includes historical and dispatch files; their presence in `active
 ### Completed
 
 - [.gitkeep](completed/.gitkeep)
+- [cli-skills-01-root-and-workflow.md](completed/cli-skills-01-root-and-workflow.md)
+- [cli-skills-02-services-and-catalog.md](completed/cli-skills-02-services-and-catalog.md)
+- [cli-skills-03-maintenance-config-security.md](completed/cli-skills-03-maintenance-config-security.md)
+- [cli-skills-04-extensions.md](completed/cli-skills-04-extensions.md)
+- [cli-skills-05-embed-and-cli-dispatch.md](completed/cli-skills-05-embed-and-cli-dispatch.md)
+- [cli-skills-06-skill-integration-tests.md](completed/cli-skills-06-skill-integration-tests.md)
+- [cli-skills-07-help-contract-and-docs-sync.md](completed/cli-skills-07-help-contract-and-docs-sync.md)
 - [d20-git-config-admission.md](completed/d20-git-config-admission.md)
 - [d20-git-transport-no-effect.md](completed/d20-git-transport-no-effect.md)
+- [d39-13a-tests-workflow-package-run.md](completed/d39-13a-tests-workflow-package-run.md)
 - [p0-01-workspace-buildinfo-clock.md](completed/p0-01-workspace-buildinfo-clock.md)
 - [p0-02-noko-redact.md](completed/p0-02-noko-redact.md)
 - [p0-03-noko-fsafe.md](completed/p0-03-noko-fsafe.md)

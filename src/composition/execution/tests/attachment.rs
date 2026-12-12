@@ -97,21 +97,19 @@ async fn staged_media_attachment_is_dispatched_and_revalidated_on_recovery() {
     )
     .unwrap();
     let reference = bindings[&NodeId::new("audio").unwrap()][0].clone();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.join("home"),
-        cwd: root.join("work"),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
-    let resolved = resolve::resolve(
-        WorkflowRef::Path(root.join("workflow")),
-        &ctx.cwd,
-        &ctx.app_root,
-        WorkflowScope::Auto,
-    )
-    .unwrap();
+    let env = resolve::test_support::isolated_config_env(&root, "");
+    let ctx = Composition::from_parts(
+        Default::default(),
+        env,
+        root.join("home"),
+        root.join("work"),
+        root.join("app"),
+        root.join("noko"),
+    );
+    let store = LocalSessionStore::open(&ctx).unwrap();
+    let wf_id = resolve::test_support::register_bundle(&store, &root.join("workflow"));
+    let (resolved, _stage) =
+        resolve::stage_db_catalog(&ctx, &store, &wf_id, WorkflowScope::Auto, false).unwrap();
     let grant = MediaGrant {
         output_root: artifacts.join("media").canonicalize().unwrap(),
         max_input_bytes: 25_000_000,
@@ -132,7 +130,6 @@ async fn staged_media_attachment_is_dispatched_and_revalidated_on_recovery() {
         default_provider: None,
         timeout: Duration::from_secs(5),
     };
-    let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
     let (built, name, _) = build_with_overrides(
         &ctx,
         LocalExecutionConfig {
@@ -141,10 +138,11 @@ async fn staged_media_attachment_is_dispatched_and_revalidated_on_recovery() {
             store: LocalSessionStore {
                 store: store.store.clone(),
                 locks: store.locks.clone(),
+                database_path: store.database_path.clone(),
             },
             artifact_root: artifacts,
             scenario: None,
-            workflow_ref: WorkflowRef::Path(root.join("workflow")),
+            workflow_ref: WorkflowRef::Registered(wf_id),
             scope: WorkflowScope::Auto,
         },
         &HostOverrides {
@@ -182,6 +180,7 @@ async fn staged_media_attachment_is_dispatched_and_revalidated_on_recovery() {
         LocalSessionStore {
             store: store.store.clone(),
             locks: store.locks.clone(),
+            database_path: store.database_path.clone(),
         },
         factory,
         built.monitored.clone(),

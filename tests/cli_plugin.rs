@@ -1,7 +1,10 @@
-use std::process::Command;
+#![forbid(unsafe_code)]
+
+mod common;
+use common::config_db::IsolatedNokoEnv;
 
 #[cfg(unix)]
-fn linked_plugin(home: &std::path::Path, commands: &str) -> tempfile::TempDir {
+fn linked_plugin(home: &IsolatedNokoEnv, commands: &str) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     let source = tempfile::tempdir().expect("plugin source");
     std::fs::create_dir(source.path().join("bin")).unwrap();
@@ -17,12 +20,11 @@ fn linked_plugin(home: &std::path::Path, commands: &str) -> tempfile::TempDir {
         format!("id='fixture'\nname='Fixture'\nversion='1.0.0'\n{commands}"),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let output = home
+        .command()
         .args(["plugin", "link"])
         .arg(source.path().canonicalize().unwrap())
-        .env("HOME", home.canonicalize().unwrap())
-        .env("NOKO_STATE_DIR", home.join("state"))
-        .current_dir(home.canonicalize().unwrap())
+        .current_dir(home.home_dir().canonicalize().unwrap())
         .output()
         .expect("link fixture");
     assert!(output.status.success(), "{output:?}");
@@ -31,7 +33,9 @@ fn linked_plugin(home: &std::path::Path, commands: &str) -> tempfile::TempDir {
 
 #[test]
 fn plugin_search_lists_official() {
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let home = IsolatedNokoEnv::new();
+    let output = home
+        .command()
         .args(["plugin", "search", "gmail"])
         .output()
         .expect("run plugin search");
@@ -47,12 +51,12 @@ async fn plugin_exec_offline_zero_network() {
         .expect(0)
         .mount(&server)
         .await;
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
+    home.set_config_with_extra(&format!("[plugin.catalog]\nurl = {:?}\n", server.uri()));
     let project = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let output = home
+        .command()
         .args(["plugin", "exec", "example", "--offline"])
-        .env("HOME", home.path().canonicalize().unwrap())
-        .env("NOKO_PLUGIN_REGISTRY_URL", server.uri())
         .current_dir(project.path().canonicalize().unwrap())
         .output()
         .expect("run plugin exec");
@@ -66,14 +70,14 @@ async fn plugin_exec_offline_zero_network() {
 #[cfg(target_os = "macos")]
 #[test]
 fn plugin_exec_child_exit_passthrough() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     let source = linked_plugin(
-        home.path(),
+        &home,
         "[[commands]]\nname='reader'\nexecutable='bin/run'\nflags=[]\n",
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let output = home
+        .command()
         .args(["plugin", "exec", "reader", "--", "forwarded"])
-        .env("HOME", home.path().canonicalize().unwrap())
         .current_dir(source.path().canonicalize().unwrap())
         .output()
         .unwrap();
@@ -83,11 +87,11 @@ fn plugin_exec_child_exit_passthrough() {
 /// PluginSystem.lean: `effectiveExecConfig_project_cannot_relax_denials`.
 #[test]
 fn plugin_config_project_cannot_allow() {
-    let home = tempfile::tempdir().expect("home");
+    let home = IsolatedNokoEnv::new();
     let project = tempfile::tempdir().expect("project");
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let output = home
+        .command()
         .args(["plugin", "config", "allow", "writer", "--scope", "project"])
-        .env("HOME", home.path().canonicalize().unwrap())
         .current_dir(project.path().canonicalize().unwrap())
         .output()
         .expect("run config");
@@ -98,11 +102,13 @@ fn plugin_config_project_cannot_allow() {
 /// PluginSystem.lean: `effectiveExecConfig_project_cannot_disable_sandbox`.
 #[test]
 fn plugin_config_set_sandbox_user_only() {
-    let home = tempfile::tempdir().expect("home");
+    let home = IsolatedNokoEnv::new();
+    let original_config = std::fs::read(home.config_path()).unwrap();
     let project = tempfile::tempdir().expect("project");
     let release = format!("fixture@1.2.3+sha256:{}", "a".repeat(64));
     for scope in ["project", "user"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let output = home
+            .command()
             .args([
                 "plugin",
                 "config",
@@ -113,7 +119,6 @@ fn plugin_config_set_sandbox_user_only() {
                 "--scope",
                 scope,
             ])
-            .env("HOME", home.path().canonicalize().unwrap())
             .current_dir(project.path().canonicalize().unwrap())
             .output()
             .expect("run config");
@@ -132,7 +137,8 @@ fn plugin_config_set_sandbox_user_only() {
         "fixture@bad+sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "fixture@1.2.3+sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let output = home
+            .command()
             .args([
                 "plugin",
                 "config",
@@ -141,7 +147,6 @@ fn plugin_config_set_sandbox_user_only() {
                 "--release",
                 invalid,
             ])
-            .env("HOME", home.path().canonicalize().unwrap())
             .current_dir(project.path().canonicalize().unwrap())
             .output()
             .expect("run config");
@@ -151,20 +156,21 @@ fn plugin_config_set_sandbox_user_only() {
         );
     }
     assert!(!project.path().join(".noko/config.toml").exists());
-    assert!(!home.path().join(".noko/config.toml").exists());
+    assert!(!home.home_dir().join(".noko/config.toml").exists());
+    assert_eq!(std::fs::read(home.config_path()).unwrap(), original_config);
 }
 
 #[cfg(unix)]
 #[test]
 fn plugin_exec_list() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     let source = linked_plugin(
-        home.path(),
+        &home,
         "[[commands]]\nname='reader'\nexecutable='bin/run'\nflags=[]\n",
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let output = home
+        .command()
         .args(["plugin", "exec", "--list"])
-        .env("HOME", home.path().canonicalize().unwrap())
         .current_dir(source.path().canonicalize().unwrap())
         .output()
         .unwrap();
@@ -183,22 +189,22 @@ async fn plugin_exec_denied_before_download() {
         .expect(0)
         .mount(&server)
         .await;
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     let source = linked_plugin(
-        home.path(),
+        &home,
         "[[commands]]\nname='reader'\nexecutable='bin/run'\nargs=['digest']\nflags=[]\n",
     );
-    let denied = Command::new(env!("CARGO_BIN_EXE_noko"))
+    home.set_config_with_extra(&format!("[plugin.catalog]\nurl = {:?}\n", server.uri()));
+    let denied = home
+        .command()
         .args(["plugin", "config", "deny", "reader digest"])
-        .env("HOME", home.path().canonicalize().unwrap())
         .current_dir(source.path().canonicalize().unwrap())
         .output()
         .unwrap();
     assert!(denied.status.success(), "{denied:?}");
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let output = home
+        .command()
         .args(["plugin", "exec", "reader", "--", "extra"])
-        .env("HOME", home.path().canonicalize().unwrap())
-        .env("NOKO_PLUGIN_REGISTRY_URL", server.uri())
         .current_dir(source.path().canonicalize().unwrap())
         .output()
         .unwrap();
@@ -213,11 +219,11 @@ async fn plugin_exec_denied_before_download() {
 #[cfg(unix)]
 #[test]
 fn plugin_without_commands_fails_closed() {
-    let home = tempfile::tempdir().unwrap();
-    let source = linked_plugin(home.path(), "");
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let home = IsolatedNokoEnv::new();
+    let source = linked_plugin(&home, "");
+    let output = home
+        .command()
         .args(["plugin", "exec", "fixture"])
-        .env("HOME", home.path().canonicalize().unwrap())
         .current_dir(source.path().canonicalize().unwrap())
         .output()
         .unwrap();
@@ -228,10 +234,9 @@ fn plugin_without_commands_fails_closed() {
 #[tokio::test]
 async fn plugin_download_dry_run_writes_nothing() {
     let root = tempfile::tempdir().unwrap();
-    let home = root.path().join("home");
+    let home = IsolatedNokoEnv::new();
     let work = root.path().join("work");
     let registry = root.path().join("registry");
-    std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(work.join(".noko/workflow-packages")).unwrap();
     std::fs::create_dir_all(&registry).unwrap();
     let config =
@@ -242,45 +247,39 @@ async fn plugin_download_dry_run_writes_nothing() {
     let index_path = registry.join("registry-index.json");
     std::fs::write(&config_path, &config).unwrap();
     std::fs::write(&index_path, &index).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let output = home
+        .command()
         .args(["plugin", "download", "fixture", "--dry-run"])
-        .env("HOME", &home)
         .current_dir(&work)
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(std::fs::read_to_string(config_path).unwrap(), config);
     assert_eq!(std::fs::read_to_string(index_path).unwrap(), index);
-    assert_eq!(std::fs::read_dir(home).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(home.home_dir()).unwrap().count(), 0);
     assert_eq!(std::fs::read_dir(registry).unwrap().count(), 1);
     assert!(!work.join(".noko/plugins").exists());
 }
 
 #[test]
 fn plugin_invalid_id_is_usage() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     for args in [
         vec!["plugin", "download", "INVALID!"],
         vec!["plugin", "action", "INVALID!", "read"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", home.path())
-            .env("NOKO_STATE_DIR", home.path().join("state"))
-            .output()
-            .unwrap();
+        let output = home.command().args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{output:?}");
     }
 }
 
 #[test]
 fn plugin_config_old_sandbox_grammar_is_usage_error() {
-    let home = tempfile::tempdir().expect("home");
+    let home = IsolatedNokoEnv::new();
     let release = format!("fixture@1.2.3+sha256:{}", "a".repeat(64));
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let output = home
+        .command()
         .args(["plugin", "config", "set-sandbox", &release, "off"])
-        .env("HOME", home.path())
-        .env("NOKO_STATE_DIR", home.path().join("state"))
         .output()
         .expect("run config");
     assert_eq!(output.status.code(), Some(2));
@@ -288,11 +287,12 @@ fn plugin_config_old_sandbox_grammar_is_usage_error() {
 
 #[test]
 fn plugin_config_egress_cannot_relax_project_or_unverified() {
-    let home = tempfile::tempdir().expect("home");
+    let home = IsolatedNokoEnv::new();
     let project = tempfile::tempdir().expect("project");
     let release = format!("fixture@1.2.3+sha256:{}", "a".repeat(64));
     for scope in ["project", "user"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let output = home
+            .command()
             .args([
                 "plugin",
                 "config",
@@ -304,8 +304,6 @@ fn plugin_config_egress_cannot_relax_project_or_unverified() {
                 "--scope",
                 scope,
             ])
-            .env("HOME", home.path())
-            .env("NOKO_STATE_DIR", home.path().join("state"))
             .current_dir(project.path())
             .output()
             .expect("run config");
@@ -330,9 +328,9 @@ fn plugin_config_approval_requires_unchanged_verified_install() {
     };
     use std::os::unix::fs::PermissionsExt;
 
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     let project = tempfile::tempdir().unwrap();
-    let home_path = home.path().canonicalize().unwrap();
+    let home_path = home.home_dir().to_path_buf();
     let work_path = project.path().canonicalize().unwrap();
     let root = home_path.join(".noko/plugins");
     let store = PluginStore::create(&root).unwrap();
@@ -357,7 +355,7 @@ fn plugin_config_approval_requires_unchanged_verified_install() {
     };
     let release_text = format!("fixture@1.0.0+sha256:{}", "a".repeat(64));
     let request = || {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        home.command()
             .args([
                 "plugin",
                 "config",
@@ -366,8 +364,6 @@ fn plugin_config_approval_requires_unchanged_verified_install() {
                 "--release",
                 &release_text,
             ])
-            .env("HOME", &home_path)
-            .env("NOKO_STATE_DIR", home_path.join("state"))
             .current_dir(&work_path)
             .output()
             .unwrap()
@@ -381,7 +377,8 @@ fn plugin_config_approval_requires_unchanged_verified_install() {
         record,
     };
     approval::write_verified_installation(&sidecar, &verified).unwrap();
-    let egress = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let egress = home
+        .command()
         .args([
             "plugin",
             "config",
@@ -391,15 +388,12 @@ fn plugin_config_approval_requires_unchanged_verified_install() {
             "--allow-host",
             "example.test",
         ])
-        .env("HOME", &home_path)
-        .env("NOKO_STATE_DIR", home_path.join("state"))
         .current_dir(&home_path)
         .output()
         .unwrap();
     assert!(egress.status.success(), "{egress:?}");
     let egress_receipts =
-        approval::read_receipts(&home_path.join(".noko/config.toml"), &ApprovalKind::Egress)
-            .unwrap();
+        approval::read_receipts(home.config_path(), &ApprovalKind::Egress).unwrap();
     assert_eq!(egress_receipts.len(), 1);
     assert_eq!(egress_receipts[0].egress_hosts, ["example.test"]);
     assert!(egress_receipts[0].matches_installation(
@@ -409,18 +403,15 @@ fn plugin_config_approval_requires_unchanged_verified_install() {
     ));
     let accepted = request();
     assert!(accepted.status.success(), "{accepted:?}");
-    let receipts = approval::read_receipts(
-        &home_path.join(".noko/config.toml"),
-        &ApprovalKind::Unsandboxed,
-    )
-    .unwrap();
+    let receipts = approval::read_receipts(home.config_path(), &ApprovalKind::Unsandboxed).unwrap();
     assert_eq!(receipts.len(), 1);
     assert!(receipts[0].matches_installation(
         Some(&release),
         &verified.installed_dir_digest,
         &ApprovalKind::Unsandboxed
     ));
-    let revoke = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let revoke = home
+        .command()
         .args([
             "plugin",
             "config",
@@ -429,19 +420,14 @@ fn plugin_config_approval_requires_unchanged_verified_install() {
             "--release",
             &release_text,
         ])
-        .env("HOME", &home_path)
-        .env("NOKO_STATE_DIR", home_path.join("state"))
         .current_dir(&work_path)
         .output()
         .unwrap();
     assert!(revoke.status.success(), "{revoke:?}");
     assert!(
-        approval::read_receipts(
-            &home_path.join(".noko/config.toml"),
-            &ApprovalKind::Unsandboxed,
-        )
-        .unwrap()
-        .is_empty()
+        approval::read_receipts(home.config_path(), &ApprovalKind::Unsandboxed,)
+            .unwrap()
+            .is_empty()
     );
     std::fs::write(installed.join("plugin"), b"drifted contents").unwrap();
     assert!(!request().status.success());
@@ -461,14 +447,12 @@ fn plugin_config_approval_requires_unchanged_verified_install() {
 #[cfg(unix)]
 #[test]
 fn plugin_list_json_reports_linked_state_and_version() {
-    let home = tempfile::tempdir().unwrap();
-    let _source = linked_plugin(home.path(), "");
+    let home = IsolatedNokoEnv::new();
+    let _source = linked_plugin(&home, "");
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        home.command()
             .args(args)
-            .env("HOME", home.path())
-            .env("NOKO_STATE_DIR", home.path().join("state"))
-            .current_dir(home.path())
+            .current_dir(home.home_dir())
             .output()
             .unwrap()
     };
@@ -490,13 +474,11 @@ fn plugin_list_json_reports_linked_state_and_version() {
 
 #[test]
 fn plugin_list_empty_json_and_flag_shaped_values() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        home.command()
             .args(args)
-            .env("HOME", home.path())
-            .env("NOKO_STATE_DIR", home.path().join("state"))
-            .current_dir(home.path())
+            .current_dir(home.home_dir())
             .output()
             .unwrap()
     };
@@ -516,19 +498,19 @@ fn plugin_list_empty_json_and_flag_shaped_values() {
 
 #[test]
 fn plugin_sandbox_without_release_preserves_fail_closed_policy() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
+    let original_config = std::fs::read(home.config_path()).unwrap();
     let run = |value: &str| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        home.command()
             .args(["plugin", "config", "set-sandbox", value])
-            .env("HOME", home.path())
-            .env("NOKO_STATE_DIR", home.path().join("state"))
-            .current_dir(home.path())
+            .current_dir(home.home_dir())
             .output()
             .unwrap()
     };
     assert_eq!(run("true").status.code(), Some(2));
-    assert!(!home.path().join(".noko/config.toml").exists());
+    assert!(!home.home_dir().join(".noko/config.toml").exists());
     let denied = run("false");
     assert_eq!(denied.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&denied.stderr).contains("approved immutable release"));
+    assert_eq!(std::fs::read(home.config_path()).unwrap(), original_config);
 }

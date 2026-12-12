@@ -113,14 +113,14 @@ pub(super) fn normalize_context(ctx: &Composition) -> Result<Composition, String
         .app_root
         .strip_prefix(&ctx.home)
         .map_err(|_| "application root is outside home".to_owned())?;
-    Ok(Composition {
-        parity_overrides: ctx.parity_overrides.clone(),
-        env: ctx.env.clone(),
-        home: home.clone(),
-        cwd: ctx.cwd.clone(),
-        app_root: home.join(relative_root),
-        executable: ctx.executable.clone(),
-    })
+    Ok(Composition::from_parts(
+        ctx.parity_overrides.clone(),
+        ctx.env.clone(),
+        home.clone(),
+        ctx.cwd.clone(),
+        home.join(relative_root),
+        ctx.executable.clone(),
+    ))
 }
 
 // Keep directory validation on canonical paths while allowing the immutable
@@ -440,14 +440,16 @@ mod tests {
     }
 
     fn context(home: std::path::PathBuf) -> Composition {
-        Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            cwd: home.clone(),
-            app_root: home.join(".noko/nokoapp"),
-            executable: std::env::current_exe().unwrap(),
+        let cwd = home.clone();
+        let app_root = home.join(".noko/nokoapp");
+        Composition::from_parts(
+            Default::default(),
+            Default::default(),
             home,
-        }
+            cwd,
+            app_root,
+            std::env::current_exe().unwrap(),
+        )
     }
 
     #[test]

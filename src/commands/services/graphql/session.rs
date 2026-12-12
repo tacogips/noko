@@ -7,14 +7,14 @@ use noko_graphql::session_views::{
     SessionViewAction, SessionViewError, SessionViewProvider, SessionViewSource, ViewScope,
 };
 use noko_session::{SessionId, SessionSnapshot, SessionStore, SnapshotLoader, StoreError};
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 pub(super) async fn run(action: &str, args: &[String], ctx: &Composition) -> ExitStatus {
     let mut iter = args.iter();
     let mut id = None;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--session-store" | "--output" => {
+            "--output" => {
                 iter.next();
             }
             "--include-children" => {}
@@ -25,7 +25,7 @@ pub(super) async fn run(action: &str, args: &[String], ctx: &Composition) -> Exi
         eprintln!("missing session id");
         return ExitStatus::Failure;
     };
-    let store = match LocalSessionStore::open(option(args, "--session-store").map(Path::new), ctx) {
+    let store = match LocalSessionStore::open(ctx) {
         Ok(store) => store,
         Err(error) => {
             eprintln!("{error}");

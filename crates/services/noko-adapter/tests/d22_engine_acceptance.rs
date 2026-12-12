@@ -1,11 +1,13 @@
+#![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
 //! Real-engine acceptance using the registered-principal staging fixture.
 use noko_adapter::{LinuxBrokerExecution, LinuxBrokerPort, OwnedLinuxBrokerPort};
 use noko_procrun::ShutdownProof;
 use noko_sandbox::{
-    ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime, EnvMap, HostPaths,
-    NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy, WorkflowContainer,
+    ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime,
+    DefaultContainerOverrides, HostPaths, NetworkPolicy, SandboxBackend, SandboxIpcProfile,
+    SandboxPolicy, WorkflowContainer,
     mount_broker::{
         Custody, DirectorySlot, EngineIoControl, FullContainerId, OutputPoll, Rights, receive,
     },
@@ -250,7 +252,7 @@ async fn real_engine_fixture(recovery: Option<RecoveryPoint>, node_output: bool)
     let spec: noko_workflow::instance::sandbox::Sandbox =
         serde_json::from_str(r#"{"backend":"container"}"#).unwrap();
     let target = match registry
-        .resolve_workflow_sandbox(&spec, &EnvMap::new(), &inventory)
+        .resolve_workflow_sandbox(&spec, &DefaultContainerOverrides::default(), &inventory)
         .unwrap()
         .unwrap()
     {

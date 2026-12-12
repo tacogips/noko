@@ -19,13 +19,7 @@ pub(super) async fn run(
         (!args.attachments.is_empty(), "--attach"),
         (args.allow_git_commit, "--allow-git-commit"),
         (args.allow_git_push, "--allow-git-push"),
-        (args.session_store.is_some(), "--session-store"),
-        (args.artifact_root.is_some(), "--artifact-root"),
         (args.working_dir.is_some(), "--working-dir"),
-        (
-            args.workflow_definition_dir.is_some(),
-            "--workflow-definition-dir",
-        ),
         (args.scope.is_some(), "--scope"),
         (args.resume_session_id.is_some(), "--resume-session-id"),
         (args.retry_failed_step, "--retry-failed-step"),
@@ -33,7 +27,6 @@ pub(super) async fn run(
             !args.acknowledge_interrupted.is_empty(),
             "--acknowledge-interrupted",
         ),
-        (args.from_registry, "--from-registry"),
         (
             args.agent_silence_warning_ms.is_some(),
             "--agent-silence-warning-ms",

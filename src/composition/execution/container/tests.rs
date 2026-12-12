@@ -13,6 +13,7 @@ fn container_precheck_default_unavailable() {
             &registry,
             &ContainerInventory::default(),
             &Default::default(),
+            &Default::default(),
             &Default::default()
         ),
         Err(ContainerPrecheckError::Unavailable(_))
@@ -27,6 +28,7 @@ fn container_precheck_default_unavailable() {
             &plain,
             &registry,
             &ContainerInventory::default(),
+            &Default::default(),
             &Default::default(),
             &Default::default()
         )
@@ -61,23 +63,27 @@ async fn probed(runtime: &str, extra: &[(&str, &str)]) -> (ContainerInventory, V
     std::fs::create_dir(root.join("bin")).unwrap();
     std::fs::write(root.join("bin").join(runtime), "").unwrap();
     let path = root.join("bin").to_string_lossy().into_owned();
-    let env = [
-        ("PATH", path.as_str()),
-        ("NOKO_DEFAULT_CONTAINER_RUNTIME", runtime),
-        ("NOKO_DEFAULT_CONTAINER_IMAGE", "fixture:latest"),
-    ]
-    .iter()
-    .chain(extra)
-    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-    .collect();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
+    let cfg_path = root.join(".config/noko/config.toml");
+    noko_fsafe::ensure_private_dir(cfg_path.parent().unwrap(), &Default::default()).unwrap();
+    noko_fsafe::write_private(
+        &cfg_path,
+        format!("[sandbox.default_container]\nruntime = '{runtime}'\nimage = 'fixture:latest'\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    let env = [("PATH", path.as_str())]
+        .iter()
+        .chain(extra)
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
+    let ctx = Composition::from_parts(
+        Default::default(),
         env,
-        home: root.clone(),
-        cwd: root.clone(),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
+        root.clone(),
+        root.clone(),
+        root.join("app"),
+        root.join("noko"),
+    );
     let store = ContainerRegistryStore::open(&ctx.app_root).unwrap();
     let probes = Probes::default();
     let inventory =
@@ -86,15 +92,18 @@ async fn probed(runtime: &str, extra: &[(&str, &str)]) -> (ContainerInventory, V
 }
 
 fn resolves(inventory: &ContainerInventory) -> bool {
-    let env = [
-        ("NOKO_DEFAULT_CONTAINER_RUNTIME", "docker"),
-        ("NOKO_DEFAULT_CONTAINER_IMAGE", "fixture:latest"),
-    ]
-    .map(|(key, value)| (key.to_owned(), value.to_owned()))
-    .into();
+    let overrides = noko_sandbox::DefaultContainerOverrides {
+        profile: None,
+        runtime: Some("docker".into()),
+        image: Some("fixture:latest".into()),
+    };
     noko_sandbox::ContainerRegistry::parse_toml("")
         .unwrap()
-        .resolve(&noko_sandbox::ContainerSelection::Default, &env, inventory)
+        .resolve(
+            &noko_sandbox::ContainerSelection::Default,
+            &overrides,
+            inventory,
+        )
         .is_ok()
 }
 
@@ -159,6 +168,7 @@ fn an_unusable_endpoint_of_a_default_selection_is_named() {
         &workflow,
         &registry,
         &ContainerInventory::default(),
+        &Default::default(),
         &env,
         &Default::default(),
     )

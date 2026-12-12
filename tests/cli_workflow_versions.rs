@@ -1,21 +1,26 @@
-use std::{fs, process::Command};
+#![forbid(unsafe_code)]
+#[path = "common/config_db.rs"]
+mod config_db;
+
+use config_db::IsolatedNokoEnv;
+use std::fs;
 
 #[test]
 fn workflow_versions_paging_and_usage() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let source = root.join("source");
     fs::create_dir(&source).unwrap();
     let definition = source.join("workflow.json");
-    fs::write(&definition, r#"{"id":"fixture","nodes":[]}"#).unwrap();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &root)
-            .current_dir(&root)
-            .output()
-            .unwrap()
+    let document = |description: &str| {
+        serde_json::json!({
+        "id": "fixture", "description": description,
+        "nodes": [{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],
+        "steps": [{"id":"run","nodeId":"run"}]
+    }).to_string()
     };
+    fs::write(&definition, document("initial")).unwrap();
+    let run = |args: &[&str]| env.command().args(args).output().unwrap();
     let ok = |args: &[&str]| {
         let out = run(args);
         assert!(
@@ -25,18 +30,9 @@ fn workflow_versions_paging_and_usage() {
         );
         out
     };
-    ok(&[
-        "workflow",
-        "register",
-        source.to_str().unwrap(),
-        "--mutable",
-    ]);
+    ok(&["workflow", "register", source.to_str().unwrap()]);
     for description in ["one", "two"] {
-        fs::write(
-            &definition,
-            format!(r#"{{"id":"fixture","description":"{description}","nodes":[]}}"#),
-        )
-        .unwrap();
+        fs::write(&definition, document(description)).unwrap();
         ok(&["workflow", "update", "fixture", source.to_str().unwrap()]);
     }
     let out = ok(&["workflow", "versions", "fixture", "--output", "json"]);
@@ -120,12 +116,8 @@ fn workflow_versions_paging_and_usage() {
         command.extend(args);
         assert_eq!(run(&command).status.code(), Some(2), "{command:?}");
     }
-    for n in 0..50 {
-        fs::write(
-            &definition,
-            format!(r#"{{"id":"fixture","description":"extra-{n}","nodes":[]}}"#),
-        )
-        .unwrap();
+    for n in 0..101 {
+        fs::write(&definition, document(&format!("extra-{n}"))).unwrap();
         ok(&["workflow", "update", "fixture", source.to_str().unwrap()]);
     }
     let out = ok(&["workflow", "versions", "fixture", "--output", "json"]);

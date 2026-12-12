@@ -1,19 +1,17 @@
-#[path = "support/short_socket.rs"]
-mod short_socket;
-use noko_session::{ReviewPublisher, SessionId, SessionStore};
-use std::{fs, path::Path, process::Command};
+#![forbid(unsafe_code)]
 
-fn run(root: &Path, args: &[&str]) -> std::process::Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", root)
-        .env("NOKO_STATE_DIR", root.join("state"))
-        .current_dir(root)
-        .args(args)
-        .output()
-        .unwrap();
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
+use noko_session::{ReviewPublisher, SessionId, SessionStore};
+use std::fs;
+
+fn run(env: &IsolatedNokoEnv, args: &[&str]) -> std::process::Output {
+    let output = env.command().args(args).output().unwrap();
     assert!(
         output.status.success(),
-        "{args:?}: {}",
+        "{args:?}: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     output
@@ -21,8 +19,8 @@ fn run(root: &Path, args: &[&str]) -> std::process::Output {
 
 #[test]
 fn loop_baseline_set_show_diff_and_regress_success() {
-    let home = short_socket::home();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let source = root.join("source");
     fs::create_dir(&source).unwrap();
     fs::write(source.join("workflow.json"), r#"{"id":"review-workflow","nodeRegistry":[{"id":"review","nodeFile":"review.json"}],"steps":[{"id":"review","nodeId":"review"}],"loop":{"gates":[{"id":"review-gate","stepId":"review"}]}}"#).unwrap();
@@ -37,25 +35,15 @@ fn loop_baseline_set_show_diff_and_regress_success() {
         r#"{"mode":"strict","nodes":{"review":[{"output":{"decision":"approved"}}]}}"#,
     )
     .unwrap();
-    run(
-        &root,
-        &[
-            "workflow",
-            "register",
-            source.to_str().unwrap(),
-            "--mutable",
-        ],
-    );
-    let store_path = root.join(".noko/nokoapp/sessions");
+    run(&env, &["workflow", "register", source.to_str().unwrap()]);
     let mut ids = Vec::new();
     for _ in 0..2 {
         let output = run(
-            &root,
+            &env,
             &[
                 "workflow",
                 "run",
                 "review-workflow",
-                "--from-registry",
                 "--mock-scenario",
                 scenario.to_str().unwrap(),
                 "--output",
@@ -65,7 +53,7 @@ fn loop_baseline_set_show_diff_and_regress_success() {
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let id = SessionId::new(result["sessionId"].as_str().unwrap()).unwrap();
         let store = noko_store_sqlite::SqliteStore::from_database(
-            noko_store_sqlite::schema::open(&store_path).unwrap(),
+            noko_store_sqlite::schema::open_db_file(env.database_path()).unwrap(),
         );
         let snapshot = store.load(&id).unwrap();
         let execution = &snapshot.executions[0];
@@ -83,25 +71,25 @@ fn loop_baseline_set_show_diff_and_regress_success() {
             .unwrap();
         ids.push(id.to_string());
     }
-    run(&root, &["loop", "baseline", "set", "--session", &ids[0]]);
-    let shown = run(&root, &["loop", "baseline", "show"]);
+    run(&env, &["loop", "baseline", "set", "--session", &ids[0]]);
+    let shown = run(&env, &["loop", "baseline", "show"]);
     let value: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
     assert_eq!(value["session"], ids[0]);
-    let diff = run(&root, &["loop", "diff", &ids[1]]);
+    let diff = run(&env, &["loop", "diff", &ids[1]]);
     assert!(
         serde_json::from_slice::<serde_json::Value>(&diff.stdout)
             .unwrap()
             .is_array()
     );
-    let regression = run(&root, &["loop", "regress"]);
+    let regression = run(&env, &["loop", "regress"]);
     let result: serde_json::Value = serde_json::from_slice(&regression.stdout).unwrap();
     assert_eq!(result["regressed"], false);
 }
 
 #[test]
 fn loop_promote_success() {
-    let home = short_socket::home();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let source = root.join("source");
     fs::create_dir(&source).unwrap();
     fs::write(source.join("workflow.json"), serde_json::json!({
@@ -123,29 +111,24 @@ fn loop_promote_success() {
         r#"{"nodeType":"agent","model":"original"}"#,
     )
     .unwrap();
-    run(
-        &root,
-        &[
-            "workflow",
-            "register",
-            source.to_str().unwrap(),
-            "--mutable",
-        ],
-    );
-    let output = run(&root, &["loop", "promote", "review-workflow"]);
+    run(&env, &["workflow", "register", source.to_str().unwrap()]);
+    let output = run(&env, &["loop", "promote", "review-workflow"]);
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["ready"], true);
     assert!(value["issues"].as_array().unwrap().is_empty());
-    let direct = run(&root, &["loop", "promote", source.to_str().unwrap()]);
-    let direct_value: serde_json::Value = serde_json::from_slice(&direct.stdout).unwrap();
-    assert_eq!(direct_value["ready"], true);
-    assert!(direct_value["issues"].as_array().unwrap().is_empty());
+    let direct = env
+        .command()
+        .args(["loop", "promote", source.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!direct.status.success());
+    assert!(String::from_utf8_lossy(&direct.stderr).contains("unknown workflow"));
 }
 
 #[test]
 fn loop_recover_success() {
-    let home = short_socket::home();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let source = root.join("source");
     fs::create_dir(&source).unwrap();
     fs::write(source.join("workflow.json"), serde_json::json!({
@@ -157,24 +140,13 @@ fn loop_recover_success() {
         "steps":[{"id":"one","nodeId":"one"},{"id":"two","nodeId":"two"}],
         "transitions":[{"fromStepId":"one","target":{"kind":"local","toStepId":"two"}}]
     }).to_string()).unwrap();
-    run(
-        &root,
-        &[
-            "workflow",
-            "register",
-            source.to_str().unwrap(),
-            "--mutable",
-        ],
-    );
-    let initial = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .env("HOME", &root)
-        .env("NOKO_STATE_DIR", root.join("state"))
-        .current_dir(&root)
+    run(&env, &["workflow", "register", source.to_str().unwrap()]);
+    let initial = env
+        .command()
         .args([
             "workflow",
             "run",
             "recover-workflow",
-            "--from-registry",
             "--max-steps",
             "1",
             "--output",
@@ -183,10 +155,10 @@ fn loop_recover_success() {
         .output()
         .unwrap();
     assert!(!initial.status.success());
-    let sessions = run(&root, &["session", "list", "--output", "json"]);
+    let sessions = run(&env, &["session", "list", "--output", "json"]);
     let sessions: serde_json::Value = serde_json::from_slice(&sessions.stdout).unwrap();
     let id = sessions[0]["sessionId"].as_str().unwrap();
-    let recovered = run(&root, &["loop", "recover", id, "--from-step", "one"]);
+    let recovered = run(&env, &["loop", "recover", id, "--from-step", "one"]);
     let result: serde_json::Value = serde_json::from_slice(&recovered.stdout).unwrap();
     assert_eq!(result["accepted"], true);
 }

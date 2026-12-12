@@ -1,23 +1,21 @@
 //! A later process continues the vendor conversation bound by an earlier one.
 #![cfg(unix)]
-#[path = "support/short_socket.rs"]
-mod short_socket;
+#![forbid(unsafe_code)]
+#[path = "common/config_db.rs"]
+mod config_db;
 
+use config_db::IsolatedNokoEnv;
 use serde_json::Value;
-use std::{
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
-    process::{Command, Output},
-};
+use std::{os::unix::fs::PermissionsExt, path::PathBuf, process::Output};
 
 struct Harness {
-    root: tempfile::TempDir,
+    root: IsolatedNokoEnv,
 }
 
 impl Harness {
     fn new() -> Self {
         let harness = Self {
-            root: short_socket::home(),
+            root: IsolatedNokoEnv::new(),
         };
         let workflow = harness.path("workflow");
         std::fs::create_dir_all(&workflow).unwrap();
@@ -31,6 +29,7 @@ impl Harness {
             r#"{"nodeType":"agent","executionBackend":"claude-code-agent","promptTemplate":"ASK"}"#,
         )
         .unwrap();
+        harness.root.register_workflow_path(&workflow);
         // The fake `claude` appends one line of argv per invocation.
         let claude = harness.path("claude");
         std::fs::write(
@@ -49,18 +48,16 @@ impl Harness {
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.root.path().canonicalize().unwrap().join(name)
+        self.root.root().join(name)
     }
 
     fn call_step(&self, extra: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .env_clear()
-            .env("HOME", self.path(""))
-            .env("NOKO_STATE_DIR", self.path("state"))
+        self.root
+            .command()
             .env("NOKO_CLAUDE_CODE_AGENT_EXECUTABLE", self.path("claude"))
             .current_dir(self.path(""))
             .arg("call-step")
-            .arg(self.path("workflow"))
+            .arg("resume")
             .arg("one")
             .args(extra)
             .output()

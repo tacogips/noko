@@ -1,5 +1,7 @@
 //! Host-selected sandbox configuration and container inventory.
 
+#![forbid(unsafe_code)]
+
 mod grant_name;
 mod guest;
 
@@ -73,8 +75,8 @@ pub use policy::{
     ValidatedPolicy, granted_environment_name_allowed, validate_sandbox_policy,
 };
 pub use registry::{
-    ContainerRegistry, ContainerRegistryStore, DefaultSelection, DefaultView, EnvMap, ProfileView,
-    REGISTRY_FILE,
+    ContainerRegistry, ContainerRegistryStore, DefaultContainerOverrides, DefaultSelection,
+    DefaultView, EnvMap, ProfileView, REGISTRY_FILE,
 };
 pub use seatbelt::{
     SeatbeltError, render_seatbelt_profile, run_seatbelt, run_seatbelt_explicit_writes,

@@ -52,7 +52,6 @@ pub(crate) struct ServeOptions {
     pub port: u16,
     pub server_name: Option<String>,
     pub web_root: Option<PathBuf>,
-    pub session_store: Option<PathBuf>,
     pub working_dir: Option<PathBuf>,
     pub event_runtime_environment: std::collections::BTreeMap<String, String>,
     pub event_runtime_stdin: bool,
@@ -75,7 +74,6 @@ impl Default for ServeOptions {
             port: 8787,
             server_name: None,
             web_root: None,
-            session_store: None,
             working_dir: None,
             event_runtime_environment: Default::default(),
             event_runtime_stdin: false,
@@ -191,16 +189,15 @@ pub(super) fn bots_config(ctx: &Composition) -> Result<(bool, Option<PathBuf>), 
         require_single_link: true,
         allowed_perm: Some(0o600),
     };
-    let bytes =
-        match noko_fsafe::read_private(&ctx.home.join(".noko/config.toml"), 1024 * 1024, &check) {
-            Ok(bytes) => bytes,
-            Err(noko_fsafe::FsafeError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Ok((false, None));
-            }
-            Err(e) => return Err(e.to_string()),
-        };
+    let bytes = match noko_fsafe::read_private(&ctx.config_location().path, 1024 * 1024, &check) {
+        Ok(bytes) => bytes,
+        Err(noko_fsafe::FsafeError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok((false, None));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
     let config: toml::Value = toml::from_str(text).map_err(|e: toml::de::Error| e.to_string())?;
     let Some(bots) = config.get("bots") else {
@@ -240,16 +237,15 @@ fn autonomy_config(
         require_single_link: true,
         allowed_perm: Some(0o600),
     };
-    let bytes =
-        match noko_fsafe::read_private(&ctx.home.join(".noko/config.toml"), 1024 * 1024, &check) {
-            Ok(bytes) => bytes,
-            Err(noko_fsafe::FsafeError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error.to_string()),
-        };
+    let bytes = match noko_fsafe::read_private(&ctx.config_location().path, 1024 * 1024, &check) {
+        Ok(bytes) => bytes,
+        Err(noko_fsafe::FsafeError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
     let config: toml::Value =
         toml::from_str(text).map_err(|error: toml::de::Error| error.to_string())?;

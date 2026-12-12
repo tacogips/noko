@@ -6,10 +6,11 @@ use crate::{
         Composition,
         execution::resolve,
         instances::{client, profile, remote, store},
+        session_store::LocalSessionStore,
     },
 };
 use noko_cliargs::{Scanner, Token};
-use noko_registry::catalog::WorkflowScope;
+use noko_store_sqlite::workflows::PackageScope;
 use noko_workflow::instance::configuration::{Configuration, Definition};
 use serde_json::{Map, Value, json};
 use std::{
@@ -79,7 +80,6 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
                 | "env"
                 | "env-file"
                 | "display-name"
-                | "workflow-definition-dir"
                 | "working-dir"
                 | "cwd"
                 | "profile"
@@ -193,7 +193,7 @@ pub(crate) fn help(top: TopLevel) -> &'static str {
     if top == TopLevel::Environment {
         "Usage: noko environment {status|reload} [--instance ID] [--profile PROFILE] [--server URL] [--auth-token-file FILE] [--output json]"
     } else {
-        "Usage: noko instance {list|show|create|update|remove|reload|run|executions|cancel} [identity] [options]\n  --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --workflow-definition-dir --working-dir --cwd --profile --server --auth-token-file --output\n  --reason --interrupt-running --wait-idle --timeout-seconds --wait --poll-interval-seconds --allow-overlap --limit --session"
+        "Usage: noko instance {list|show|create|update|remove|reload|run|executions|cancel} [identity] [options]\n  --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --working-dir --cwd --profile --server --auth-token-file --output\n  --reason --interrupt-running --wait-idle --timeout-seconds --wait --poll-interval-seconds --allow-overlap --limit --session"
     }
 }
 impl Command {
@@ -291,18 +291,19 @@ impl Command {
             "create" | "update" => {
                 let id = self.identity.as_deref().unwrap_or_default();
                 let workflow = self.option("workflow");
-                let definition_dir = self.option("workflow-definition-dir").map(Path::new);
                 if let Some(reference) = workflow {
                     let workflow_scope = match self.option("scope") {
-                        Some("user") => WorkflowScope::User,
-                        Some("project") => WorkflowScope::Project,
-                        _ => WorkflowScope::Auto,
+                        Some("user") => Some(PackageScope::User),
+                        Some("project") => Some(PackageScope::Project),
+                        _ => None,
                     };
-                    resolve::resolve(
-                        resolve::classify(reference, definition_dir, cwd),
-                        cwd,
-                        &ctx.app_root,
+                    let session_store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
+                    resolve::resolve_db_workflow(
+                        ctx,
+                        &session_store,
+                        reference,
                         workflow_scope,
+                        false,
                     )
                     .map_err(|e| e.to_string())?;
                 }
@@ -363,13 +364,7 @@ impl Command {
                             },
                         };
                         if let Some(w) = workflow {
-                            def.workflow_id = if let Some(dir) = definition_dir {
-                                cwd.join(dir).join(w).to_string_lossy().into_owned()
-                            } else if Path::new(w).exists() || w.contains('/') {
-                                cwd.join(w).to_string_lossy().into_owned()
-                            } else {
-                                w.into()
-                            };
+                            def.workflow_id = w.into();
                         }
                         if let Some(name) = self.option("display-name") {
                             def.display_name = Some(name.into());
@@ -588,14 +583,14 @@ mod tests {
             flags: vec!["wait".into()],
             help: false,
         };
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
-            home: PathBuf::from("/"),
-            cwd: PathBuf::from("/"),
-            app_root: PathBuf::from("/"),
-            executable: PathBuf::from("/"),
-        };
+        let ctx = Composition::from_parts(
+            Default::default(),
+            Default::default(),
+            PathBuf::from("/"),
+            PathBuf::from("/"),
+            PathBuf::from("/"),
+            PathBuf::from("/"),
+        );
         let args = command.args(&ctx);
         assert_eq!(args["pollIntervalSeconds"], json!(7));
         assert_eq!(args["wait"], json!(true));
@@ -661,6 +656,17 @@ mod tests {
             (
                 TopLevel::Instance,
                 vec!["executions", "item", "--limit", "0"],
+            ),
+            (
+                TopLevel::Instance,
+                vec![
+                    "create",
+                    "item",
+                    "--workflow",
+                    "wf",
+                    "--workflow-definition-dir",
+                    "/tmp",
+                ],
             ),
         ] {
             assert!(

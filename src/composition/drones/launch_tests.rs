@@ -3,14 +3,14 @@ use super::*;
 #[test]
 fn budgeted_launcher_rejects_zero() {
     let root = tempfile::tempdir().unwrap();
-    let context = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.path().into(),
-        cwd: root.path().into(),
-        app_root: root.path().into(),
-        executable: root.path().join("noko"),
-    };
+    let context = Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        root.path().into(),
+        root.path().into(),
+        root.path().into(),
+        root.path().join("noko"),
+    );
     assert!(
         LocalDroneLauncher::new_with_token_limit(context, root.path().into(), None, 0).is_err()
     );
@@ -20,14 +20,14 @@ fn budgeted_launcher_rejects_zero() {
 async fn launcher_preserves_typed_answers_through_runner_bridge() {
     use noko_runner::library_events::{Interaction, LibraryEvent, LibraryEvents};
     let root = tempfile::tempdir().unwrap();
-    let context = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.path().into(),
-        cwd: root.path().into(),
-        app_root: root.path().into(),
-        executable: root.path().join("noko"),
-    };
+    let context = Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        root.path().into(),
+        root.path().into(),
+        root.path().into(),
+        root.path().join("noko"),
+    );
     let launcher = LocalDroneLauncher::new(context, root.path().into(), None, None);
     let drone: DroneId = "018f0000-0000-7000-8000-000000000001".parse().unwrap();
     let attempt: AttemptId = 1_u64.try_into().unwrap();

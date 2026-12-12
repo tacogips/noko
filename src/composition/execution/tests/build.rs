@@ -5,7 +5,10 @@ use crate::composition::{
         build::{BuildError, LocalExecutionConfig, build},
         container::ContainerPrecheckError,
         provider::LocalExecution,
-        resolve::WorkflowRef,
+        resolve::{
+            WorkflowRef,
+            test_support::{isolated_config_env, register_bundle},
+        },
     },
     session_store::LocalSessionStore,
 };
@@ -72,15 +75,16 @@ impl Harness {
         }
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let ctx = Composition {
-            parity_overrides: Default::default(),
-            env: Default::default(),
+        let env = isolated_config_env(&root, "");
+        let ctx = Composition::from_parts(
+            Default::default(),
+            env,
             home,
             cwd,
             app_root,
-            executable: root.join("noko"),
-        };
-        let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
+            root.join("noko"),
+        );
+        let store = LocalSessionStore::open(&ctx).unwrap();
         Self {
             _temp: temp,
             ctx,
@@ -110,21 +114,31 @@ impl Harness {
         Arc<noko_store_sqlite::SqliteStore>,
         tempfile::TempDir,
     ) {
+        let wf_id = register_bundle(&self.store, base);
         let database = self.store.store.clone();
-        let result = build(
-            &self.ctx,
-            LocalExecutionConfig {
-                sandbox_policy: None,
-                working_dir: self.ctx.cwd.clone(),
-                store: self.store,
-                artifact_root: self.ctx.app_root.join("artifacts"),
-                scenario: scenario.map(|name| base.join(name)),
-                workflow_ref: WorkflowRef::Path(base.to_owned()),
-                scope: WorkflowScope::Auto,
-            },
-        )
-        .await;
+        let config = self.config_for(wf_id, scenario.map(|name| base.join(name)));
+        let result = build(&self.ctx, config).await;
         (result, database, self._temp)
+    }
+    fn config_for(
+        &self,
+        wf_id: String,
+        scenario: Option<std::path::PathBuf>,
+    ) -> LocalExecutionConfig {
+        let store = LocalSessionStore {
+            store: self.store.store.clone(),
+            locks: self.store.locks.clone(),
+            database_path: self.store.database_path.clone(),
+        };
+        LocalExecutionConfig {
+            sandbox_policy: None,
+            working_dir: self.ctx.cwd.clone(),
+            store,
+            artifact_root: self.ctx.app_root.join("artifacts"),
+            scenario,
+            workflow_ref: WorkflowRef::Registered(wf_id),
+            scope: WorkflowScope::Auto,
+        }
     }
 }
 fn named_input(name: &str) -> noko_graphql::execution::ExecuteWorkflowInput {
@@ -324,6 +338,7 @@ fn container_precheck_detects_apple() {
                 &workflow,
                 &registry,
                 &inventory,
+                &Default::default(),
                 &EnvMap::new(),
                 &Default::default()
             )
@@ -340,8 +355,9 @@ fn container_precheck_detects_apple() {
             &plain,
             &registry,
             &inventory,
+            &Default::default(),
             &EnvMap::new(),
-            &Default::default()
+            &Default::default(),
         )
         .unwrap()
         .apple
@@ -398,8 +414,7 @@ fn workflow_runtime_default_selects_the_inline_container_runner() {
         let home = harness.ctx.home.canonicalize().unwrap();
         let cli = home.join("container");
         std::fs::write(&cli, "synthetic").unwrap();
-        std::fs::create_dir_all(harness.ctx.home.join(".noko")).unwrap();
-        let config = harness.ctx.home.join(".noko/config.toml");
+        let config = harness.ctx.config_location().path.clone();
         std::fs::write(
             &config,
             format!(
@@ -418,7 +433,15 @@ fn workflow_runtime_default_selects_the_inline_container_runner() {
             defaults,
         )
         .unwrap();
-        let used = precheck(&apple, &registry, &inventory, &env, defaults).unwrap();
+        let used = precheck(
+            &apple,
+            &registry,
+            &inventory,
+            &Default::default(),
+            &env,
+            defaults,
+        )
+        .unwrap();
         assert!(used.apple);
         assert_eq!(used.targets[0].runtime(), ContainerRuntime::AppleContainer);
         assert_eq!(used.targets[0].runner_path(), cli);
@@ -430,6 +453,7 @@ fn workflow_runtime_default_selects_the_inline_container_runner() {
         &invalid,
         &registry,
         &inventory,
+        &Default::default(),
         &env,
         &invalid.authored().defaults,
     )
@@ -503,24 +527,14 @@ async fn build_with_damaged_plugin(reference: &str) -> Result<LocalExecution, Bu
         }),
         ..Default::default()
     };
-    build_with_overrides(
-        &harness.ctx,
-        LocalExecutionConfig {
-            sandbox_policy: None,
-            working_dir: harness.ctx.cwd.clone(),
-            store: harness.store,
-            artifact_root: harness.ctx.app_root.join("artifacts"),
-            scenario: None,
-            workflow_ref: WorkflowRef::Path(fixture),
-            scope: WorkflowScope::Auto,
-        },
-        &overrides,
-    )
-    .await
-    .map(|(mut execution, _, _)| {
-        execution.temporary = Some(harness._temp);
-        execution
-    })
+    let wf_id = register_bundle(&harness.store, &fixture);
+    let config = harness.config_for(wf_id, None);
+    build_with_overrides(&harness.ctx, config, &overrides)
+        .await
+        .map(|(mut execution, _, _)| {
+            execution.temporary = Some(harness._temp);
+            execution
+        })
 }
 
 #[cfg(unix)]
@@ -649,21 +663,11 @@ async fn build_with_official_claim(
         }),
         ..Default::default()
     };
-    build_with_overrides(
-        &harness.ctx,
-        LocalExecutionConfig {
-            sandbox_policy: None,
-            working_dir: harness.ctx.cwd.clone(),
-            store: harness.store,
-            artifact_root: harness.ctx.app_root.join("artifacts"),
-            scenario: None,
-            workflow_ref: WorkflowRef::Path(fixture),
-            scope: WorkflowScope::Auto,
-        },
-        &overrides,
-    )
-    .await
-    .map(|(execution, _, _)| execution)
+    let wf_id = register_bundle(&harness.store, &fixture);
+    let config = harness.config_for(wf_id, None);
+    build_with_overrides(&harness.ctx, config, &overrides)
+        .await
+        .map(|(execution, _, _)| execution)
 }
 
 #[cfg(unix)]
@@ -736,7 +740,7 @@ async fn canonical_official_id_rejects_unreadable_official_registration() {
 async fn canonical_builtin_ignores_unrelated_unreadable_registration() {
     let execution = build_with_damaged_plugin("noko/array-batch").await.unwrap();
     let result = execution
-        .launch(named_input("workflow"), LaunchControls::default())
+        .launch(named_input("fixture"), LaunchControls::default())
         .await
         .unwrap();
     assert_eq!(result.status, "completed");
@@ -811,25 +815,15 @@ async fn linked_custom_canonical_id_builds_and_runs() {
         }),
         ..Default::default()
     };
-    let (execution, _, _) = build_with_overrides(
-        &harness.ctx,
-        LocalExecutionConfig {
-            sandbox_policy: None,
-            working_dir: harness.ctx.cwd.clone(),
-            store: harness.store,
-            artifact_root: harness.ctx.app_root.join("artifacts"),
-            scenario: None,
-            workflow_ref: WorkflowRef::Path(fixture),
-            scope: WorkflowScope::Auto,
-        },
-        &overrides,
-    )
-    .await
-    .unwrap();
+    let wf_id = register_bundle(&harness.store, &fixture);
+    let config = harness.config_for(wf_id, None);
+    let (execution, _, _) = build_with_overrides(&harness.ctx, config, &overrides)
+        .await
+        .unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let result = execution
         .launch(
-            named_input("workflow"),
+            named_input("fixture"),
             LaunchControls {
                 session_started: Some(tx),
                 ..Default::default()
@@ -940,7 +934,7 @@ async fn standalone_write_action_requires_trust_then_runs() {
             store: harness.store,
             artifact_root: harness.ctx.app_root.join("artifacts"),
             scenario: None,
-            workflow_ref: WorkflowRef::Path(harness.ctx.cwd.clone()),
+            workflow_ref: WorkflowRef::Registered("standalone".into()),
             scope: WorkflowScope::Auto,
         },
         "fixture-publisher/hello",

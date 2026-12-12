@@ -34,9 +34,14 @@ pub(crate) fn views(ctx: &Composition, store: &LocalSessionStore, profile: &str)
         sessions: sessions.clone(),
         session: sessions,
         instances: Arc::new(instances::Instances {
+            ctx: ctx.clone(),
+            store: LocalSessionStore {
+                store: store.store.clone(),
+                locks: store.locks.clone(),
+                database_path: store.database_path.clone(),
+            },
             home: ctx.home.clone(),
             cwd: ctx.cwd.clone(),
-            app_root: ctx.app_root.clone(),
             profile_root: (profile != "default")
                 .then(|| crate::composition::instances::profile::root(&ctx.app_root, profile)),
         }),

@@ -1,7 +1,7 @@
 use crate::adapter::{AdapterEntry, AdapterError, AdapterKind, Exemption};
 use noko_sandbox::{
     ContainerInventory, ContainerRegistry, ContainerRuntime, ContainerSelection, ContainerTarget,
-    EnvMap,
+    DefaultContainerOverrides,
 };
 use serde_json::{Value, json};
 
@@ -275,24 +275,18 @@ fn resolve(args: &Value) -> Result<Value, AdapterError> {
     if env.is_null() && matches!(selected, ContainerSelection::Default) {
         return Ok(Value::Null);
     }
-    let mut environment = EnvMap::new();
-    if let Some(s) = env["profile"].as_str() {
-        environment.insert("NOKO_DEFAULT_CONTAINER_PROFILE".into(), s.into());
-    }
-    if let Some(s) = env["image"].as_str() {
-        environment.insert("NOKO_DEFAULT_CONTAINER_IMAGE".into(), s.into());
-    }
-    if let Some(s) = env["runtime"]["kind"].as_str() {
-        environment.insert(
-            "NOKO_DEFAULT_CONTAINER_RUNTIME".into(),
+    let overrides = DefaultContainerOverrides {
+        profile: env["profile"].as_str().map(str::to_owned),
+        runtime: env["runtime"]["kind"].as_str().map(|s| {
             if s == "appleContainer" {
                 "apple-container"
             } else {
                 s
             }
-            .into(),
-        );
-    }
+            .to_owned()
+        }),
+        image: env["image"].as_str().map(str::to_owned),
+    };
     let available = args["available"]
         .as_array()
         .ok_or_else(|| AdapterError::Decode("available".into()))?;
@@ -304,7 +298,7 @@ fn resolve(args: &Value) -> Result<Value, AdapterError> {
             .register(r, path(p).into(), [i.to_owned()])
             .map_err(|e| AdapterError::Domain(e.to_string()))?;
     }
-    let result = match registry.resolve(&selected, &environment, &inventory) {
+    let result = match registry.resolve(&selected, &overrides, &inventory) {
         Ok(value) => value,
         Err(_) => return Ok(Value::Null),
     };

@@ -1,3 +1,8 @@
+#![forbid(unsafe_code)]
+
+mod common;
+use common::config_db::IsolatedNokoEnv;
+
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -6,21 +11,16 @@ use std::{
 };
 
 struct Harness {
-    home: tempfile::TempDir,
-    store: PathBuf,
+    home: IsolatedNokoEnv,
 }
 impl Harness {
     fn new() -> Self {
-        let home = tempfile::tempdir().unwrap();
-        let store = home.path().canonicalize().unwrap().join("sessions");
-        Self { home, store }
+        Self {
+            home: IsolatedNokoEnv::new(),
+        }
     }
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_noko"));
-        command
-            .env_clear()
-            .env("HOME", self.home.path().canonicalize().unwrap());
-        command
+        self.home.command()
     }
     fn run(&self, args: &[&str]) -> Output {
         self.command().args(args).output().unwrap()
@@ -37,14 +37,16 @@ impl Harness {
         &self,
         name: &str,
         extra: &[&str],
-        use_default_store: bool,
+        _use_default_store: bool,
     ) -> Output {
         let fixture = self.fixture(name);
         let scenario = fixture.join("scenario.json");
         let mut command = self.command();
-        command.arg("run").arg(&fixture);
-        if use_default_store {
-            command.arg("--session-store").arg(&self.store);
+        if matches!(name, "simple" | "slow" | "container_node") {
+            self.home.register_workflow_path(&fixture);
+            command.arg("run").arg(name);
+        } else {
+            command.arg("run").arg(&fixture);
         }
         if scenario.exists() {
             command.arg("--mock-scenario").arg(scenario);
@@ -52,7 +54,9 @@ impl Harness {
         command.args(extra).output().unwrap()
     }
     fn rows(&self) -> Vec<Value> {
-        let db = noko_store_sqlite::schema::open_strict_read_only(&self.store).unwrap();
+        let db =
+            noko_store_sqlite::schema::open_db_file_strict_read_only(self.home.database_path())
+                .unwrap();
         let mut statement = db
             .connection()
             .prepare("SELECT header_json FROM workflow_runtime_snapshots ORDER BY session_id")
@@ -154,50 +158,62 @@ fn run_unknown_workflow_fails() {
 #[test]
 fn run_unsupported_fanout_rejected_before_session() {
     let h = Harness::new();
-    assert_eq!(
-        h.run_fixture("fanout_write_ownership/rejections/isolated", &[])
-            .status
-            .code(),
-        Some(1)
-    );
+    h.home
+        .register_workflow_path(&h.fixture("fanout_write_ownership/rejections/isolated"));
+    let output = h.run(&["run", "fanout_write_ownership"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(text(&output.stderr).contains("Local publication is not supported"));
     assert!(h.rows().is_empty());
 }
 #[test]
 fn run_invalid_fanout_ownership_fixtures_are_rejected() {
-    for (name, expected) in [
-        ("empty", "Workflow failed validation"),
-        ("overlap", "Workflow failed validation"),
-        ("read-only", "Local publication is not supported"),
-        ("unsafe-path", "Workflow failed validation"),
-    ] {
+    for name in ["empty", "overlap", "unsafe-path"] {
         let h = Harness::new();
-        let output = h.run_fixture(&format!("fanout_write_ownership/rejections/{name}"), &[]);
+        let output = h
+            .command()
+            .args(["workflow", "register"])
+            .arg(h.fixture(&format!("fanout_write_ownership/rejections/{name}")))
+            .output()
+            .unwrap();
         assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
         assert!(
-            text(&output.stderr).contains(expected),
+            text(&output.stderr).to_lowercase().contains("validation"),
             "{name}: {output:?}"
         );
         assert!(h.rows().is_empty(), "{name}: session was created");
+        let db = noko_store_sqlite::schema::open_db_file_strict_read_only(h.home.database_path())
+            .unwrap();
+        let count: i64 = db
+            .connection()
+            .query_row("SELECT count(*) FROM workflows", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "{name}: invalid workflow was registered");
     }
+    let h = Harness::new();
+    h.home
+        .register_workflow_path(&h.fixture("fanout_write_ownership/rejections/read-only"));
+    let output = h.run(&["run", "fanout_write_ownership"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(text(&output.stderr).contains("Local publication is not supported"));
+    assert!(h.rows().is_empty(), "read-only: session was created");
 }
 #[cfg(unix)]
 #[test]
 fn run_sigterm_cancels_within_grace() {
     let h = Harness::new();
     let fixture = h.fixture("slow");
+    h.home.register_workflow_path(&fixture);
     let mut child = h
         .command()
         .arg("run")
-        .arg(&fixture)
+        .arg("slow")
         .arg("--mock-scenario")
         .arg(fixture.join("scenario.json"))
-        .arg("--session-store")
-        .arg(&h.store)
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if h.store.join("runtime-message-log.sqlite").exists()
+        if h.home.database_path().exists()
             && std::panic::catch_unwind(|| !h.rows().is_empty()).unwrap_or(false)
         {
             break;
@@ -316,7 +332,7 @@ fn run_stall_override_invalid_for_definition_is_usage() {
 #[test]
 fn run_session_store_file_path_is_usage() {
     let h = Harness::new();
-    let file = h.home.path().join("file");
+    let file = h.home.root().join("file");
     std::fs::write(&file, "x").unwrap();
     let output = h.run_fixture_with_store(
         "simple",
@@ -324,7 +340,7 @@ fn run_session_store_file_path_is_usage() {
         false,
     );
     assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
-    assert!(text(&output.stderr).contains("session store path is not a directory:"));
+    assert!(text(&output.stderr).contains("--session-store"));
 }
 #[test]
 fn run_missing_instance_rejected_before_session() {

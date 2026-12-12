@@ -59,6 +59,7 @@ pub(crate) fn classify(
         Phase::Preparing | Phase::ApplyingTrees if lock_digest == before => false,
         Phase::CommittingLock if record.lock_changed && lock_digest == before => false,
         Phase::CommittingLock if record.lock_changed && lock_digest == after => true,
+        Phase::SyncingDb if record.db_sync_intent.is_some() && lock_digest == after => true,
         Phase::Committed if lock_digest == after => true,
         _ => return Err(JournalError::Invalid("unexpected lock state")),
     };
@@ -151,6 +152,51 @@ mod tests {
             classify(&r, &allowed, r.before_lock_digest.as_deref(), &o).unwrap(),
             Recovery::RollForward
         );
+    }
+    #[test]
+    fn syncing_db_requires_intent_and_matching_lock_for_both_lock_modes() {
+        for changed in [false, true] {
+            let (mut record, allowed) = fixture();
+            record.lock_changed = changed;
+            if !changed {
+                record.after_lock_digest = record.before_lock_digest.clone().unwrap();
+            }
+            record.phase = Phase::SyncingDb;
+            record.db_sync_intent = Some(crate::DbSyncIntent {
+                sync_tx_id: "sync".into(),
+                target_db_authority_id: "authority".into(),
+                target_db_path: "/database".into(),
+                intent_digest: "digest".into(),
+                store_scope: "project".into(),
+                canonical_store_root: "/scope".into(),
+                after_lock_digest: record.after_lock_digest.clone(),
+            });
+            let observed = [Observation {
+                live: record.targets[0].after_digest.clone(),
+                backup: record.targets[0].before_digest.clone(),
+            }];
+            assert_eq!(
+                classify(
+                    &record,
+                    &allowed,
+                    Some(&record.after_lock_digest),
+                    &observed
+                )
+                .unwrap(),
+                Recovery::RollForward
+            );
+            assert!(classify(&record, &allowed, Some("wrong"), &observed).is_err());
+            record.db_sync_intent = None;
+            assert!(
+                classify(
+                    &record,
+                    &allowed,
+                    Some(&record.after_lock_digest),
+                    &observed
+                )
+                .is_err()
+            );
+        }
     }
     #[test]
     fn fresh_and_removal_rollback() {

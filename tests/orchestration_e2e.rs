@@ -1,3 +1,9 @@
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
+
+use config_db::IsolatedNokoEnv;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -7,17 +13,14 @@ use std::{
 };
 
 struct Host {
-    home: tempfile::TempDir,
+    home: IsolatedNokoEnv,
     child: Child,
 }
 
 impl Host {
     fn new(scenario: &Path) -> Self {
-        let home = tempfile::Builder::new()
-            .prefix("nk-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let root = home.path().canonicalize().unwrap();
+        let home = IsolatedNokoEnv::new();
+        let root = home.home_dir().to_path_buf();
         let bot = root.join(".noko/nokoapp/bot");
         fs::create_dir_all(&bot).unwrap();
         for dir in [root.join(".noko/nokoapp"), bot.clone()] {
@@ -26,21 +29,16 @@ impl Host {
         let persona = bot.join("persona.toml");
         fs::write(&persona, "default_model = \"test-model\"\n").unwrap();
         fs::set_permissions(persona, fs::Permissions::from_mode(0o600)).unwrap();
-        let config = root.join(".noko/config.toml");
-        fs::write(
-            &config,
-            format!(
-                "[bots]\nenabled = true\nmock_scenario = {:?}\n",
-                scenario.to_str().unwrap()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(config, fs::Permissions::from_mode(0o600)).unwrap();
+        home.set_config_with_extra(&format!(
+            "[bots]\nenabled = true\nmock_scenario = {:?}\n",
+            scenario.to_str().unwrap()
+        ));
         let child = Command::new(env!("CARGO_BIN_EXE_noko"))
             .args(["serve", "--port", "0"])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", home.xdg_dir())
             .current_dir(&root)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -65,8 +63,9 @@ impl Host {
             .args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", self.home.path().canonicalize().unwrap())
-            .current_dir(self.home.path())
+            .env("HOME", self.home.home_dir())
+            .env("XDG_CONFIG_HOME", self.home.xdg_dir())
+            .current_dir(self.home.home_dir())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -94,13 +93,8 @@ impl Drop for Host {
 fn e2e_send_local_mock_workflow_completes() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/orchestration/local");
     let host = Host::new(&fixture.join("scenario.json"));
-    let workflow = host.home.path().join(".noko/workflows/simple");
-    fs::create_dir_all(&workflow).unwrap();
-    fs::copy(
-        fixture.join("workflow.json"),
-        workflow.join("workflow.json"),
-    )
-    .unwrap();
+    host.home
+        .register_workflow_path(&fixture.join("workflow.json"));
     let out = host.run(&["send", "Run the synthetic workflow", "--workflow", "simple"]);
     assert!(out.status.success(), "{out:?}");
     let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -173,10 +167,10 @@ fn e2e_concurrent_mutating_drones_distinct_worktrees() {
     let git = |args: &[&str]| {
         let result = Command::new("/usr/bin/git")
             .args(args)
-            .current_dir(host.home.path())
+            .current_dir(host.home.home_dir())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", host.home.path())
+            .env("HOME", host.home.home_dir())
             .env("GIT_AUTHOR_NAME", "Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
             .env("GIT_COMMITTER_NAME", "Test")
@@ -232,7 +226,7 @@ fn approved_mock_mutation_completes() {
     let host = Host::new(&fixture);
     let init = Command::new("/usr/bin/git")
         .args(["init", "-q"])
-        .current_dir(host.home.path())
+        .current_dir(host.home.home_dir())
         .output()
         .unwrap();
     assert!(init.status.success(), "{init:?}");
@@ -247,7 +241,7 @@ fn approved_mock_mutation_completes() {
             "-qm",
             "initial",
         ])
-        .current_dir(host.home.path())
+        .current_dir(host.home.home_dir())
         .output()
         .unwrap();
     assert!(commit.status.success(), "{commit:?}");
@@ -256,7 +250,7 @@ fn approved_mock_mutation_completes() {
         "create",
         "code",
         "--repo",
-        host.home.path().to_str().unwrap(),
+        host.home.home_dir().to_str().unwrap(),
     ]);
     assert!(topic.status.success(), "{topic:?}");
     let result = host.run(&["send", "Make changes", "--topic", "code"]);
@@ -300,20 +294,20 @@ fn concurrent_approved_mock_mutations_use_distinct_worktrees() {
     let host = Host::new(&scenario_path);
     let init = Command::new("/usr/bin/git")
         .args(["init", "-q"])
-        .current_dir(host.home.path())
+        .current_dir(host.home.home_dir())
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("HOME", host.home.path())
+        .env("HOME", host.home.home_dir())
         .output()
         .unwrap();
     assert!(init.status.success(), "{init:?}");
     let git = |args: &[&str]| {
         let output = Command::new("/usr/bin/git")
             .args(args)
-            .current_dir(host.home.path())
+            .current_dir(host.home.home_dir())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", host.home.path())
+            .env("HOME", host.home.home_dir())
             .env("GIT_AUTHOR_NAME", "Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
             .env("GIT_COMMITTER_NAME", "Test")
@@ -330,7 +324,7 @@ fn concurrent_approved_mock_mutations_use_distinct_worktrees() {
         "create",
         "code",
         "--repo",
-        host.home.path().to_str().unwrap(),
+        host.home.home_dir().to_str().unwrap(),
     ]);
     assert!(topic.status.success(), "{topic:?}");
     for _ in 0..2 {
@@ -352,10 +346,10 @@ fn concurrent_approved_mock_mutations_use_distinct_worktrees() {
     let worktrees = loop {
         let worktrees = Command::new("/usr/bin/git")
             .args(["worktree", "list", "--porcelain"])
-            .current_dir(host.home.path())
+            .current_dir(host.home.home_dir())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", host.home.path())
+            .env("HOME", host.home.home_dir())
             .output()
             .unwrap();
         assert!(worktrees.status.success(), "{worktrees:?}");
@@ -406,7 +400,7 @@ fn research_close_creates_derived_from_link() {
         let links = Command::new("/usr/bin/sqlite3")
             .arg(
                 host.home
-                    .path()
+                    .home_dir()
                     .join(".noko/nokoapp/knowledge/knowledge.sqlite"),
             )
             .arg("SELECT count(*) FROM note_links WHERE kind='derived-from'")

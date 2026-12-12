@@ -1,3 +1,8 @@
+#![forbid(unsafe_code)]
+#[path = "common/config_db.rs"]
+mod config_db;
+
+use config_db::IsolatedNokoEnv;
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -14,6 +19,7 @@ fn run(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_noko"))
         .args(args)
         .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("NOKO_STATE_DIR", home.join("state"))
         .current_dir(&home)
         .output()
@@ -714,6 +720,10 @@ fn container_storage_low_capacity_exits_three_after_report() {
     let output = Command::new(env!("CARGO_BIN_EXE_noko"))
         .args(["storage", "container"])
         .env("HOME", home.path().canonicalize().unwrap())
+        .env(
+            "XDG_CONFIG_HOME",
+            home.path().canonicalize().unwrap().join(".config"),
+        )
         .env("PATH", "/nonexistent")
         .env("NOKO_CONTAINER_MIN_FREE_MIB", "10485760000")
         .env_remove("NOKO_CONTAINER_BUILD_CACHE_BUDGET_MIB")
@@ -737,6 +747,10 @@ fn container_storage_text_output_is_readable() {
     let output = Command::new(env!("CARGO_BIN_EXE_noko"))
         .args(["storage", "container", "--output", "text"])
         .env("HOME", home.path().canonicalize().unwrap())
+        .env(
+            "XDG_CONFIG_HOME",
+            home.path().canonicalize().unwrap().join(".config"),
+        )
         .env("PATH", "/nonexistent")
         .env_remove("NOKO_CONTAINER_MIN_FREE_MIB")
         .env_remove("NOKO_CONTAINER_BUILD_CACHE_BUDGET_MIB")
@@ -755,41 +769,31 @@ fn container_storage_text_output_is_readable() {
 #[test]
 fn container_storage_project_policy_overrides_user_policy() {
     use std::os::unix::fs::PermissionsExt;
-    let home = TempDir::new().unwrap();
+    let env = IsolatedNokoEnv::new();
     let project = TempDir::new().unwrap();
-    for (root, text) in [
-        (
-            home.path(),
-            "[container_storage]\nminimum_free_mib=10\nbuild_cache_budget_mib=30\ncommand_timeout_seconds=90\n",
-        ),
-        (project.path(), "[container_storage]\nminimum_free_mib=20\n"),
-    ] {
-        let config = root.join(".noko/config.toml");
-        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-        std::fs::set_permissions(
-            config.parent().unwrap(),
-            std::fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-        std::fs::write(&config, text).unwrap();
-        std::fs::set_permissions(
-            config,
-            std::fs::Permissions::from_mode(if root == project.path() { 0o644 } else { 0o600 }),
-        )
-        .unwrap();
-    }
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    env.set_config_with_extra(
+        "[container_storage]\nminimum_free_mib=10\nbuild_cache_budget_mib=30\ncommand_timeout_seconds=90\n",
+    );
+    let config = project.path().join(".noko/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::set_permissions(
+        config.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::write(&config, "[container_storage]\nminimum_free_mib=20\n").unwrap();
+    std::fs::set_permissions(config, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let output = env
+        .command()
         .args([
             "storage",
             "container",
             "--working-dir",
             project.path().to_str().unwrap(),
         ])
-        .env("HOME", home.path().canonicalize().unwrap())
         .env("NOKO_CONTAINER_BUILD_CACHE_BUDGET_MIB", "0")
         .env_remove("NOKO_CONTAINER_MIN_FREE_MIB")
         .env_remove("NOKO_CONTAINER_COMMAND_TIMEOUT_SECONDS")
-        .current_dir(home.path())
         .output()
         .unwrap();
     success(&output);
@@ -811,6 +815,7 @@ fn doctor_with_fake_bwrap(banner: &str) -> serde_json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_noko"))
         .args(["doctor", "--output", "json"])
         .env("HOME", &canonical)
+        .env("XDG_CONFIG_HOME", canonical.join(".config"))
         .env("NOKO_STATE_DIR", canonical.join("state"))
         .env("PATH", &bin)
         .current_dir(&canonical)

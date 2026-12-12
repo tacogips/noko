@@ -1,7 +1,9 @@
+#![forbid(unsafe_code)]
+
 use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult};
 use noko_sandbox::{
     ContainerInventory, ContainerRegistry, ContainerRuntime, ContainerSelection, ContainerTarget,
-    EnvMap, ResolvedContainer,
+    DefaultContainerOverrides, ResolvedContainer,
     container_storage::{ContainerStoragePolicy, StorageVolumes, ensure_capacity, report},
 };
 use std::{future::Future, path::Path, pin::Pin, sync::Mutex};
@@ -48,7 +50,7 @@ fn target(runtime: ContainerRuntime) -> ResolvedContainer {
                 image: Some("image".into()),
                 runner_path: None,
             }),
-            &EnvMap::new(),
+            &DefaultContainerOverrides::default(),
             &inventory,
         )
         .unwrap()

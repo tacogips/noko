@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use noko_app_core::paths::HostPaths;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -36,6 +38,11 @@ async fn ensure_layout_modes_0700_0600() {
         app_root: tmp.path().canonicalize().unwrap().join("app"),
     };
     paths.ensure_layout().unwrap();
+    for name in ["operator", "plugin", "logs", "profiles", "containers"] {
+        assert!(paths.app_root.join(name).is_dir());
+    }
+    assert!(!paths.app_root.join("workflows").exists());
+    assert!(!paths.app_root.join("workflows/editable").exists());
     for dir in [
         &paths.app_root,
         &paths.logs_dir(),

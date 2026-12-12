@@ -1,20 +1,26 @@
-use std::process::Command;
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
+
+use config_db::IsolatedNokoEnv;
 
 #[test]
 fn workflow_validate_reports_diagnostics() {
-    let dir = tempfile::tempdir().unwrap();
-    let workflow = dir.path().join("workflow.json");
+    let env = IsolatedNokoEnv::new();
+    let workflow = env.root().join("workflow.json");
     std::fs::write(&workflow, b"{invalid").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let output = env
+        .command()
         .args([
             "workflow",
             "validate",
+            "--file",
             workflow.to_str().unwrap(),
             "--output",
             "json",
         ])
-        .env("HOME", dir.path().canonicalize().unwrap())
-        .current_dir(dir.path().canonicalize().unwrap())
+        .current_dir(env.root())
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -25,24 +31,19 @@ fn workflow_validate_reports_diagnostics() {
 
 #[test]
 fn workflow_inspect_reads_local_definition() {
-    let dir = tempfile::tempdir().unwrap();
-    let workflow = dir.path().canonicalize().unwrap().join("fixture");
+    let env = IsolatedNokoEnv::new();
+    let workflow = env.root().to_path_buf().join("fixture");
     std::fs::create_dir(&workflow).unwrap();
     std::fs::write(
         workflow.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .args([
-            "workflow",
-            "inspect",
-            workflow.to_str().unwrap(),
-            "--output",
-            "json",
-        ])
-        .env("HOME", dir.path().canonicalize().unwrap())
-        .current_dir(dir.path().canonicalize().unwrap())
+    env.register_workflow_path(&workflow);
+    let output = env
+        .command()
+        .args(["workflow", "inspect", "fixture", "--output", "json"])
+        .current_dir(env.root())
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -52,25 +53,24 @@ fn workflow_inspect_reads_local_definition() {
 
 #[test]
 fn workflow_register_roundtrip() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root().to_path_buf();
     let source = root.join("source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"registered","nodes":[]}"#,
+        r#"{"id":"registered","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let output = env
+        .command()
         .args([
             "workflow",
             "register",
             source.to_str().unwrap(),
-            "--mutable",
             "--output",
             "json",
         ])
-        .env("HOME", &root)
         .current_dir(&root)
         .output()
         .unwrap();
@@ -83,8 +83,8 @@ fn workflow_register_roundtrip() {
 /// validation (`WorkflowValidation.swift`), including a literal `true` label.
 #[test]
 fn workflow_validate_requires_a_schema_for_conditional_agent_routes() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root().to_path_buf();
     let bundle = root.join("conditional");
     std::fs::create_dir_all(bundle.join("nodes")).unwrap();
     std::fs::write(
@@ -121,12 +121,11 @@ fn workflow_validate_requires_a_schema_for_conditional_agent_routes() {
             node("review-node", schema),
         )
         .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(["workflow", "validate"])
+        let output = env
+            .command()
+            .args(["workflow", "validate", "--file"])
             .arg(&bundle)
             .args(["--output", "json"])
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
             .current_dir(&root)
             .output()
             .unwrap();
@@ -144,8 +143,8 @@ fn workflow_validate_requires_a_schema_for_conditional_agent_routes() {
 
 #[test]
 fn workflow_validate_checks_inline_agent_nodes_of_a_standalone_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root().to_path_buf();
     let file = root.join("standalone.json");
     for (schema, valid) in [(false, false), (true, true)] {
         let mut review = serde_json::json!({"id": "review-node", "kind": "agent"});
@@ -166,12 +165,11 @@ fn workflow_validate_checks_inline_agent_nodes_of_a_standalone_file() {
             .unwrap(),
         )
         .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(["workflow", "validate"])
+        let output = env
+            .command()
+            .args(["workflow", "validate", "--file"])
             .arg(&file)
             .args(["--output", "json"])
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
             .current_dir(&root)
             .output()
             .unwrap();
@@ -186,38 +184,32 @@ fn workflow_validate_checks_inline_agent_nodes_of_a_standalone_file() {
 
 #[test]
 fn workflow_create_from_a_riela_definition_stays_loadable() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let source = root.join(".noko/workflows/template");
+    let env = IsolatedNokoEnv::new();
+    let root = env.root().to_path_buf();
+    let source = root.join("template-source");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"workflowId":"template","nodes":[]}"#,
+        r#"{"workflowId":"template","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
+    env.register_workflow_path(&source);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        env.command()
             .args(args)
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
             .current_dir(&root)
             .output()
             .unwrap()
     };
     let created = run(&["workflow", "create", "copied", "--source", "template"]);
     assert!(created.status.success(), "{created:?}");
-    let destination = root.join(".noko/workflows/copied");
+    let destination = root.join("copied");
     let definition: serde_json::Value =
         serde_json::from_slice(&std::fs::read(destination.join("workflow.json")).unwrap()).unwrap();
     assert_eq!(definition["id"], "copied");
     assert!(definition.get("workflowId").is_none(), "{definition}");
-    let inspected = run(&[
-        "workflow",
-        "inspect",
-        destination.to_str().unwrap(),
-        "--output",
-        "json",
-    ]);
+    env.register_workflow_path(&destination);
+    let inspected = run(&["workflow", "inspect", "copied", "--output", "json"]);
     assert!(inspected.status.success(), "{inspected:?}");
     let report: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
     assert_eq!(report["id"], "copied");

@@ -1,14 +1,17 @@
-use std::process::Command;
+#![forbid(unsafe_code)]
+
+mod common;
+use common::config_db::IsolatedNokoEnv;
 
 #[test]
 fn mesh_peer_list_json_envelopes_populated_rows() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
     let invoke = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let output = env
+            .command()
             .args(args)
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
             .current_dir(&root)
             .output()
             .unwrap();
@@ -44,12 +47,12 @@ fn mesh_peer_list_json_envelopes_populated_rows() {
 
 #[test]
 fn plugin_search_json_envelopes_populated_results() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
+    let output = env
+        .command()
         .args(["plugin", "search", "gmail", "--output", "json"])
-        .env("HOME", &root)
-        .env("NOKO_STATE_DIR", root.join("state"))
         .current_dir(&root)
         .output()
         .unwrap();
@@ -66,13 +69,13 @@ fn plugin_search_json_envelopes_populated_results() {
 
 #[test]
 fn instance_and_loop_list_json_use_named_envelopes() {
-    let home = tempfile::tempdir().unwrap();
-    let home = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let home = home.canonicalize().unwrap();
     for (family, key) in [("instance", "instances"), ("loop", "sessions")] {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let output = env
+            .command()
             .args([family, "list", "--output", "json"])
-            .env("HOME", &home)
-            .env("NOKO_STATE_DIR", home.join("state"))
             .current_dir(&home)
             .output()
             .unwrap();
@@ -84,12 +87,12 @@ fn instance_and_loop_list_json_use_named_envelopes() {
 
 #[test]
 fn session_list_json_matches_riela_bare_array() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
+    let output = env
+        .command()
         .args(["session", "list", "--output", "json"])
-        .env("HOME", &root)
-        .env("NOKO_STATE_DIR", root.join("state"))
         .current_dir(&root)
         .output()
         .unwrap();
@@ -100,8 +103,9 @@ fn session_list_json_matches_riela_bare_array() {
 
 #[test]
 fn workflow_board_and_container_lists_use_named_envelopes() {
-    let home = tempfile::tempdir().unwrap();
-    let home = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let home = home.canonicalize().unwrap();
     for (args, key) in [
         (vec!["workflow", "list", "--output", "json"], "workflows"),
         (vec!["board", "list", "--output", "json"], "items"),
@@ -110,10 +114,9 @@ fn workflow_board_and_container_lists_use_named_envelopes() {
             "containers",
         ),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let output = env
+            .command()
             .args(&args)
-            .env("HOME", &home)
-            .env("NOKO_STATE_DIR", home.join("state"))
             .current_dir(&home)
             .output()
             .unwrap();
@@ -125,13 +128,13 @@ fn workflow_board_and_container_lists_use_named_envelopes() {
 
 #[test]
 fn container_list_json_envelopes_persisted_profile() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
     let invoke = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let output = env
+            .command()
             .args(args)
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
             .current_dir(&root)
             .output()
             .unwrap();
@@ -162,32 +165,32 @@ fn container_list_json_envelopes_persisted_profile() {
 
 #[test]
 fn workflow_definition_history_json_envelopes_versions() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
     let source = root.join("workflow-source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodeRegistry":[{"id":"review","nodeFile":"review.json"}],"steps":[{"id":"review","nodeId":"review"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("review.json"),
+        r#"{"nodeType":"agent","model":"original"}"#,
     )
     .unwrap();
     let invoke = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let output = env
+            .command()
             .args(args)
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
             .current_dir(&root)
             .output()
             .unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
         output
     };
-    invoke(&[
-        "workflow",
-        "register",
-        source.to_str().unwrap(),
-        "--mutable",
-    ]);
+    invoke(&["workflow", "register", source.to_str().unwrap()]);
     invoke(&[
         "workflow",
         "definition",
@@ -212,28 +215,32 @@ fn workflow_definition_history_json_envelopes_versions() {
 
 #[test]
 fn package_list_json_uses_packages_envelope() {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(home.path().join(".noko/workflow-packages")).unwrap();
-    std::fs::create_dir_all(home.path().join(".noko/packages")).unwrap();
-    std::fs::write(home.path().join(".noko/packages/.packages.lock"), "").unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    std::fs::create_dir_all(home.join(".noko/workflow-packages")).unwrap();
+    std::fs::create_dir_all(home.join(".noko/packages")).unwrap();
+    std::fs::write(home.join(".noko/packages/.packages.lock"), "").unwrap();
     std::fs::write(
-        home.path().join("noko-lock.json"),
+        home.join("noko-lock.json"),
         r#"{"lockfileVersion":1,"generatedBy":"noko","packages":{"fixture":{"name":"fixture","version":"1.2.3","kind":"workflow","source":{"kind":"local"}}}}"#,
     )
     .unwrap();
     for action in ["list", "status"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let output = env
+            .command()
             .args(["package", action, "--output", "json"])
-            .env("HOME", home.path())
-            .env("NOKO_STATE_DIR", home.path().join("state"))
-            .current_dir(home.path())
+            .current_dir(home)
             .output()
             .unwrap();
         assert!(output.status.success(), "{action}: {output:?}");
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(
             value,
-            serde_json::json!({"packages": [{
+            serde_json::json!({"syncWarnings": [{
+                "hint": "package store not synced to database; run 'noko package sync'",
+                "scope": "project",
+                "storeRoot": home.join(".noko")
+            }], "packages": [{
                 "name": "fixture",
                 "version": "1.2.3",
                 "kind": "workflow",
@@ -247,14 +254,12 @@ fn package_list_json_uses_packages_envelope() {
 
 #[test]
 fn auth_users_json_envelopes_populated_rows() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
     let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        env.command()
             .args(args)
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
-            .env("NOKO_WEB_AUTH_ROOT", &root)
             .env("NOKO_WEB_ORIGIN", "http://localhost:8787")
             .current_dir(&root)
             .output()
@@ -277,8 +282,9 @@ fn auth_users_json_envelopes_populated_rows() {
 
 #[test]
 fn loop_list_json_contains_populated_sessions() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
     let source = root.join("review-workflow");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
@@ -304,26 +310,18 @@ fn loop_list_json_contains_populated_sessions() {
     )
     .unwrap();
     let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        env.command()
             .args(args)
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
             .current_dir(&root)
             .output()
             .unwrap()
     };
-    let registered = invoke(&[
-        "workflow",
-        "register",
-        source.to_str().unwrap(),
-        "--mutable",
-    ]);
+    let registered = invoke(&["workflow", "register", source.to_str().unwrap()]);
     assert!(registered.status.success(), "{registered:?}");
     let started = invoke(&[
         "workflow",
         "run",
         "review-workflow",
-        "--from-registry",
         "--mock-scenario",
         scenario.to_str().unwrap(),
         "--output",
@@ -341,7 +339,12 @@ fn loop_list_json_contains_populated_sessions() {
             .unwrap()
             .iter()
             .find(|row| row["sessionId"] == id)
-            .unwrap();
+            .unwrap_or_else(|| {
+                panic!(
+                    "{action}: {result}; stderr: {}",
+                    String::from_utf8_lossy(&listed.stderr)
+                )
+            });
         assert_eq!(row["workflowId"], "review-workflow");
         assert_eq!(row["sessionStatus"], "completed");
         assert_eq!(row["gateSummary"]["rejected"], 1);
@@ -374,8 +377,9 @@ fn loop_list_json_contains_populated_sessions() {
 
 #[test]
 fn package_search_json_envelopes_populated_rows() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
     std::fs::create_dir_all(root.join(".noko/workflow-packages")).unwrap();
     std::fs::create_dir(root.join("registry")).unwrap();
     std::fs::write(root.join(".noko/workflow-packages/registries.json"), r#"{"registries":[{"id":"local","url":"https://github.com/example/registry","localPath":"registry"}]}"#).unwrap();
@@ -384,7 +388,8 @@ fn package_search_json_envelopes_populated_rows() {
         r#"{"packages":[{"name":"fixture","directory":"packages/fixture","version":"1.0.0"}]}"#,
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let output = env
+        .command()
         .args([
             "package",
             "search",
@@ -394,18 +399,15 @@ fn package_search_json_envelopes_populated_rows() {
             "--output",
             "json",
         ])
-        .env("HOME", &root)
-        .env("NOKO_STATE_DIR", root.join("state"))
         .current_dir(&root)
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["packages"][0]["name"], "fixture");
-    let listed = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let listed = env
+        .command()
         .args(["package", "registry", "list", "--output", "json"])
-        .env("HOME", &root)
-        .env("NOKO_STATE_DIR", root.join("state"))
         .current_dir(&root)
         .output()
         .unwrap();
@@ -416,13 +418,12 @@ fn package_search_json_envelopes_populated_rows() {
 
 #[test]
 fn package_registry_add_persists_registration_timestamps() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
     let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        env.command()
             .args(args)
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
             .current_dir(&root)
             .output()
             .unwrap()
@@ -453,15 +454,14 @@ fn package_registry_add_persists_registration_timestamps() {
 
 #[test]
 fn search_json_envelopes_populated_results() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
     let note = root.join("note.md");
     std::fs::write(&note, "# distinctiveenvelopeneedle\n").unwrap();
     let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        env.command()
             .args(args)
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
             .current_dir(&root)
             .output()
             .unwrap()
@@ -485,13 +485,13 @@ fn search_json_envelopes_populated_results() {
 
 #[test]
 fn memory_search_and_history_envelope_populated_rows() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
     let invoke = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let output = env
+            .command()
             .args(args)
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
             .current_dir(&root)
             .output()
             .unwrap();
@@ -554,19 +554,25 @@ fn memory_search_and_history_envelope_populated_rows() {
 
 #[test]
 fn specialist_catalog_refresh_envelopes_populated_cards() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
     let workflow = root.join(".noko/workflows/flow");
     std::fs::create_dir_all(&workflow).unwrap();
     std::fs::write(
         workflow.join("workflow.json"),
-        r#"{"id":"example","description":"hello world","nodes":[]}"#,
+        r#"{"id":"example","description":"hello world","nodeRegistry":[{"id":"review","nodeFile":"review.json"}],"steps":[{"id":"review","nodeId":"review"}]}"#,
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    std::fs::write(
+        workflow.join("review.json"),
+        r#"{"nodeType":"agent","model":"original"}"#,
+    )
+    .unwrap();
+    env.register_workflow_path(&workflow);
+    let output = env
+        .command()
         .args(["specialist", "catalog-refresh", "--working-dir", "."])
-        .env("HOME", &root)
-        .env("NOKO_STATE_DIR", root.join("state"))
         .current_dir(&root)
         .output()
         .unwrap();
@@ -579,10 +585,9 @@ fn specialist_catalog_refresh_envelopes_populated_cards() {
             .iter()
             .any(|card| card["card"]["workflowId"] == "example")
     );
-    let listed = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let listed = env
+        .command()
         .args(["specialist", "catalog", "--working-dir", "."])
-        .env("HOME", &root)
-        .env("NOKO_STATE_DIR", root.join("state"))
         .current_dir(&root)
         .output()
         .unwrap();
@@ -593,13 +598,13 @@ fn specialist_catalog_refresh_envelopes_populated_cards() {
 
 #[test]
 fn routine_provider_topic_board_and_workflow_envelopes_have_rows() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
     let invoke = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let output = env
+            .command()
             .args(args)
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
             .current_dir(&root)
             .output()
             .unwrap();
@@ -627,15 +632,15 @@ fn routine_provider_topic_board_and_workflow_envelopes_have_rows() {
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodeRegistry":[{"id":"review","nodeFile":"review.json"}],"steps":[{"id":"review","nodeId":"review"}]}"#,
     )
     .unwrap();
-    invoke(&[
-        "workflow",
-        "register",
-        source.to_str().unwrap(),
-        "--mutable",
-    ]);
+    std::fs::write(
+        source.join("review.json"),
+        r#"{"nodeType":"agent","model":"original"}"#,
+    )
+    .unwrap();
+    invoke(&["workflow", "register", source.to_str().unwrap()]);
     for (args, key, needle) in [
         (
             vec!["routine", "list", "--output", "json"],
@@ -690,16 +695,12 @@ fn session_reconcile_envelopes_populated_candidates() {
     use noko_store_sqlite::SqliteStore;
     use noko_workflow::model::{NodeId, StepId, WorkflowId};
 
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    let dir = root.join("sessions");
-    std::fs::create_dir(&dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let store = SqliteStore::from_database(noko_store_sqlite::schema::open(&dir).unwrap());
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
+    let store = SqliteStore::from_database(
+        noko_store_sqlite::schema::open_db_file(env.database_path()).unwrap(),
+    );
     let id = SessionId::new("orphan").unwrap();
     let time = Utc.timestamp_opt(1, 0).unwrap();
     let snapshot = SessionSnapshot {
@@ -740,22 +741,18 @@ fn session_reconcile_envelopes_populated_candidates() {
         .create_owned_snapshot(&snapshot, noko_workflow::LOCAL_OWNER, "fixture")
         .unwrap();
     drop(store);
-    let logs = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .args(["session", "logs", "orphan", "--session-store"])
-        .arg(&dir)
-        .env("HOME", &root)
-        .env("NOKO_STATE_DIR", root.join("state"))
+    let logs = env
+        .command()
+        .args(["session", "logs", "orphan"])
         .current_dir(&root)
         .output()
         .unwrap();
     assert!(logs.status.success(), "{logs:?}");
     let logs: serde_json::Value = serde_json::from_slice(&logs.stdout).unwrap();
     assert_eq!(logs["logs"][0][0]["event"], "fixture");
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .args(["session", "reconcile", "--session-store"])
-        .arg(&dir)
-        .env("HOME", &root)
-        .env("NOKO_STATE_DIR", root.join("state"))
+    let output = env
+        .command()
+        .args(["session", "reconcile"])
         .current_dir(&root)
         .output()
         .unwrap();
@@ -766,13 +763,13 @@ fn session_reconcile_envelopes_populated_candidates() {
 
 #[test]
 fn package_list_without_a_store_is_an_empty_scope() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home = env.home_dir();
+    let root = home.canonicalize().unwrap();
     let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let output = env
+            .command()
             .args(args)
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
             .current_dir(&root)
             .output()
             .unwrap();

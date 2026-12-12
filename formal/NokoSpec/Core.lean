@@ -10,3 +10,4 @@ import NokoSpec.Core.NodeStallWatchdog
 import NokoSpec.Core.NestedFanout
 import NokoSpec.Core.DistributedLeaseFence
 import NokoSpec.Core.SpecialistStore
+import NokoSpec.Core.WorkflowRegistryDb

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Host-owned D22 binding. Service dispatch must still select the matching node
 //! and supply an admitted command, lifecycle and approved inventory for each run.
 
@@ -5,8 +7,9 @@ use std::{path::Path, sync::Arc};
 
 use noko_procrun::CommandSpec;
 use noko_sandbox::{
-    ContainerInventory, ContainerRegistry, ContainerRuntime, EnvMap, GuestSettings, NetworkPolicy,
-    SandboxBackend, WorkflowContainer, container_node_settings, validate_sandbox_policy,
+    ContainerInventory, ContainerRegistry, ContainerRuntime, DefaultContainerOverrides,
+    GuestSettings, NetworkPolicy, SandboxBackend, WorkflowContainer, container_node_settings,
+    validate_sandbox_policy,
 };
 use noko_workflow::{
     guest_bundle::{GUEST_BUNDLE_ROOT, GuestBundle, bundle_relative},
@@ -64,10 +67,10 @@ impl std::error::Error for NativeBindError {}
 pub fn bind_native_node(
     payload: &Value,
     config: NativeHostConfig,
-    env: &EnvMap,
+    overrides: &DefaultContainerOverrides,
     inventory: &ContainerInventory,
 ) -> Result<NativeAdapter, NativeBindError> {
-    bind_native_node_inner(payload, config, env, inventory, false)
+    bind_native_node_inner(payload, config, overrides, inventory, false)
 }
 
 /// Bind a native node with a verified host-owned Apple Container admission.
@@ -75,18 +78,18 @@ pub fn bind_native_node(
 pub fn bind_native_node_with_apple_admission(
     payload: &Value,
     config: NativeHostConfig,
-    env: &EnvMap,
+    overrides: &DefaultContainerOverrides,
     inventory: &ContainerInventory,
     admission: Arc<noko_sandbox::AppleContainerAdmission>,
 ) -> Result<NativeAdapter, NativeBindError> {
-    bind_native_node_inner(payload, config, env, inventory, true)
+    bind_native_node_inner(payload, config, overrides, inventory, true)
         .map(|adapter| adapter.with_apple_admission(admission))
 }
 
 fn bind_native_node_inner(
     payload: &Value,
     mut config: NativeHostConfig,
-    env: &EnvMap,
+    overrides: &DefaultContainerOverrides,
     inventory: &ContainerInventory,
     apple_admitted: bool,
 ) -> Result<NativeAdapter, NativeBindError> {
@@ -148,7 +151,7 @@ fn bind_native_node_inner(
             let registry = registry()?;
             let target = resolved(
                 registry
-                    .resolve_workflow_execution(&execution, env, inventory)
+                    .resolve_workflow_execution(&execution, overrides, inventory)
                     .map_err(|e| e.to_string())?,
                 apple_admitted,
             )?;
@@ -190,7 +193,7 @@ fn bind_native_node_inner(
                     let registry = registry()?;
                     Some(resolved(
                         registry
-                            .resolve_workflow_sandbox(s, env, inventory)
+                            .resolve_workflow_sandbox(s, overrides, inventory)
                             .map_err(|e| e.to_string())?
                             .ok_or("container selection required")?,
                         apple_admitted,

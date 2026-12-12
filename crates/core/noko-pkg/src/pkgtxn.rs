@@ -20,6 +20,7 @@ pub(crate) enum Phase {
     Preparing,
     ApplyingTrees,
     CommittingLock,
+    SyncingDb,
     Committed,
 }
 
@@ -120,11 +121,26 @@ pub(crate) struct AssemblyAuthority {
     pub retiring: bool,
 }
 
+/// Durable identity and destination of a prepared package database sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DbSyncIntent {
+    pub sync_tx_id: String,
+    pub target_db_authority_id: String,
+    pub target_db_path: String,
+    pub intent_digest: String,
+    pub store_scope: String,
+    pub canonical_store_root: String,
+    pub after_lock_digest: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Record {
     pub transaction_id: String,
     pub phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_sync_intent: Option<DbSyncIntent>,
     pub lock_changed: bool,
     pub before_lock_digest: Option<String>,
     pub after_lock_digest: String,
@@ -455,6 +471,7 @@ pub(crate) mod tests {
             Record {
                 transaction_id: id.into(),
                 phase: Phase::ApplyingTrees,
+                db_sync_intent: None,
                 lock_changed: true,
                 before_lock_digest: Some(a),
                 after_lock_digest: b,

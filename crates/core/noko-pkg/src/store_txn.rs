@@ -44,6 +44,8 @@ pub(crate) enum TransactionError {
     SkillStage(#[from] crate::txn_skill_stage::SkillStageError),
     #[error("unsafe package transaction entry")]
     Unsafe,
+    #[error("package database synchronization failed: {0}")]
+    DbSync(String),
 }
 
 /// Publish one self-checksummed record with a durable same-directory rename.
@@ -556,6 +558,74 @@ pub(crate) fn retire_with_roots(
     Ok(())
 }
 
+#[cfg(unix)]
+pub(crate) fn recover_with_hook(
+    guard: &StoreGuard,
+    roots: &TransactionRoots<'_>,
+    authorized: &HashSet<String>,
+    hook: Option<&dyn crate::PackageDbSyncHook>,
+) -> Result<(), TransactionError> {
+    if roots.skill_scope.is_some() {
+        flat::recover_with_hook(guard, roots, authorized, hook)
+    } else if hook.is_none() {
+        recover_with_roots(guard, roots, authorized)
+    } else {
+        Err(TransactionError::Unsafe)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn execute_removal_with_hook(
+    guard: &StoreGuard,
+    roots: &TransactionRoots<'_>,
+    record: &mut Record,
+    authorized: &HashSet<String>,
+    new_lock: &[u8],
+    removed_package: &str,
+    hook: Option<&dyn crate::PackageDbSyncHook>,
+) -> Result<(), TransactionError> {
+    if roots.skill_scope.is_some() {
+        let hint = flat::PrepareHint {
+            operation: crate::DbSyncOperation::Remove,
+            staged_packages: Vec::new(),
+            removed_packages: vec![removed_package.to_owned()],
+        };
+        flat::execute_with_hook_and_hint(
+            guard,
+            roots,
+            record,
+            authorized,
+            new_lock,
+            None,
+            hook,
+            Some(&hint),
+        )
+    } else if hook.is_none() {
+        execute_with_roots(guard, roots, record, authorized, new_lock)
+    } else {
+        Err(TransactionError::Unsafe)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn execute_batch_with_hook(
+    guard: &StoreGuard,
+    roots: &TransactionRoots<'_>,
+    batch: &crate::package_store::StagedBatch,
+    authorized: &HashSet<String>,
+    new_lock: &[u8],
+    operation: crate::DbSyncOperation,
+    hook: Option<&dyn crate::PackageDbSyncHook>,
+) -> Result<(), TransactionError> {
+    if roots.skill_scope.is_some() {
+        flat::publish_batch_with_hook(guard, roots, batch, authorized, new_lock, operation, hook)
+    } else if hook.is_none() {
+        execute_batch_with_roots(guard, roots, batch, authorized, new_lock)
+    } else {
+        Err(TransactionError::Unsafe)
+    }
+}
+
 /// Resolve a pending journal under the same exclusive persistent guard.
 /// Authorization must come from independently captured package and skill paths.
 #[cfg(unix)]
@@ -895,6 +965,7 @@ pub(crate) fn execute_batch_with_roots(
         assembly: None,
         target_retirement: None,
         phase: pkgtxn::Phase::Preparing,
+        db_sync_intent: None,
         lock_changed: before.as_ref() != Some(&after),
         before_lock_digest: before,
         after_lock_digest: after,

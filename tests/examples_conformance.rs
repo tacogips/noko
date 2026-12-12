@@ -1,8 +1,21 @@
-#[path = "support/short_socket.rs"]
-mod short_socket;
+#![forbid(unsafe_code)]
+
+mod common;
+use common::config_db::IsolatedNokoEnv;
 
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
+
+fn workflow_id(bundle: &Path) -> String {
+    let definition: Value =
+        serde_json::from_slice(&fs::read(bundle.join("workflow.json")).unwrap()).unwrap();
+    definition
+        .get("id")
+        .or_else(|| definition.get("workflowId"))
+        .and_then(Value::as_str)
+        .expect("workflow ID")
+        .to_owned()
+}
 
 fn subset(expected: &Value, actual: &Value, path: &str) {
     match expected {
@@ -33,7 +46,8 @@ fn subset(expected: &Value, actual: &Value, path: &str) {
     }
 }
 
-fn command(home: &Path, work: &Path) -> Command {
+fn command(env: &IsolatedNokoEnv, work: &Path) -> Command {
+    let home = env.home_dir();
     #[cfg(target_os = "macos")]
     let mut command =
         if std::env::var_os("NOKO_EXAMPLES_OUTER_SANDBOX").is_some_and(|value| value == "1") {
@@ -42,7 +56,7 @@ fn command(home: &Path, work: &Path) -> Command {
             let mut sandbox = Command::new("/usr/bin/sandbox-exec");
             sandbox.args([
                 "-D",
-                &format!("NOKO_TEST_TMP={}", home.display()),
+                &format!("NOKO_TEST_TMP={}", env.root().display()),
                 "-p",
                 r#"
 (version 1)
@@ -80,8 +94,8 @@ fn command(home: &Path, work: &Path) -> Command {
     command
         .env_clear()
         .env("HOME", home)
+        .env("XDG_CONFIG_HOME", env.xdg_dir())
         .env("TMPDIR", std::env::var_os("TMPDIR").unwrap())
-        .env("NOKO_STATE_DIR", home.join("state"))
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HTTP_PROXY", "http://127.0.0.1:9")
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
@@ -120,12 +134,32 @@ fn every_example_conforms() {
             .get("scope")
             .and_then(toml::Value::as_str)
             .expect("scope");
-        let home = short_socket::home();
-        let home_path = home.path().canonicalize().unwrap();
+        let home = IsolatedNokoEnv::new();
+        let home_path = home.home_dir();
         let work = tempfile::tempdir().unwrap();
         let work_path = work.path().canonicalize().unwrap();
-        let validation = command(&home_path, &work_path)
-            .args(["workflow", "validate"])
+        if bundle.join("noko-plugin.toml").is_file() {
+            let setup = command(&home, &work_path)
+                .args([
+                    "node",
+                    "install",
+                    "fixture-action",
+                    "--scope",
+                    "project",
+                    "--source",
+                ])
+                .arg(&bundle)
+                .output()
+                .unwrap();
+            assert!(
+                setup.status.success(),
+                "{}: plugin setup failed: {}",
+                bundle.display(),
+                String::from_utf8_lossy(&setup.stderr)
+            );
+        }
+        let validation = command(&home, &work_path)
+            .args(["workflow", "validate", "--file"])
             .arg(&bundle)
             .output()
             .unwrap();
@@ -176,39 +210,38 @@ fn every_example_conforms() {
                     let events = fs::read_to_string(bundle.join("events.json"))
                         .expect("event source fixture");
                     fs::write(
-                        home_path.join("events.json"),
-                        events.replace("{bundle}", bundle.to_str().unwrap()),
+                        home.event_root().join("events.json"),
+                        events.replace("{bundle}", workflow_id(&bundle).as_str()),
                     )
                     .expect("write event fixture");
                 }
                 "local-plugin" => {
-                    let setup = command(&home_path, &work_path)
-                        .args([
-                            "node",
-                            "install",
-                            "fixture-action",
-                            "--scope",
-                            "project",
-                            "--source",
-                        ])
-                        .arg(&bundle)
-                        .output()
-                        .unwrap();
                     assert!(
-                        setup.status.success(),
-                        "{}: plugin setup failed: {}",
-                        bundle.display(),
-                        String::from_utf8_lossy(&setup.stderr)
+                        bundle.join("noko-plugin.toml").is_file(),
+                        "{}: missing plugin fixture",
+                        bundle.display()
                     );
                 }
                 other => panic!("{}: unsupported mock {other}", bundle.display()),
             }
         }
+        let registration = command(&home, &work_path)
+            .args(["workflow", "register"])
+            .arg(&bundle)
+            .output()
+            .unwrap();
+        assert!(
+            registration.status.success(),
+            "{}: registration failed: {}",
+            bundle.display(),
+            String::from_utf8_lossy(&registration.stderr)
+        );
+        let id = workflow_id(&bundle);
         let argv = config
             .get("argv")
             .and_then(toml::Value::as_array)
             .expect("argv");
-        let args: Vec<String> = argv
+        let expanded: Vec<String> = argv
             .iter()
             .map(|arg| {
                 arg.as_str()
@@ -218,10 +251,20 @@ fn every_example_conforms() {
                     .replace("{state}", home_path.join("state").to_str().unwrap())
             })
             .collect();
-        let output = command(&home_path, &work_path)
-            .args(&args)
-            .output()
-            .unwrap();
+        let mut args = Vec::new();
+        let mut index = 0;
+        while index < expanded.len() {
+            if index == 1
+                && expanded.first().is_some_and(|arg| arg == "run")
+                && expanded[index] == bundle.to_string_lossy()
+            {
+                args.push(id.clone());
+            } else {
+                args.push(expanded[index].clone());
+            }
+            index += 1;
+        }
+        let output = command(&home, &work_path).args(&args).output().unwrap();
         let expected_exit = config
             .get("expected_exit")
             .and_then(toml::Value::as_integer)
@@ -264,9 +307,8 @@ fn every_example_conforms() {
                 let session_id = actual[0]["outcome"]["session_id"]
                     .as_str()
                     .expect("event session ID");
-                let session = command(&home_path, &work_path)
-                    .args(["session", "export", session_id, "--session-store"])
-                    .arg(home_path.join("sessions"))
+                let session = command(&home, &work_path)
+                    .args(["session", "export", session_id])
                     .args(["--output", "json"])
                     .output()
                     .unwrap();

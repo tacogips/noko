@@ -79,7 +79,15 @@ async fn execute_plan(
         return None;
     }
     let guest_root = tempfile::tempdir_in(&ctx.home).ok()?;
-    let store = LocalSessionStore::open(Some(&guest_root.path().join("sessions")), ctx).ok()?;
+    let store = LocalSessionStore::open_db_file(
+        &guest_root
+            .path()
+            .join("sessions/runtime-message-log.sqlite"),
+    )
+    .ok()?;
+    let workflow_dir = PathBuf::from(plan.definition_root()).join(plan.workflow_id());
+    let workflow_id =
+        crate::composition::execution::resolve::seed_bundle_into_db(&store, &workflow_dir).ok()?;
     let execution = build(
         ctx,
         LocalExecutionConfig {
@@ -88,9 +96,7 @@ async fn execute_plan(
             store,
             artifact_root: guest_root.path().join("artifacts"),
             scenario: None,
-            workflow_ref: WorkflowRef::DefinitionDir(
-                PathBuf::from(plan.definition_root()).join(plan.workflow_id()),
-            ),
+            workflow_ref: WorkflowRef::Registered(workflow_id),
             scope: WorkflowScope::Auto,
         },
     )

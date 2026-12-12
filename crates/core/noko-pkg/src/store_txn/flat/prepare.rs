@@ -2,7 +2,7 @@
 
 use super::{
     TransactionError, TransactionRoots, check_guard, digest_of, early_transfer, execute_staged,
-    hash, journal_bytes, missing, recover, seen,
+    hash, journal_bytes, missing, seen,
 };
 use crate::{
     index::package_filesystem_key,
@@ -43,10 +43,30 @@ pub(in crate::store_txn) fn publish_batch(
     recovery_authorized: &HashSet<String>,
     new_lock: &[u8],
 ) -> Result<(), TransactionError> {
+    publish_batch_with_hook(
+        guard,
+        roots,
+        batch,
+        recovery_authorized,
+        new_lock,
+        crate::DbSyncOperation::Update,
+        None,
+    )
+}
+
+pub(in crate::store_txn) fn publish_batch_with_hook(
+    guard: &StoreGuard,
+    roots: &TransactionRoots<'_>,
+    batch: &StagedBatch,
+    recovery_authorized: &HashSet<String>,
+    new_lock: &[u8],
+    operation: crate::DbSyncOperation,
+    hook: Option<&dyn crate::PackageDbSyncHook>,
+) -> Result<(), TransactionError> {
     if new_lock.len() as u64 > LOCK_LIMIT {
         return Err(TransactionError::Unsafe);
     }
-    recover(guard, roots, recovery_authorized)?;
+    super::recover_with_hook(guard, roots, recovery_authorized, hook)?;
     check_guard(guard, roots)?;
     if batch.packages.is_empty() {
         return Err(TransactionError::Unsafe);
@@ -71,6 +91,7 @@ pub(in crate::store_txn) fn publish_batch(
     let mut record = Record {
         transaction_id: id.clone(),
         phase: Phase::Preparing,
+        db_sync_intent: None,
         lock_changed: before.as_ref() != Some(&after),
         before_lock_digest: before,
         after_lock_digest: after,
@@ -103,6 +124,8 @@ pub(in crate::store_txn) fn publish_batch(
         super::require_private_live_receipts(&bound)?;
         record.assembly = Some(assembly.clone());
         let mut checkpoint = early_transfer::Checkpoint::start(guard, &record, new_lock)?;
+        let lock_file = LockFile::decode(new_lock).map_err(|_| TransactionError::Unsafe)?;
+        let mut staged_packages = Vec::with_capacity(batch.packages.len());
         let mut writer_stages = Vec::with_capacity(proposed.len());
         for (index, (proposal, target)) in proposed.iter().zip(bound).enumerate() {
             let layout = target.layout;
@@ -138,17 +161,42 @@ pub(in crate::store_txn) fn publish_batch(
                 )?,
                 Source::Receipt(bytes) => transfer_receipt(bytes, digest, &layout, register)?,
             };
+            if proposal.target.kind == TargetKind::Package
+                && let Some(pkg) = batch
+                    .packages
+                    .iter()
+                    .find(|pkg| format!("packages/{}", pkg.live_path) == proposal.target.live_path)
+            {
+                let version = lock_file
+                    .packages
+                    .get(&pkg.name)
+                    .and_then(|entry| entry.version.clone());
+                staged_packages.push(crate::PreparedSyncPackage {
+                    name: pkg.name.clone(),
+                    version,
+                    staged_relative_path: layout.stage.clone(),
+                    staged_root_path: layout.parent_path.join(&layout.stage),
+                    before_digest: pkg.before_digest.clone(),
+                    after_digest: pkg.after_digest.clone(),
+                });
+            }
             writer_stages.push(identity);
         }
         guard.require_current_lock()?;
+        let hint = super::PrepareHint {
+            operation,
+            staged_packages,
+            removed_packages: Vec::new(),
+        };
         execute_staged(
             guard,
             roots,
             &mut record,
             &allowed,
             new_lock,
-            Some(&writer_stages),
-            Some(&mut checkpoint),
+            (Some(&writer_stages), Some(&mut checkpoint)),
+            hook,
+            Some(&hint),
         )
     })();
     if started.is_err()

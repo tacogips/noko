@@ -77,13 +77,19 @@ fn container_host() -> Host {
     let docker = bin.join("docker");
     std::fs::write(&docker, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
-    for (key, value) in [
-        ("PATH", bin.to_string_lossy().into_owned()),
-        ("NOKO_DEFAULT_CONTAINER_RUNTIME", "docker".into()),
-        ("NOKO_DEFAULT_CONTAINER_IMAGE", "fixture:latest".into()),
-    ] {
-        host.ctx.env.insert(key.into(), value);
-    }
+    let mut env = crate::composition::execution::resolve::test_support::isolated_config_env(
+        &host.root,
+        "[sandbox.default_container]\nruntime = \"docker\"\nimage = \"fixture:latest\"\n",
+    );
+    env.insert("PATH".into(), bin.to_string_lossy().into_owned());
+    host.ctx = Composition::from_parts(
+        host.ctx.parity_overrides.clone(),
+        env,
+        host.ctx.home.clone(),
+        host.ctx.cwd.clone(),
+        host.ctx.app_root.clone(),
+        host.ctx.executable.clone(),
+    );
     host
 }
 

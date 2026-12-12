@@ -75,12 +75,18 @@ impl Database {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
         };
+        if mode == OpenMode::ReadWriteExisting && !existing {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        }
         let nofollow = if opts.nofollow {
             OpenFlags::SQLITE_OPEN_NOFOLLOW
         } else {
             OpenFlags::empty()
         };
-        let writable = mode == OpenMode::ReadWriteCreate;
+        let writable = matches!(
+            mode,
+            OpenMode::ReadWriteCreate | OpenMode::ReadWriteExisting
+        );
         let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | nofollow;
         let rw = OpenFlags::SQLITE_OPEN_READ_WRITE | nofollow;
         if writable
@@ -91,13 +97,16 @@ impl Database {
             install_busy_handler(&mut preflight, opts, &cancel)?;
             admit(&preflight, max, &cancel)?;
         }
-        if writable && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if mode == OpenMode::ReadWriteCreate
+            && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent)?;
         }
         let mut conn = match mode {
             OpenMode::ReadWriteCreate => {
                 Connection::open_with_flags(path, rw | OpenFlags::SQLITE_OPEN_CREATE)?
             }
+            OpenMode::ReadWriteExisting => Connection::open_with_flags(path, rw)?,
             // Read-only modes fail closed: never retry with write access.
             OpenMode::ReadOnly | OpenMode::StrictReadOnly => read_checked(path, ro, opts, &cancel)?,
             OpenMode::ImmutableReadOnly => immutable_read_checked(path, ro, opts, &cancel, false)?,
@@ -127,7 +136,11 @@ impl Database {
             conn,
             cancel,
         };
-        db.initialize(opts, writable, !existing)?;
+        db.initialize(
+            opts,
+            writable,
+            mode == OpenMode::ReadWriteCreate && !existing,
+        )?;
         Ok(db)
     }
     fn initialize(

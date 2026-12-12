@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use noko_app_core::{
     editor::EditableCopies,
     vendor_select::{SelectedVendor, auto_select},
@@ -104,16 +106,23 @@ fn no_riela_fallback_read() {
 
 #[test]
 fn editable_copy_roundtrip() {
-    let tmp = tempfile::tempdir().unwrap();
-    let copies = EditableCopies::new(tmp.path().canonicalize().unwrap());
+    let copies = EditableCopies::new();
     let registry = |id: &str| (id == "example").then(|| b"name = 'example'\n".to_vec());
     assert!(
         matches!(copies.create("missing", &registry), Err(noko_app_core::error::HostPathError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound)
     );
     copies.create("example", &registry).unwrap();
+    assert!(copies.create("example", &registry).is_err());
+    assert!(copies.create("../invalid", &registry).is_err());
+    assert_eq!(
+        copies.clone().read("example").unwrap(),
+        b"name = 'example'\n"
+    );
     assert_eq!(copies.read("example").unwrap(), b"name = 'example'\n");
     assert_eq!(copies.list().unwrap().len(), 1);
     copies.remove("example").unwrap();
+    assert!(copies.read("example").is_err());
+    assert!(copies.remove("example").is_err());
     assert!(copies.list().unwrap().is_empty());
 }
 

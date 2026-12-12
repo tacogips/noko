@@ -1,24 +1,29 @@
 //! `..` in user-typed package paths, and where it stays rejected.
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 /// Commands run in `work/sub`, so everything else is reached through `..`.
 struct Fixture {
-    _temp: tempfile::TempDir,
+    env: IsolatedNokoEnv,
     work: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let env = IsolatedNokoEnv::new();
+        let root = env.root().to_path_buf();
         let fixture = Self {
             work: root.join("work"),
-            _temp: temp,
+            env,
         };
         fs::create_dir_all(fixture.work.join("sub")).unwrap();
         fs::create_dir_all(fixture.work.join("registry")).unwrap();
@@ -36,12 +41,9 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        let home = self.work.parent().unwrap().join("home");
-        fs::create_dir_all(&home).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        self.env
+            .command()
             .args(args)
-            .env("HOME", &home)
-            .env("NOKO_STATE_DIR", home.join("state"))
             .current_dir(self.work.join("sub"))
             .output()
             .unwrap()
@@ -147,8 +149,6 @@ fn run_and_init_targets_accept_parent_components() {
         "../pkg",
         "--mock-scenario",
         "../scenario.json",
-        "--session-store",
-        "sessions",
     ]);
     fs::create_dir(fixture.work.join("created")).unwrap();
     fs::write(
@@ -172,30 +172,25 @@ fn unresolvable_symlinked_and_in_package_paths_stay_refused() {
     let output = fixture.run(&["package", "install", "../link"]);
     assert!(!output.status.success(), "{}", stderr(&output));
 
-    let definition = "must not contain '..'";
-    fixture.refused(
-        &[
-            "package",
-            "init",
-            "../created",
-            "--workflow-definition-dir",
-            "../pkg",
-        ],
-        definition,
-    );
+    let removed = fixture.run(&[
+        "package",
+        "init",
+        "../created",
+        "--workflow-definition-dir",
+        "../pkg",
+    ]);
+    assert_eq!(removed.status.code(), Some(2), "{}", stderr(&removed));
     assert!(!fixture.work.join("created").exists());
-    fixture.refused(
-        &[
-            "package",
-            "run",
-            "../pkg",
-            "--workflow-definition-dir",
-            "example/../example",
-            "--mock-scenario",
-            "../scenario.json",
-        ],
-        definition,
-    );
+    let removed = fixture.run(&[
+        "package",
+        "run",
+        "../pkg",
+        "--workflow-definition-dir",
+        "example/../example",
+        "--mock-scenario",
+        "../scenario.json",
+    ]);
+    assert_eq!(removed.status.code(), Some(2), "{}", stderr(&removed));
     manifest(&fixture.work.join("pkg"), "flows/../flows");
     let output = fixture.run(&["package", "validate", "../pkg"]);
     assert!(!output.status.success(), "{}", stderr(&output));

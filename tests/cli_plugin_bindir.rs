@@ -1,14 +1,14 @@
 #![cfg(unix)]
+#![forbid(unsafe_code)]
 
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
-    process::{Command, Output},
-};
+#[path = "common/config_db.rs"]
+mod config_db;
+
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Output};
 
 struct Fixture {
     _root: tempfile::TempDir,
+    env: config_db::IsolatedNokoEnv,
     home: PathBuf,
     work: PathBuf,
     source: PathBuf,
@@ -19,11 +19,12 @@ impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let base = root.path().canonicalize().unwrap();
-        let home = base.join("home");
+        let env = config_db::IsolatedNokoEnv::new();
+        let home = env.home_dir().to_path_buf();
         let work = base.join("work");
         let source = base.join("source");
         let binaries = base.join("binaries");
-        for path in [&home, &work, &source, &binaries] {
+        for path in [&work, &source, &binaries] {
             fs::create_dir(path).unwrap();
         }
         fs::create_dir(home.join(".noko")).unwrap();
@@ -38,6 +39,7 @@ impl Fixture {
         fs::set_permissions(binary, fs::Permissions::from_mode(0o700)).unwrap();
         Self {
             _root: root,
+            env,
             home,
             work,
             source,
@@ -46,7 +48,7 @@ impl Fixture {
     }
 
     fn config_path(&self) -> PathBuf {
-        self.home.join(".noko/config.toml")
+        self.env.config_path().to_path_buf()
     }
 
     fn config(&self, text: &str, mode: u32) {
@@ -56,9 +58,9 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        self.env
+            .command()
             .args(args)
-            .env("HOME", &self.home)
             .current_dir(&self.work)
             .output()
             .unwrap()

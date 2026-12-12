@@ -3,8 +3,8 @@ import NokoSpec.Common.ListLemmas
 
 namespace NokoSpec.Core.SessionStore
 
-def currentGeneration : Nat := 14
-def registeredSources : List Nat := [2, 3, 9, 10, 11, 12, 13]
+def currentGeneration : Nat := 15
+def registeredSources : List Nat := [2, 3, 9, 10, 11, 12, 13, 14]
 def hasCompletePath (stamped target : Nat) (sources : List Nat) : Bool :=
   stamped == target || (stamped < target && (List.range (target - stamped)).all (fun n => sources.contains (stamped + n)))
 def decideDiscard (writable : Bool) (stamped : Nat) (sources : List Nat)
@@ -62,7 +62,8 @@ theorem migratable_gens_complete :
     hasCompletePath 11 currentGeneration registeredSources = true ∧
     hasCompletePath 12 currentGeneration registeredSources = true ∧
     hasCompletePath 13 currentGeneration registeredSources = true ∧
-    hasCompletePath 14 currentGeneration registeredSources = true := by decide
+    hasCompletePath 14 currentGeneration registeredSources = true ∧
+    hasCompletePath 15 currentGeneration registeredSources = true := by decide
 
 theorem legacy_two_three_no_path :
     hasCompletePath 2 currentGeneration registeredSources = false ∧

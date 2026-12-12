@@ -1,40 +1,44 @@
-use std::process::Command;
+#![forbid(unsafe_code)]
+
+mod common;
 
 mod work_task_support;
 
-use work_task_support::{seed_store as seed, task};
+use work_task_support::seed_store as seed;
 
-fn seed_store(root: &std::path::Path) -> std::path::PathBuf {
-    seed(root, false, 0)
+fn isolated_seed_with_task(
+    env: &common::config_db::IsolatedNokoEnv,
+    ready: bool,
+    handovers: usize,
+) -> std::path::PathBuf {
+    let store = seed(env, ready, handovers);
+    if ready {
+        env.register_workflow_path(&env.root().join("fixture"));
+    }
+    store
+}
+
+fn isolated_seed(env: &common::config_db::IsolatedNokoEnv) -> std::path::PathBuf {
+    isolated_seed_with_task(env, false, 0)
 }
 
 #[test]
 fn task_read_missing_store_has_no_effect() {
-    let root = tempfile::tempdir().unwrap();
-    let store = root.path().join("missing");
-    let result = task(
-        root.path(),
-        &["task", "list", "--session-store", store.to_str().unwrap()],
-    );
+    let env = common::config_db::IsolatedNokoEnv::new();
+    let result = env.command().args(["task", "list"]).output().unwrap();
     assert!(result.status.success(), "{result:?}");
-    assert!(!store.exists());
+    assert!(!env.database_path().exists());
 }
 
 #[test]
 fn task_list_json_envelopes_real_rows() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed_store(root.path());
-    let output = task(
-        root.path(),
-        &[
-            "task",
-            "list",
-            "--session-store",
-            store.to_str().unwrap(),
-            "--output",
-            "json",
-        ],
-    );
+    let env = common::config_db::IsolatedNokoEnv::new();
+    isolated_seed(&env);
+    let output = env
+        .command()
+        .args(["task", "list", "--output", "json"])
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{output:?}");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["tasks"].as_array().unwrap().len(), 1);
@@ -43,30 +47,26 @@ fn task_list_json_envelopes_real_rows() {
 
 #[test]
 fn task_list_validates_and_applies_limit() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed_store(root.path());
+    let env = common::config_db::IsolatedNokoEnv::new();
+    let store = isolated_seed(&env);
     let db = noko_store_sqlite::schema::open(&store).unwrap();
     db.connection().execute(
         "INSERT INTO work_tasks SELECT 'task-2', intent_id, version, fence, state, payload_json FROM work_tasks WHERE id='task-1'",
         [],
     ).unwrap();
     for limit in ["not-a-number", "0", "-1"] {
-        let output = task(root.path(), &["task", "list", "--limit", limit]);
+        let output = env
+            .command()
+            .args(["task", "list", "--limit", limit])
+            .output()
+            .unwrap();
         assert_eq!(output.status.code(), Some(2), "{limit}: {output:?}");
     }
-    let output = task(
-        root.path(),
-        &[
-            "task",
-            "list",
-            "--session-store",
-            store.to_str().unwrap(),
-            "--output",
-            "json",
-            "--limit",
-            "1",
-        ],
-    );
+    let output = env
+        .command()
+        .args(["task", "list", "--output", "json", "--limit", "1"])
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{output:?}");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["tasks"].as_array().unwrap().len(), 1);
@@ -74,22 +74,22 @@ fn task_list_validates_and_applies_limit() {
 
 #[test]
 fn task_takeover_token_from_env_only() {
-    let root = tempfile::tempdir().unwrap();
-    let result = task(
-        root.path(),
-        &[
+    let env = common::config_db::IsolatedNokoEnv::new();
+    let result = env
+        .command()
+        .args([
             "task",
             "takeover",
             "task-1",
             "--auth-token",
             "synthetic-secret",
-        ],
-    );
+        ])
+        .output()
+        .unwrap();
     assert_eq!(result.status.code(), Some(2));
     assert!(!String::from_utf8_lossy(&result.stderr).contains("synthetic-secret"));
-    let missing = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .current_dir(root.path())
-        .env("HOME", root.path())
+    let missing = env
+        .command()
         .args([
             "task",
             "takeover",
@@ -115,14 +115,12 @@ fn task_paths_match_catalog() {
             let Some(action) = path.strip_prefix("noko task ") else {
                 continue;
             };
-            let root = tempfile::tempdir().unwrap();
-            let store = seed_store(root.path());
-            let store_arg = store.to_str().unwrap();
+            let env = common::config_db::IsolatedNokoEnv::new();
+            isolated_seed(&env);
             let mut args = vec!["task", action];
             if ["show", "run", "decide", "handover", "takeover", "answer"].contains(&action) {
                 args.push("task-1");
             }
-            args.extend(["--session-store", store_arg]);
             match action {
                 "decide" => args.extend(["--accept", "--expected-version", "1"]),
                 "answer" => args.extend(["--question", "question-1", "--use-default"]),
@@ -131,7 +129,7 @@ fn task_paths_match_catalog() {
                 "reconcile" => args.extend(["--expired-leases", "--dry-run"]),
                 _ => {}
             }
-            let output = task(root.path(), &args);
+            let output = env.command().args(&args).output().unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             match action {
@@ -224,28 +222,21 @@ fn snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>, std::ti
 
 #[test]
 fn task_run_dry_run_no_effect() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed_store(root.path());
-    let before = snapshot(root.path());
-    let output = task(
-        root.path(),
-        &[
-            "task",
-            "run",
-            "task-1",
-            "--dry-run",
-            "--session-store",
-            store.to_str().unwrap(),
-        ],
-    );
+    let env = common::config_db::IsolatedNokoEnv::new();
+    isolated_seed(&env);
+    let before = snapshot(env.root());
+    let output = env
+        .command()
+        .args(["task", "run", "task-1", "--dry-run"])
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(snapshot(root.path()), before);
+    assert_eq!(snapshot(env.root()), before);
 }
 
 #[test]
 fn task_mutations_missing_store_have_no_effect() {
-    let root = tempfile::tempdir().unwrap();
-    let store = root.path().join("missing");
+    let env = common::config_db::IsolatedNokoEnv::new();
     for args in [
         vec!["decide", "task-1", "--accept", "--expected-version", "1"],
         vec!["handover", "task-1"],
@@ -259,38 +250,30 @@ fn task_mutations_missing_store_have_no_effect() {
     ] {
         let mut command = vec!["task"];
         command.extend(args);
-        command.extend(["--session-store", store.to_str().unwrap()]);
-        let output = task(root.path(), &command);
+        let output = env.command().args(&command).output().unwrap();
         assert!(!output.status.success(), "{command:?}: {output:?}");
-        assert!(!store.exists(), "{command:?} created the store");
+        assert!(
+            !env.database_path().exists(),
+            "{command:?} created the store"
+        );
     }
 }
 
 #[test]
 fn task_run_completes_ready_task() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed(root.path(), true, 0);
-    let output = task(
-        root.path(),
-        &[
-            "task",
-            "run",
-            "task-1",
-            "--session-store",
-            store.to_str().unwrap(),
-        ],
-    );
+    let env = common::config_db::IsolatedNokoEnv::new();
+    isolated_seed_with_task(&env, true, 0);
+    let output = env
+        .command()
+        .args(["task", "run", "task-1"])
+        .output()
+        .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let show = task(
-        root.path(),
-        &[
-            "task",
-            "show",
-            "task-1",
-            "--session-store",
-            store.to_str().unwrap(),
-        ],
-    );
+    let show = env
+        .command()
+        .args(["task", "show", "task-1"])
+        .output()
+        .unwrap();
     assert!(
         serde_json::from_slice::<serde_json::Value>(&show.stdout).unwrap()["state"] == "succeeded",
         "{show:?}"
@@ -299,31 +282,29 @@ fn task_run_completes_ready_task() {
 
 #[test]
 fn task_handover_suspended_exit_5() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed(root.path(), true, 1);
-    let id = work_task_support::run_handover(root.path(), &store);
-    let output = task(
-        root.path(),
-        &[
-            "task",
-            "handovers",
-            "--session-store",
-            store.to_str().unwrap(),
-        ],
-    );
+    let env = common::config_db::IsolatedNokoEnv::new();
+    isolated_seed_with_task(&env, true, 1);
+    let result = env
+        .command()
+        .args(["task", "run", "task-1"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(5), "{result:?}");
+    let text = String::from_utf8(result.stdout).unwrap();
+    let value = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|value| value["handoverId"].is_string())
+        .unwrap();
+    let id = value["handoverId"].as_str().unwrap();
+    let output = env.command().args(["task", "handovers"]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains(&id));
-    let output = task(
-        root.path(),
-        &[
-            "task",
-            "handovers",
-            "--session-store",
-            store.to_str().unwrap(),
-            "--output",
-            "json",
-        ],
-    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains(id));
+    let output = env
+        .command()
+        .args(["task", "handovers", "--output", "json"])
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{output:?}");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["handovers"][0]["id"], id);
@@ -331,19 +312,14 @@ fn task_handover_suspended_exit_5() {
 
 #[test]
 fn task_run_rejects_draft_task() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed_store(root.path());
+    let env = common::config_db::IsolatedNokoEnv::new();
+    let store = isolated_seed(&env);
     let before = snapshot(&store);
-    let output = task(
-        root.path(),
-        &[
-            "task",
-            "run",
-            "task-1",
-            "--session-store",
-            store.to_str().unwrap(),
-        ],
-    );
+    let output = env
+        .command()
+        .args(["task", "run", "task-1"])
+        .output()
+        .unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("task is not runnable"));
     assert_eq!(snapshot(&store), before);

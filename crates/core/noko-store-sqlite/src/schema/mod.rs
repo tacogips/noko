@@ -1,4 +1,5 @@
 //! Schema admission and migration.
+#![forbid(unsafe_code)]
 mod discard;
 mod preflight;
 pub mod riela;
@@ -22,6 +23,29 @@ use tokio_util::sync::CancellationToken;
 pub struct ReadOnlyDatabase {
     db: Database,
     _staged: Option<staged::StagedCopy>,
+    main_dev_ino: Option<(u64, u64)>,
+}
+
+impl ReadOnlyDatabase {
+    /// Device and inode of the original live database, even if recovery was staged.
+    #[must_use]
+    pub fn main_dev_ino(&self) -> Option<(u64, u64)> {
+        self.main_dev_ino
+    }
+}
+
+fn split_db_path(path: &Path) -> Result<(&Path, &str), StoreError> {
+    if !path.is_absolute() {
+        return Err(StoreError::Backend("database path must be absolute".into()));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| backend("database parent is missing"))?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| backend("invalid database filename"))?;
+    Ok((parent, name))
 }
 
 impl std::ops::Deref for ReadOnlyDatabase {
@@ -34,8 +58,14 @@ impl std::ops::Deref for ReadOnlyDatabase {
 
 /// Open an existing runtime database without acquiring the schema lock or creating files.
 pub fn open_strict_read_only(root: &Path) -> Result<ReadOnlyDatabase, StoreError> {
+    open_db_file_strict_read_only(&root.join("runtime-message-log.sqlite"))
+}
+
+/// Open a configured database without creating or modifying the live files.
+pub fn open_db_file_strict_read_only(path: &Path) -> Result<ReadOnlyDatabase, StoreError> {
+    let (root, name) = split_db_path(path)?;
     for attempt in 0..3 {
-        match open_strict_read_only_once(root) {
+        match open_strict_read_only_once(root, name) {
             Err(StoreError::ConcurrentProbeMutation) if attempt < 2 => continue,
             result => return result,
         }
@@ -43,9 +73,64 @@ pub fn open_strict_read_only(root: &Path) -> Result<ReadOnlyDatabase, StoreError
     Err(StoreError::ConcurrentProbeMutation)
 }
 
-fn open_strict_read_only_once(root: &Path) -> Result<ReadOnlyDatabase, StoreError> {
-    let pinned = PinnedInspection::open(root)?;
-    let path = root.join("runtime-message-log.sqlite");
+/// Open an admitted generation-15 database for recovery without creating or migrating it.
+pub fn open_existing_gen15_db_file(
+    path: &Path,
+    expected_dev_ino: (u64, u64),
+) -> Result<Database, StoreError> {
+    let (root, name) = split_db_path(path)?;
+    let pinned = PinnedInspection::open_file(root, name)?;
+    let entry = pinned.entries[0]
+        .as_ref()
+        .ok_or(StoreError::ConcurrentProbeMutation)?;
+    let root_stat = fs::fstat(&pinned.dir).map_err(backend)?;
+    let stat =
+        fs::statat(&pinned.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).map_err(backend)?;
+    if (entry.device, entry.inode) != expected_dev_ino
+        || (stat.st_dev as u64, stat.st_ino as u64) != expected_dev_ino
+        || stat.st_uid != rustix::process::geteuid().as_raw()
+        || stat.st_nlink != 1
+        || stat.st_mode & 0o777 != 0o600
+        || root_stat.st_uid != rustix::process::geteuid().as_raw()
+        || root_stat.st_mode & 0o777 != 0o700
+    {
+        return Err(StoreError::ConcurrentProbeMutation);
+    }
+    let inspected = open_db_file_strict_read_only(path)?;
+    if inspected.main_dev_ino() != Some(expected_dev_ino)
+        || inspected.user_version().map_err(backend)? != 15
+    {
+        return Err(StoreError::ConcurrentProbeMutation);
+    }
+    pinned.verify_unchanged()?;
+    let options = SqliteOptions {
+        enable_wal: false,
+        incremental_auto_vacuum_for_new_file: false,
+        nofollow: true,
+        require_jsonb: false,
+        require_fts5: false,
+        ..SqliteOptions::default()
+    };
+    let db = Database::open(
+        path,
+        OpenMode::ReadWriteExisting,
+        &options,
+        CancellationToken::new(),
+    )
+    .map_err(backend)?;
+    let after =
+        fs::statat(&pinned.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).map_err(backend)?;
+    if (after.st_dev as u64, after.st_ino as u64) != expected_dev_ino
+        || db.user_version().map_err(backend)? != 15
+    {
+        return Err(StoreError::ConcurrentProbeMutation);
+    }
+    Ok(db)
+}
+
+fn open_strict_read_only_once(root: &Path, name: &str) -> Result<ReadOnlyDatabase, StoreError> {
+    let pinned = PinnedInspection::open_file(root, name)?;
+    let path = root.join(name);
     if pinned.entries[0].is_none() {
         return if pinned.entries[1..].iter().any(Option::is_some) {
             Err(StoreError::OrphanSidecarsPresent { path })
@@ -101,6 +186,7 @@ fn open_strict_read_only_once(root: &Path) -> Result<ReadOnlyDatabase, StoreErro
     Ok(ReadOnlyDatabase {
         db,
         _staged: staged,
+        main_dev_ino: pinned.entries[0].as_ref().map(|e| (e.device, e.inode)),
     })
 }
 
@@ -116,7 +202,21 @@ pub fn open_with_authority(
     root: &Path,
     authority: Option<&ExclusiveRootAuthority>,
 ) -> Result<Database, StoreError> {
-    let initial = PinnedInspection::open(root)?;
+    open_file_with_authority(root, "runtime-message-log.sqlite", authority)
+}
+
+/// Open a configured database with the same admission rules as the legacy opener.
+pub fn open_db_file(path: &Path) -> Result<Database, StoreError> {
+    let (root, name) = split_db_path(path)?;
+    open_file_with_authority(root, name, None)
+}
+
+fn open_file_with_authority(
+    root: &Path,
+    name: &str,
+    authority: Option<&ExclusiveRootAuthority>,
+) -> Result<Database, StoreError> {
+    let initial = PinnedInspection::open_file(root, name)?;
     let root_stat = fs::fstat(&initial.dir).map_err(backend)?;
     if root_stat.st_uid != rustix::process::geteuid().as_raw()
         || (root_stat.st_mode & 0o777) != 0o700
@@ -146,14 +246,14 @@ pub fn open_with_authority(
     let lock = LockFile::open_at(std::os::fd::AsFd::as_fd(&lock_dir), "runtime-schema.lock")
         .map_err(backend)?;
     lock.lock(LockMode::Exclusive).map_err(backend)?;
-    let mut pinned = PinnedInspection::open(root)?;
-    let path = root.join("runtime-message-log.sqlite");
+    let mut pinned = PinnedInspection::open_file(root, name)?;
+    let path = root.join(name);
     if pinned.entries[0].is_none() && pinned.entries[1..].iter().any(Option::is_some) {
         let Some(authority) = authority else {
             return Err(StoreError::OrphanSidecarsPresent { path });
         };
         discard::orphan_sidecars(&pinned, root, authority)?;
-        pinned = PinnedInspection::open(root)?;
+        pinned = PinnedInspection::open_file(root, name)?;
     }
     let main = &pinned.entries[0];
     let sidecars = &pinned.entries[1..];
@@ -252,7 +352,7 @@ pub fn open_with_authority(
         }
         if let Some(authority) = authority {
             discard::present_main(&pinned, root, authority)?;
-            pinned = PinnedInspection::open(root)?;
+            pinned = PinnedInspection::open_file(root, name)?;
             generation = 0;
         }
     }
@@ -263,12 +363,8 @@ pub fn open_with_authority(
     }
     let main = &pinned.entries[0];
     if let Some(entry) = main {
-        let stat = fs::statat(
-            &pinned.dir,
-            "runtime-message-log.sqlite",
-            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .map_err(backend)?;
+        let stat = fs::statat(&pinned.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(backend)?;
         if stat.st_uid != rustix::process::geteuid().as_raw()
             || stat.st_nlink != 1
             || stat.st_mode & 0o777 != 0o600
@@ -281,7 +377,7 @@ pub fn open_with_authority(
         let delete_mode = if entry.size >= 20 {
             let fd = fs::openat(
                 &pinned.dir,
-                "runtime-message-log.sqlite",
+                name,
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
             )
@@ -312,7 +408,7 @@ pub fn open_with_authority(
     if main.is_none() {
         let _new = fs::openat(
             &pinned.dir,
-            "runtime-message-log.sqlite",
+            name,
             OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
         )
@@ -399,6 +495,30 @@ pub fn open_with_authority(
     tx.execute_batch(crate::routine::SCHEMA).map_err(backend)?;
     tx.execute_batch(crate::backend_events::SCHEMA)
         .map_err(backend)?;
+    tx.execute_batch(crate::workflows::SCHEMA)
+        .map_err(backend)?;
+    let mut uuid = [0_u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut uuid)
+        .map_err(|_| backend("cannot generate catalog authority"))?;
+    uuid[6] = (uuid[6] & 0x0f) | 0x40;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    let hex = uuid
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let authority = format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    );
+    tx.execute(
+        "INSERT OR IGNORE INTO catalog_authority(id,authority_id,created_at) VALUES(1,?1,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        [&authority],
+    )
+    .map_err(backend)?;
     for snapshot in &imported {
         crate::session::save(&crate::tx::Tx::new(&tx), snapshot)?;
     }

@@ -377,6 +377,99 @@ fn env_calls(code: &str) -> Vec<&'static str> {
     found
 }
 
+const REMOVED_PATH_ENV_VARS: [&str; 8] = [
+    "NOKO_WEB_AUTH_ROOT",
+    "NOKO_PLUGIN_REGISTRY_URL",
+    "NOKO_GIT_EXECUTABLE",
+    "RIELA_GIT_EXECUTABLE",
+    "NOKO_VOICE_HELPER_PATH",
+    "NOKO_DEFAULT_CONTAINER_PROFILE",
+    "NOKO_DEFAULT_CONTAINER_RUNTIME",
+    "NOKO_DEFAULT_CONTAINER_IMAGE",
+];
+
+const REMOVED_CLI_PATH_FLAGS: [&str; 6] = [
+    "--session-store",
+    "--artifact-root",
+    "--workflow-definition-dir",
+    "--event-root",
+    "--runtime-environment-file",
+    "--from-registry",
+];
+
+fn is_test_only_file(relative: &Path) -> bool {
+    if relative.components().any(|c| c.as_os_str() == "tests") {
+        return true;
+    }
+    relative
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem == "tests" || stem.ends_with("_tests") || stem.ends_with("_test"))
+}
+
+fn production_prefix(source: &str) -> &str {
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,") {
+            return &source[..offset];
+        }
+        offset += line.len();
+    }
+    source
+}
+
+fn unquote_string_literal(raw: &str) -> Option<&str> {
+    let inner = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))?;
+    Some(inner)
+}
+
+fn find_removed_path_env_vars(source: &str) -> Vec<&'static str> {
+    let prod = production_prefix(source);
+    let (_, literals) = lex(prod);
+    let mut found = Vec::new();
+    for (start, end) in literals {
+        if let Some(value) = unquote_string_literal(&prod[start..end])
+            && let Some(&matched) = REMOVED_PATH_ENV_VARS.iter().find(|&&v| v == value)
+            && !found.contains(&matched)
+        {
+            found.push(matched);
+        }
+    }
+    found
+}
+
+fn find_removed_cli_path_flags(source: &str) -> Vec<&'static str> {
+    let prod = production_prefix(source);
+    let (code, literals) = lex(prod);
+    let mut found = Vec::new();
+    for (start, end) in literals {
+        let Some(value) = unquote_string_literal(&prod[start..end]) else {
+            continue;
+        };
+        let Some(&matched) = REMOVED_CLI_PATH_FLAGS.iter().find(|&&f| f == value) else {
+            continue;
+        };
+        let before = code[..start].trim_end();
+        let after = code[end..].trim_start();
+        let looks_like_option_parse = before.ends_with("==")
+            || before.ends_with("!=")
+            || before.ends_with('|')
+            || before.ends_with('(')
+            || before.ends_with('[')
+            || before.ends_with(',')
+            || before.ends_with('{')
+            || after.starts_with("=>")
+            || after.starts_with('|')
+            || after.starts_with("==")
+            || after.starts_with("!=");
+        if looks_like_option_parse && !found.contains(&matched) {
+            found.push(matched);
+        }
+    }
+    found
+}
+
 /// Apply environment isolation, user-facing wording and line limits.
 pub fn check_files(root: &Path, config: &ArchConfig) -> anyhow::Result<Vec<ArchViolation>> {
     let mut out = Vec::new();
@@ -424,6 +517,29 @@ pub fn check_files(root: &Path, config: &ArchConfig) -> anyhow::Result<Vec<ArchV
                     "prohibited user-facing wording",
                 ));
             }
+            if !is_test_only_file(relative)
+                && !relative.starts_with("crates/tooling/noko-archtest")
+                && (relative.starts_with("src") || relative.starts_with("crates"))
+            {
+                for env_var in find_removed_path_env_vars(&source) {
+                    out.push(violation(
+                        RuleId::RemovedPathEnvVars,
+                        relative,
+                        format!("removed path/container env var literal: {env_var}"),
+                    ));
+                }
+            }
+            if !is_test_only_file(relative)
+                && (relative.starts_with("src/cli") || relative.starts_with("src/commands"))
+            {
+                for flag in find_removed_cli_path_flags(&source) {
+                    out.push(violation(
+                        RuleId::RemovedCliPathFlags,
+                        relative,
+                        format!("removed CLI path override flag: {flag}"),
+                    ));
+                }
+            }
         }
     }
     let plugins = root.join("crates/plugins");
@@ -454,4 +570,76 @@ pub fn check_files(root: &Path, config: &ArchConfig) -> anyhow::Result<Vec<ArchV
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removed_path_env_vars_flags_production_and_skips_prefix_and_tests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("crates/services/noko-sandbox/src")).unwrap();
+
+        fs::write(
+            root.join("src/bad_env.rs"),
+            r#"pub fn f(env: &std::collections::BTreeMap<String, String>) -> Option<&String> { env.get("NOKO_GIT_EXECUTABLE") }"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/services/noko-sandbox/src/policy.rs"),
+            r#"pub const DENY_PREFIX: &str = "NOKO_DEFAULT_CONTAINER_";"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/ok_test_only.rs"),
+            "pub fn ok() {}\n#[cfg(test)]\nmod tests {\n    const X: &str = \"NOKO_WEB_AUTH_ROOT\";\n}\n",
+        )
+        .unwrap();
+
+        let violations = check_files(root, &ArchConfig::default()).unwrap();
+        let env_violations: Vec<_> = violations
+            .iter()
+            .filter(|v| v.rule == RuleId::RemovedPathEnvVars)
+            .collect();
+        assert_eq!(env_violations.len(), 1, "violations: {env_violations:?}");
+        assert_eq!(env_violations[0].path, Path::new("src/bad_env.rs"));
+    }
+
+    #[test]
+    fn removed_cli_path_flags_flags_option_parsing_and_skips_tests_and_help() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("src/commands")).unwrap();
+        fs::create_dir_all(root.join("src/cli")).unwrap();
+
+        fs::write(
+            root.join("src/commands/bad_flag.rs"),
+            r#"pub fn parse(flag: &str) -> bool { match flag { "--session-store" => true, _ => false } }"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/commands/ok_tests.rs"),
+            "pub fn parse(_flag: &str) -> bool { false }\n#[cfg(test)]\nmod tests {\n    const FLAG: &str = \"--session-store\";\n    fn check(f: &str) -> bool { f == \"--session-store\" }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/cli/help.rs"),
+            r#"pub const HELP: &str = "Configure [paths].database instead of --session-store";"#,
+        )
+        .unwrap();
+
+        let violations = check_files(root, &ArchConfig::default()).unwrap();
+        let flag_violations: Vec<_> = violations
+            .iter()
+            .filter(|v| v.rule == RuleId::RemovedCliPathFlags)
+            .collect();
+        assert_eq!(flag_violations.len(), 1, "violations: {flag_violations:?}");
+        assert_eq!(
+            flag_violations[0].path,
+            Path::new("src/commands/bad_flag.rs")
+        );
+    }
 }

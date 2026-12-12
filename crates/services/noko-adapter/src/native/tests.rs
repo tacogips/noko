@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 use noko_procrun::{ProcessReport, SystemProcessRunner};
 use noko_runner::dispatch::{AttemptEventSink, ObservedBackendEvent};
@@ -528,7 +530,8 @@ async fn cancellation_releases_lease_only_after_confirmed_shutdown() {
 #[tokio::test]
 async fn resolved_container_route_fails_closed_on_unsupported_platform() {
     use noko_sandbox::{
-        ContainerInventory, ContainerRegistry, ContainerRuntime, EnvMap, WorkflowContainer,
+        ContainerInventory, ContainerRegistry, ContainerRuntime, DefaultContainerOverrides,
+        WorkflowContainer,
     };
     let f = Fixture::new();
     let mut adapter = adapter(
@@ -548,10 +551,10 @@ async fn resolved_container_route_fails_closed_on_unsupported_platform() {
         .unwrap();
     let sandbox: noko_workflow::instance::sandbox::Sandbox =
         serde_json::from_str(r#"{"backend":"container"}"#).unwrap();
-    let env = EnvMap::from([(
-        "NOKO_DEFAULT_CONTAINER_PROFILE".into(),
-        "default-local".into(),
-    )]);
+    let env = DefaultContainerOverrides {
+        profile: Some("default-local".into()),
+        ..Default::default()
+    };
     let decision = registry
         .resolve_workflow_sandbox(&sandbox, &env, &inventory)
         .unwrap()

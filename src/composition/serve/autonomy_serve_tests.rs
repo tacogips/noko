@@ -11,19 +11,22 @@ async fn serve_rejects_remote_routing_before_starting_bot_host() {
     let home = home.path().canonicalize().unwrap();
     let app_root = home.join(".noko/nokoapp");
     noko_fsafe::ensure_private_dir(&app_root, &Default::default()).unwrap();
+    std::fs::create_dir_all(home.join(".config/noko")).unwrap();
+    std::fs::create_dir_all(home.join(".config/noko")).unwrap();
     noko_fsafe::write_private(
-        &home.join(".noko/config.toml"),
+        &home.join(".config/noko/config.toml"),
         b"[autonomousPool]\nenabled = true\n[bots]\nenabled = true\n",
     )
     .unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        cwd: home.clone(),
-        app_root: app_root.clone(),
-        executable: std::env::current_exe().unwrap(),
+    let cwd = home.clone();
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
         home,
-    };
+        cwd,
+        app_root.clone(),
+        std::env::current_exe().unwrap(),
+    );
     let store = crate::composition::stores::open_tasks(&ctx).unwrap();
     store
         .create_topic(TopicConfig {
@@ -50,9 +53,16 @@ async fn serve_rejects_remote_routing_before_starting_bot_host() {
         })
         .unwrap();
     drop(store);
-    let error = run(&ctx, ServeOptions::default(), CancellationToken::new())
-        .await
-        .unwrap_err();
+    let error = run(
+        &ctx,
+        ServeOptions {
+            port: 0,
+            ..ServeOptions::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
     assert!(error.contains("autonomy configuration error"), "{error}");
     assert!(error.contains("remote roleRouting target"), "{error}");
     assert!(!app_root.join("bot/host.mode").exists());
@@ -164,24 +174,26 @@ async fn serve_starts_enabled_topic_and_joins_on_cancellation() {
     std::fs::create_dir(&home).unwrap();
     let app_root = home.join(".noko/nokoapp");
     noko_fsafe::ensure_private_dir(&app_root, &Default::default()).unwrap();
+    std::fs::create_dir_all(home.join(".config/noko")).unwrap();
     noko_fsafe::write_private(
-        &home.join(".noko/config.toml"),
+        &home.join(".config/noko/config.toml"),
         b"[autonomousPool]\nenabled = true\n",
     )
     .unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: [
-            ("PATH".into(), "/usr/bin:/bin".into()),
-            ("HOME".into(), home.to_string_lossy().into_owned()),
-        ]
-        .into_iter()
-        .collect(),
-        cwd: root,
-        app_root,
-        executable: std::env::current_exe().unwrap(),
+    let env = [
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), home.to_string_lossy().into_owned()),
+    ]
+    .into_iter()
+    .collect();
+    let ctx = Composition::from_parts(
+        Default::default(),
+        env,
         home,
-    };
+        root,
+        app_root,
+        std::env::current_exe().unwrap(),
+    );
     add_repo_topic(&ctx, "enabled", true);
     let disabled = add_repo_topic(&ctx, "disabled", false);
     let store = crate::composition::stores::open_tasks(&ctx).unwrap();
@@ -230,19 +242,22 @@ async fn serve_rejects_enabled_pool_without_hosts_before_bot_lease() {
     let home = home.path().canonicalize().unwrap();
     let app_root = home.join(".noko/nokoapp");
     noko_fsafe::ensure_private_dir(&app_root, &Default::default()).unwrap();
+    std::fs::create_dir_all(home.join(".config/noko")).unwrap();
+    std::fs::create_dir_all(home.join(".config/noko")).unwrap();
     noko_fsafe::write_private(
-        &home.join(".noko/config.toml"),
+        &home.join(".config/noko/config.toml"),
         b"[autonomousPool]\nenabled = true\n[bots]\nenabled = true\n",
     )
     .unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        cwd: home.clone(),
-        app_root: app_root.clone(),
-        executable: std::env::current_exe().unwrap(),
+    let cwd = home.clone();
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
         home,
-    };
+        cwd,
+        app_root.clone(),
+        std::env::current_exe().unwrap(),
+    );
     let store = crate::composition::stores::open_tasks(&ctx).unwrap();
     store
         .create_topic(TopicConfig {
@@ -260,9 +275,16 @@ async fn serve_rejects_enabled_pool_without_hosts_before_bot_lease() {
         })
         .unwrap();
     drop(store);
-    let error = run(&ctx, ServeOptions::default(), CancellationToken::new())
-        .await
-        .unwrap_err();
+    let error = run(
+        &ctx,
+        ServeOptions {
+            port: 0,
+            ..ServeOptions::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         error
             .contains("AUTONOMY_NOT_AVAILABLE: autonomous pools are not available in this release"),

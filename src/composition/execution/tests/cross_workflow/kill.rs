@@ -33,14 +33,18 @@ fn script(hanging: Option<(&'static str, PathBuf)>) -> Arc<Script> {
 /// The host the parent prepared, reopened in the process to be killed.
 fn prepared_host(root: PathBuf) -> Host {
     let temp = tempfile::tempdir_in(&root).unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.join("home"),
-        cwd: root.join("work"),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
+    let ctx = Composition::from_parts(
+        Default::default(),
+        [(
+            "XDG_CONFIG_HOME".into(),
+            root.join("xdg").to_string_lossy().into_owned(),
+        )]
+        .into(),
+        root.join("home"),
+        root.join("work"),
+        root.join("app"),
+        root.join("noko"),
+    );
     Host {
         _temp: temp,
         root,

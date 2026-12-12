@@ -1,3 +1,8 @@
+#![forbid(unsafe_code)]
+
+#[path = "common/config_db.rs"]
+mod config_db;
+
 #[cfg(target_os = "macos")]
 #[path = "fixtures/drones/live.rs"]
 mod live;
@@ -15,10 +20,10 @@ use std::fs;
 
 #[test]
 fn catalog_port_lists_registered_workflows() {
-    let root = tempfile::tempdir().unwrap();
-    let base = root.path().canonicalize().unwrap();
+    let env = config_db::IsolatedNokoEnv::new();
+    let base = env.root();
     let project = base.join("project");
-    let workflow = project.join(".noko/workflows/simple");
+    let workflow = base.join("simple");
     fs::create_dir_all(&workflow).unwrap();
     fs::copy(
         concat!(
@@ -40,9 +45,22 @@ fn catalog_port_lists_registered_workflows() {
         serde_json::to_vec(&direct_definition).unwrap(),
     )
     .unwrap();
-    let catalog = CompositionWorkflowCatalog::new(project, base.join("app"))
-        .with_definition_dirs(vec![direct])
-        .unwrap();
+    env.register_workflow_path(&workflow);
+    env.register_workflow_path(&direct);
+    fs::create_dir_all(&project).unwrap();
+    let composition = noko::composition::Composition::from_parts(
+        Default::default(),
+        [(
+            "XDG_CONFIG_HOME".to_owned(),
+            env.xdg_dir().to_string_lossy().into_owned(),
+        )]
+        .into(),
+        env.home_dir().to_path_buf(),
+        project,
+        base.join("app"),
+        base.join("noko"),
+    );
+    let catalog = CompositionWorkflowCatalog::from_composition(&composition);
     let entries = catalog.list();
     let entry = entries
         .iter()
@@ -56,11 +74,11 @@ fn catalog_port_lists_registered_workflows() {
     assert_eq!(entry.content_sha256, digest);
     let direct_entry = entries
         .iter()
-        .find(|entry| entry.workflow_id == "direct")
+        .find(|entry| entry.workflow_id == "authored-id")
         .expect("direct workflow should be listed");
     assert_eq!(direct_entry.description, "A directly selected workflow");
     assert_eq!(direct_entry.tags, ["review", "readonly"]);
-    assert_eq!(catalog.load("direct").unwrap().0["id"], "authored-id");
+    assert_eq!(catalog.load("authored-id").unwrap().0["id"], "authored-id");
     assert!(catalog.load("missing").is_none());
 }
 
@@ -83,14 +101,14 @@ fn launch_fixture(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&app_root, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let composition = noko::composition::Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.clone(),
-        cwd: root.clone(),
-        app_root: app_root.clone(),
-        executable: root.join("noko"),
-    };
+    let composition = noko::composition::Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        root.clone(),
+        root.clone(),
+        app_root.clone(),
+        root.join("noko"),
+    );
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/drones")
         .join(scenario);
@@ -248,14 +266,14 @@ async fn launcher_previous_outputs_mounted_readonly() {
         )
         .unwrap();
     plan.previous_outputs.push(output_ref);
-    let ctx = noko::composition::Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.clone(),
-        cwd: root.clone(),
-        app_root: app.clone(),
-        executable: root.join("noko"),
-    };
+    let ctx = noko::composition::Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        root.clone(),
+        root.clone(),
+        app.clone(),
+        root.join("noko"),
+    );
     let scenario = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/drones/complete/scenario.json");
     let launcher = noko::composition::drones::LocalDroneLauncher::new(
@@ -298,14 +316,14 @@ fn turn_fixture(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let ctx = noko::composition::Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.clone(),
-        cwd: root.clone(),
-        app_root: app,
-        executable: root.join("noko"),
-    };
+    let ctx = noko::composition::Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        root.clone(),
+        root.clone(),
+        app,
+        root.join("noko"),
+    );
     let scenario = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/drones/turn")
         .join(scenario);
@@ -402,14 +420,14 @@ async fn launcher_persists_bound_model_and_shell_policy() {
         .unwrap(),
     )
     .unwrap();
-    let ctx = noko::composition::Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.clone(),
-        cwd: root.clone(),
-        app_root: root.join("app"),
-        executable: root.join("noko"),
-    };
+    let ctx = noko::composition::Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        root.clone(),
+        root.clone(),
+        root.join("app"),
+        root.join("noko"),
+    );
     let launcher =
         noko::composition::drones::LocalDroneLauncher::new(ctx, root.clone(), Some(scenario), None);
     let (sink, _events) = DroneEventSink::channel();

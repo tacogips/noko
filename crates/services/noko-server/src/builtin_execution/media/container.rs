@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Container runner and fail-stop custody for media admission.
 use noko_procrun::{ProcessRunner, RunResult};
 use noko_sandbox::{
@@ -390,7 +392,7 @@ mod tests {
                         runner_path: Some("/usr/bin/true".into()),
                     },
                 ),
-                &noko_sandbox::EnvMap::new(),
+                &noko_sandbox::DefaultContainerOverrides::default(),
                 &inventory,
             )
             .unwrap();

@@ -1,4 +1,6 @@
 //! Durable management of the host container registry.
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 
 use noko_flock::{LockFile, LockMode};
@@ -229,7 +231,9 @@ fn registration(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::{ContainerInventory, ContainerSelection, ContainerTarget, EnvMap};
+    use crate::{
+        ContainerInventory, ContainerSelection, ContainerTarget, DefaultContainerOverrides,
+    };
 
     #[test]
     fn unbound_apple_registration_denies_artifacts() {
@@ -262,7 +266,11 @@ mod tests {
         });
         let resolved = store
             .registry
-            .resolve(&selection, &EnvMap::new(), &inventory)
+            .resolve(
+                &selection,
+                &DefaultContainerOverrides::default(),
+                &inventory,
+            )
             .unwrap();
         assert_eq!(
             resolved.apple_artifacts().unwrap_err().kind(),

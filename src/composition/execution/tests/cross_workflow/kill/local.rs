@@ -253,8 +253,6 @@ async fn the_cli_cancels_an_interrupted_run_without_its_workflow() {
         "resume".to_owned(),
         root.to_string(),
         "--cancel-interrupted".to_owned(),
-        "--session-store".to_owned(),
-        host.root.join("sessions").display().to_string(),
     ];
     let invocation = crate::commands::parse(crate::cli::toplevel::TopLevel::Session, &args)
         .unwrap_or_else(|error| panic!("{}", error.0));

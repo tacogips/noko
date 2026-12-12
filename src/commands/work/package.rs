@@ -21,6 +21,7 @@ mod execute;
 mod local;
 mod publish;
 mod support;
+mod sync;
 
 use support::{typed_option, typed_path};
 
@@ -62,7 +63,7 @@ struct Command {
 }
 
 pub(super) fn help() -> &'static str {
-    "Usage: noko package <init|pack|validate|install|ci|list|search|status|update|remove|checkout|run|temp-run|publish|registry> [arguments]"
+    "Usage: noko package <init|pack|validate|install|ci|list|search|status|update|remove|checkout|run|temp-run|publish|registry|sync> [arguments]"
 }
 
 fn registry_help() -> &'static str {
@@ -144,7 +145,7 @@ pub(super) fn parse(argv: &[String], group: &'static str) -> Parsed {
         {
             return Err(UsageError("invalid package output format".into()));
         }
-        if matches!(name.as_str(), "tag" | "backend") {
+        if matches!(name.as_str(), "tag" | "backend" | "var") {
             repeated
                 .entry(name.clone())
                 .or_default()
@@ -191,7 +192,6 @@ fn bool_option(s: &str) -> bool {
             | "check"
             | "save-instance"
             | "disable-default-loop-guard"
-            | "from-registry"
             | "stall-recovery"
             | "no-stall-recovery"
             | "supervisor-mode"
@@ -291,7 +291,8 @@ impl Command {
                     std::fs::create_dir_all(base).map_err(|e| e.to_string())?;
                     materialize::archive(&path, base, None, None).map_err(|e| e.to_string())?
                 };
-                let store = target.store();
+                let hook = sync::build_sync_hook(ctx, target.db_scope())?;
+                let store = target.store().with_db_sync_hook(&hook);
                 let mut materialized_sources = vec![materialized];
                 // The branch each source was acquired with, if one was pinned.
                 let mut branches = vec![None::<String>];
@@ -406,7 +407,9 @@ impl Command {
                 Ok(())
             }
             "remove" => {
-                let store = scope(ctx, &cwd, self.option("scope"))?.store();
+                let target = scope(ctx, &cwd, self.option("scope"))?;
+                let hook = sync::build_sync_hook(ctx, target.db_scope())?;
+                let store = target.store().with_db_sync_hook(&hook);
                 store.remove(self.one()?).map_err(|e| e.to_string())?;
                 Ok(())
             }
@@ -588,6 +591,12 @@ struct PackageScope<'a> {
     skill: SkillScope<'a>,
 }
 impl<'a> PackageScope<'a> {
+    fn db_scope(&self) -> noko_store_sqlite::workflows::PackageScope {
+        match self.skill {
+            SkillScope::Project { .. } => noko_store_sqlite::workflows::PackageScope::Project,
+            SkillScope::User { .. } => noko_store_sqlite::workflows::PackageScope::User,
+        }
+    }
     fn store(&self) -> PackageStore<'a> {
         PackageStore::new(
             StoreConfig::with_lockfile_root(self.root.clone(), self.lock_root.clone()),
@@ -631,11 +640,39 @@ impl Invocation for Command {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
+            if self.operation == "sync" {
+                if !self.args.is_empty() {
+                    eprintln!("package: unexpected arguments for sync");
+                    return ExitStatus::Usage;
+                }
+                let sync_scope = match sync::SyncScope::parse(self.option("scope")) {
+                    Ok(scope) => scope,
+                    Err(error) => {
+                        eprintln!("package: {error}");
+                        return ExitStatus::Usage;
+                    }
+                };
+                let output_json = self.option("output") == Some("json");
+                return match sync::run_sync(ctx, sync_scope, output_json) {
+                    Ok(status) => status,
+                    Err(error) => {
+                        eprintln!("package: {error}");
+                        ExitStatus::Failure
+                    }
+                };
+            }
             if matches!(self.operation.as_str(), "run" | "temp-run") {
-                let cwd = self
+                let cwd = match self
                     .option("working-dir")
-                    .map_or_else(|| Ok(ctx.cwd.clone()), |path| typed_path(&ctx.cwd, path));
-                return match cwd.and_then(|cwd| self.run_package(ctx, &cwd, &cancel)) {
+                    .map_or_else(|| Ok(ctx.cwd.clone()), |path| typed_path(&ctx.cwd, path))
+                {
+                    Ok(cwd) => cwd,
+                    Err(error) => {
+                        eprintln!("package: {error}");
+                        return ExitStatus::Failure;
+                    }
+                };
+                return match self.run_package(ctx, &cwd, &cancel).await {
                     Ok(status) => status,
                     Err(error) => {
                         eprintln!("package: {error}");

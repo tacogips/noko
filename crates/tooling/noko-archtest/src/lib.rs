@@ -26,6 +26,10 @@ pub enum RuleId {
     UnsafeExactSet,
     /// A plugin, core or service package depends on an app or TUI package.
     LayerBoundary,
+    /// D39: production code references a removed path/container environment variable.
+    RemovedPathEnvVars,
+    /// D39: production CLI/command code parses a removed per-command path override flag.
+    RemovedCliPathFlags,
 }
 
 /// A rule violation and its location.

@@ -216,6 +216,35 @@
     },
     {
       "args": [
+        "path"
+      ],
+      "examples": 2,
+      "fn": "isValidAbsPath",
+      "group": "Foundation",
+      "module": "Foundation.ConfigPaths"
+    },
+    {
+      "args": [
+        "home",
+        "xdgConfigHome"
+      ],
+      "examples": 4,
+      "fn": "resolveConfigPath",
+      "group": "Foundation",
+      "module": "Foundation.ConfigPaths"
+    },
+    {
+      "args": [
+        "config",
+        "home"
+      ],
+      "examples": 3,
+      "fn": "resolveRuntimePaths",
+      "group": "Foundation",
+      "module": "Foundation.ConfigPaths"
+    },
+    {
+      "args": [
         "e"
       ],
       "examples": 2,
@@ -861,6 +890,152 @@
       "fn": "normalizeDow",
       "group": "Foundation",
       "module": "Foundation.Cron"
+    },
+    {
+      "args": [
+        "id"
+      ],
+      "examples": 2,
+      "fn": "validWorkflowId",
+      "group": "Core",
+      "module": "Core.WorkflowRegistryDb"
+    },
+    {
+      "args": [
+        "digest"
+      ],
+      "examples": 2,
+      "fn": "isHex64",
+      "group": "Core",
+      "module": "Core.WorkflowRegistryDb"
+    },
+    {
+      "args": [
+        "raw"
+      ],
+      "examples": 3,
+      "fn": "isCompactJson",
+      "group": "Core",
+      "module": "Core.WorkflowRegistryDb"
+    },
+    {
+      "args": [
+        "digest",
+        "rawDef",
+        "rawPayloads"
+      ],
+      "examples": 2,
+      "fn": "admitWorkflow",
+      "group": "Core",
+      "module": "Core.WorkflowRegistryDb"
+    },
+    {
+      "args": [
+        "owner"
+      ],
+      "examples": 2,
+      "fn": "ownerValid",
+      "group": "Core",
+      "module": "Core.WorkflowRegistryDb"
+    },
+    {
+      "args": [
+        "callerProjectStore",
+        "requestedScope",
+        "row"
+      ],
+      "examples": 2,
+      "fn": "isVisibleTo",
+      "group": "Core",
+      "module": "Core.WorkflowRegistryDb"
+    },
+    {
+      "args": [
+        "callerProjectStore",
+        "db",
+        "id",
+        "requestedScope"
+      ],
+      "examples": 1,
+      "fn": "lookupActiveWorkflow",
+      "group": "Core",
+      "module": "Core.WorkflowRegistryDb"
+    },
+    {
+      "args": [
+        "db",
+        "digest",
+        "overwrite",
+        "rawDef",
+        "rawPayloads"
+      ],
+      "examples": 2,
+      "fn": "registerUserWorkflow",
+      "group": "Core",
+      "module": "Core.WorkflowRegistryDb"
+    },
+    {
+      "args": [
+        "db",
+        "digest",
+        "rawDef",
+        "rawPayloads"
+      ],
+      "examples": 1,
+      "fn": "updateUserWorkflow",
+      "group": "Core",
+      "module": "Core.WorkflowRegistryDb"
+    },
+    {
+      "args": [
+        "db",
+        "id"
+      ],
+      "examples": 2,
+      "fn": "deleteUserWorkflow",
+      "group": "Core",
+      "module": "Core.WorkflowRegistryDb"
+    },
+    {
+      "args": [
+        "batch",
+        "db",
+        "digest",
+        "overwrite",
+        "package",
+        "scope",
+        "storeRoot"
+      ],
+      "examples": 2,
+      "fn": "syncPackageInstall",
+      "group": "Core",
+      "module": "Core.WorkflowRegistryDb"
+    },
+    {
+      "args": [
+        "batch",
+        "db",
+        "digest",
+        "package",
+        "scope",
+        "storeRoot"
+      ],
+      "examples": 1,
+      "fn": "syncPackageUpdate",
+      "group": "Core",
+      "module": "Core.WorkflowRegistryDb"
+    },
+    {
+      "args": [
+        "db",
+        "package",
+        "scope",
+        "storeRoot"
+      ],
+      "examples": 1,
+      "fn": "syncPackageRemove",
+      "group": "Core",
+      "module": "Core.WorkflowRegistryDb"
     },
     {
       "args": [
@@ -1581,7 +1756,7 @@
         "stamped",
         "target"
       ],
-      "examples": 2,
+      "examples": 4,
       "fn": "hasCompletePath",
       "group": "Core",
       "module": "Core.SessionStore"

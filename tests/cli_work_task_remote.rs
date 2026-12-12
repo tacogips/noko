@@ -1,7 +1,11 @@
 #![cfg(unix)]
+#![forbid(unsafe_code)]
+
+mod common;
 mod work_task_support;
 
 use async_graphql::{EmptySubscription, Request, Schema, Variables};
+use common::config_db::IsolatedNokoEnv;
 use noko_graphql::{
     handover::{
         HandoverMutation, HandoverPlacement, HandoverPrincipalPolicy, HandoverQuery,
@@ -11,7 +15,7 @@ use noko_graphql::{
 };
 use std::{
     num::NonZeroUsize,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -19,7 +23,7 @@ use std::{
 use wiremock::{
     Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate, matchers::method,
 };
-use work_task_support::{run_handover, seed_store, task};
+use work_task_support::seed_store;
 
 const TOKEN: &str = "synthetic-test-bearer-value";
 type TestSchema = Schema<HandoverQuery, HandoverMutation, EmptySubscription>;
@@ -116,20 +120,41 @@ async fn server(store: &Path) -> (MockServer, SeenRequests) {
         .await;
     (server, seen)
 }
-fn invoke(root: &Path, store: &Path, endpoint: &str, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_noko"))
-        .current_dir(root)
-        .env("HOME", root.canonicalize().unwrap())
+fn seeded(env: &IsolatedNokoEnv, handovers: usize) -> PathBuf {
+    seed_store(env, true, handovers)
+}
+
+fn run_handover(env: &IsolatedNokoEnv) -> String {
+    for path in [
+        work_task_support::GRAND,
+        work_task_support::CALLEE,
+        "fixture",
+    ] {
+        let path = env.root().join(path);
+        if path.exists() {
+            env.register_workflow_path(&path);
+        }
+    }
+    let output = env
+        .command()
+        .args(["task", "run", "task-1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let value: serde_json::Value = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|value| value["handoverId"].is_string())
+        .unwrap();
+    value["handoverId"].as_str().unwrap().to_owned()
+}
+
+fn invoke(env: &IsolatedNokoEnv, endpoint: &str, args: &[&str]) -> std::process::Output {
+    env.command()
         .env("SYNTH", TOKEN)
         .args(args)
-        .args([
-            "--session-store",
-            store.to_str().unwrap(),
-            "--endpoint",
-            endpoint,
-            "--auth-token-env",
-            "SYNTH",
-        ])
+        .args(["--endpoint", endpoint, "--auth-token-env", "SYNTH"])
         .output()
         .unwrap()
 }
@@ -162,13 +187,12 @@ fn assert_no_takeover(seen: &SeenRequests) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_takeover_endpoint_token_from_env_and_not_disclosed() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed_store(root.path(), true, 1);
-    let id = run_handover(root.path(), &store);
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 1);
+    let id = run_handover(&root);
     let (server, seen) = server(&store).await;
     let output = invoke(
-        root.path(),
-        &store,
+        &root,
         &server.uri(),
         &["task", "takeover", "task-1", "--handover-id", &id],
     );
@@ -187,16 +211,11 @@ async fn task_takeover_endpoint_token_from_env_and_not_disclosed() {
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains(TOKEN));
     assert!(!String::from_utf8_lossy(&output.stderr).contains(TOKEN));
-    let show = task(
-        root.path(),
-        &[
-            "task",
-            "show",
-            "task-1",
-            "--session-store",
-            store.to_str().unwrap(),
-        ],
-    );
+    let show = root
+        .command()
+        .args(["task", "show", "task-1"])
+        .output()
+        .unwrap();
     assert!(
         serde_json::from_slice::<serde_json::Value>(&show.stdout).unwrap()["state"] == "succeeded",
         "{show:?}"
@@ -204,13 +223,12 @@ async fn task_takeover_endpoint_token_from_env_and_not_disclosed() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_takeover_suspended_exit_5() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed_store(root.path(), true, 2);
-    let id = run_handover(root.path(), &store);
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 2);
+    let id = run_handover(&root);
     let (server, _) = server(&store).await;
     let output = invoke(
-        root.path(),
-        &store,
+        &root,
         &server.uri(),
         &["task", "takeover", "task-1", "--handover-id", &id],
     );
@@ -231,19 +249,18 @@ async fn task_takeover_suspended_exit_5() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_takeover_packet_digest_mismatch_fails_before_mutation() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed_store(root.path(), true, 1);
-    let id = run_handover(root.path(), &store);
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 1);
+    let id = run_handover(&root);
     let (server, seen) = server(&store).await;
-    let packet = root.path().canonicalize().unwrap().join("packet.json");
+    let packet = root.root().canonicalize().unwrap().join("packet.json");
     std::fs::write(
         &packet,
         serde_json::json!({"handoverId":id,"digest":"wrong"}).to_string(),
     )
     .unwrap();
     let output = invoke(
-        root.path(),
-        &store,
+        &root,
         &server.uri(),
         &[
             "task",
@@ -264,15 +281,10 @@ async fn task_takeover_packet_digest_mismatch_fails_before_mutation() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_takeover_requires_shared_store() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed_store(root.path(), true, 0);
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 0);
     let (server, seen) = server(&store).await;
-    let output = invoke(
-        root.path(),
-        &store,
-        &server.uri(),
-        &["task", "takeover", "missing"],
-    );
+    let output = invoke(&root, &server.uri(), &["task", "takeover", "missing"]);
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -284,32 +296,72 @@ async fn task_takeover_requires_shared_store() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_takeover_build_failure_does_not_reserve_attempt() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed_store(root.path(), true, 1);
-    let id = run_handover(root.path(), &store);
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 1);
+    let id = run_handover(&root);
     let before = store_state(&store);
-    std::fs::write(root.path().join("fixture/workflow.json"), "invalid").unwrap();
+    // Corrupt the stored workflow to exercise admission failure; registration rejects invalid definitions.
+    let db = noko_store_sqlite::schema::open(&store).unwrap();
+    let (definition, payloads): (String, String) = db
+        .connection()
+        .query_row(
+            "SELECT definition_json, payloads_json FROM workflows WHERE id='fixture'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let asset_count: i64 = db
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM workflow_assets WHERE workflow_id='fixture'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(asset_count, 0);
+    let mut definition: serde_json::Value = serde_json::from_str(&definition).unwrap();
+    definition["steps"][0]["nodeId"] = serde_json::json!("missing");
+    let definition = serde_json::to_string(&definition).unwrap();
+    let digest = noko_store_sqlite::workflows::admission::compute_workflow_digest(
+        &definition,
+        &payloads,
+        &[],
+    );
+    db.connection()
+        .execute(
+            "UPDATE workflows SET definition_json=?1, digest=?2 WHERE id='fixture'",
+            [&definition, &digest],
+        )
+        .unwrap();
+    drop(db);
     let (server, seen) = server(&store).await;
     let output = invoke(
-        root.path(),
-        &store,
+        &root,
         &server.uri(),
         &["task", "takeover", "task-1", "--handover-id", &id],
     );
-    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        !stderr.contains("stored workflow digest mismatch"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("workflow validation failed: invalid workflow"),
+        "{stderr}"
+    );
     assert_no_takeover(&seen);
     assert_eq!(store_state(&store), before);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_takeover_principal_mismatch_unauthorized() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed_store(root.path(), true, 1);
-    let id = run_handover(root.path(), &store);
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 1);
+    let id = run_handover(&root);
     let before = store_state(&store);
     let (server, _) = server(&store).await;
     let output = invoke(
-        root.path(),
-        &store,
+        &root,
         &server.uri(),
         &[
             "task",
@@ -337,13 +389,12 @@ async fn task_takeover_principal_mismatch_unauthorized() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_serve_once_takes_over_awaiting_handover() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed_store(root.path(), true, 1);
-    run_handover(root.path(), &store);
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 1);
+    run_handover(&root);
     let (server, _) = server(&store).await;
     let output = invoke(
-        root.path(),
-        &store,
+        &root,
         &server.uri(),
         &["task", "serve", "--takeover", "--once"],
     );
@@ -364,12 +415,11 @@ async fn task_serve_once_takes_over_awaiting_handover() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_serve_once_idle_exits_success() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed_store(root.path(), true, 0);
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 0);
     let (server, _) = server(&store).await;
     let output = invoke(
-        root.path(),
-        &store,
+        &root,
         &server.uri(),
         &["task", "serve", "--takeover", "--once"],
     );
@@ -383,12 +433,11 @@ async fn task_serve_once_idle_exits_success() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_serve_cancellation_exits_success() {
-    let root = tempfile::tempdir().unwrap();
-    let store = seed_store(root.path(), true, 0);
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 0);
     let (server, seen) = server(&store).await;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .current_dir(root.path())
-        .env("HOME", root.path().canonicalize().unwrap())
+    let mut child = root
+        .command()
         .env("SYNTH", TOKEN)
         .args([
             "task",
@@ -396,8 +445,6 @@ async fn task_serve_cancellation_exits_success() {
             "--takeover",
             "--poll-interval-ms",
             "50",
-            "--session-store",
-            store.to_str().unwrap(),
             "--endpoint",
             &server.uri(),
             "--auth-token-env",
@@ -411,7 +458,15 @@ async fn task_serve_cancellation_exits_success() {
     while seen.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(10) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(!seen.lock().unwrap().is_empty());
+    if seen.lock().unwrap().is_empty() {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!(
+            "serve did not poll: status={:?}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     assert!(
         Command::new("kill")
             .args(["-INT", &child.id().to_string()])

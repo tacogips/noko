@@ -57,15 +57,16 @@ async fn loopback_override_is_confined_to_openrouter_decisions_grant() {
         custom_models: vec![],
     };
     let kinko = noko_kinko::KinkoClient::new("/synthetic/kinko".into(), Arc::new(SyntheticKinko));
+    let env = crate::composition::execution::resolve::test_support::isolated_config_env(&root, "");
     for (overrides, expected) in [(Default::default(), false), (override_values, true)] {
-        let ctx = Composition {
-            parity_overrides: overrides,
-            env: Default::default(),
-            home: home.clone(),
-            cwd: root.clone(),
-            app_root: app_root.clone(),
-            executable: root.join("noko"),
-        };
+        let ctx = Composition::from_parts(
+            overrides,
+            env.clone(),
+            home.clone(),
+            root.clone(),
+            app_root.clone(),
+            root.join("noko"),
+        );
         let grant = crate::composition::grants::openrouter_decisions_grant(
             &provider,
             &kinko,
@@ -85,7 +86,7 @@ async fn loopback_override_is_confined_to_openrouter_decisions_grant() {
             },
         )]
         .into();
-        let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
+        let store = LocalSessionStore::open(&ctx).unwrap();
         let ports = make_ports(
             &ctx,
             &root,

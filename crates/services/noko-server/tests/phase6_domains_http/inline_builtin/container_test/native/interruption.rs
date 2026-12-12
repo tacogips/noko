@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Real-engine owner interruption and deadline coverage. The image's /fixture
 //! must print `d22-interrupt-started\n`, flush, and wait indefinitely.
 use super::*;
@@ -56,7 +58,7 @@ pub(super) async fn run(
         serde_json::from_str(r#"{"backend":"container"}"#).unwrap();
     let selected = ContainerRegistry::parse_toml(&registry_text(image))
         .unwrap()
-        .resolve_workflow_sandbox(&spec, &EnvMap::new(), inventory)
+        .resolve_workflow_sandbox(&spec, &DefaultContainerOverrides::default(), inventory)
         .unwrap()
         .unwrap();
     let WorkflowContainer::Resolved(target) = selected else {

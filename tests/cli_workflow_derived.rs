@@ -1,19 +1,22 @@
 //! `workflow validate` resolves a derived workflow's parent before validating.
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 use serde_json::json;
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
 fn write(path: &Path, value: &serde_json::Value) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
 }
 
-fn validate(home: &Path, reference: &Path) -> (bool, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .args(["workflow", "validate"])
+fn validate(env: &IsolatedNokoEnv, reference: &Path) -> (bool, String) {
+    let output = env
+        .command()
+        .args(["workflow", "validate", "--file"])
         .arg(reference)
-        .env("HOME", home)
-        .env("NOKO_STATE_DIR", home.join("state"))
-        .current_dir(home)
         .output()
         .unwrap();
     (
@@ -28,21 +31,21 @@ fn validate(home: &Path, reference: &Path) -> (bool, String) {
 
 #[test]
 fn derived_workflow_path_validates_against_its_installed_parent() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let derived = root.join("source/derived/workflow.json");
     write(
         &derived,
         &json!({"workflowId":"derived", "extends":{"workflowId":"base",
             "agentNodePatch":{"executionBackend":"claude-code-agent", "model":"opus"}}}),
     );
-    let (valid, text) = validate(&root, &derived);
+    let (valid, text) = validate(&env, &derived);
     assert!(
-        !valid && text.contains("extends missing base 'base'"),
+        !valid && text.contains("unknown parent workflow 'base'"),
         "{text}"
     );
 
-    let base = root.join(".noko/nokoapp/workflows/workflows/base");
+    let base = root.join("source/base");
     write(
         &base.join("workflow.json"),
         &json!({"workflowId":"base", "nodes":[{"id":"worker", "nodeFile":"nodes/worker.json"}],
@@ -52,25 +55,20 @@ fn derived_workflow_path_validates_against_its_installed_parent() {
         &base.join("nodes/worker.json"),
         &json!({"id":"worker", "executionBackend":"codex-agent", "model":"gpt"}),
     );
-    let (valid, text) = validate(&root, &derived);
+    env.register_workflow_path(&base);
+    let (valid, text) = validate(&env, &derived);
     assert!(valid, "{text}");
 
     write(
         &derived,
         &json!({"workflowId":"derived", "extends":{"workflowId":"base", "nodePatch":[]}}),
     );
-    let (valid, text) = validate(&root, &derived);
+    let (valid, text) = validate(&env, &derived);
     assert!(!valid && text.contains("/extends/nodePatch"), "{text}");
 }
 
-fn noko(home: &Path, args: &[&str]) -> (bool, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-        .args(args)
-        .env("HOME", home)
-        .env("NOKO_STATE_DIR", home.join("state"))
-        .current_dir(home)
-        .output()
-        .unwrap();
+fn noko(env: &IsolatedNokoEnv, args: &[&str]) -> (bool, String, String) {
+    let output = env.command().args(args).output().unwrap();
     (
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -78,9 +76,9 @@ fn noko(home: &Path, args: &[&str]) -> (bool, String, String) {
     )
 }
 
-/// A user-scope parent and a derived child under the project workflows.
+/// Source bundles for a parent and derived child.
 fn derived_project(root: &Path, worker: serde_json::Value, extends: serde_json::Value) {
-    let base = root.join(".noko/nokoapp/workflows/workflows/base");
+    let base = root.join("source/base");
     write(
         &base.join("workflow.json"),
         &json!({"workflowId":"base", "nodes":[{"id":"worker", "nodeFile":"nodes/worker.json"}],
@@ -88,65 +86,77 @@ fn derived_project(root: &Path, worker: serde_json::Value, extends: serde_json::
     );
     write(&base.join("nodes/worker.json"), &worker);
     write(
-        &root.join(".noko/workflows/derived/workflow.json"),
+        &root.join("source/derived/workflow.json"),
         &json!({"workflowId":"derived", "extends":extends}),
     );
 }
 
 #[test]
 fn derived_workflow_always_validates_its_transformed_payloads() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let worker = json!({"id":"worker", "executionBackend":"codex-agent", "model":"gpt",
         "output":{"nativeStructuredOutput":true, "jsonSchema":{"type":"object"}}});
-    derived_project(&root, worker.clone(), json!({"workflowId":"base"}));
-    let path = root.join(".noko/workflows/derived/workflow.json");
-    // Both a path and a registered name run the same checks.
-    for reference in [path.to_str().unwrap(), "derived"] {
-        let (valid, out, err) = noko(&root, &["workflow", "validate", reference]);
-        assert!(valid, "{reference}: {out}{err}");
-    }
+    derived_project(root, worker.clone(), json!({"workflowId":"base"}));
+    let path = root.join("source/derived/workflow.json");
+    env.register_workflow_path(&root.join("source/base"));
+    env.register_workflow_path(&root.join("source/derived"));
+    let (valid, out, err) = noko(&env, &["workflow", "validate", "derived"]);
+    assert!(valid, "{out}{err}");
+    let (valid, text) = validate(&env, &path);
+    assert!(valid, "{text}");
 
     derived_project(
-        &root,
+        root,
         worker,
         json!({"workflowId":"base",
             "agentNodePatch":{"executionBackend":"claude-code-agent", "model":"opus"}}),
     );
-    for reference in [path.to_str().unwrap(), "derived"] {
-        let (valid, out, err) = noko(&root, &["workflow", "validate", reference]);
-        assert!(
-            !valid && err.contains("native structured output requires a codex-agent backend"),
-            "{reference}: {out}{err}"
-        );
-    }
+    let (valid, text) = validate(&env, &path);
+    assert!(
+        !valid && text.contains("native structured output requires a codex-agent backend"),
+        "{text}"
+    );
+    let (ok, out, err) = noko(
+        &env,
+        &["workflow", "register", "--overwrite", "source/derived"],
+    );
+    assert!(
+        !ok && err.contains("native structured output requires a codex-agent backend"),
+        "{out}{err}"
+    );
+    let (valid, out, err) = noko(&env, &["workflow", "validate", "derived"]);
+    assert!(valid, "{out}{err}");
 
     derived_project(
-        &root,
+        root,
         json!({"id":"worker", "executionBackend":"codex-agent", "model":"gpt",
             "notAPayloadField":true}),
         json!({"workflowId":"base"}),
     );
-    let (valid, out, err) = noko(&root, &["workflow", "validate", "derived"]);
-    assert!(!valid && err.contains("notAPayloadField"), "{out}{err}");
+    let (ok, out, err) = noko(
+        &env,
+        &["workflow", "register", "--overwrite", "source/base"],
+    );
+    assert!(!ok && err.contains("notAPayloadField"), "{out}{err}");
 }
 
 #[test]
 fn derived_workflow_definition_show_and_export() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     derived_project(
-        &root,
+        root,
         json!({"id":"worker", "executionBackend":"codex-agent", "model":"gpt"}),
         json!({"workflowId":"base", "agentNodePatch":{"model":"patched"}}),
     );
-    let declaration =
-        fs::read_to_string(root.join(".noko/workflows/derived/workflow.json")).unwrap();
+    env.register_workflow_path(&root.join("source/base"));
+    env.register_workflow_path(&root.join("source/derived"));
     let definition = |action: &str, extra: &[&str]| {
         let mut args = vec!["workflow", "definition", action, "derived"];
         args.extend_from_slice(extra);
         args.extend_from_slice(&["--output", "json"]);
-        noko(&root, &args)
+        noko(&env, &args)
     };
 
     let (ok, out, err) = definition("show", &[]);
@@ -157,7 +167,19 @@ fn derived_workflow_definition_show_and_export() {
         shown["runtime"]["nodePayloads"]["worker"]["model"],
         "patched"
     );
-    assert_eq!(shown["authoredFiles"]["workflow.json"], declaration);
+    let declaration = shown["authoredFiles"]["workflow.json"].as_str().unwrap();
+    let stored: serde_json::Value = serde_json::from_str(declaration).unwrap();
+    assert_eq!(stored["workflowId"], "derived");
+    assert_eq!(stored["extends"]["workflowId"], "base");
+    assert_eq!(stored["extends"]["agentNodePatch"]["model"], "patched");
+    assert_eq!(
+        declaration,
+        fs::read_to_string(root.join("source/derived/workflow.json")).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_string(&stored).unwrap().len(),
+        declaration.len()
+    );
     assert_eq!(shown["authoredFiles"].as_object().unwrap().len(), 1);
 
     let (ok, out, err) = definition("history", &[]);
@@ -176,6 +198,7 @@ fn derived_workflow_definition_show_and_export() {
         fs::read_to_string(root.join("exported/workflow.json")).unwrap(),
         declaration
     );
+    assert!(!root.join("exported/nodes/worker.json").exists());
     assert_eq!(fs::read_dir(root.join("exported")).unwrap().count(), 1);
 
     let (ok, out, err) = definition("update-prompt", &["--text", "new prompt"]);
@@ -186,17 +209,28 @@ fn derived_workflow_definition_show_and_export() {
 }
 
 #[test]
-fn derived_workflow_registration_explains_the_alternatives() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+fn derived_workflow_registration_rejects_removed_mutable_flag_and_missing_parent() {
+    let env = IsolatedNokoEnv::new();
     write(
-        &root.join("source/workflow.json"),
+        &env.root().join("source/workflow.json"),
         &json!({"workflowId":"derived", "extends":{"workflowId":"base"}}),
     );
-    let (ok, out, err) = noko(&root, &["workflow", "register", "source", "--mutable"]);
+    let removed = env
+        .command()
+        .args(["workflow", "register", "source", "--mutable"])
+        .output()
+        .unwrap();
+    assert_eq!(removed.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&removed.stderr).contains("mutable"));
+
+    let missing_parent = env
+        .command()
+        .args(["workflow", "register", "source"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&missing_parent.stderr);
     assert!(
-        !ok && err.contains("derived (object-form extends) workflows cannot be registered")
-            && err.contains("--workflow-definition-dir"),
-        "{out}{err}"
+        !missing_parent.status.success() && err.contains("base"),
+        "{err}"
     );
 }

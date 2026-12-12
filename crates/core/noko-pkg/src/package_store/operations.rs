@@ -102,6 +102,7 @@ impl ReplayRequests {
 pub struct PackageStore<'a> {
     config: StoreConfig,
     skill_scope: SkillScope<'a>,
+    db_sync_hook: Option<&'a (dyn crate::PackageDbSyncHook + Sync)>,
 }
 
 struct Mutation {
@@ -117,7 +118,15 @@ impl<'a> PackageStore<'a> {
         Self {
             config,
             skill_scope,
+            db_sync_hook: None,
         }
+    }
+
+    /// Configure the database synchronization hook for package mutations and recovery.
+    #[must_use]
+    pub fn with_db_sync_hook(mut self, hook: &'a (dyn crate::PackageDbSyncHook + Sync)) -> Self {
+        self.db_sync_hook = Some(hook);
+        self
     }
 
     /// Read under Shared. Writable reads recover a pending transaction under
@@ -244,7 +253,14 @@ impl<'a> PackageStore<'a> {
             sources: &materialized,
             mode: StageMode::Upsert,
         };
-        let scans = self.commit_upserts(&mutation, &input, options, available)?;
+        let operation = if update.is_some() {
+            crate::DbSyncOperation::Update
+        } else {
+            crate::DbSyncOperation::Install {
+                overwrite: options.overwrite,
+            }
+        };
+        let scans = self.commit_upserts(&mutation, &input, options, operation, available)?;
         Ok(outcome(plan, scans))
     }
 
@@ -301,7 +317,13 @@ impl<'a> PackageStore<'a> {
                 StageMode::LockedReplay
             },
         };
-        let scans = self.commit_upserts(&mutation, &input, options, available)?;
+        let scans = self.commit_upserts(
+            &mutation,
+            &input,
+            options,
+            crate::DbSyncOperation::Update,
+            available,
+        )?;
         Ok(outcome(plan, scans))
     }
 
@@ -317,7 +339,10 @@ impl<'a> PackageStore<'a> {
             &mut record,
             &authorized,
             &plan.lock_bytes,
+            name,
             self.skill_scope,
+            self.db_sync_hook
+                .map(|h| h as &dyn crate::PackageDbSyncHook),
         )?;
         self.require_success(&mutation, &plan)?;
         Ok(outcome(plan, Vec::new()))
@@ -477,8 +502,23 @@ impl<'a> PackageStore<'a> {
             &authorized,
             selector,
             self.skill_scope,
+            self.db_sync_hook
+                .map(|h| h as &dyn crate::PackageDbSyncHook),
         )?;
-        assembly_checkpoint::recover(guard)
+        assembly_checkpoint::recover(guard)?;
+        if let Some(hook) = self.db_sync_hook {
+            if guard.has_pending_journal()? {
+                return Err(StoreError::PendingPackageTransaction);
+            }
+            let canonical_scope = self
+                .config
+                .scope_root()
+                .canonicalize()
+                .map_err(|error| StoreError::Transaction(error.to_string()))?;
+            hook.on_clean_store_startup(&canonical_scope)
+                .map_err(StoreError::Transaction)?;
+        }
+        Ok(())
     }
 
     fn commit_upserts(
@@ -486,6 +526,7 @@ impl<'a> PackageStore<'a> {
         mutation: &Mutation,
         input: &StageInput<'_>,
         options: OperationOptions,
+        operation: crate::DbSyncOperation,
         available: impl FnMut(&str) -> bool,
     ) -> Result<Vec<CheckResult>, StoreError> {
         if input.plan.changes.is_empty() {
@@ -514,7 +555,10 @@ impl<'a> PackageStore<'a> {
                 &staged.batch,
                 &input.plan.lock_bytes,
                 input.mode,
+                operation,
                 self.skill_scope,
+                self.db_sync_hook
+                    .map(|h| h as &dyn crate::PackageDbSyncHook),
             )?;
             self.require_success(mutation, input.plan)
         })();
@@ -707,6 +751,7 @@ fn removal_record(
     let record = Record {
         transaction_id: id,
         phase: Phase::Preparing,
+        db_sync_intent: None,
         lock_changed: before_lock_digest.as_deref() != Some(after_lock_digest.as_str()),
         before_lock_digest,
         after_lock_digest,
@@ -746,11 +791,14 @@ fn recover_transaction(
     authorized: &HashSet<String>,
     selector: LockSelector,
     skill_scope: SkillScope<'_>,
+    hook: Option<&dyn crate::PackageDbSyncHook>,
 ) -> Result<(), StoreError> {
     let roots =
         store_txn::TransactionRoots::new(scope, lockfile, selector).with_skill_scope(skill_scope);
-    store_txn::recover_with_roots(guard, &roots, authorized)
-        .map_err(|_| StoreError::AmbiguousPackageTransaction)
+    store_txn::recover_with_hook(guard, &roots, authorized, hook).map_err(|error| match error {
+        store_txn::TransactionError::DbSync(message) => StoreError::Transaction(message),
+        _ => StoreError::AmbiguousPackageTransaction,
+    })
 }
 
 fn execute_upserts(
@@ -758,7 +806,9 @@ fn execute_upserts(
     batch: &super::StagedBatch,
     new_lock: &[u8],
     mode: StageMode,
+    operation: crate::DbSyncOperation,
     skill_scope: SkillScope<'_>,
+    hook: Option<&dyn crate::PackageDbSyncHook>,
 ) -> Result<(), StoreError> {
     let selector = match mode {
         StageMode::LockedReplay | StageMode::SelectedLockedReplay
@@ -771,8 +821,16 @@ fn execute_upserts(
     let roots = store_txn::TransactionRoots::new(&mutation.scope, &mutation.lockfile, selector)
         .with_skill_scope(skill_scope)
         .with_migration_source(migration_source(&mutation.before, selector));
-    store_txn::execute_batch_with_roots(&mutation.guard, &roots, batch, &HashSet::new(), new_lock)
-        .map_err(|error| StoreError::Transaction(error.to_string()))
+    store_txn::execute_batch_with_hook(
+        &mutation.guard,
+        &roots,
+        batch,
+        &HashSet::new(),
+        new_lock,
+        operation,
+        hook,
+    )
+    .map_err(|error| StoreError::Transaction(error.to_string()))
 }
 
 fn execute_removal(
@@ -780,7 +838,9 @@ fn execute_removal(
     record: &mut Record,
     authorized: &HashSet<String>,
     new_lock: &[u8],
+    removed_package: &str,
     skill_scope: SkillScope<'_>,
+    hook: Option<&dyn crate::PackageDbSyncHook>,
 ) -> Result<(), StoreError> {
     let roots = store_txn::TransactionRoots::new(
         &mutation.scope,
@@ -791,8 +851,16 @@ fn execute_removal(
     roots
         .bind_flat_authority(&mutation.guard, record, authorized)
         .map_err(|error| StoreError::Transaction(error.to_string()))?;
-    store_txn::execute_with_roots(&mutation.guard, &roots, record, authorized, new_lock)
-        .map_err(|error| StoreError::Transaction(error.to_string()))
+    store_txn::execute_removal_with_hook(
+        &mutation.guard,
+        &roots,
+        record,
+        authorized,
+        new_lock,
+        removed_package,
+        hook,
+    )
+    .map_err(|error| StoreError::Transaction(error.to_string()))
 }
 
 #[cfg(test)]

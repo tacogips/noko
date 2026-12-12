@@ -1,14 +1,14 @@
-use std::process::Command;
+use super::IsolatedNokoEnv;
 
 #[test]
 fn workflow_definition_prompt_updates() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let source = root.join("source");
     std::fs::create_dir_all(source.join("nodes")).unwrap();
     std::fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodeRegistry":[{"id":"run","nodeFile":"nodes/run.json"}]}"#,
+        r#"{"id":"fixture","nodeRegistry":[{"id":"run","nodeFile":"nodes/run.json"}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
     std::fs::write(
@@ -17,12 +17,7 @@ fn workflow_definition_prompt_updates() {
     )
     .unwrap();
     let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &root)
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        let output = env.command().args(args).current_dir(root).output().unwrap();
         assert!(
             output.status.success(),
             "{args:?}: {}",
@@ -30,12 +25,7 @@ fn workflow_definition_prompt_updates() {
         );
         output
     };
-    run(&[
-        "workflow",
-        "register",
-        source.to_str().unwrap(),
-        "--mutable",
-    ]);
+    run(&["workflow", "register", source.to_str().unwrap()]);
     run(&[
         "workflow",
         "definition",
@@ -66,7 +56,8 @@ fn workflow_definition_prompt_updates() {
     ]);
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(result.to_string().contains("second"));
-    let rejected = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let rejected = env
+        .command()
         .args([
             "workflow",
             "definition",
@@ -79,8 +70,7 @@ fn workflow_definition_prompt_updates() {
             "--text",
             "bad",
         ])
-        .env("HOME", &root)
-        .current_dir(&root)
+        .current_dir(root)
         .output()
         .unwrap();
     assert!(!rejected.status.success());
@@ -99,15 +89,10 @@ fn workflow_definition_prompt_updates() {
 
 #[test]
 fn workflow_definition_edit_resolves_catalog_parent() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &root)
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        let output = env.command().args(args).current_dir(root).output().unwrap();
         assert!(
             output.status.success(),
             "{args:?}: {}",
@@ -116,18 +101,16 @@ fn workflow_definition_edit_resolves_catalog_parent() {
         output
     };
     for (name, json) in [
-        ("base", r#"{"id":"base","nodes":[]}"#),
+        (
+            "base",
+            r#"{"id":"base","nodes":[{"id":"run","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"ok":true}}}],"steps":[{"id":"run","nodeId":"run"}]}"#,
+        ),
         ("child", r#"{"id":"child","extends":"base"}"#),
     ] {
         let source = root.join(name);
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("workflow.json"), json).unwrap();
-        run(&[
-            "workflow",
-            "register",
-            source.to_str().unwrap(),
-            "--mutable",
-        ]);
+        run(&["workflow", "register", source.to_str().unwrap()]);
     }
     run(&[
         "workflow",
@@ -168,34 +151,15 @@ fn definition_rejects_unbound_catalog_options_and_invalid_all_workflows() {
     for (path, expected) in [
         (
             "noko workflow definition history",
-            &[
-                "--output",
-                "--session-store",
-                "--workflow-definition-dir",
-                "--limit",
-            ][..],
+            &["--output", "--limit"][..],
         ),
         (
             "noko workflow definition show",
-            &[
-                "--output",
-                "--session-store",
-                "--workflow-definition-dir",
-                "--version",
-                "--field",
-                "--authored",
-            ][..],
+            &["--output", "--version", "--field", "--authored"][..],
         ),
         (
             "noko workflow definition diff",
-            &[
-                "--output",
-                "--session-store",
-                "--workflow-definition-dir",
-                "--from",
-                "--to",
-                "--to-source",
-            ][..],
+            &["--output", "--from", "--to", "--to-source"][..],
         ),
     ] {
         let (_, bound) = definitions
@@ -208,7 +172,7 @@ fn definition_rejects_unbound_catalog_options_and_invalid_all_workflows() {
         .iter()
         .flat_map(|(_, options)| options.iter().copied())
         .collect();
-    let dir = tempfile::tempdir().unwrap();
+    let env = IsolatedNokoEnv::new();
     for (path, bound) in definitions {
         for option in options.iter().filter(|option| !bound.contains(option)) {
             let mut args: Vec<_> = path.split_whitespace().skip(1).collect();
@@ -217,10 +181,10 @@ fn definition_rejects_unbound_catalog_options_and_invalid_all_workflows() {
             if !super::boolean_option(option) {
                 args.push(super::value(option));
             }
-            let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+            let output = env
+                .command()
                 .args(&args)
-                .env("HOME", dir.path())
-                .current_dir(dir.path())
+                .current_dir(env.root())
                 .output()
                 .unwrap();
             assert_eq!(
@@ -236,47 +200,50 @@ fn definition_rejects_unbound_catalog_options_and_invalid_all_workflows() {
             );
         }
     }
-    for args in [
-        vec![
-            "workflow",
-            "definition",
-            "prune",
-            "fixture",
-            "--all-workflows",
-        ],
-        vec![
-            "workflow",
-            "definition",
-            "purge-history",
-            "--all-workflows",
+    for (args, diagnostic) in [
+        (
+            vec![
+                "workflow",
+                "definition",
+                "prune",
+                "fixture",
+                "--all-workflows",
+            ],
+            "--all-workflows cannot be combined",
+        ),
+        (
+            vec![
+                "workflow",
+                "definition",
+                "purge-history",
+                "--all-workflows",
+                "--workflow-definition-dir",
+                ".",
+            ],
             "--workflow-definition-dir",
-            ".",
-        ],
+        ),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let output = env
+            .command()
             .args(&args)
-            .env("HOME", dir.path())
-            .current_dir(dir.path())
+            .current_dir(env.root())
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("--all-workflows cannot be combined")
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
 
 #[test]
 fn definition_update_resolves_shared_node() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.root();
     let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(args)
-            .env("HOME", &root)
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        let output = env.command().args(args).current_dir(root).output().unwrap();
         assert!(
             output.status.success(),
             "{args:?}: {}",
@@ -287,11 +254,11 @@ fn definition_update_resolves_shared_node() {
     for (name, json) in [
         (
             "shared",
-            r#"{"id":"shared","nodeRegistry":[{"id":"run","nodeFile":"run.json"}]}"#,
+            r#"{"id":"shared","nodeRegistry":[{"id":"run","nodeFile":"run.json"}],"steps":[{"id":"run","nodeId":"run"}]}"#,
         ),
         (
             "consumer",
-            r#"{"id":"consumer","nodeRegistry":[{"id":"local","nodeRef":{"workflowId":"shared","nodeId":"run"}}]}"#,
+            r#"{"id":"consumer","nodeRegistry":[{"id":"local","nodeRef":{"workflowId":"shared","nodeId":"run"}}],"steps":[{"id":"local","nodeId":"local"}]}"#,
         ),
     ] {
         let source = root.join(name);
@@ -304,12 +271,7 @@ fn definition_update_resolves_shared_node() {
             )
             .unwrap();
         }
-        run(&[
-            "workflow",
-            "register",
-            source.to_str().unwrap(),
-            "--mutable",
-        ]);
+        run(&["workflow", "register", source.to_str().unwrap()]);
     }
     run(&[
         "workflow",

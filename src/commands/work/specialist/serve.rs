@@ -173,10 +173,17 @@ pub(super) async fn serve(
         return Err("mock scenario cannot select the production Wrike transport".into());
     }
     let tracker = if let Some(wrike) = config.as_ref().and_then(|c| c.wrike.as_ref()) {
+        let config_path = noko_cliargs::config_paths::resolve_config_path(
+            env.get("XDG_CONFIG_HOME").map(String::as_str),
+            home.to_str(),
+        )
+        .map(|loc| loc.path)
+        .unwrap_or_else(|_| home.join(".config/noko/config.toml"));
         Some(super::tracker::Tracker {
             config: wrike,
             store,
-            directory: crate::composition::plugin::binary_directory(home).map_err(str::to_owned)?,
+            directory: crate::composition::plugin::binary_directory_at(&config_path)
+                .map_err(str::to_owned)?,
             env,
             cancel: cancel.clone(),
         })

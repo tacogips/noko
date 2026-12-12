@@ -1,19 +1,32 @@
-//! Inspect a resolved local workflow.
+//! Inspect a caller-visible DB workflow (`noko workflow inspect|usage|status`, D39 §5.1).
+#![forbid(unsafe_code)]
+
+use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin};
+
+use noko_cliargs::{Scanner, Token};
+use noko_store_sqlite::workflows::PackageScope;
+use noko_workflow::{
+    model::{NodeId, WorkflowDefinition},
+    validate::{DefaultValidator, NodePayloads, ValidationContext, validate_authored_bytes},
+};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
 use crate::{
     cli::exit::ExitStatus,
     commands::{Invocation, Parsed, UsageError},
-    composition::{Composition, execution::resolve},
+    composition::{Composition, session_store::LocalSessionStore},
 };
-use noko_cliargs::{Scanner, Token};
-use noko_registry::catalog::{WorkflowQuery, WorkflowScope};
-use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin};
-use tokio_util::sync::CancellationToken;
+
+use super::db_helpers::{
+    check_removed_flag, format_issues, load_visible_db_snapshot, parse_package_scope,
+    trusted_plugin_catalog_for,
+};
 
 struct Inspect {
     reference: String,
-    scope: WorkflowScope,
+    scope: Option<PackageScope>,
     working_dir: Option<PathBuf>,
-    definition_dir: Option<PathBuf>,
     output: String,
     status: bool,
     structure: bool,
@@ -26,7 +39,7 @@ struct Inspect {
 pub(super) fn parse_patches(
     value: &str,
 ) -> Result<BTreeMap<String, noko_workflow::instance::NodePatch>, UsageError> {
-    let patches: BTreeMap<String, serde_json::Value> = serde_json::from_str(value)
+    let patches: BTreeMap<String, Value> = serde_json::from_str(value)
         .map_err(|error| UsageError(format!("invalid node patch: {error}")))?;
     patches
         .into_iter()
@@ -40,7 +53,7 @@ pub(super) fn parse_patches(
 
 pub(super) fn patch_payloads(
     patches: &BTreeMap<String, noko_workflow::instance::NodePatch>,
-    payloads: &mut noko_workflow::validate::NodePayloads,
+    payloads: &mut NodePayloads,
 ) -> Result<(), String> {
     let source = payloads
         .iter()
@@ -55,43 +68,46 @@ pub(super) fn patch_payloads(
     }
     Ok(())
 }
+
 pub(super) fn parse(argv: &[String], status: bool) -> Parsed {
     let mut scanner = Scanner::new(argv);
     let mut reference = None;
-    let mut scope = WorkflowScope::Auto;
+    let mut scope = None;
     let mut working_dir = None;
-    let mut definition_dir = None;
     let mut output = "text".to_owned();
     let mut structure = false;
     let mut executable = false;
     let mut node_patch = None;
     let mut host = None;
     let mut strict_host = false;
+
     while let Some(token) = scanner.next_token() {
         match token {
             Token::Positional(value) if reference.is_none() => reference = Some(value),
-            Token::LongFlag(flag) if !status && flag == "structure" => structure = true,
-            Token::LongFlag(flag) if !status && flag == "executable" => executable = true,
-            Token::LongFlag(flag) if flag == "strict-host" => strict_host = true,
             Token::LongFlag(flag) => {
+                check_removed_flag(&flag)?;
+                if !status && flag == "structure" {
+                    structure = true;
+                    continue;
+                }
+                if !status && flag == "executable" {
+                    executable = true;
+                    continue;
+                }
+                if flag == "strict-host" {
+                    strict_host = true;
+                    continue;
+                }
                 let value = scanner
                     .consume_value(true)
                     .map_err(|e| UsageError(e.to_string()))?;
                 match flag.as_str() {
-                    "scope" => {
-                        scope = match value.as_str() {
-                            "auto" => WorkflowScope::Auto,
-                            "project" => WorkflowScope::Project,
-                            "user" => WorkflowScope::User,
-                            _ => return Err(UsageError("invalid scope".into())),
-                        }
-                    }
+                    "scope" => scope = parse_package_scope(&value)?,
                     "working-dir" => working_dir = Some(value.into()),
-                    "workflow-definition-dir" => definition_dir = Some(value.into()),
                     "host" => host = Some(value),
                     "node-patch" if !status => node_patch = Some(parse_patches(&value)?),
                     "output" if matches!(value.as_str(), "text" | "json" | "jsonl") => {
-                        output = value
+                        output = value;
                     }
                     "output" => return Err(UsageError("invalid output format".into())),
                     _ => return Err(UsageError(format!("unsupported option --{flag}"))),
@@ -100,11 +116,11 @@ pub(super) fn parse(argv: &[String], status: bool) -> Parsed {
             _ => return Err(UsageError("invalid workflow inspection arguments".into())),
         }
     }
+
     Ok(Box::new(Inspect {
         reference: reference.ok_or_else(|| UsageError("missing workflow reference".into()))?,
         scope,
         working_dir,
-        definition_dir,
         output,
         status,
         structure,
@@ -114,6 +130,7 @@ pub(super) fn parse(argv: &[String], status: bool) -> Parsed {
         strict_host,
     }))
 }
+
 impl Invocation for Inspect {
     fn execute<'a>(
         self: Box<Self>,
@@ -121,42 +138,73 @@ impl Invocation for Inspect {
         _: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
-            let cwd = self
-                .working_dir
-                .as_ref()
-                .map_or_else(|| ctx.cwd.clone(), |dir| ctx.cwd.join(dir));
-            let reference =
-                resolve::classify(&self.reference, self.definition_dir.as_deref(), &cwd);
-            let selected = match resolve::resolve(reference, &cwd, &ctx.app_root, self.scope) {
-                Ok(selected) => selected,
-                Err(e) => {
-                    eprintln!("{e}");
+            let store = match LocalSessionStore::open(ctx) {
+                Ok(store) => store,
+                Err(err) => {
+                    eprintln!("{err}");
                     return ExitStatus::Failure;
                 }
             };
-            let query = WorkflowQuery {
-                name: selected.name,
-                scope: WorkflowScope::Auto,
-                origin_id: Some(selected.origin),
-                include_deactivated: false,
-            };
-            let (entry, mut bundle) = match selected.catalog.load_resolved(&query) {
-                Ok(bundle) => bundle,
-                Err(e) => {
-                    eprintln!("{e}");
+            // Honor --working-dir for caller project visibility if provided.
+            let mut effective_ctx = ctx.clone();
+            if let Some(dir) = &self.working_dir {
+                effective_ctx.cwd = ctx.cwd.join(dir);
+            }
+            let snapshot = match load_visible_db_snapshot(
+                &effective_ctx,
+                &store,
+                &self.reference,
+                self.scope,
+                self.status,
+            ) {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    eprintln!("{err}");
                     return ExitStatus::Failure;
                 }
             };
+
+            let workflow = match validate_authored_bytes(snapshot.record.definition_json.as_bytes())
+            {
+                Ok(w) => w,
+                Err(issues) => {
+                    eprintln!("{}", format_issues(&issues));
+                    return ExitStatus::Failure;
+                }
+            };
+            let mut payloads = NodePayloads::new();
+            match serde_json::from_str::<Value>(&snapshot.record.payloads_json) {
+                Ok(Value::Object(map)) => {
+                    for (k, v) in map {
+                        match NodeId::new(&k) {
+                            Ok(id) => {
+                                payloads.insert(id, v);
+                            }
+                            Err(err) => {
+                                eprintln!("{err}");
+                                return ExitStatus::Failure;
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {
+                    eprintln!("payloads_json must be a JSON object");
+                    return ExitStatus::Failure;
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitStatus::Failure;
+                }
+            }
+
             if let Some(patches) = &self.node_patch
-                && let Err(error) = patch_payloads(patches, &mut bundle.node_payloads)
+                && let Err(error) = patch_payloads(patches, &mut payloads)
             {
                 eprintln!("{error}");
                 return ExitStatus::Failure;
             }
             if self.executable || self.host.is_some() || self.strict_host {
-                let definition = match noko_workflow::model::WorkflowDefinition::materialize(
-                    bundle.workflow.clone(),
-                ) {
+                let definition = match WorkflowDefinition::materialize(workflow.clone()) {
                     Ok(definition) => definition,
                     Err(error) => {
                         eprintln!("{error}");
@@ -165,7 +213,7 @@ impl Invocation for Inspect {
                 };
                 if let Err(error) = super::validate::check_host(
                     &definition,
-                    &bundle.node_payloads,
+                    &payloads,
                     self.host.as_deref(),
                     self.strict_host,
                     &ctx.env,
@@ -174,17 +222,13 @@ impl Invocation for Inspect {
                     return ExitStatus::Failure;
                 }
                 if self.executable {
-                    let allowed = noko_server::builtin_execution::LOCAL_DATA_BUILTINS
-                        .iter()
-                        .filter_map(|id| noko_workflow::model::PluginId::new(*id).ok())
-                        .collect();
-                    let catalog = noko_workflow::validate::PluginCatalog { allowed };
-                    let context = noko_workflow::validate::ValidationContext {
+                    let catalog = trusted_plugin_catalog_for(ctx);
+                    let context = ValidationContext {
                         catalog: &catalog,
                         actions: &[],
                     };
-                    if let Err(issues) = noko_workflow::validate::DefaultValidator
-                        .validate_with_payloads(definition, &bundle.node_payloads, &context)
+                    if let Err(issues) =
+                        DefaultValidator.validate_with_payloads(definition, &payloads, &context)
                     {
                         for issue in issues {
                             eprintln!("{}: {} ({})", issue.path, issue.message, issue.code);
@@ -193,14 +237,25 @@ impl Invocation for Inspect {
                     }
                 }
             }
+
+            let rec = &snapshot.record;
             let mut result = if self.status {
-                serde_json::json!({"id":entry.workflow_id,"name":entry.candidate.workflow_name,"active":entry.candidate.active,"originId":entry.candidate.origin_id})
+                json!({
+                    "id": rec.id,
+                    "name": rec.id,
+                    "active": rec.active,
+                    "sourceKind": rec.source_kind.as_str(),
+                    "sourceScope": rec.source_scope.map(PackageScope::as_str),
+                    "sourcePackage": rec.source_package,
+                    "revision": rec.revision,
+                    "digest": rec.digest,
+                })
             } else if self.structure {
-                serde_json::json!({"id": bundle.workflow.id, "nodes": bundle.workflow.nodes, "steps": bundle.workflow.steps})
+                json!({"id": workflow.id, "nodes": workflow.nodes, "steps": workflow.steps})
             } else if self.node_patch.is_some() {
-                serde_json::json!({"workflow": bundle.workflow, "nodePayloads": bundle.node_payloads})
+                json!({"workflow": workflow, "nodePayloads": payloads})
             } else {
-                serde_json::json!(bundle.workflow)
+                json!(workflow)
             };
             result.sort_all_objects();
             if self.output == "json" || self.output == "jsonl" {

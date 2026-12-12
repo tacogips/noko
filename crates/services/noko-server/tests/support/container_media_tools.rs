@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Opt-in tests against an already loaded, immutable local media image.
 use super::*;
 use crate::builtin_execution::media::{
@@ -5,7 +7,7 @@ use crate::builtin_execution::media::{
 };
 use noko_sandbox::{
     ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime, ContainerSelection,
-    ContainerTarget, EnvMap, HostPaths, ToolContainerProfile,
+    ContainerTarget, DefaultContainerOverrides, HostPaths, ToolContainerProfile,
 };
 use std::{
     future::Future,
@@ -184,7 +186,7 @@ impl Smoke {
                     image: Some(image.clone()),
                     runner_path: Some(engine.clone()),
                 }),
-                &EnvMap::new(),
+                &DefaultContainerOverrides::default(),
                 &inventory,
             )
             .unwrap();

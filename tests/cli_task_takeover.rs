@@ -1,7 +1,11 @@
 #![cfg(unix)]
+#![forbid(unsafe_code)]
+
+mod common;
 mod work_task_support;
 
 use async_graphql::{EmptySubscription, Request, Schema, Variables};
+use common::config_db::IsolatedNokoEnv;
 use noko_graphql::{
     handover::{
         HandoverMutation, HandoverPlacement, HandoverPrincipalPolicy, HandoverQuery,
@@ -12,13 +16,12 @@ use noko_graphql::{
 use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, Mutex},
 };
 use wiremock::{
     Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate, matchers::method,
 };
-use work_task_support::{run_handover, seed_store};
+use work_task_support::seed_store;
 
 const TOKEN: &str = "synthetic-test-bearer-value";
 type TestSchema = Schema<HandoverQuery, HandoverMutation, EmptySubscription>;
@@ -158,35 +161,53 @@ async fn server_with_snapshot(
         .await;
     (server, seen)
 }
-fn invoke(root: &Path, store: &Path, endpoint: &str, args: &[&str]) -> std::process::Output {
-    work_task_support::isolated_home::assert_isolated(root);
-    Command::new(env!("CARGO_BIN_EXE_noko"))
-        .current_dir(root)
-        .env("HOME", root.canonicalize().unwrap())
-        .env("NOKO_STATE_DIR", root.join("state"))
+fn seeded(env: &IsolatedNokoEnv, handovers: usize) -> PathBuf {
+    seed_store(env, true, handovers)
+}
+
+fn run_handover(env: &IsolatedNokoEnv) -> String {
+    for path in [
+        work_task_support::GRAND,
+        work_task_support::CALLEE,
+        "fixture",
+    ] {
+        let path = env.root().join(path);
+        if path.exists() {
+            env.register_workflow_path(&path);
+        }
+    }
+    let output = env
+        .command()
+        .args(["task", "run", "task-1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let value: serde_json::Value = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|value| value["handoverId"].is_string())
+        .unwrap();
+    value["handoverId"].as_str().unwrap().to_owned()
+}
+
+fn invoke(env: &IsolatedNokoEnv, endpoint: &str, args: &[&str]) -> std::process::Output {
+    env.command()
         .env("SYNTH", TOKEN)
         .args(args)
-        .args([
-            "--session-store",
-            store.to_str().unwrap(),
-            "--endpoint",
-            endpoint,
-            "--auth-token-env",
-            "SYNTH",
-        ])
+        .args(["--endpoint", endpoint, "--auth-token-env", "SYNTH"])
         .output()
         .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshotless_failure_is_immediately_reclaimable() {
-    let root = work_task_support::isolated_home::root();
-    let store = seed_store(root.path(), true, 1);
-    let id = run_handover(root.path(), &store);
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 1);
+    let id = run_handover(&root);
     let (bad, _) = server(&store, true).await;
     let first = invoke(
-        root.path(),
-        &store,
+        &root,
         &bad.uri(),
         &["task", "takeover", "task-1", "--handover-id", &id],
     );
@@ -216,8 +237,7 @@ async fn snapshotless_failure_is_immediately_reclaimable() {
     assert_eq!(released, ("reconciled".into(), "released".into()));
     let (good, _) = server(&store, false).await;
     let second = invoke(
-        root.path(),
-        &store,
+        &root,
         &good.uri(),
         &["task", "takeover", "task-1", "--handover-id", &id],
     );
@@ -255,13 +275,12 @@ async fn snapshotless_failure_is_immediately_reclaimable() {
 }
 
 async fn check_snapshot_failure(retry: bool) {
-    let root = work_task_support::isolated_home::root();
-    let store = seed_store(root.path(), true, 1);
-    let id = run_handover(root.path(), &store);
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 1);
+    let id = run_handover(&root);
     let (bad, _) = server_with_snapshot(&store, true, true).await;
     let first = invoke(
-        root.path(),
-        &store,
+        &root,
         &bad.uri(),
         &["task", "takeover", "task-1", "--handover-id", &id],
     );
@@ -287,8 +306,7 @@ async fn check_snapshot_failure(retry: bool) {
     if retry {
         let (good, _) = server(&store, false).await;
         let result = invoke(
-            root.path(),
-            &store,
+            &root,
             &good.uri(),
             &["task", "takeover", "task-1", "--handover-id", &id],
         );
@@ -313,20 +331,19 @@ async fn snapshot_failure_retry_completes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn takeover_after_a_handover_calls_the_workflow() {
-    let root = work_task_support::isolated_home::root();
-    let store = seed_store(root.path(), true, 0);
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 0);
     work_task_support::caller(
-        root.path(),
+        root.root(),
         serde_json::json!({"id": "first", "kind": "plugin", "pluginId": "noko/handover-request",
             "version": "1", "config": {"reason": "userPresenceRequired",
                 "presence": {"traits": ["interactive"], "instructions": "Attend"},
                 "resumeStepId": "call"}}),
     );
-    let id = run_handover(root.path(), &store);
+    let id = run_handover(&root);
     let (endpoint, _) = server(&store, false).await;
     let taken = invoke(
-        root.path(),
-        &store,
+        &root,
         &endpoint.uri(),
         &["task", "takeover", "task-1", "--handover-id", &id],
     );
@@ -345,11 +362,11 @@ async fn takeover_after_a_handover_calls_the_workflow() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_inside_a_callee_suspends_the_root_after_the_call() {
-    let root = work_task_support::isolated_home::root();
-    let store = seed_store(root.path(), true, 0);
-    work_task_support::caller(root.path(), work_task_support::compose("first", "first"));
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 0);
+    work_task_support::caller(root.root(), work_task_support::compose("first", "first"));
     std::fs::write(
-        root.path()
+        root.root()
             .join(work_task_support::CALLEE)
             .join("workflow.json"),
         serde_json::json!({"id": "callee",
@@ -366,14 +383,14 @@ async fn a_handover_inside_a_callee_suspends_the_root_after_the_call() {
     )
     .unwrap();
     // The call enters the callee at `work`, so point it at the asking step.
-    let definition = root.path().join("fixture/workflow.json");
+    let definition = root.root().join("fixture/workflow.json");
     let text = std::fs::read_to_string(&definition).unwrap();
     std::fs::write(
         &definition,
         text.replace(r#""toStepId":"work""#, r#""toStepId":"ask""#),
     )
     .unwrap();
-    let id = run_handover(root.path(), &store);
+    let id = run_handover(&root);
     let database = noko_store_sqlite::schema::open(&store).unwrap();
     let (resume, children): (String, i64) = database
         .connection()
@@ -387,8 +404,7 @@ async fn a_handover_inside_a_callee_suspends_the_root_after_the_call() {
     drop(database);
     let (endpoint, _) = server(&store, false).await;
     let taken = invoke(
-        root.path(),
-        &store,
+        &root,
         &endpoint.uri(),
         &["task", "takeover", "task-1", "--handover-id", &id],
     );
@@ -399,11 +415,11 @@ async fn a_handover_inside_a_callee_suspends_the_root_after_the_call() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn takeover_refuses_a_broken_grand_callee_before_any_request() {
     use work_task_support::{Grand, admission_rows, deep_caller, write_grand};
-    let root = work_task_support::isolated_home::root();
-    let store = seed_store(root.path(), true, 0);
-    deep_caller(root.path(), Grand::Sound);
+    let root = IsolatedNokoEnv::new();
+    let store = seeded(&root, 0);
+    deep_caller(root.root(), Grand::Sound);
     let fixture = root
-        .path()
+        .root()
         .canonicalize()
         .unwrap()
         .join("fixture/workflow.json");
@@ -415,13 +431,13 @@ async fn takeover_refuses_a_broken_grand_callee_before_any_request() {
             "presence": {"traits": ["interactive"], "instructions": "Attend"},
             "resumeStepId": "call"}});
     std::fs::write(&fixture, workflow.to_string()).unwrap();
-    let id = run_handover(root.path(), &store);
-    write_grand(root.path(), Grand::Untimed);
+    let id = run_handover(&root);
+    write_grand(root.root(), Grand::Untimed);
+    root.register_workflow_path(&root.root().join(work_task_support::GRAND));
     let before = admission_rows(&store);
     let (endpoint, seen) = server(&store, false).await;
     let taken = invoke(
-        root.path(),
-        &store,
+        &root,
         &endpoint.uri(),
         &["task", "takeover", "task-1", "--handover-id", &id],
     );

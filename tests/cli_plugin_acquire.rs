@@ -1,6 +1,8 @@
 #![cfg(unix)]
-#[path = "support/short_socket.rs"]
-mod short_socket;
+#![forbid(unsafe_code)]
+
+mod common;
+use common::config_db::IsolatedNokoEnv;
 
 use noko_pkg::archive::{ArchiveMethod, pack_package_archive};
 use ring::{
@@ -9,12 +11,7 @@ use ring::{
     signature::{Ed25519KeyPair, KeyPair},
 };
 use serde_json::json;
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::Path,
-    process::{Command, Output},
-};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Output};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
@@ -37,7 +34,7 @@ fn private_file(path: &Path, data: &str) {
 }
 
 struct Fixture {
-    _root: tempfile::TempDir,
+    env: IsolatedNokoEnv,
     home: std::path::PathBuf,
     work: std::path::PathBuf,
     index: serde_json::Value,
@@ -46,9 +43,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new(extra: &str, archive_manifest_differs: bool, bad_archive: bool, trusted: bool) -> Self {
-        let root = short_socket::home();
-        let base = root.path().canonicalize().unwrap();
-        let home = base.join("home");
+        let env = IsolatedNokoEnv::new();
+        let base = env.root().to_path_buf();
+        let home = env.home_dir().to_path_buf();
         let work = base.join("work");
         let source = base.join("source");
         fs::create_dir_all(&home).unwrap();
@@ -95,7 +92,7 @@ impl Fixture {
             "ab".repeat(32)
         };
         Self {
-            _root: root,
+            env,
             home,
             work,
             index,
@@ -104,23 +101,27 @@ impl Fixture {
         }
     }
     fn config(&self, suffix: &str) {
-        private_file(
-            &self.home.join(".noko/config.toml"),
-            &format!(
+        self.env.set_config_with_extra(&format!(
                 "[plugin.catalog]\nregistry_id='main'\nurl='https://catalog.example/index.json'\nkeys=['ed25519:{}']\n{suffix}",
                 self.key
-            ),
+            ));
+    }
+    fn use_server(&self, server: &MockServer) {
+        let config = fs::read_to_string(self.env.config_path()).unwrap();
+        let updated = config.replace(
+            "https://catalog.example/index.json",
+            &format!("{}/index.json", server.uri()),
         );
+        if updated != config {
+            self.env.set_config(&updated);
+        }
     }
     fn run(&self, server: &MockServer, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        self.use_server(server);
+        self.env
+            .command()
             .args(args)
             .env("HOME", &self.home)
-            .env("NOKO_STATE_DIR", self.home.join("state"))
-            .env(
-                "NOKO_PLUGIN_REGISTRY_URL",
-                format!("{}/index.json", server.uri()),
-            )
             .current_dir(&self.work)
             .output()
             .unwrap()
@@ -183,7 +184,7 @@ async fn download_installs_and_cleans_stage() {
         );
         assert!(result.status.success(), "{result:?}");
         let receipts = noko_plugin::approval::read_receipts(
-            &f.home.join(".noko/config.toml"),
+            f.env.config_path(),
             &noko_plugin::approval::ApprovalKind::Unsandboxed,
         )
         .unwrap();
@@ -230,6 +231,7 @@ async fn symlink_at_stage_is_rejected_before_archive_download() {
     let server = MockServer::start().await;
     let f = Fixture::new("", false, false, true);
     f.config("");
+    fs::create_dir_all(f.home.join(".noko")).unwrap();
     symlink(&f.work, f.home.join(".noko/plugin-staging")).unwrap();
     f.mocks(&server, 1, 0).await;
     let result = f.run(&server, &["plugin", "download", "fixture"]);
@@ -247,7 +249,10 @@ async fn dry_run_fetches_only_index_and_writes_nothing() {
     let result = f.run(&server, &["plugin", "download", "fixture", "--dry-run"]);
     assert!(result.status.success(), "{result:?}");
     assert!(String::from_utf8_lossy(&result.stdout).starts_with("fixture\t1.0.0\tsha256:"));
-    assert_eq!(fs::read_dir(f.home.join(".noko")).unwrap().count(), 1);
+    assert!(
+        !f.home.join(".noko").exists()
+            || fs::read_dir(f.home.join(".noko")).unwrap().next().is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -376,13 +381,12 @@ async fn stdin_and_stdout_are_forwarded() {
     let f = Fixture::new("", false, false, true);
     f.config("");
     f.mocks(&server, 1, 1).await;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
+    f.use_server(&server);
+    let mut child = f
+        .env
+        .command()
         .args(["plugin", "exec", "cat"])
         .env("HOME", &f.home)
-        .env(
-            "NOKO_PLUGIN_REGISTRY_URL",
-            format!("{}/index.json", server.uri()),
-        )
         .current_dir(&f.work)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -456,14 +460,12 @@ async fn download_from_home_accepts_user_catalog() {
     let f = Fixture::new("", false, false, true);
     f.config("");
     f.mocks(&server, 1, 1).await;
-    let result = Command::new(env!("CARGO_BIN_EXE_noko"))
+    f.use_server(&server);
+    let result = f
+        .env
+        .command()
         .args(["plugin", "download", "fixture"])
         .env("HOME", &f.home)
-        .env("NOKO_STATE_DIR", f.home.join("state"))
-        .env(
-            "NOKO_PLUGIN_REGISTRY_URL",
-            format!("{}/index.json", server.uri()),
-        )
         .current_dir(&f.home)
         .output()
         .unwrap();
@@ -481,8 +483,7 @@ async fn official_action_fails_closed_without_provisioned_official_keys() {
     );
     f.index["registry"]["id"] = json!("default");
     f.index["packages"][0]["pluginRelease"]["registryId"] = json!("default");
-    private_file(
-        &f.home.join(".noko/config.toml"),
+    f.env.set_config_with_extra(
         "[plugin.catalog]\nregistry_id='default'\nurl='https://catalog.example/index.json'\nkeys=[]\n",
     );
     f.mocks(&server, 1, 0).await;

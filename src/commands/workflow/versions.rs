@@ -1,22 +1,30 @@
-//! Read verified workflow bundle snapshots.
+//! DB-backed workflow version history and restore (`noko workflow versions|version|restore`, D39).
+#![forbid(unsafe_code)]
+
+use std::{future::Future, pin::Pin};
+
+use noko_cliargs::{Scanner, Token};
+use noko_graphql::definition::sqlite::SqliteDefinitionStore;
+use noko_registry::definition::{
+    Document,
+    service::{DefinitionLifecycleStore, DefinitionService},
+};
+use noko_store_sqlite::workflows::{admit_workflow, update_user_workflow};
+use noko_workflow::validate::ValidationContext;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
 use crate::{
     cli::exit::ExitStatus,
     commands::{Invocation, Parsed, UsageError},
-    composition::Composition,
+    composition::{Composition, session_store::LocalSessionStore},
 };
-use noko_cliargs::{Scanner, Token};
-use noko_registry::{
-    catalog::{Catalog, WorkflowQuery, WorkflowScope},
-    mutable::MutableRegistry,
-    service::RegistryService,
-    wfhistory::{
-        identity::{BundleIdentity, HistoryScope, HistorySourceKind},
-        root::open_history_root,
-        snapshots::{SnapshotError, is_safe_snapshot_cursor},
-    },
+
+use super::db_helpers::{
+    check_removed_flag, format_catalog_error, load_visible_db_snapshot, require_user_owned,
+    trusted_plugin_catalog_for, with_orphan_claim_retry,
 };
-use std::{future::Future, pin::Pin};
-use tokio_util::sync::CancellationToken;
+
 struct Versions {
     action: String,
     args: Vec<String>,
@@ -25,6 +33,7 @@ struct Versions {
     limit: usize,
     before: Option<String>,
 }
+
 pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
     let mut scanner = Scanner::new(argv);
     let mut args = Vec::new();
@@ -32,38 +41,38 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
     let mut yes = false;
     let mut limit = 100;
     let mut before = None;
+
     while let Some(token) = scanner.next_token() {
         match token {
             Token::Positional(v) => args.push(v),
-            Token::LongFlag(flag) if flag == "yes" && action == "restore" => yes = true,
-            Token::LongFlag(flag) if flag == "before-snapshot" && action == "versions" => {
-                let value = scanner
-                    .consume_value(true)
-                    .map_err(|e| UsageError(e.to_string()))?;
-                before = Some(value);
-            }
-            Token::LongFlag(flag) if flag == "limit" && action == "versions" => {
-                let value = scanner
-                    .consume_value(true)
-                    .map_err(|e| UsageError(e.to_string()))?;
-                limit = value
-                    .parse::<usize>()
-                    .map_err(|_| UsageError("invalid limit".into()))?;
-                if !(1..=1000).contains(&limit) {
-                    return Err(UsageError("invalid limit".into()));
+            Token::LongFlag(flag) => {
+                check_removed_flag(&flag)?;
+                if flag == "yes" && action == "restore" {
+                    yes = true;
+                    continue;
                 }
-            }
-            Token::LongFlag(flag) if flag == "output" => {
-                output = scanner
+                let value = scanner
                     .consume_value(true)
                     .map_err(|e| UsageError(e.to_string()))?;
-                if !matches!(output.as_str(), "json" | "text") {
-                    return Err(UsageError("invalid output format".into()));
+                match flag.as_str() {
+                    "before-snapshot" if action == "versions" => before = Some(value),
+                    "limit" if action == "versions" => {
+                        limit = value
+                            .parse::<usize>()
+                            .map_err(|_| UsageError("invalid limit".into()))?;
+                        if !(1..=1000).contains(&limit) {
+                            return Err(UsageError("invalid limit".into()));
+                        }
+                    }
+                    "output" if matches!(value.as_str(), "json" | "text") => output = value,
+                    "output" => return Err(UsageError("invalid output format".into())),
+                    _ => return Err(UsageError(format!("unsupported option --{flag}"))),
                 }
             }
             _ => return Err(UsageError("invalid version arguments".into())),
         }
     }
+
     let required = match action {
         "versions" => 1,
         "show" | "restore" => 2,
@@ -84,6 +93,7 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
         before,
     }))
 }
+
 impl Invocation for Versions {
     fn execute<'a>(
         self: Box<Self>,
@@ -91,132 +101,155 @@ impl Invocation for Versions {
         _: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
-            if self
-                .before
-                .as_deref()
-                .is_some_and(|id| !is_safe_snapshot_cursor(id))
-            {
-                eprintln!("invalid snapshot cursor");
-                return ExitStatus::Failure;
-            }
             let mut error_status = ExitStatus::Failure;
-            let result = (|| -> Result<serde_json::Value, String> {
-                let home = ctx.app_root.join("workflows");
-                let registry = MutableRegistry::with_history_home(
-                    home.join("temporary-workflows"),
-                    ctx.app_root.join("tmp"),
-                    ctx.app_root.clone(),
-                );
-                let catalog = crate::composition::parents::with_installed_parents(
-                    Catalog::new(ctx.cwd.clone(), home, registry.clone()),
-                    &ctx.app_root,
-                    &ctx.cwd,
-                );
-                let query = WorkflowQuery {
-                    name: self.args[0].clone(),
-                    scope: WorkflowScope::Auto,
-                    origin_id: None,
-                    include_deactivated: true,
+            let result = (|| -> Result<Value, String> {
+                let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
+                let snapshot = load_visible_db_snapshot(ctx, &store, &self.args[0], None, true)?;
+
+                let adapter = |expected_revision| SqliteDefinitionStore {
+                    store: store.store.clone(),
+                    name: snapshot.record.id.clone(),
+                    actor: "cli".into(),
+                    expected_revision,
+                    history_retention: None,
+                    result_revision: None,
                 };
-                let (entry, bundle) = catalog.load_resolved(&query).map_err(|e| e.to_string())?;
-                if !entry.mutable {
-                    return Err("workflow history requires an owned mutable workflow".into());
-                }
-                let path = bundle
-                    .configured_workflow_directory
-                    .canonicalize()
-                    .map_err(|e| e.to_string())?;
-                let ownership = path.to_str().ok_or("invalid workflow path")?.to_owned();
-                let target = BundleIdentity {
-                    workflow_id: entry.workflow_id,
-                    source_scope: HistoryScope::User,
-                    source_kind: HistorySourceKind::AuthoredWorkflow,
-                    workflow_directory: ownership.clone(),
-                    ownership_root: ownership,
-                    package_directory: None,
-                    package_name: None,
-                    package_version: None,
-                    workflow_contract_version: None,
-                    source_mutable: true,
-                };
-                let store = open_history_root(&target, &ctx.cwd, &ctx.app_root, None, None)
-                    .map_err(|e| e.to_string())?;
+                let state = adapter(None)
+                    .load_state()
+                    .map_err(|e| format!("{e:?}"))?
+                    .ok_or_else(|| {
+                        format!(
+                            "no version history recorded for workflow '{}'",
+                            snapshot.record.id
+                        )
+                    })?;
+
                 match self.action.as_str() {
-                    "versions" => serde_json::to_value(
-                        store
-                            .list_bundles(&target, self.limit, self.before.as_deref())
-                            .map_err(|e| {
-                                if matches!(e, SnapshotError::NotFound) {
-                                    error_status = ExitStatus::Usage;
-                                }
-                                e.to_string()
-                            })?,
-                    )
-                    .map_err(|e| e.to_string()),
-                    "show" => serde_json::to_value(
-                        store
-                            .read_bundle(&self.args[1], &target)
-                            .map_err(|e| e.to_string())?
-                            .0,
-                    )
-                    .map_err(|e| e.to_string()),
+                    "versions" => {
+                        let mut revisions: Vec<_> = state.snapshot.history.iter().rev().collect();
+                        if let Some(cursor) = self.before.as_deref() {
+                            if cursor.is_empty()
+                                || cursor.contains('/')
+                                || cursor.contains('\\')
+                                || cursor.contains("..")
+                            {
+                                return Err(format!("invalid snapshot cursor '{cursor}'"));
+                            }
+                            let Some(pos) = revisions.iter().position(|r| r.id == cursor) else {
+                                error_status = ExitStatus::Usage;
+                                return Err(format!(
+                                    "SNAPSHOT_NOT_FOUND: unknown snapshot cursor '{cursor}'"
+                                ));
+                            };
+                            revisions = revisions.into_iter().skip(pos + 1).collect();
+                        }
+                        let items: Vec<Value> = revisions
+                            .into_iter()
+                            .take(self.limit)
+                            .map(|r| {
+                                json!({
+                                    "id": r.id,
+                                    "snapshotId": r.id,
+                                    "current": r.id == state.snapshot.current.id,
+                                })
+                            })
+                            .collect();
+                        Ok(Value::Array(items))
+                    }
+                    "show" => {
+                        let version_id = &self.args[1];
+                        let rev = state
+                            .snapshot
+                            .history
+                            .iter()
+                            .find(|r| r.id == *version_id)
+                            .ok_or_else(|| format!("unknown version '{version_id}'"))?;
+                        Ok(json!({
+                            "id": rev.id,
+                            "snapshotId": rev.id,
+                            "document": rev.document,
+                        }))
+                    }
+                    "diff" => {
+                        let a_id = &self.args[1];
+                        let b_id = &self.args[2];
+                        let a = state
+                            .snapshot
+                            .history
+                            .iter()
+                            .find(|r| r.id == *a_id)
+                            .ok_or_else(|| format!("unknown version '{a_id}'"))?;
+                        let b = state
+                            .snapshot
+                            .history
+                            .iter()
+                            .find(|r| r.id == *b_id)
+                            .ok_or_else(|| format!("unknown version '{b_id}'"))?;
+                        Ok(json!({
+                            "from": a.id,
+                            "to": b.id,
+                            "equal": a.document == b.document,
+                        }))
+                    }
                     "restore" => {
                         if !self.yes {
                             return Err("restore requires --yes".into());
                         }
-                        let temp = ctx.app_root.join("tmp");
-                        noko_fsafe::ensure_private_dir(&temp, &Default::default())
+                        require_user_owned(&snapshot.record)
+                            .map_err(|e| format_catalog_error(&e))?;
+
+                        let target_version = &self.args[1];
+                        let target_rev = state
+                            .snapshot
+                            .history
+                            .iter()
+                            .find(|r| r.id == *target_version)
+                            .ok_or_else(|| format!("unknown version '{target_version}'"))?;
+                        let doc: Document = serde_json::from_value(target_rev.document.clone())
                             .map_err(|e| e.to_string())?;
-                        let mut builder = tempfile::Builder::new();
-                        builder.prefix("workflow-restore-");
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            builder.permissions(std::fs::Permissions::from_mode(0o700));
-                        }
-                        let scratch = builder.tempdir_in(&temp).map_err(|e| e.to_string())?;
-                        let staged = scratch.path().join("bundle");
-                        store
-                            .restore_bundle(&self.args[1], &target, &staged)
+                        let raw_def = serde_json::to_string(&doc.runtime.workflow)
                             .map_err(|e| e.to_string())?;
-                        let current = registry
-                            .open(&target.workflow_id, &|_| true)
+                        let raw_payloads = serde_json::to_string(&doc.runtime.node_payloads)
                             .map_err(|e| e.to_string())?;
-                        let service = RegistryService::with_catalog(registry, catalog);
-                        let query = WorkflowQuery {
-                            name: target.workflow_id.clone(),
-                            scope: WorkflowScope::User,
-                            origin_id: Some(entry.candidate.origin_id.clone()),
-                            include_deactivated: false,
+                        let catalog = trusted_plugin_catalog_for(ctx);
+                        let vctx = ValidationContext {
+                            catalog: &catalog,
+                            actions: &[],
                         };
-                        let result = service
-                            .update(&query, &current.definition_revision, &staged, &|_| true)
-                            .map_err(|e| e.to_string());
-                        let result = result?;
-                        Ok(serde_json::json!(result))
-                    }
-                    "diff" => {
-                        let a = store
-                            .read_bundle(&self.args[1], &target)
-                            .map_err(|e| e.to_string())?
-                            .0;
-                        let b = store
-                            .read_bundle(&self.args[2], &target)
-                            .map_err(|e| e.to_string())?
-                            .0;
-                        Ok(
-                            serde_json::json!({"from":a,"to":b,"equal":a.bundle_digest == b.bundle_digest}),
-                        )
+                        let admitted =
+                            admit_workflow(&raw_def, &raw_payloads, &snapshot.assets, &vctx)
+                                .map_err(|e| format_catalog_error(&e))?;
+
+                        let updated = with_orphan_claim_retry(&store.store, || {
+                            update_user_workflow(&store.store, &admitted, None)
+                        })
+                        .map_err(|e| format_catalog_error(&e))?;
+
+                        let generation =
+                            i64::try_from(state.generation).map_err(|e| e.to_string())?;
+                        let service = DefinitionService::new(adapter(Some(generation)));
+                        let restored = service
+                            .restore(&state.snapshot.current.id, "CLI restore", target_version)
+                            .map_err(|e| format!("{e:?}"))?;
+
+                        Ok(json!({
+                            "id": updated.id,
+                            "workflow_id": updated.id,
+                            "revision": updated.revision,
+                            "digest": updated.digest,
+                            "version": restored.current.id,
+                        }))
                     }
                     _ => unreachable!(),
                 }
             })();
+
             match result {
                 Ok(mut v) => {
                     v.sort_all_objects();
                     if self.output == "json" {
                         if self.action == "versions" {
-                            println!("{}", serde_json::json!({"snapshots": v}));
+                            println!("{}", json!({"snapshots": v}));
                         } else {
                             println!("{v}");
                         }

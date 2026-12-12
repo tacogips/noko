@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Host-granted HTTP speech synthesis and artifact publication.
 #[cfg(unix)]
 mod audio_segments;
@@ -666,7 +668,7 @@ mod tests {
                             runner_path: Some("/usr/bin/runtime".into()),
                         },
                     ),
-                    &noko_sandbox::EnvMap::new(),
+                    &noko_sandbox::DefaultContainerOverrides::default(),
                     &inventory,
                 )
                 .unwrap(),
@@ -789,7 +791,7 @@ mod apple_grant_tests {
     async fn media_grant_valid_accepts_bound_apple_profile() {
         use noko_sandbox::{
             ContainerInventory, ContainerRegistry, ContainerRuntime, ContainerSelection,
-            ContainerTarget, EnvMap, HostPaths,
+            ContainerTarget, DefaultContainerOverrides, HostPaths,
         };
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -831,7 +833,7 @@ mod apple_grant_tests {
                     image: Some(image),
                     runner_path: Some(cli_path),
                 }),
-                &EnvMap::new(),
+                &DefaultContainerOverrides::default(),
                 &inventory,
             )
             .unwrap();

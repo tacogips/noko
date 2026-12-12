@@ -1,0 +1,41 @@
+{
+  "module": "Core.WorkflowRegistryDb",
+  "seeds": {
+    "admitWorkflow": "1442369c59b3822a12d46dc18fcfe855",
+    "deleteUserWorkflow": "72a7dd2b05d249f7428ab7e459fe7020",
+    "isCompactJson": "88601ab6a0c09013ec601e58fa418219",
+    "isHex64": "f34e6aca2d0c52501b9146921dcc3c04",
+    "isVisibleTo": "b0665a0c5e29cc374b1bc45bbb456c11",
+    "lookupActiveWorkflow": "dc96b70cf4bafb70479e803d5ff56130",
+    "ownerValid": "f2432206ee8a69b8c10fcdeb365aac98",
+    "registerUserWorkflow": "923d5e7316d44c39cb57897bb0a5d22e",
+    "syncPackageInstall": "d48e54aca5e46b172d8e5e71255f8e3b",
+    "syncPackageRemove": "847fc640a416ec1cddcd51226ee6c105",
+    "syncPackageUpdate": "b258a0a49fd9280c0ae506a3d9982c44",
+    "updateUserWorkflow": "13af4f524d23404949fa13e77886159a",
+    "validWorkflowId": "7e0552654648e2ae90a33a92e7f9eb00"
+  },
+  "counts": {
+    "admitWorkflow": 200,
+    "deleteUserWorkflow": 200,
+    "isCompactJson": 200,
+    "isHex64": 200,
+    "isVisibleTo": 200,
+    "lookupActiveWorkflow": 200,
+    "ownerValid": 200,
+    "registerUserWorkflow": 200,
+    "syncPackageInstall": 200,
+    "syncPackageRemove": 200,
+    "syncPackageUpdate": 200,
+    "updateUserWorkflow": 200,
+    "validWorkflowId": 200
+  },
+  "vectorsSha256": "872c39b3e8fcf63f7c6f7bb80fe0de565bb03278ab040f1518d08b8268a735db",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/core/workflow_registry_db.rs": "32b385515357d68356dc7e691fa88b5318e78c9f3fdc8c4279a090333cfe2046",
+    "formal/NokoSpec/Core/WorkflowRegistryDb.lean": "d97336fd5540eddd37e6b9f88f06e8d48d62d2695ff4149df0c458096da9656d",
+    "formal/Oracle/Groups/Core/Codecs.lean": "f79ff0a9039ea8463915bc32e4f5fdb029094db00d9dcf6a9ab07336859900ab",
+    "formal/Oracle/Groups/Core/Codecs/WorkflowRegistryDb.lean": "9fe5a4f422c79bde083b8d589d9e44bcec9ea63c6f888fd27a4d5a0b4f8623be",
+    "formal/Oracle/Groups/Core/WorkflowRegistryDb.lean": "4ea753e9ffe538b0ec822c46be74a4379b2725cc12ca6bd73ae3c8a6fea2fb7a"
+  }
+}

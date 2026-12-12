@@ -23,8 +23,6 @@ struct RunArgs {
     vars: Vec<String>,
     working_dir: Option<PathBuf>,
     output: Option<String>,
-    session_store: Option<PathBuf>,
-    artifact_root: Option<PathBuf>,
     attachments: Vec<String>,
     max_steps: Option<u64>,
     max_concurrency: Option<u64>,
@@ -36,10 +34,8 @@ struct RunArgs {
     mock_scenario: Option<String>,
     resume_session_id: Option<String>,
     instance: Option<String>,
-    workflow_definition_dir: Option<PathBuf>,
     stall: StallRecoveryPolicy,
     scope: Option<noko_registry::catalog::WorkflowScope>,
-    from_registry: bool,
     entry_step: Option<String>,
     instance_scope: Option<String>,
     save_instance: Option<String>,
@@ -62,10 +58,7 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
     while let Some(token) = scanner.next_token() {
         let (name, value) = match token {
             Token::LongFlag(name)
-                if matches!(
-                    name.as_str(),
-                    "supervisor-mode" | "no-supervisor-mode" | "runtime-environment-file"
-                ) =>
+                if matches!(name.as_str(), "supervisor-mode" | "no-supervisor-mode") =>
             {
                 return Err(UsageError(format!("unknown option --{name}")));
             }
@@ -74,13 +67,6 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
                     return Err(UsageError("duplicate --retry-failed-step".into()));
                 }
                 args.retry_failed_step = true;
-                continue;
-            }
-            Token::LongFlag(name) if name == "from-registry" => {
-                if !seen.insert(name) {
-                    return Err(UsageError("duplicate --from-registry".into()));
-                }
-                args.from_registry = true;
                 continue;
             }
             Token::LongFlag(name) if name == "allow-git-commit" || name == "allow-git-push" => {
@@ -172,8 +158,6 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
             "output" if matches!(value.as_str(), "text" | "json" | "jsonl") => {
                 args.output = Some(value)
             }
-            "session-store" => args.session_store = Some(value.into()),
-            "artifact-root" => args.artifact_root = Some(value.into()),
             "attach" => {
                 let (path, role) = value
                     .rsplit_once(':')
@@ -199,7 +183,6 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
             "mock-scenario" => args.mock_scenario = Some(value),
             "resume-session-id" => args.resume_session_id = Some(value),
             "instance" => args.instance = Some(value),
-            "workflow-definition-dir" => args.workflow_definition_dir = Some(value.into()),
             "stall-check-interval-seconds" => {
                 args.stall.check_interval_seconds = Some(number(&value)?)
             }
@@ -328,7 +311,7 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
 }
 
 pub(crate) fn help(_top: TopLevel) -> &'static str {
-    "Usage: noko run <workflow> [options]\nOptions: --variables JSON|@FILE --variables-file FILE --var KEY=VALUE\n  --scope project|user --working-dir DIR --workflow-definition-dir DIR\n  --output text|json|jsonl --session-store DIR --artifact-root DIR\n  --attach NODE=PATH[:ROLE]\n  --max-steps N --max-loop-iterations N --default-timeout-ms N --timeout-ms N\n  --mock-scenario FILE --resume-session-id ID --instance NAME\n  --stall-recovery --no-stall-recovery --stall-check-interval-seconds N\n  --stall-threshold-seconds N --stall-nudge-grace-seconds N --stall-strategy nudge|rerun\n  --stall-nudge-prompt TEXT --stall-max-nudges N --stall-max-handover-restarts N\n  --node-patch JSON --max-concurrency N --disable-default-loop-guard --from-registry\n  --instance-scope project|user --save-instance NAME --agent-silence-warning-ms N\n  --agent-silence-monitor-interval-ms N --entry-step ID\n  --endpoint URL --topic TOPIC --auth-token TOKEN --auth-token-env VAR\n  --allow-git-commit --allow-git-push (local runs; off by default)\n\nEnabled autonomous pools are validated then rejected with AUTONOMY_NOT_AVAILABLE.\n--topic launches are rejected with TOPIC_POOL_NOT_ENABLED in this release."
+    "Usage: noko run <workflow> [options]\nOptions: --variables JSON|@FILE --variables-file FILE --var KEY=VALUE\n  --scope project|user --working-dir DIR\n  --output text|json|jsonl\n  --attach NODE=PATH[:ROLE]\n  --max-steps N --max-loop-iterations N --default-timeout-ms N --timeout-ms N\n  --mock-scenario FILE --resume-session-id ID --instance NAME\n  --stall-recovery --no-stall-recovery --stall-check-interval-seconds N\n  --stall-threshold-seconds N --stall-nudge-grace-seconds N --stall-strategy nudge|rerun\n  --stall-nudge-prompt TEXT --stall-max-nudges N --stall-max-handover-restarts N\n  --node-patch JSON --max-concurrency N --disable-default-loop-guard\n  --instance-scope project|user --save-instance NAME --agent-silence-warning-ms N\n  --agent-silence-monitor-interval-ms N --entry-step ID\n  --endpoint URL --topic TOPIC --auth-token TOKEN --auth-token-env VAR\n  --allow-git-commit --allow-git-push (local runs; off by default)\n\nEnabled autonomous pools are validated then rejected with AUTONOMY_NOT_AVAILABLE.\n--topic launches are rejected with TOPIC_POOL_NOT_ENABLED in this release."
 }
 
 impl Invocation for RunArgs {
@@ -372,5 +355,30 @@ mod acknowledge_flag_tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn removed_runtime_path_and_registry_flags_return_usage_error() {
+        for argv in [
+            vec!["demo", "--session-store", "/tmp/s"],
+            vec!["demo", "--artifact-root", "/tmp/a"],
+            vec!["demo", "--workflow-definition-dir", "/tmp/w"],
+            vec!["demo", "--runtime-environment-file", "/tmp/e"],
+            vec!["demo", "--from-registry"],
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+            assert!(
+                matches!(parse(TopLevel::Run, &argv), Err(UsageError(_))),
+                "expected UsageError for {argv:?}"
+            );
+        }
+        let loop_argv: Vec<String> = ["x", "--from-registry"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(matches!(
+            parse(TopLevel::Loop, &loop_argv),
+            Err(UsageError(_))
+        ));
     }
 }

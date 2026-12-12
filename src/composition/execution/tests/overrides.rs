@@ -12,14 +12,14 @@ use noko_registry::catalog::WorkflowScope;
 fn env_override_reaches_hosts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.clone(),
-        cwd: root.clone(),
-        app_root: root.clone(),
-        executable: root.clone(),
-    };
+    let ctx = Composition::from_parts(
+        Default::default(),
+        Default::default(),
+        root.clone(),
+        root.clone(),
+        root.clone(),
+        root.clone(),
+    );
     let overrides = HostOverrides {
         env: BTreeMap::from([("OVERRIDE_TEST".into(), "value".into())]),
         ..Default::default()
@@ -135,14 +135,15 @@ async fn agent_resume_requires_owned_session_and_matching_node() {
 async fn agent_resume_rejected_with_mock_scenario() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let ctx = Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
-        home: root.clone(),
-        cwd: root.clone(),
-        app_root: root.join("app"),
-        executable: root.clone(),
-    };
+    let env = crate::composition::execution::resolve::test_support::isolated_config_env(&root, "");
+    let ctx = Composition::from_parts(
+        Default::default(),
+        env,
+        root.clone(),
+        root.clone(),
+        root.join("app"),
+        root.clone(),
+    );
     let scenario = root.join("scenario.json");
     std::fs::write(
         &scenario,
@@ -151,13 +152,18 @@ async fn agent_resume_rejected_with_mock_scenario() {
     .unwrap();
     let workflow =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
+    let seed_store = LocalSessionStore::open(&ctx).unwrap();
+    let wf_id = crate::composition::execution::resolve::test_support::register_bundle(
+        &seed_store,
+        &workflow,
+    );
     let config = || LocalExecutionConfig {
         sandbox_policy: None,
         working_dir: root.clone(),
-        store: LocalSessionStore::open(None, &ctx).unwrap(),
+        store: LocalSessionStore::open(&ctx).unwrap(),
         artifact_root: root.clone(),
         scenario: Some(scenario.clone()),
-        workflow_ref: WorkflowRef::Path(workflow.clone()),
+        workflow_ref: WorkflowRef::Registered(wf_id.clone()),
         scope: WorkflowScope::Auto,
     };
     build::build_with_overrides(&ctx, config(), &HostOverrides::default())

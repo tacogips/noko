@@ -1,8 +1,10 @@
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 
 use noko_sandbox::{
-    ContainerError, ContainerInventory, ContainerRegistry, ContainerRuntime, EnvMap,
-    ResolvedContainer, WorkflowContainer, WorkflowContainerError,
+    ContainerError, ContainerInventory, ContainerRegistry, ContainerRuntime,
+    DefaultContainerOverrides, ResolvedContainer, WorkflowContainer, WorkflowContainerError,
 };
 use noko_workflow::{
     instance::sandbox::{Runtime, Sandbox},
@@ -67,7 +69,7 @@ fn assert_target(
 #[test]
 fn selectorless_container_backend_and_default_forms_resolve_the_host_default() {
     let (registry, inventory) = app();
-    let env = EnvMap::new();
+    let env = DefaultContainerOverrides::default();
     for declaration in [
         json!({"backend":"container"}),
         json!({"backend":"container","container":{}}),
@@ -84,12 +86,11 @@ fn selectorless_container_backend_and_default_forms_resolve_the_host_default() {
             .unwrap();
         assert_target(selected, ContainerRuntime::Podman, PODMAN, IMAGE);
     }
-    let env = [
-        ("NOKO_DEFAULT_CONTAINER_RUNTIME".into(), "docker".into()),
-        ("NOKO_DEFAULT_CONTAINER_IMAGE".into(), ALTERNATE.into()),
-    ]
-    .into_iter()
-    .collect();
+    let env = DefaultContainerOverrides {
+        runtime: Some("docker".into()),
+        image: Some(ALTERNATE.into()),
+        ..Default::default()
+    };
     for declaration in [
         json!("default"),
         json!({"runtime":"default"}),
@@ -106,9 +107,10 @@ fn selectorless_container_backend_and_default_forms_resolve_the_host_default() {
 #[test]
 fn explicit_runtime_and_named_profile_preserve_overrides_without_default_env() {
     let (registry, inventory) = app();
-    let env = [("NOKO_DEFAULT_CONTAINER_RUNTIME".into(), "invalid".into())]
-        .into_iter()
-        .collect();
+    let env = DefaultContainerOverrides {
+        runtime: Some("invalid".into()),
+        ..Default::default()
+    };
     let sandbox = sandbox(json!({
         "backend":"container",
         "container":{"runtime":"docker","image":ALTERNATE,"runnerPath":DOCKER}
@@ -140,7 +142,7 @@ fn explicit_runtime_and_named_profile_preserve_overrides_without_default_env() {
 fn explicit_runtime_without_image_uses_same_inventory_policy_in_both_workflow_forms() {
     let (registry, ambiguous) = app();
     let mut unique = ContainerInventory::default();
-    let env = EnvMap::new();
+    let env = DefaultContainerOverrides::default();
     for (runtime_name, runtime, runner) in [
         ("apple-container", ContainerRuntime::AppleContainer, MAC),
         ("docker", ContainerRuntime::Docker, DOCKER),
@@ -188,7 +190,7 @@ fn explicit_runtime_without_image_uses_same_inventory_policy_in_both_workflow_fo
 #[test]
 fn only_noncontainer_can_return_none() {
     let (registry, inventory) = app();
-    let env = EnvMap::new();
+    let env = DefaultContainerOverrides::default();
     let seatbelt = sandbox(json!({"backend":"seatbelt"}));
     assert!(
         registry
@@ -236,7 +238,7 @@ fn only_noncontainer_can_return_none() {
 #[test]
 fn legacy_runtime_auto_and_runner_kind_remain_distinct_container_decisions() {
     let (registry, inventory) = app();
-    let env = EnvMap::new();
+    let env = DefaultContainerOverrides::default();
     for (declaration, expected_runner) in [
         (json!({"runtime":"auto"}), None),
         (json!({"runnerPath":PODMAN}), Some(PODMAN)),
@@ -278,7 +280,7 @@ fn legacy_runtime_auto_and_runner_kind_remain_distinct_container_decisions() {
 #[test]
 fn manually_constructed_conflicting_selectors_do_not_reach_registry() {
     let (registry, inventory) = app();
-    let env = EnvMap::new();
+    let env = DefaultContainerOverrides::default();
     let mut direct = decode_container(json!("default")).unwrap();
     direct.runner_kind = Some("docker".to_owned());
     assert!(matches!(

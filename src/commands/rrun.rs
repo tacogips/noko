@@ -15,7 +15,7 @@ struct RunNode {
     plugin_deny: Vec<String>,
 }
 pub(crate) fn help(_: TopLevel) -> &'static str {
-    "Usage: noko rrun <node-id> [options]\nOptions: --variables JSON|@FILE --mock-scenario FILE --config JSON --env JSON --sandbox MODE --sandbox-options JSON --sandbox-allow-plugin-bin EXE --sandbox-deny-plugin-bin EXE --sandbox-plugin-max-tier read|write|admin --session-store DIR --artifact-root DIR --output json|text"
+    "Usage: noko rrun <node-id> [options]\nOptions: --variables JSON|@FILE --mock-scenario FILE --config JSON --env JSON --sandbox MODE --sandbox-options JSON --sandbox-allow-plugin-bin EXE --sandbox-deny-plugin-bin EXE --sandbox-plugin-max-tier read|write|admin --output json|text"
 }
 pub(crate) fn parse(_: TopLevel, argv: &[String]) -> Parsed {
     let mut scanner = Scanner::new(argv);
@@ -47,8 +47,7 @@ pub(crate) fn parse(_: TopLevel, argv: &[String]) -> Parsed {
             continue;
         }
         match name.as_str() {
-            "variables" | "mock-scenario" | "config" | "env" | "sandbox-options"
-            | "session-store" | "artifact-root" => {}
+            "variables" | "mock-scenario" | "config" | "env" | "sandbox-options" => {}
             "sandbox-plugin-max-tier" if matches!(value.as_str(), "read" | "write" | "admin") => {}
             "sandbox" if matches!(value.as_str(), "auto" | "seatbelt" | "bubblewrap") => {}
             "output" if matches!(value.as_str(), "json" | "text") => {}
@@ -161,19 +160,23 @@ impl RunNode {
             },
             ..Default::default()
         };
-        let store_path = self.options.get("session-store").map(std::path::Path::new);
-        let store = LocalSessionStore::open(store_path, ctx).map_err(|e| e.to_string())?;
-        let reference = resolve::classify(&self.identifier, None, &ctx.cwd);
+        let runtime_cfg = ctx
+            .runtime_config()
+            .map_err(|e| format!("INVALID_EXECUTION: {e}"))?;
+        let store = LocalSessionStore::open(ctx).map_err(|e| match e {
+            crate::composition::session_store::SessionStoreError::Config(err) => {
+                format!("INVALID_EXECUTION: {err}")
+            }
+            other => other.to_string(),
+        })?;
+        let reference = resolve::WorkflowRef::Registered(self.identifier.clone());
         let (execution, workflow_name, _) = build::build_standalone_with_overrides(
             ctx,
             LocalExecutionConfig {
                 sandbox_policy: None,
                 working_dir: ctx.cwd.clone(),
                 store,
-                artifact_root: self
-                    .options
-                    .get("artifact-root")
-                    .map_or_else(|| ctx.app_root.join("artifacts"), |path| ctx.cwd.join(path)),
+                artifact_root: runtime_cfg.paths.artifact_root.clone(),
                 scenario: self.options.get("mock-scenario").map(Into::into),
                 workflow_ref: reference,
                 scope: WorkflowScope::Auto,

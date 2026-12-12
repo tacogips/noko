@@ -99,6 +99,31 @@ impl InstalledReader {
         }
     }
 
+    /// Execute a read while the store is fenced and its trusted lock digest is held.
+    pub fn with_shared_guard_and_lock_digest<T>(
+        &self,
+        f: impl FnOnce(&StoreGuard, Option<&str>) -> Result<T, InstalledError>,
+    ) -> Result<T, InstalledError> {
+        let guard = self.guard()?;
+        let selection = self.selected_lock()?;
+        let digest = if let Some(selection) = &selection {
+            LockFile::decode(&selection.data.bytes)?;
+            Some(crate::pkgtxn::digest(&selection.data.bytes))
+        } else {
+            None
+        };
+        self.require_store(&guard)?;
+        if self.selected_lock()? != selection {
+            return Err(InstalledError::DigestMismatch);
+        }
+        let result = f(&guard, digest.as_deref())?;
+        self.require_store(&guard)?;
+        if self.selected_lock()? != selection {
+            return Err(InstalledError::DigestMismatch);
+        }
+        Ok(result)
+    }
+
     fn guard(&self) -> Result<StoreGuard, InstalledError> {
         let guard = StoreGuard::shared(Root::open(&self.packages_root, true, None)?)?;
         self.require_store(&guard)?;

@@ -130,14 +130,20 @@ pub(super) fn isolated(root: &Path, bundles: &[PathBuf]) -> Composition {
                 .join(bundle.file_name().unwrap()),
         );
     }
-    Composition {
-        parity_overrides: Default::default(),
-        env: Default::default(),
+    let env = crate::composition::execution::resolve::test_support::isolated_config_env(root, "");
+    let ctx = Composition::from_parts(
+        Default::default(),
+        env,
         home,
         cwd,
         app_root,
-        executable: root.join("noko"),
+        root.join("noko"),
+    );
+    let store = LocalSessionStore::open(&ctx).unwrap();
+    for bundle in bundles {
+        crate::composition::execution::resolve::test_support::register_bundle(&store, bundle);
     }
+    ctx
 }
 
 async fn smoke(
@@ -148,13 +154,8 @@ async fn smoke(
     full_launch: bool,
 ) -> Result<Report, String> {
     let recorder = Arc::new(Recorder::default());
-    let mode = if skip_publication_precheck {
-        "render"
-    } else {
-        "run"
-    };
-    let sessions = root.join("sessions").join(format!("{name}-{mode}"));
-    let store = LocalSessionStore::open(Some(&sessions), ctx).map_err(|e| e.to_string())?;
+    let _ = (root, skip_publication_precheck);
+    let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     // The git sweep pass prepares the working directory as a repository.
     let git = ctx.cwd.join(".git").exists();
     let overrides = HostOverrides {
@@ -171,7 +172,7 @@ async fn smoke(
             store,
             artifact_root: ctx.app_root.join("artifacts"),
             scenario: None,
-            workflow_ref: WorkflowRef::Path(ctx.app_root.join("workflows/workflows").join(name)),
+            workflow_ref: WorkflowRef::Registered(name.to_owned()),
             scope: WorkflowScope::Auto,
         },
         &overrides,

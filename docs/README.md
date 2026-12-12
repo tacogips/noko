@@ -77,10 +77,11 @@ Plugin formulas are independently packaged; choose the least-privileged tool nee
 
 ## Quick start
 
-Run `noko --help` to discover commands and `noko <command> --help` for options. For workflow syntax and execution, see [Workflow authoring](workflow-authoring.md). Individual tools expose their own help.
+Run `noko --help` to discover commands and `noko <command> --help` for options. Run `noko --skill` or `noko <command> --skill` (including standalone nested subcommands such as `noko workflow show --skill`) to print the compile-time embedded Agent Skill markdown (`skills/noko*/SKILL.md`) offline with zero config, database, filesystem, or network side effects. For workflow syntax and execution, see [Workflow authoring](workflow-authoring.md). Individual tools expose their own help.
 
 ## Guides and command reference
 
+- [Agent Skills](../skills/noko/SKILL.md)
 - [AI agents](ai-agents.md)
 - [noko commands](commands/noko.md)
 - [Workflow authoring](workflow-authoring.md)

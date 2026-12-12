@@ -1,15 +1,15 @@
-use std::{
-    fs,
-    path::Path,
-    process::{Command, Output},
-};
+#![forbid(unsafe_code)]
 
-fn run(root: &Path, args: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
+use std::{fs, process::Output};
+
+fn run(env: &IsolatedNokoEnv, args: &[&str]) -> Output {
+    let output = env
+        .command()
         .args(args)
-        .env("HOME", root)
-        .env("NOKO_STATE_DIR", root.join("state"))
-        .current_dir(root)
+        .current_dir(env.home_dir())
         .output()
         .unwrap();
     assert!(
@@ -23,12 +23,11 @@ fn run(root: &Path, args: &[&str]) -> Output {
 #[test]
 fn hook_vendors_record_success() {
     for vendor in ["claude", "codex", "cursor"] {
-        let home = tempfile::tempdir().unwrap();
-        let root = home.path().canonicalize().unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        let env = IsolatedNokoEnv::new();
+        let root = env.home_dir().to_path_buf();
+        let output = env
+            .command()
             .args(["hook", vendor, "--dry-run"])
-            .env("HOME", &root)
-            .env("NOKO_STATE_DIR", root.join("state"))
             .env("NOKO_HOOK_RECORDING", "required")
             .env("NOKO_WORKFLOW_ID", "workflow")
             .env("NOKO_WORKFLOW_EXECUTION_ID", "execution")
@@ -51,16 +50,15 @@ fn hook_vendors_record_success() {
 
 #[test]
 fn plugin_config_allow_set_auto_install_show() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    run(&root, &["plugin", "config", "deny", "writer"]);
+    let env = IsolatedNokoEnv::new();
+    run(&env, &["plugin", "config", "deny", "writer"]);
     assert!(
-        String::from_utf8_lossy(&run(&root, &["plugin", "config", "show"]).stdout)
+        String::from_utf8_lossy(&run(&env, &["plugin", "config", "show"]).stdout)
             .contains("writer")
     );
-    run(&root, &["plugin", "config", "allow", "writer"]);
-    run(&root, &["plugin", "config", "set-auto-install", "off"]);
-    let show = run(&root, &["plugin", "config", "show"]);
+    run(&env, &["plugin", "config", "allow", "writer"]);
+    run(&env, &["plugin", "config", "set-auto-install", "off"]);
+    let show = run(&env, &["plugin", "config", "show"]);
     let shown = String::from_utf8_lossy(&show.stdout);
     assert!(!shown.contains("writer"));
     assert!(shown.contains("auto_install = false"));
@@ -68,8 +66,8 @@ fn plugin_config_allow_set_auto_install_show() {
 
 #[test]
 fn plugin_link_config_dir_log_unlink() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.home_dir().to_path_buf();
     let source = root.join("fixture");
     fs::create_dir(&source).unwrap();
     fs::write(
@@ -77,8 +75,8 @@ fn plugin_link_config_dir_log_unlink() {
         "id='fixture'\nname='Fixture'\nversion='1.0.0'\n",
     )
     .unwrap();
-    run(&root, &["plugin", "link", source.to_str().unwrap()]);
-    let config = run(&root, &["plugin", "config-dir", "fixture"]);
+    run(&env, &["plugin", "link", source.to_str().unwrap()]);
+    let config = run(&env, &["plugin", "config-dir", "fixture"]);
     assert!(String::from_utf8_lossy(&config.stdout).contains("fixture"));
     // Locate the log file using the public store paths, then verify the CLI reads it.
     let store = noko_plugin::registry::PluginStore::open(&root.join(".noko/plugins")).unwrap();
@@ -87,28 +85,27 @@ fn plugin_link_config_dir_log_unlink() {
     fs::create_dir_all(log.parent().unwrap()).unwrap();
     fs::write(&log, "fixture log\n").unwrap();
     assert_eq!(
-        run(&root, &["plugin", "log", "fixture"]).stdout,
+        run(&env, &["plugin", "log", "fixture"]).stdout,
         b"fixture log\n"
     );
-    run(&root, &["plugin", "unlink", "fixture"]);
-    let listed = run(&root, &["plugin", "list", "--output", "json"]);
+    run(&env, &["plugin", "unlink", "fixture"]);
+    let listed = run(&env, &["plugin", "list", "--output", "json"]);
     let rows: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
     assert!(rows.as_array().unwrap().is_empty());
 }
 
 #[test]
 fn graphql_document_success() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
-    let out = run(&root, &["graphql", "document", "--query", "{ __typename }"]);
+    let env = IsolatedNokoEnv::new();
+    let out = run(&env, &["graphql", "document", "--query", "{ __typename }"]);
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["data"]["__typename"], "Query");
 }
 
 #[test]
 fn package_status_remove_success() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.home_dir().to_path_buf();
     fs::create_dir(root.join("fixture")).unwrap();
     fs::write(
         root.join("fixture/noko-plugin.toml"),
@@ -116,48 +113,40 @@ fn package_status_remove_success() {
     )
     .unwrap();
     fs::write(root.join("fixture/payload"), "contents").unwrap();
-    run(&root, &["package", "install", "fixture"]);
-    let status = run(&root, &["package", "status", "fixture", "--output", "json"]);
+    run(&env, &["package", "install", "fixture"]);
+    let status = run(&env, &["package", "status", "fixture", "--output", "json"]);
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["packages"][0]["name"], "fixture");
     assert_eq!(status["packages"][0]["version"], "1.0.0");
-    run(&root, &["package", "remove", "fixture"]);
+    run(&env, &["package", "remove", "fixture"]);
     assert!(!root.join(".noko/packages/fixture").exists());
 }
 
 #[test]
 fn workflow_usage_status_version_show_success() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.home_dir().to_path_buf();
     let source = root.join("source");
     fs::create_dir(&source).unwrap();
     fs::write(
         source.join("workflow.json"),
-        r#"{"id":"fixture","nodes":[]}"#,
+        r#"{"id":"fixture","nodes":[{"id":"one","kind":"agent"}],"steps":[{"id":"one","nodeId":"one"}]}"#,
     )
     .unwrap();
-    run(
-        &root,
-        &[
-            "workflow",
-            "register",
-            source.to_str().unwrap(),
-            "--mutable",
-        ],
-    );
+    run(&env, &["workflow", "register", source.to_str().unwrap()]);
     for action in ["usage", "status"] {
-        let result = run(&root, &["workflow", action, "fixture", "--output", "json"]);
+        let result = run(&env, &["workflow", action, "fixture", "--output", "json"]);
         let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(value["id"], "fixture");
     }
     let versions = run(
-        &root,
+        &env,
         &["workflow", "versions", "fixture", "--output", "json"],
     );
     let versions: serde_json::Value = serde_json::from_slice(&versions.stdout).unwrap();
     let id = versions["snapshots"][0]["snapshotId"].as_str().unwrap();
     let shown = run(
-        &root,
+        &env,
         &[
             "workflow", "version", "show", "fixture", id, "--output", "json",
         ],
@@ -168,22 +157,19 @@ fn workflow_usage_status_version_show_success() {
 
 #[test]
 fn events_schedules_inspect_success() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
     fs::write(
-        root.join("events.json"),
+        env.event_root().join("events.json"),
         r#"{"sources":[{"kind":"cron","id":"timer","schedule":"0 * * * * *"}],"rules":[]}"#,
     )
     .unwrap();
     let output = run(
-        &root,
+        &env,
         &[
             "events",
             "schedules",
             "inspect",
             "timer",
-            "--event-root",
-            root.to_str().unwrap(),
             "--output",
             "json",
         ],
@@ -194,11 +180,11 @@ fn events_schedules_inspect_success() {
 
 #[test]
 fn package_registry_index_success() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.home_dir().to_path_buf();
     fs::create_dir_all(root.join("registry/packages")).unwrap();
     run(
-        &root,
+        &env,
         &[
             "package",
             "registry",
@@ -212,7 +198,7 @@ fn package_registry_index_success() {
         serde_json::from_slice(&fs::read(root.join("index.json")).unwrap()).unwrap();
     assert!(index["packages"].as_array().unwrap().is_empty());
     run(
-        &root,
+        &env,
         &[
             "package",
             "registry",
@@ -227,8 +213,8 @@ fn package_registry_index_success() {
 
 #[test]
 fn workflow_package_success() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.home_dir().to_path_buf();
     let source = root.join("source");
     fs::create_dir(&source).unwrap();
     fs::write(
@@ -237,7 +223,7 @@ fn workflow_package_success() {
     )
     .unwrap();
     run(
-        &root,
+        &env,
         &[
             "workflow",
             "package",
@@ -252,8 +238,8 @@ fn workflow_package_success() {
 
 #[test]
 fn plugin_update_success() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.home_dir().to_path_buf();
     let initial = root.join("initial");
     let updated = root.join("updated");
     fs::create_dir(&initial).unwrap();
@@ -268,12 +254,12 @@ fn plugin_update_success() {
         "id='fixture'\nname='Fixture'\nversion='1.1.0'\n",
     )
     .unwrap();
-    run(&root, &["plugin", "install", initial.to_str().unwrap()]);
+    run(&env, &["plugin", "install", initial.to_str().unwrap()]);
     run(
-        &root,
+        &env,
         &["plugin", "update", "fixture", updated.to_str().unwrap()],
     );
-    let output = run(&root, &["plugin", "list", "--output", "json"]);
+    let output = run(&env, &["plugin", "list", "--output", "json"]);
     let records: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(records[0]["version"], "1.1.0");
 }
@@ -285,8 +271,8 @@ fn serve_status_success_against_loopback() {
         net::TcpListener,
         time::Duration,
     };
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let root = env.home_dir().to_path_buf();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -331,7 +317,7 @@ fn serve_status_success_against_loopback() {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             .unwrap();
     });
-    let output = run(&root, &["serve", "status"]);
+    let output = run(&env, &["serve", "status"]);
     server.join().unwrap();
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
 }

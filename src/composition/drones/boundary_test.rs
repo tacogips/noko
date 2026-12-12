@@ -109,16 +109,16 @@ async fn launcher_passes_bound_session_config_to_adapter() {
         )]),
         configs: Mutex::new(Vec::new()),
     });
-    let ctx = crate::composition::Composition {
-        parity_overrides: Default::default(),
-        env: [("PATH".into(), bin.to_string_lossy().into_owned())]
+    let ctx = crate::composition::Composition::from_parts(
+        Default::default(),
+        [("PATH".into(), bin.to_string_lossy().into_owned())]
             .into_iter()
             .collect(),
-        home: root.clone(),
-        cwd: checkout.clone(),
-        app_root: app,
-        executable: root.join("noko"),
-    };
+        root.clone(),
+        checkout.clone(),
+        app,
+        root.join("noko"),
+    );
     let mut launcher = LocalDroneLauncher::new(ctx, checkout, None, None);
     launcher.agent_test_executor = Some(capture.clone());
     let (sink, _events) = DroneEventSink::channel();

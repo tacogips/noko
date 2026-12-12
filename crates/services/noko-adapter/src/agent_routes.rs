@@ -152,6 +152,7 @@ fn build_route(
         "agentSandbox",
         "agentToolPolicy",
         "output",
+        "promptVariants",
         "variables",
     ];
     for key in payload.keys() {

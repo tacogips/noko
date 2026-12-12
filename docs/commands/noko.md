@@ -5,6 +5,11 @@
 ```text
 Usage: noko <command> [arguments]
 
+Options:
+  -h, --help     Show help
+  -V, --version  Show version
+  --skill        Show embedded Agent Skill (SKILL.md) for noko or <command>
+
 Commands:
   run
   workflow
@@ -47,6 +52,7 @@ Commands:
   board
   knowledge
   search
+  config
 ```
 
 ## noko auth
@@ -236,7 +242,54 @@ Options: --cache-root --output --scope --references-file --entries-file --key --
 
 ```text
 Usage: noko call-step <workflow> <step-id> [options]
-Options: --workflow-definition-dir DIR --variables JSON|@FILE --message-json JSON --message-file FILE --session-store DIR --artifact-root DIR --timeout-ms N --max-steps N --mock-scenario FILE --resume-step-exec ID --continue-session ID --prompt-variant NAME
+Options: --variables JSON|@FILE --message-json JSON --message-file FILE --timeout-ms N --max-steps N --mock-scenario FILE --resume-step-exec ID --continue-session ID --prompt-variant NAME
+```
+
+## noko config
+
+```text
+Usage: noko config <path|show|init|validate|set> [options]
+Subcommands:
+  path [--output text|json]                Show resolved config.toml path
+  show [--effective] [--output toml|json]  Show persisted or effective configuration
+  init [--force] [--output text|json]      Create a default 0600 config.toml
+  validate [--output text|json]            Validate config.toml permissions and schema
+  set <key> <value> [--output text|json]   Set a single allowlisted dotted key
+```
+
+## noko config init
+
+```text
+Usage: noko config init [--force] [--output text|json]
+Options: --force --output
+```
+
+## noko config path
+
+```text
+Usage: noko config path [--output text|json]
+Options: --output
+```
+
+## noko config set
+
+```text
+Usage: noko config set <key> <value> [--output text|json]
+Options: --output
+```
+
+## noko config show
+
+```text
+Usage: noko config show [--effective] [--output toml|json]
+Options: --effective --output
+```
+
+## noko config validate
+
+```text
+Usage: noko config validate [--output text|json]
+Options: --output
 ```
 
 ## noko doctor
@@ -321,7 +374,7 @@ Options: --instance --profile --server --auth-token-file --output
 
 ```text
 Usage: noko events {validate|emit|list|replay|serve|replies|schedules} [options]
-  --workflow-definition-dir --event-root --scope --output --event-file --file --artifact-root --session-store --mock-scenario --dry-run --status --limit --read-only --runtime-environment-file --runtime-environment-channel
+  --scope --output --event-file --file --mock-scenario --dry-run --status --limit --read-only --runtime-environment-channel
   serve --limit counts processed events, including suppressed events.
 ```
 
@@ -329,35 +382,35 @@ Usage: noko events {validate|emit|list|replay|serve|replies|schedules} [options]
 
 ```text
 Usage: noko events emit <id> [options]
-Options: --event-file --file --event-root --workflow-definition-dir --artifact-root --session-store --mock-scenario --dry-run --output
+Options: --event-file --file --mock-scenario --dry-run --output
 ```
 
 ## noko events list
 
 ```text
 Usage: noko events list [arguments]
-Options: --event-root --status --limit --output
+Options: --status --limit --output
 ```
 
 ## noko events replay
 
 ```text
 Usage: noko events replay <id> [options]
-Options: --event-root --read-only --output
+Options: --read-only --output
 ```
 
 ## noko events replies
 
 ```text
 Usage: noko events replies [arguments]
-Options: --event-root --limit --output
+Options: --limit --output
 ```
 
 ## noko events schedules
 
 ```text
 Usage: noko events {validate|emit|list|replay|serve|replies|schedules} [options]
-  --workflow-definition-dir --event-root --scope --output --event-file --file --artifact-root --session-store --mock-scenario --dry-run --status --limit --read-only --runtime-environment-file --runtime-environment-channel
+  --scope --output --event-file --file --mock-scenario --dry-run --status --limit --read-only --runtime-environment-channel
   serve --limit counts processed events, including suppressed events.
 ```
 
@@ -365,45 +418,44 @@ Usage: noko events {validate|emit|list|replay|serve|replies|schedules} [options]
 
 ```text
 Usage: noko events schedules cancel <id> [options]
-Options: --event-root --output
+Options: --output
 ```
 
 ## noko events schedules inspect
 
 ```text
 Usage: noko events schedules inspect <id> [options]
-Options: --event-root --output
+Options: --output
 ```
 
 ## noko events schedules list
 
 ```text
 Usage: noko events schedules list [arguments]
-Options: --event-root --output
+Options: --output
 ```
 
 ## noko events serve
 
 ```text
 Usage: noko events serve [arguments]
-Options: --event-root --read-only --limit --dry-run --workflow-definition-dir --session-store --artifact-root --runtime-environment-file --runtime-environment-channel
+Options: --read-only --limit --dry-run --runtime-environment-channel
 ```
 
 ## noko events validate
 
 ```text
 Usage: noko events validate [arguments]
-Options: --workflow-definition-dir --event-root --scope --output
+Options: --scope --output
 ```
 
 ## noko gc
 
 ```text
-Usage: noko gc [--scope user|project|all] [--session-store DIR] [--dry-run] [arguments]
-  --session-store DIR without --scope processes only that store; --scope all also
-  processes the user and project stores. --session-store with --scope user|project
-  is a usage error. Artifact directories that the store does not own are kept and
-  listed in targets[].skippedArtifacts; their cleanup stays pending.
+Usage: noko gc [--scope user|project|all] [--dry-run] [arguments]
+  Operates on the configured database and artifact root from config.toml.
+  Artifact directories that the store does not own are kept and listed in
+  targets[].skippedArtifacts; their cleanup stays pending.
 ```
 
 ## noko gql
@@ -434,7 +486,7 @@ Usage: noko gql inspect-session <session-id> [options]
 
 ```text
 Usage: noko gql <schema|execute|document|session|inspect-session|workflow-session|session-health|session-progress>
-Options:
+Options: 
 ```
 
 ## noko gql session
@@ -485,35 +537,35 @@ Options: --query --document --query-file --document-file --operation-name --vari
 
 ```text
 Usage: noko graphql inspect-session <session-id> [options]
-Options: --session-store --output
+Options: --output
 ```
 
 ## noko graphql manager-session
 
 ```text
 Usage: noko graphql manager-session <manager-session-id> [options]
-Options: --session-store --output
+Options: --output
 ```
 
 ## noko graphql replay-communication
 
 ```text
 Usage: noko graphql replay-communication --workflow <id> --execution <id> (<communication-id> | --communication-id <id>) [options]
-Options: --workflow --execution --communication-id --reason --idempotency-key --manager-session-id --session-store --output
+Options: --workflow --execution --communication-id --reason --idempotency-key --manager-session-id --output
 ```
 
 ## noko graphql retry-communication
 
 ```text
 Usage: noko graphql retry-communication --workflow <id> --execution <id> (<communication-id> | --communication-id <id>) [options]
-Options: --workflow --execution --communication-id --reason --idempotency-key --manager-session-id --session-store --output
+Options: --workflow --execution --communication-id --reason --idempotency-key --manager-session-id --output
 ```
 
 ## noko graphql retry-communication-delivery
 
 ```text
 Usage: noko graphql retry-communication-delivery --workflow <id> --execution <id> (<communication-id> | --communication-id <id>) [options]
-Options: --workflow --execution --communication-id --reason --idempotency-key --manager-session-id --session-store --output
+Options: --workflow --execution --communication-id --reason --idempotency-key --manager-session-id --output
 ```
 
 ## noko graphql schema
@@ -526,35 +578,35 @@ Usage: noko graphql schema [arguments]
 
 ```text
 Usage: noko graphql send-manager-message --workflow <id> --execution <id> (--message <text> | --message-file <path>) [options]
-Options: --workflow --execution --message --message-file --actions --attachments --idempotency-key --manager-session-id --manager-node-exec-id --session-store --output
+Options: --workflow --execution --message --message-file --actions --attachments --idempotency-key --manager-session-id --manager-node-exec-id --output
 ```
 
 ## noko graphql session
 
 ```text
 Usage: noko graphql session <session-id> [options]
-Options: --session-store --output
+Options: --output
 ```
 
 ## noko graphql session-health
 
 ```text
 Usage: noko graphql session-health <session-id> [options]
-Options: --session-store --output
+Options: --output
 ```
 
 ## noko graphql session-progress
 
 ```text
 Usage: noko graphql session-progress <session-id> [options]
-Options: --include-children --session-store --output
+Options: --include-children --output
 ```
 
 ## noko graphql workflow-session
 
 ```text
 Usage: noko graphql workflow-session <session-id> [options]
-Options: --session-store --output
+Options: --output
 ```
 
 ## noko hook
@@ -591,7 +643,7 @@ Usage: noko hook gemini [--dry-run | FILE]
 
 ```text
 Usage: noko instance {list|show|create|update|remove|reload|run|executions|cancel} [identity] [options]
-  --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --workflow-definition-dir --working-dir --cwd --profile --server --auth-token-file --output
+  --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --working-dir --cwd --profile --server --auth-token-file --output
   --reason --interrupt-running --wait-idle --timeout-seconds --wait --poll-interval-seconds --allow-overlap --limit --session
 ```
 
@@ -606,7 +658,7 @@ Options: --session --reason --wait --timeout-seconds --profile --server --auth-t
 
 ```text
 Usage: noko instance create <instance> [options]
-Options: --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --workflow-definition-dir --working-dir --cwd --profile --server --auth-token-file --output
+Options: --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --working-dir --cwd --profile --server --auth-token-file --output
 ```
 
 ## noko instance executions
@@ -620,21 +672,21 @@ Options: --limit --profile --server --auth-token-file --cwd
 
 ```text
 Usage: noko instance list [arguments]
-Options: --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --workflow-definition-dir --working-dir --cwd --profile --server --auth-token-file --output
+Options: --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --working-dir --cwd --profile --server --auth-token-file --output
 ```
 
 ## noko instance reload
 
 ```text
 Usage: noko instance reload <instance> [options]
-Options: --reason --workflow-definition-dir --interrupt-running --wait-idle --timeout-seconds --profile --server --auth-token-file --cwd
+Options: --reason --interrupt-running --wait-idle --timeout-seconds --profile --server --auth-token-file --cwd
 ```
 
 ## noko instance remove
 
 ```text
 Usage: noko instance remove <instance> [options]
-Options: --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --workflow-definition-dir --working-dir --cwd --profile --server --auth-token-file --output
+Options: --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --working-dir --cwd --profile --server --auth-token-file --output
 ```
 
 ## noko instance run
@@ -648,14 +700,14 @@ Options: --variables --wait --timeout-seconds --poll-interval-seconds --allow-ov
 
 ```text
 Usage: noko instance show <instance> [options]
-Options: --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --workflow-definition-dir --working-dir --cwd --profile --server --auth-token-file --output
+Options: --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --working-dir --cwd --profile --server --auth-token-file --output
 ```
 
 ## noko instance update
 
 ```text
 Usage: noko instance update <instance> [options]
-Options: --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --workflow-definition-dir --working-dir --cwd --profile --server --auth-token-file --output
+Options: --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --working-dir --cwd --profile --server --auth-token-file --output
 ```
 
 ## noko knowledge
@@ -762,7 +814,7 @@ Options: --baseline
 
 ```text
 Usage: noko loop evidence <session-id> [options]
-Options: --session-store --output --check --gate
+Options: --output --check --gate
 ```
 
 ## noko loop findings
@@ -775,7 +827,7 @@ Usage: noko loop findings <session-id> [options]
 
 ```text
 Usage: noko loop gates <session-id> [options]
-Options: --check --session-store --output --gate
+Options: --check --output --gate
 ```
 
 ## noko loop history
@@ -796,7 +848,7 @@ Options: --status --limit --output --workflow --gate-decision
 
 ```text
 Usage: noko loop promote <workflow> [options]
-Options: --scope --workflow-definition-dir
+Options: --scope
 ```
 
 ## noko loop recover
@@ -816,7 +868,7 @@ Usage: noko loop regress [options]
 
 ```text
 Usage: noko loop start <workflow> [options]
-Options: --var --variables --variables-file --node-patch --instance --instance-scope --save-instance --mock-scenario --output --max-steps --max-concurrency --max-loop-iterations --disable-default-loop-guard --default-timeout-ms --timeout-ms --artifact-root --session-store --working-dir --from-registry --scope --stall-recovery --no-stall-recovery --stall-check-interval-seconds --stall-threshold-seconds --stall-nudge-grace-seconds --stall-strategy --stall-nudge-prompt --stall-max-nudges --stall-max-handover-restarts --resume-session-id --entry-step --workflow-definition-dir --agent-silence-warning-ms --agent-silence-monitor-interval-ms
+Options: --var --variables --variables-file --node-patch --instance --instance-scope --save-instance --mock-scenario --output --max-steps --max-concurrency --max-loop-iterations --disable-default-loop-guard --default-timeout-ms --timeout-ms --working-dir --scope --stall-recovery --no-stall-recovery --stall-check-interval-seconds --stall-threshold-seconds --stall-nudge-grace-seconds --stall-strategy --stall-nudge-prompt --stall-max-nudges --stall-max-handover-restarts --resume-session-id --entry-step --agent-silence-warning-ms --agent-silence-monitor-interval-ms
 ```
 
 ## noko loop stats
@@ -830,7 +882,7 @@ Options: --limit
 
 ```text
 Usage: noko loop status <session-id> [options]
-Options: --session-store --output --check --gate
+Options: --output --check --gate
 ```
 
 ## noko memory
@@ -1071,36 +1123,8 @@ Options: --scope --registry --refresh --output
 ## noko package
 
 ```text
-Usage: noko package <init|pack|validate|install|ci|list|search|status|update|remove|checkout|run|temp-run|publish|registry> [arguments]
+Usage: noko package <init|pack|validate|install|ci|list|search|status|update|remove|checkout|run|temp-run|publish|registry|sync> [arguments]
 ```
-
-Scopes: `--scope project` (default) uses `./.noko` with `./noko-lock.json`;
-`--scope user` uses `~/.noko` with `~/.noko/noko-lock.json`, independent of the
-working directory. `install`, `ci`, `update`, `remove`, `list`, `status`,
-`checkout`, `run` and `temp-run` follow the same rule.
-
-User lockfile migration: earlier builds wrote the user-scope lockfile into the
-working directory. A user-scope package command copies such entries into
-`~/.noko/noko-lock.json` once, only when the user store's own admission receipt
-matches the old entry and the installed tree. The original file is never changed
-or deleted, and a lockfile without a matching receipt is ignored. Copied and
-skipped packages are reported on stderr. Workflow commands do not migrate, so
-run `noko package list --scope user` once after upgrading. In the home directory
-the project store is the user store; after copying from `~/noko-lock.json`, use
-`--scope user` for those packages.
-
-Dependency branches: the lock records the branch a package was acquired with, and
-`update` and `ci` reacquire from it. An installed dependency satisfies any branch
-pin; `install` and `update` warn on stderr when the pinned branch differs from the
-recorded one. An installed dependency whose tree is missing or differs from the
-lock fails the operation; repair it with `noko package install <name> --overwrite`
-or replay the lock with `noko package ci`.
-
-Paths: typed paths (package source, validate, pack, run, publish and init
-targets, `--source`, `--destination`, `--local-path`, `--registry-local-path`,
-and the run `--working-dir`) may contain `..`. The part up to the last `..` must
-exist. `--workflow-definition-dir` is relative to the package and, like paths
-inside a package manifest, must not contain `..`.
 
 ## noko package checkout
 
@@ -1120,7 +1144,7 @@ Options: --scope --working-dir
 
 ```text
 Usage: noko package init <path> [options]
-Options: --package-name --workflow-definition-dir --overwrite --output
+Options: --package-name --overwrite --output
 ```
 
 ## noko package install
@@ -1189,7 +1213,7 @@ Options: --scope
 
 ```text
 Usage: noko package run <package> [options]
-Options: --mock-scenario --var --variables --variables-file --node-patch --instance --instance-scope --save-instance --output --max-steps --max-concurrency --max-loop-iterations --disable-default-loop-guard --default-timeout-ms --timeout-ms --artifact-root --session-store --working-dir --endpoint --auth-token --auth-token-env --from-registry --scope --stall-recovery --no-stall-recovery --stall-check-interval-seconds --stall-threshold-seconds --stall-nudge-grace-seconds --stall-strategy --stall-nudge-prompt --stall-max-nudges --stall-max-handover-restarts --resume-session-id --entry-step --workflow-definition-dir --agent-silence-warning-ms --agent-silence-monitor-interval-ms
+Options: --mock-scenario --var --variables --variables-file --node-patch --instance --instance-scope --save-instance --output --max-steps --max-concurrency --max-loop-iterations --disable-default-loop-guard --default-timeout-ms --timeout-ms --working-dir --endpoint --auth-token --auth-token-env --scope --stall-recovery --no-stall-recovery --stall-check-interval-seconds --stall-threshold-seconds --stall-nudge-grace-seconds --stall-strategy --stall-nudge-prompt --stall-max-nudges --stall-max-handover-restarts --resume-session-id --entry-step --agent-silence-warning-ms --agent-silence-monitor-interval-ms
 ```
 
 ## noko package search
@@ -1206,11 +1230,18 @@ Usage: noko package status [arguments]
 Options: --scope --tag --backend --limit --refresh --registry --all --output
 ```
 
+## noko package sync
+
+```text
+Usage: noko package sync [arguments]
+Options: --scope --output
+```
+
 ## noko package temp-run
 
 ```text
 Usage: noko package temp-run <package> [options]
-Options: --mock-scenario --var --variables --variables-file --node-patch --instance --instance-scope --save-instance --output --max-steps --max-concurrency --max-loop-iterations --disable-default-loop-guard --default-timeout-ms --timeout-ms --artifact-root --session-store --working-dir --endpoint --auth-token --auth-token-env --from-registry --scope --stall-recovery --no-stall-recovery --stall-check-interval-seconds --stall-threshold-seconds --stall-nudge-grace-seconds --stall-strategy --stall-nudge-prompt --stall-max-nudges --stall-max-handover-restarts --resume-session-id --entry-step --workflow-definition-dir --agent-silence-warning-ms --agent-silence-monitor-interval-ms
+Options: --mock-scenario --var --variables --variables-file --node-patch --instance --instance-scope --save-instance --output --max-steps --max-concurrency --max-loop-iterations --disable-default-loop-guard --default-timeout-ms --timeout-ms --working-dir --endpoint --auth-token --auth-token-env --scope --stall-recovery --no-stall-recovery --stall-check-interval-seconds --stall-threshold-seconds --stall-nudge-grace-seconds --stall-strategy --stall-nudge-prompt --stall-max-nudges --stall-max-handover-restarts --resume-session-id --entry-step --agent-silence-warning-ms --agent-silence-monitor-interval-ms
 ```
 
 ## noko package update
@@ -1478,7 +1509,7 @@ Options: --output
 ```text
 Usage: noko routine <create|list|inspect|enable|disable|complete|set-overlap-policy|delete> [options]
 
-Options: --routine-store --name --task --schedule --every --workflow --completion-criteria --timezone --deactivate-workflow-on-completion --instruction --event-root --working-dir --status --limit --output json --note --overlap-policy --max-queued-runs --max-concurrent-runs --clear-overlap-policy
+Options: --routine-store --name --task --schedule --every --workflow --completion-criteria --timezone --deactivate-workflow-on-completion --instruction --working-dir --status --limit --output json --note --overlap-policy --max-queued-runs --max-concurrent-runs --clear-overlap-policy
 ```
 
 ## noko routine complete
@@ -1492,7 +1523,7 @@ Options: --note --routine-store
 
 ```text
 Usage: noko routine create --name <name> --task <task> --workflow <workflow> (--schedule <schedule> | --every <duration>) [options]
-Options: --name --task --schedule --every --workflow --completion-criteria --timezone --deactivate-workflow-on-completion --overlap-policy --max-queued-runs --max-concurrent-runs --instruction --routine-store --event-root --working-dir
+Options: --name --task --schedule --every --workflow --completion-criteria --timezone --deactivate-workflow-on-completion --overlap-policy --max-queued-runs --max-concurrent-runs --instruction --routine-store --working-dir
 ```
 
 ## noko routine delete
@@ -1541,7 +1572,7 @@ Options: --overlap-policy --clear-overlap-policy --max-queued-runs --max-concurr
 
 ```text
 Usage: noko rrun <node-id> [options]
-Options: --variables JSON|@FILE --mock-scenario FILE --config JSON --env JSON --sandbox MODE --sandbox-options JSON --sandbox-allow-plugin-bin EXE --sandbox-deny-plugin-bin EXE --sandbox-plugin-max-tier read|write|admin --session-store DIR --artifact-root DIR --output json|text
+Options: --variables JSON|@FILE --mock-scenario FILE --config JSON --env JSON --sandbox MODE --sandbox-options JSON --sandbox-allow-plugin-bin EXE --sandbox-deny-plugin-bin EXE --sandbox-plugin-max-tier read|write|admin --output json|text
 ```
 
 ## noko run
@@ -1549,15 +1580,15 @@ Options: --variables JSON|@FILE --mock-scenario FILE --config JSON --env JSON --
 ```text
 Usage: noko run <workflow> [options]
 Options: --variables JSON|@FILE --variables-file FILE --var KEY=VALUE
-  --scope project|user --working-dir DIR --workflow-definition-dir DIR
-  --output text|json|jsonl --session-store DIR --artifact-root DIR
+  --scope project|user --working-dir DIR
+  --output text|json|jsonl
   --attach NODE=PATH[:ROLE]
   --max-steps N --max-loop-iterations N --default-timeout-ms N --timeout-ms N
   --mock-scenario FILE --resume-session-id ID --instance NAME
   --stall-recovery --no-stall-recovery --stall-check-interval-seconds N
   --stall-threshold-seconds N --stall-nudge-grace-seconds N --stall-strategy nudge|rerun
   --stall-nudge-prompt TEXT --stall-max-nudges N --stall-max-handover-restarts N
-  --node-patch JSON --max-concurrency N --disable-default-loop-guard --from-registry
+  --node-patch JSON --max-concurrency N --disable-default-loop-guard
   --instance-scope project|user --save-instance NAME --agent-silence-warning-ms N
   --agent-silence-monitor-interval-ms N --entry-step ID
   --endpoint URL --topic TOPIC --auth-token TOKEN --auth-token-env VAR
@@ -1629,7 +1660,7 @@ Usage: noko send <instruction> [--topic <slug>] [--detach] [--local | --node <en
 ## noko serve
 
 ```text
-Usage: noko serve [--profile NAME] [--host HOST] [--port PORT] [--server-name NAME] [--web-root DIR] [--session-store DIR] [--working-dir DIR] [--monitor-poll-ms N] [--monitor-reattach-backoff-ms N] [--monitor-ownership-retry-ms N]
+Usage: noko serve [--profile NAME] [--host HOST] [--port PORT] [--server-name NAME] [--web-root DIR] [--working-dir DIR] [--monitor-poll-ms N] [--monitor-reattach-backoff-ms N] [--monitor-ownership-retry-ms N]
        noko serve {status|health|overview|graphql}
 
 Enabled topic autonomous pools are validated then rejected with AUTONOMY_NOT_AVAILABLE.
@@ -1638,10 +1669,6 @@ A host-enabled pool with no enabled topics does not prevent startup.
 ```
 
 ## noko serve graphql
-
-In 1.0, resuming or recovering an instance-bound session requires the locally
-trusted principal. API-key principals receive `scope_insufficient`, including
-with an Operate-scoped key, and the session remains unchanged.
 
 ```text
 Usage: noko serve graphql [arguments]
@@ -1675,28 +1702,28 @@ Usage: noko session <action> [arguments]
 
 ```text
 Usage: noko session continue <session-id> [options]
-Options: --scope --workflow-definition-dir --output --session-store --mock-scenario --message-json --message-file --prompt-variant --continue-session --resume-step-exec --follow
+Options: --scope --output --mock-scenario --message-json --message-file --prompt-variant --continue-session --resume-step-exec --follow
 ```
 
 ## noko session export
 
 ```text
 Usage: noko session export <session-id> [options]
-Options: --session-store --message-json --message-file --prompt-variant --continue-session --resume-step-exec --follow --output
+Options: --message-json --message-file --prompt-variant --continue-session --resume-step-exec --follow --output
 ```
 
 ## noko session handover
 
 ```text
 Usage: noko session handover <session-id> [options]
-Options: --scope --working-dir --session-store --reason --task --sink --principal --output
+Options: --scope --working-dir --reason --task --sink --principal --output
 ```
 
 ## noko session health
 
 ```text
 Usage: noko session health <session-id> [options]
-Options: --output --session-store
+Options: --output
 ```
 
 ## noko session latest
@@ -1710,35 +1737,35 @@ Options: --workflow --scope --output
 
 ```text
 Usage: noko session list [arguments]
-Options: --output --session-store --status --limit --workflow --scope
+Options: --output --status --limit --workflow --scope
 ```
 
 ## noko session logs
 
 ```text
 Usage: noko session logs <session-id> [options]
-Options: --session-store --message-json --message-file --prompt-variant --continue-session --resume-step-exec --follow --output
+Options: --message-json --message-file --prompt-variant --continue-session --resume-step-exec --follow --output
 ```
 
 ## noko session monitor
 
 ```text
 Usage: noko session monitor [arguments]
-Options: --workflow --max-output-age-seconds --scope --session-store --working-dir --event-root --scheduler-max-silence-seconds --event-source --require-app --app-profile --timeout-seconds --output
+Options: --workflow --max-output-age-seconds --scope --working-dir --scheduler-max-silence-seconds --event-source --require-app --app-profile --timeout-seconds --output
 ```
 
 ## noko session progress
 
 ```text
 Usage: noko session progress <session-id> [options]
-Options: --output --session-store --include-children --follow --poll-interval
+Options: --output --include-children --follow --poll-interval
 ```
 
 ## noko session prune
 
 ```text
 Usage: noko session prune [arguments]
-Options: --session-store --artifact-root --memory-root --workflow-id --retention-hours --max-payload-bytes --max-families --dry-run --output
+Options: --memory-root --workflow-id --retention-hours --max-payload-bytes --max-families --dry-run --output
 session prune processes one store: --session-store DIR (default the user store).
 --scope is not accepted. Artifact directories that the store does not own are
 kept, listed in skippedArtifacts, and their cleanup stays pending until removed.
@@ -1748,35 +1775,35 @@ kept, listed in skippedArtifacts, and their cleanup stays pending until removed.
 
 ```text
 Usage: noko session reconcile [arguments]
-Options: --scope --session-store --working-dir --session --apply --output --abandoned-after-hours
+Options: --scope --working-dir --session --apply --output --abandoned-after-hours
 ```
 
 ## noko session rerun
 
 ```text
 Usage: noko session rerun <session-id> <step-id> [options]
-Options: --scope --workflow-definition-dir --output --session-store --mock-scenario --max-steps --preserve-history
+Options: --scope --output --mock-scenario --max-steps --preserve-history
 ```
 
 ## noko session resume
 
 ```text
 Usage: noko session resume <session-id> [options]
-Options: --scope --workflow-definition-dir --output --session-store --mock-scenario --max-steps --retry-failed-step --acknowledge-interrupted --cancel-interrupted
+Options: --scope --output --mock-scenario --max-steps --retry-failed-step --acknowledge-interrupted --cancel-interrupted
 ```
 
 ## noko session status
 
 ```text
 Usage: noko session status <session-id> [options]
-Options: --output --session-store --message-json --message-file --prompt-variant --continue-session --resume-step-exec --follow
+Options: --output --message-json --message-file --prompt-variant --continue-session --resume-step-exec --follow
 ```
 
 ## noko session step-runs
 
 ```text
 Usage: noko session step-runs <session-id> [options]
-Options: --session-store --message-json --message-file --prompt-variant --continue-session --resume-step-exec --follow --output
+Options: --message-json --message-file --prompt-variant --continue-session --resume-step-exec --follow --output
 ```
 
 ## noko setup
@@ -1874,7 +1901,7 @@ Usage: noko storage {compact|container} [arguments]
 
 ```text
 Usage: noko storage compact [arguments]
-Options: --apply --max-batch --abandoned-after-hours --allow-live-vacuum --session-store --memory-root --kv-root --cache-root --results-max-age-days --results-max-total-bytes --messages-max-age-days --messages-max-total-bytes --output
+Options: --apply --max-batch --abandoned-after-hours --allow-live-vacuum --memory-root --kv-root --cache-root --results-max-age-days --results-max-total-bytes --messages-max-age-days --messages-max-total-bytes --output
 ```
 
 ## noko storage container
@@ -1895,28 +1922,28 @@ List options: --output text|json --limit N
 
 ```text
 Usage: noko task answer <task-id> [options]
-Options: --scope --session-store --working-dir --output --question --answer-json --answer-file --text --option --use-default --principal
+Options: --scope --working-dir --output --question --answer-json --answer-file --text --option --use-default --principal
 ```
 
 ## noko task decide
 
 ```text
 Usage: noko task decide <task-id> [options]
-Options: --scope --session-store --working-dir --output --accept --reject --rerun --cancel --principal --expected-version --decision-id
+Options: --scope --working-dir --output --accept --reject --rerun --cancel --principal --expected-version --decision-id
 ```
 
 ## noko task handover
 
 ```text
 Usage: noko task handover <task-id> [options]
-Options: --scope --session-store --working-dir --output --reason --now --to --sink --principal
+Options: --scope --working-dir --output --reason --now --to --sink --principal
 ```
 
 ## noko task handovers
 
 ```text
 Usage: noko task handovers [arguments]
-Options: --scope --session-store --working-dir --output
+Options: --scope --working-dir --output
 ```
 
 ## noko task list
@@ -1929,21 +1956,21 @@ Usage: noko task list [--session-store DIR] [--output text|json] [--limit N]
 
 ```text
 Usage: noko task reconcile --expired-leases [options]
-Options: --scope --session-store --working-dir --output --expired-leases --dry-run --sink
+Options: --scope --working-dir --output --expired-leases --dry-run --sink
 ```
 
 ## noko task run
 
 ```text
 Usage: noko task run <task-id> [options]
-Options: --scope --session-store --working-dir --output --dry-run
+Options: --scope --working-dir --output --dry-run
 ```
 
 ## noko task serve
 
 ```text
 Usage: noko task serve --takeover --endpoint <url> --auth-token-env <name> [options]
-Options: --takeover --endpoint --poll-interval-ms --once --traits --scope --working-dir --session-store --auth-token --auth-token-env --manager-session-id --output
+Options: --takeover --endpoint --poll-interval-ms --once --traits --scope --working-dir --auth-token --auth-token-env --manager-session-id --output
 ```
 
 ## noko task show
@@ -1956,7 +1983,7 @@ Usage: noko task show <task-id> [--session-store DIR]
 
 ```text
 Usage: noko task takeover <task-id> --endpoint <url> --auth-token-env <name> [options]
-Options: --scope --session-store --working-dir --output --packet --force-orphan --clone-into --traits --principal --endpoint --handover-id --auth-token --auth-token-env --manager-session-id
+Options: --scope --working-dir --output --packet --force-orphan --clone-into --traits --principal --endpoint --handover-id --auth-token --auth-token-env --manager-session-id
 ```
 
 ## noko topic
@@ -2038,7 +2065,7 @@ Options: --inbox --device --threshold-db --min-speech-ms --silence-ms --max-utte
 ## noko workflow
 
 ```text
-Usage: noko workflow <validate|inspect|usage|list|status|register|update|delete|activate|deactivate|consolidate|manifest|checkout|create|self-improve|versions|version|restore|definition|run|package> [arguments]
+Usage: noko workflow <list|show|register|import|export|update|delete|activate|deactivate|validate|inspect|usage|status|consolidate|manifest|checkout|create|self-improve|versions|version|restore|definition|run|package> [arguments]
 ```
 
 ## noko workflow activate
@@ -2086,84 +2113,84 @@ Usage: noko workflow definition <history|show|diff|update|update-prompt|export|i
 
 ```text
 Usage: noko workflow definition diff <workflow> [options]
-Options: --output --session-store --workflow-definition-dir --from --to --to-source
+Options: --output --from --to --to-source
 ```
 
 ## noko workflow definition export
 
 ```text
 Usage: noko workflow definition export <workflow> [options]
-Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --session-store --workflow-definition-dir --dry-run --yes --to --file --version --overwrite
+Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --dry-run --yes --to --file --version --overwrite
 ```
 
 ## noko workflow definition history
 
 ```text
 Usage: noko workflow definition history <workflow> [options]
-Options: --output --session-store --workflow-definition-dir --limit
+Options: --output --limit
 ```
 
 ## noko workflow definition import
 
 ```text
 Usage: noko workflow definition import <workflow> [options]
-Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --session-store --workflow-definition-dir --dry-run --yes --from-file --force
+Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --dry-run --yes --from-file --force
 ```
 
 ## noko workflow definition prune
 
 ```text
 Usage: noko workflow definition prune (<workflow> | --all-workflows) [options]
-Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --session-store --workflow-definition-dir --dry-run --yes --keep --all-workflows
+Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --dry-run --yes --keep --all-workflows
 ```
 
 ## noko workflow definition purge-history
 
 ```text
 Usage: noko workflow definition purge-history (<workflow> | --all-workflows) [options]
-Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --session-store --workflow-definition-dir --dry-run --yes --all-workflows
+Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --dry-run --yes --all-workflows
 ```
 
 ## noko workflow definition redo
 
 ```text
 Usage: noko workflow definition redo <workflow> [options]
-Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --session-store --workflow-definition-dir --dry-run --yes
+Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --dry-run --yes
 ```
 
 ## noko workflow definition restore
 
 ```text
 Usage: noko workflow definition restore <workflow> [options]
-Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --session-store --workflow-definition-dir --dry-run --yes --version
+Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --dry-run --yes --version
 ```
 
 ## noko workflow definition show
 
 ```text
 Usage: noko workflow definition show <workflow> [options]
-Options: --output --session-store --workflow-definition-dir --version --field --authored
+Options: --output --version --field --authored
 ```
 
 ## noko workflow definition undo
 
 ```text
 Usage: noko workflow definition undo <workflow> [options]
-Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --session-store --workflow-definition-dir --dry-run --yes
+Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --dry-run --yes
 ```
 
 ## noko workflow definition update
 
 ```text
 Usage: noko workflow definition update <workflow> [options]
-Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --session-store --workflow-definition-dir --dry-run --yes --patch --file --from-file
+Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --dry-run --yes --patch --file --from-file
 ```
 
 ## noko workflow definition update-prompt
 
 ```text
 Usage: noko workflow definition update-prompt <workflow> [options]
-Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --session-store --workflow-definition-dir --dry-run --yes --node --field --text --text-file
+Options: --actor --actor-kind --evidence --expected-revision --expected-version --history-retention --output --reason --dry-run --yes --node --field --text --text-file
 ```
 
 ## noko workflow delete
@@ -2173,18 +2200,32 @@ Usage: noko workflow delete <workflow> [options]
 Options: --scope --origin-id --output
 ```
 
+## noko workflow export
+
+```text
+Usage: noko workflow export <workflow> [options]
+Options: --file --dir --compact --scope --output
+```
+
+## noko workflow import
+
+```text
+Usage: noko workflow import [arguments]
+Options: --overwrite --output
+```
+
 ## noko workflow inspect
 
 ```text
 Usage: noko workflow inspect <workflow> [options]
-Options: --scope --workflow-definition-dir --output --structure --executable --node-patch --host --strict-host --working-dir
+Options: --scope --output --structure --executable --node-patch --host --strict-host --working-dir
 ```
 
 ## noko workflow list
 
 ```text
 Usage: noko workflow list [arguments]
-Options: --scope --output --exclude-mutable --activation --provenance --description
+Options: --source --package --scope --activation --description --output
 ```
 
 ## noko workflow manifest
@@ -2211,7 +2252,7 @@ Subcommands: init, pack, validate, install, ci, list, search, status, update, re
 
 ```text
 Usage: noko workflow register <path> --mutable [options]
-Options: --mutable --overwrite --working-dir --output
+Options: --id --overwrite --output
 ```
 
 ## noko workflow restore
@@ -2225,7 +2266,7 @@ Options: --yes --output
 
 ```text
 Usage: noko workflow run <workflow> [options]
-Options: --var --variables --variables-file --node-patch --instance --instance-scope --save-instance --mock-scenario --output --max-steps --max-concurrency --max-loop-iterations --disable-default-loop-guard --default-timeout-ms --timeout-ms --attach --artifact-root --session-store --working-dir --endpoint --auth-token --auth-token-env --from-registry --scope --stall-recovery --no-stall-recovery --stall-check-interval-seconds --stall-threshold-seconds --stall-nudge-grace-seconds --stall-strategy --stall-nudge-prompt --stall-max-nudges --stall-max-handover-restarts --resume-session-id --entry-step --workflow-definition-dir --agent-silence-warning-ms --agent-silence-monitor-interval-ms
+Options: --var --variables --variables-file --node-patch --instance --instance-scope --save-instance --mock-scenario --output --max-steps --max-concurrency --max-loop-iterations --disable-default-loop-guard --default-timeout-ms --timeout-ms --attach --working-dir --endpoint --auth-token --auth-token-env --scope --stall-recovery --no-stall-recovery --stall-check-interval-seconds --stall-threshold-seconds --stall-nudge-grace-seconds --stall-strategy --stall-nudge-prompt --stall-max-nudges --stall-max-handover-restarts --resume-session-id --entry-step --agent-silence-warning-ms --agent-silence-monitor-interval-ms
 ```
 
 ## noko workflow self-improve
@@ -2233,6 +2274,13 @@ Options: --var --variables --variables-file --node-patch --instance --instance-s
 ```text
 Usage: noko workflow self-improve <workflow> [options]
 Options: --change-set-id --expected-digest --source-session-id --proposal-id --review-session-id --yes --dry-run --reason
+```
+
+## noko workflow show
+
+```text
+Usage: noko workflow show <workflow> [options]
+Options: --compact --scope --output
 ```
 
 ## noko workflow status
@@ -2246,21 +2294,21 @@ Options: --scope --output
 
 ```text
 Usage: noko workflow update <workflow> <source> [options]
-Options: --scope --origin-id --output
+Options: --expected-revision --scope --origin-id --output
 ```
 
 ## noko workflow usage
 
 ```text
 Usage: noko workflow usage <workflow> [options]
-Options: --scope --workflow-definition-dir --output --executable --node-patch --structure --host --strict-host --working-dir
+Options: --scope --output --executable --node-patch --structure --host --strict-host --working-dir
 ```
 
 ## noko workflow validate
 
 ```text
 Usage: noko workflow validate <workflow> [options]
-Options: --scope --workflow-definition-dir --output --executable --node-patch --structure --host --strict-host --working-dir
+Options: --file --scope --output --executable --node-patch --structure --host --strict-host --working-dir
 ```
 
 ## noko workflow version
@@ -2290,13 +2338,10 @@ Usage: noko workflow versions <workflow> [options]
 Options: --before-snapshot --limit --output
 ```
 
-Compatibility note: `--output json` returns an object with a `snapshots` array
-(`{"snapshots": [...]}`); earlier versions returned the array directly. Consumers
-of the JSON output should read the `snapshots` field.
-
 ## noko workflow-call
 
 ```text
 Usage: noko workflow-call <caller-workflow> <target-workflow> [options]
-Options: --workflow-definition-dir DIR --variables JSON|@FILE --message-json JSON --message-file FILE --session-store DIR --artifact-root DIR --timeout-ms N --max-steps N --mock-scenario FILE --resume-step-exec ID --continue-session ID --prompt-variant NAME
+Options: --variables JSON|@FILE --message-json JSON --message-file FILE --timeout-ms N --max-steps N --mock-scenario FILE --resume-step-exec ID --continue-session ID --prompt-variant NAME
 ```
+

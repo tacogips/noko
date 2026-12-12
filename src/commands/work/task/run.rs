@@ -63,24 +63,29 @@ async fn run(
     let Some(TaskPlan::Workflow { workflow }) = task.plan.as_ref() else {
         return Err("task is not runnable".into());
     };
-    let scope = match workflow.scope.as_deref() {
-        None | Some("auto") => noko_registry::catalog::WorkflowScope::Auto,
-        Some("project") => noko_registry::catalog::WorkflowScope::Project,
-        Some("user") => noko_registry::catalog::WorkflowScope::User,
+    let (scope, db_scope) = match workflow.scope.as_deref() {
+        None | Some("auto") => (noko_registry::catalog::WorkflowScope::Auto, None),
+        Some("project") => (
+            noko_registry::catalog::WorkflowScope::Project,
+            Some(noko_store_sqlite::workflows::PackageScope::Project),
+        ),
+        Some("user") => (
+            noko_registry::catalog::WorkflowScope::User,
+            Some(noko_store_sqlite::workflows::PackageScope::User),
+        ),
         _ => return Err("invalid workflow scope".into()),
     };
-    let store = LocalSessionStore::open(Some(root), ctx).map_err(|e| e.to_string())?;
+    let runtime_cfg = ctx.runtime_config().map_err(|e| e.to_string())?;
+    let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
+    let snapshot = resolve::resolve_db_workflow(ctx, &store, &workflow.name, db_scope, false)
+        .map_err(|e| e.to_string())?;
     let config = LocalExecutionConfig {
         sandbox_policy: None,
         working_dir: ctx.cwd.clone(),
         store,
-        artifact_root: ctx.app_root.join("artifacts"),
+        artifact_root: runtime_cfg.paths.artifact_root.clone(),
         scenario: None,
-        workflow_ref: resolve::classify(
-            &workflow.name,
-            workflow.workflow_definition_dir.as_deref().map(Path::new),
-            &ctx.cwd,
-        ),
+        workflow_ref: resolve::WorkflowRef::Registered(snapshot.record.id),
         scope,
     };
     let (execution, name, workflow_id) = build_for_work(ctx, config)

@@ -1,8 +1,10 @@
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 
 use noko_sandbox::{
     ContainerError, ContainerInventory, ContainerRegistry, ContainerRuntime, ContainerSelection,
-    ContainerTarget, EnvMap,
+    ContainerTarget, DefaultContainerOverrides,
 };
 
 const MAC: &str = "/opt/fixture/container";
@@ -25,11 +27,17 @@ runtime = "apple-container"
 image = "example.test/test:v1"
 "#;
 
-fn env(entries: &[(&str, &str)]) -> EnvMap {
-    entries
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
+fn env(entries: &[(&str, &str)]) -> DefaultContainerOverrides {
+    let mut overrides = DefaultContainerOverrides::default();
+    for (key, value) in entries {
+        match *key {
+            "profile" => overrides.profile = Some((*value).to_owned()),
+            "runtime" => overrides.runtime = Some((*value).to_owned()),
+            "image" => overrides.image = Some((*value).to_owned()),
+            _ => {}
+        }
+    }
+    overrides
 }
 
 fn inventory() -> ContainerInventory {
@@ -71,7 +79,11 @@ fn registered_default_differs_by_environment() {
         (b, ContainerRuntime::AppleContainer, MAC),
     ] {
         let selection = registry
-            .resolve(&ContainerSelection::Default, &EnvMap::new(), &inventory)
+            .resolve(
+                &ContainerSelection::Default,
+                &DefaultContainerOverrides::default(),
+                &inventory,
+            )
             .unwrap();
         assert_eq!(selection.runtime(), runtime);
         assert_eq!(selection.runner_path(), Path::new(path));
@@ -85,40 +97,31 @@ fn host_override_precedence_is_deterministic() {
     let inventory = inventory();
     for (entries, runtime, runner, image) in [
         (
-            vec![("NOKO_DEFAULT_CONTAINER_PROFILE", "mac")],
+            vec![("profile", "mac")],
             ContainerRuntime::AppleContainer,
             MAC,
             BASE,
         ),
         (
-            vec![
-                ("NOKO_DEFAULT_CONTAINER_RUNTIME", "podman"),
-                ("NOKO_DEFAULT_CONTAINER_IMAGE", OVERRIDE),
-            ],
+            vec![("runtime", "podman"), ("image", OVERRIDE)],
             ContainerRuntime::Podman,
             CUSTOM_PODMAN,
             OVERRIDE,
         ),
         (
-            vec![
-                ("NOKO_DEFAULT_CONTAINER_PROFILE", "mac"),
-                ("NOKO_DEFAULT_CONTAINER_RUNTIME", "apple-container"),
-            ],
+            vec![("profile", "mac"), ("runtime", "apple-container")],
             ContainerRuntime::AppleContainer,
             MAC,
             BASE,
         ),
         (
-            vec![
-                ("NOKO_DEFAULT_CONTAINER_RUNTIME", "docker"),
-                ("NOKO_DEFAULT_CONTAINER_IMAGE", BASE),
-            ],
+            vec![("runtime", "docker"), ("image", BASE)],
             ContainerRuntime::Docker,
             DOCKER,
             BASE,
         ),
         (
-            vec![("NOKO_DEFAULT_CONTAINER_IMAGE", OVERRIDE)],
+            vec![("image", OVERRIDE)],
             ContainerRuntime::Podman,
             CUSTOM_PODMAN,
             OVERRIDE,
@@ -132,23 +135,36 @@ fn host_override_precedence_is_deterministic() {
         assert_eq!(resolved.image(), image);
     }
     let missing_profile = env(&[
-        ("NOKO_DEFAULT_CONTAINER_PROFILE", "unregistered"),
-        ("NOKO_DEFAULT_CONTAINER_RUNTIME", "docker"),
-        ("NOKO_DEFAULT_CONTAINER_IMAGE", BASE),
+        ("profile", "unregistered"),
+        ("runtime", "docker"),
+        ("image", BASE),
     ]);
     assert!(matches!(
         registry.resolve(&ContainerSelection::Default, &missing_profile, &inventory),
         Err(ContainerError::ProfileUnavailable)
     ));
-    let runtime_only = [("NOKO_DEFAULT_CONTAINER_RUNTIME", "docker")];
-    let invalid_image = [("NOKO_DEFAULT_CONTAINER_IMAGE", " ")];
-    let conflicting = [
-        ("NOKO_DEFAULT_CONTAINER_PROFILE", "mac"),
-        ("NOKO_DEFAULT_CONTAINER_RUNTIME", "docker"),
-    ];
+    let runtime_only = [("runtime", "docker")];
+    let invalid_image = [("image", " ")];
+    let conflicting = [("profile", "mac"), ("runtime", "docker")];
     for invalid in [runtime_only.as_slice(), &invalid_image, &conflicting] {
         assert!(matches!(
             registry.resolve(&ContainerSelection::Default, &env(invalid), &inventory),
+            Err(ContainerError::InvalidDefaultEnvironment(_))
+        ));
+    }
+}
+
+#[test]
+fn invalid_default_runtime_overrides_fail_closed() {
+    let registry = ContainerRegistry::parse_toml(REGISTERED).unwrap();
+    let inventory = inventory();
+    for runtime in ["", "unknown"] {
+        let overrides = DefaultContainerOverrides {
+            runtime: Some(runtime.to_owned()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            registry.resolve(&ContainerSelection::Default, &overrides, &inventory),
             Err(ContainerError::InvalidDefaultEnvironment(_))
         ));
     }
@@ -159,9 +175,9 @@ fn explicit_targets_are_independent_of_host_default_overrides() {
     let inventory = inventory();
     let registry = ContainerRegistry::parse_toml(REGISTERED).unwrap();
     let invalid_env = env(&[
-        ("NOKO_DEFAULT_CONTAINER_RUNTIME", "unknown"),
-        ("NOKO_DEFAULT_CONTAINER_PROFILE", "unavailable"),
-        ("NOKO_DEFAULT_CONTAINER_IMAGE", "invalid image"),
+        ("runtime", "unknown"),
+        ("profile", "unavailable"),
+        ("image", "invalid image"),
     ]);
     let runtime = ContainerSelection::Concrete(ContainerTarget::Runtime {
         runtime: ContainerRuntime::Podman,
@@ -200,10 +216,7 @@ fn explicit_targets_are_independent_of_host_default_overrides() {
 fn missing_or_incomplete_default_never_infers_available_runtime() {
     let registry = ContainerRegistry::default();
     let inventory = inventory();
-    for entries in [
-        env(&[("NOKO_DEFAULT_CONTAINER_RUNTIME", "docker")]),
-        env(&[("NOKO_DEFAULT_CONTAINER_IMAGE", BASE)]),
-    ] {
+    for entries in [env(&[("runtime", "docker")]), env(&[("image", BASE)])] {
         assert!(matches!(
             registry.resolve(&ContainerSelection::Default, &entries, &inventory),
             Err(ContainerError::InvalidDefaultEnvironment(_))
@@ -217,10 +230,7 @@ fn missing_or_incomplete_default_never_infers_available_runtime() {
         registry.resolve(&ContainerSelection::Default, &unrelated_inputs, &inventory),
         Err(ContainerError::DefaultUnavailable)
     ));
-    let usable = env(&[
-        ("NOKO_DEFAULT_CONTAINER_RUNTIME", "docker"),
-        ("NOKO_DEFAULT_CONTAINER_IMAGE", BASE),
-    ]);
+    let usable = env(&[("runtime", "docker"), ("image", BASE)]);
     assert_eq!(
         registry
             .resolve(&ContainerSelection::Default, &usable, &inventory)
@@ -244,7 +254,7 @@ fn unavailable_or_ambiguous_runtime_runner_and_image_fail_without_fallback() {
     assert!(matches!(
         registry.resolve(
             &ContainerSelection::Default,
-            &EnvMap::new(),
+            &DefaultContainerOverrides::default(),
             &ContainerInventory::default()
         ),
         Err(ContainerError::RuntimeUnavailable)
@@ -254,7 +264,7 @@ fn unavailable_or_ambiguous_runtime_runner_and_image_fail_without_fallback() {
         assert!(matches!(
             registry.resolve(
                 &target(runtime, Some(path.into()), Some(BASE.into())),
-                &EnvMap::new(),
+                &DefaultContainerOverrides::default(),
                 &inventory
             ),
             Err(ContainerError::RuntimeUnavailable)
@@ -263,7 +273,7 @@ fn unavailable_or_ambiguous_runtime_runner_and_image_fail_without_fallback() {
     assert!(matches!(
         registry.resolve(
             &target(runtime, Some(PathBuf::from(PODMAN)), Some(BASE.into())),
-            &EnvMap::new(),
+            &DefaultContainerOverrides::default(),
             &inventory
         ),
         Err(ContainerError::ImageUnavailable)
@@ -271,7 +281,7 @@ fn unavailable_or_ambiguous_runtime_runner_and_image_fail_without_fallback() {
     assert!(matches!(
         registry.resolve(
             &target(runtime, Some(PathBuf::from(CUSTOM_PODMAN)), None),
-            &EnvMap::new(),
+            &DefaultContainerOverrides::default(),
             &inventory
         ),
         Err(ContainerError::ImageAmbiguous)
@@ -285,7 +295,7 @@ fn unavailable_or_ambiguous_runtime_runner_and_image_fail_without_fallback() {
     assert!(matches!(
         registry.resolve(
             &target(runtime, None, Some(BASE.into())),
-            &EnvMap::new(),
+            &DefaultContainerOverrides::default(),
             &ambiguous
         ),
         Err(ContainerError::RunnerAmbiguous)
@@ -321,7 +331,7 @@ fn malformed_registry_names_and_unusable_target_strings_fail_at_admission() {
             runner_path: Some(runner_path.into()),
         });
         assert!(matches!(
-            registry.resolve(&target, &EnvMap::new(), &inventory()),
+            registry.resolve(&target, &DefaultContainerOverrides::default(), &inventory()),
             Err(ContainerError::InvalidTarget("runner path"))
         ));
     }
@@ -342,7 +352,11 @@ fn private_registry_rejects_permissive_or_aliased_files() {
     let app = base.join("nokoapp");
     let came_from_disk = |app| {
         ContainerRegistry::load(app).and_then(|registry| {
-            registry.resolve(&ContainerSelection::Default, &EnvMap::new(), &inventory())
+            registry.resolve(
+                &ContainerSelection::Default,
+                &DefaultContainerOverrides::default(),
+                &inventory(),
+            )
         })
     };
     assert!(matches!(

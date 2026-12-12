@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 use crate::mount_broker::{EngineGeneration, HostStageProvision, OwnedStageBinding};
 
@@ -71,9 +73,9 @@ fn provision_binds_owner_root_and_descriptor_and_retains_charge() {
 fn native_grant_rejects_mismatched_authority_and_retains_failed_provision() {
     use crate::mount_broker::{HostEngineConfig, HostNativeGrant};
     use crate::{
-        ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime, EnvMap,
-        HostPaths, NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy,
-        WorkflowContainer, validate_sandbox_policy,
+        ContainerInventory, ContainerLimits, ContainerRegistry, ContainerRuntime,
+        DefaultContainerOverrides, HostPaths, NetworkPolicy, SandboxBackend, SandboxIpcProfile,
+        SandboxPolicy, WorkflowContainer, validate_sandbox_policy,
     };
     use noko_procrun::CommandSpec;
     use std::collections::HashMap;
@@ -144,10 +146,10 @@ fn native_grant_rejects_mismatched_authority_and_retains_failed_provision() {
         .unwrap();
     let resolve = |image: &str| {
         let registry = ContainerRegistry::parse_toml(&format!("[profiles.default-local]\nruntime='docker'\nimage='{image}'\nrunnerPath='/usr/bin/docker'\n")).unwrap();
-        let env = EnvMap::from([(
-            "NOKO_DEFAULT_CONTAINER_PROFILE".into(),
-            "default-local".into(),
-        )]);
+        let env = DefaultContainerOverrides {
+            profile: Some("default-local".into()),
+            ..Default::default()
+        };
         let spec: noko_workflow::instance::sandbox::Sandbox =
             serde_json::from_str(r#"{"backend":"container"}"#).unwrap();
         match registry

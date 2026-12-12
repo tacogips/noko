@@ -1,17 +1,13 @@
-use std::{
-    collections::BTreeSet,
-    path::Path,
-    process::{Command, Output},
-};
+#![forbid(unsafe_code)]
 
-fn run(home: &Path, args: &[&str], origin: bool) -> Output {
-    let home = home.canonicalize().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_noko"));
-    command
-        .env("HOME", &home)
-        .env("NOKO_WEB_AUTH_ROOT", &home)
-        .current_dir(&home)
-        .args(args);
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
+use std::{collections::BTreeSet, process::Output};
+
+fn run(env: &IsolatedNokoEnv, args: &[&str], origin: bool) -> Output {
+    let mut command = env.command();
+    command.args(args);
     if origin {
         command.env("NOKO_WEB_ORIGIN", "http://localhost:8787");
     } else {
@@ -22,7 +18,7 @@ fn run(home: &Path, args: &[&str], origin: bool) -> Output {
 
 #[test]
 fn auth_paths_match_catalog() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     let entries: Vec<_> = noko::cli::inventory::cli_inventory()
         .into_iter()
         .filter(|(path, _)| path.starts_with("noko auth "))
@@ -42,7 +38,7 @@ fn auth_paths_match_catalog() {
     for (path, options) in entries {
         let mut args: Vec<_> = path.split_whitespace().skip(1).collect();
         args.push("--help");
-        let output = run(home.path(), &args, false);
+        let output = run(&home, &args, false);
         assert!(output.status.success());
         let help = String::from_utf8(output.stdout).unwrap();
         for option in options {
@@ -52,9 +48,9 @@ fn auth_paths_match_catalog() {
 }
 #[test]
 fn auth_invite_requires_web_origin_exit_2() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     assert_eq!(
-        run(home.path(), &["auth", "invite", "alice"], false)
+        run(&home, &["auth", "invite", "alice"], false)
             .status
             .code(),
         Some(2)
@@ -62,8 +58,8 @@ fn auth_invite_requires_web_origin_exit_2() {
 }
 #[test]
 fn auth_invite_prints_token_only_on_stdout() {
-    let home = tempfile::tempdir().unwrap();
-    let output = run(home.path(), &["auth", "invite", "alice"], true);
+    let home = IsolatedNokoEnv::new();
+    let output = run(&home, &["auth", "invite", "alice"], true);
     assert!(
         output.status.success(),
         "{}",
@@ -84,9 +80,9 @@ fn auth_invite_prints_token_only_on_stdout() {
 }
 #[test]
 fn auth_users_lists_invited_user() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     assert!(
-        run(home.path(), &["auth", "invite", "alice"], true)
+        run(&home, &["auth", "invite", "alice"], true)
             .status
             .success()
     );
@@ -94,31 +90,31 @@ fn auth_users_lists_invited_user() {
         &["auth", "users"][..],
         &["auth", "users", "--output", "json"][..],
     ] {
-        let output = run(home.path(), args, true);
+        let output = run(&home, args, true);
         assert!(output.status.success());
         assert!(String::from_utf8_lossy(&output.stdout).contains("alice"));
     }
 }
 #[test]
 fn auth_revoke_user_and_unknown_user_exit_1() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     assert!(
-        run(home.path(), &["auth", "invite", "alice"], true)
+        run(&home, &["auth", "invite", "alice"], true)
             .status
             .success()
     );
     assert!(
-        run(home.path(), &["auth", "revoke-user", "alice"], true)
+        run(&home, &["auth", "revoke-user", "alice"], true)
             .status
             .success()
     );
-    let users = run(home.path(), &["auth", "users", "--output", "json"], true);
+    let users = run(&home, &["auth", "users", "--output", "json"], true);
     assert!(users.status.success());
     let users: serde_json::Value = serde_json::from_slice(&users.stdout).unwrap();
     assert_eq!(users["users"][0]["name"], "alice");
     assert_eq!(users["users"][0]["enabled"], false);
     assert_eq!(
-        run(home.path(), &["auth", "revoke-user", "missing"], true)
+        run(&home, &["auth", "revoke-user", "missing"], true)
             .status
             .code(),
         Some(1)
@@ -126,11 +122,30 @@ fn auth_revoke_user_and_unknown_user_exit_1() {
 }
 #[test]
 fn auth_revoke_key_unknown_exit_1() {
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedNokoEnv::new();
     assert_eq!(
-        run(home.path(), &["auth", "revoke-key", "missing"], true)
+        run(&home, &["auth", "revoke-key", "missing"], true)
             .status
             .code(),
         Some(1)
     );
+}
+
+#[test]
+fn auth_ignores_legacy_web_auth_root() {
+    let env = IsolatedNokoEnv::new();
+    let ignored = env.root().join("ignored-web-auth");
+    let output = env
+        .command()
+        .env("NOKO_WEB_AUTH_ROOT", &ignored)
+        .env("NOKO_WEB_ORIGIN", "http://localhost:8787")
+        .args(["auth", "invite", "alice"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!ignored.exists());
 }

@@ -10,6 +10,7 @@ use std::{path::PathBuf, sync::Arc};
 pub(super) struct Loops {
     pub store: Arc<noko_store_sqlite::SqliteStore>,
     pub cwd: PathBuf,
+    #[allow(dead_code)]
     pub app_root: PathBuf,
 }
 impl Loops {
@@ -92,24 +93,26 @@ impl Loops {
                 .map(str::to_owned)
                 .ok_or_else(|| format!("missing pinned workflow {name}"))
         };
-        let pin = noko_workflow::model::WorkflowSourcePin {
+        let _pin = noko_workflow::model::WorkflowSourcePin {
             origin_id: field("originId")?,
             mutable_registry_digest: field("mutableRegistryDigest")?,
             definition_revision: field("definitionRevision")?,
         };
-        let home = self.app_root.join("workflows");
-        let mutable = noko_registry::mutable::MutableRegistry::new(
-            home.join("temporary-workflows"),
-            self.app_root.join("tmp"),
-        );
-        let catalog = noko_registry::catalog::Catalog::new(self.cwd.clone(), home, mutable);
-        let document = catalog
-            .open_pinned_definition(&pin)
-            .map_err(|e| e.to_string())?;
-        if document.runtime.workflow.id != snapshot.workflow_id {
+        let visibility =
+            crate::composition::execution::resolve::caller_visibility_for(&self.cwd, None);
+        let record = noko_store_sqlite::workflows::lookup_visible_workflow(
+            &self.store,
+            snapshot.workflow_id.as_str(),
+            &visibility,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or("gate policy pending: session has no pinned workflow source")?;
+        let workflow: noko_workflow::model::AuthoredWorkflow =
+            serde_json::from_str(&record.definition_json).map_err(|e| e.to_string())?;
+        if workflow.id != snapshot.workflow_id {
             return Err("pinned workflow id does not match session".into());
         }
-        Ok(document.runtime.workflow.loop_metadata)
+        Ok(workflow.loop_metadata)
     }
     fn list(
         &self,

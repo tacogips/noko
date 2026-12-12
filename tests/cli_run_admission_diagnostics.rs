@@ -1,45 +1,31 @@
 #![cfg(unix)]
 //! Admission rejections reach `workflow run` users with the step, node and
 //! missing proof; other run failures stay redacted.
-use serde_json::{Value, json};
-use std::{
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
-    process::{Command, Output},
-};
+#![forbid(unsafe_code)]
 
-#[path = "support/isolated_home.rs"]
-mod isolated_home;
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
+use serde_json::{Value, json};
+use std::{os::unix::fs::PermissionsExt, path::PathBuf, process::Output};
 
 struct Sandbox {
-    _temp: tempfile::TempDir,
+    env: IsolatedNokoEnv,
     root: PathBuf,
 }
 
 impl Sandbox {
     fn new() -> Self {
-        let temp = isolated_home::root();
-        let root = temp.path().canonicalize().unwrap();
-        for name in ["home", "state", "work", "defs"] {
+        let env = IsolatedNokoEnv::new();
+        let root = env.root().to_path_buf();
+        for name in ["work", "defs"] {
             std::fs::create_dir_all(root.join(name)).unwrap();
         }
-        for name in ["home", "state"] {
-            std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o700))
-                .unwrap();
-        }
-        Self { _temp: temp, root }
+        Self { env, root }
     }
 
-    /// The entry workflow is a direct definition; callees come from the
-    /// user catalog below the temporary home.
     fn directory(&self, name: &str) -> PathBuf {
-        if name == "reviewer" {
-            self.root
-                .join("home/.noko/nokoapp/workflows/workflows")
-                .join(name)
-        } else {
-            self.root.join("defs").join(name)
-        }
+        self.root.join("defs").join(name)
     }
 
     fn workflow(&self, name: &str, definition: &Value) {
@@ -60,6 +46,15 @@ impl Sandbox {
         std::fs::write(path.join(format!("{node}.json")), text).unwrap();
     }
 
+    fn register(&self, name: &str) -> Output {
+        self.env
+            .command()
+            .args(["workflow", "register", "--overwrite"])
+            .arg(self.directory(name))
+            .output()
+            .unwrap()
+    }
+
     fn run(&self, name: &str, replies: &Value) -> Output {
         let scenario = self.root.join("scenario.json");
         std::fs::write(
@@ -67,19 +62,26 @@ impl Sandbox {
             json!({"mode":"strict","nodes": replies}).to_string(),
         )
         .unwrap();
-        let path = |name: &str| self.root.join(name).into_os_string().into_string().unwrap();
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(["workflow", "run", name, "--workflow-definition-dir"])
-            .arg(path("defs"))
-            .args(["--mock-scenario", &path("scenario.json")])
-            .args(["--session-store", &path("sessions")])
-            .args(["--artifact-root", &path("artifacts")])
+        for workflow in ["reviewer", name] {
+            let bundle = self.directory(workflow);
+            if !bundle.exists() {
+                continue;
+            }
+            let registered = self.register(workflow);
+            assert!(
+                registered.status.success(),
+                "registration of {workflow}: {}",
+                text(&registered)
+            );
+        }
+        self.env
+            .command()
+            .args(["workflow", "run", name])
+            .arg("--mock-scenario")
+            .arg(scenario)
             .args(["--output", "json"])
             .current_dir(self.root.join("work"))
-            .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", self.root.join("home"))
-            .env("NOKO_STATE_DIR", self.root.join("state"))
             .output()
             .unwrap()
     }
@@ -160,7 +162,7 @@ fn an_escaping_node_file_is_refused_by_name() {
         agent("reviewer-node"),
     )
     .unwrap();
-    let output = sandbox.run("escape", &replies());
+    let output = sandbox.register("escape");
     assert!(!output.status.success());
     let text = text(&output);
     assert!(

@@ -9,6 +9,7 @@ pub mod runner_core;
 pub mod session_store;
 pub mod specialist_store;
 pub mod workflow_graph;
+pub mod workflow_registry_db;
 pub mod workflow_validate;
 
 pub(crate) const GENERATORS: &[super::Generator] = &[
@@ -23,5 +24,6 @@ pub(crate) const GENERATORS: &[super::Generator] = &[
     session_store::GENERATOR,
     specialist_store::GENERATOR,
     workflow_graph::GENERATOR,
+    workflow_registry_db::GENERATOR,
     workflow_validate::GENERATOR,
 ];
