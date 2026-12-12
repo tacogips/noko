@@ -122,7 +122,7 @@ pub(crate) fn trusted_plugin_catalog_for(ctx: &Composition) -> PluginCatalog {
         .collect();
     if let (Ok(stores), Ok(admission)) = (
         crate::composition::execution::host::plugin_stores(ctx, &ctx.cwd),
-        crate::composition::execution::host::plugin_admission(&ctx.home),
+        crate::composition::execution::host::plugin_admission_for(ctx),
     ) {
         for store in &stores {
             let Ok(snapshot) = store.read() else {

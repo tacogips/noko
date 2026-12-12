@@ -1,5 +1,8 @@
-#[path = "support/short_socket.rs"]
-mod short_socket;
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::config_db::IsolatedNokoEnv;
 
 use std::{
     path::Path,
@@ -48,9 +51,8 @@ fn authority(store: &noko_store_sqlite::SqliteStore, id: &SessionId) -> Option<(
 
 #[test]
 fn serve_attaches_cleans_up_and_reattaches_resumed_session() {
-    let home = short_socket::home();
+    let home = IsolatedNokoEnv::new();
     let project = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
     let root = project.path().canonicalize().unwrap();
     let workflow = root.join(".noko/workflows/monitor-fixture");
     std::fs::create_dir_all(&workflow).unwrap();
@@ -59,15 +61,9 @@ fn serve_attaches_cleans_up_and_reattaches_resumed_session() {
         r#"{"id":"monitor-fixture","defaults":{"monitorInstance":{"enabled":true,"intervalSeconds":10}},"nodes":[{"id":"run","kind":"projection"}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
-    let store_path = root.join("sessions");
-    std::fs::create_dir(&store_path).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    home.register_workflow_path(&workflow);
     let store = noko_store_sqlite::SqliteStore::from_database(
-        noko_store_sqlite::schema::open(&store_path).unwrap(),
+        noko_store_sqlite::schema::open_db_file(home.database_path()).unwrap(),
     );
     let id = SessionId::new("monitor-synthetic-session").unwrap();
     let now = chrono::Utc::now();
@@ -103,9 +99,10 @@ fn serve_attaches_cleans_up_and_reattaches_resumed_session() {
     // The running session keeps the launch policy even if the catalog changes.
     std::fs::write(
         workflow.join("workflow.json"),
-        r#"{"id":"monitor-fixture","defaults":{"monitorInstance":{"enabled":false}}}"#,
+        r#"{"id":"monitor-fixture","defaults":{"monitorInstance":{"enabled":false}},"nodes":[{"id":"run","kind":"projection"}],"steps":[{"id":"run","nodeId":"run"}]}"#,
     )
     .unwrap();
+    home.register_workflow_path(&workflow);
     let log = root.join("serve.log");
     let spawn_server = || {
         let stderr = std::fs::OpenOptions::new()
@@ -114,11 +111,8 @@ fn serve_attaches_cleans_up_and_reattaches_resumed_session() {
             .open(&log)
             .unwrap();
         Server(
-            Command::new(env!("CARGO_BIN_EXE_noko"))
-                .args(["serve", "--port", "0", "--session-store"])
-                .arg(&store_path)
-                .env("HOME", home.path().canonicalize().unwrap())
-                .env("NOKO_STATE_DIR", state.path().canonicalize().unwrap())
+            home.command()
+                .args(["serve", "--port", "0"])
                 .current_dir(&root)
                 .stdout(Stdio::null())
                 .stderr(Stdio::from(stderr))
@@ -202,15 +196,17 @@ fn real_serve_launch_attaches_but_concurrent_direct_run_is_ignored() {
     use std::{
         io::{Read, Write},
         net::TcpStream,
-        os::unix::fs::PermissionsExt,
     };
 
     let work = tempfile::tempdir().unwrap();
-    let serve_home = short_socket::home();
-    let direct_home = short_socket::home();
+    let serve_home = IsolatedNokoEnv::new();
+    let direct_home = IsolatedNokoEnv::new();
+    direct_home.set_config(&direct_home.default_config_toml().replace(
+        direct_home.database_path().to_str().unwrap(),
+        serve_home.database_path().to_str().unwrap(),
+    ));
     let root = work.path().canonicalize().unwrap();
-    let serve_home_path = serve_home.path().canonicalize().unwrap();
-    let direct_home_path = direct_home.path().canonicalize().unwrap();
+    let serve_home_path = serve_home.home_dir();
     let workflow = root.join(".noko/workflows/monitor-live");
     std::fs::create_dir_all(&workflow).unwrap();
     let steps: Vec<_> = (0..26)
@@ -221,40 +217,29 @@ fn real_serve_launch_attaches_but_concurrent_direct_run_is_ignored() {
         .collect();
     let transitions: Vec<_> = (0..25).map(|n| serde_json::json!({"fromStepId":format!("step-{n}"),"target":{"kind":"local","toStepId":format!("step-{}",n+1)}})).collect();
     std::fs::write(workflow.join("workflow.json"), serde_json::to_vec(&serde_json::json!({"id":"monitor-live","defaults":{"monitorInstance":{"enabled":true,"intervalSeconds":900}},"nodes":nodes,"steps":steps,"transitions":transitions})).unwrap()).unwrap();
-    let store_path = root.join("sessions");
-    std::fs::create_dir(&store_path).unwrap();
-    std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    serve_home.register_workflow_path(&workflow);
     let store = noko_store_sqlite::SqliteStore::from_database(
-        noko_store_sqlite::schema::open(&store_path).unwrap(),
+        noko_store_sqlite::schema::open_db_file(serve_home.database_path()).unwrap(),
     );
     let log = root.join("live.log");
     let stderr = std::fs::File::create(&log).unwrap();
     let _server = Server(
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args([
-                "serve",
-                "--port",
-                "0",
-                "--monitor-poll-ms",
-                "1",
-                "--session-store",
-            ])
-            .arg(&store_path)
-            .env("HOME", serve_home_path.as_path())
-            .env("NOKO_STATE_DIR", serve_home_path.join("state"))
+        serve_home
+            .command()
+            .args(["serve", "--port", "0", "--monitor-poll-ms", "1"])
             .current_dir(&root)
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr))
             .spawn()
             .unwrap(),
     );
-    let config = serve_home_path.as_path().join(".noko/serve-web.json");
+    let config = serve_home_path.join(".noko/serve-web.json");
     wait_until(|| config.exists(), "serve did not start", &log);
     let address: serde_json::Value =
         serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
     let host = address["host"].as_str().unwrap().to_owned();
     let port = address["port"].as_u64().unwrap() as u16;
-    let key = ApiKeyStore::new(&serve_home_path.as_path().canonicalize().unwrap())
+    let key = ApiKeyStore::new(&serve_home_path.canonicalize().unwrap())
         .unwrap()
         .issue(
             ApiKeyIssue {
@@ -270,11 +255,9 @@ fn real_serve_launch_attaches_but_concurrent_direct_run_is_ignored() {
     let token = key.token.as_str().to_owned();
     let direct_log = root.join("direct.log");
     let mut direct = Server(
-        Command::new(env!("CARGO_BIN_EXE_noko"))
-            .args(["run", "monitor-live", "--from-registry", "--session-store"])
-            .arg(&store_path)
-            .env("HOME", direct_home_path.as_path())
-            .env("NOKO_STATE_DIR", direct_home_path.join("state"))
+        direct_home
+            .command()
+            .args(["run", "monitor-live"])
             .current_dir(&root)
             .stdout(Stdio::from(std::fs::File::create(&direct_log).unwrap()))
             .stderr(Stdio::from(

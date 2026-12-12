@@ -748,7 +748,7 @@ pub(crate) fn store_exists(root: &Path) -> bool {
 }
 
 fn admission(ctx: &Composition) -> Result<PluginAdmission, String> {
-    crate::composition::execution::host::plugin_admission(&ctx.home).map_err(|e| e.message)
+    crate::composition::execution::host::plugin_admission_for(ctx).map_err(|e| e.message)
 }
 
 /// Install a signed release from the selected trusted catalog.

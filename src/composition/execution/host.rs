@@ -134,6 +134,18 @@ pub(crate) fn monitored_routes_with_native(
 }
 
 pub(crate) fn plugin_admission(home: &Path) -> Result<PluginAdmission, ExecutionRejection> {
+    plugin_admission_at(&home.join(".config/noko/config.toml"))
+}
+
+pub(crate) fn plugin_admission_for(
+    ctx: &Composition,
+) -> Result<PluginAdmission, ExecutionRejection> {
+    plugin_admission_at(&ctx.config_location().path)
+}
+
+pub(crate) fn plugin_admission_at(
+    config_path: &Path,
+) -> Result<PluginAdmission, ExecutionRejection> {
     let invalid = |message: String| ExecutionRejection {
         code: "INVALID_EXECUTION".into(),
         message,
@@ -147,8 +159,8 @@ pub(crate) fn plugin_admission(home: &Path) -> Result<PluginAdmission, Execution
     };
     let version = semver::Version::parse(noko_buildinfo::build_info().version)
         .map_err(|e| invalid(e.to_string()))?;
-    let directory =
-        crate::composition::plugin::binary_directory(home).map_err(|e| invalid(e.to_owned()))?;
+    let directory = crate::composition::plugin::binary_directory_at(config_path)
+        .map_err(|e| invalid(e.to_owned()))?;
     PluginAdmission::new(platform, version, directory.as_deref())
         .map_err(|e| invalid(e.to_string()))
 }

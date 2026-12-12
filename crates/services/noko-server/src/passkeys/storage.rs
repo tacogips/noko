@@ -161,15 +161,20 @@ impl State {
 }
 
 impl Store {
+    #[cfg(test)]
     pub(super) fn new(home: &Path, origin: &str) -> Result<Self, PasskeyError> {
-        if !home.is_absolute()
-            || home == Path::new("/")
-            || home.components().any(|part| part == Component::ParentDir)
+        Self::at_root(&home.join(".noko/web-auth"), origin)
+    }
+
+    pub(super) fn at_root(root: &Path, origin: &str) -> Result<Self, PasskeyError> {
+        if !root.is_absolute()
+            || root == Path::new("/")
+            || root.components().any(|part| part == Component::ParentDir)
         {
             return Err(PasskeyError::StoreUnavailable);
         }
         Ok(Self {
-            path: home.join(".noko/web-auth"),
+            path: root.to_path_buf(),
             origin: origin.to_owned(),
         })
     }

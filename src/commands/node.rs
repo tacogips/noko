@@ -167,7 +167,7 @@ impl NodeCommand {
             };
             let store =
                 noko_plugin::registry::PluginStore::create(&root).map_err(|e| e.to_string())?;
-            let admission = crate::composition::execution::host::plugin_admission(&ctx.home)
+            let admission = crate::composition::execution::host::plugin_admission_for(ctx)
                 .map_err(|e| e.message)?;
             let discovered_source = if self.source.is_none() && self.registry.is_some() {
                 let client = noko_pkg::search::registry_http_client();
@@ -268,7 +268,7 @@ impl NodeCommand {
                 }
                 let store =
                     noko_plugin::registry::PluginStore::open(&root).map_err(|e| e.to_string())?;
-                let admission = crate::composition::execution::host::plugin_admission(&ctx.home)
+                let admission = crate::composition::execution::host::plugin_admission_for(ctx)
                     .map_err(|e| e.message)?;
                 let snapshot = store.read().map_err(|e| e.to_string())?;
                 let lifecycle = noko_plugin::lifecycle::PluginLifecycle::new(&store, &admission);

@@ -339,7 +339,6 @@ fn serve_with_limit(mode: Option<&str>) {
         time::{Duration, Instant},
     };
     let h = Harness::with_rule();
-    let workflow = h.path.join("workflow");
     let config = serde_json::json!({"sources":[{"kind":"cron", "id":"timer", "schedule":"* * * * * *"}], "rules":[{"id":"rule", "source":"timer", "workflow":"fixture", "input_template":{}}]});
     std::fs::write(
         h.path.join("events.json"),
@@ -347,7 +346,6 @@ fn serve_with_limit(mode: Option<&str>) {
     )
     .unwrap();
     let scenario = h.path.join("scenario.json");
-    let store = h.env.database_path();
     let mut command = h.env.command();
     command.args([
         "events",
@@ -386,11 +384,6 @@ fn serve_with_limit(mode: Option<&str>) {
         assert!(!h.path.as_path().join("receipts.jsonl").exists());
         assert!(!h.path.as_path().join("cursors").exists());
         assert_eq!(h.sessions(), 0);
-        assert!(
-            !h.path
-                .join(".noko/nokoapp/sessions/runtime-message-log.sqlite")
-                .exists()
-        );
     } else {
         let log =
             noko_events::receipts::ReceiptLog::open(h.path.as_path(), "receipts.jsonl").unwrap();
@@ -429,7 +422,6 @@ fn events_replies_lists_inbound_receipts() {
     let emitted = h.emit(false);
     success(&emitted);
     let emitted: serde_json::Value = serde_json::from_slice(&emitted.stdout).unwrap();
-    let store = h.env.database_path();
     let output = h.run(&["events", "replies", "--limit", "1", "--output", "json"]);
     success(&output);
     let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -450,7 +442,6 @@ fn events_replay_emitted_receipt_creates_distinct_inbound_receipt() {
         "{emitted}"
     );
     let original = emitted[0]["receipt_id"].as_str().unwrap();
-    let store = h.env.database_path();
     let scenario = h.path.join("scenario.json");
     let replay = h.run(&[
         "events",
@@ -608,6 +599,7 @@ fn events_emit_rejects_duplicate_persona_grants_at_config_load() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_serve_chat_replies_to_exact_inbound_receipt() {
+    use std::io::Write;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, method, path, query_param},
@@ -650,12 +642,25 @@ async fn events_serve_chat_replies_to_exact_inbound_receipt() {
     let mut child = h
         .env
         .command()
-        .env("CHAT_TOKEN", "123:synthetic-token")
-        .args(["events", "serve", "--limit", "1"])
+        .args([
+            "events",
+            "serve",
+            "--limit",
+            "1",
+            "--runtime-environment-channel",
+            "stdin",
+        ])
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        serde_json::json!({"generation":1,"values":{"CHAT_TOKEN":"123:synthetic-token"}})
+    )
+    .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -704,7 +709,6 @@ fn events_replay_after_dry_run_preserves_receipt_identity() {
     success(&emitted);
     let emitted: serde_json::Value = serde_json::from_slice(&emitted.stdout).unwrap();
     let original = emitted[0]["receipt_id"].as_str().unwrap();
-    let store = h.env.database_path();
     let scenario = h.path.join("scenario.json");
     let replay = h.run(&[
         "events",

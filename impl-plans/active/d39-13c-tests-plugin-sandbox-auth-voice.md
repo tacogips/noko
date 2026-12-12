@@ -65,9 +65,9 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 
 ## 7. Completion Criteria
 
-- [ ] All 15 files migrated to `IsolatedNokoEnv` and D39 `config.toml` / DB workflow registration.
-- [ ] All 14 integration test targets pass under scoped nextest.
-- [ ] Every touched `.rs` file `< 1000` lines.
+- [x] All 15 files migrated to `IsolatedNokoEnv` and D39 `config.toml` / DB workflow registration.
+- [x] All 14 integration test targets pass under scoped nextest.
+- [x] Every touched `.rs` file `< 1000` lines.
 
 ## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
 
@@ -105,3 +105,14 @@ Pattern to imitate: `tests/common/config_db.rs:IsolatedNokoEnv`.
 - The required 14-target nextest command ran 115 of 119 tests: 113 passed and two container image probes failed after approximately five seconds. Both pass when focused. The complete aggregate passes all 119 tests with `NEXTEST_TEST_THREADS=2`, but the unrestricted failures remain unclassified; no completion criterion is marked complete pending disposition of that exact gate.
 - Evidence and complete logs are retained in `tmp/d39-config-only-db-workflows/d39-13c-tests-plugin-sandbox-auth-voice/`. Formal reviews and workflow finalization remain downstream.
 - Final package clippy passed. The package formatting check failed on sibling-owned `tests/cli_d39_db_workflows_and_packages.rs`; its owner must format that file before the required check can pass.
+
+### Session 2026-12-12: checkpoint f1b5d2d verification
+
+- The unrestricted 14-target nextest command passed all 119 tests; the package formatting check passed. Complete logs are in the plan-local evidence directory as `step6-f1b5-nextest.log` and `step6-f1b5-fmt.log`.
+- All 15 assigned Rust files are below 1000 lines and contain `#![forbid(unsafe_code)]`. Verification ran on the shared tree; formal reviews and workflow finalization remain downstream.
+
+### Session 2026-12-12: test-integrity finding D39-13C-TI-001
+
+- With `--features voice-test-support`, the focused voice run passed 8 tests, including all five previously unexecuted helper tests; the 14-target aggregate passed 124 tests with none skipped. Logs: `ti-001-focused-01.log` and `ti-001-aggregate-01.log` in the plan-local evidence directory.
+- The required package formatting check failed on sibling-owned `tests/cli_maintenance.rs`; see `ti-001-fmt-01.log`. Its owner must format that file and the check must be rerun. Verification ran on the shared tree; independent review remains downstream.
+- Continuation reran the formatting check; it still fails on the same sibling-owned file. See `ti-001-fmt-02.log` and rerun after its owner formats it.

@@ -1,12 +1,14 @@
+#![forbid(unsafe_code)]
+#[path = "common/config_db.rs"]
+mod config_db;
+
+use config_db::IsolatedNokoEnv;
 use noko_orchestrator::{db, research::ResearchThreadStore};
-use std::{process::Command, sync::Arc};
+use std::sync::Arc;
 #[test]
 fn research_show_json_schema() {
-    let home = tempfile::Builder::new()
-        .prefix("nk-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let home_path = home.path().canonicalize().unwrap();
+    let env = IsolatedNokoEnv::new();
+    let home_path = env.home_dir();
     let clock = Arc::new(noko_clock::SystemClock);
     let db = db::open(
         &home_path.join(".noko/nokoapp/bot/orchestrator.sqlite"),
@@ -15,12 +17,14 @@ fn research_show_json_schema() {
     .unwrap();
     let store = ResearchThreadStore::new(db, clock, noko_redact::Redactor::new()).unwrap();
     let thread = store.create(&"topic:general".parse().unwrap()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+    let output = env
+        .command()
         .args(["research", "show", &thread.to_string(), "--output", "json"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &home_path)
-        .current_dir(&home_path)
+        .env("HOME", env.home_dir())
+        .env("XDG_CONFIG_HOME", env.xdg_dir())
+        .current_dir(home_path)
         .output()
         .unwrap();
     assert!(
@@ -35,7 +39,7 @@ fn research_show_json_schema() {
 }
 
 struct Serve {
-    home: tempfile::TempDir,
+    env: IsolatedNokoEnv,
     child: std::process::Child,
 }
 impl Serve {
@@ -45,11 +49,8 @@ impl Serve {
             process::Stdio,
             time::{Duration, Instant},
         };
-        let home = tempfile::Builder::new()
-            .prefix("nk-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let path = home.path().canonicalize().unwrap();
+        let env = IsolatedNokoEnv::new();
+        let path = env.home_dir().to_path_buf();
         std::fs::create_dir(path.join(".noko")).unwrap();
         let bot_dir = path.join(".noko/nokoapp/bot");
         std::fs::create_dir_all(&bot_dir).unwrap();
@@ -61,27 +62,23 @@ impl Serve {
         std::fs::set_permissions(persona, std::fs::Permissions::from_mode(0o600)).unwrap();
         let scenario = path.join("scenario.json");
         std::fs::write(&scenario, r#"{"mode":"strict","nodes":{"agent":[{"output":{"answer_markdown":"evidence found","cited_doc_keys":[],"needs_research_drone":false,"research_plan":""}}]}}"#).unwrap();
-        let config = path.join(".noko/config.toml");
-        std::fs::write(
-            &config,
-            format!(
-                "[bots]\nenabled = true\nmock_scenario = {:?}\n",
-                scenario.to_str().unwrap()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(config, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_noko"))
+        env.set_config_with_extra(&format!(
+            "[bots]\nenabled = true\nmock_scenario = {:?}\n",
+            scenario.to_str().unwrap()
+        ));
+        let child = env
+            .command()
             .args(["serve", "--port", "0"])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &path)
+            .env("HOME", env.home_dir())
+            .env("XDG_CONFIG_HOME", env.xdg_dir())
             .current_dir(&path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let mut host = Self { home, child };
+        let mut host = Self { env, child };
         let deadline = Instant::now() + Duration::from_secs(20);
         while !noko_orchestrator::host::is_host_running(&path.join(".noko/nokoapp")).unwrap() {
             assert!(
@@ -94,12 +91,14 @@ impl Serve {
         host
     }
     fn run(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_noko"))
+        self.env
+            .command()
             .args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", self.home.path().canonicalize().unwrap())
-            .current_dir(self.home.path())
+            .env("HOME", self.env.home_dir())
+            .env("XDG_CONFIG_HOME", self.env.xdg_dir())
+            .current_dir(self.env.home_dir())
             .output()
             .unwrap()
     }

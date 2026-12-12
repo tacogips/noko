@@ -731,8 +731,8 @@ pub(super) async fn build_with_actions(
         clock: clock.clone(),
         stores: host::plugin_stores(ctx, &working_dir)?,
         admission: {
-            let home = ctx.home.clone();
-            Arc::new(move || host::plugin_admission(&home))
+            let config_path = ctx.config_location().path.clone();
+            Arc::new(move || host::plugin_admission_at(&config_path))
         },
         grants: host::grants_with_inbound(
             ctx,

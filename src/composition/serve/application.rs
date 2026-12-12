@@ -116,7 +116,11 @@ pub(super) async fn build(
     // WebAuthn requires a DNS relying-party identifier. The listener admits
     // localhost as an additional authority only when bound to loopback.
     let passkey_origin = format!("http://localhost:{}", options.port);
-    let passkeys = match PasskeyService::new(&ctx.home, &passkey_origin) {
+    let passkey_root = ctx
+        .runtime_config()
+        .map(|cfg| cfg.paths.web_auth_root.clone())
+        .unwrap_or_else(|_| ctx.home.join(".noko/web-auth"));
+    let passkeys = match PasskeyService::at_root(&passkey_root, &passkey_origin) {
         Ok(service) => Some(Arc::new(service)),
         Err(error) => {
             eprintln!("passkey authentication unavailable: {error}");

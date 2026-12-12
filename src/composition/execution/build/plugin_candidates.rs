@@ -11,7 +11,7 @@ pub(super) fn collect_plugin_candidates(
     if overrides.serve_plugins.is_some() {
         let stores = host::plugin_stores(ctx, working_dir)?;
         let refs: Vec<_> = stores.iter().map(Arc::as_ref).collect();
-        let admission = host::plugin_admission(&ctx.home).map_err(BuildError::Rejected)?;
+        let admission = host::plugin_admission_for(ctx).map_err(BuildError::Rejected)?;
         let resolver = noko_plugin::resolution::PluginResolver::new(&refs, &admission);
         let mut candidates_by_alias =
             BTreeMap::<String, Vec<(noko_workflow::validate::ResolvedPluginAction, bool)>>::new();
@@ -229,7 +229,7 @@ pub(crate) async fn build_standalone_with_overrides(
         use noko_plugin::resolution::{PluginResolver, ResolvedWorkflowAction};
         let stores = host::plugin_stores(ctx, &config.working_dir)?;
         let refs: Vec<_> = stores.iter().map(Arc::as_ref).collect();
-        let admission = host::plugin_admission(&ctx.home).map_err(BuildError::Rejected)?;
+        let admission = host::plugin_admission_for(ctx).map_err(BuildError::Rejected)?;
         let selected = PluginResolver::new(&refs, &admission)
             .resolve(node_ref)
             .map_err(|e| BuildError::Usage(e.to_string()))?;

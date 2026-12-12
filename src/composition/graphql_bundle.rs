@@ -320,7 +320,7 @@ pub(crate) fn plugin_provider(
     .map_err(|e| e.to_string())?;
     Ok(HostPluginProvider::new(
         stores,
-        super::execution::host::plugin_admission(&ctx.home).map_err(|e| e.message)?,
+        super::execution::host::plugin_admission_for(ctx).map_err(|e| e.message)?,
         invocations,
         PluginLaunchHost {
             app_root: ctx.app_root.clone(),

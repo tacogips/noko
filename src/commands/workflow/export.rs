@@ -276,15 +276,29 @@ pub(super) fn export_snapshot_to_dir(
     }
 
     // 2 & 3. Allocate payload directory P and write sorted payloads with O_CREAT | O_EXCL.
-    if !payloads_obj.is_empty() {
+    // Skip nodes that are already inline command nodes in workflow.json so re-importing preserves
+    // the exact inline definition_json and payloads_json round-trip shape.
+    let inline_command_nodes: BTreeSet<String> = workflow
+        .nodes
+        .iter()
+        .chain(workflow.node_registry.iter())
+        .filter_map(|n| match &n.kind {
+            NodeKind::Command(cmd) if cmd.attributes.contains_key("command") => {
+                Some(n.id.as_str().to_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    let exportable_payloads: BTreeMap<&str, &Value> = payloads_obj
+        .iter()
+        .filter(|(k, _)| !inline_command_nodes.contains(k.as_str()))
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    if !exportable_payloads.is_empty() {
         let payload_root = allocate_payload_root(&occupied_roots);
         ensure_dir_chain(&root, std::slice::from_ref(&payload_root))?;
-        let mut sorted_payloads: BTreeMap<&str, &Value> = BTreeMap::new();
-        for (k, v) in payloads_obj {
-            sorted_payloads.insert(k.as_str(), v);
-        }
         let mut used_lower: BTreeSet<String> = BTreeSet::new();
-        for (node_id, payload) in sorted_payloads {
+        for (node_id, payload) in exportable_payloads {
             let filename = allocate_payload_filename(node_id, &mut used_lower);
             let rel_path = format!("{payload_root}/{filename}");
             let mut out_payload = payload.clone();

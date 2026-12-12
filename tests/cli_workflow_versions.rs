@@ -116,7 +116,7 @@ fn workflow_versions_paging_and_usage() {
         command.extend(args);
         assert_eq!(run(&command).status.code(), Some(2), "{command:?}");
     }
-    for n in 0..50 {
+    for n in 0..101 {
         fs::write(&definition, document(&format!("extra-{n}"))).unwrap();
         ok(&["workflow", "update", "fixture", source.to_str().unwrap()]);
     }
