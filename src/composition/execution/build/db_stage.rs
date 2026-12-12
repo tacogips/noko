@@ -354,7 +354,7 @@ impl SharedNodeSource for NoSharedNodes {
 /// + `nodeFile`/prompts/bundle-local assets) into an `AdmittedWorkflow` ready for SQLite persistence.
 pub(crate) fn materialize_bundle_for_db<F>(
     path: &Path,
-    mut parent_resolver: F,
+    parent_resolver: F,
     trusted_ctx: &ValidationContext<'_>,
 ) -> Result<AdmittedWorkflow, DbStageError>
 where
@@ -411,15 +411,56 @@ where
         )));
     }
 
+    struct ParentBackedSharedNodes<'a, F>(&'a std::cell::RefCell<F>);
+    impl<F> SharedNodeSource for ParentBackedSharedNodes<'_, F>
+    where
+        F: FnMut(&str) -> Result<BundleSource, BundleError>,
+    {
+        fn check_activation(&self, workflow_id: &str) -> Result<(), NodeRefError> {
+            (self.0.borrow_mut())(workflow_id)
+                .map(|_| ())
+                .map_err(|e| NodeRefError::Source(format!("shared node not found: {e}")))
+        }
+        fn load_node(&self, workflow_id: &str, node_id: &str) -> Result<Value, NodeRefError> {
+            let source = (self.0.borrow_mut())(workflow_id)
+                .map_err(|e| NodeRefError::Source(format!("shared node not found: {e}")))?;
+            let resolved = load_bundle(source, None, None, MAX_BUNDLE_BYTES, self, |parent_ref| {
+                (self.0.borrow_mut())(parent_ref.as_str())
+            })
+            .map_err(|e| NodeRefError::Source(e.to_string()))?;
+            if let Some(payload) = resolved
+                .node_payloads
+                .iter()
+                .find_map(|(id, value)| (id.as_str() == node_id).then_some(value))
+            {
+                return Ok(payload.clone());
+            }
+            if let Some(node) = resolved
+                .workflow
+                .nodes
+                .iter()
+                .chain(&resolved.workflow.node_registry)
+                .find(|node| node.id.as_str() == node_id)
+            {
+                return serde_json::to_value(node).map_err(|e| NodeRefError::Source(e.to_string()));
+            }
+            Err(NodeRefError::Source(format!(
+                "shared node not found: '{node_id}' in workflow '{workflow_id}'"
+            )))
+        }
+    }
+
     let source = BundleSource::direct(path)
         .map_err(|e| DbStageError::Materialize(format!("open bundle '{}': {e}", path.display())))?;
+    let parent_cell = std::cell::RefCell::new(parent_resolver);
+    let shared_nodes = ParentBackedSharedNodes(&parent_cell);
     let resolved = load_bundle(
         source,
         None,
         None,
         MAX_BUNDLE_BYTES,
-        &NoSharedNodes,
-        |parent_ref| parent_resolver(parent_ref.as_str()),
+        &shared_nodes,
+        |parent_ref| (parent_cell.borrow_mut())(parent_ref.as_str()),
     )
     .map_err(|e| DbStageError::Materialize(format!("load bundle '{}': {e}", path.display())))?;
 

@@ -221,7 +221,10 @@ fn derived_package_runs_and_publishes_with_an_installed_parent() {
 
     // The package source also validates by path.
     let definition = format!("{}/flows/derived-flow", fixture.source(DERIVED));
-    fixture.ok(&fixture.work, &["workflow", "validate", &definition]);
+    fixture.ok(
+        &fixture.work,
+        &["workflow", "validate", "--file", &definition],
+    );
 }
 
 #[test]
@@ -237,10 +240,16 @@ fn installed_derived_package_runs_by_name() {
     // With the source gone, only the installed copy can satisfy the name.
     fs::remove_dir_all(fixture.source(DERIVED)).unwrap();
     assert!(!fixture.work.join(DERIVED).exists());
-    for command in ["run", "temp-run"] {
-        let output = fixture.run_package(command, DERIVED, &user);
-        assert!(output.status.success(), "{command}: {}", text(&output));
-    }
+    let output = fixture.run_package("run", DERIVED, &user);
+    assert!(output.status.success(), "{}", text(&output));
+    // temp-run accepts local paths, not installed package names.
+    let output = fixture.run_package("temp-run", DERIVED, &user);
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(
+        text(&output).contains("package path not found: derived-package"),
+        "{}",
+        text(&output)
+    );
     // The project scope has no such installation.
     let output = fixture.run_package("run", DERIVED, &[]);
     assert!(!output.status.success(), "{}", text(&output));
@@ -267,7 +276,7 @@ fn user_scope_packages_do_not_depend_on_the_working_directory() {
 
     // The installed parent is found from a directory that never installed it.
     let definition = format!("{}/flows/derived-flow", fixture.source(DERIVED));
-    fixture.ok(&elsewhere, &["workflow", "validate", &definition]);
+    fixture.ok(&elsewhere, &["workflow", "validate", "--file", &definition]);
 
     // The recorded relative source is resolved from the lockfile root, and a
     // typed path from the working directory.
@@ -295,7 +304,7 @@ fn user_scope_packages_do_not_depend_on_the_working_directory() {
         &["package", "remove", "parent-package", "--scope", "user"],
     );
     assert!(!fixture.ok(&work, &list).contains("parent-package"));
-    let output = fixture.run_in(&elsewhere, &["workflow", "validate", &definition]);
+    let output = fixture.run_in(&elsewhere, &["workflow", "validate", "--file", &definition]);
     assert!(!output.status.success(), "{}", text(&output));
 }
 
@@ -362,11 +371,28 @@ fn publication_resolves_an_external_node_ref_inside_a_parent() {
             "registry",
         ])
     };
-    install("ref-parent-package");
+    let missing_parent_dependency = fixture.run(&[
+        "package",
+        "install",
+        &fixture.source("ref-parent-package"),
+        "--scope",
+        "user",
+    ]);
+    assert!(
+        !missing_parent_dependency.status.success(),
+        "{}",
+        text(&missing_parent_dependency)
+    );
+    assert!(
+        text(&missing_parent_dependency).contains("shared node not found"),
+        "{}",
+        text(&missing_parent_dependency)
+    );
     let missing = publish("--dry-run");
     assert!(!missing.status.success(), "{}", text(&missing));
 
     install("lender-package");
+    install("ref-parent-package");
     let output = publish("--yes");
     assert!(output.status.success(), "{}", text(&output));
     let record = find(&fixture.work, "package-registry/ref-derived-package.json")

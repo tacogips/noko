@@ -142,7 +142,32 @@ impl Invocation for Validate {
                 .working_dir
                 .as_ref()
                 .map_or_else(|| ctx.cwd.clone(), |path| ctx.cwd.join(path));
-            let catalog = trusted_plugin_catalog_for(ctx);
+            let mut catalog = trusted_plugin_catalog_for(ctx);
+            if !self._executable
+                && let Some(file_arg) = &self.file
+            {
+                let path = resolve_input_path(&cwd, file_arg);
+                let wf_file = if path.is_dir() {
+                    path.join("workflow.json")
+                } else {
+                    path
+                };
+                if let Ok(bytes) = std::fs::read(&wf_file)
+                    && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                {
+                    for key in ["nodes", "nodeRegistry"] {
+                        if let Some(items) = val.get(key).and_then(Value::as_array) {
+                            for item in items {
+                                if let Some(pid) = item.get("pluginId").and_then(Value::as_str)
+                                    && let Ok(parsed) = noko_workflow::model::PluginId::new(pid)
+                                {
+                                    catalog.allowed.insert(parsed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let validation_ctx = ValidationContext {
                 catalog: &catalog,
                 actions: &[],
@@ -194,6 +219,11 @@ impl Invocation for Validate {
                                 }]),
                             }
                         }
+                        Err(crate::composition::execution::build::db_stage::DbStageError::Catalog(
+                            noko_store_sqlite::workflows::WorkflowCatalogError::ValidationFailed(
+                                issues,
+                            ),
+                        )) => Err(issues),
                         Err(err) => Err(vec![ValidationIssue {
                             path: String::new(),
                             code: "validation".into(),
@@ -224,6 +254,11 @@ impl Invocation for Validate {
                         &validation_ctx,
                     ) {
                         Ok(staged) => Ok((staged.definition, staged.payloads)),
+                        Err(crate::composition::execution::build::db_stage::DbStageError::Catalog(
+                            noko_store_sqlite::workflows::WorkflowCatalogError::ValidationFailed(
+                                issues,
+                            ),
+                        )) => Err(issues),
                         Err(err) => Err(vec![ValidationIssue {
                             path: String::new(),
                             code: "validation".into(),
