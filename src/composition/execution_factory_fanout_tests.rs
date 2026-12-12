@@ -25,7 +25,7 @@ async fn run_resume_scenario(drift: bool) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let workflows = root.join(".noko/workflows");
+    let workflows = root.join("seed-workflows");
     for name in ["parent", "worker"] {
         std::fs::create_dir_all(workflows.join(name)).unwrap();
     }
@@ -36,15 +36,26 @@ async fn run_resume_scenario(drift: bool) {
     }).to_string()).unwrap();
     let worker = workflows.join("worker/workflow.json");
     std::fs::write(&worker, r#"{"id":"worker","nodes":[{"id":"worker","kind":"projection"}],"steps":[{"id":"worker","nodeId":"worker"}]}"#).unwrap();
+    let env = crate::composition::execution::resolve::test_support::isolated_config_env(&root, "");
     let ctx = Composition::from_parts(
         Default::default(),
-        Default::default(),
+        env,
         home,
         root.clone(),
         app,
         root.join("noko"),
     );
-    let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
+    let store = LocalSessionStore::open(&ctx).unwrap();
+    if temp.is_some() {
+        crate::composition::execution::resolve::test_support::register_bundle(
+            &store,
+            &workflows.join("parent"),
+        );
+        crate::composition::execution::resolve::test_support::register_bundle(
+            &store,
+            &workflows.join("worker"),
+        );
+    }
     let assembly = build(&ctx, &root, &store, &PluginInvocationRegistry::new())
         .await
         .unwrap();
@@ -151,6 +162,10 @@ async fn run_resume_scenario(drift: bool) {
     assert!(!before.is_empty());
     if drift {
         std::fs::write(&worker, r#"{"id":"worker","nodes":[{"id":"worker","kind":"projection"},{"id":"changed","kind":"projection"}],"steps":[{"id":"worker","nodeId":"worker"}]}"#).unwrap();
+        crate::composition::execution::resolve::test_support::register_bundle(
+            &store,
+            &workflows.join("worker"),
+        );
     }
     let result = provider
         .resume_controlled(

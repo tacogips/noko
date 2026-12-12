@@ -16,7 +16,7 @@ pub(super) async fn run(
             return Err("expected one session id".to_owned());
         }
         let id = SessionId::new(command.positional[0].clone()).map_err(|e| e.to_string())?;
-        let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+        let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
         let owner = crate::composition::session_store::local_session_owner_id();
         let (workflow, snapshot) = store
             .store

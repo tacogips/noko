@@ -297,8 +297,7 @@ impl Command {
                         Some("project") => Some(PackageScope::Project),
                         _ => None,
                     };
-                    let session_store =
-                        LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+                    let session_store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
                     resolve::resolve_db_workflow(
                         ctx,
                         &session_store,

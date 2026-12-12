@@ -25,7 +25,7 @@ fn transaction<T>(
     {
         return Err("work store not found".into());
     }
-    let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+    let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     let mut failure = None;
     store
         .store

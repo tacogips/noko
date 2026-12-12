@@ -9,7 +9,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
     if command.top != TopLevel::Session {
         return Err(format!("loop {} is not yet available", command.action));
     }
-    let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+    let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     match command.action.as_str() {
         "list" | "latest" => {
             let mut sessions = snapshots(&store)?;

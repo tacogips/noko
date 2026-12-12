@@ -422,7 +422,7 @@ mod tests {
             br#"{"id":"flow","nodes":[{"id":"run","kind":"agent"}]}"#,
         )
         .unwrap();
-        let store = LocalSessionStore::open(None, &ctx).unwrap();
+        let store = LocalSessionStore::open(&ctx).unwrap();
         let registry = noko_registry::mutable::MutableRegistry::new(
             app_root.join("workflows"),
             app_root.join("tmp"),

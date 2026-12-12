@@ -11,8 +11,10 @@ async fn serve_rejects_remote_routing_before_starting_bot_host() {
     let home = home.path().canonicalize().unwrap();
     let app_root = home.join(".noko/nokoapp");
     noko_fsafe::ensure_private_dir(&app_root, &Default::default()).unwrap();
+    std::fs::create_dir_all(home.join(".config/noko")).unwrap();
+    std::fs::create_dir_all(home.join(".config/noko")).unwrap();
     noko_fsafe::write_private(
-        &home.join(".noko/config.toml"),
+        &home.join(".config/noko/config.toml"),
         b"[autonomousPool]\nenabled = true\n[bots]\nenabled = true\n",
     )
     .unwrap();
@@ -51,9 +53,16 @@ async fn serve_rejects_remote_routing_before_starting_bot_host() {
         })
         .unwrap();
     drop(store);
-    let error = run(&ctx, ServeOptions::default(), CancellationToken::new())
-        .await
-        .unwrap_err();
+    let error = run(
+        &ctx,
+        ServeOptions {
+            port: 0,
+            ..ServeOptions::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
     assert!(error.contains("autonomy configuration error"), "{error}");
     assert!(error.contains("remote roleRouting target"), "{error}");
     assert!(!app_root.join("bot/host.mode").exists());
@@ -165,8 +174,9 @@ async fn serve_starts_enabled_topic_and_joins_on_cancellation() {
     std::fs::create_dir(&home).unwrap();
     let app_root = home.join(".noko/nokoapp");
     noko_fsafe::ensure_private_dir(&app_root, &Default::default()).unwrap();
+    std::fs::create_dir_all(home.join(".config/noko")).unwrap();
     noko_fsafe::write_private(
-        &home.join(".noko/config.toml"),
+        &home.join(".config/noko/config.toml"),
         b"[autonomousPool]\nenabled = true\n",
     )
     .unwrap();
@@ -232,8 +242,10 @@ async fn serve_rejects_enabled_pool_without_hosts_before_bot_lease() {
     let home = home.path().canonicalize().unwrap();
     let app_root = home.join(".noko/nokoapp");
     noko_fsafe::ensure_private_dir(&app_root, &Default::default()).unwrap();
+    std::fs::create_dir_all(home.join(".config/noko")).unwrap();
+    std::fs::create_dir_all(home.join(".config/noko")).unwrap();
     noko_fsafe::write_private(
-        &home.join(".noko/config.toml"),
+        &home.join(".config/noko/config.toml"),
         b"[autonomousPool]\nenabled = true\n[bots]\nenabled = true\n",
     )
     .unwrap();
@@ -263,9 +275,16 @@ async fn serve_rejects_enabled_pool_without_hosts_before_bot_lease() {
         })
         .unwrap();
     drop(store);
-    let error = run(&ctx, ServeOptions::default(), CancellationToken::new())
-        .await
-        .unwrap_err();
+    let error = run(
+        &ctx,
+        ServeOptions {
+            port: 0,
+            ..ServeOptions::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         error
             .contains("AUTONOMY_NOT_AVAILABLE: autonomous pools are not available in this release"),

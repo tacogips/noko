@@ -15,9 +15,10 @@ fn admin_scope() -> ViewScope {
 }
 
 fn context(root: &std::path::Path) -> Composition {
+    let env = crate::composition::execution::resolve::test_support::isolated_config_env(root, "");
     Composition::from_parts(
         Default::default(),
-        Default::default(),
+        env,
         root.into(),
         root.into(),
         root.join("app"),
@@ -28,7 +29,7 @@ fn fixture() -> (tempfile::TempDir, Composition, LocalSessionStore) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let ctx = context(&root);
-    let store = LocalSessionStore::open(None, &ctx).unwrap();
+    let store = LocalSessionStore::open(&ctx).unwrap();
     (dir, ctx, store)
 }
 fn save(
@@ -179,6 +180,7 @@ fn instance_providers_persist_filter_redact_and_select_profile() {
         r#"{"id":"flow","nodes":[]}"#,
     )
     .unwrap();
+    crate::composition::execution::resolve::test_support::register_bundle(&store, &workflow);
     let views = views(&ctx, &store, "team");
     let created = views.instances.view(InstanceViewAction::Create, json!({"identity":"demo", "workflow":"flow", "configuration":{"environmentVariables":{"TOKEN":"value"}}})).unwrap();
     assert_eq!(

@@ -93,7 +93,7 @@ impl Fixture {
     }
     fn config(&self, server: &MockServer) {
         private_file(
-            &self.home.join(".noko/config.toml"),
+            &self.home.join(".config/noko/config.toml"),
             &format!(
                 "[plugin.catalog]\nregistry_id='main'\nurl='{}/index.json'\nkeys=['ed25519:{}']\n",
                 server.uri(),
@@ -109,13 +109,6 @@ async fn tui_install_verifies_catalog_archive_digest() {
         let server = MockServer::start().await;
         let f = Fixture::new("", false, bad, true);
         f.config(&server);
-        let config = f.home.join(".noko/config.toml");
-        let original = fs::read_to_string(&config).unwrap();
-        fs::write(
-            &config,
-            original.replace(&server.uri(), "http://127.0.0.1:1"),
-        )
-        .unwrap();
         Mock::given(method("GET"))
             .and(path("/index.json"))
             .respond_with(ResponseTemplate::new(200).set_body_json(&f.index))
@@ -128,10 +121,7 @@ async fn tui_install_verifies_catalog_archive_digest() {
             .await;
         let app = f.home.join(".noko/app");
         fs::create_dir_all(&app).unwrap();
-        let env = noko_sandbox::EnvMap::from([(
-            "NOKO_PLUGIN_REGISTRY_URL".into(),
-            format!("{}/index.json", server.uri()),
-        )]);
+        let env = noko_sandbox::EnvMap::new();
         let result = dispatch(
             &app,
             "tui.plugin",

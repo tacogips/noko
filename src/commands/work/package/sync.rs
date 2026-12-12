@@ -281,7 +281,7 @@ pub(super) fn run_sync(
     scope: SyncScope,
     output_json: bool,
 ) -> Result<ExitStatus, String> {
-    let session_store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+    let session_store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     let plugin_catalog = default_plugin_catalog();
     let validation_ctx = ValidationContext {
         catalog: &plugin_catalog,

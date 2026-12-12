@@ -350,7 +350,8 @@ mod composition_events_tests {
                 .unwrap_err()
                 .contains("requires egress approval")
         );
-        let path = home.join(".noko/config.toml");
+        noko_fsafe::ensure_private_dir(&home.join(".config/noko"), &Default::default()).unwrap();
+        let path = home.join(".config/noko/config.toml");
         let receipt = ApprovalReceipt {
             release_id: release,
             installed_dir_digest: digest,

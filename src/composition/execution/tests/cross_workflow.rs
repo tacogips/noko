@@ -144,7 +144,17 @@ impl Host {
     }
 
     async fn execution_with(&self, name: &str, overrides: HostOverrides) -> LocalExecution {
-        let store = LocalSessionStore::open(Some(&self.root.join("sessions")), &self.ctx).unwrap();
+        let store = LocalSessionStore::open(&self.ctx).unwrap();
+        if let Ok(entries) = std::fs::read_dir(self.ctx.app_root.join("workflows/workflows")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.join("workflow.json").is_file() {
+                    crate::composition::execution::resolve::test_support::register_bundle(
+                        &store, &path,
+                    );
+                }
+            }
+        }
         let (execution, _, _) = build_with_overrides(
             &self.ctx,
             LocalExecutionConfig {
@@ -153,9 +163,7 @@ impl Host {
                 store,
                 artifact_root: self.ctx.app_root.join("artifacts"),
                 scenario: None,
-                workflow_ref: WorkflowRef::Path(
-                    self.ctx.app_root.join("workflows/workflows").join(name),
-                ),
+                workflow_ref: WorkflowRef::Registered(name.to_owned()),
                 scope: WorkflowScope::Auto,
             },
             &overrides,

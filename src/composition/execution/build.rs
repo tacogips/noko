@@ -253,9 +253,14 @@ pub(super) async fn build_with_actions(
         };
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let selected_catalog = selected.is_some();
-    let resolved = match selected {
-        Some(selected) => selected,
-        None => resolve::resolve(config.workflow_ref, &working_dir, &app_root, config.scope)?,
+    let WorkflowRef::Registered(workflow_id) = config.workflow_ref;
+    let (resolved, staged_temp) = match selected {
+        Some(selected) => (selected, None),
+        None => {
+            let (resolved, stage) =
+                resolve::stage_db_catalog(ctx, &config.store, &workflow_id, config.scope, true)?;
+            (resolved, Some(stage))
+        }
     };
     let ResolvedCatalog {
         catalog,
@@ -403,7 +408,7 @@ pub(super) async fn build_with_actions(
     }
     let default_container = ctx
         .default_container_overrides()
-        .map_err(|e| rejected(&e.to_string()))?;
+        .map_err(|e| rejected(e.to_string()))?;
     let mut container_use = container::precheck(
         &definition,
         &registry,
@@ -699,7 +704,7 @@ pub(super) async fn build_with_actions(
     }));
     let default_container_overrides = ctx
         .default_container_overrides()
-        .map_err(|e| rejected(&e.to_string()))?;
+        .map_err(|e| rejected(e.to_string()))?;
     let native = ServerNativeHost::from_qualified_host_config(
         nodes,
         inventory.clone(),
@@ -932,6 +937,7 @@ pub(super) async fn build_with_actions(
             monitored,
             identity,
             temporary: None,
+            staged_catalog: staged_temp,
             callee_preparer: Some(preparer),
             native_lifecycle,
         },

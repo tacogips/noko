@@ -145,10 +145,6 @@ async fn launch_with_synthetic_apple(
     std::fs::copy("/usr/bin/true", &cli).unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::set_permissions(root.join("app"), std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::create_dir(root.join("home/.noko")).unwrap();
-    let config = root.join("home/.noko/config.toml");
-    std::fs::write(&config, format!("[sandbox.apple_container]\nenabled=true\ncli_path={:?}\nallowed_versions=['9.9.9']\ntrust_admin_group=true\n", cli.to_str().unwrap())).unwrap();
-    std::fs::set_permissions(config, std::fs::Permissions::from_mode(0o600)).unwrap();
     let registry = root.join("app/containers.toml");
     std::fs::write(&registry, format!("[profiles.fixture]\nruntime='apple-container'\nimage='synthetic:local'\nrunnerPath={:?}\n", cli.to_str().unwrap())).unwrap();
     std::fs::set_permissions(registry, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -165,18 +161,33 @@ async fn launch_with_synthetic_apple(
         json!({"nodeType":"container","container":container}).to_string(),
     )
     .unwrap();
+    let mut extra_toml = format!(
+        "[sandbox.apple_container]\nenabled=true\ncli_path={:?}\nallowed_versions=['9.9.9']\ntrust_admin_group=true\n",
+        cli.to_str().unwrap()
+    );
+    if let Some(name) = default_profile {
+        extra_toml.push_str(&format!(
+            "\n[sandbox.default_container]\nprofile = {:?}\n",
+            name
+        ));
+    }
+    let env = crate::composition::execution::resolve::test_support::isolated_config_env(
+        &root,
+        &extra_toml,
+    );
     let ctx = Composition::from_parts(
         Default::default(),
-        default_profile
-            .map(|name| ("NOKO_DEFAULT_CONTAINER_PROFILE".into(), name.into()))
-            .into_iter()
-            .collect(),
+        env,
         root.join("home"),
         root.join("work"),
         root.join("app"),
         root.join("noko"),
     );
-    let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
+    let store = LocalSessionStore::open(&ctx).unwrap();
+    let wf_id = crate::composition::execution::resolve::test_support::register_bundle(
+        &store,
+        &root.join("workflow"),
+    );
     let runner = Arc::new(FakeRunner::default());
     let (execution, name, _) = build_with_actions(
         &ctx,
@@ -186,7 +197,7 @@ async fn launch_with_synthetic_apple(
             store,
             artifact_root: ctx.app_root.join("artifacts"),
             scenario: None,
-            workflow_ref: WorkflowRef::Path(root.join("workflow")),
+            workflow_ref: WorkflowRef::Registered(wf_id),
             scope: WorkflowScope::Auto,
         },
         vec![],

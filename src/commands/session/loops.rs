@@ -10,7 +10,7 @@ use noko_store_sqlite::workflows::PackageScope;
 mod promote_capture;
 
 pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, String> {
-    let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+    let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     if command.action == "promote" {
         let reference = command.positional.first().ok_or("missing workflow")?;
         let scope = match command.value("scope") {

@@ -85,9 +85,8 @@ impl SpecialistRunner for EnvironmentRunner<'_> {
             let variables = noko_graphql::registry::WorkflowJsonObject::new(variables)
                 .ok_or("variables must be an object")?;
             let runtime_cfg = self.ctx.runtime_config().map_err(|e| e.to_string())?;
-            let store =
-                crate::composition::session_store::LocalSessionStore::open_configured(self.ctx)
-                    .map_err(|e| e.to_string())?;
+            let store = crate::composition::session_store::LocalSessionStore::open(self.ctx)
+                .map_err(|e| e.to_string())?;
             let cwd_ctx = Composition {
                 cwd: cwd.to_path_buf(),
                 ..self.ctx.clone()
@@ -286,8 +285,7 @@ mod tests {
             root.join("noko"),
         );
         {
-            let store = crate::composition::session_store::LocalSessionStore::open_configured(&ctx)
-                .unwrap();
+            let store = crate::composition::session_store::LocalSessionStore::open(&ctx).unwrap();
             let catalog = noko_workflow::validate::PluginCatalog::default();
             let validation_ctx = noko_workflow::validate::ValidationContext {
                 catalog: &catalog,
@@ -313,8 +311,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let store =
-            crate::composition::session_store::LocalSessionStore::open_configured(&ctx).unwrap();
+        let store = crate::composition::session_store::LocalSessionStore::open(&ctx).unwrap();
         let (_, snapshot) = store
             .store
             .try_load_owned_snapshot(

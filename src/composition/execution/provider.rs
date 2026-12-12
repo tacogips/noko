@@ -41,6 +41,8 @@ pub(crate) struct LocalExecution {
     pub(super) monitored: Arc<dyn StepExecutionDriver>,
     pub(super) identity: String,
     pub(super) temporary: Option<tempfile::TempDir>,
+    #[allow(dead_code)] // Keeps staged DB catalog bundle alive for this execution.
+    pub(super) staged_catalog: Option<tempfile::TempDir>,
     pub(super) callee_preparer: Option<Arc<super::external_callee::CalleePreparer>>,
     #[allow(dead_code)] // Keeps native execution resources alive for this host.
     pub(super) native_lifecycle: Option<Arc<noko_adapter::NativeLifecycle>>,
@@ -140,6 +142,7 @@ impl LocalExecution {
             monitored,
             identity,
             temporary: None,
+            staged_catalog: None,
             callee_preparer: None,
             native_lifecycle: None,
         })

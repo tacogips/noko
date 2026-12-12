@@ -94,7 +94,7 @@ impl Invocation for Lifecycle {
         _: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
-            let store = match LocalSessionStore::open_configured(ctx) {
+            let store = match LocalSessionStore::open(ctx) {
                 Ok(store) => store,
                 Err(err) => {
                     eprintln!("{err}");
@@ -232,7 +232,7 @@ mod tests {
             root.join("app"),
             root.join("noko"),
         );
-        let store = LocalSessionStore::open_configured(&ctx).unwrap();
+        let store = LocalSessionStore::open(&ctx).unwrap();
         let catalog = PluginCatalog::default();
         let vctx = ValidationContext {
             catalog: &catalog,

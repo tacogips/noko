@@ -11,7 +11,7 @@ pub(super) async fn run(
     event_root: std::path::PathBuf,
     command: &super::Command,
 ) -> Result<ExitStatus, String> {
-    let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+    let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     let routine_root =
         store_path.map_or_else(|| "default".into(), |p| p.to_string_lossy().into_owned());
     let schema = crate::commands::services::graphql::schema::build_schema(

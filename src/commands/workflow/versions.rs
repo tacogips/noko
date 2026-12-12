@@ -103,7 +103,7 @@ impl Invocation for Versions {
         Box::pin(async move {
             let mut error_status = ExitStatus::Failure;
             let result = (|| -> Result<Value, String> {
-                let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+                let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
                 let snapshot = load_visible_db_snapshot(ctx, &store, &self.args[0], None, true)?;
 
                 let adapter = |expected_revision| SqliteDefinitionStore {

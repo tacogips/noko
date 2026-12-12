@@ -97,7 +97,7 @@ impl Invocation for List {
         _: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
-            let store = match LocalSessionStore::open_configured(ctx) {
+            let store = match LocalSessionStore::open(ctx) {
                 Ok(store) => store,
                 Err(err) => {
                     eprintln!("{err}");

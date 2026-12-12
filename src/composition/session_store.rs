@@ -20,8 +20,6 @@ pub(crate) fn local_session_owner_id() -> String {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SessionStoreError {
-    #[error("session store path is not a directory: {0}")]
-    NotADirectory(PathBuf),
     #[error(transparent)]
     Config(#[from] ConfigAdmissionError),
     #[error(transparent)]
@@ -38,7 +36,7 @@ pub(crate) struct LocalSessionStore {
 
 impl LocalSessionStore {
     /// Open the single configured SQLite database (`[paths].database`) from `config.toml`.
-    pub(crate) fn open_configured(ctx: &Composition) -> Result<Self, SessionStoreError> {
+    pub(crate) fn open(ctx: &Composition) -> Result<Self, SessionStoreError> {
         let db_path = ctx.runtime_config()?.paths.database.clone();
         Self::open_db_file(&db_path)
     }
@@ -65,31 +63,7 @@ impl LocalSessionStore {
         })
     }
 
-    /// Transitional Wave-2 shim: delegates `None` to `open_configured(ctx)`.
-    pub(crate) fn open(path: Option<&Path>, ctx: &Composition) -> Result<Self, SessionStoreError> {
-        let Some(path) = path else {
-            return Self::open_configured(ctx);
-        };
-        let dir = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            ctx.cwd.join(path)
-        };
-        let looks_like_database = dir
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| {
-                ["db", "sqlite", "sqlite3"]
-                    .iter()
-                    .any(|suffix| ext.eq_ignore_ascii_case(suffix))
-            });
-        if looks_like_database || matches!(std::fs::metadata(&dir), Ok(meta) if meta.is_file()) {
-            return Err(SessionStoreError::NotADirectory(dir));
-        }
-        Self::open_db_file(&dir.join("runtime-message-log.sqlite"))
-    }
-
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn database_path(&self) -> &Path {
         &self.database_path
@@ -101,9 +75,26 @@ mod tests {
     use super::*;
 
     fn context(root: &Path) -> Composition {
+        use std::os::unix::fs::PermissionsExt;
+        let xdg = root.join("xdg");
+        let noko_cfg_dir = xdg.join("noko");
+        std::fs::create_dir_all(&noko_cfg_dir).unwrap();
+        std::fs::set_permissions(&noko_cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db_path = root.join("data/db/noko.sqlite");
+        let cfg_path = noko_cfg_dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[paths]\ndatabase = {:?}\n",
+                db_path.to_string_lossy().as_ref()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let env = [("XDG_CONFIG_HOME".into(), xdg.to_string_lossy().into_owned())].into();
         Composition::from_parts(
             Default::default(),
-            Default::default(),
+            env,
             root.into(),
             root.into(),
             root.join("app"),
@@ -112,33 +103,13 @@ mod tests {
     }
 
     #[test]
-    fn session_store_rejects_file_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let file = root.join("file");
-        std::fs::write(&file, b"test").unwrap();
-        let ctx = context(&root);
-        for path in [
-            &file,
-            &root.join("missing.db"),
-            &root.join("missing.sqlite"),
-            &root.join("missing.sqlite3"),
-        ] {
-            assert!(matches!(
-                LocalSessionStore::open(Some(path), &ctx),
-                Err(SessionStoreError::NotADirectory(_))
-            ));
-        }
-    }
-
-    #[test]
     fn session_store_creates_private_dir() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let ctx = context(&root);
-        let store = LocalSessionStore::open_configured(&ctx).unwrap();
-        let expected_db = root.join(".noko/nokoapp/sessions/runtime-message-log.sqlite");
+        let store = LocalSessionStore::open(&ctx).unwrap();
+        let expected_db = root.join("data/db/noko.sqlite");
         assert_eq!(store.database_path(), expected_db.as_path());
         let dir = expected_db.parent().unwrap();
         for path in [dir, &dir.join(".noko/session-locks")] {

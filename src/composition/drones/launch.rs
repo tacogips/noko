@@ -324,8 +324,14 @@ impl DroneLauncher for LocalDroneLauncher {
                 &self.topic_root,
                 plan.caps.is_mutating(),
             )?;
-            let store = LocalSessionStore::open(Some(&root.join("sessions")), &self.context)
-                .map_err(|e| LaunchError(e.to_string()))?;
+            let store =
+                LocalSessionStore::open_db_file(&root.join("sessions/runtime-message-log.sqlite"))
+                    .map_err(|e| LaunchError(e.to_string()))?;
+            let workflow_id = crate::composition::execution::resolve::seed_bundle_into_db(
+                &store,
+                &root.join("workflow"),
+            )
+            .map_err(LaunchError)?;
             let bridge = noko_runner::library_events::LibraryEvents::new(
                 noko_session::SessionId::new(format!("drone-{}", plan.drone_id))
                     .map_err(|e| LaunchError(e.to_string()))?,
@@ -368,7 +374,7 @@ impl DroneLauncher for LocalDroneLauncher {
                     store,
                     artifact_root: root.join("artifacts"),
                     scenario: self.scenario.clone(),
-                    workflow_ref: WorkflowRef::DefinitionDir(root.join("workflow")),
+                    workflow_ref: WorkflowRef::Registered(workflow_id),
                     scope: noko_registry::catalog::WorkflowScope::Auto,
                 },
                 policy,

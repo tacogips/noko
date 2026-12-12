@@ -25,7 +25,7 @@ pub(super) async fn run(action: &str, args: &[String], ctx: &Composition) -> Exi
         eprintln!("missing session id");
         return ExitStatus::Failure;
     };
-    let store = match LocalSessionStore::open_configured(ctx) {
+    let store = match LocalSessionStore::open(ctx) {
         Ok(store) => store,
         Err(error) => {
             eprintln!("{error}");

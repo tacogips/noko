@@ -148,7 +148,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
         .parent()
         .ok_or("configured database path has no parent directory")?
         .to_path_buf();
-    let _store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+    let _store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     let lock_root = noko_fsafe::Root::open(&dir.join(".noko/session-locks"), false, None)
         .map_err(|e| e.to_string())?;
     let registry = SessionExecutionLockRegistry::new(lock_root, db_path.clone());

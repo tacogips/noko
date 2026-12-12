@@ -32,8 +32,6 @@ pub(crate) struct LocalEventDispatcher {
     pub ctx: Arc<Composition>,
     pub persona_grants: persona_grants::Grants,
     pub sources: Vec<EventSourceSpec>,
-    pub definition_dir: Option<PathBuf>,
-    pub session_store: Option<PathBuf>,
     pub artifact_root: Option<PathBuf>,
     pub scenario: Option<PathBuf>,
     pub scope: WorkflowScope,
@@ -93,17 +91,10 @@ impl LocalEventDispatcher {
             .iter()
             .find(|s| s.id() == event.source_id && rule.source == event.source_id)
             .ok_or("event source does not match rule")?;
-        let selected = resolve::resolve(
-            resolve::classify(
-                &rule.workflow,
-                self.definition_dir.as_deref(),
-                &self.ctx.cwd,
-            ),
-            &self.ctx.cwd,
-            &self.ctx.app_root,
-            self.scope,
-        )
-        .map_err(|_| "workflow resolution failed")?;
+        let store = LocalSessionStore::open(&self.ctx).map_err(|_| "session store unavailable")?;
+        let (selected, _stage) =
+            resolve::stage_db_catalog(&self.ctx, &store, &rule.workflow, self.scope, false)
+                .map_err(|_| "workflow resolution failed")?;
         let owner = local_owner().id().to_owned();
         let (_, bundle) = selected
             .catalog
@@ -149,8 +140,6 @@ impl LocalEventDispatcher {
         let variables =
             WorkflowJsonObject::new(rendered).ok_or("input template must be an object")?;
         let overrides = execution_overrides(&self.serve_plugins, grant);
-        let store = LocalSessionStore::open(self.session_store.as_deref(), &self.ctx)
-            .map_err(|_| "session store unavailable")?;
         let (execution, workflow_name, _) = build::build_with_overrides(
             &self.ctx,
             LocalExecutionConfig {
@@ -162,11 +151,7 @@ impl LocalEventDispatcher {
                     .clone()
                     .unwrap_or_else(|| self.ctx.app_root.join("artifacts")),
                 scenario: self.scenario.clone(),
-                workflow_ref: resolve::classify(
-                    &rule.workflow,
-                    self.definition_dir.as_deref(),
-                    &self.ctx.cwd,
-                ),
+                workflow_ref: resolve::WorkflowRef::Registered(rule.workflow.clone()),
                 scope: self.scope,
             },
             &overrides,
@@ -389,18 +374,20 @@ mod tests {
             std::fs::create_dir(path).unwrap();
         }
         std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let config_dir = home.join(".noko");
-        std::fs::create_dir(&config_dir).unwrap();
+        let config_dir = home.join(".config/noko");
+        std::fs::create_dir_all(&config_dir).unwrap();
         let config = config_dir.join("config.toml");
         std::fs::write(&config, "[[events.persona_router]]\nbinding='rule'\nworkflow='fixture'\ncaller='local:owner'\ntenant='source'\nscope='rule'\npersonas=['alpha']\n").unwrap();
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
         let catalog = ["alpha".to_owned()].into();
         let persona_grants = persona_grants::load(&home, &catalog).unwrap();
+        let env =
+            crate::composition::execution::resolve::test_support::isolated_config_env(&root, "");
         let dispatcher = LocalEventDispatcher {
             persona_grants,
             ctx: Arc::new(Composition::from_parts(
                 Default::default(),
-                Default::default(),
+                env,
                 home,
                 root.clone(),
                 app_root,
@@ -409,8 +396,6 @@ mod tests {
             sources: vec![
                 serde_json::from_value(json!({"kind":"webhook", "id":"source"})).unwrap(),
             ],
-            definition_dir: None,
-            session_store: Some(root.join("sessions")),
             artifact_root: None,
             scenario: None,
             scope: WorkflowScope::Auto,
@@ -429,7 +414,7 @@ mod tests {
         let mut rule = EventRule {
             id: "rule".into(),
             source: "source".into(),
-            workflow: workflow.to_string_lossy().into_owned(),
+            workflow: "fixture".into(),
             input_template: json!({}),
         };
         std::fs::write(
@@ -437,12 +422,21 @@ mod tests {
             json!({"id":"fixture", "nodes":[{"id":"n", "kind":"plugin", "pluginId":"noko/json-compose", "version":"1", "config":{"payload":{"ok":true}}}], "steps":[{"id":"s", "nodeId":"n"}]}).to_string(),
         )
         .unwrap();
+        let seed_store = LocalSessionStore::open(&dispatcher.ctx).unwrap();
+        crate::composition::execution::resolve::test_support::register_bundle(
+            &seed_store,
+            &workflow,
+        );
         let unrelated = dispatcher.launch(&event, &rule).await;
         assert!(
             unrelated.is_ok(),
             "unrelated dispatch failed: {unrelated:?}"
         );
         std::fs::write(workflow.join("workflow.json"), json!({"id":"fixture", "nodes":[{"id":"n", "kind":"plugin", "pluginId":"noko/chat-persona-router", "version":"1", "config":{"personas":[{"id":"alpha"}], "defaultPersonaId":"alpha"}}], "steps":[{"id":"s", "nodeId":"n"}]}).to_string()).unwrap();
+        crate::composition::execution::resolve::test_support::register_bundle(
+            &seed_store,
+            &workflow,
+        );
         let authority = dispatcher
             .persona_grants
             .select("rule", "fixture", "local:owner");

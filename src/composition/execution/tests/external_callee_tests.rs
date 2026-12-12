@@ -1,5 +1,5 @@
 use super::*;
-use crate::composition::execution::resolve::{WorkflowRef, resolve};
+use crate::composition::execution::resolve::{self, WorkflowRef};
 use noko_workflow::model::WorkflowId;
 
 #[test]
@@ -220,7 +220,19 @@ fn external_callee_resolves_catalog_bundle_and_rejects_missing() {
         r#"{"id":"worker","nodes":[],"steps":[]}"#,
     )
     .unwrap();
-    let resolved = resolve(WorkflowRef::Path(dir), &root, &root, WorkflowScope::Auto).unwrap();
+    let env = resolve::test_support::isolated_config_env(&root, "");
+    let ctx = crate::composition::Composition::from_parts(
+        Default::default(),
+        env,
+        root.clone(),
+        root.clone(),
+        root.join("app"),
+        root.join("noko"),
+    );
+    let store = crate::composition::session_store::LocalSessionStore::open(&ctx).unwrap();
+    resolve::test_support::register_bundle(&store, &dir);
+    let (resolved, _stage) =
+        resolve::stage_db_catalog(&ctx, &store, "worker", WorkflowScope::Auto, false).unwrap();
     let resolver = CatalogCalleeResolver {
         catalog: resolved.catalog,
         owner: ExecutionPrincipal::local_host_owner(),
@@ -294,19 +306,16 @@ impl Project {
             .to_string(),
         )
         .unwrap();
+        let env = resolve::test_support::isolated_config_env(&root, "");
         let ctx = crate::composition::Composition::from_parts(
             Default::default(),
-            Default::default(),
+            env,
             home,
             project,
             app,
             root.join("noko"),
         );
-        let store = crate::composition::session_store::LocalSessionStore::open(
-            Some(&root.join("sessions")),
-            &ctx,
-        )
-        .unwrap();
+        let store = crate::composition::session_store::LocalSessionStore::open(&ctx).unwrap();
         Self {
             _temp: temp,
             ctx,
@@ -314,6 +323,17 @@ impl Project {
             scenario,
             worker,
             parent_name: "parent".into(),
+        }
+    }
+    fn sync_workflows_to_db(&self) {
+        let workflows = self.ctx.cwd.join(".noko/workflows");
+        if let Ok(entries) = std::fs::read_dir(&workflows) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.join("workflow.json").is_file() {
+                    resolve::test_support::register_bundle(&self.store, &path);
+                }
+            }
         }
     }
     async fn build(
@@ -326,6 +346,7 @@ impl Project {
         Arc<noko_store_sqlite::SqliteStore>,
         tempfile::TempDir,
     ) {
+        self.sync_workflows_to_db();
         let database = self.store.store.clone();
         let result = crate::composition::execution::build::build(
             &self.ctx,
@@ -335,11 +356,7 @@ impl Project {
                 store: self.store,
                 artifact_root: self.ctx.app_root.join("artifacts"),
                 scenario: Some(self.scenario),
-                workflow_ref: if self.parent_name == "parent-directory" {
-                    WorkflowRef::Path(self.ctx.cwd.join(".noko/workflows").join(&self.parent_name))
-                } else {
-                    WorkflowRef::Registered(self.parent_name)
-                },
+                workflow_ref: WorkflowRef::Registered(self.parent_name),
                 scope: WorkflowScope::Auto,
             },
         )
@@ -425,14 +442,10 @@ fn session_count(store: &noko_store_sqlite::SqliteStore) -> i64 {
 
 #[test]
 fn external_callee_worker_drift_after_interruption_is_rejected() {
-    let mut project = Project::new();
-    let workflows = project.ctx.cwd.join(".noko/workflows");
-    std::fs::rename(workflows.join("parent"), workflows.join("parent-directory")).unwrap();
-    project.parent_name = "parent-directory".into();
-    let scoped_workflows = workflows.join("parent-directory/.noko/workflows");
-    std::fs::create_dir_all(&scoped_workflows).unwrap();
-    let worker = scoped_workflows.join("worker");
-    std::fs::rename(&project.worker, &worker).unwrap();
+    let project = Project::new();
+    let ctx_clone = project.ctx.clone();
+    let scenario_clone = project.scenario.clone();
+    let worker = project.worker.clone();
     std::fs::write(
         &project.scenario,
         serde_json::json!({"mode":"strict","nodes":{
@@ -452,11 +465,7 @@ fn external_callee_worker_drift_after_interruption_is_rejected() {
         let task = tokio::spawn(async move {
             launch_execution
                 .launch(
-                    {
-                        let mut input = project_input();
-                        input.workflow_name = "parent-directory".into();
-                        input
-                    },
+                    project_input(),
                     noko_graphql::execution::LaunchControls {
                         cancel: None,
                         session_started: Some(tx),
@@ -531,7 +540,34 @@ fn external_callee_worker_drift_after_interruption_is_rejected() {
     std::fs::write(worker.join("workflow.json"), serde_json::json!({
         "id":"worker","nodes":[{"id":"w1","kind":"agent","prompt":"changed","agentSandbox":"read-only","agentToolPolicy":{"preset":"none"}}]
     }).to_string()).unwrap();
-    let error = resume();
+    let fresh_store =
+        crate::composition::session_store::LocalSessionStore::open(&ctx_clone).unwrap();
+    resolve::test_support::register_bundle(&fresh_store, &worker);
+    let fresh_execution = runtime
+        .block_on(crate::composition::execution::build::build(
+            &ctx_clone,
+            crate::composition::execution::build::LocalExecutionConfig {
+                sandbox_policy: None,
+                working_dir: ctx_clone.cwd.clone(),
+                store: fresh_store,
+                artifact_root: ctx_clone.app_root.join("artifacts"),
+                scenario: Some(scenario_clone),
+                workflow_ref: WorkflowRef::Registered("parent".into()),
+                scope: WorkflowScope::Auto,
+            },
+        ))
+        .unwrap();
+    let error = runtime
+        .block_on(fresh_execution.resume(
+            noko_graphql::execution::ResumeSessionInput {
+                workflow_id: "parent".into(),
+                session_id: session_id.clone(),
+                manager_session_id: None,
+            },
+            noko_graphql::execution::LaunchControls::default(),
+        ))
+        .err()
+        .expect("the resume must be refused");
     assert_eq!(error.code, "EXTERNAL_CALLEE_DRIFT");
     let entries = noko_session::NestedInvocationStore::list_by_parent(
         store.as_ref(),
@@ -609,11 +645,29 @@ async fn external_callee_resume_prepares_healthy_callees_independently() {
             .replace("worker", "worker2"),
     )
     .unwrap();
+    let ctx_clone = project.ctx.clone();
+    let scenario_clone = project.scenario.clone();
     let (execution, _, _temp) = project.build().await;
     let execution = execution.unwrap();
     let trusted = execution.factory.resolve("parent", None).unwrap();
-    std::fs::remove_dir_all(worker2).unwrap();
-    let preparer = execution.callee_preparer.as_ref().unwrap();
+    let fresh_store =
+        crate::composition::session_store::LocalSessionStore::open(&ctx_clone).unwrap();
+    noko_store_sqlite::workflows::delete_user_workflow(&fresh_store.store, "worker2").unwrap();
+    let fresh_execution = crate::composition::execution::build::build(
+        &ctx_clone,
+        crate::composition::execution::build::LocalExecutionConfig {
+            sandbox_policy: None,
+            working_dir: ctx_clone.cwd.clone(),
+            store: fresh_store,
+            artifact_root: ctx_clone.app_root.join("artifacts"),
+            scenario: Some(scenario_clone),
+            workflow_ref: WorkflowRef::Registered("parent".into()),
+            scope: WorkflowScope::Auto,
+        },
+    )
+    .await
+    .unwrap();
+    let preparer = fresh_execution.callee_preparer.as_ref().unwrap();
     preparer.prepare_resume(&trusted.definition).await.unwrap();
     assert_eq!(preparer.resolver.prepared.lock().unwrap().len(), 1);
 }

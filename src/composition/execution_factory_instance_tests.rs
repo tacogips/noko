@@ -18,12 +18,13 @@ async fn composed_instance_recovery_rejects_drift_and_resumes_unchanged() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let flow = root.join(".noko/workflows/fixture");
+    let flow = root.join("seed-workflows/fixture");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"run","kind":"projection"}],"steps":[{"id":"run","nodeId":"run"}]}"#).unwrap();
+    let env = crate::composition::execution::resolve::test_support::isolated_config_env(&root, "");
     let ctx = Composition::from_parts(
         Default::default(),
-        Default::default(),
+        env,
         home,
         root.clone(),
         app_root,
@@ -48,7 +49,8 @@ async fn composed_instance_recovery_rejects_drift_and_resumes_unchanged() {
         .unwrap()
     };
     save(&instance);
-    let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
+    let store = LocalSessionStore::open(&ctx).unwrap();
+    crate::composition::execution::resolve::test_support::register_bundle(&store, &flow);
     let provider = build(&ctx, &root, &store, &PluginInvocationRegistry::new())
         .await
         .unwrap()
@@ -121,12 +123,13 @@ async fn composed_instance_applies_configured_loop_limit_to_runner() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let flow = root.join(".noko/workflows/fixture");
+    let flow = root.join("seed-workflows/fixture");
     std::fs::create_dir_all(&flow).unwrap();
     std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","defaults":{"maxLoopIterations":2},"nodes":[{"id":"run","kind":"projection"}],"steps":[{"id":"run","nodeId":"run"}],"transitions":[{"fromStepId":"run","target":{"kind":"local","toStepId":"run"}}]}"#).unwrap();
+    let env = crate::composition::execution::resolve::test_support::isolated_config_env(&root, "");
     let ctx = Composition::from_parts(
         Default::default(),
-        Default::default(),
+        env,
         home,
         root.clone(),
         app_root,
@@ -148,7 +151,8 @@ async fn composed_instance_applies_configured_loop_limit_to_runner() {
         |_| Ok(Some(instance)),
     )
     .unwrap();
-    let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
+    let store = LocalSessionStore::open(&ctx).unwrap();
+    crate::composition::execution::resolve::test_support::register_bundle(&store, &flow);
     let provider = build(&ctx, &root, &store, &PluginInvocationRegistry::new())
         .await
         .unwrap()

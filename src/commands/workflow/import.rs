@@ -146,12 +146,12 @@ pub(super) fn discover_import_sources(
                     entry.display()
                 ));
             }
-            if entry_meta.is_dir()
-                && matches!(std::fs::symlink_metadata(entry.join("workflow.json")), Ok(m) if m.is_file())
-            {
-                discovered.push(entry);
-                found_in_dir += 1;
-            } else if entry_meta.is_file() && is_supported_workflow_file(&entry) {
+            let is_bundle_dir = entry_meta.is_dir()
+                && matches!(
+                    std::fs::symlink_metadata(entry.join("workflow.json")),
+                    Ok(m) if m.is_file()
+                );
+            if is_bundle_dir || (entry_meta.is_file() && is_supported_workflow_file(&entry)) {
                 discovered.push(entry);
                 found_in_dir += 1;
             }
@@ -231,7 +231,7 @@ impl Invocation for Import {
         _: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
-            let store = match LocalSessionStore::open_configured(ctx) {
+            let store = match LocalSessionStore::open(ctx) {
                 Ok(store) => store,
                 Err(err) => {
                     eprintln!("{err}");
@@ -289,7 +289,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let ctx = test_ctx(&root);
-        let store = LocalSessionStore::open_configured(&ctx).unwrap();
+        let store = LocalSessionStore::open(&ctx).unwrap();
 
         let dir = root.join("legacy-dir");
         std::fs::create_dir_all(dir.join("valid-wf")).unwrap();

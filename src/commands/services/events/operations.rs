@@ -55,8 +55,6 @@ fn dispatcher(
             ..ctx.clone()
         }),
         sources: cfg.0.sources.clone(),
-        definition_dir: None,
-        session_store: None,
         artifact_root: Some(artifact_root),
         scenario: path("mock-scenario"),
         scope: match cmd.option("scope") {
@@ -107,7 +105,7 @@ pub(super) async fn run(
                     Some("user") => Some(noko_store_sqlite::workflows::PackageScope::User),
                     _ => None,
                 };
-                let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+                let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
                 let errors: Vec<String> = cfg
                     .0
                     .rules
@@ -147,7 +145,7 @@ pub(super) async fn run(
         return Ok((value(&rows)?, true));
     }
     if cmd.op == "replies" {
-        let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+        let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
         let rows = store
             .store
             .list_inbound_receipts(limit(cmd) as u32)
@@ -428,13 +426,9 @@ async fn serve(
     } else {
         None
     };
+    let _ = temporary_store;
     let options = crate::composition::serve::ServeOptions {
         port: 0,
-        session_store: temporary_store
-            .as_ref()
-            .map(|dir| dir.path().canonicalize())
-            .transpose()
-            .map_err(|e| e.to_string())?,
         working_dir: Some(ctx.cwd.clone()),
         events: Some((cfg, dispatcher)),
         event_serve_plugins: Some(serve_plugins),

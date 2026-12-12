@@ -90,7 +90,7 @@ impl Invocation for CopyWorkflow {
                 {
                     return Err("invalid workflow name".into());
                 }
-                let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+                let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
                 let reference = self.source.as_deref().unwrap_or(&self.name);
                 let snapshot = load_visible_db_snapshot(ctx, &store, reference, self.scope, false)?;
 

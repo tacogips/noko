@@ -48,8 +48,7 @@ pub(super) async fn build(
         )
         .canonicalize()
         .map_err(|e| e.to_string())?;
-    let store = LocalSessionStore::open(options.session_store.as_deref(), ctx)
-        .map_err(|e| e.to_string())?;
+    let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     // The owner lock protects active executions while the listener reclaims
     // state belonging to terminal or unknown sessions at startup.
     sweep_native_state(&ctx.app_root, store.store.as_ref())?;

@@ -96,8 +96,7 @@ impl Command {
 
         let target = scope(&runtime_ctx, &cwd, self.option("scope"))?;
         let selected_scope = target.db_scope();
-        let session_store =
-            LocalSessionStore::open_configured(&runtime_ctx).map_err(|e| e.to_string())?;
+        let session_store = LocalSessionStore::open(&runtime_ctx).map_err(|e| e.to_string())?;
 
         let (entry_workflow_id, snapshot, include_ephemeral) = if path.is_dir() || path.is_file() {
             prepare_ephemeral_package_run(
@@ -632,7 +631,7 @@ async fn execute_db_workflow(
         .store
         .load_owned_snapshot(
             &noko_session::SessionId::new(&payload.session_id).map_err(|e| e.to_string())?,
-            &local_owner().id(),
+            local_owner().id(),
         )
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "session snapshot unavailable after execution".to_owned())?;

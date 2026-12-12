@@ -91,21 +91,19 @@ async fn try_fixture_inner(
             .to_string(),
     )
     .unwrap();
+    let env = resolve::test_support::isolated_config_env(&root, "");
     let ctx = Composition::from_parts(
         Default::default(),
-        Default::default(),
+        env,
         home,
         cwd.clone(),
         app_root.clone(),
         root.join("noko"),
     );
-    let selected = resolve::resolve(
-        WorkflowRef::Path(workflow.clone()),
-        &cwd,
-        &app_root,
-        WorkflowScope::Auto,
-    )
-    .unwrap();
+    let store = LocalSessionStore::open(&ctx).unwrap();
+    let wf_id = resolve::test_support::register_bundle(&store, &workflow);
+    let (selected, _stage) =
+        resolve::stage_db_catalog(&ctx, &store, &wf_id, WorkflowScope::Auto, false).unwrap();
     let reply = TrustedInboundReply {
         destination: "room-a".into(),
         capability: "cap-a".into(),
@@ -179,7 +177,6 @@ async fn try_fixture_inner(
                 .any(|scope| scope == "noko/chat-persona-router")
         );
     }
-    let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
     let execution = build_with_actions(
         &ctx,
         LocalExecutionConfig {
@@ -188,7 +185,7 @@ async fn try_fixture_inner(
             store,
             artifact_root: app_root.join("artifacts"),
             scenario: None,
-            workflow_ref: WorkflowRef::Path(workflow),
+            workflow_ref: WorkflowRef::Registered(wf_id),
             scope: WorkflowScope::Auto,
         },
         vec![],
@@ -332,15 +329,16 @@ async fn build_fixture(
         std::fs::create_dir(path).unwrap();
     }
     std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let env = resolve::test_support::isolated_config_env(&root, "");
     let ctx = Composition::from_parts(
         Default::default(),
-        Default::default(),
+        env,
         home,
         cwd.clone(),
         app_root.clone(),
         root.join("noko"),
     );
-    let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
+    let store = LocalSessionStore::open(&ctx).unwrap();
     let workflow = if name == "unadmitted" {
         let workflow = root.join("unadmitted");
         std::fs::create_dir(&workflow).unwrap();
@@ -362,6 +360,7 @@ async fn build_fixture(
             .join("tests/fixtures/run")
             .join(name)
     };
+    let wf_id = resolve::test_support::register_bundle(&store, &workflow);
     let result = crate::composition::execution::build::build(
         &ctx,
         LocalExecutionConfig {
@@ -370,7 +369,7 @@ async fn build_fixture(
             store,
             artifact_root: app_root.join("artifacts"),
             scenario: scenario.map(|s| workflow.join(s)),
-            workflow_ref: WorkflowRef::Path(workflow),
+            workflow_ref: WorkflowRef::Registered(wf_id),
             scope: WorkflowScope::Auto,
         },
     )
@@ -393,26 +392,24 @@ async fn native_nodes_wired_into_local_build() {
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(root.join("workflow/workflow.json"), r#"{"id":"fixture","nodes":[{"id":"n","nodeFile":"node.json"}],"steps":[{"id":"s","nodeId":"n"}]}"#).unwrap();
     std::fs::write(root.join("workflow/node.json"), r#"{"nodeType":"container","container":{"runtime":"default","command":["/bin/echo","hello"]}}"#).unwrap();
+    let mut env = resolve::test_support::isolated_config_env(
+        &root,
+        "[sandbox.default_container]\nruntime = \"docker\"\nimage = \"fixture:latest\"\n",
+    );
+    env.insert(
+        "PATH".into(),
+        root.join("bin").to_string_lossy().into_owned(),
+    );
     let ctx = Composition::from_parts(
         Default::default(),
-        [
-            (
-                "PATH".into(),
-                root.join("bin").to_string_lossy().into_owned(),
-            ),
-            ("NOKO_DEFAULT_CONTAINER_RUNTIME".into(), "docker".into()),
-            (
-                "NOKO_DEFAULT_CONTAINER_IMAGE".into(),
-                "fixture:latest".into(),
-            ),
-        ]
-        .into(),
+        env,
         root.join("home"),
         root.join("work"),
         root.join("app"),
         root.join("noko"),
     );
-    let store = LocalSessionStore::open(Some(&root.join("guard-sessions")), &ctx).unwrap();
+    let store = LocalSessionStore::open(&ctx).unwrap();
+    let wf_id = resolve::test_support::register_bundle(&store, &root.join("workflow"));
     let guarded = build_with_actions(
         &ctx,
         LocalExecutionConfig {
@@ -421,7 +418,7 @@ async fn native_nodes_wired_into_local_build() {
             store,
             artifact_root: ctx.app_root.join("artifacts"),
             scenario: None,
-            workflow_ref: WorkflowRef::Path(root.join("workflow")),
+            workflow_ref: WorkflowRef::Registered(wf_id.clone()),
             scope: WorkflowScope::Auto,
         },
         vec![],
@@ -447,7 +444,7 @@ async fn native_nodes_wired_into_local_build() {
         ));
     }
     drop(guarded);
-    let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
+    let store = LocalSessionStore::open(&ctx).unwrap();
     let overrides = HostOverrides {
         native_test_runner: Some(Arc::new(FakeNativeRunner)),
         container_inventory_runner: Some(Arc::new(
@@ -463,7 +460,7 @@ async fn native_nodes_wired_into_local_build() {
             store,
             artifact_root: ctx.app_root.join("artifacts"),
             scenario: None,
-            workflow_ref: WorkflowRef::Path(root.join("workflow")),
+            workflow_ref: WorkflowRef::Registered(wf_id),
             scope: WorkflowScope::Auto,
         },
         vec![],
@@ -492,27 +489,25 @@ async fn node_file_container_storage_policy_is_checked_before_dispatch() {
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(root.join("workflow/workflow.json"), r#"{"id":"fixture","nodes":[{"id":"n","nodeFile":"node.json"}],"steps":[{"id":"s","nodeId":"n"}]}"#).unwrap();
     std::fs::write(root.join("workflow/node.json"), r#"{"nodeType":"container","container":{"runtime":"default","command":["/bin/echo","hello"]}}"#).unwrap();
+    let mut env = resolve::test_support::isolated_config_env(
+        &root,
+        "[sandbox.default_container]\nruntime = \"docker\"\nimage = \"fixture:latest\"\n",
+    );
+    env.insert(
+        "PATH".into(),
+        root.join("bin").to_string_lossy().into_owned(),
+    );
+    env.insert("NOKO_CONTAINER_MIN_FREE_MIB".into(), "invalid".into());
     let ctx = Composition::from_parts(
         Default::default(),
-        [
-            (
-                "PATH".into(),
-                root.join("bin").to_string_lossy().into_owned(),
-            ),
-            ("NOKO_DEFAULT_CONTAINER_RUNTIME".into(), "docker".into()),
-            (
-                "NOKO_DEFAULT_CONTAINER_IMAGE".into(),
-                "fixture:latest".into(),
-            ),
-            ("NOKO_CONTAINER_MIN_FREE_MIB".into(), "invalid".into()),
-        ]
-        .into(),
+        env,
         root.join("home"),
         root.join("work"),
         root.join("app"),
         root.join("noko"),
     );
-    let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
+    let store = LocalSessionStore::open(&ctx).unwrap();
+    let wf_id = resolve::test_support::register_bundle(&store, &root.join("workflow"));
     let result = build_with_actions(
         &ctx,
         LocalExecutionConfig {
@@ -521,7 +516,7 @@ async fn node_file_container_storage_policy_is_checked_before_dispatch() {
             store,
             artifact_root: ctx.app_root.join("artifacts"),
             scenario: None,
-            workflow_ref: WorkflowRef::Path(root.join("workflow")),
+            workflow_ref: WorkflowRef::Registered(wf_id),
             scope: WorkflowScope::Auto,
         },
         vec![],

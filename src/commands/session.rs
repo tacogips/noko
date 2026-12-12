@@ -208,10 +208,7 @@ impl Invocation for Command {
                         step.to_owned()
                     } else if let Some(gate) = self.value("from-gate") {
                         use noko_session::SessionStore;
-                        let store =
-                            crate::composition::session_store::LocalSessionStore::open_configured(
-                                ctx,
-                            )
+                        let store = crate::composition::session_store::LocalSessionStore::open(ctx)
                             .map_err(|e| e.to_string())?;
                         let session =
                             noko_session::SessionId::new(id.clone()).map_err(|e| e.to_string())?;

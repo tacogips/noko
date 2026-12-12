@@ -20,7 +20,7 @@ pub(super) async fn run(
     operation: Option<String>,
     variables: serde_json::Value,
 ) -> Result<ExitStatus, String> {
-    let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+    let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     let event_root = ctx
         .runtime_config()
         .map_err(|e| e.to_string())?

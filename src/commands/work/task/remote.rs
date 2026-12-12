@@ -248,7 +248,7 @@ async fn do_takeover(
         _ => return Err(failure("invalid workflow scope")),
     };
     let runtime_cfg = ctx.runtime_config().map_err(usage)?;
-    let store = LocalSessionStore::open_configured(ctx).map_err(failure)?;
+    let store = LocalSessionStore::open(ctx).map_err(failure)?;
     let working_ctx = Composition {
         cwd: working_dir.clone(),
         ..ctx.clone()

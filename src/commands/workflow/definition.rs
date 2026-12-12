@@ -288,7 +288,7 @@ impl Invocation for Definition {
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
             let result = (|| -> Result<Value, String> {
-                let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+                let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
                 let all = self.flags.contains("all-workflows");
                 let snapshots: Vec<AdmittedDbSnapshot> = if all {
                     let filter = WorkflowListFilter {
@@ -834,7 +834,7 @@ mod tests {
             root.join("app"),
             root.join("noko"),
         );
-        let store = LocalSessionStore::open_configured(&ctx).unwrap();
+        let store = LocalSessionStore::open(&ctx).unwrap();
         let snapshot = AdmittedDbSnapshot {
             record: WorkflowRecord {
                 id: "pkg-wf".into(),

@@ -107,6 +107,12 @@ impl PackageDbSyncHook for SqlitePackageDbSyncHook {
             DbSyncOperation::Remove => PackageSyncOperation::Remove,
         };
 
+        let before_lock_digest = context
+            .before_lock_digest
+            .as_deref()
+            .map(normalize_lock_digest);
+        let after_lock_digest = normalize_lock_digest(&context.after_lock_digest);
+
         let store_root_str = context.canonical_store_root.to_string_lossy().into_owned();
 
         let (owner, admitted_workflows): (PackageOwner, Vec<AdmittedWorkflow>) = match op {
@@ -165,7 +171,7 @@ impl PackageDbSyncHook for SqlitePackageDbSyncHook {
                                     parent_id,
                                     guard,
                                     &context.canonical_store_root,
-                                    context.before_lock_digest.as_deref(),
+                                    before_lock_digest,
                                 )
                             },
                             &validation_ctx,
@@ -195,7 +201,7 @@ impl PackageDbSyncHook for SqlitePackageDbSyncHook {
             &store,
             op,
             &owner,
-            &context.after_lock_digest,
+            after_lock_digest,
             &admitted_workflows,
             Some(&context.transaction_id),
         ) {
@@ -213,7 +219,7 @@ impl PackageDbSyncHook for SqlitePackageDbSyncHook {
                     &store,
                     op,
                     &owner,
-                    &context.after_lock_digest,
+                    after_lock_digest,
                     &admitted_workflows,
                     Some(&context.transaction_id),
                 )
@@ -229,7 +235,7 @@ impl PackageDbSyncHook for SqlitePackageDbSyncHook {
             intent_digest: prepared.intent_digest,
             store_scope: self.scope.as_str().to_owned(),
             canonical_store_root: store_root_str,
-            after_lock_digest: context.after_lock_digest.clone(),
+            after_lock_digest: after_lock_digest.to_owned(),
         }))
     }
 
@@ -271,6 +277,10 @@ impl PackageDbSyncHook for SqlitePackageDbSyncHook {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+}
+
+fn normalize_lock_digest(raw: &str) -> &str {
+    raw.strip_prefix("sha256:").unwrap_or(raw)
 }
 
 fn parent_err(msg: impl Into<String>) -> BundleError {
@@ -326,7 +336,9 @@ pub(crate) fn resolve_parent_under_held_guard(
                         "same-store dependency not synced to database; run 'noko package sync'",
                     )
                 })?;
-            if held_before_lock_digest != Some(sync_state.lock_digest.as_str()) {
+            if held_before_lock_digest.map(normalize_lock_digest)
+                != Some(sync_state.lock_digest.as_str())
+            {
                 return Err(parent_err(
                     "same-store dependency lock digest does not match database sync state",
                 ));

@@ -216,7 +216,7 @@ impl ManagerCommand {
     async fn execute_inner(&self, ctx: &Composition) -> Result<serde_json::Value, String> {
         noko_fsafe::ensure_private_dir(&ctx.app_root, &Default::default())
             .map_err(|e| e.to_string())?;
-        let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+        let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
         let mut input = serde_json::Map::new();
         for (option, field) in [
             ("--workflow", "workflowId"),

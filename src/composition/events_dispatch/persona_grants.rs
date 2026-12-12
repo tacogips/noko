@@ -111,8 +111,8 @@ mod tests {
     #[test]
     fn validates_config_and_exact_binding() {
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(".noko");
-        std::fs::create_dir(&dir).unwrap();
+        let dir = home.path().join(".config/noko");
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         let entry = "[[events.persona_router]]\nbinding='a'\nworkflow='work'\ncaller='local:owner'\ntenant='source'\nscope='a'\npersonas=['alpha']\n";
         std::fs::write(&path, entry).unwrap();

@@ -258,9 +258,8 @@ impl Command {
                     .options
                     .get("workflow")
                     .ok_or("--workflow is required")?;
-                let session_store =
-                    crate::composition::session_store::LocalSessionStore::open_configured(ctx)
-                        .map_err(|e| e.to_string())?;
+                let session_store = crate::composition::session_store::LocalSessionStore::open(ctx)
+                    .map_err(|e| e.to_string())?;
                 let cwd_ctx = Composition {
                     cwd: cwd.clone(),
                     ..ctx.clone()
@@ -339,7 +338,7 @@ fn specialist_cards_from_db(
     ctx: &Composition,
     cwd: &Path,
 ) -> Result<Vec<noko_registry::compact::SpecialistCard>, String> {
-    let store = crate::composition::session_store::LocalSessionStore::open_configured(ctx)
+    let store = crate::composition::session_store::LocalSessionStore::open(ctx)
         .map_err(|e| e.to_string())?;
     let visibility = crate::composition::execution::resolve::caller_visibility_for(cwd, None);
     let filter = noko_store_sqlite::workflows::WorkflowListFilter {

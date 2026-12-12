@@ -21,6 +21,8 @@ pub(super) fn operands(path: &str) -> Option<&'static str> {
         "noko workflow register" => "<path> --mutable [options]",
         "noko workflow update" => "<workflow> <source> [options]",
         "noko workflow delete"
+        | "noko workflow show"
+        | "noko workflow export"
         | "noko workflow activate"
         | "noko workflow deactivate"
         | "noko workflow checkout"

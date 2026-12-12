@@ -194,8 +194,8 @@ mod tests {
         std::fs::set_permissions(root.join("app"), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(root.join("input"), std::fs::Permissions::from_mode(0o711))
             .unwrap();
-        std::fs::create_dir(root.join("home/.noko")).unwrap();
-        noko_fsafe::write_private(&root.join("home/.noko/config.toml"), format!("[media.tools]\ncontainer='media'\n[sandbox.apple_container]\nenabled=true\ncli_path={:?}\nallowed_versions=['9.9.9']\ntrust_admin_group=true\n", cli.to_str().unwrap()).as_bytes()).unwrap();
+        std::fs::create_dir_all(root.join("home/.config/noko")).unwrap();
+        noko_fsafe::write_private(&root.join("home/.config/noko/config.toml"), format!("[media.tools]\ncontainer='media'\n[sandbox.apple_container]\nenabled=true\ncli_path={:?}\nallowed_versions=['9.9.9']\ntrust_admin_group=true\n", cli.to_str().unwrap()).as_bytes()).unwrap();
         noko_fsafe::write_private(
             &root.join("app/containers.toml"),
             format!(
@@ -269,8 +269,8 @@ mod tests {
     #[tokio::test]
     async fn media_tools_fail_closed_on_macos() {
         let temp = tempfile::tempdir().unwrap();
-        let config_dir = temp.path().join(".noko");
-        std::fs::create_dir(&config_dir).unwrap();
+        let config_dir = temp.path().join(".config/noko");
+        std::fs::create_dir_all(&config_dir).unwrap();
         noko_fsafe::write_private(
             &config_dir.join("config.toml"),
             b"[media.tools]\ncontainer='media'\n",
@@ -320,8 +320,8 @@ mod tests {
     #[tokio::test]
     async fn malformed_media_tools_are_rejected_before_apple_admission() {
         let temp = tempfile::tempdir().unwrap();
-        let config_dir = temp.path().join(".noko");
-        std::fs::create_dir(&config_dir).unwrap();
+        let config_dir = temp.path().join(".config/noko");
+        std::fs::create_dir_all(&config_dir).unwrap();
         noko_fsafe::write_private(&config_dir.join("config.toml"), b"[media.tools]\n").unwrap();
         let ctx = Composition::from_parts(
             Default::default(),
@@ -360,8 +360,8 @@ mod tests {
     async fn rejects_config_with_public_permissions() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join(".noko");
-        std::fs::create_dir(&dir).unwrap();
+        let dir = temp.path().join(".config/noko");
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(&path, "[media.tools]\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();

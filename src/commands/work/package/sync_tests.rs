@@ -162,7 +162,7 @@ async fn install_update_remove_sync_db_and_reject_user_conflict() {
     assert_eq!(status, ExitStatus::Success);
 
     // Verify workflow row exists in SQLite with exact scoped PackageOwner.
-    let store = LocalSessionStore::open_configured(&ctx).unwrap();
+    let store = LocalSessionStore::open(&ctx).unwrap();
     let vis = CallerVisibility {
         project_store_root: Some(project.join(".noko").to_string_lossy().into_owned()),
         requested_scope: Some(DbPackageScope::Project),
@@ -293,7 +293,7 @@ async fn package_sync_reconciles_idempotently_and_fails_closed_on_unsynced_or_co
     let status = run_sync(&ctx, SyncScope::Project, true).unwrap();
     assert_eq!(status, ExitStatus::Success);
 
-    let store = LocalSessionStore::open_configured(&ctx).unwrap();
+    let store = LocalSessionStore::open(&ctx).unwrap();
     let vis = CallerVisibility {
         project_store_root: Some(project.join(".noko").to_string_lossy().into_owned()),
         requested_scope: Some(DbPackageScope::Project),
@@ -375,7 +375,7 @@ async fn temp_run_uses_ephemeral_tables_and_rejects_invalid_secondary_workflow()
         ExitStatus::Success
     );
 
-    let store = LocalSessionStore::open_configured(&ctx).unwrap();
+    let store = LocalSessionStore::open(&ctx).unwrap();
     let rows = list_visible_workflows(&store.store, &WorkflowListFilter::default()).unwrap();
     assert!(
         rows.is_empty(),

@@ -61,7 +61,7 @@ impl Invocation for WorkflowCall {
                 execution::{provider::ResolvedCaller, resolve},
                 session_store::{LocalSessionStore, SessionStoreError},
             };
-            let store = match LocalSessionStore::open_configured(ctx) {
+            let store = match LocalSessionStore::open(ctx) {
                 Ok(store) => store,
                 Err(error) => {
                     eprintln!("{error}");

@@ -50,8 +50,8 @@ mod tests {
     fn reads_private_config_and_rejects_invalid_inputs() {
         let home = tempfile::tempdir().unwrap();
         assert_eq!(binary_directory(home.path()).unwrap(), None);
-        let dir = home.path().join(".noko");
-        std::fs::create_dir(&dir).unwrap();
+        let dir = home.path().join(".config/noko");
+        std::fs::create_dir_all(&dir).unwrap();
         let config = dir.join("config.toml");
         let write = |text: &str, mode| {
             std::fs::write(&config, text).unwrap();

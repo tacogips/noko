@@ -35,7 +35,11 @@ fn prepared_host(root: PathBuf) -> Host {
     let temp = tempfile::tempdir_in(&root).unwrap();
     let ctx = Composition::from_parts(
         Default::default(),
-        Default::default(),
+        [(
+            "XDG_CONFIG_HOME".into(),
+            root.join("xdg").to_string_lossy().into_owned(),
+        )]
+        .into(),
         root.join("home"),
         root.join("work"),
         root.join("app"),

@@ -8,7 +8,6 @@ use std::{num::NonZeroUsize, sync::Arc};
 struct Harness {
     _temp: tempfile::TempDir,
     ctx: Composition,
-    workflow: std::path::PathBuf,
 }
 
 impl Harness {
@@ -34,28 +33,29 @@ impl Harness {
             "steps": [{"id":"s", "nodeId":"s"}, {"id":"next", "nodeId":"next"}],
             "transitions": [{"fromStepId":"s", "target":{"kind":"local", "toStepId":"next"}}]
         }).to_string()).unwrap();
-        Self {
-            _temp: temp,
-            ctx: Composition::from_parts(
-                Default::default(),
-                Default::default(),
-                home,
-                cwd,
-                app_root,
-                root.join("noko"),
-            ),
-            workflow,
-        }
+        let env =
+            crate::composition::execution::resolve::test_support::isolated_config_env(&root, "");
+        let ctx = Composition::from_parts(
+            Default::default(),
+            env,
+            home,
+            cwd,
+            app_root,
+            root.join("noko"),
+        );
+        let store = LocalSessionStore::open(&ctx).unwrap();
+        crate::composition::execution::resolve::test_support::register_bundle(&store, &workflow);
+        Self { _temp: temp, ctx }
     }
 
     fn config(&self) -> LocalExecutionConfig {
         LocalExecutionConfig {
             sandbox_policy: None,
             working_dir: self.ctx.cwd.clone(),
-            store: LocalSessionStore::open(None, &self.ctx).unwrap(),
+            store: LocalSessionStore::open(&self.ctx).unwrap(),
             artifact_root: self.ctx.app_root.join("artifacts"),
             scenario: None,
-            workflow_ref: WorkflowRef::Path(self.workflow.clone()),
+            workflow_ref: WorkflowRef::Registered("fixture".into()),
             scope: WorkflowScope::Auto,
         }
     }

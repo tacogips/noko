@@ -135,7 +135,7 @@ impl Invocation for SelfImprove {
                 Err(_) => return usage("invalid --source-session-id"),
             };
 
-            let local_store = match LocalSessionStore::open_configured(ctx) {
+            let local_store = match LocalSessionStore::open(ctx) {
                 Ok(store) => store,
                 Err(error) => {
                     eprintln!("{error}");

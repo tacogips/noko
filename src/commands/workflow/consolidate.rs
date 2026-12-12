@@ -94,7 +94,7 @@ impl Invocation for Consolidate {
                 eprintln!("source-origin does not match a source");
                 return ExitStatus::Failure;
             }
-            let store = match LocalSessionStore::open_configured(ctx) {
+            let store = match LocalSessionStore::open(ctx) {
                 Ok(store) => store,
                 Err(err) => {
                     eprintln!("{err}");

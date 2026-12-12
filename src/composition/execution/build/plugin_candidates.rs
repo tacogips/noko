@@ -256,11 +256,44 @@ pub(crate) async fn build_standalone_with_overrides(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("standalone");
     let workflow = serde_json::json!({"id":"standalone", "nodes":[node.clone()], "steps":[{"id":node_id,"nodeId":node_id}]});
-    std::fs::write(temporary.path().join("workflow.json"), workflow.to_string())
+    let bundle_dir = temporary.path().join("standalone");
+    std::fs::create_dir(&bundle_dir).map_err(|e| BuildError::Usage(e.to_string()))?;
+    std::fs::write(bundle_dir.join("workflow.json"), workflow.to_string())
         .map_err(|e| BuildError::Usage(e.to_string()))?;
-    config.workflow_ref = WorkflowRef::Path(temporary.path().to_owned());
+    let empty_dir = temporary.path().join("empty");
+    std::fs::create_dir(&empty_dir).map_err(|e| BuildError::Usage(e.to_string()))?;
+    let catalog = noko_registry::catalog::Catalog::new(
+        empty_dir.clone(),
+        empty_dir.clone(),
+        noko_registry::mutable::MutableRegistry::new(
+            empty_dir.join("temporary-workflows"),
+            empty_dir.join("t"),
+        ),
+    )
+    .with_direct_sources(vec![noko_registry::catalog::DirectSource {
+        scope: noko_registry::catalog::CatalogScope::Project,
+        name: "standalone".into(),
+        directory: bundle_dir,
+    }]);
+    let entry = catalog
+        .list()
+        .map_err(|e| BuildError::Resolution(ResolutionError::Catalog(e)))?
+        .into_iter()
+        .find(|e| {
+            e.source == noko_registry::catalog::CatalogSource::Direct
+                && e.candidate.workflow_name == "standalone"
+        })
+        .ok_or(BuildError::Resolution(ResolutionError::UnknownWorkflow))?;
+    let selected = ResolvedCatalog {
+        catalog: Arc::new(catalog),
+        name: "standalone".into(),
+        origin: entry.candidate.origin_id,
+        id: noko_workflow::model::WorkflowId::new("standalone")
+            .map_err(|e| BuildError::Usage(e.to_string()))?,
+    };
+    config.workflow_ref = WorkflowRef::Registered("standalone".into());
     let (mut execution, name, id) =
-        build_with_actions(ctx, config, actions, &[], overrides, None).await?;
+        build_with_actions(ctx, config, actions, &[], overrides, Some(selected)).await?;
     execution.temporary = Some(temporary);
     Ok((execution, name, id))
 }

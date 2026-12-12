@@ -174,7 +174,7 @@ mod tests {
     }
 
     fn write_config(root: &Path, contents: &str, mode: u32) {
-        let dir = root.join(".noko");
+        let dir = root.join(".config/noko");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(&path, contents).unwrap();

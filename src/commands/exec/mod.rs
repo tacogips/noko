@@ -125,7 +125,7 @@ async fn run(
     let runtime_cfg = ctx
         .runtime_config()
         .map_err(|e| format!("INVALID_EXECUTION: {e}"))?;
-    let store = LocalSessionStore::open_configured(ctx).map_err(|e| match e {
+    let store = LocalSessionStore::open(ctx).map_err(|e| match e {
         crate::composition::session_store::SessionStoreError::Config(err) => {
             format!("INVALID_EXECUTION: {err}")
         }

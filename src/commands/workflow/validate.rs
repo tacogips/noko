@@ -164,7 +164,7 @@ impl Invocation for Validate {
                                     "unknown parent workflow '{parent_id}'"
                                 ))));
                             }
-                            let store = LocalSessionStore::open_configured(ctx).map_err(|e| {
+                            let store = LocalSessionStore::open(ctx).map_err(|e| {
                                 BundleError::Shared(NodeRefError::Source(e.to_string()))
                             })?;
                             resolve_db_parent(ctx, &store, &visibility, parent_id)
@@ -202,7 +202,7 @@ impl Invocation for Validate {
                     }
                 } else {
                     let id = self.id.as_deref().unwrap_or_default();
-                    let store = match LocalSessionStore::open_configured(ctx) {
+                    let store = match LocalSessionStore::open(ctx) {
                         Ok(store) => store,
                         Err(err) => {
                             eprintln!("{err}");

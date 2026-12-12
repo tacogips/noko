@@ -13,7 +13,7 @@ use crate::{
             frames,
             host_overrides::HostOverrides,
             provider::LocalResumeOverrides,
-            resolve::{self, ResolutionError},
+            resolve,
         },
         instances::effective,
         session_store::{LocalSessionStore, SessionStoreError},
@@ -146,22 +146,7 @@ fn build_error(e: BuildError) -> ExitStatus {
         BuildError::Usage(s) => error(s, ExitStatus::Usage),
         BuildError::Container(e) => error(e, ExitStatus::ContainerGuard),
         BuildError::Rejected(e) => rejection(e),
-        BuildError::Resolution(e) => {
-            let status = if matches!(
-                e,
-                ResolutionError::UnknownWorkflow
-                    | ResolutionError::WorkflowDeactivated
-                    | ResolutionError::PendingPackageSync(_)
-                    | ResolutionError::Ambiguous
-                    | ResolutionError::Store(_)
-                    | ResolutionError::Catalog(_)
-            ) {
-                ExitStatus::Failure
-            } else {
-                ExitStatus::Usage
-            };
-            error(e, status)
-        }
+        BuildError::Resolution(e) => error(e, ExitStatus::Failure),
     }
 }
 fn output(snapshot: &SessionSnapshot) -> Value {
@@ -244,13 +229,10 @@ pub(super) async fn run(args: RunArgs, ctx: &Composition, cancel: CancellationTo
         Err(e) => return error(e, ExitStatus::Usage),
     };
     let artifact_root = runtime_cfg.paths.artifact_root.clone();
-    let store = match LocalSessionStore::open_configured(ctx) {
+    let store = match LocalSessionStore::open(ctx) {
         Ok(s) => s,
         Err(e) => {
-            let status = if matches!(
-                e,
-                SessionStoreError::Config(_) | SessionStoreError::NotADirectory(_)
-            ) {
+            let status = if matches!(e, SessionStoreError::Config(_)) {
                 ExitStatus::Usage
             } else {
                 ExitStatus::Failure

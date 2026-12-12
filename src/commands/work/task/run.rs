@@ -76,7 +76,7 @@ async fn run(
         _ => return Err("invalid workflow scope".into()),
     };
     let runtime_cfg = ctx.runtime_config().map_err(|e| e.to_string())?;
-    let store = LocalSessionStore::open_configured(ctx).map_err(|e| e.to_string())?;
+    let store = LocalSessionStore::open(ctx).map_err(|e| e.to_string())?;
     let snapshot = resolve::resolve_db_workflow(ctx, &store, &workflow.name, db_scope, false)
         .map_err(|e| e.to_string())?;
     let config = LocalExecutionConfig {
