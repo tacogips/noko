@@ -1,4 +1,5 @@
-//! Gated writable admission: inode gate, schema preflight, open, and identity record.
+//! Gated writable admission: inode gate, header admission, schema preflight,
+//! open, and identity record.
 //!
 //! See `gate.rs` for the invariant: the facade never opens and closes a
 //! descriptor on an inode held open by a live in-process `turso` database.
@@ -19,8 +20,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Opens a writable database while holding its inode gate across the
-/// preflight, `open_file_with_flags`, and identity record.
+/// Opens a writable database while holding its inode gate across the header
+/// admission, preflight, `open_file_with_flags`, and identity record.
 pub(super) fn open_writable(
     path: &Path,
     mode: OpenMode,
@@ -28,6 +29,9 @@ pub(super) fn open_writable(
     cancel: &CancellationToken,
 ) -> Result<Arc<CoreDatabase>, SqlitexError> {
     let (guard, created) = admit(path, mode)?;
+    if !created && let Some(admission) = &opts.header_admission {
+        super::header::admit_header(&guard, path, admission)?;
+    }
     if !created && let Some(max) = opts.max_supported_version {
         preflight(&guard, path, opts, cancel, max)?;
     }
@@ -39,11 +43,12 @@ pub(super) fn open_writable(
         Some(guard.id()),
     ));
     let logical = io.logical_main().to_owned();
-    let flags = if mode == OpenMode::ReadWriteCreate {
-        ::turso::core::OpenFlags::Create
-    } else {
-        ::turso::core::OpenFlags::empty()
-    };
+    // Turso reuses these flags for the `-wal` sidecar, so `Create` is always
+    // requested: a fully checkpointed database may have no sidecars on disk.
+    // The main file is never created here: it already exists (it was gated
+    // above) and `NoFollowIo` refuses `O_CREAT` on the main path whenever
+    // `main_must_exist` or an expected identity is set.
+    let flags = ::turso::core::OpenFlags::Create;
     let dbopts = ::turso::core::DatabaseOpts::new()
         .with_multiprocess_wal(opts.multiprocess_wal)
         .with_vacuum(opts.enable_vacuum)

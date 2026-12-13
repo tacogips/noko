@@ -28,6 +28,15 @@ pub enum KvError {
     Json(#[from] serde_json::Error),
 }
 
+impl From<crate::sql::OpenError> for KvError {
+    fn from(error: crate::sql::OpenError) -> Self {
+        match error {
+            crate::sql::OpenError::UnsupportedVersion(_) => Self::UnsupportedSchema,
+            crate::sql::OpenError::Sqlite(error) => Self::Sqlite(error),
+        }
+    }
+}
+
 /// One JSON entry returned by a prefix scan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KvEntry {
@@ -84,7 +93,16 @@ impl KvStore {
     fn open_once(&self, timeout: Duration) -> Result<Db, KvError> {
         // Greenfield WAL mode: the facade enables multi-process WAL on open.
         let _first_use = crate::sql::first_use_guard(&self.path);
-        let mut conn = crate::sql::open_writable(&self.path, true, timeout)?;
+        let mut conn = crate::sql::open_writable(
+            &self.path,
+            true,
+            timeout,
+            crate::sql::SupportedVersions {
+                min: 0,
+                max: 0,
+                empty_zero: false,
+            },
+        )?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version != 0 {
             return Err(KvError::UnsupportedSchema);

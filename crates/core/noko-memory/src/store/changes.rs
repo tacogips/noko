@@ -316,8 +316,16 @@ impl MemoryStore<'_> {
             .map_err(std::io::Error::other)?
             .join(&filename);
         verify_child_identity(&path, stat.info.identity)?;
-        let mut conn =
-            crate::sql::open_writable(&path, false, std::time::Duration::from_millis(5_000))?;
+        let mut conn = crate::sql::open_writable(
+            &path,
+            false,
+            std::time::Duration::from_millis(5_000),
+            crate::sql::SupportedVersions {
+                min: 7,
+                max: 9,
+                empty_zero: false,
+            },
+        )?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx
             .connection()

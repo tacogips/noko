@@ -108,6 +108,22 @@ fn is_empty_database(conn: &Connection) -> Result<bool, noko_sqlitex::turso::Sql
     .map(|empty| empty != 0)
 }
 
+impl From<crate::sql::OpenError> for MemoryError {
+    fn from(error: crate::sql::OpenError) -> Self {
+        match error {
+            crate::sql::OpenError::UnsupportedVersion(version) => Self::UnsupportedSchema(version),
+            crate::sql::OpenError::Sqlite(error) => Self::Sqlite(error),
+        }
+    }
+}
+
+/// Schema states `MemoryStore::open` can create or migrate.
+const STORE_VERSIONS: crate::sql::SupportedVersions = crate::sql::SupportedVersions {
+    min: 7,
+    max: 9,
+    empty_zero: true,
+};
+
 /// Memory databases within a caller-supplied root and clock.
 pub struct MemoryStore<'a> {
     root: PathBuf,
@@ -160,7 +176,8 @@ impl<'a> MemoryStore<'a> {
         } else {
             None
         };
-        let mut conn = crate::sql::open_writable(&path, create, Duration::from_millis(5_000))?;
+        let mut conn =
+            crate::sql::open_writable(&path, create, Duration::from_millis(5_000), STORE_VERSIONS)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx
             .connection()

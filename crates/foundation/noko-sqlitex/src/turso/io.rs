@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
@@ -149,6 +149,32 @@ impl NoFollowIo {
     }
 }
 
+/// Permission bits for database files and sidecars created by this IO.
+const CREATED_FILE_MODE: u32 = 0o600;
+
+/// Opens `path` without following a final symlink, creating it owner-only
+/// (`0600`) when `create` is set, and rejects anything but a regular file.
+///
+/// `O_NOFOLLOW` makes the kernel refuse a symlinked leaf (`ELOOP`) whether or
+/// not `O_CREAT` is set, so creation never happens through a symlink.
+fn open_nofollow_private(path: &Path, write: bool, create: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(write)
+        .create(create)
+        .mode(CREATED_FILE_MODE)
+        // NONBLOCK prevents a malicious FIFO from blocking before the fstat check.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 fn append_os_suffix(base: &Path, suffix: &str) -> PathBuf {
     let mut path = base.as_os_str().to_os_string();
     path.push(suffix);
@@ -168,12 +194,15 @@ impl IO for NoFollowIo {
     fn open_file(&self, path: &str, flags: OpenFlags, _direct: bool) -> Result<Arc<dyn TursoFile>> {
         let native_path = self.resolve_native_path(path);
         let write = !self.read_only && !flags.contains(OpenFlags::ReadOnly);
+        // The main file keeps "must exist" semantics whenever the open requires an
+        // existing database (or a gated identity); sidecars (`-wal`, `-tshm`, ...)
+        // stay creatable so a fully checkpointed database without sidecars opens.
         let create = write
             && flags.contains(OpenFlags::Create)
             && !(path == self.logical_main
                 && (self.main_must_exist || self.expected_main_id.is_some()));
         let file = if self.nofollow {
-            shared_wal::open_nofollow(&native_path, write, create).map_err(|error| {
+            open_nofollow_private(&native_path, write, create).map_err(|error| {
                 if shared_wal::is_symlink_error(&error) {
                     self.record_failure(super::SqlitexError::SymlinkRejected(native_path.clone()));
                 }
@@ -184,6 +213,7 @@ impl IO for NoFollowIo {
                 .read(true)
                 .write(write)
                 .create(create)
+                .mode(CREATED_FILE_MODE)
                 .open(&native_path)
                 .map_err(|error| io_error(error, "open"))?;
             if !file

@@ -1,3 +1,4 @@
+pub use super::header::HeaderAdmission;
 use super::{Connection, SqlitexError};
 use std::{sync::Arc, time::Duration};
 
@@ -27,6 +28,10 @@ pub struct SqliteOptions {
     pub multiprocess_wal: bool,
     pub enable_vacuum: bool,
     pub enable_attach: bool,
+    /// Writable-open admission of an existing non-empty file's header, run
+    /// inside the per-inode open gate before Turso opens (and possibly
+    /// mutates) the file. See `header.rs`. `None` admits every file.
+    pub header_admission: Option<HeaderAdmission>,
 }
 impl Default for SqliteOptions {
     fn default() -> Self {
@@ -43,6 +48,7 @@ impl Default for SqliteOptions {
             multiprocess_wal: true,
             enable_vacuum: false,
             enable_attach: false,
+            header_admission: None,
         }
     }
 }

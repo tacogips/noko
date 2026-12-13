@@ -12950,6 +12950,7 @@ dependencies = [
 name = "noko-sqlitex"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "noko-fsafe",
  "noko-workspace-hack",
  "rusqlite",

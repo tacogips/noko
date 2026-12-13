@@ -14,8 +14,8 @@ const LARGE_PREFIX: &str = "NOKO_LARGE_OVERFLOW_SENTINEL_";
 const LIVE: &str = "KEEP_LIVE_ROW_INTACT";
 const CACHE_ID: &str = "scrub";
 const LEAF: &str = "scrub.cache.sqlite";
-const CHILD_ROOT: &str = "NOKO_CACHE_SCRUB_CHILD_ROOT";
-const CHILD_POINT: &str = "NOKO_CACHE_SCRUB_CHILD_POINT";
+/// Marker file in the child's working directory: line 1 = cache root, line 2 = abort point.
+const CHILD_MARKER: &str = "noko-cache-scrub-child.marker";
 
 fn private_root() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
@@ -162,10 +162,16 @@ fn point_name(point: Point) -> &'static str {
 /// Re-executed child: abort the process at the requested scrub boundary.
 #[test]
 fn cache_scrub_recovery_abort_child() {
-    let (Some(root), Ok(target)) = (std::env::var_os(CHILD_ROOT), std::env::var(CHILD_POINT))
-    else {
-        return;
+    let marker = match std::fs::read_to_string(std::env::current_dir().unwrap().join(CHILD_MARKER))
+    {
+        Ok(marker) => marker,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("read scrub child marker: {error}"),
     };
+    let Some((root, target)) = marker.split_once('\n') else {
+        panic!("malformed scrub child marker");
+    };
+    let (root, target) = (root.to_owned(), target.to_owned());
     let wanted = target.clone();
     delete_with_hook(Path::new(&root), move |point| {
         if point_name(point) == wanted {
@@ -176,14 +182,20 @@ fn cache_scrub_recovery_abort_child() {
 }
 
 fn abort_child_at(root: &Path, point: Point) {
+    let workdir = tempfile::tempdir().unwrap();
+    let root_text = root.to_str().expect("test cache root is UTF-8");
+    std::fs::write(
+        workdir.path().join(CHILD_MARKER),
+        format!("{root_text}\n{}", point_name(point)),
+    )
+    .unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "cache::scrub::tests::cache_scrub_recovery_abort_child",
             "--nocapture",
         ])
-        .env(CHILD_ROOT, root)
-        .env(CHILD_POINT, point_name(point))
+        .current_dir(workdir.path())
         .status()
         .unwrap();
     assert!(!status.success(), "child must abort");

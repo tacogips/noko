@@ -201,3 +201,91 @@ fn memory_store_crash_and_mp_contention_read_only_inspection_mutates_nothing() {
         "inspection must not stage files on disk"
     );
 }
+
+/// Builds a schema-version-9 memory database through the store, then rewrites
+/// it as a pre-migration rollback-journal file with no sidecars.
+fn legacy_memory_db(root: &Path) -> (MemoryStore<'static>, PathBuf, Vec<u8>) {
+    let store = MemoryStore::new(root, &SystemClock);
+    store.save(&id(), &entry("legacy")).unwrap();
+    let path = root.join("shared.sqlite");
+    support::make_rollback_journal_legacy(&path, &support::options());
+    let before = std::fs::read(&path).unwrap();
+    (store, path, before)
+}
+
+#[test]
+fn memory_store_refuses_rollback_journal_legacy_file_without_mutation() {
+    let (_temp, root) = private_root();
+    let (store, path, before) = legacy_memory_db(&root);
+    for _ in 0..2 {
+        assert!(store.load_all_workflows(&id()).is_err());
+        support::assert_untouched(&path, &before);
+        assert!(store.save(&id(), &entry("new")).is_err());
+        support::assert_untouched(&path, &before);
+    }
+}
+
+#[test]
+fn memory_feed_refuses_rollback_journal_legacy_file_without_mutation() {
+    let (_temp, root) = private_root();
+    let (store, path, before) = legacy_memory_db(&root);
+    let pinned = noko_fsafe::Root::open(&root, true, None).unwrap();
+    assert!(
+        store
+            .read_changes_in_pinned_root(&pinned, &id(), 0, 10)
+            .is_err()
+    );
+    support::assert_untouched(&path, &before);
+}
+
+#[test]
+fn memory_store_refuses_nonempty_rollback_journal_sidecar_without_mutation() {
+    let (_temp, root) = private_root();
+    let store = MemoryStore::new(&root, &SystemClock);
+    store.save(&id(), &entry("current")).unwrap();
+    let path = root.join("shared.sqlite");
+    support::checkpoint_alone(&path, &support::options());
+    let journal = sidecar(&path, "-journal");
+    std::fs::write(&journal, b"hot journal bytes").unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(store.save(&id(), &entry("new")).is_err());
+    support::assert_untouched(&path, &before);
+    assert_eq!(std::fs::read(&journal).unwrap(), b"hot journal bytes");
+}
+
+#[test]
+fn memory_store_refuses_future_schema_without_creating_sidecars() {
+    let (_temp, root) = private_root();
+    let store = MemoryStore::new(&root, &SystemClock);
+    store.save(&id(), &entry("current")).unwrap();
+    let path = root.join("shared.sqlite");
+    support::raw(&path)
+        .execute_batch("PRAGMA user_version = 10")
+        .unwrap();
+    support::checkpoint_alone(&path, &support::options());
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        store.save(&id(), &entry("new")),
+        Err(noko_memory::store::MemoryError::UnsupportedSchema(10))
+    ));
+    support::assert_untouched(&path, &before);
+}
+
+#[test]
+fn memory_store_existing_open_recreates_sidecars_of_checkpointed_store() {
+    let (_temp, root) = private_root();
+    let store = MemoryStore::new(&root, &SystemClock);
+    store.save(&id(), &entry("current")).unwrap();
+    let path = root.join("shared.sqlite");
+    support::checkpoint_alone(&path, &support::options());
+    for suffix in ["-wal", "-tshm", "-wal-tshm"] {
+        assert!(std::fs::symlink_metadata(sidecar(&path, suffix)).is_err());
+    }
+    // `load_all_workflows` opens the existing file with `create = false`.
+    assert_eq!(
+        store.load_all_workflows(&id()).unwrap(),
+        vec![entry("current")]
+    );
+    store.save(&id(), &entry("next")).unwrap();
+    assert_eq!(store.load_all_workflows(&id()).unwrap().len(), 2);
+}

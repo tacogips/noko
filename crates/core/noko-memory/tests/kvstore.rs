@@ -168,3 +168,48 @@ fn cancellation_while_waiting_for_write_lock_preserves_existing_value() {
     assert_eq!(record.value, json!(1));
     assert_eq!(record.updated_at, "first");
 }
+
+fn kv_fixture(root: &std::path::Path, sql: &str) -> std::path::PathBuf {
+    let path = root.join("legacy.sqlite");
+    support::raw(&path).execute_batch(sql).unwrap();
+    path
+}
+
+#[test]
+fn refuses_rollback_journal_legacy_file_without_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = kv_fixture(
+        &root,
+        "CREATE TABLE kv_entries (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,key)); INSERT INTO kv_entries VALUES ('scope','old','1');",
+    );
+    support::make_rollback_journal_legacy(&path, &support::options());
+    let before = std::fs::read(&path).unwrap();
+    let store = KvStore::new(&root, "legacy").unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            store.get("scope", "old"),
+            Err(KvError::Sqlite(
+                noko_sqlitex::turso::SqlitexError::CantOpen(_)
+            ))
+        ));
+        support::assert_untouched(&path, &before);
+        assert!(store.set("scope", "new", &json!(2), "time").is_err());
+        support::assert_untouched(&path, &before);
+    }
+}
+
+#[test]
+fn refuses_unsupported_version_without_creating_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = kv_fixture(&root, "PRAGMA user_version = 3");
+    support::checkpoint_alone(&path, &support::options());
+    let before = std::fs::read(&path).unwrap();
+    let store = KvStore::new(&root, "legacy").unwrap();
+    assert!(matches!(
+        store.get("scope", "key"),
+        Err(KvError::UnsupportedSchema)
+    ));
+    support::assert_untouched(&path, &before);
+}

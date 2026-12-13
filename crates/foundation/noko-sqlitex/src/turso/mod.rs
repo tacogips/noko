@@ -5,6 +5,8 @@ mod error;
 #[cfg(unix)]
 mod gate;
 #[cfg(unix)]
+mod header;
+#[cfg(unix)]
 mod io;
 mod migrate;
 #[cfg(unix)]
@@ -21,9 +23,11 @@ pub use crate::__noko_turso_params as params;
 pub use conn::{Connection, Database, TransactionBehavior, Txn};
 pub use error::{OptionalExtension, SqlitexError};
 #[cfg(unix)]
+pub use header::{HEADER_LEN, StoreHeader, refused};
+#[cfg(unix)]
 pub use io::NoFollowIo;
 pub use migrate::{Migration, MigrationReport, Migrator};
-pub use options::{AfterOpen, OpenMode, SqliteOptions};
+pub use options::{AfterOpen, HeaderAdmission, OpenMode, SqliteOptions};
 pub use probe::{probe_features, probe_wal, verify_features};
 pub use row::{Row, RowIndex};
 #[cfg(unix)]

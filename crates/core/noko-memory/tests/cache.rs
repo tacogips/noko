@@ -798,3 +798,29 @@ fn hot_journal_is_refused_without_mutating_live_files() {
     assert_eq!(std::fs::read(&path).unwrap(), main);
     assert_eq!(std::fs::read(&journal).unwrap(), bytes);
 }
+
+/// A pre-migration rollback-journal cache (header bytes 18/19 = 1, no WAL) is
+/// refused before the engine opens it: no header rewrite, no new sidecars.
+#[cfg(unix)]
+#[test]
+fn rollback_journal_legacy_cache_is_refused_without_mutation() {
+    let tmp = private_tempdir();
+    let store = CacheStore::new(tmp.path());
+    store.put("legacy", "scope", &[put("old", 1)], NOW).unwrap();
+    let path = tmp.path().join("legacy.cache.sqlite");
+    support::make_rollback_journal_legacy(&path, &support::cache_options());
+    let before = std::fs::read(&path).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            store.put("legacy", "scope", &[put("new", 2)], NOW),
+            Err(CacheError::ForeignDatabase)
+        ));
+        support::assert_untouched(&path, &before);
+        assert!(
+            store
+                .get("legacy", "scope", &["old".into()], NOW, 65536, false)
+                .is_err()
+        );
+        support::assert_untouched(&path, &before);
+    }
+}

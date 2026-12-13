@@ -110,3 +110,66 @@ pub fn restrict_wal(path: &Path) {
 pub fn cache_count(path: &Path, sql: &str) -> i64 {
     read_only(path).query_row(sql, (), |r| r.get(0)).unwrap()
 }
+
+fn sidecar_path(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
+/// Remove every sidecar a Turso or SQLite engine may leave next to `path`.
+pub fn remove_sidecars(path: &Path) {
+    for suffix in ["-wal", "-shm", "-tshm", "-journal"] {
+        let _ = std::fs::remove_file(sidecar_path(path, suffix));
+    }
+}
+
+/// Fold a closed fixture's WAL into its main file and drop every sidecar, so
+/// the main file alone holds the database.
+pub fn checkpoint_alone(path: &Path, options: &SqliteOptions) {
+    let db = Database::open(
+        path,
+        OpenMode::ReadWriteExisting,
+        options,
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let (busy, log, checkpointed): (i64, i64, i64) = db
+        .connection()
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!((busy, log), (0, checkpointed));
+    db.close().unwrap();
+    remove_sidecars(path);
+}
+
+/// Rewrite a checkpointed fixture the way the retired pre-Turso engine left it:
+/// header read/write versions `1` (rollback journal) and no sidecars.
+pub fn make_rollback_journal_legacy(path: &Path, options: &SqliteOptions) {
+    checkpoint_alone(path, options);
+    let mut bytes = std::fs::read(path).unwrap();
+    assert_eq!(&bytes[..16], b"SQLite format 3\0");
+    assert_eq!(&bytes[18..20], &[2, 2]);
+    bytes[18] = 1;
+    bytes[19] = 1;
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Assert a refused file is byte-identical (no masking) and that the refusal
+/// created none of the `-wal`, `-shm` or `-tshm` sidecars.
+pub fn assert_untouched(path: &Path, before: &[u8]) {
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        before,
+        "refusal must leave {path:?} byte-identical"
+    );
+    for suffix in ["-wal", "-shm", "-tshm"] {
+        let sidecar = sidecar_path(path, suffix);
+        assert!(
+            std::fs::symlink_metadata(&sidecar).is_err(),
+            "refusal must not create {sidecar:?}"
+        );
+    }
+}

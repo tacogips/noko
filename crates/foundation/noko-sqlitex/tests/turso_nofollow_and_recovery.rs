@@ -663,3 +663,156 @@ fn writable_io_rejects_leaf_swapped_to_symlink_before_open() {
     ));
     assert_eq!(std::fs::read(victim).unwrap(), b"unchanged");
 }
+
+fn sidecarless_writable_opts() -> SqliteOptions {
+    SqliteOptions {
+        require_jsonb: false,
+        ..SqliteOptions::default()
+    }
+}
+
+/// Creates a database with one row, checkpoints with TRUNCATE, closes it, and
+/// deletes every sidecar so only the main file remains on disk.
+fn create_checkpointed_sidecarless_db(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("checkpointed.db");
+    let opts = sidecarless_writable_opts();
+    let db = Database::open(
+        &path,
+        OpenMode::ReadWriteCreate,
+        &opts,
+        CancellationToken::new(),
+    )
+    .unwrap();
+    db.connection()
+        .execute_batch("CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (7);")
+        .unwrap();
+    db.connection()
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |_| Ok(()))
+        .unwrap();
+    db.close().unwrap();
+    for suffix in ["-wal", "-tshm", "-wal-tshm", "-journal"] {
+        let sidecar = dir.join(format!("checkpointed.db{suffix}"));
+        if std::fs::symlink_metadata(&sidecar).is_ok() {
+            std::fs::remove_file(&sidecar).unwrap();
+        }
+    }
+    path
+}
+
+#[test]
+fn read_write_existing_recreates_missing_sidecars_after_truncate_checkpoint() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = create_checkpointed_sidecarless_db(dir.path());
+    let opts = sidecarless_writable_opts();
+    let db = Database::open(
+        &path,
+        OpenMode::ReadWriteExisting,
+        &opts,
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let value: i64 = db
+        .connection()
+        .query_row("SELECT v FROM t", (), |row| row.get(0))
+        .unwrap();
+    assert_eq!(value, 7);
+    db.connection()
+        .execute("INSERT INTO t VALUES (8)", ())
+        .unwrap();
+    let count: i64 = db
+        .connection()
+        .query_row("SELECT COUNT(*) FROM t", (), |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+    let wal = dir.path().join("checkpointed.db-wal");
+    let wal_meta = std::fs::symlink_metadata(&wal).unwrap();
+    assert!(wal_meta.file_type().is_file());
+    assert_eq!(wal_meta.permissions().mode() & 0o777, 0o600);
+    for suffix in ["-tshm", "-wal-tshm"] {
+        let sidecar = dir.path().join(format!("checkpointed.db{suffix}"));
+        if let Ok(meta) = std::fs::symlink_metadata(&sidecar) {
+            assert!(meta.file_type().is_file());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{suffix}");
+        }
+    }
+    db.close().unwrap();
+
+    let reopened = Database::open(
+        &path,
+        OpenMode::ReadWriteExisting,
+        &opts,
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let count: i64 = reopened
+        .connection()
+        .query_row("SELECT COUNT(*) FROM t", (), |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn read_write_existing_never_creates_absent_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("absent.db");
+    let opts = sidecarless_writable_opts();
+    assert!(
+        Database::open(
+            &path,
+            OpenMode::ReadWriteExisting,
+            &opts,
+            CancellationToken::new()
+        )
+        .is_err()
+    );
+    assert!(std::fs::symlink_metadata(&path).is_err());
+    for suffix in ["-wal", "-tshm", "-wal-tshm"] {
+        assert!(std::fs::symlink_metadata(dir.path().join(format!("absent.db{suffix}"))).is_err());
+    }
+}
+
+#[test]
+fn nofollow_io_never_creates_main_when_it_must_exist() {
+    use noko_sqlitex::turso::{
+        NoFollowIo,
+        core::{IO, OpenFlags},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("absent.db");
+    let io = NoFollowIo::from_native_path(path.clone(), true, true, None);
+    let logical = io.logical_main().to_owned();
+    assert!(
+        io.open_file(&logical, OpenFlags::Create | OpenFlags::NoLock, false)
+            .is_err()
+    );
+    assert!(io.open_file(&logical, OpenFlags::NoLock, false).is_err());
+    assert!(std::fs::symlink_metadata(&path).is_err());
+}
+
+#[test]
+fn read_write_existing_rejects_symlinked_wal_on_sidecarless_db() {
+    for suffix in ["-wal", "-tshm"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = create_checkpointed_sidecarless_db(dir.path());
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join(format!("checkpointed.db{suffix}")))
+            .unwrap();
+        let opts = sidecarless_writable_opts();
+        let result = Database::open(
+            &path,
+            OpenMode::ReadWriteExisting,
+            &opts,
+            CancellationToken::new(),
+        );
+        assert!(
+            matches!(result, Err(SqlitexError::SymlinkRejected(_))),
+            "{suffix}: {:?}",
+            result.err()
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"unchanged");
+    }
+}

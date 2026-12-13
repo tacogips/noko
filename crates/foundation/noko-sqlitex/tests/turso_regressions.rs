@@ -548,4 +548,210 @@ mod lock_preservation {
         drop(writer);
         assert_child(&victim, false, "victim handle dropped");
     }
+
+    /// Header admission on a live inode is skipped: the hook never runs and no
+    /// descriptor is opened or closed, so the live writer keeps its lock. On a
+    /// non-live inode the hook runs, and the header descriptor is closed before
+    /// Turso takes the lock.
+    #[test]
+    fn header_admission_on_live_inode_preserves_cross_process_lock() {
+        use noko_sqlitex::turso::{HeaderAdmission, StoreHeader};
+        if std::env::var_os(CHILD_DB).is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = seeded(dir.path(), "live.db");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let admission: HeaderAdmission = Arc::new(move |header: &StoreHeader| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            header.check_wal_format()
+        });
+        let admitted = SqliteOptions {
+            header_admission: Some(admission),
+            ..writable(false)
+        };
+        let writer = open(&path, OpenMode::ReadWriteExisting, &writable(false)).unwrap();
+        assert_child(&path, true, "writer held");
+        for mode in [OpenMode::ReadWriteExisting, OpenMode::ReadWriteCreate] {
+            let second = open(&path, mode, &admitted).unwrap();
+            assert_child(&path, true, "admitted open beside live writer");
+            drop(second);
+            assert_child(&path, true, "admitted handle dropped");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "live inode skips the hook");
+        drop(writer);
+        assert_child(&path, false, "all handles dropped");
+        let fresh = open(&path, OpenMode::ReadWriteExisting, &admitted).unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "non-live inode runs the hook"
+        );
+        assert_child(&path, true, "admitted non-live open holds the lock");
+        drop(fresh);
+        assert_child(&path, false, "admitted handle dropped");
+    }
+}
+
+/// Writable-open header admission (D41 architect decision 2026-12-14b): an
+/// out-of-contract file is refused inside the inode gate before Turso opens it,
+/// byte-identical and with no new sidecars.
+#[cfg(unix)]
+mod header_admission {
+    use noko_sqlitex::turso::{
+        Database, HeaderAdmission, OpenMode, SqliteOptions, SqlitexError, StoreHeader,
+    };
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    }
+
+    fn options(admission: Option<HeaderAdmission>) -> SqliteOptions {
+        SqliteOptions {
+            require_jsonb: false,
+            header_admission: admission,
+            ..SqliteOptions::default()
+        }
+    }
+
+    fn wal_format() -> Option<HeaderAdmission> {
+        Some(Arc::new(StoreHeader::check_wal_format))
+    }
+
+    fn open(path: &Path, mode: OpenMode, opts: &SqliteOptions) -> Result<Database, SqlitexError> {
+        Database::open(path, mode, opts, CancellationToken::new())
+    }
+
+    /// A checkpointed WAL-format file with `user_version = version` and no sidecars.
+    fn checkpointed(dir: &Path, version: i32) -> PathBuf {
+        let path = dir.join("store.db");
+        let db = open(&path, OpenMode::ReadWriteCreate, &options(None)).unwrap();
+        db.connection()
+            .execute_batch(&format!(
+                "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1); PRAGMA user_version = {version}"
+            ))
+            .unwrap();
+        db.connection()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |_| Ok(()))
+            .unwrap();
+        db.close().unwrap();
+        for suffix in ["-wal", "-tshm", "-shm"] {
+            let _ = std::fs::remove_file(sidecar(&path, suffix));
+        }
+        path
+    }
+
+    fn assert_untouched(path: &Path, before: &[u8]) {
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        for suffix in ["-wal", "-shm", "-tshm"] {
+            assert!(
+                std::fs::symlink_metadata(sidecar(path, suffix)).is_err(),
+                "refusal must not create {suffix}"
+            );
+        }
+    }
+
+    fn assert_refused(result: Result<Database, SqlitexError>, needle: &str) {
+        match result {
+            Err(SqlitexError::CantOpen(message)) => assert!(
+                message.starts_with("refused out-of-contract store file: ")
+                    && message.contains(needle),
+                "{message}"
+            ),
+            other => panic!("expected CantOpen refusal, got {:?}", other.err()),
+        }
+    }
+
+    #[test]
+    fn legacy_rollback_header_is_refused_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = checkpointed(dir.path(), 3);
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[18..20], &[2, 2]);
+        bytes[18] = 1;
+        bytes[19] = 1;
+        std::fs::write(&path, &bytes).unwrap();
+        for mode in [OpenMode::ReadWriteExisting, OpenMode::ReadWriteCreate] {
+            assert_refused(open(&path, mode, &options(wal_format())), "not WAL");
+            assert_untouched(&path, &bytes);
+        }
+    }
+
+    #[test]
+    fn nonempty_or_nonregular_journal_is_refused_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = checkpointed(dir.path(), 0);
+        let before = std::fs::read(&path).unwrap();
+        let journal = sidecar(&path, "-journal");
+        std::fs::write(&journal, b"hot journal bytes").unwrap();
+        assert_refused(
+            open(&path, OpenMode::ReadWriteExisting, &options(wal_format())),
+            "rollback journal",
+        );
+        assert_untouched(&path, &before);
+        assert_eq!(std::fs::read(&journal).unwrap(), b"hot journal bytes");
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+        assert_refused(
+            open(&path, OpenMode::ReadWriteExisting, &options(wal_format())),
+            "rollback journal",
+        );
+        assert_untouched(&path, &before);
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::write(&journal, b"").unwrap();
+        drop(open(&path, OpenMode::ReadWriteCreate, &options(wal_format())).unwrap());
+    }
+
+    #[test]
+    fn hook_errors_pass_through_and_versions_are_decoded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = checkpointed(dir.path(), 10);
+        let before = std::fs::read(&path).unwrap();
+        let admission: HeaderAdmission = Arc::new(|header: &StoreHeader| {
+            header.check_wal_format()?;
+            assert!(header.main_file_is_authoritative());
+            assert!(!header.schema_empty);
+            match u32::try_from(header.user_version) {
+                Ok(found) if found <= 9 => Ok(()),
+                Ok(found) => Err(SqlitexError::FutureSchemaVersion {
+                    found,
+                    max_supported: 9,
+                }),
+                Err(_) => Err(SqlitexError::CantOpen("negative version".into())),
+            }
+        });
+        assert!(matches!(
+            open(
+                &path,
+                OpenMode::ReadWriteExisting,
+                &options(Some(admission))
+            ),
+            Err(SqlitexError::FutureSchemaVersion { found: 10, .. })
+        ));
+        assert_untouched(&path, &before);
+    }
+
+    #[test]
+    fn truncated_and_empty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.db");
+        std::fs::write(&path, b"SQLite format 3\0short").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_refused(
+            open(&path, OpenMode::ReadWriteExisting, &options(wal_format())),
+            "truncated header",
+        );
+        assert_untouched(&path, &before);
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        let rejecting: HeaderAdmission =
+            Arc::new(|_: &StoreHeader| panic!("zero-length files are not inspected"));
+        drop(open(&empty, OpenMode::ReadWriteCreate, &options(Some(rejecting))).unwrap());
+    }
 }
