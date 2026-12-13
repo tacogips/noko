@@ -4,7 +4,7 @@
   "implementationBranch": "feat/turso-storage-migration",
   "baseBranch": "main",
   "remote": "origin",
-  "originalHead": "543569e9457caa3c910bba7daec12768e380e5c3",
+  "originalHead": "4bfcf11f97832b10a97223d29255cc595c7b9082",
   "designDocPaths": [
     "design-docs/specs/design-turso-storage.md",
     "design-docs/specs/architecture.md",
