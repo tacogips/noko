@@ -6,8 +6,9 @@
 **Design Reference**: [design-integration-test-consolidation.md](../../design-docs/specs/design-integration-test-consolidation.md#final-dependency-wave-traceability-synchronization)
 **Created**: 2026-12-13
 **Last Updated**: 2026-12-13
-**Write Paths**: `testdata/audit/traceability`, `impl-plans/active/inttests-10-audit-traceability.md`
+**Write Paths**: `testdata/audit/traceability`, `impl-plans/active/inttests-10-audit-traceability.md`, `target/inttests-10-audit-traceability-verification.log`
 **Shared Paths**: none
+**Artifact Roots**: `target/inttests-10-audit-traceability-verification.log`
 
 ## Intent and Repository Context
 
@@ -108,7 +109,12 @@ export TMPDIR="$HOME/.noko-tmp" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST
 - [ ] Verified `tomllib`-capable interpreter (`/opt/homebrew/bin/python3 -B`) confirmed zero missing `test_evidence` IDs across all 9 `testdata/audit/traceability/*.toml` files and exact matches on both `vemna-plans.toml` sentinel rows (`vemna-plan:active:p7-cli4-x-youtube-collect.md`, `vemna-plan:active:p7-cli3-addons.md`) against reconstructed `nextest_ids`
 - [ ] `mise exec -- cargo nextest run -p noko-audit` passes 100% (exit 0)
 - [ ] All protected files remain untouched
+- [ ] Hash-bound verification log written to authorized `target/inttests-10-audit-traceability-verification.log` (and per-command logs under `tmp/inttests-consolidation/inttests-10-audit-traceability/`)
 - [ ] Progress Log updated
+
+## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
+
+- **Decision (Proactive verification log path authorization)**: To prevent the remaining pending Wave 3 plan from hitting the same hash-bound verification log scope blocker encountered by `inttests-05-noko-ai-agents`, authorize the exact repository-relative file path `target/inttests-10-audit-traceability-verification.log` in both `writePaths` and `artifactRoots` of `inttests-10-audit-traceability`. Plan-local per-command verification logs under `tmp/inttests-consolidation/inttests-10-audit-traceability/` (within manifest `evidenceRoot`) remain equally authorized and accepted. All 8 crate dependencies (`inttests-01-noko` through `inttests-08-noko-graphql`) remain intact (`inttests-01..04`, `06..08` are recorded in `acceptedDependencies`; `inttests-05-noko-ai-agents` runs in the preceding pending wave).
 
 ## Progress Log
 
