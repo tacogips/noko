@@ -29,7 +29,7 @@ This plan switches that entire coupled cluster atomically onto `noko_sqlitex::tu
 
 ## 2. Non-Goals & Forbidden Changes
 
-- Do NOT modify any `Cargo.toml` or `Cargo.lock` (`d41-01` already added `noko-sqlitex` and `zeroize.workspace = true` to all needed manifests; Wave 2 runs in parallel with `--locked`).
+- Do NOT modify any `Cargo.toml` or `Cargo.lock` (`d41-01` already added `noko-sqlitex` — including promoting `noko-sqlitex` to `[dependencies]` in `crates/core/noko-specialist/Cargo.toml` — and `zeroize.workspace = true` to all needed manifests; Wave 2 runs in parallel with `--offline --locked`).
 - Do NOT migrate `tui_snapshot.rs`, `tests/serve_autonomy_e2e.rs:373,465`, or `webhooky_security.rs` to Turso yet — temporarily repoint all three to the Wave 1 legacy SQLite `noko_sqlitex::Database` so `tasks.sqlite` and `replay.sqlite` stay 100% SQLite-on-SQLite until `d41-06` and `d41-08`.
 - Do NOT create named plaintext staging files on disk under `/tmp` or `TMPDIR` in `noko-store-sqlite`'s read-only inspection path (`D41-SNAPSHOT-PAYLOAD-LIFETIME`).
 - Do NOT weaken `noko-retention` physical scrubbing, dry-run non-mutation, tombstone fences, or existing CLI JSON fields; never conflate ordinary `pending == 0` WAL traffic with `pending == 1` deferred physical scrubbing (`D41-RETENTION-SCRUB-STATE`).

@@ -124,6 +124,7 @@
         "crates/tooling/noko-archtest/src/rules.rs",
         "crates/tooling/noko-archtest/tests/boundaries.rs",
         "crates/core/noko-memory/Cargo.toml",
+        "crates/core/noko-specialist/Cargo.toml",
         "crates/core/noko-store-sqlite/Cargo.toml",
         "crates/core/noko-work/Cargo.toml",
         "crates/core/noko-runner/Cargo.toml",
@@ -139,13 +140,13 @@
         "target/d41-01"
       ],
       "acceptanceCriteria": [
-        "turso = \"=0.8.4\" (default-features = false, features = [\"pure-rust-crypto\"]) is pinned in root Cargo.toml, zeroize.workspace = true is added to noko-sqlitex and pre-added to noko-store-sqlite, Cargo.lock is updated, and cargo audit --no-fetch and cargo deny --offline check exit 0.",
+        "turso = \"=0.8.4\" (default-features = false, features = [\"pure-rust-crypto\"]) is pinned in root Cargo.toml, zeroize.workspace = true is added to noko-sqlitex and pre-added to noko-store-sqlite, noko-sqlitex = { path = \"../../foundation/noko-sqlitex\" } is promoted from [dev-dependencies] to [dependencies] in crates/core/noko-specialist/Cargo.toml, Cargo.lock is updated, and cargo audit --no-fetch and cargo deny --offline check exit 0.",
         "whole_file_lock_conflicts_across_processes is moved from crates/foundation/noko-fsafe/src/shared_wal.rs to crates/foundation/noko-fsafe/tests/shared_wal_lock.rs and noko-archtest passes with zero EnvIsolation failures.",
         "Complete synchronous noko_sqlitex::turso::* facade + lossless native-path NoFollowIo + pure-RAM MemoryReadSnapshot/ReadOnlyMemorySnapshotIo (Database::do_open, monotonic snapshot_id/FileId, checked try_reserve_exact, bounded-scratch Pass 2, 32-byte WAL magic guard, Zeroizing<Vec<u8>>) + Database::open_memory_readonly_snapshot + Statement::step()/run_with_row_callback + idle-safe CancelWatcher is implemented with unsafe_code = \"forbid\", leaving legacy top-level noko_sqlitex::* untouched.",
         "All 30 committed tests/turso_compat/ probes and all ported/new Turso regression, nofollow, pure-RAM read-only snapshot, Linux non-UTF-8, interrupted-open, cancellation, watcher, and multi-process tests pass; progress log is updated."
       ],
       "verification": [
-        "TMPDIR=\"$(cd -P -- \"${TMPDIR:-/tmp}\" && pwd -P)\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo check --offline -p noko-fsafe -p noko-sqlitex -p noko-tasks -p noko-store-sqlite -p noko-formal-harness --all-targets",
+        "TMPDIR=\"$(cd -P -- \"${TMPDIR:-/tmp}\" && pwd -P)\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo check --offline -p noko-fsafe -p noko-sqlitex -p noko-tasks -p noko-store-sqlite -p noko-specialist -p noko-formal-harness --all-targets",
         "TMPDIR=\"$(cd -P -- \"${TMPDIR:-/tmp}\" && pwd -P)\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo nextest run --offline -p noko-sqlitex --test turso_compat",
         "TMPDIR=\"$(cd -P -- \"${TMPDIR:-/tmp}\" && pwd -P)\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo nextest run --offline -p noko-fsafe -p noko-sqlitex -p noko-archtest",
         "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo clippy --offline -p noko-fsafe -p noko-sqlitex -p noko-archtest --all-targets -- -D warnings",
@@ -163,7 +164,6 @@
       "writePaths": [
         "crates/core/noko-memory/src",
         "crates/core/noko-memory/tests",
-        "crates/core/noko-memory/build.rs",
         "target/d41-02",
         "impl-plans/active/d41-02-memory-turso.md"
       ],
@@ -172,7 +172,7 @@
         "target/d41-02"
       ],
       "acceptanceCriteria": [
-        "crates/core/noko-memory/build.rs is deleted and BoundIo is implemented in pure safe Rust (unsafe_code = \"forbid\") routing etilqs_* temp files to MemoryIO.",
+        "BoundIo is implemented in pure safe Rust (unsafe_code = \"forbid\", zero sqlite_plugin code in src/ and tests/) routing etilqs_* temp files to MemoryIO; crates/core/noko-memory/build.rs is preserved untouched until d41-09 removes sqlite-plugin, bindgen, and build.rs atomically.",
         "MemoryStore, KvStore, and CacheStore are migrated completely onto noko_sqlitex::turso::* with zero rusqlite references in src/ and tests/.",
         "cache_nfc_admission (fail-closed stored-vs-recomputed NFC validation and ambiguity rejection) and all 5 cache_scrub_recovery fault boundaries plus crash, multi-process contention, and non-mutating read-only inspection tests pass.",
         "Every touched Rust file is strictly < 1000 lines; clippy, fmt, and nextest pass with --locked; progress log is updated."
@@ -635,6 +635,7 @@
         "crates/tooling/noko-archtest",
         "testdata/archtest/storage-isolation-bans.toml",
         "crates/core/noko-memory/Cargo.toml",
+        "crates/core/noko-memory/build.rs",
         "crates/core/noko-retention/Cargo.toml",
         "crates/core/noko-specialist/Cargo.toml",
         "crates/core/noko-store-sqlite/Cargo.toml",
@@ -658,8 +659,8 @@
         "target/d41-09"
       ],
       "acceptanceCriteria": [
-        "noko-sqlitex is promoted to top-level Turso API (including snapshot.rs, with temporary 1-line pub use crate as turso; alias), all legacy SQLite code is deleted, and crates/foundation/noko-sqlitex/tests/ (including tests/turso_compat/) is cleaned of noko_sqlitex::turso::.",
-        "rusqlite, libsqlite3-sys, sqlite-plugin, direct workspace bindgen, and [profile.dev.package.libsqlite3-sys] are removed from root Cargo.toml, all 17 member Cargo.toml files, noko-workspace-hack, and Cargo.lock.",
+        "noko-sqlitex is promoted to top-level Turso API (including snapshot.rs, updating $crate::turso::ToSql -> $crate::ToSql inside macro_rules! __noko_turso_params, with temporary 1-line pub use crate as turso; alias), all legacy SQLite code is deleted, and crates/foundation/noko-sqlitex/tests/ (including tests/turso_compat/) is cleaned of noko_sqlitex::turso::.",
+        "rusqlite, libsqlite3-sys, sqlite-plugin, direct workspace bindgen, [profile.dev.package.libsqlite3-sys], and crates/core/noko-memory/build.rs are removed atomically from root Cargo.toml, all 17 member Cargo.toml files, noko-workspace-hack, Cargo.lock, and the filesystem (! test -e crates/core/noko-memory/build.rs).",
         "testdata/archtest/storage-isolation-bans.toml is created and loaded by noko-archtest; core_isolation.rs:111-113 checks turso/turso_core and lines 228-235 load from TOML; core_isolation tests pass.",
         "All three rg scans exit 1 with zero matches; 30-test turso_compat, noko-sqlitex, noko-archtest, workspace cargo check --offline, cargo audit --no-fetch, and cargo deny --offline check exit 0; progress log is updated."
       ],
@@ -667,6 +668,7 @@
         "sh -c 'rg -ni \"rusqlite\" crates/ src/ tests/; rc=$?; [ \"$rc\" -eq 1 ]'",
         "sh -c 'rg -n \"rusqlite|libsqlite3-sys|sqlite-plugin\" Cargo.toml Cargo.lock; rc=$?; [ \"$rc\" -eq 1 ]'",
         "sh -c 'rg -n \"noko_sqlitex::turso\" crates/foundation/noko-sqlitex/tests/; rc=$?; [ \"$rc\" -eq 1 ]'",
+        "sh -c '! test -e crates/core/noko-memory/build.rs'",
         "TMPDIR=\"$(cd -P -- \"${TMPDIR:-/tmp}\" && pwd -P)\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo nextest run --offline -p noko-sqlitex --test turso_compat",
         "TMPDIR=\"$(cd -P -- \"${TMPDIR:-/tmp}\" && pwd -P)\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo nextest run --offline -p noko-sqlitex -p noko-archtest",
         "TMPDIR=\"$(cd -P -- \"${TMPDIR:-/tmp}\" && pwd -P)\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo check --offline --workspace",

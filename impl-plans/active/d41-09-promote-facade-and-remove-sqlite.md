@@ -24,6 +24,7 @@
   - `crates/tooling/noko-archtest`
   - `testdata/archtest/storage-isolation-bans.toml`
   - `crates/core/noko-memory/Cargo.toml`
+  - `crates/core/noko-memory/build.rs`
   - `crates/core/noko-retention/Cargo.toml`
   - `crates/core/noko-specialist/Cargo.toml`
   - `crates/core/noko-store-sqlite/Cargo.toml`
@@ -48,7 +49,7 @@
 
 After Waves 2–3 (`d41-02` through `d41-08`), zero production or test crates use `rusqlite` directly or the legacy top-level `noko_sqlitex::*` SQLite API — all stores run on `noko_sqlitex::turso::*`.
 
-This serial cutover plan: (1) promotes all `noko_sqlitex::turso::*` items (including `snapshot.rs`) to top-level `noko_sqlitex::*`, deletes all legacy `rusqlite` modules/tests in `crates/foundation/noko-sqlitex`, updates `noko-sqlitex`'s own test imports (including `tests/turso_compat/` and `tests/turso_*.rs`) to top-level `noko_sqlitex::*`, and leaves ONLY a temporary 1-line `pub use crate as turso;` alias in `crates/foundation/noko-sqlitex/src/lib.rs` (deleted immediately after Wave 5's parallel import cleanup in `d41-11`); (2) removes `rusqlite`, `libsqlite3-sys`, `sqlite-plugin`, direct workspace `bindgen = "=0.72.1"`, and `[profile.dev.package.libsqlite3-sys]` from root `Cargo.toml`, all 17 member `Cargo.toml` files, `noko-workspace-hack/Cargo.toml`, and `Cargo.lock`; and (3) externalizes `noko-archtest`'s storage-isolation ban list and synthetic fixture crate names into `testdata/archtest/storage-isolation-bans.toml` so `rg -ni 'rusqlite' crates/ src/ tests/` exits `1` with zero matches while preserving 100% of legacy SQLite and Turso isolation bans and tests (`D41-REMOVAL-GATE`).
+This serial cutover plan: (1) promotes all `noko_sqlitex::turso::*` items (including `snapshot.rs`) to top-level `noko_sqlitex::*`, updates `$crate::turso::ToSql` -> `$crate::ToSql` inside `macro_rules! __noko_turso_params`, deletes all legacy `rusqlite` modules/tests in `crates/foundation/noko-sqlitex`, updates `noko-sqlitex`'s own test imports (including `tests/turso_compat/` and `tests/turso_*.rs`) to top-level `noko_sqlitex::*`, and leaves ONLY a temporary 1-line `pub use crate as turso;` alias in `crates/foundation/noko-sqlitex/src/lib.rs` (deleted immediately after Wave 5's parallel import cleanup in `d41-11`); (2) removes `rusqlite`, `libsqlite3-sys`, `sqlite-plugin`, direct workspace `bindgen = "=0.72.1"`, and `[profile.dev.package.libsqlite3-sys]` from root `Cargo.toml`, all 17 member `Cargo.toml` files, `noko-workspace-hack/Cargo.toml`, and `Cargo.lock`, and deletes `crates/core/noko-memory/build.rs` atomically alongside removing `sqlite-plugin` and `bindgen`; and (3) externalizes `noko-archtest`'s storage-isolation ban list and synthetic fixture crate names into `testdata/archtest/storage-isolation-bans.toml` so `rg -ni 'rusqlite' crates/ src/ tests/` exits `1` with zero matches while preserving 100% of legacy SQLite and Turso isolation bans and tests (`D41-REMOVAL-GATE`).
 
 ## 2. Non-Goals & Forbidden Changes
 
@@ -65,12 +66,12 @@ Patterns to imitate: `crates/tooling/noko-archtest/src/rules.rs:load_tier_forbid
 ### 3.1 `crates/foundation/noko-sqlitex` Promotion & Legacy Removal
 - Move all modules from `src/turso/` to top-level `src/` (`conn.rs`, `io.rs`, `snapshot.rs`, `stmt.rs`, `row.rs`, `value.rs`, `cancel.rs`, `options.rs`, `probe.rs`, `migrate.rs`, `error.rs`), deleting all legacy `rusqlite`-backed implementation files and legacy `rusqlite`-only tests (`tests/regressions.rs`, `tests/cancellation_and_modes.rs`, `tests/watcher_threads.rs` once superseded by their Turso ports).
 - Keep `crates/foundation/noko-sqlitex/tests/turso_compat/` intact and update `noko_sqlitex::turso::` -> `noko_sqlitex::` across `crates/foundation/noko-sqlitex/tests/` (including `tests/turso_compat/{support,multiprocess_and_readonly}.rs` and `tests/turso_*.rs`).
-- In `crates/foundation/noko-sqlitex/src/lib.rs`: export all promoted Turso facade symbols at top level AND include a single temporary compatibility line `pub use crate as turso;` (removed in `d41-11` after Wave 5 cleans external consumer imports).
+- In `crates/foundation/noko-sqlitex/src/lib.rs`: export all promoted Turso facade symbols at top level, update `$crate::turso::ToSql` -> `$crate::ToSql` inside `macro_rules! __noko_turso_params` (so `params!` callers remain valid after `d41-11` deletes the alias), AND include a single temporary compatibility line `pub use crate as turso;` (removed in `d41-11` after Wave 5 cleans external consumer imports).
 - Remove `rusqlite` from `crates/foundation/noko-sqlitex/Cargo.toml`.
 
 ### 3.2 Workspace & Member Manifest Cleanup (`Cargo.toml`, `Cargo.lock`, `noko-workspace-hack`)
 - Root `Cargo.toml`: remove `rusqlite`, `sqlite-plugin`, and `bindgen` from `[workspace.dependencies]`; remove `[profile.dev.package.libsqlite3-sys]`.
-- Remove `rusqlite` from all 16 remaining member `Cargo.toml` files (`noko-memory`, `noko-retention`, `noko-specialist`, `noko-store-sqlite`, `noko-work`, `web/{cli,store}`, `webhooky/{cli,verify}`, `noko-adapter`, `noko-bot`, `noko-knowledge`, `noko-mesh`, `noko-orchestrator`, `noko-search`, `noko-tasks`), and remove `sqlite-plugin` and `bindgen` from `crates/core/noko-memory/Cargo.toml`.
+- Remove `rusqlite` from all 16 remaining member `Cargo.toml` files (`noko-memory`, `noko-retention`, `noko-specialist`, `noko-store-sqlite`, `noko-work`, `web/{cli,store}`, `webhooky/{cli,verify}`, `noko-adapter`, `noko-bot`, `noko-knowledge`, `noko-mesh`, `noko-orchestrator`, `noko-search`, `noko-tasks`), remove `sqlite-plugin` and `bindgen` from `crates/core/noko-memory/Cargo.toml`, AND delete `crates/core/noko-memory/build.rs` atomically so `bindgen/runtime` feature unification is dropped only once `sqlite-plugin` is gone.
 - Update `crates/foundation/noko-workspace-hack/Cargo.toml` and regenerate `Cargo.lock` (`--offline`) so zero `rusqlite`, `libsqlite3-sys`, or `sqlite-plugin` entries remain anywhere in `Cargo.toml` or `Cargo.lock`.
 
 ### 3.3 `testdata/archtest/storage-isolation-bans.toml` & `crates/tooling/noko-archtest` (`D41-REMOVAL-GATE`)
@@ -95,7 +96,7 @@ storage = [
 ## 4. Key Pitfalls & What Not To Do
 
 - Do NOT leave any comment, test literal, or doc string containing `rusqlite` anywhere inside `crates/`, `src/`, or `tests/` — `rg -ni 'rusqlite' crates/ src/ tests/` MUST exit `1` (zero matches, zero scanner error).
-- Do NOT leave `noko_sqlitex::turso::` inside `crates/foundation/noko-sqlitex/tests/` (especially `tests/turso_compat/{support,multiprocess_and_readonly}.rs`).
+- Do NOT leave `noko_sqlitex::turso::` inside `crates/foundation/noko-sqlitex/tests/` (especially `tests/turso_compat/{support,multiprocess_and_readonly}.rs`) or `$crate::turso::ToSql` inside `macro_rules! __noko_turso_params`.
 - Do NOT remove `pub use crate as turso;` yet — Wave 5 (`d41-10a`, `d41-10b`, `d41-10c`) needs it to compile cleanly while updating external consumer imports; `d41-11` removes it.
 - Verify `Cargo.lock` contains ZERO `rusqlite`, `libsqlite3-sys`, or `sqlite-plugin` entries after regeneration.
 
@@ -113,18 +114,19 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 1. `sh -c 'rg -ni "rusqlite" crates/ src/ tests/; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches).
 2. `sh -c 'rg -n "rusqlite|libsqlite3-sys|sqlite-plugin" Cargo.toml Cargo.lock; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches).
 3. `sh -c 'rg -n "noko_sqlitex::turso" crates/foundation/noko-sqlitex/tests/; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches).
-4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo nextest run --offline -p noko-sqlitex --test turso_compat` -> exit `0` (30 probe tests pass).
-5. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo nextest run --offline -p noko-sqlitex -p noko-archtest` -> exit `0`.
-6. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo check --offline --workspace` -> exit `0`.
-7. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo clippy --offline -p noko-sqlitex -p noko-archtest --all-targets -- -D warnings` -> exit `0`.
-8. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo fmt -p noko-sqlitex -p noko-archtest -- --check` -> exit `0`.
-9. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo audit --no-fetch` -> exit `0`.
-10. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo deny --offline check advisories bans licenses sources` -> exit `0`.
+4. `sh -c '! test -e crates/core/noko-memory/build.rs'` -> exit `0` (`build.rs` deleted atomically with `sqlite-plugin`/`bindgen`).
+5. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo nextest run --offline -p noko-sqlitex --test turso_compat` -> exit `0` (30 probe tests pass).
+6. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo nextest run --offline -p noko-sqlitex -p noko-archtest` -> exit `0`.
+7. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo check --offline --workspace` -> exit `0`.
+8. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo clippy --offline -p noko-sqlitex -p noko-archtest --all-targets -- -D warnings` -> exit `0`.
+9. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo fmt -p noko-sqlitex -p noko-archtest -- --check` -> exit `0`.
+10. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo audit --no-fetch` -> exit `0`.
+11. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo deny --offline check advisories bans licenses sources` -> exit `0`.
 
 ## 7. Completion Criteria
 
-- [ ] `noko-sqlitex` promoted to top-level Turso API (including `snapshot.rs`, with temporary `pub use crate as turso;`), all legacy SQLite code deleted, and `crates/foundation/noko-sqlitex/tests/` (including `tests/turso_compat/`) cleaned of `noko_sqlitex::turso::`.
-- [ ] `rusqlite`, `libsqlite3-sys`, `sqlite-plugin`, direct workspace `bindgen`, and `[profile.dev.package.libsqlite3-sys]` removed from all manifests and `Cargo.lock`.
+- [ ] `noko-sqlitex` promoted to top-level Turso API (including `snapshot.rs`, updating `$crate::turso::ToSql` -> `$crate::ToSql` inside `__noko_turso_params`, keeping temporary `pub use crate as turso;`), all legacy SQLite code deleted, and `crates/foundation/noko-sqlitex/tests/` (including `tests/turso_compat/`) cleaned of `noko_sqlitex::turso::`.
+- [ ] `rusqlite`, `libsqlite3-sys`, `sqlite-plugin`, direct workspace `bindgen`, `[profile.dev.package.libsqlite3-sys]`, and `crates/core/noko-memory/build.rs` removed atomically from all manifests, `Cargo.lock`, and filesystem (`! test -e crates/core/noko-memory/build.rs`).
 - [ ] `testdata/archtest/storage-isolation-bans.toml` created and loaded by `noko-archtest`; `core_isolation` tests pass.
 - [ ] All three `rg` scans exit `1` (zero matches), 30-test `turso_compat`, `noko-sqlitex`, `noko-archtest`, workspace `cargo check --offline`, `cargo audit --no-fetch`, and `cargo deny --offline check` exit `0`, and progress log is updated.
 
@@ -132,3 +134,4 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 
 - 2026-12-13: Plan authored and amended (round 1 `target/d41-09`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
 - 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): included `snapshot.rs` in promotion, required cleaning `noko_sqlitex::turso::` inside `crates/foundation/noko-sqlitex/tests/` (including `tests/turso_compat/`), added explicit `--test turso_compat` gate, and added `--offline` / `--no-fetch` verification flags.
+- 2026-12-14 (Step 5 review fixes `D41-PLAN-MEMORY-BUILD-RS-TIMING` & `D41-PLAN-LOW-NOTES`): Added `crates/core/noko-memory/build.rs` to `writePaths` for atomic deletion alongside `sqlite-plugin`/`bindgen` removal (with `! test -e crates/core/noko-memory/build.rs` verification), and required updating `$crate::turso::ToSql` -> `$crate::ToSql` inside `macro_rules! __noko_turso_params`.

@@ -16,7 +16,6 @@
 - **Write Paths**:
   - `crates/core/noko-memory/src`
   - `crates/core/noko-memory/tests`
-  - `crates/core/noko-memory/build.rs`
   - `target/d41-02`
   - `impl-plans/active/d41-02-memory-turso.md`
 - **Shared Paths**: `[]`
@@ -26,11 +25,11 @@
 
 `crates/core/noko-memory` owns `MemoryStore` (v9 change-log feed + `MemoryTextSearcher` port per `D40`), `KvStore`, and `CacheStore` (`RetrievalCache` with descriptor-pinned VFS `bound_vfs.rs`, Unicode NFC lookup via `cache_nfc`, seed serialization via `rusqlite::Connection::serialize`, and `PRAGMA secure_delete = ON`).
 
-This plan migrates all three stores onto `noko_sqlitex::turso::*`, replaces the `sqlite-plugin`/`bindgen` C VFS with pure safe-Rust `BoundIo` implementing `noko_sqlitex::turso::core::IO`, deletes `crates/core/noko-memory/build.rs`, replaces `cache_nfc` with indexed Rust-normalized `(scope_nfc, key_nfc)` plus fail-closed stored-vs-recomputed admission validation, replaces `serialize` with temp-file seed materialization, and implements two-stage crash-recoverable physical secure deletion (`cache_scrub_state` + admission WAL finalization, probe-verified by `turso_compat::scrub_and_attach::cache_scrub_two_stage_crash_recovery`).
+This plan migrates all three stores onto `noko_sqlitex::turso::*`, replaces the `sqlite-plugin`/`bindgen` C VFS with pure safe-Rust `BoundIo` implementing `noko_sqlitex::turso::core::IO` (leaving `crates/core/noko-memory/build.rs` untouched until Wave 4 `d41-09` atomically removes `sqlite-plugin`, `bindgen`, and `build.rs` together so `bindgen/runtime` feature unification remains intact for `sqlite-plugin` on fresh macOS builds during Waves 2–3), replaces `cache_nfc` with indexed Rust-normalized `(scope_nfc, key_nfc)` plus fail-closed stored-vs-recomputed admission validation, replaces `serialize` with temp-file seed materialization, and implements two-stage crash-recoverable physical secure deletion (`cache_scrub_state` + admission WAL finalization, probe-verified by `turso_compat::scrub_and_attach::cache_scrub_two_stage_crash_recovery`).
 
 ## 2. Non-Goals & Forbidden Changes
 
-- Do NOT modify `crates/core/noko-memory/Cargo.toml`, root `Cargo.toml`, or `Cargo.lock` (Wave 2 runs in parallel with `--locked`; `d41-01` already added `noko-sqlitex`, and `d41-09` removes `rusqlite`/`sqlite-plugin`/`bindgen`).
+- Do NOT modify `crates/core/noko-memory/Cargo.toml`, `crates/core/noko-memory/build.rs`, root `Cargo.toml`, or `Cargo.lock` (Wave 2 runs in parallel with `--offline --locked`; `d41-01` already added `noko-sqlitex`, and `d41-09` atomically removes `rusqlite`/`sqlite-plugin`/`bindgen` AND deletes `crates/core/noko-memory/build.rs` together so `bindgen` feature `"runtime"` stays unified for `sqlite-plugin`'s host build on fresh `target/d41-*` dirs during Waves 2–3).
 - Do NOT break public `MemoryStore`, `KvStore`, `CacheStore`, or `MemoryTextSearcher` traits/APIs.
 - Do NOT write plaintext cache scratch files to `/tmp` during `VACUUM`; `BoundIo` MUST route `etilqs_*` / `tursodb_temp_file` to `MemoryIO`.
 - Do NOT silently skip physical scrubbing or clear `cache_scrub_state.pending` before Stage A `VACUUM` + verified `ckpt1` `TRUNCATE` succeed.
@@ -45,9 +44,9 @@ Patterns to imitate: `crates/core/noko-memory/src/cache/{bound_vfs.rs,admission.
 - `KvStore`: drop `PRAGMA journal_mode = DELETE` (operate natively in WAL mode with `PRAGMA wal_checkpoint(PASSIVE)`/`TRUNCATE` as needed).
 - `MemoryStore`: retain `pragma_user_version` check, `memory_store_meta`, v9 `memory_change_log`, and `MemoryTextSearcher` integration unchanged.
 
-### 3.2 `CacheStore` Safe-Rust `BoundIo` (`src/cache/bound_vfs.rs` -> `BoundIo`, delete `build.rs`)
-- Delete `crates/core/noko-memory/build.rs`.
-- Replace `sqlite-plugin` C VFS in `src/cache/bound_vfs.rs` (keeping `#![forbid(unsafe_code)]`) with `BoundIo` implementing `noko_sqlitex::turso::core::IO` + `File`:
+### 3.2 `CacheStore` Safe-Rust `BoundIo` (`src/cache/bound_vfs.rs` -> `BoundIo`)
+- Keep `crates/core/noko-memory/build.rs` untouched in Wave 2 (deleted atomically in `d41-09` when `sqlite-plugin` and `bindgen` are removed from `crates/core/noko-memory/Cargo.toml`).
+- Replace `sqlite-plugin` C VFS in `src/cache/bound_vfs.rs` (keeping `#![forbid(unsafe_code)]`, zero `sqlite_plugin` imports in `src/` and `tests/`) with `BoundIo` implementing `noko_sqlitex::turso::core::IO` + `File`:
   - Preserve existing `Reservation` (process-wide `(dev, ino)` quarantine), `checked_open` (`O_NOFOLLOW`, rejecting symlinks, `nlink != 1` hardlinks, FIFOs, TOCTOU swaps), EUID `0700`/`0600` checks on every I/O op, and advisory exclusive `fcntl` lock (`0x40000000`, 512 bytes) on the main cache inode.
   - Route main path -> pre-opened main `File`, `<main>-wal` -> pre-opened `0600` WAL `File`, `etilqs_*` / `tursodb_temp_file` -> `MemoryIO`, and fail closed on any other path.
   - Open `CacheStore` via `Database::open_with_io` with `multiprocess_wal = false`, `enable_vacuum = true`, and `PRAGMA temp_store = MEMORY`.
@@ -105,7 +104,7 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 
 ## 7. Completion Criteria
 
-- [ ] `crates/core/noko-memory/build.rs` deleted and `BoundIo` implemented in pure safe Rust (`unsafe_code = "forbid"`).
+- [ ] `BoundIo` implemented in pure safe Rust (`unsafe_code = "forbid"`, zero `sqlite_plugin` code in `src/` and `tests/`); `crates/core/noko-memory/build.rs` preserved untouched for atomic removal with `sqlite-plugin`/`bindgen` in `d41-09`.
 - [ ] `MemoryStore`, `KvStore`, and `CacheStore` migrated completely to `noko_sqlitex::turso::*` with zero `rusqlite` references in `src/` and `tests/`.
 - [ ] `cache_nfc_admission` and all 5 `cache_scrub_recovery` + crash/contention/read-only tests pass.
 - [ ] Every touched file is `< 1000` lines; clippy, fmt, and nextest pass with `--offline --locked`; progress log updated.
@@ -114,3 +113,4 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 
 - 2026-12-13: Plan authored and amended (round 1 `target/d41-02`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
 - 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): cited committed probe `turso_compat::scrub_and_attach::cache_scrub_two_stage_crash_recovery`, aligned non-mutating read-only test expectations with zero-disk-staging `MemoryReadSnapshot`, and added `--offline` flags to all `--locked` Cargo verification commands.
+- 2026-12-14 (Step 5 review fix `D41-PLAN-MEMORY-BUILD-RS-TIMING`): Moved ownership and deletion of `crates/core/noko-memory/build.rs` to Wave 4 `d41-09` so `bindgen` feature `"runtime"` stays unified for `sqlite-plugin`'s host build on fresh macOS `target/d41-*` builds until `sqlite-plugin`, `bindgen`, and `build.rs` are removed atomically.

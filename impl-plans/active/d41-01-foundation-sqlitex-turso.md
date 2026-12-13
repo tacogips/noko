@@ -24,6 +24,7 @@
   - `crates/tooling/noko-archtest/src/rules.rs`
   - `crates/tooling/noko-archtest/tests/boundaries.rs`
   - `crates/core/noko-memory/Cargo.toml`
+  - `crates/core/noko-specialist/Cargo.toml`
   - `crates/core/noko-store-sqlite/Cargo.toml`
   - `crates/core/noko-work/Cargo.toml`
   - `crates/core/noko-runner/Cargo.toml`
@@ -47,7 +48,7 @@ Owner decision `D41` replaces bundled SQLite (`rusqlite =0.43.0`) with Turso (`t
 - `crates/foundation/noko-fsafe/src/shared_wal.rs` & `shared_wal_other.rs` exist, EXCEPT `shared_wal.rs:314-339` (`whole_file_lock_conflicts_across_processes`) calls `std::env::var_os` inside `src/`, causing 3 `noko-archtest` `EnvIsolation` failures.
 - Partial `crates/foundation/noko-sqlitex/src/turso/{error,io,migrate,mod,options,row,value}.rs` exist (`migrate.rs` and `options.rs` are not yet wired into `turso/mod.rs`), `NoFollowIo::with_read_only()` disables shared-WAL coordination, and the 30-test committed compatibility probe suite (`crates/foundation/noko-sqlitex/tests/turso_compat/`) + 3 binary fixtures (`testdata/turso_compat/`) pass.
 
-This plan completes the remaining Wave 1 foundation work: (1) add `zeroize.workspace = true` to `noko-sqlitex` and pre-add `zeroize.workspace = true` to `noko-store-sqlite` so Wave 2 runs in parallel with `--locked` and zero lockfile races; (2) move `whole_file_lock_conflicts_across_processes` out of `noko-fsafe/src/shared_wal.rs` into `crates/foundation/noko-fsafe/tests/shared_wal_lock.rs` so `noko-archtest` `EnvIsolation` passes cleanly; and (3) complete the synchronous additive `noko_sqlitex::turso::*` facade (`conn`, `stmt`, `cancel`, `probe`, `snapshot`, `migrate`, `options`, lossless native-path `NoFollowIo`) with pure-RAM non-mutating read-only WAL snapshots (`MemoryReadSnapshot` + `ReadOnlyMemorySnapshotIo` + `Database::open_memory_readonly_snapshot`), leaving legacy top-level `noko_sqlitex::*` untouched.
+This plan completes the remaining Wave 1 foundation work: (1) add `zeroize.workspace = true` to `noko-sqlitex`, pre-add `zeroize.workspace = true` to `noko-store-sqlite`, and promote `noko-sqlitex = { path = "../../foundation/noko-sqlitex" }` from `[dev-dependencies]` to `[dependencies]` in `crates/core/noko-specialist/Cargo.toml` so Wave 2 runs in parallel with `--offline --locked` and zero lockfile races; (2) move `whole_file_lock_conflicts_across_processes` out of `noko-fsafe/src/shared_wal.rs` into `crates/foundation/noko-fsafe/tests/shared_wal_lock.rs` so `noko-archtest` `EnvIsolation` passes cleanly; and (3) complete the synchronous additive `noko_sqlitex::turso::*` facade (`conn`, `stmt`, `cancel`, `probe`, `snapshot`, `migrate`, `options`, lossless native-path `NoFollowIo`) with pure-RAM non-mutating read-only WAL snapshots (`MemoryReadSnapshot` + `ReadOnlyMemorySnapshotIo` + `Database::open_memory_readonly_snapshot`), leaving legacy top-level `noko_sqlitex::*` untouched.
 
 ## 2. Non-Goals & Forbidden Changes
 
@@ -66,7 +67,8 @@ Patterns to imitate: `crates/foundation/noko-sqlitex/src/{lib.rs,conn.rs,cancel.
 ### 3.1 Workspace Manifests & `zeroize` Pre-Wiring (`Cargo.toml`, `Cargo.lock`, `deny.toml`, `noko-workspace-hack`)
 - Verify root `Cargo.toml` pins `turso = { version = "=0.8.4", default-features = false, features = ["pure-rust-crypto"] }` and `[profile.dev.package.turso_core] opt-level = 3`, and verify all 7 pre-wired `noko-sqlitex` manifests (`noko-memory`, `noko-work`, `noko-runner` dev-dep only, `noko-adapter`, `noko-graphql`, `noko-server`, `noko-formal-harness`).
 - `crates/foundation/noko-sqlitex/Cargo.toml`: add `zeroize.workspace = true` (already pinned in root `Cargo.toml` as `zeroize = { version = "=1.9.2" }` and cached offline).
-- `crates/core/noko-store-sqlite/Cargo.toml`: pre-add `zeroize.workspace = true` so Wave 2 `d41-03` can stream pure-RAM `PinnedInspection` into `Zeroizing<Vec<u8>>` with `--locked` and zero lockfile edits.
+- `crates/core/noko-store-sqlite/Cargo.toml`: pre-add `zeroize.workspace = true` so Wave 2 `d41-03` can stream pure-RAM `PinnedInspection` into `Zeroizing<Vec<u8>>` with `--offline --locked` and zero lockfile edits.
+- `crates/core/noko-specialist/Cargo.toml`: promote `noko-sqlitex = { path = "../../foundation/noko-sqlitex" }` from `[dev-dependencies]` to `[dependencies]` (removing the duplicate `[dev-dependencies]` entry) so Wave 2 `d41-03` compiles all 7 library files in `crates/core/noko-specialist/src/` under `--offline --locked` (`noko-specialist` already depends on `noko-store-sqlite -> noko-sqlitex` in its normal closure, preserving all `noko-archtest` rules).
 - Keep `Cargo.lock`, `deny.toml`, and `crates/foundation/noko-workspace-hack/Cargo.toml` consistent and offline-passing (`cargo audit --no-fetch`, `cargo deny --offline check advisories bans licenses sources`).
 
 ### 3.2 `crates/foundation/noko-fsafe`: Audited `shared_wal` Module & `EnvIsolation` Fix
@@ -145,7 +147,7 @@ Patterns to imitate: `crates/foundation/noko-sqlitex/src/{lib.rs,conn.rs,cancel.
 
 Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"`:
 
-1. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo check --offline -p noko-fsafe -p noko-sqlitex -p noko-tasks -p noko-store-sqlite -p noko-formal-harness --all-targets` -> exit `0`.
+1. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo check --offline -p noko-fsafe -p noko-sqlitex -p noko-tasks -p noko-store-sqlite -p noko-specialist -p noko-formal-harness --all-targets` -> exit `0`.
 2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo nextest run --offline -p noko-sqlitex --test turso_compat` -> exit `0` (all 30 probe tests pass).
 3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo nextest run --offline -p noko-fsafe -p noko-sqlitex -p noko-archtest` -> exit `0` (zero `EnvIsolation` failures).
 4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo clippy --offline -p noko-fsafe -p noko-sqlitex -p noko-archtest --all-targets -- -D warnings` -> exit `0`.
@@ -155,7 +157,7 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 
 ## 7. Completion Criteria
 
-- [ ] `turso = "=0.8.4"` pinned in `Cargo.toml`, `zeroize.workspace = true` added to `noko-sqlitex` and pre-added to `noko-store-sqlite`, `Cargo.lock` updated, `cargo audit --no-fetch` and `cargo deny --offline check` exit `0`.
+- [ ] `turso = "=0.8.4"` pinned in `Cargo.toml`, `zeroize.workspace = true` added to `noko-sqlitex` and pre-added to `noko-store-sqlite`, `noko-sqlitex` promoted from `[dev-dependencies]` to `[dependencies]` in `crates/core/noko-specialist/Cargo.toml`, `Cargo.lock` updated, `cargo audit --no-fetch` and `cargo deny --offline check` exit `0`.
 - [ ] `whole_file_lock_conflicts_across_processes` moved to `crates/foundation/noko-fsafe/tests/shared_wal_lock.rs` and `noko-archtest` passes with zero `EnvIsolation` failures.
 - [ ] Complete `noko_sqlitex::turso::*` facade + lossless native-path `NoFollowIo` + pure-RAM `MemoryReadSnapshot` / `ReadOnlyMemorySnapshotIo` (`Database::do_open`, monotonic `snapshot_id`/`FileId`, checked `try_reserve_exact`, bounded-scratch Pass 2, `Zeroizing<Vec<u8>>`) + `Database::open_memory_readonly_snapshot` + `Statement::step()`/`run_with_row_callback` + idle-safe `CancelWatcher` implemented with `unsafe_code = "forbid"`, leaving legacy top-level `noko_sqlitex::*` untouched.
 - [ ] All 30 `turso_compat` tests and all ported/new Turso regression, `nofollow`, pure-RAM read-only snapshot, Linux non-UTF-8, interrupted-open, cancellation, watcher, and multi-process tests pass.
@@ -165,3 +167,4 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 
 - 2026-12-13: Plan authored and amended (round 1 `target/d41-01` artifact root, round 2 `env RUSTC_WRAPPER=`) during Run 1; WIP `7463889` landed Turso pin, manifest pre-wiring, `FoundationDeps`, `shared_wal`, and partial `src/turso/` before blocking on read-only uncheckpointed-WAL inspection.
 - 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`, 30-test `turso_compat` green): documented committed baseline, added `zeroize.workspace = true` for `noko-sqlitex` and `noko-store-sqlite`, assigned `noko-fsafe` `EnvIsolation` test move, specified pure-RAM `MemoryReadSnapshot` / `ReadOnlyMemorySnapshotIo` / `Database::open_memory_readonly_snapshot` (`Database::do_open`, monotonic `snapshot_id`/`FileId`, fallible `try_reserve_exact`, bounded-scratch Pass 2, 32-byte WAL magic guard), lossless native Unix path handling (`D41-NATIVE-PATH`), Row 19 statement stepping and idle-safe cancellation invariants, and `--offline` / `--no-fetch` verification commands.
+- 2026-12-14 (Step 5 review fix `D41-PLAN-SPECIALIST-MANIFEST`): Added `crates/core/noko-specialist/Cargo.toml` to `writePaths`, instructed promoting `noko-sqlitex` from `[dev-dependencies]` to `[dependencies]`, and added `-p noko-specialist` to verification command 1 so Wave 2 `d41-03` compiles `noko-specialist --lib` cleanly under `--offline --locked`.
