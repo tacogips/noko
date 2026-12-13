@@ -24,6 +24,11 @@ mod identity_read;
 mod ops;
 mod path;
 #[cfg(unix)]
+pub mod shared_wal;
+#[cfg(not(unix))]
+#[path = "shared_wal_other.rs"]
+pub mod shared_wal;
+#[cfg(unix)]
 mod private;
 #[cfg(unix)]
 mod publication;

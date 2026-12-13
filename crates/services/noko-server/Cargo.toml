@@ -9,6 +9,7 @@ license.workspace = true
 formal-hooks = []
 
 [dependencies]
+noko-sqlitex = { path = "../../foundation/noko-sqlitex" }
 noko-adapter = { path = "../noko-adapter" }
 noko-redact = { path = "../../foundation/noko-redact" }
 noko-gitexec = { path = "../../core/noko-gitexec" }

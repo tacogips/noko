@@ -94,6 +94,8 @@ fn foundation_edges_are_explicitly_allowed_or_rejected() {
         ("noko-retry", "noko-clock", true),
         ("noko-procrun", "noko-clock", true),
         ("noko-routine", "noko-clock", true),
+        ("noko-sqlitex", "noko-fsafe", true),
+        ("noko-fsafe", "noko-sqlitex", false),
         ("noko-routine", "noko-sqlitex", false),
         ("noko-cron", "noko-procrun", false),
     ] {

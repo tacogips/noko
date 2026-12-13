@@ -16,6 +16,7 @@ test-support = []
 workspace = true
 
 [dependencies]
+noko-sqlitex = { path = "../../foundation/noko-sqlitex" }
 noko-adapter = { path = "../noko-adapter" }
 noko-sandbox = { path = "../noko-sandbox" }
 noko-routine = { path = "../../foundation/noko-routine" }

@@ -5,6 +5,7 @@ mod error;
 mod migrate;
 mod options;
 mod probe;
+pub mod turso;
 mod value;
 
 pub use conn::{Database, Txn};

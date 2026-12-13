@@ -10,6 +10,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+turso.workspace = true
+noko-fsafe = { path = "../noko-fsafe" }
 rusqlite = { workspace = true, features = ["hooks"] }
 thiserror.workspace = true
 tokio-util.workspace = true
