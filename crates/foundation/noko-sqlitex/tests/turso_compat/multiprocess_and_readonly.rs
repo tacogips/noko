@@ -2,7 +2,7 @@
 //! `-tshm` sidecars, `NoFollowIo` symlink/TOCTOU/inode binding, and non-mutating read-only
 //! inspection of an uncheckpointed multiprocess WAL.
 use crate::support::{
-    StagedSnapshot, exec, open_db, open_ro_nofollow, open_rw_nofollow, query_i64, query_string,
+    MemoryReadSnapshot, exec, open_db, open_ro_nofollow, open_rw_nofollow, query_i64, query_string,
     snapshot_dir,
 };
 use noko_sqlitex::turso::{NoFollowIo, SqlitexError};
@@ -389,13 +389,14 @@ fn readonly_uncheckpointed_multiprocess_wal_no_live_mutation() {
         "expected -tshm from multiprocess writer"
     );
 
-    // 1. Live concurrent multiprocess writer active: staged private snapshot returns all 25
-    //    committed rows (excluding uncommitted row 999) with zero live-file mutation.
+    // 1. Live concurrent multiprocess writer active: pure-RAM MemoryReadSnapshot returns all 25
+    //    committed rows (excluding uncommitted row 999) with zero live-file mutation and zero disk staging.
     let live_before = snapshot_dir(dir.path());
     {
-        let staged = StagedSnapshot::create(&db_path).unwrap();
-        let (_db, conn) =
-            open_ro_nofollow(&staged.main, OpenFlags::ReadOnly | OpenFlags::NoLock).unwrap();
+        let (_db, conn) = MemoryReadSnapshot::capture(&db_path)
+            .unwrap()
+            .open_readonly()
+            .unwrap();
         assert_eq!(query_i64(&conn, "SELECT count(*) FROM log").unwrap(), 25);
         assert_eq!(
             query_string(&conn, "SELECT msg FROM log WHERE id = 25").unwrap(),
@@ -406,7 +407,7 @@ fn readonly_uncheckpointed_multiprocess_wal_no_live_mutation() {
     let live_after = snapshot_dir(dir.path());
     assert_eq!(
         live_before, live_after,
-        "staged read-only inspection must not mutate live main, -wal, or -tshm"
+        "read-only snapshot inspection must not mutate live main, -wal, or -tshm"
     );
 
     // Terminate writer via abort() so uncheckpointed -wal and -tshm remain on disk.
@@ -428,11 +429,12 @@ fn readonly_uncheckpointed_multiprocess_wal_no_live_mutation() {
     let before_0500 = snapshot_dir(dir.path());
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
 
-    // (2a) Staged snapshot (ReadOnly / StrictReadOnly path) inside 0500 dir:
+    // (2a) Pure-RAM MemoryReadSnapshot inside 0500 dir:
     {
-        let staged = StagedSnapshot::create(&db_path).unwrap();
-        let (_db, conn) =
-            open_ro_nofollow(&staged.main, OpenFlags::ReadOnly | OpenFlags::NoLock).unwrap();
+        let (_db, conn) = MemoryReadSnapshot::capture(&db_path)
+            .unwrap()
+            .open_readonly()
+            .unwrap();
         assert_eq!(query_i64(&conn, "SELECT count(*) FROM log").unwrap(), 25);
     }
     // (2b) Direct ImmutableReadOnly (NoFollowIo::with_read_only, supports_shared_wal_coordination == false) inside 0500 dir:

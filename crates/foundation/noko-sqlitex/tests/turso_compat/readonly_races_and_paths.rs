@@ -1,8 +1,8 @@
 //! Synchronized read-only checkpoint/WAL-appearance race probes (`D41-RO-WAL-LIVE-CONSISTENCY`)
 //! and lossless native-path / sidecar mapping probes (`D41-NATIVE-PATH-PARITY`).
 use crate::support::{
-    StagedSnapshot, append_os_suffix, checkpoint_truncate, exec, open_db, open_ro_nofollow,
-    open_rw_nofollow, query_i64, query_string, snapshot_dir,
+    MemoryReadSnapshot, append_os_suffix, checkpoint_truncate, contains_bytes, exec, open_db,
+    open_rw_nofollow, query_i64, query_string, read_file_bytes_if_exists, snapshot_dir,
 };
 use noko_fsafe::shared_wal;
 use std::fs;
@@ -153,12 +153,12 @@ fn readonly_synchronized_checkpoint_and_wal_appearance_races() {
             .unwrap();
         wait_for_file(&ready);
 
-        // Deterministic mid-copy checkpoint/reset race: hook triggers writer checkpoint + new WAL
-        // right between pre-read and post-verify -> single-attempt staging MUST detect the race!
+        // Deterministic mid-capture checkpoint/reset race: hook triggers writer checkpoint + new WAL
+        // right between pre-read and post-verify -> single-attempt capture MUST detect the race!
         let mut stdin = child.stdin.take().unwrap();
         let stdin_cell = std::cell::RefCell::new(Some(stdin));
         let done_clone = done.clone();
-        let race_err = StagedSnapshot::try_create_once_with_hook(
+        let race_err = MemoryReadSnapshot::try_capture_once_with_hook(
             &db_path,
             Some(&|| {
                 let mut s = stdin_cell.borrow_mut().take().unwrap();
@@ -169,15 +169,16 @@ fn readonly_synchronized_checkpoint_and_wal_appearance_races() {
             }),
         )
         .err()
-        .expect("checkpoint/WAL-reset mid-staging must be detected as a retriable race");
+        .expect("checkpoint/WAL-reset mid-capture must be detected as a retriable race");
         assert_eq!(race_err.kind(), std::io::ErrorKind::WouldBlock);
 
         // Retry after the race settles: must observe exact post-checkpoint committed rows (1..=30),
         // exclude uncommitted row 1000, pass integrity_check, and leave live dir byte-identical.
         let live_before = snapshot_dir(dir.path());
-        let staged = StagedSnapshot::create(&db_path).unwrap();
-        let (_db, conn) =
-            open_ro_nofollow(&staged.main, OpenFlags::ReadOnly | OpenFlags::NoLock).unwrap();
+        let (_db, conn) = MemoryReadSnapshot::capture(&db_path)
+            .unwrap()
+            .open_readonly()
+            .unwrap();
         assert_eq!(
             query_i64(&conn, "SELECT count(*) FROM entries").unwrap(),
             30
@@ -189,7 +190,6 @@ fn readonly_synchronized_checkpoint_and_wal_appearance_races() {
         assert_eq!(query_string(&conn, "PRAGMA integrity_check").unwrap(), "ok");
         drop(conn);
         drop(_db);
-        drop(staged);
         assert_eq!(
             live_before,
             snapshot_dir(dir.path()),
@@ -231,7 +231,7 @@ fn readonly_synchronized_checkpoint_and_wal_appearance_races() {
         let mut stdin = child.stdin.take().unwrap();
         let stdin_cell = std::cell::RefCell::new(Some(stdin));
         let done_clone = done.clone();
-        let race_err = StagedSnapshot::try_create_once_with_hook(
+        let race_err = MemoryReadSnapshot::try_capture_once_with_hook(
             &db_path,
             Some(&|| {
                 let mut s = stdin_cell.borrow_mut().take().unwrap();
@@ -242,16 +242,17 @@ fn readonly_synchronized_checkpoint_and_wal_appearance_races() {
             }),
         )
         .err()
-        .expect("empty/absent -> present WAL transition mid-staging must be detected");
+        .expect("empty/absent -> present WAL transition mid-capture must be detected");
         assert_eq!(race_err.kind(), std::io::ErrorKind::WouldBlock);
         assert!(fs::metadata(&wal_path).unwrap().len() > 0);
 
         // Retry returns exact committed WAL-only rows (1..=6), excludes uncommitted 999,
         // and performs zero live-file mutation.
         let live_before = snapshot_dir(dir.path());
-        let staged = StagedSnapshot::create(&db_path).unwrap();
-        let (_db, conn) =
-            open_ro_nofollow(&staged.main, OpenFlags::ReadOnly | OpenFlags::NoLock).unwrap();
+        let (_db, conn) = MemoryReadSnapshot::capture(&db_path)
+            .unwrap()
+            .open_readonly()
+            .unwrap();
         assert_eq!(query_i64(&conn, "SELECT count(*) FROM entries").unwrap(), 6);
         assert_eq!(
             query_i64(&conn, "SELECT count(*) FROM entries WHERE batch = 99").unwrap(),
@@ -260,7 +261,6 @@ fn readonly_synchronized_checkpoint_and_wal_appearance_races() {
         assert_eq!(query_string(&conn, "PRAGMA integrity_check").unwrap(), "ok");
         drop(conn);
         drop(_db);
-        drop(staged);
         assert_eq!(
             live_before,
             snapshot_dir(dir.path()),
@@ -496,11 +496,12 @@ fn native_path_logical_key_and_sidecar_resolution() {
     let main_before = fs::read(&target).unwrap();
     let wal_before = fs::read(&target_wal).unwrap();
 
-    // (a) StagedSnapshot reads live native main + native -wal losslessly.
+    // (a) MemoryReadSnapshot reads live native main + native -wal losslessly into RAM.
     {
-        let staged = StagedSnapshot::create(&target).unwrap();
-        let (_db, conn) =
-            open_ro_nofollow(&staged.main, OpenFlags::ReadOnly | OpenFlags::NoLock).unwrap();
+        let (_db, conn) = MemoryReadSnapshot::capture(&target)
+            .unwrap()
+            .open_readonly()
+            .unwrap();
         assert_eq!(query_i64(&conn, "SELECT v FROM t").unwrap(), 42);
     }
     // (b) Direct private-copy NativePathIo read-only open maps logical key + `-wal` losslessly.
@@ -520,4 +521,137 @@ fn native_path_logical_key_and_sidecar_resolution() {
 
     assert_eq!(fs::read(&target).unwrap(), main_before);
     assert_eq!(fs::read(&target_wal).unwrap(), wal_before);
+}
+
+/// Matrix Row 8g (`D41-SNAPSHOT-PAYLOAD-LIFETIME`): Checkpointed sentinel database inspected by a
+/// subprocess reader via `MemoryReadSnapshot` / `ReadOnlyMemorySnapshotIo`:
+/// 1. While the reader pauses holding the materialized snapshot, ZERO named staging files exist
+///    in `TMPDIR` or the source directory, source files are unmutated, and quiescent retention
+///    scrubbing (`DELETE` + exclusive `VACUUM; wal_checkpoint(TRUNCATE)`) succeeds on the source
+///    leaving zero sentinel bytes on disk.
+/// 2. After the reader calls `std::process::abort()` (skipping `Drop`), ZERO staging files or
+///    sentinel bytes survive anywhere in `TMPDIR` or the source directory.
+#[test]
+fn readonly_memory_snapshot_leaves_zero_disk_copy_on_hold_and_abort() {
+    const DB_ENV: &str = "NOKO_TURSO_COMPAT_LIFETIME_DB";
+    const READY_ENV: &str = "NOKO_TURSO_COMPAT_LIFETIME_READY";
+    const SENTINEL: &str = "NOKO_SESSION_PAYLOAD_SENTINEL_9999_SECRET";
+
+    if let (Ok(db_str), Ok(ready_str)) = (std::env::var(DB_ENV), std::env::var(READY_ENV)) {
+        let (_db, conn) = MemoryReadSnapshot::capture(Path::new(&db_str))
+            .unwrap()
+            .open_readonly()
+            .unwrap();
+        assert_eq!(
+            query_string(&conn, "SELECT body FROM messages WHERE id = 1").unwrap(),
+            SENTINEL
+        );
+        fs::write(&ready_str, b"HELD").unwrap();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        // Reader still sees its own coherent snapshot in RAM, then aborts skipping Drop.
+        assert_eq!(
+            query_string(&conn, "SELECT body FROM messages WHERE id = 1").unwrap(),
+            SENTINEL
+        );
+        std::process::abort();
+    }
+
+    let db_dir = tempfile::tempdir().unwrap();
+    let staging_watch = tempfile::tempdir().unwrap();
+    let sig_dir = tempfile::tempdir().unwrap();
+    let db_path = db_dir.path().join("session.sqlite");
+    let wal_path = append_os_suffix(&db_path, "-wal");
+    let ready_file = sig_dir.path().join("ready");
+
+    // Seed a checkpointed database (zero-length WAL) containing the sentinel payload.
+    {
+        let (_db, conn) =
+            open_rw_nofollow(&db_path, DatabaseOpts::new().with_vacuum(true)).unwrap();
+        exec(
+            &conn,
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+        )
+        .unwrap();
+        exec(
+            &conn,
+            &format!("INSERT INTO messages VALUES (1, '{SENTINEL}')"),
+        )
+        .unwrap();
+        let (busy, log, ckpt) = checkpoint_truncate(&conn).unwrap();
+        assert_eq!(busy, 0);
+        assert_eq!(log, ckpt);
+    }
+    assert_eq!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+    assert!(contains_bytes(
+        &fs::read(&db_path).unwrap(),
+        SENTINEL.as_bytes()
+    ));
+
+    let source_before = snapshot_dir(db_dir.path());
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "readonly_races_and_paths::readonly_memory_snapshot_leaves_zero_disk_copy_on_hold_and_abort",
+        ])
+        .env(DB_ENV, &db_path)
+        .env(READY_ENV, &ready_file)
+        .env("TMPDIR", staging_watch.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_file(&ready_file);
+
+    // 1. While reader is paused holding the snapshot: zero staging files in TMPDIR, zero live mutation.
+    assert!(
+        fs::read_dir(staging_watch.path()).unwrap().next().is_none(),
+        "MemoryReadSnapshot must not create any named staging file in TMPDIR while held"
+    );
+    assert_eq!(
+        source_before,
+        snapshot_dir(db_dir.path()),
+        "reader must not mutate live source files or create sidecars"
+    );
+
+    // 2. Quiescent physical scrub succeeds on source while snapshot reader is alive, erasing all
+    //    on-disk sentinel bytes from source main and -wal.
+    {
+        let (_db, conn) =
+            open_rw_nofollow(&db_path, DatabaseOpts::new().with_vacuum(true)).unwrap();
+        exec(&conn, "DELETE FROM messages").unwrap();
+        exec(&conn, "VACUUM").unwrap();
+        let (busy, log, ckpt) = checkpoint_truncate(&conn).unwrap();
+        assert_eq!(busy, 0);
+        assert_eq!(log, ckpt);
+        assert_eq!(query_string(&conn, "PRAGMA integrity_check").unwrap(), "ok");
+    }
+    assert!(!contains_bytes(
+        &read_file_bytes_if_exists(&db_path),
+        SENTINEL.as_bytes()
+    ));
+    assert!(!contains_bytes(
+        &read_file_bytes_if_exists(&wal_path),
+        SENTINEL.as_bytes()
+    ));
+    assert!(fs::read_dir(staging_watch.path()).unwrap().next().is_none());
+
+    // 3. Signal reader to abort (skipping Drop): zero staging files or sentinel bytes survive.
+    let mut stdin = child.stdin.take().unwrap();
+    let _ = writeln!(stdin, "ABORT_NOW");
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "child reader must terminate via abort()");
+    assert!(
+        fs::read_dir(staging_watch.path()).unwrap().next().is_none(),
+        "aborted reader must leave zero surviving staging files in TMPDIR"
+    );
+    assert!(!contains_bytes(
+        &read_file_bytes_if_exists(&db_path),
+        SENTINEL.as_bytes()
+    ));
+    assert!(!contains_bytes(
+        &read_file_bytes_if_exists(&wal_path),
+        SENTINEL.as_bytes()
+    ));
 }

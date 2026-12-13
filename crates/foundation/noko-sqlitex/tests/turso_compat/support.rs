@@ -2,10 +2,10 @@
 //! for the `turso_compat` probe suite.
 use noko_fsafe::shared_wal;
 use noko_sqlitex::turso::NoFollowIo;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::{self, Read};
 use std::num::NonZero;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -158,18 +158,173 @@ pub fn has_valid_wal_header(raw: &[u8]) -> bool {
         )
 }
 
-/// Private `0700` staged copy of `[main, -wal]` (excluding `-tshm`/`-shm`), verified stable
-/// via pre/post `(dev, ino, size, content)` checks before returning. Uses lossless native
-/// `OsString` path bytes for live reads and clean ASCII names inside the private staging dir.
-pub struct StagedSnapshot {
-    pub main: PathBuf,
-    _dir: tempfile::TempDir,
+/// Pure in-memory read-only `IO` backed by verified RAM buffers (`main` + optional `-wal`),
+/// creating zero named staging files on disk (immune to held-reader disk leakage and `SIGABRT`
+/// remnants) and disabling shared-WAL coordination so live `-tshm` is never opened or locked.
+pub struct ReadOnlyMemorySnapshotIo {
+    main_bytes: Arc<Vec<u8>>,
+    wal_bytes: Option<Arc<Vec<u8>>>,
 }
 
-impl StagedSnapshot {
-    pub fn create(live_main: &Path) -> io::Result<Self> {
+impl ReadOnlyMemorySnapshotIo {
+    pub fn new(main_bytes: Vec<u8>, wal_bytes: Option<Vec<u8>>) -> Self {
+        Self {
+            main_bytes: Arc::new(main_bytes),
+            wal_bytes: wal_bytes.filter(|b| !b.is_empty()).map(Arc::new),
+        }
+    }
+}
+
+impl Clock for ReadOnlyMemorySnapshotIo {
+    fn current_time_monotonic(&self) -> MonotonicInstant {
+        MonotonicInstant::now()
+    }
+    fn current_time_wall_clock(&self) -> WallClockInstant {
+        WallClockInstant::now()
+    }
+}
+
+struct MemReadOnlyFile {
+    bytes: Arc<Vec<u8>>,
+}
+
+impl TursoFile for MemReadOnlyFile {
+    fn lock_file(&self, _exclusive: bool) -> Result<(), LimboError> {
+        Ok(())
+    }
+    fn unlock_file(&self) -> Result<(), LimboError> {
+        Ok(())
+    }
+    fn pread(&self, pos: u64, c: Completion) -> Result<Completion, LimboError> {
+        let buf = c.as_read().buf().as_mut_slice();
+        let start = usize::try_from(pos).unwrap_or(self.bytes.len());
+        let avail = self.bytes.len().saturating_sub(start);
+        let to_copy = buf.len().min(avail);
+        if to_copy > 0 {
+            buf[..to_copy].copy_from_slice(&self.bytes[start..start + to_copy]);
+        }
+        c.complete(i32::try_from(to_copy).unwrap());
+        Ok(c)
+    }
+    fn pwrite(
+        &self,
+        _pos: u64,
+        _buffer: Arc<Buffer>,
+        _c: Completion,
+    ) -> Result<Completion, LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn sync(&self, _c: Completion, _sync_type: FileSyncType) -> Result<Completion, LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn size(&self) -> Result<u64, LimboError> {
+        Ok(self.bytes.len() as u64)
+    }
+    fn truncate(&self, _len: u64, _c: Completion) -> Result<Completion, LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn shared_wal_lock_byte(
+        &self,
+        _offset: u64,
+        _exclusive: bool,
+        _kind: SharedWalLockKind,
+    ) -> Result<(), LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn shared_wal_try_lock_byte(
+        &self,
+        _offset: u64,
+        _exclusive: bool,
+        _kind: SharedWalLockKind,
+    ) -> Result<bool, LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn shared_wal_unlock_byte(
+        &self,
+        _offset: u64,
+        _kind: SharedWalLockKind,
+    ) -> Result<(), LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn shared_wal_set_len(&self, _len: u64) -> Result<(), LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn shared_wal_map(
+        &self,
+        _offset: u64,
+        _len: usize,
+    ) -> Result<Box<dyn SharedWalMappedRegion>, LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+}
+
+impl IO for ReadOnlyMemorySnapshotIo {
+    fn open_file(
+        &self,
+        path: &str,
+        _flags: OpenFlags,
+        _direct: bool,
+    ) -> Result<Arc<dyn TursoFile>, LimboError> {
+        if path == "snapshot.db" {
+            Ok(Arc::new(MemReadOnlyFile {
+                bytes: Arc::clone(&self.main_bytes),
+            }))
+        } else if path == "snapshot.db-wal" {
+            match &self.wal_bytes {
+                Some(bytes) => Ok(Arc::new(MemReadOnlyFile {
+                    bytes: Arc::clone(bytes),
+                })),
+                None => Err(turso::core::io_error(
+                    io::Error::from(io::ErrorKind::NotFound),
+                    "open",
+                )),
+            }
+        } else {
+            Err(turso::core::io_error(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open",
+            ))
+        }
+    }
+
+    fn open_shared_wal_file(&self, _path: &str) -> Result<Arc<dyn TursoFile>, LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+
+    fn remove_file(&self, _path: &str) -> Result<(), LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+
+    fn supports_shared_wal_coordination(&self) -> bool {
+        false
+    }
+
+    fn file_id(&self, path: &str) -> Result<FileId, LimboError> {
+        if path == "snapshot.db" {
+            Ok(FileId { dev: 0, ino: 1 })
+        } else if path == "snapshot.db-wal" && self.wal_bytes.is_some() {
+            Ok(FileId { dev: 0, ino: 2 })
+        } else {
+            Err(turso::core::io_error(
+                io::Error::from(io::ErrorKind::NotFound),
+                "file_id",
+            ))
+        }
+    }
+}
+
+/// Coherent in-memory snapshot of `[main, -wal]` (excluding `-tshm`/`-shm`), verified stable
+/// via pre/post `(dev, ino, size, content)` checks across both `main` and `-wal` without
+/// writing any named staging files to disk. Uses lossless native `OsString` path bytes.
+pub struct MemoryReadSnapshot {
+    pub main_bytes: Vec<u8>,
+    pub wal_bytes: Option<Vec<u8>>,
+}
+
+impl MemoryReadSnapshot {
+    pub fn capture(live_main: &Path) -> io::Result<Self> {
         for attempt in 0..16 {
-            match Self::try_create_once_with_hook(live_main, None) {
+            match Self::try_capture_once_with_hook(live_main, None) {
                 Ok(snapshot) => return Ok(snapshot),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && attempt < 15 => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -180,19 +335,11 @@ impl StagedSnapshot {
         unreachable!()
     }
 
-    pub fn try_create_once_with_hook(
+    pub fn try_capture_once_with_hook(
         live_main: &Path,
         after_pre_read: Option<&dyn Fn()>,
     ) -> io::Result<Self> {
-        let dir = tempfile::Builder::new()
-            .prefix("noko-turso-stage-")
-            .tempdir()?;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         let live_wal = append_os_suffix(live_main, "-wal");
-        // Clean ASCII names inside the private 0700 directory preserve Turso's &str boundary
-        // even when `live_main` contains arbitrary non-UTF-8 Unix bytes.
-        let staged_main = dir.path().join("db");
-        let staged_wal = dir.path().join("db-wal");
 
         let (m_id, m_bytes) = read_regular_nofollow(live_main)?;
         let wal_pre = match read_regular_nofollow(&live_wal) {
@@ -208,16 +355,10 @@ impl StagedSnapshot {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        write_private_file(&staged_main, &m_bytes)?;
-        if let Some((_, ref w_bytes)) = wal_pre
-            && !w_bytes.is_empty()
-        {
-            write_private_file(&staged_wal, w_bytes)?;
-        }
         if let Some(hook) = after_pre_read {
             hook();
         }
-        // Re-verify live main + -wal are unchanged after staging (including absent -> present WAL
+        // Re-verify live main + -wal are unchanged after capture (including absent -> present WAL
         // transitions and checkpoint/reset races) to rule out stale or torn reads.
         let (m_id2, m_bytes2) = read_regular_nofollow(live_main)?;
         let wal_post = match read_regular_nofollow(&live_wal) {
@@ -227,15 +368,32 @@ impl StagedSnapshot {
         };
         if m_id == m_id2 && m_bytes == m_bytes2 && wal_pre == wal_post {
             Ok(Self {
-                main: staged_main,
-                _dir: dir,
+                main_bytes: m_bytes,
+                wal_bytes: wal_pre.map(|(_, b)| b).filter(|b| !b.is_empty()),
             })
         } else {
             Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "concurrent mutation during staged snapshot",
+                "concurrent mutation during memory snapshot capture",
             ))
         }
+    }
+
+    pub fn open_readonly(self) -> Result<(Arc<Database>, Arc<Connection>), LimboError> {
+        let io = Arc::new(ReadOnlyMemorySnapshotIo::new(
+            self.main_bytes,
+            self.wal_bytes,
+        ));
+        let db = Database::open_file_with_flags(
+            io,
+            "snapshot.db",
+            OpenFlags::ReadOnly | OpenFlags::NoLock,
+            DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )?;
+        let conn = db.connect()?;
+        Ok((db, conn))
     }
 }
 
@@ -245,13 +403,6 @@ fn read_regular_nofollow(path: &Path) -> io::Result<((u64, u64, u64), Vec<u8>)> 
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.read_to_end(&mut bytes)?;
     Ok(((meta.dev(), meta.ino(), meta.len()), bytes))
-}
-
-fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    file.write_all(bytes)?;
-    Ok(())
 }
 
 /// Deterministic fault-injection and sync-recording IO wrapping `NoFollowIo` (with optional
