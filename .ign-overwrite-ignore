@@ -1,0 +1,5 @@
+# noko-specific overrides; keep across ign update --overwrite
+.config/nextest.toml
+verification/aeneas/Proof.lean
+verification/aeneas/README.md
+verification/aeneas/check.sh

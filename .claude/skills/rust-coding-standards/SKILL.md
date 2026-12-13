@@ -12,8 +12,6 @@ Start with the affected behavior, its callers and the nearest comparable impleme
 
 Use modern stable Rust through mise. Check the package edition and minimum Rust version in Cargo.toml and the toolchain pin in mise.toml. Prefer standard library support available across that range. Avoid nightly features and dependency or toolchain upgrades incidental to a fix.
 
-## Verification Scope
-
 Group related edits. Use existing native editor diagnostics or file parsing when helpful. Partial diagnostics cannot establish correctness. Follow AGENTS.md for final verification and cache handling.
 
 ## Decisions that matter here
