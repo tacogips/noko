@@ -28,7 +28,7 @@ run_gate() {
   ((rc == 0)) || failed=1
 }
 run_gate fixture-path-hygiene 'python3 scripts/p10/testdata-path-hygiene.py' python3 scripts/p10/testdata-path-hygiene.py
-run_gate macos 'mise run p10:platform-macos' mise run p10:platform-macos
+run_gate macos 'mise run p10:platform-macos' env NOKO_CUTOVER_SKIP_DUPLICATE_GATES=1 mise run p10:platform-macos
 run_gate audit-suite 'mise exec -- cargo nextest run --locked --offline -p noko-audit' mise exec -- cargo nextest run --locked --offline -p noko-audit
 run_gate extraction 'mise exec -- cargo nextest run --locked --offline -p noko-audit --test audit_success' mise exec -- cargo nextest run --locked --offline -p noko-audit --test audit_success
 run_gate ledger-negative 'mise exec -- cargo nextest run --locked --offline -p noko-audit --test ledger_negative' mise exec -- cargo nextest run --locked --offline -p noko-audit --test ledger_negative
