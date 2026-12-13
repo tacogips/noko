@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
 # Format only the Rust files changed in the working tree.
 #
-# Runs from the Claude Code Stop hook. A bare `cargo fmt` resolves
-# `cargo metadata` for the whole workspace on every turn, which takes over a
-# minute on a large workspace under memory pressure. This script exits
-# immediately when no .rs file changed and otherwise calls rustfmt directly on
-# the changed files, skipping cargo metadata entirely.
+# Optional manual helper. Run through mise before final verification.
+# It writes working files, so check the paths for unrelated edits first.
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0

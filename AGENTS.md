@@ -201,16 +201,15 @@ This is noko - a Rust project with mise-managed development environment.
 
 ## Rust Code Development
 
-**IMPORTANT**: When writing Rust code, you (the LLM model) MUST use the specialized agents:
+Use the **rust-coding** agent (`.claude/agents/rust-coding.md`) for Rust implementation, refactoring, verification and repairs. Group related edits into one coherent task. Use existing native diagnostics or optional file parsing while editing. Run an earlier targeted compiler check only on request or to resolve a concrete blocker.
 
-1. **rust-coding agent** (`.claude/agents/rust-coding.md`): For writing, refactoring, and implementing Rust code
-2. **check-and-test-after-modify agent** (`.claude/agents/check-and-test-after-modify.md`): MUST be invoked automatically after ANY Rust file modifications
+After integrating the changes, the implementing agent owns final verification. Run formatting checks, Cargo check, all-target Clippy with warnings denied and the relevant tests once on the final inputs. When multiple contributors work in parallel, designate one implementer to verify the combined result. Reuse passing evidence only while the inputs and scope match. Complete checks invalidated by repairs before reporting success.
 
 **Coding Standards**: Refer to `.claude/skills/rust-coding-standards/` (Codex: `.codex/skills/rust-coding-standards/`) for Rust coding conventions, project layout, error handling, type safety, and async patterns.
 
 **Coding Policy**: Any touched Rust source file at **1000+ lines** must be split according to `.claude/skills/rust-coding-standards/SKILL.md` (Codex: `.codex/skills/rust-coding-standards/SKILL.md`) unless the user explicitly excludes that work.
 
-**Verification Scope**: Run only the tests that exercise the changed logic (`cargo nextest run -p <crate> -E 'test(<module_or_name>)'`), not whole crates; run a whole crate only when the change is crate-wide (crate root or module wiring, `Cargo.toml` features/dependencies, a widely used core type, build script, or macro). Lint and format at crate level (`-p <crate>`). In fix rounds, rerun only the previously failing tests. While iterating use `--lib`/`--test <name>`; on a busy machine use `CARGO_BUILD_JOBS=4` with `--profile low-mem`; put new integration tests in `tests/integration/main.rs` modules. Run full-workspace tests (`--workspace`) only when the user or the task's acceptance criteria explicitly ask for them. Run release builds (`--release`) only when actually cutting a release or when explicitly asked; e2e and smoke tests use dev-profile binaries. See the Verification Scope section of `.claude/skills/rust-coding-standards/SKILL.md` (Codex: `.codex/skills/rust-coding-standards/SKILL.md`).
+**Verification Scope**: Run only the tests that exercise the changed logic (`cargo nextest run -p <crate> -E 'test(<module_or_name>)'`), not whole crates; run a whole crate only when the change is crate-wide (crate root or module wiring, `Cargo.toml` features/dependencies, a widely used core type, build script, or macro). Lint and format at crate level (`-p <crate>`). In fix rounds, rerun only the previously failing tests. While iterating use `--lib`/`--test <name>`; on a busy machine use `CARGO_BUILD_JOBS=4` with `--profile low-mem`; put new integration tests in `tests/integration/main.rs` modules. Run full-workspace tests (`--workspace`) only when the user or the task's acceptance criteria explicitly ask for them. Run release builds (`--release`) only when actually cutting a release or when explicitly asked; e2e and smoke tests use dev-profile binaries. Use the relevant library, binary or integration target and confirm the filter actually ran tests. Report commands, counts, failures and gaps. See the Verification Scope section of `.claude/skills/rust-coding-standards/SKILL.md` (Codex: `.codex/skills/rust-coding-standards/SKILL.md`).
 
 **Cargo Output Configuration**: When running cargo commands, use `CARGO_TERM_QUIET=true` to reduce noise. For nextest, use `NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1`.
 
@@ -343,7 +342,7 @@ Example subtask format:
 - [x] parse_variables function implemented
 - [x] Variable struct defined
 - [ ] Unit tests written and passing
-- [ ] cargo build passes
+- [ ] Required verification recorded for the completed change
 
 ## Progress Log
 

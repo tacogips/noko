@@ -9,19 +9,5 @@
   },
   "enabledPlugins": {
     "rust-lsp@local": true
-  },
-  "hooks": {
-    "Stop": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/fmt-changed.sh",
-            "timeout": 15
-          }
-        ]
-      }
-    ]
   }
 }

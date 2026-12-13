@@ -2,6 +2,9 @@
   "rust": {
     "command": "rust-analyzer",
     "args": [],
+    "initializationOptions": {
+      "checkOnSave": false
+    },
     "extensionToLanguage": {
       ".rs": "rust"
     }

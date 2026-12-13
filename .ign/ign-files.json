@@ -1,6 +1,5 @@
 {
   "files": [
-    ".claude/agents/check-and-test-after-modify.md",
     ".claude/agents/git-commit.md",
     ".claude/agents/git-pr.md",
     ".claude/agents/impl-plan.md",
@@ -8,12 +7,14 @@
     ".claude/commands/git-commit.md",
     ".claude/commands/git-pr.md",
     ".claude/commands/impl-plan.md",
+    ".claude/hooks/fmt-changed.sh",
     ".claude/marketplace/.claude-plugin/marketplace.json",
     ".claude/marketplace/plugins/lsp/.claude-plugin/plugin.json",
     ".claude/marketplace/plugins/lsp/.lsp.json",
     ".claude/settings.json",
     ".claude/skills/design-doc/SKILL.md",
     ".claude/skills/impl-plan/SKILL.md",
+    ".claude/skills/macos-notarization-release/SKILL.md",
     ".claude/skills/rust-coding-standards/SKILL.md",
     ".claude/skills/rust-coding-standards/async-patterns.md",
     ".claude/skills/rust-coding-standards/error-handling.md",
@@ -29,6 +30,7 @@
     ".codex/skills/design-doc/agents/openai.yaml",
     ".codex/skills/impl-plan/SKILL.md",
     ".codex/skills/impl-plan/agents/openai.yaml",
+    ".codex/skills/macos-notarization-release/SKILL.md",
     ".codex/skills/rust-coding-standards/SKILL.md",
     ".codex/skills/rust-coding-standards/agents/openai.yaml",
     ".codex/skills/rust-coding-standards/async-patterns.md",
@@ -45,6 +47,7 @@
     ".codex/skills/supply-chain-secure-install/agents/openai.yaml",
     ".codex/skills/supply-chain-secure-publish/SKILL.md",
     ".codex/skills/supply-chain-secure-publish/agents/openai.yaml",
+    ".config/nextest.toml",
     ".envrc",
     ".gitignore",
     ".pre-commit-config.yaml",
@@ -65,6 +68,9 @@
     "mise.toml",
     "src/lib.rs",
     "src/main.rs",
-    "verification/Smoke.lean"
+    "verification/Smoke.lean",
+    "verification/aeneas/Proof.lean",
+    "verification/aeneas/README.md",
+    "verification/aeneas/check.sh"
   ]
 }
