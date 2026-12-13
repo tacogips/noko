@@ -1,7 +1,8 @@
 //! Exclusive session execution locks and retirement admission.
 use noko_flock::{LockFile, LockMode};
 use noko_fsafe::Root;
-use noko_sqlitex::{Database, OpenMode, SqliteOptions};
+use noko_sqlitex::turso::params;
+use noko_sqlitex::turso::{Database, OpenMode, SqliteOptions};
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -30,9 +31,7 @@ pub enum ExecutionLockError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
-    Sqlitex(#[from] noko_sqlitex::SqlitexError),
-    #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[from] noko_sqlitex::turso::SqlitexError),
 }
 
 /// Holds both original and lock descriptors until release.
@@ -95,8 +94,8 @@ impl SessionExecutionLockRegistry {
         )?;
         let valid: bool = db.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM session_retention_tombstones WHERE session_id=?1 AND cleanup_pending=1 AND artifact_root=?2 AND memory_root=?3)",
-            (session_id, artifact_root, memory_root),
-            |row| row.get(0),
+            params![session_id, artifact_root, memory_root],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )?;
         if !valid {
             return Err(ExecutionLockError::PendingRootsMismatch);
@@ -163,14 +162,14 @@ fn check_retirement(
         }
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-            [table],
-            |r| r.get(0),
+            params![table],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
         )?;
         if exists {
             let retired: bool = conn.query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE session_id=?1)"),
-                [session_id],
-                |r| r.get(0),
+                params![session_id],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
             )?;
             if retired {
                 return Err(if messages {

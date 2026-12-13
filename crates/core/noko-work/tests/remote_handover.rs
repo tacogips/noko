@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use noko_session::model::{SessionId, SessionSnapshot, SessionStatus};
+use noko_sqlitex::turso::{TransactionBehavior::Immediate, params};
 use noko_store_sqlite::{Tx, session};
 use noko_work::{
     attempt::{Attempt, AttemptEntry, AttemptLaunchMetadata},
@@ -17,7 +18,6 @@ use noko_work::{
     workstore::{TransitionError, handover, launch, lease, report, schema, takeover},
 };
 use noko_workflow::model::WorkflowId;
-use rusqlite::{TransactionBehavior::Immediate, params};
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -61,7 +61,7 @@ fn fixture(root: &Path) {
     });
     txn.execute(
         "INSERT INTO work_tasks VALUES('task','intent',1,5,'running',?1)",
-        [serde_json::to_string(&task).unwrap()],
+        params![serde_json::to_string(&task).unwrap()],
     )
     .unwrap();
     let attempt = Attempt {
@@ -346,7 +346,7 @@ fn sealed_handover_has_one_concurrent_successor_and_reports_replay_once() {
         report::reconcile(&tx, report(&changed, SUCCESSOR_SECRET, 7, instant)),
         Err(TransitionError::Conflict)
     ));
-    let count: i64 = txn.query_row("SELECT count(*) FROM work_evidence WHERE session_id=?1 AND id LIKE 'evidence-report-receipt-%'", [&winner.attempt.session_id], |row|row.get(0)).unwrap();
+    let count: i64 = txn.query_row("SELECT count(*) FROM work_evidence WHERE session_id=?1 AND id LIKE 'evidence-report-receipt-%'", params![&winner.attempt.session_id], |row|row.get(0)).unwrap();
     assert_eq!(count, 1);
     txn.commit().unwrap();
 }
@@ -454,7 +454,7 @@ fn simultaneous_terminal_retry_respects_open_findings_and_keeps_one_receipt() {
         .unwrap();
     held.execute(
         "INSERT INTO work_findings VALUES('prior-finding','task',NULL,?1)",
-        [json!({"status":"open", "severity":"critical"}).to_string()],
+        params![json!({"status":"open", "severity":"critical"}).to_string()],
     )
     .unwrap();
     gate.wait();
@@ -495,7 +495,7 @@ fn a_report_write_failure_and_a_bad_packet_leave_live_state_unchanged() {
     let completed = snapshot(SOURCE_SESSION, SessionStatus::Completed);
     assert!(report::reconcile(&tx, source_report(&id, &completed, None)).is_err());
     assert!(session::load(&tx, &completed.session_id).is_err());
-    let row:(String,i64,String) = txn.query_row("SELECT t.state,t.fence,l.credential_digest FROM work_tasks t,work_leases l WHERE t.id='task' AND l.session_id=?1",[SOURCE_SESSION], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    let row:(String,i64,String) = txn.query_row("SELECT t.state,t.fence,l.credential_digest FROM work_tasks t,work_leases l WHERE t.id='task' AND l.session_id=?1",params![SOURCE_SESSION], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
     assert_eq!(
         row,
         ("running".into(), 5, lease::credential_digest(SOURCE_SECRET))
@@ -546,7 +546,7 @@ fn malformed_nested_deliverables_cannot_consume_lease_or_write_evidence() {
     let lease: (String, String) = txn
         .query_row(
             "SELECT state,credential_digest FROM work_leases WHERE session_id=?1",
-            [SOURCE_SESSION],
+            params![SOURCE_SESSION],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
@@ -646,7 +646,7 @@ fn update_policy(tx: &Tx<'_>, configure: impl FnOnce(&mut Task)) {
     tx.connection()
         .execute(
             "UPDATE work_tasks SET payload_json=?1 WHERE id='task'",
-            [serde_json::to_string(&task).unwrap()],
+            params![serde_json::to_string(&task).unwrap()],
         )
         .unwrap();
 }
@@ -805,7 +805,7 @@ fn terminal_wall_clock_guard_reads_prior_attempt_snapshot() {
         if !prior_exists {
             txn.execute(
                 "DELETE FROM workflow_runtime_snapshots WHERE session_id=?1",
-                [SOURCE_SESSION],
+                params![SOURCE_SESSION],
             )
             .unwrap();
         }

@@ -1,5 +1,5 @@
-//! Borrowed caller-owned SQLite transactions.
-use rusqlite::{Connection, Transaction};
+//! Borrowed caller-owned Turso transactions.
+use noko_sqlitex::turso::{Connection, Txn};
 
 /// A view of a caller-owned transaction; dropping this view never commits it.
 pub struct Tx<'a> {
@@ -9,8 +9,10 @@ pub struct Tx<'a> {
 impl<'a> Tx<'a> {
     /// Borrow an existing transaction without changing its lifetime or state.
     #[must_use]
-    pub fn new(tx: &'a Transaction<'_>) -> Self {
-        Self { conn: tx }
+    pub fn new(tx: &'a Txn<'_>) -> Self {
+        Self {
+            conn: tx.connection(),
+        }
     }
 
     /// Borrow a connection only while it is inside a caller-owned transaction.

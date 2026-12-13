@@ -1,4 +1,5 @@
 use crate::adapter::{AdapterEntry, AdapterError, AdapterKind, Exemption};
+use noko_sqlitex::turso::params;
 use serde_json::{Value, json};
 
 pub const ENTRIES: &[AdapterEntry] = &[
@@ -205,10 +206,10 @@ fn owner(v: &Value) -> Result<Value, AdapterError> {
         session::save(tx, &snapshot)?;
         let conn = tx.connection();
         conn.execute("INSERT INTO work_intents(id,payload_json) VALUES ('intent','{}')", []).map_err(|e| backend(e.to_string()))?;
-        conn.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,?1,'running',?2)", [fence.to_string(), serde_json::to_string(&task).map_err(|e| backend(e.to_string()))?]).map_err(|e| backend(e.to_string()))?;
-        conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase,payload_json) VALUES ('session','attempt','task','running','nodeStarted',?1)", [serde_json::to_string(&attempt).map_err(|e| backend(e.to_string()))?]).map_err(|e| backend(e.to_string()))?;
-        conn.execute("INSERT INTO work_leases(session_id,fence,state,expires_at) VALUES ('session',?1,'active',?2)", [fence.to_string(), expiry.to_rfc3339()]).map_err(|e| backend(e.to_string()))?;
-        conn.execute("INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES ('evidence-placement-attempt','task','session',?1)", [json!({"kind":"placement","hostId":"host"}).to_string()]).map_err(|e| backend(e.to_string()))?;
+        conn.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,?1,'running',?2)", params![fence.to_string(), serde_json::to_string(&task).map_err(|e| backend(e.to_string()))?]).map_err(|e| backend(e.to_string()))?;
+        conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase,payload_json) VALUES ('session','attempt','task','running','nodeStarted',?1)", params![serde_json::to_string(&attempt).map_err(|e| backend(e.to_string()))?]).map_err(|e| backend(e.to_string()))?;
+        conn.execute("INSERT INTO work_leases(session_id,fence,state,expires_at) VALUES ('session',?1,'active',?2)", params![fence.to_string(), expiry.to_rfc3339()]).map_err(|e| backend(e.to_string()))?;
+        conn.execute("INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES ('evidence-placement-attempt','task','session',?1)", params![json!({"kind":"placement","hostId":"host"}).to_string()]).map_err(|e| backend(e.to_string()))?;
         request::request(tx, request::RequestInput { request_id:"request", task_id:"task", reason:"handover", immediate:true, target:None, sinks:&[], requested_at:before }).map_err(|e| backend(e.to_string()))?;
         if !is_pending { conn.execute("UPDATE work_cancellations SET pending=0 WHERE session_id='session'", []).map_err(|e| backend(e.to_string()))?; }
         if !durable { conn.execute_batch("CREATE TEMP TRIGGER reject_owner_loss BEFORE INSERT ON work_evidence WHEN NEW.id='evidence-attempt-owner-loss' BEGIN SELECT RAISE(ABORT, 'reject'); END;").map_err(|e| backend(e.to_string()))?; }
@@ -222,7 +223,7 @@ fn owner(v: &Value) -> Result<Value, AdapterError> {
                     ((!is_pending || ["request", "task", "attempt", "session"].iter().any(|key| mapped(key) == "wrong") || expected_fence != fence) && message == "pending handover owner not found")
                     || (is_pending && ["request", "task", "attempt", "session"].iter().all(|key| mapped(key) != "wrong") && expected_fence == fence && mapped("host") == "wrong" && message == "placement mismatch")
                     || (is_pending && ["request", "task", "attempt", "session", "host"].iter().all(|key| mapped(key) != "wrong") && expected_fence == fence && expires >= now && message == "lease has not expired")
-                    || (is_pending && ["request", "task", "attempt", "session", "host"].iter().all(|key| mapped(key) != "wrong") && expected_fence == fence && expires < now && !durable && message == "reject") => None,
+                    || (is_pending && ["request", "task", "attempt", "session", "host"].iter().all(|key| mapped(key) != "wrong") && expected_fence == fence && expires < now && !durable && (message == "reject" || message.ends_with(": reject"))) => None,
                 Err(error) => return Err(backend(error.to_string())),
             }
         } else { None };
@@ -391,9 +392,9 @@ fn report(v: &Value) -> Result<Value, AdapterError> {
         work_schema::initialize(tx,&root.join("runtime-message-log.sqlite")).map_err(|e|backend(e.to_string()))?;
         let c=tx.connection();
         c.execute("INSERT INTO work_intents(id,payload_json) VALUES ('intent','{}')",[]).map_err(|e|backend(e.to_string()))?;
-        c.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,?1,'running',?2)",[original_fence.to_string(),serde_json::to_string(&task).map_err(|e|backend(e.to_string()))?]).map_err(|e|backend(e.to_string()))?;
-        c.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES ('session','attempt','task','prepared',1,'authorized',?1)",[serde_json::to_string(&attempt).map_err(|e|backend(e.to_string()))?]).map_err(|e|backend(e.to_string()))?;
-        c.execute("INSERT INTO work_leases(session_id,fence,state,credential_digest,expires_at) VALUES ('session',?1,'active',?2,?3)",[original_fence.to_string(),lease::credential_digest(token.as_bytes()),exp.to_rfc3339()]).map_err(|e|backend(e.to_string()))?;
+        c.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,?1,'running',?2)",params![original_fence.to_string(),serde_json::to_string(&task).map_err(|e|backend(e.to_string()))?]).map_err(|e|backend(e.to_string()))?;
+        c.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES ('session','attempt','task','prepared',1,'authorized',?1)",params![serde_json::to_string(&attempt).map_err(|e|backend(e.to_string()))?]).map_err(|e|backend(e.to_string()))?;
+        c.execute("INSERT INTO work_leases(session_id,fence,state,credential_digest,expires_at) VALUES ('session',?1,'active',?2,?3)",params![original_fence.to_string(),lease::credential_digest(token.as_bytes()),exp.to_rfc3339()]).map_err(|e|backend(e.to_string()))?;
         fn make<'a>(attempt_id: &'a AttemptId, snapshot: &'a SessionSnapshot, fence: u64, credential: &'a [u8], now: chrono::DateTime<chrono::Utc>) -> ReportInput<'a> { ReportInput { attempt_id, fence, lease_credential:credential, snapshot, deliverables:&[], handover:None, now } }
         if let Some(initial)=initial.as_ref() { report::reconcile(tx,make(&attempt_id,initial,original_fence,token.as_bytes(),start)).map_err(|e|backend(format!("seed report: {e}")))?; }
         let before=crate::storediff::snapshot::work_tables(tx).map_err(backend)?;

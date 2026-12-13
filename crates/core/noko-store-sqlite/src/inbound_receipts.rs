@@ -1,7 +1,7 @@
 //! Durable admission and bounded retention of authenticated inbound events.
 use crate::{SqliteStore, Tx};
 use noko_session::StoreError;
-use rusqlite::params;
+use noko_sqlitex::turso::params;
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS workflow_inbound_receipts (
@@ -31,7 +31,7 @@ INSERT OR IGNORE INTO workflow_inbound_receipt_state
 const MAX_RECEIPTS_PER_ORIGIN: usize = 65_536;
 const RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
 
-pub(crate) fn migrate(conn: &rusqlite::Connection) -> Result<(), StoreError> {
+pub(crate) fn migrate(conn: &noko_sqlitex::turso::Connection) -> Result<(), StoreError> {
     let mut stmt = conn
         .prepare("PRAGMA table_info(workflow_inbound_receipt_state)")
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -78,14 +78,14 @@ pub fn claim_inbound_receipt_in(
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
     }
-    let duplicate: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM workflow_inbound_receipts WHERE origin=?1 AND workflow=?2 AND receipt=?3)", params![origin, workflow, receipt], |row| row.get(0)).map_err(|e| StoreError::Backend(e.to_string()))?;
+    let duplicate: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM workflow_inbound_receipts WHERE origin=?1 AND workflow=?2 AND receipt=?3)", params![origin, workflow, receipt], |row| row.get::<_, i64>(0).map(|v| v != 0)).map_err(|e| StoreError::Backend(e.to_string()))?;
     if duplicate {
         return Err(StoreError::InvocationConflict);
     }
     let count: i64 = conn
         .query_row(
             "SELECT COALESCE((SELECT count FROM workflow_inbound_receipt_counts WHERE origin=?1), 0)",
-            [origin],
+            params![origin],
             |row| row.get(0),
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -133,7 +133,7 @@ impl SqliteStore {
         }
         self.transaction(|tx| {
             let mut stmt = tx.connection().prepare("SELECT receipt, session_id, CASE outcome WHEN 'pending' THEN 'claimed' WHEN 'delivered' THEN 'delivered' WHEN 'rejected' THEN 'rejected' WHEN 'no_effect' THEN 'rejected' ELSE 'dispatch_started' END, created_at, delivered_at, terminal_at FROM workflow_inbound_receipt_state ORDER BY created_at DESC, rowid DESC LIMIT ?1").map_err(|e| StoreError::Backend(e.to_string()))?;
-            let rows = stmt.query_map([limit], |row| Ok(InboundReceiptSummary { receipt: row.get(0)?, session_id: row.get(1)?, state: row.get(2)?, created_at: row.get(3)?, delivered_at: row.get(4)?, terminal_at: row.get(5)? })).map_err(|e| StoreError::Backend(e.to_string()))?;
+            let rows = stmt.query_map(params![limit], |row| Ok(InboundReceiptSummary { receipt: row.get(0)?, session_id: row.get(1)?, state: row.get(2)?, created_at: row.get(3)?, delivered_at: row.get(4)?, terminal_at: row.get(5)? })).map_err(|e| StoreError::Backend(e.to_string()))?;
             rows.collect::<Result<Vec<_>, _>>().map_err(|e| StoreError::Backend(e.to_string()))
         })
     }
@@ -146,7 +146,7 @@ impl SqliteStore {
     ) -> Result<noko_session::SessionSnapshot, StoreError> {
         self.immediate_transaction(|tx| {
             let (name, mut snapshot) = crate::session::load_owned(tx, id, owner)?.ok_or(StoreError::InvocationConflict)?;
-            let pending: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM workflow_inbound_receipt_state WHERE session_id=?1 AND outcome='pending' AND terminal_at IS NULL) AND NOT EXISTS(SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1) AND NOT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND phase='active')", [id.as_str()], |row| row.get(0)).map_err(|e| StoreError::Backend(e.to_string()))?;
+            let pending: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM workflow_inbound_receipt_state WHERE session_id=?1 AND outcome='pending' AND terminal_at IS NULL) AND NOT EXISTS(SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1) AND NOT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND phase='active')", params![id.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0)).map_err(|e| StoreError::Backend(e.to_string()))?;
             if name != workflow || !matches!(snapshot.status, noko_session::SessionStatus::Created | noko_session::SessionStatus::Running) || !snapshot.executions.is_empty() || !pending {
                 return Err(StoreError::InvocationConflict);
             }
@@ -287,7 +287,7 @@ mod tests {
             .mark_inbound_receipt_delivered("origin", "workflow", "delivered", "legacy")
             .unwrap();
         store.immediate_transaction(|tx| {
-            tx.connection().execute("UPDATE workflow_inbound_receipt_state SET delivered_at=unixepoch()-?1-1 WHERE receipt='delivered'", [RETENTION_SECONDS]).unwrap();
+            tx.connection().execute("UPDATE workflow_inbound_receipt_state SET delivered_at=unixepoch()-?1-1 WHERE receipt='delivered'", params![RETENTION_SECONDS]).unwrap();
             Ok(())
         }).unwrap();
         store
@@ -397,7 +397,7 @@ mod tests {
             .mark_inbound_receipt_rejected("origin", "workflow", "rejected", "legacy")
             .unwrap();
         store.immediate_transaction(|tx| {
-            tx.connection().execute("UPDATE workflow_inbound_receipt_state SET terminal_at=unixepoch()-?1-1, outcome=CASE WHEN outcome='pending' THEN 'no_effect' ELSE outcome END WHERE receipt <> 'pending'", [RETENTION_SECONDS]).unwrap();
+            tx.connection().execute("UPDATE workflow_inbound_receipt_state SET terminal_at=unixepoch()-?1-1, outcome=CASE WHEN outcome='pending' THEN 'no_effect' ELSE outcome END WHERE receipt <> 'pending'", params![RETENTION_SECONDS]).unwrap();
             Ok(())
         }).unwrap();
         store

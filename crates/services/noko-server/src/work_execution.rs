@@ -3,6 +3,7 @@
 //! This port accepts authority from the host, never from an HTTP request. The
 //! publisher revalidates the durable claim, placement, lease and exact workflow
 //! evidence before it dispatches a fresh attempt.
+use noko_sqlitex::turso::params;
 use std::sync::Arc;
 
 use noko_clock::Clock;
@@ -339,11 +340,11 @@ impl WorkLauncher {
             if let Some(decision) = decision {
                 let owner_matches: bool = tx.connection().query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_attempts a JOIN workflow_execution_admissions p ON p.session_id=a.session_id JOIN workflow_session_claims c ON c.session_id=a.session_id AND c.generation=json_extract(p.admission_json,'$.claimGeneration') WHERE a.attempt_id=?1 AND a.task_id=?2 AND c.owner=?3)",
-                    (decision.attempt_id.as_ref().map(|id| id.as_str()), input.task_id.as_str(), input.owner), |row| row.get(0),
+                    params![decision.attempt_id.as_ref().map(|id| id.as_str()), input.task_id.as_str(), input.owner], |row| row.get::<_, i64>(0).map(|v| v != 0),
                 ).map_err(|error| noko_session::StoreError::Backend(format!("work owner evidence: {error}")))?;
                 let (session_id, fence, host_id): (String, i64, String) = tx.connection().query_row(
                     "SELECT a.session_id, json_extract(p.admission_json,'$.fence'), json_extract(p.admission_json,'$.hostId') FROM work_attempts a JOIN workflow_execution_admissions p ON p.session_id=a.session_id WHERE a.attempt_id=?1 AND a.task_id=?2",
-                    (decision.attempt_id.as_ref().map(|id| id.as_str()), input.task_id.as_str()), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    params![decision.attempt_id.as_ref().map(|id| id.as_str()), input.task_id.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 ).map_err(|error| noko_session::StoreError::Backend(format!("predecessor evidence: {error}")))?;
                 predecessor = Some(HandoverRuntimeBinding { task_id: input.task_id.as_str().to_owned(), attempt_id: decision.attempt_id.as_ref().ok_or_else(|| noko_session::StoreError::Backend("missing predecessor".into()))?.as_str().to_owned(), session_id, fence: u64::try_from(fence).map_err(|_| noko_session::StoreError::Backend("invalid predecessor fence".into()))?, host_id });
                 if !owner_matches { return Err(noko_session::StoreError::Backend("work owner mismatch".into())); }

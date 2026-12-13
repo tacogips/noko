@@ -1,6 +1,7 @@
 //! Lookup helpers for takeover defaults and expired owner reconciliation.
 
 use noko_clock::InstantUtc;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{SqliteStore, Tx};
 
 use super::{HandoverErrorCode, HandoverRuntimeBinding};
@@ -13,7 +14,7 @@ pub(super) fn latest_handover_id(
         "SELECT id FROM work_handovers WHERE task_id=?1 ORDER BY json_extract(payload_json,'$.createdAt') DESC, id DESC LIMIT 1",
     ).map_err(|_| HandoverErrorCode::Internal)?;
     let mut rows = statement
-        .query([task_id])
+        .query(params![task_id])
         .map_err(|_| HandoverErrorCode::Internal)?;
     rows.next()
         .map_err(|_| HandoverErrorCode::Internal)?
@@ -35,7 +36,7 @@ pub(super) fn expired_owner(
              WHERE a.task_id=?1 AND r.consumed=0 AND json_extract(r.payload_json,'$.immediate')=1
              ORDER BY json_extract(r.payload_json,'$.requestedAt') DESC, r.id DESC LIMIT 1"
         ).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
-        let mut rows = statement.query([task_id]).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
+        let mut rows = statement.query(params![task_id]).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
         let Some(row) = rows.next().map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))? else { return Ok(None) };
         let expires: String = row.get(4).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
         let expires: InstantUtc = expires.parse().map_err(|_| noko_session::store::StoreError::Backend("invalid lease expiry".into()))?;

@@ -1,8 +1,9 @@
 //! Transactional orphan fencing.
 use chrono::{DateTime, SecondsFormat, Utc};
 use noko_session::model::{FailureKind, SessionId, SessionStatus};
+use noko_sqlitex::turso::OptionalExtension;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{Tx, attempt_proof, session};
-use rusqlite::OptionalExtension;
 
 use crate::{
     attempt::Attempt,
@@ -51,7 +52,7 @@ fn reconcile_inner(tx: &Tx<'_>, input: &ReconcileExpiredOwner<'_>) -> Result<u64
     let fence = i64::try_from(input.fence).map_err(backend)?;
     let payload: Option<String> = conn.query_row(
         "SELECT r.payload_json FROM work_handover_requests r JOIN work_cancellations c ON c.session_id=r.session_id JOIN work_attempts a ON a.session_id=r.session_id JOIN work_tasks t ON t.id=a.task_id JOIN work_leases l ON l.session_id=a.session_id WHERE r.id=?1 AND r.session_id=?2 AND r.consumed=0 AND c.pending=1 AND c.pending_handover=1 AND c.cancellation_kind='handover' AND a.attempt_id=?3 AND a.task_id=?4 AND a.state='running' AND a.launch_phase='nodeStarted' AND t.state='running' AND t.fence=?5 AND l.fence=?5 AND l.state='active'",
-        rusqlite::params![input.request_id,input.session_id,input.attempt_id,input.task_id,fence], |row| row.get(0),
+        noko_sqlitex::turso::params![input.request_id,input.session_id,input.attempt_id,input.task_id,fence], |row| row.get(0),
     ).optional().map_err(backend)?;
     let payload = payload
         .ok_or_else(|| WorkStoreError::Backend("pending handover owner not found".into()))?;
@@ -68,7 +69,7 @@ fn reconcile_inner(tx: &Tx<'_>, input: &ReconcileExpiredOwner<'_>) -> Result<u64
     let placement: Option<String> = conn
         .query_row(
             "SELECT payload_json FROM work_evidence WHERE id=?1 AND task_id=?2 AND session_id=?3",
-            rusqlite::params![
+            noko_sqlitex::turso::params![
                 format!("evidence-placement-{}", input.attempt_id),
                 input.task_id,
                 input.session_id
@@ -86,16 +87,16 @@ fn reconcile_inner(tx: &Tx<'_>, input: &ReconcileExpiredOwner<'_>) -> Result<u64
     {
         return Err(WorkStoreError::Backend("placement mismatch".into()));
     }
-    let changed = conn.execute("UPDATE work_cancellations SET pending=0,pending_handover=0 WHERE session_id=?1 AND pending=1 AND pending_handover=1 AND cancellation_kind='handover'", [input.session_id]).map_err(backend)?;
+    let changed = conn.execute("UPDATE work_cancellations SET pending=0,pending_handover=0 WHERE session_id=?1 AND pending=1 AND pending_handover=1 AND cancellation_kind='handover'", params![input.session_id]).map_err(backend)?;
     if changed != 1 {
         return Err(WorkStoreError::VersionConflict);
     }
-    let changed = conn.execute("UPDATE work_handover_requests SET consumed=1 WHERE id=?1 AND session_id=?2 AND consumed=0", rusqlite::params![input.request_id,input.session_id]).map_err(backend)?;
+    let changed = conn.execute("UPDATE work_handover_requests SET consumed=1 WHERE id=?1 AND session_id=?2 AND consumed=0", noko_sqlitex::turso::params![input.request_id,input.session_id]).map_err(backend)?;
     if changed != 1 {
         return Err(WorkStoreError::VersionConflict);
     }
     let next = fence_inner(tx, input.session_id, input.now)?;
-    let changed = conn.execute("UPDATE work_evidence SET payload_json=json_set(payload_json,'$.requestId',?1,'$.handoverDisposition','ownerLoss') WHERE id=?2 AND task_id=?3 AND session_id=?4", rusqlite::params![input.request_id,format!("evidence-{}-owner-loss",input.attempt_id),input.task_id,input.session_id]).map_err(backend)?;
+    let changed = conn.execute("UPDATE work_evidence SET payload_json=json_set(payload_json,'$.requestId',?1,'$.handoverDisposition','ownerLoss') WHERE id=?2 AND task_id=?3 AND session_id=?4", noko_sqlitex::turso::params![input.request_id,format!("evidence-{}-owner-loss",input.attempt_id),input.task_id,input.session_id]).map_err(backend)?;
     if changed != 1 {
         return Err(WorkStoreError::VersionConflict);
     }
@@ -145,7 +146,7 @@ fn fence_inner(tx: &Tx<'_>, session_id: &str, now: DateTime<Utc>) -> Result<u64,
     let conn = tx.connection();
     let row: Option<OrphanRow> = conn.query_row(
         "SELECT a.attempt_id,a.payload_json,t.payload_json,t.version,l.fence,l.expires_at,t.state,t.fence,a.state,a.launch_phase FROM work_attempts a JOIN work_tasks t ON t.id=a.task_id JOIN work_leases l ON l.session_id=a.session_id WHERE a.session_id=?1 AND a.state IN ('prepared','running') AND l.state='active'",
-        [session_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?)),
+        params![session_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?)),
     ).optional().map_err(backend)?;
     let (
         attempt_id,
@@ -234,7 +235,7 @@ fn fence_inner(tx: &Tx<'_>, session_id: &str, now: DateTime<Utc>) -> Result<u64,
     let n = conn
         .execute(
             "UPDATE work_tasks SET fence=?1,version=?2,payload_json=?3 WHERE id=?4 AND version=?5",
-            rusqlite::params![
+            noko_sqlitex::turso::params![
                 i64::try_from(next_fence).map_err(backend)?,
                 i64::try_from(task.version).map_err(backend)?,
                 serde_json::to_string(&task).map_err(backend)?,
@@ -246,18 +247,18 @@ fn fence_inner(tx: &Tx<'_>, session_id: &str, now: DateTime<Utc>) -> Result<u64,
     if n != 1 {
         return Err(WorkStoreError::VersionConflict);
     }
-    let n = conn.execute("UPDATE work_attempts SET state='terminal',launch_phase='fenced',superseded_by_fence=?1,payload_json=?2 WHERE session_id=?3 AND state IN ('prepared','running')",rusqlite::params![i64::try_from(next_fence).map_err(backend)?,serde_json::to_string(&attempt).map_err(backend)?,session_id]).map_err(backend)?;
+    let n = conn.execute("UPDATE work_attempts SET state='terminal',launch_phase='fenced',superseded_by_fence=?1,payload_json=?2 WHERE session_id=?3 AND state IN ('prepared','running')",noko_sqlitex::turso::params![i64::try_from(next_fence).map_err(backend)?,serde_json::to_string(&attempt).map_err(backend)?,session_id]).map_err(backend)?;
     if n != 1 {
         return Err(WorkStoreError::VersionConflict);
     }
-    let n = conn.execute("UPDATE work_leases SET state='fenced',credential_digest=NULL WHERE session_id=?1 AND state='active' AND fence=?2",rusqlite::params![session_id,i64::try_from(lease_fence).map_err(backend)?]).map_err(backend)?;
+    let n = conn.execute("UPDATE work_leases SET state='fenced',credential_digest=NULL WHERE session_id=?1 AND state='active' AND fence=?2",noko_sqlitex::turso::params![session_id,i64::try_from(lease_fence).map_err(backend)?]).map_err(backend)?;
     if n != 1 {
         return Err(WorkStoreError::VersionConflict);
     }
     let payload = serde_json::json!({"kind":"ownerLoss","attemptId":attempt_id,"previousFence":lease_fence,"fence":next_fence,"expiredAt":expires.to_rfc3339_opts(SecondsFormat::Millis,true),"observedAt":now.to_rfc3339_opts(SecondsFormat::Millis,true)});
     conn.execute(
         "INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES(?1,?2,?3,?4)",
-        rusqlite::params![
+        noko_sqlitex::turso::params![
             format!("evidence-{attempt_id}-owner-loss"),
             task.id.as_str(),
             session_id,

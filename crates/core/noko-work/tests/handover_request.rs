@@ -1,9 +1,11 @@
+mod test_db;
 use chrono::{DateTime, Utc};
+use noko_sqlitex::turso::TransactionBehavior;
 use noko_store_sqlite::Tx;
 use noko_work::error::WorkStoreError;
 use noko_work::task::HandoverSinkKind;
 use noko_work::workstore::request::{self, RequestInput};
-use rusqlite::{Connection, TransactionBehavior};
+use test_db::TestDb;
 
 fn input(id: &str, immediate: bool) -> RequestInput<'_> {
     RequestInput {
@@ -23,9 +25,9 @@ fn input(id: &str, immediate: bool) -> RequestInput<'_> {
     }
 }
 
-fn fixture() -> (tempfile::TempDir, Connection) {
+fn fixture() -> (tempfile::TempDir, TestDb) {
     let dir = tempfile::tempdir().unwrap();
-    let conn = Connection::open(dir.path().join("runtime-message-log.sqlite")).unwrap();
+    let conn = TestDb::open(dir.path().join("runtime-message-log.sqlite")).unwrap();
     conn.execute_batch("CREATE TABLE work_attempts(session_id TEXT PRIMARY KEY,attempt_id TEXT,task_id TEXT,state TEXT,generation INTEGER); CREATE TABLE work_handover_requests(id TEXT PRIMARY KEY,session_id TEXT,consumed INTEGER,payload_json TEXT); CREATE UNIQUE INDEX one_pending ON work_handover_requests(session_id) WHERE consumed=0; CREATE TABLE work_cancellations(session_id TEXT PRIMARY KEY,pending INTEGER NOT NULL,pending_handover INTEGER NOT NULL,cancellation_kind TEXT); INSERT INTO work_attempts VALUES('session','attempt','task','running',1);").unwrap();
     (dir, conn)
 }
@@ -92,7 +94,12 @@ fn immediate_conflict_rolls_back_and_replay_is_stable() {
         .query_row(
             "SELECT pending,pending_handover FROM work_cancellations",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0).map(|v| v != 0)?,
+                    row.get::<_, i64>(1).map(|v| v != 0)?,
+                ))
+            },
         )
         .unwrap();
     assert_eq!(flags, (true, true));

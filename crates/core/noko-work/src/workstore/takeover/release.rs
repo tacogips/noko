@@ -1,8 +1,8 @@
 //! Revert a takeover that never acquired a session snapshot.
 
 use chrono::{DateTime, Utc};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use noko_store_sqlite::Tx;
-use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::*;
@@ -53,7 +53,7 @@ fn release_inner(tx: &Tx<'_>, input: ReleaseInput<'_>) -> Result<(), TransitionE
     }
     let valid: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM work_leases WHERE session_id=?1 AND fence=?2 AND state='active' AND credential_digest=?3 AND julianday(expires_at)>julianday(?4)) AND NOT EXISTS(SELECT 1 FROM workflow_runtime_snapshots WHERE session_id=?1)",
-        params![attempt.session_id, num(input.fence)?, lease::credential_digest(input.lease_credential), input.now.to_rfc3339()], |row| row.get(0),
+        params![attempt.session_id, num(input.fence)?, lease::credential_digest(input.lease_credential), input.now.to_rfc3339()], |row| row.get::<_, i64>(0).map(|v| v != 0),
     ).map_err(backend)?;
     if !valid {
         return Err(TransitionError::Unauthorized);

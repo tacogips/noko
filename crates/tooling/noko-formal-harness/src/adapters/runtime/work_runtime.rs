@@ -1,4 +1,5 @@
 use crate::adapter::{AdapterEntry, AdapterError, AdapterKind, Exemption};
+use noko_sqlitex::turso::params;
 
 pub const ENTRIES: &[AdapterEntry] = &[
     AdapterEntry {
@@ -378,8 +379,8 @@ fn heartbeat(v: &serde_json::Value) -> Result<serde_json::Value, AdapterError> {
         let err = |e: String| noko_session::store::StoreError::Backend(e);
         noko_work::workstore::schema::initialize(tx, &root.join("runtime-message-log.sqlite")).map_err(|e| err(e.to_string()))?;
         tx.connection().execute_batch("INSERT INTO work_intents(id,payload_json) VALUES ('intent','{}'); INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,0,'running','{}'); INSERT INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase) VALUES ('session','attempt','task','running','nodeStarted'); INSERT INTO work_leases(session_id,fence,state,expires_at) VALUES ('session',0,'active','2026-01-01T00:05:00Z');").map_err(|e| err(e.to_string()))?;
-        tx.connection().execute("UPDATE work_tasks SET fence=?1 WHERE id='task'", [fence as i64]).map_err(|e| err(e.to_string()))?;
-        tx.connection().execute("UPDATE work_leases SET fence=?1 WHERE session_id='session'", [fence as i64]).map_err(|e| err(e.to_string()))?;
+        tx.connection().execute("UPDATE work_tasks SET fence=?1 WHERE id='task'", params![fence as i64]).map_err(|e| err(e.to_string()))?;
+        tx.connection().execute("UPDATE work_leases SET fence=?1 WHERE session_id='session'", params![fence as i64]).map_err(|e| err(e.to_string()))?;
         noko_work::workstore::lease::heartbeat(tx, "session", supplied, now, now + chrono::Duration::minutes(1)).map_err(|e| err(e.to_string()))
     }).map_err(|e| AdapterError::Rust(e.to_string()))?;
     Ok(serde_json::json!(result))
@@ -409,8 +410,8 @@ fn live_index(v: &serde_json::Value, append: Option<&str>) -> Result<bool, Adapt
         noko_work::workstore::schema::initialize(tx, &root.join("runtime-message-log.sqlite")).map_err(|e| err(e.to_string()))?;
         tx.connection().execute("INSERT INTO work_intents(id,payload_json) VALUES ('intent','{}')", []).map_err(|e| err(e.to_string()))?;
         let insert = |id: String, task: String, state: &str| -> Result<bool, noko_session::store::StoreError> {
-            tx.connection().execute("INSERT OR IGNORE INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES (?1,'intent',1,0,'running','{}')", [&task]).map_err(|e| err(e.to_string()))?;
-            let changed = tx.connection().execute("INSERT OR IGNORE INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase) VALUES (?1,?1,?2,?3,'reserved')", [id.as_str(), task.as_str(), state]).map_err(|e| err(e.to_string()))?;
+            tx.connection().execute("INSERT OR IGNORE INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES (?1,'intent',1,0,'running','{}')", params![&task]).map_err(|e| err(e.to_string()))?;
+            let changed = tx.connection().execute("INSERT OR IGNORE INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase) VALUES (?1,?1,?2,?3,'reserved')", params![id.as_str(), task.as_str(), state]).map_err(|e| err(e.to_string()))?;
             Ok(changed == 1)
         };
         for pair in attempts {
@@ -470,7 +471,7 @@ fn pending_cancellation(v: &serde_json::Value) -> Result<serde_json::Value, Adap
         for pair in entries {
             let id = pair[0].as_str().ok_or_else(|| err("id".into()))?;
             let acknowledged = pair[1]["acknowledged"].as_bool().ok_or_else(|| err("acknowledged".into()))?;
-            tx.connection().execute("INSERT INTO work_cancellations(session_id,pending,pending_handover) VALUES (?1,?2,0)", [format!("session-{id}"), if acknowledged { "0".into() } else { "1".into() }]).map_err(|e| err(e.to_string()))?;
+            tx.connection().execute("INSERT INTO work_cancellations(session_id,pending,pending_handover) VALUES (?1,?2,0)", params![format!("session-{id}"), if acknowledged { "0" } else { "1" }]).map_err(|e| err(e.to_string()))?;
         }
         Ok(())
     }).map_err(|e| AdapterError::Rust(e.to_string()))?;

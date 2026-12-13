@@ -5,8 +5,8 @@ pub use release::{ReleaseInput, release_snapshotless};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use noko_session::model::SessionId;
+use noko_sqlitex::turso::{Connection, OptionalExtension, params};
 use noko_store_sqlite::Tx;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::{TransitionError, deliverable, handover, lease, transition::*};
@@ -75,7 +75,7 @@ fn reserve_inner(
         .ok_or(TransitionError::NotFound)?;
     let latest: String = conn.query_row(
         "SELECT id FROM work_handovers WHERE task_id=?1 ORDER BY json_extract(payload_json,'$.createdAt') DESC,id DESC LIMIT 1",
-        [task.id.as_str()], |r| r.get(0),
+        params![task.id.as_str()], |r| r.get(0),
     ).map_err(backend)?;
     let properties = &handover.packet.properties;
     if let Some(value) = properties.get("deliverables") {
@@ -119,7 +119,7 @@ fn reserve_inner(
     }
     let source_current: bool = conn.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM work_attempts WHERE task_id=?1 AND ((generation>=?2 AND session_id<>?3 AND NOT EXISTS (SELECT 1 FROM work_evidence e WHERE e.id='evidence-takeover-release-'||work_attempts.attempt_id)) OR state IN ('prepared','running'))) AND NOT EXISTS(SELECT 1 FROM work_leases WHERE session_id=?3 AND state='active')",
-        params![task.id.as_str(), num(source.generation)?, source.session_id], |r| r.get(0),
+        params![task.id.as_str(), num(source.generation)?, source.session_id], |r| r.get::<_, i64>(0).map(|v| v != 0),
     ).map_err(backend)?;
     if !source_current {
         return Err(TransitionError::Conflict);
@@ -133,7 +133,7 @@ fn reserve_inner(
         let used: i64 = conn
             .query_row(
                 "SELECT count(*) FROM work_attempts WHERE task_id=?1",
-                [task.id.as_str()],
+                params![task.id.as_str()],
                 |row| row.get(0),
             )
             .map_err(backend)?;
@@ -161,7 +161,7 @@ fn reserve_inner(
     let max_generation: i64 = conn
         .query_row(
             "SELECT max(generation) FROM work_attempts WHERE task_id=?1",
-            [task.id.as_str()],
+            params![task.id.as_str()],
             |row| row.get(0),
         )
         .map_err(backend)?;
@@ -331,7 +331,7 @@ fn consume_pending(
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT id,payload_json FROM work_pending_reservations WHERE task_id=?1 AND consumed=0",
-            [input.task_id.as_str()],
+            params![input.task_id.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
@@ -365,7 +365,7 @@ fn consume_pending(
     let identity: Option<(String, Option<String>)> = conn
         .query_row(
             "SELECT task_id,session_id FROM work_decisions WHERE id=?1",
-            [decision.id.as_str()],
+            params![decision.id.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
@@ -387,7 +387,7 @@ fn consume_pending(
         let latest: Option<String> = conn
             .query_row(
                 "SELECT d.id FROM work_decisions d WHERE d.task_id=?1 AND NOT EXISTS (SELECT 1 FROM work_evidence e JOIN work_attempts a ON a.session_id=d.session_id WHERE e.id='evidence-takeover-release-'||a.attempt_id) ORDER BY d.rowid DESC LIMIT 1",
-                [task.id.as_str()],
+                params![task.id.as_str()],
                 |r| r.get(0),
             )
             .optional()
@@ -406,7 +406,7 @@ fn consume_pending(
     require_one(
         conn.execute(
             "UPDATE work_pending_reservations SET consumed=1 WHERE id=?1 AND consumed=0",
-            [&id],
+            params![&id],
         )
         .map_err(backend)?,
     )

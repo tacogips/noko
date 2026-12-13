@@ -4,6 +4,7 @@ use noko_clock::SystemClock;
 use noko_session::{
     AcceptedReviewReceipt, ExecutionId, ExecutionStatus, ReviewPublisher, StepExecution,
 };
+use noko_sqlitex::turso::params;
 use noko_workflow::model::{NodeId, StepId, WorkflowId};
 use std::{num::NonZeroUsize, os::unix::fs::PermissionsExt};
 
@@ -82,7 +83,7 @@ async fn cancellation_at_final_review_publication_wins_host_gate() {
                 authored_envelope: None,
             };
             self.store.immediate_transaction(|tx| {
-                tx.connection().execute("INSERT INTO work_handover_requests VALUES('cancel','session',0,?1)", [serde_json::to_string(&request).unwrap()]).unwrap();
+                tx.connection().execute("INSERT INTO work_handover_requests VALUES('cancel','session',0,?1)", params![serde_json::to_string(&request).unwrap()]).unwrap();
                 tx.connection().execute("INSERT INTO work_cancellations(session_id,pending,pending_handover,cancellation_kind) VALUES('session',1,1,'handover')", []).unwrap();
                 Ok(())
             }).unwrap();
@@ -152,10 +153,10 @@ async fn cancellation_at_final_review_publication_wins_host_gate() {
         schema::initialize(tx, &root.join("runtime-message-log.sqlite")).unwrap();
         let conn = tx.connection();
         conn.execute("INSERT INTO work_intents VALUES('intent','{}')", []).unwrap();
-        conn.execute("INSERT INTO work_tasks VALUES('task','intent',1,1,'running',?1)", [serde_json::to_string(&task).unwrap()]).unwrap();
-        conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES('session','attempt','task','running',1,'nodeStarted',?1)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
+        conn.execute("INSERT INTO work_tasks VALUES('task','intent',1,1,'running',?1)", params![serde_json::to_string(&task).unwrap()]).unwrap();
+        conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES('session','attempt','task','running',1,'nodeStarted',?1)", params![serde_json::to_string(&attempt).unwrap()]).unwrap();
         conn.execute("INSERT INTO work_leases VALUES('session',1,'active','digest','2999-01-01T00:00:00Z')", []).unwrap();
-        conn.execute("INSERT INTO work_evidence VALUES('evidence-placement-attempt','task','session',?1)", [serde_json::json!({"kind":"placement","hostId":"host"}).to_string()]).unwrap();
+        conn.execute("INSERT INTO work_evidence VALUES('evidence-placement-attempt','task','session',?1)", params![serde_json::json!({"kind":"placement","hostId":"host"}).to_string()]).unwrap();
         Ok(())
     }).unwrap();
     let host = Arc::new(

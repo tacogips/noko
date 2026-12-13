@@ -7,7 +7,7 @@ use noko_session::{
     riela_execution::{expand_payload_refs, from_expanded_riela},
     store::StoreError,
 };
-use rusqlite::{Connection, params};
+use noko_sqlitex::turso::{Connection, params};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -27,7 +27,7 @@ pub fn read_gen13_executions(
             "SELECT digest,json(bytes),byte_count FROM workflow_runtime_payloads WHERE root_session_id=?1",
         )
         .map_err(backend)?;
-    let mut rows = stmt.query([root_session_id]).map_err(backend)?;
+    let mut rows = stmt.query(params![root_session_id]).map_err(backend)?;
     while let Some(row) = rows.next().map_err(backend)? {
         let digest: String = row.get(0).map_err(backend)?;
         let json: String = row.get(1).map_err(backend)?;
@@ -75,7 +75,7 @@ pub(super) fn is_gen13(conn: &Connection) -> Result<bool, StoreError> {
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
                 params![table, column],
-                |row| row.get(0),
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
             )
             .map_err(backend)?;
         if !found {
@@ -105,7 +105,7 @@ pub(super) fn snapshots(
         let executions = read_gen13_executions(conn, &id, &root)?;
         let mut messages = Vec::new();
         let mut message_stmt = conn.prepare("SELECT communication_id,from_step_id,to_step_id,source_step_execution_id,lifecycle_status,delivery_kind,json(payload_json),created_order,created_at,routing_scope,transition_condition,json(artifact_refs_json) FROM workflow_messages WHERE workflow_execution_id=?1 ORDER BY created_order").map_err(backend)?;
-        let mut rows = message_stmt.query([&id]).map_err(backend)?;
+        let mut rows = message_stmt.query(params![&id]).map_err(backend)?;
         while let Some(row) = rows.next().map_err(backend)? {
             let routing: String = row.get(9).map_err(backend)?;
             let artifacts: String = row.get(11).map_err(backend)?;
@@ -123,7 +123,7 @@ pub(super) fn snapshots(
         let cli_record: String = conn
             .query_row(
                 "SELECT json(record_json) FROM cli_workflow_sessions WHERE session_id=?1",
-                [&id],
+                params![&id],
                 |row| row.get(0),
             )
             .map_err(backend)?;

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use noko_sqlitex::turso::{Connection, OptionalExtension, params};
 
 use super::{
     admission::{
@@ -76,7 +76,7 @@ CREATE TEMP TABLE IF NOT EXISTS ephemeral_workflows (
             AND source_store_root IS NOT NULL AND length(source_store_root) > 0 AND substr(source_store_root, 1, 1) = '/' AND instr(CAST(source_store_root AS BLOB), X'00') = 0
             AND source_package IS NOT NULL AND length(source_package) > 0 AND instr(CAST(source_package AS BLOB), X'00') = 0)
     )
-) WITHOUT ROWID;
+);
 
 CREATE TEMP TABLE IF NOT EXISTS ephemeral_workflow_assets (
     workflow_id   TEXT NOT NULL REFERENCES ephemeral_workflows(id) ON DELETE CASCADE,
@@ -109,7 +109,7 @@ CREATE TEMP TABLE IF NOT EXISTS ephemeral_workflow_assets (
             AND sha256 IS NULL
             AND content IS NULL)
     )
-) WITHOUT ROWID;
+);
 "#;
 
 /// Ensure `temp.ephemeral_workflows` and `temp.ephemeral_workflow_assets` exist on `conn`.
@@ -220,7 +220,7 @@ pub fn populate_ephemeral_workflows(
                             source_store_root, source_package, source_package_version, active,
                             revision, created_at, updated_at
                      FROM temp.ephemeral_workflows WHERE id = ?1",
-                    [&wf.id],
+                    params![&wf.id],
                     row_to_workflow_record,
                 )
                 .map_err(db_err)?;
@@ -247,7 +247,7 @@ fn ephemeral_table_exists(conn: &Connection) -> Result<bool, WorkflowCatalogErro
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = 'ephemeral_workflows')",
         [],
-        |row| row.get(0),
+        |row| row.get::<_, i64>(0).map(|v| v != 0),
     )
     .map_err(db_err)
 }
@@ -267,7 +267,7 @@ pub fn lookup_with_ephemeral_overlay(
                         source_store_root, source_package, source_package_version, active,
                         revision, created_at, updated_at
                  FROM temp.ephemeral_workflows WHERE id = ?1",
-                [id],
+                params![id],
                 row_to_workflow_record,
             )
             .optional()

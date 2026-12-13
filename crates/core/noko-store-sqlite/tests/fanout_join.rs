@@ -6,6 +6,7 @@ use noko_session::{
     NestedInvocationStore, NestedReservation, SessionId, SessionSnapshot, SessionStatus,
     SessionStore, StepExecution, StoreError,
 };
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{
     SqliteStore, attempt_proof,
     fanout::{
@@ -352,7 +353,7 @@ fn claimed_settlement_is_atomic_across_reopen_and_rejects_stale_replay() {
                 tx.connection()
                     .execute(
                         "INSERT INTO work_cancellations VALUES (?1,?2,?3)",
-                        rusqlite::params![base.session_id.as_str(), pending, handover],
+                        noko_sqlitex::turso::params![base.session_id.as_str(), pending, handover],
                     )
                     .unwrap();
                 Ok(())
@@ -372,7 +373,7 @@ fn claimed_settlement_is_atomic_across_reopen_and_rejects_stale_replay() {
                 tx.connection()
                     .execute(
                         "DELETE FROM work_cancellations WHERE session_id=?1",
-                        [base.session_id.as_str()],
+                        params![base.session_id.as_str()],
                     )
                     .unwrap();
                 Ok(())
@@ -896,7 +897,7 @@ fn local_success_publication_is_atomic_and_survives_reopen() {
             tx.connection()
                 .execute(
                     "UPDATE workflow_session_claims SET generation='second' WHERE session_id=?1",
-                    [base.session_id.as_str()],
+                    params![base.session_id.as_str()],
                 )
                 .unwrap();
             Ok(())

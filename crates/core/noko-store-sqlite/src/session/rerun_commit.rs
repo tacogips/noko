@@ -1,5 +1,6 @@
 //! Atomic commit of an owned rerun destination and its admission records.
 use super::*;
+use noko_sqlitex::turso::params;
 
 impl RerunStore for SqliteStore {
     fn commit_rerun(&self, commit: &RerunCommit) -> Result<(), StoreError> {
@@ -138,7 +139,7 @@ impl SqliteStore {
             if let Some(epoch) = monitor_epoch {
                 let fenced: bool = tx.connection().query_row(
                     "SELECT EXISTS(SELECT 1 FROM workflow_monitor_authority a JOIN workflow_monitor_drains d ON d.session_id=a.session_id AND d.epoch=a.epoch JOIN workflow_runtime_snapshots s ON s.session_id=a.session_id AND s.header_json=d.snapshot_header WHERE a.session_id=?1 AND a.epoch=?2 AND a.active=1 AND NOT EXISTS(SELECT 1 FROM workflow_session_claims c WHERE c.session_id=a.session_id AND c.phase!='released'))",
-                    params![source.session_id.as_str(), epoch], |row| row.get(0),
+                    params![source.session_id.as_str(), epoch], |row| row.get::<_, i64>(0).map(|v| v != 0),
                 ).map_err(backend)?;
                 if !fenced { return Err(StoreError::InvocationConflict); }
             }
@@ -186,7 +187,7 @@ impl SqliteStore {
                 tx.connection()
                     .execute(
                         "INSERT INTO workflow_serve_admissions(session_id) VALUES(?1)",
-                        [commit.destination.session_id.as_str()],
+                        params![commit.destination.session_id.as_str()],
                     )
                     .map_err(backend)?;
             }
@@ -206,7 +207,7 @@ impl SqliteStore {
                 tx.connection()
                     .execute(
                         "INSERT INTO workflow_claim_protocol VALUES (?1,1)",
-                        [commit.destination.session_id.as_str()],
+                        params![commit.destination.session_id.as_str()],
                     )
                     .map_err(backend)?;
                 crate::attempt_proof::insert_claim(

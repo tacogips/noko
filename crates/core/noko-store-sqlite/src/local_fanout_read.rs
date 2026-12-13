@@ -6,8 +6,8 @@ use noko_session::{
     ExecutionId, LocalFanoutReceipt, LocalFanoutStatus, LocalFanoutWave, MessageDeliveryKind,
     MessageLifecycleStatus, NestedInvocationPhase, SessionId, SessionSnapshot, StoreError,
 };
+use noko_sqlitex::turso::{OptionalExtension, params};
 use noko_workflow::model::{StepId, WorkflowId};
-use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
 fn invalid() -> StoreError {
@@ -30,7 +30,7 @@ impl SqliteStore {
                 let mut stmt = tx.connection().prepare(
                     "SELECT snapshot_json,wave_json FROM workflow_local_fanout_waves WHERE parent_session_id=?1"
                 ).map_err(backend)?;
-                let mapped = stmt.query_map([parent.as_str()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(backend)?;
+                let mapped = stmt.query_map(params![parent.as_str()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(backend)?;
                 mapped.collect::<Result<Vec<_>, _>>().map_err(backend)?
             };
             let mut matched = None;
@@ -51,7 +51,7 @@ impl SqliteStore {
             let (wave, callee) = matched.ok_or_else(invalid)?;
             let link: Option<(String, String, String)> = tx.connection().query_row(
                 "SELECT parent_session_id,parent_owner,parent_execution FROM workflow_local_fanout_child_claims WHERE child_session_id=?1",
-                [child.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                params![child.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional().map_err(backend)?;
             let Some(link) = link else { return Err(StoreError::NotFound) };
             if link != (parent.as_str().to_owned(), owner.to_owned(), wave.execution.as_str().to_owned()) {

@@ -4,6 +4,7 @@
 //! deliverables and represent their admission checks as true. Decision projections
 //! support accept, reject, and full rerun, and represent their payload as zero.
 //! Other persisted shapes return an explicit projection error.
+use noko_sqlitex::turso::params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -193,7 +194,7 @@ fn work_handovers(tx: &noko_store_sqlite::Tx<'_>) -> Result<Vec<serde_json::Valu
         }
         let status = match status.as_str() { "sealed" => "sealed", "transferred" => "consumed", _ => return Err("unsupported handover status".into()) };
         let mut successor = tx.connection().prepare("SELECT attempt_id FROM work_attempts WHERE json_extract(payload_json,'$.takeoverLineage.handoverId')=?1 ORDER BY generation DESC LIMIT 1").map_err(|e| e.to_string())?;
-        let mut rows = successor.query([&id]).map_err(|e| e.to_string())?;
+        let mut rows = successor.query(params![&id]).map_err(|e| e.to_string())?;
         let successor: Option<String> = match rows.next().map_err(|e| e.to_string())? { Some(row) => Some(row.get(0).map_err(|e| e.to_string())?), None => None };
         Ok(serde_json::json!([id, {"status":{"kind":status,"fields":{}},"questionsAnswered":true,"checkpointOk":true,"successor":successor}]))
     }).collect()
@@ -206,7 +207,7 @@ pub(super) fn attempt_session(
     tx.connection()
         .query_row(
             "SELECT COALESCE((SELECT session_id FROM work_attempts WHERE attempt_id=?1),?1)",
-            [attempt],
+            params![attempt],
             |row| row.get(0),
         )
         .map_err(|error| noko_session::store::StoreError::Backend(error.to_string()))
@@ -361,13 +362,13 @@ pub(super) fn apply_work_decision(
     let task_id = TaskId::new(task).map_err(|_| TransitionError::InvalidInput)?;
     let attempt_id: String = tx.connection().query_row(
         "SELECT COALESCE((SELECT attempt_id FROM work_attempts WHERE task_id=?1 ORDER BY generation DESC LIMIT 1), ?1)",
-        [task], |row| row.get(0),
+        params![task], |row| row.get(0),
     ).map_err(|e| TransitionError::Store(noko_work::error::WorkStoreError::Backend(e.to_string())))?;
     let version: i64 = tx
         .connection()
         .query_row(
             "SELECT COALESCE((SELECT version FROM work_tasks WHERE id=?1), 0)",
-            [task],
+            params![task],
             |row| row.get(0),
         )
         .map_err(|e| {

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use noko_store_sqlite::Tx;
 use ring::digest::SHA256;
-use rusqlite::{OptionalExtension, params};
 use thiserror::Error;
 
 use crate::{delivery, dispatch, lease, monitor, router::format_utc_seconds, status_reply};
@@ -26,8 +26,8 @@ pub enum SpecialistError {
     Store(String),
 }
 
-impl From<rusqlite::Error> for SpecialistError {
-    fn from(value: rusqlite::Error) -> Self {
+impl From<noko_sqlitex::turso::SqlitexError> for SpecialistError {
+    fn from(value: noko_sqlitex::turso::SqlitexError) -> Self {
         Self::Store(value.to_string())
     }
 }
@@ -116,7 +116,7 @@ pub fn ingest_request_tx(
     let existing: Option<Vec<u8>> = conn
         .query_row(
             "SELECT request_hash FROM specialist_tasks WHERE task_id=?1",
-            [task_id],
+            params![task_id],
             |r| r.get(0),
         )
         .optional()?;
@@ -145,7 +145,7 @@ pub fn claim_tx(
     let row: Option<(i64, Option<String>, String)> = conn
         .query_row(
             "SELECT version,owner,state FROM specialist_tasks WHERE task_id=?1",
-            [task_id],
+            params![task_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
@@ -156,7 +156,7 @@ pub fn claim_tx(
     if current_owner.is_some() || state != "queued" {
         return Err(SpecialistError::InvalidTransition);
     }
-    let count: i64 = conn.query_row("SELECT count(*) FROM specialist_tasks WHERE owner=?1 AND state IN ('queued','running','needs_clarification','cancel_requested')", [owner], |r| r.get(0))?;
+    let count: i64 = conn.query_row("SELECT count(*) FROM specialist_tasks WHERE owner=?1 AND state IN ('queued','running','needs_clarification','cancel_requested')", params![owner], |r| r.get(0))?;
     if count >= capacity {
         return Err(SpecialistError::CapacityExceeded);
     }
@@ -179,7 +179,7 @@ pub fn transition_tx(
     let row: Option<(i64, String)> = conn
         .query_row(
             "SELECT version,state FROM specialist_tasks WHERE task_id=?1",
-            [task_id],
+            params![task_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -322,8 +322,8 @@ fn set_capacity_wait_tx(
     let row: Option<(i64, String, bool)> = conn
         .query_row(
             "SELECT version,state,capacity_wait FROM specialist_tasks WHERE task_id=?1",
-            [task_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2).map(|v| v != 0)?)),
         )
         .optional()?;
     let (version, state, waiting) = row.ok_or(SpecialistError::NotFound)?;

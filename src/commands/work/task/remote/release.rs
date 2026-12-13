@@ -1,5 +1,6 @@
 //! Release a stopped takeover using the durable snapshot state.
 use noko_clock::{Clock, SystemClock};
+use noko_sqlitex::turso::params;
 use noko_work::{
     ids::AttemptId,
     workstore::takeover::{self, ReleaseInput},
@@ -19,15 +20,15 @@ pub(super) fn failed_takeover(
             .immediate_transaction(|tx| {
                 let exists: bool = tx.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM workflow_runtime_snapshots WHERE session_id=?1)",
-            [session], |row| row.get(0),
+            params![session], |row| row.get::<_, i64>(0).map(|v| v != 0),
         ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
                 if !exists {
                     // A completed release is a no-op even after its credential was erased.
                     // Match all durable identifiers and never accept an active lease.
                     let released: bool = tx.connection().query_row(
                         "SELECT EXISTS(SELECT 1 FROM work_attempts a JOIN work_leases l ON l.session_id=a.session_id WHERE a.attempt_id=?1 AND a.session_id=?2 AND a.state='reconciled' AND a.launch_phase='terminal' AND l.fence=?3 AND l.state='released' AND EXISTS(SELECT 1 FROM work_evidence e WHERE e.id='evidence-takeover-release-' || a.attempt_id AND e.session_id=a.session_id))",
-                        (attempt.as_str(), session, i64::try_from(fence).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?),
-                        |row| row.get(0),
+                        params![attempt.as_str(), session, i64::try_from(fence).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?],
+                        |row| row.get::<_, i64>(0).map(|v| v != 0),
                     ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
                     if !released {
                     takeover::release_snapshotless(
@@ -61,6 +62,7 @@ pub(super) fn failed_takeover(
 mod tests {
     use super::failed_takeover;
     use chrono::Utc;
+    use noko_sqlitex::turso::params;
     use noko_store_sqlite::Tx;
     use noko_work::{
         attempt::{Attempt, AttemptEntry, AttemptLaunchMetadata},
@@ -112,8 +114,8 @@ mod tests {
                 [],
             )
             .unwrap();
-        transaction.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,3,'running',?1)", [serde_json::to_string(&task).unwrap()]).unwrap();
-        transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,generation,state,superseded_by_fence,payload_json) VALUES ('source-session','source','task',1,'reconciled',2,?1)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
+        transaction.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,3,'running',?1)", params![serde_json::to_string(&task).unwrap()]).unwrap();
+        transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,generation,state,superseded_by_fence,payload_json) VALUES ('source-session','source','task',1,'reconciled',2,?1)", params![serde_json::to_string(&attempt).unwrap()]).unwrap();
         attempt.id = AttemptId::new("attempt").unwrap();
         attempt.session_id = "session".into();
         attempt.generation = 2;
@@ -131,9 +133,9 @@ mod tests {
             node_started_at: Some(now),
             updated_at: now,
         });
-        transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,generation,state,launch_phase,payload_json) VALUES ('session','attempt','task',2,'running','nodeStarted',?1)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
-        transaction.execute("INSERT INTO work_leases(session_id,fence,state,expires_at,credential_digest) VALUES ('session',3,'active',?1,?2)", [(now + chrono::TimeDelta::minutes(5)).to_rfc3339(), lease::credential_digest(b"credential")]).unwrap();
-        transaction.execute("INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES ('evidence-placement-attempt','task','session',?1)", [r#"{"priorTaskState":"waiting"}"#]).unwrap();
+        transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,generation,state,launch_phase,payload_json) VALUES ('session','attempt','task',2,'running','nodeStarted',?1)", params![serde_json::to_string(&attempt).unwrap()]).unwrap();
+        transaction.execute("INSERT INTO work_leases(session_id,fence,state,expires_at,credential_digest) VALUES ('session',3,'active',?1,?2)", params![(now + chrono::TimeDelta::minutes(5)).to_rfc3339(), lease::credential_digest(b"credential")]).unwrap();
+        transaction.execute("INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES ('evidence-placement-attempt','task','session',?1)", params![r#"{"priorTaskState":"waiting"}"#]).unwrap();
         transaction.execute("INSERT INTO work_handovers(id,task_id,session_id,payload_json,digest,status) VALUES ('handover','task','source-session','{}','digest','transferred')", []).unwrap();
         transaction.commit().unwrap();
         (root, noko_store_sqlite::SqliteStore::from_database(db))

@@ -1,6 +1,7 @@
 //! Work Runtime commands. Read paths never initialize the session store.
 use super::super::{Invocation, Parsed, UsageError};
 use crate::{cli::exit::ExitStatus, composition::Composition};
+use noko_sqlitex::turso::params;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -254,7 +255,7 @@ fn read_tasks(
             return Ok(Vec::new());
         };
         let conn = db.connection();
-        let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_tasks')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_tasks')", [], |r| r.get::<_, i64>(0).map(|v| v != 0)).map_err(|e| e.to_string())?;
         if !exists {
             return Ok(Vec::new());
         }
@@ -262,7 +263,7 @@ fn read_tasks(
             .prepare("SELECT payload_json FROM work_tasks WHERE (?1 IS NULL OR id=?1) ORDER BY id")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([id], |r| r.get::<_, String>(0))
+            .query_map(params![id], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         rows.take(limit.unwrap_or(usize::MAX))
             .collect::<Result<Vec<_>, _>>()

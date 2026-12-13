@@ -4,6 +4,7 @@ use noko_session::{
     AcceptedReviewReceipt, ExecutionId, ExecutionStatus, MemStore, ReviewPublisher, SessionId,
     SessionSnapshot, SessionStatus, SessionStore, StepExecution,
 };
+use noko_sqlitex::turso::params;
 use noko_workflow::{
     model::{NodeId, StepId, WorkflowDefinition},
     validate::{DefaultValidator, NodePayloads, PluginCatalog, ValidationContext},
@@ -349,7 +350,7 @@ async fn checked_publisher_receipt_survives_sqlite_reopen_and_replays() {
                 .connection()
                 .query_row(
                     "SELECT execution_json FROM workflow_review_stages WHERE session_id=?1",
-                    [interrupted.as_str()],
+                    params![interrupted.as_str()],
                     |row| row.get(0),
                 )
                 .map_err(|error| StoreError::Backend(error.to_string()))?;
@@ -360,7 +361,7 @@ async fn checked_publisher_receipt_survives_sqlite_reopen_and_replays() {
             tx.connection()
                 .execute(
                     "UPDATE workflow_review_stages SET execution_json=?1 WHERE session_id=?2",
-                    (&legacy_text, interrupted.as_str()),
+                    params![&legacy_text, interrupted.as_str()],
                 )
                 .map_err(|error| StoreError::Backend(error.to_string()))?;
             Ok(())

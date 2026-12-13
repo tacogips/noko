@@ -4,7 +4,7 @@
 //! A supplied manager session is claimed atomically by the first send.
 
 use noko_session::{SessionId, SessionSnapshot, StoreError, WorkflowMessage};
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use serde_json::Value;
 
 use crate::error::backend;
@@ -141,7 +141,7 @@ impl SqliteStore {
             if let Some(epoch) = monitor_epoch {
                 let active: bool = tx.connection().query_row(
                     "SELECT EXISTS(SELECT 1 FROM workflow_monitor_authority WHERE session_id=?1 AND epoch=?2 AND active=1)",
-                    params![id.as_str(), epoch], |row| row.get(0),
+                    params![id.as_str(), epoch], |row| row.get::<_, i64>(0).map(|v| v != 0),
                 ).map_err(backend)?;
                 if !active { return Err(StoreError::InvocationConflict); }
             }
@@ -159,7 +159,7 @@ impl SqliteStore {
                 if manager_id.is_empty() { return Err(StoreError::InvalidId); }
                 let claim: Option<String> = tx.connection().query_row(
                     "SELECT manager_session_id FROM manager_session_claims_v2 WHERE session_id=?1",
-                    [id.as_str()], |row| row.get(0),
+                    params![id.as_str()], |row| row.get(0),
                 ).optional().map_err(backend)?;
                 if let Some(claim) = claim {
                     if claim != manager_id { return Err(backend("MANAGER_SESSION_MISMATCH")); }
@@ -200,7 +200,7 @@ impl SqliteStore {
                     Err(StoreError::InvocationConflict) => {
                         let unsettled: bool = tx.connection().query_row(
                             "SELECT EXISTS(SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1 AND settled=0) AND NOT EXISTS(SELECT 1 FROM workflow_monitor_restarts WHERE session_id=?1)",
-                            [id.as_str()], |row| row.get(0),
+                            params![id.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0),
                         ).map_err(backend)?;
                         if !unsettled { return Err(StoreError::InvocationConflict); }
                         true
@@ -217,7 +217,7 @@ impl SqliteStore {
                 if failed {
                     let exists: bool = tx.connection().query_row(
                         "SELECT EXISTS(SELECT 1 FROM manager_delivery_failures WHERE session_id=?1 AND communication_id=?2)",
-                        params![id.as_str(), source_id], |row| row.get(0),
+                        params![id.as_str(), source_id], |row| row.get::<_, i64>(0).map(|v| v != 0),
                     ).map_err(backend)?;
                     if !exists { return Err(StoreError::NotFound); }
                     tx.connection().execute("DELETE FROM manager_delivery_failures WHERE session_id=?1 AND communication_id=?2", params![id.as_str(), source_id]).map_err(backend)?;
@@ -264,7 +264,7 @@ impl SqliteStore {
             let (_, current) = load_owned(tx, &snapshot.session_id, owner)?.ok_or(StoreError::NotFound)?;
             let messages: Vec<String> = {
                 let mut statement = tx.connection().prepare("SELECT message_json FROM manager_message_queue WHERE session_id=?1 ORDER BY rowid").map_err(backend)?;
-                let rows = statement.query_map([snapshot.session_id.as_str()], |row| row.get(0)).map_err(backend)?;
+                let rows = statement.query_map(params![snapshot.session_id.as_str()], |row| row.get(0)).map_err(backend)?;
                 rows.collect::<Result<_, _>>().map_err(backend)?
             };
             if messages.is_empty() { return Ok(()); }
@@ -279,7 +279,7 @@ impl SqliteStore {
                 merged.messages.push(message);
             }
             save(tx, &merged)?;
-            tx.connection().execute("DELETE FROM manager_message_queue WHERE session_id=?1", [snapshot.session_id.as_str()]).map_err(backend)?;
+            tx.connection().execute("DELETE FROM manager_message_queue WHERE session_id=?1", params![snapshot.session_id.as_str()]).map_err(backend)?;
             *snapshot = merged;
             Ok(())
         })
@@ -292,7 +292,7 @@ impl SqliteStore {
             tx.connection()
                 .query_row(
                     "SELECT manager_session_id FROM manager_session_claims_v2 WHERE session_id=?1",
-                    [id.as_str()],
+                    params![id.as_str()],
                     |row| row.get(0),
                 )
                 .optional()
@@ -357,7 +357,7 @@ impl SqliteStore {
                 )
                 .map_err(backend)?;
             let rows = stmt
-                .query_map([id.as_str()], |row| row.get::<_, String>(0))
+                .query_map(params![id.as_str()], |row| row.get::<_, String>(0))
                 .map_err(backend)?;
             rows.map(|row| serde_json::from_str(&row.map_err(backend)?).map_err(backend))
                 .collect()

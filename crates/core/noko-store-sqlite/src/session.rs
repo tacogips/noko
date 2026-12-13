@@ -23,7 +23,7 @@ use noko_session::{
         SessionStore, SnapshotLoader, StoreError,
     },
 };
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use serde_json::Value;
 use std::sync::Mutex;
 
@@ -139,7 +139,7 @@ pub struct OwnedSnapshotWithAdmission {
 
 /// A store holding a single serialized SQLite connection.
 pub struct SqliteStore {
-    conn: Mutex<noko_sqlitex::Database>,
+    conn: Mutex<noko_sqlitex::turso::Database>,
 }
 impl SqliteStore {
     /// Atomically save a snapshot and its explicit review publication.
@@ -155,8 +155,7 @@ impl SqliteStore {
     }
     /// Wrap a connection that has passed schema admission and migration.
     #[must_use]
-    pub fn from_database(conn: noko_sqlitex::Database) -> Self {
-        conn.connection().set_prepared_statement_cache_capacity(64);
+    pub fn from_database(conn: noko_sqlitex::turso::Database) -> Self {
         Self {
             conn: Mutex::new(conn),
         }
@@ -166,31 +165,59 @@ impl SqliteStore {
         &self,
         f: impl FnOnce(&mut Tx<'_>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StoreError::Backend("store lock poisoned".into()))?;
-        let transaction = conn.connection_mut().transaction().map_err(backend)?;
-        let result = f(&mut Tx::new(&transaction))?;
-        transaction.commit().map_err(backend)?;
-        Ok(result)
+        self.run(noko_sqlitex::turso::TransactionBehavior::Deferred, f)
     }
     /// Run a closure in a caller-owned immediate transaction.
     pub fn immediate_transaction<T>(
         &self,
         f: impl FnOnce(&mut Tx<'_>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        self.run(noko_sqlitex::turso::TransactionBehavior::Immediate, f)
+    }
+    /// Begin a transaction whose schema is current before the closure runs.
+    ///
+    /// Turso fails a statement closed with `SchemaChanged` when another
+    /// process changed the schema after this connection cached it. The closure
+    /// is `FnOnce`, so the schema is probed right after `BEGIN`: on a stale
+    /// schema the empty transaction is rolled back, the schema is reparsed in
+    /// autocommit, and `BEGIN` is retried (bounded). The probe also pins the
+    /// read snapshot, so the closure never observes a later schema change.
+    fn run<T>(
+        &self,
+        behavior: noko_sqlitex::turso::TransactionBehavior,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        const PROBE: &str = "SELECT count(*) FROM sqlite_schema";
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| StoreError::Backend("store lock poisoned".into()))?;
-        let transaction = conn
-            .connection_mut()
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(backend)?;
-        let result = f(&mut Tx::new(&transaction))?;
-        transaction.commit().map_err(backend)?;
-        Ok(result)
+        let mut retries = 0;
+        loop {
+            let transaction = conn
+                .connection_mut()
+                .transaction_with_behavior(behavior)
+                .map_err(backend)?;
+            match transaction
+                .connection()
+                .query_row(PROBE, (), |row| row.get::<_, i64>(0))
+            {
+                Ok(_) => {
+                    let result = f(&mut Tx::new(&transaction))?;
+                    transaction.commit().map_err(backend)?;
+                    return Ok(result);
+                }
+                Err(error) if error.is_schema_changed() && retries < 3 => {
+                    retries += 1;
+                    drop(transaction);
+                    // Autocommit statements reparse a stale schema and retry.
+                    conn.connection()
+                        .query_row(PROBE, (), |row| row.get::<_, i64>(0))
+                        .map_err(backend)?;
+                }
+                Err(error) => return Err(backend(error)),
+            }
+        }
     }
 }
 /// Create a session and admission record in the caller's transaction.
@@ -271,7 +298,7 @@ impl SqliteStore {
                 .connection()
                 .query_row(
                     "SELECT owner FROM workflow_execution_owners WHERE session_id=?1",
-                    [id.as_str()],
+                    params![id.as_str()],
                     |row| row.get(0),
                 )
                 .optional()
@@ -321,8 +348,8 @@ pub(crate) fn create_owned(
             "SELECT EXISTS(SELECT 1 FROM workflow_runtime_snapshots WHERE session_id=?1)
                  OR EXISTS(SELECT 1 FROM workflow_execution_owners WHERE session_id=?1)
                  OR EXISTS(SELECT 1 FROM workflow_execution_admissions WHERE session_id=?1)",
-            [snapshot.session_id.as_str()],
-            |row| row.get(0),
+            params![snapshot.session_id.as_str()],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(backend)?;
     if exists {
@@ -440,7 +467,7 @@ fn read_review_receipt(
 ) -> Result<Option<AcceptedReviewReceipt>, StoreError> {
     let table_exists: bool = tx.connection().query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workflow_review_receipts')",
-        [], |row| row.get(0),
+        [], |row| row.get::<_, i64>(0).map(|v| v != 0),
     ).map_err(backend)?;
     if !table_exists {
         return Ok(None);
@@ -462,7 +489,7 @@ impl SnapshotLoader for SqliteStore {
                 )
                 .map_err(backend)?;
             let ids = stmt
-                .query_map([parent.as_str()], |row| row.get::<_, String>(0))
+                .query_map(params![parent.as_str()], |row| row.get::<_, String>(0))
                 .map_err(backend)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(backend)?;
@@ -660,15 +687,20 @@ pub(crate) fn save_claimed_authorized_with_stored(
     let has_attempt: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM work_attempts WHERE session_id=?1)",
-            [snap.session_id.as_str()],
-            |r| r.get(0),
+            params![snap.session_id.as_str()],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(backend)?;
     let (pending_cancel, pending_handover): (bool, bool) = conn
         .query_row(
             "SELECT pending,pending_handover FROM work_cancellations WHERE session_id=?1",
-            [snap.session_id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            params![snap.session_id.as_str()],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0).map(|v| v != 0)?,
+                    r.get::<_, i64>(1).map(|v| v != 0)?,
+                ))
+            },
         )
         .optional()
         .map_err(backend)?
@@ -713,7 +745,7 @@ pub(crate) fn save_claimed_authorized_with_stored(
     let json = serde_json::to_string(&header).map_err(backend)?;
     conn.prepare_cached("INSERT INTO workflow_runtime_snapshots VALUES(?1,?2,?3,?4) ON CONFLICT(session_id) DO UPDATE SET root_session_id=excluded.root_session_id,parent_session_id=excluded.parent_session_id,header_json=excluded.header_json").map_err(backend)?.execute(params![snap.session_id.as_str(), snap.root_session_id.as_str(), snap.parent_session_id.as_ref().map(SessionId::as_str), json]).map_err(backend)?;
     if snap.status.is_terminal() {
-        conn.execute("UPDATE workflow_inbound_receipt_state SET terminal_at=COALESCE(terminal_at, unixepoch()), outcome=CASE WHEN outcome='pending' THEN 'no_effect' ELSE outcome END WHERE session_id=?1", [snap.session_id.as_str()]).map_err(backend)?;
+        conn.execute("UPDATE workflow_inbound_receipt_state SET terminal_at=COALESCE(terminal_at, unixepoch()), outcome=CASE WHEN outcome='pending' THEN 'no_effect' ELSE outcome END WHERE session_id=?1", params![snap.session_id.as_str()]).map_err(backend)?;
         if snap.status != noko_session::SessionStatus::Completed {
             // A root that ended without completing leaves no consumer for a callee's
             // committed handover request: retire it in this same settlement.
@@ -721,11 +753,11 @@ pub(crate) fn save_claimed_authorized_with_stored(
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_handover_requests')",
                     [],
-                    |row| row.get(0),
+                    |row| row.get::<_, i64>(0).map(|v| v != 0),
                 )
                 .map_err(backend)?;
             if has_table {
-                conn.execute("UPDATE work_handover_requests SET consumed=1,payload_json=json_set(payload_json,'$.cancelled',json('true')) WHERE session_id=?1 AND consumed=0", [snap.session_id.as_str()]).map_err(backend)?;
+                conn.execute("UPDATE work_handover_requests SET consumed=1,payload_json=json_set(payload_json,'$.cancelled',json('true')) WHERE session_id=?1 AND consumed=0", params![snap.session_id.as_str()]).map_err(backend)?;
             }
         }
     }
@@ -735,7 +767,7 @@ pub(crate) fn save_claimed_authorized_with_stored(
         None => {
             conn.execute(
                 "DELETE FROM workflow_runtime_executions WHERE session_id=?1",
-                [snap.session_id.as_str()],
+                params![snap.session_id.as_str()],
             )
             .map_err(backend)?;
         }
@@ -815,7 +847,7 @@ pub fn load(tx: &Tx<'_>, id: &SessionId) -> Result<SessionSnapshot, StoreError> 
     let json: String = conn
         .prepare_cached("SELECT header_json FROM workflow_runtime_snapshots WHERE session_id=?1")
         .map_err(backend)?
-        .query_row([id.as_str()], |r| r.get(0))
+        .query_row(params![id.as_str()], |r| r.get(0))
         .optional()
         .map_err(backend)?
         .ok_or(StoreError::NotFound)?;
@@ -830,7 +862,7 @@ pub fn load(tx: &Tx<'_>, id: &SessionId) -> Result<SessionSnapshot, StoreError> 
         .ok_or(StoreError::DigestMismatch)?
         .to_owned();
     let mut stmt = conn.prepare_cached("SELECT e.ordinal,e.payload_sha256,p.payload FROM workflow_runtime_executions e LEFT JOIN workflow_runtime_payloads p ON p.root_session_id=e.root_session_id AND p.sha256=e.payload_sha256 WHERE e.session_id=?1 ORDER BY e.ordinal").map_err(backend)?;
-    let mut rows = stmt.query([id.as_str()]).map_err(backend)?;
+    let mut rows = stmt.query(params![id.as_str()]).map_err(backend)?;
     let mut values = Vec::new();
     while let Some(row) = rows.next().map_err(backend)? {
         let ordinal: i64 = row.get(0).map_err(backend)?;

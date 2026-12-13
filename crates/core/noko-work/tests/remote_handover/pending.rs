@@ -123,7 +123,7 @@ fn pending_provenance_survives_reopen_and_rejects_mismatches_without_mutation() 
             .unwrap(),
             0
         );
-        txn.rollback().unwrap();
+        drop(txn);
         drop(db);
         let mut reopened = noko_store_sqlite::schema::open(&root).unwrap();
         let txn = reopened

@@ -57,9 +57,11 @@ fn fixture(env: &IsolatedNokoEnv) -> std::path::PathBuf {
             .unwrap();
     }
     drop(store);
-    let connection =
-        noko_store_sqlite::Connection::open(dir.join("runtime-message-log.sqlite")).unwrap();
-    connection.execute_batch("CREATE TABLE workflow_messages(workflow_execution_id TEXT, payload_json TEXT, artifact_refs_json TEXT, created_at TEXT); INSERT INTO workflow_messages VALUES('completed','payload','[]','1970-01-01 00:00:01'),('running','payload','[]','1970-01-01 00:00:01'); CREATE TABLE workflow_message_payload_index(workflow_execution_id TEXT); INSERT INTO workflow_message_payload_index VALUES('completed'),('running');").unwrap();
+    let handle =
+        noko_store_sqlite::schema::open_live_writable(&dir.join("runtime-message-log.sqlite"))
+            .unwrap();
+    handle.connection().execute_batch("CREATE TABLE workflow_messages(workflow_execution_id TEXT, payload_json TEXT, artifact_refs_json TEXT, created_at TEXT); INSERT INTO workflow_messages VALUES('completed','payload','[]','1970-01-01 00:00:01'),('running','payload','[]','1970-01-01 00:00:01'); CREATE TABLE workflow_message_payload_index(workflow_execution_id TEXT); INSERT INTO workflow_message_payload_index VALUES('completed'),('running');").unwrap();
+    drop(handle);
     let database = dir.join("runtime-message-log.sqlite");
     let config = env.default_config_toml().replace(
         &format!(
@@ -73,8 +75,14 @@ fn fixture(env: &IsolatedNokoEnv) -> std::path::PathBuf {
 }
 
 fn count(store: &Path, table: &str, id: &str) -> i64 {
-    let connection =
-        noko_store_sqlite::Connection::open(store.join("runtime-message-log.sqlite")).unwrap();
+    let handle = noko_sqlitex::turso::Database::open(
+        &store.join("runtime-message-log.sqlite"),
+        noko_sqlitex::turso::OpenMode::StrictReadOnly,
+        &noko_sqlitex::turso::SqliteOptions::read_only_default(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
+    let connection = handle.connection();
     let column = if table == "workflow_runtime_snapshots" {
         "session_id"
     } else {
@@ -83,7 +91,7 @@ fn count(store: &Path, table: &str, id: &str) -> i64 {
     connection
         .query_row(
             &format!("SELECT count(*) FROM {table} WHERE {column}=?1"),
-            [id],
+            noko_sqlitex::turso::params![id],
             |row| row.get(0),
         )
         .unwrap()

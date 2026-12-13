@@ -1,6 +1,7 @@
 //! Trusted, durable pre-reconciliation suspension evidence.
 
 use super::*;
+use noko_sqlitex::turso::params;
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -116,7 +117,7 @@ fn stage_suspension_inner(
         let existing: Option<(String, String, String)> = conn
             .query_row(
                 "SELECT task_id,session_id,payload_json FROM work_evidence WHERE id=?1",
-                [&id],
+                params![&id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
@@ -136,8 +137,8 @@ fn stage_suspension_inner(
             };
         }
         let collision: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work_handovers WHERE id=?1 UNION ALL SELECT 1 FROM work_evidence WHERE id LIKE 'evidence-suspension-candidate-%' AND json_extract(payload_json,'$.packet.id')=?1)",
-            [packet_id.as_str()], |row| row.get(0),
+            "SELECT EXISTS(SELECT 1 FROM work_handovers WHERE id=?1) OR EXISTS(SELECT 1 FROM work_evidence WHERE id LIKE 'evidence-suspension-candidate-%' AND json_extract(payload_json,'$.packet.id')=?1)",
+            params![packet_id.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0),
         ).map_err(backend)?;
         if collision {
             return Err(TransitionError::Conflict);
@@ -165,7 +166,7 @@ pub fn read_suspension_candidate(
     let row: Option<(String, String, String)> = conn
         .query_row(
             "SELECT task_id,session_id,payload_json FROM work_evidence WHERE id=?1",
-            [candidate_id(attempt_id)],
+            params![candidate_id(attempt_id)],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
@@ -270,7 +271,7 @@ pub fn stage_requested_suspension(
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT id,payload_json FROM work_handover_requests WHERE session_id=?1 AND consumed=0",
-            [&attempt.session_id],
+            params![&attempt.session_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -486,7 +487,7 @@ pub fn read_takeover_continuation(
     let intervening_released: bool = conn.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM work_attempts a WHERE a.task_id=?1 AND a.generation>?2 AND a.generation<?3 AND (a.state!='reconciled' OR NOT EXISTS(SELECT 1 FROM work_evidence e WHERE e.id='evidence-takeover-release-'||a.attempt_id AND e.task_id=a.task_id AND e.session_id=a.session_id)))",
         params![task.id.as_str(), num(source.generation)?, num(attempt.generation)?],
-        |row| row.get(0),
+        |row| row.get::<_, i64>(0).map(|v| v != 0),
     ).map_err(backend)?;
     if !intervening_released {
         return Err(TransitionError::Conflict);

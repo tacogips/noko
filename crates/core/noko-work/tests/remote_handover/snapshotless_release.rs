@@ -1,4 +1,5 @@
 use super::*;
+use noko_sqlitex::turso::params;
 
 #[test]
 fn release_rejects_non_takeover_attempt() {
@@ -89,7 +90,7 @@ fn release_fences_reservation_restores_handover_and_allows_retry() {
     ));
     txn.execute(
         "DELETE FROM work_evidence WHERE id=?1",
-        [format!("evidence-takeover-release-{}", winner.attempt.id)],
+        params![format!("evidence-takeover-release-{}", winner.attempt.id)],
     )
     .unwrap();
     assert!(matches!(
@@ -143,7 +144,7 @@ fn release_rejects_existing_snapshot() {
     let state: String = txn
         .query_row(
             "SELECT state FROM work_leases WHERE session_id=?1",
-            [&winner.attempt.session_id],
+            params![&winner.attempt.session_id],
             |r| r.get(0),
         )
         .unwrap();
@@ -258,7 +259,7 @@ fn release_after_node_start_before_snapshot_restores_task() {
         },
     )
     .unwrap();
-    let state: (String, String, String) = txn.query_row("SELECT t.state,a.state,l.state FROM work_tasks t JOIN work_attempts a ON a.task_id=t.id JOIN work_leases l ON l.session_id=a.session_id WHERE a.session_id=?1", [&winner.attempt.session_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    let state: (String, String, String) = txn.query_row("SELECT t.state,a.state,l.state FROM work_tasks t JOIN work_attempts a ON a.task_id=t.id JOIN work_leases l ON l.session_id=a.session_id WHERE a.session_id=?1", params![&winner.attempt.session_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
     assert_eq!(
         state,
         ("waiting".into(), "reconciled".into(), "released".into())
@@ -315,16 +316,16 @@ fn two_snapshotless_failures_require_each_intervening_release() {
         let row: (String, String, String) = txn
             .query_row(
                 "SELECT task_id,session_id,payload_json FROM work_evidence WHERE id=?1",
-                [&evidence],
+                params![&evidence],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        txn.execute("DELETE FROM work_evidence WHERE id=?1", [&evidence])
+        txn.execute("DELETE FROM work_evidence WHERE id=?1", params![&evidence])
             .unwrap();
         assert!(matches!(read(), Err(TransitionError::Conflict)));
         txn.execute(
             "INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES(?1,?2,?3,?4)",
-            rusqlite::params![evidence, row.0, row.1, row.2],
+            noko_sqlitex::turso::params![evidence, row.0, row.1, row.2],
         )
         .unwrap();
     }
@@ -355,7 +356,7 @@ fn release_credential_guards_persisted_state_and_reclaim() {
         let reopened = noko_store_sqlite::schema::open(&root).unwrap();
         reopened.connection().query_row(
             "SELECT t.state,t.fence,a.state,l.state,l.fence,h.status FROM work_tasks t JOIN work_attempts a ON a.task_id=t.id JOIN work_leases l ON l.session_id=a.session_id JOIN work_handovers h ON h.task_id=t.id WHERE a.session_id=?1",
-            [&winner.attempt.session_id],
+            params![&winner.attempt.session_id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?)),
         ).unwrap()
     };
@@ -389,7 +390,7 @@ fn release_credential_guards_persisted_state_and_reclaim() {
         .transaction_with_behavior(Immediate)
         .unwrap();
     assert!(reserve(&Tx::new(&txn), "premature-retry", &[]).is_err());
-    txn.rollback().unwrap();
+    drop(txn);
     assert_eq!(read_state(), before);
 
     let txn = db
@@ -424,7 +425,7 @@ fn release_credential_guards_persisted_state_and_reclaim() {
     let reopened = noko_store_sqlite::schema::open(&root).unwrap();
     let state: (String, String) = reopened.connection().query_row(
         "SELECT a.state,l.state FROM work_attempts a JOIN work_leases l ON l.session_id=a.session_id WHERE a.session_id=?1",
-        [&retry.attempt.session_id], |r| Ok((r.get(0)?, r.get(1)?)),
+        params![&retry.attempt.session_id], |r| Ok((r.get(0)?, r.get(1)?)),
     ).unwrap();
     assert_eq!(state.1, "active");
     assert_eq!(read_state().3, "released");

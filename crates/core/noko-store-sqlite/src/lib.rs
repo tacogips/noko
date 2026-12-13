@@ -33,7 +33,7 @@ pub mod workflow_context_history;
 pub mod workflows;
 
 pub use local_fanout_cancel::end_descendants_after_owner_loss;
-pub use rusqlite::Connection;
+pub use noko_sqlitex::turso::Connection;
 pub use session::admission::is_work_owned;
 pub use session::{OwnedSnapshotWithAdmission, SqliteStore};
 pub use tx::Tx;
@@ -42,6 +42,8 @@ pub use tx::Tx;
 mod session_diff_tests;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+pub(crate) mod test_db;
 
 pub mod git_lineage;
 

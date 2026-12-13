@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use noko_sqlitex::turso::{Connection, OptionalExtension, params};
 
 use crate::SqliteStore;
 
@@ -60,12 +60,12 @@ pub fn cleanup_single_orphaned_claim(
         let removed_claims = conn
             .execute(
                 "DELETE FROM workflow_id_claims WHERE claim_tx_id = ?1",
-                [claim_tx_id],
+                params![claim_tx_id],
             )
             .map_err(db_err)?;
         conn.execute(
             "DELETE FROM staged_sync_batches WHERE sync_tx_id = ?1",
-            [claim_tx_id],
+            params![claim_tx_id],
         )
         .map_err(db_err)?;
         Ok(removed_claims)
@@ -86,11 +86,7 @@ pub fn read_package_sync_state_in_conn(
         |row| {
             let scope_raw: String = row.get(0)?;
             let parsed_scope = PackageScope::parse(&scope_raw).ok_or_else(|| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    format!("invalid store_scope '{scope_raw}'").into(),
-                )
+                noko_sqlitex::turso::SqlitexError::FromSqlConversionFailure(format!("invalid store_scope '{scope_raw}'"))
             })?;
             Ok(PackageSyncState {
                 store_scope: parsed_scope,

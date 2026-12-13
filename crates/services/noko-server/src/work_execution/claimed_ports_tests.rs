@@ -1,6 +1,7 @@
 use super::*;
 use noko_clock::InstantUtc;
 use noko_session::{SessionId, SessionSnapshot, SessionStatus};
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::schema;
 use noko_work::{
     enums::TaskState,
@@ -95,10 +96,10 @@ impl Fixture {
                 tx.connection()
                     .execute(
                         "INSERT INTO work_tasks VALUES('task','intent',1,0,?1,?2)",
-                        (
+                        params![
                             if ready { "ready" } else { "draft" },
                             serde_json::to_string(&task).unwrap(),
-                        ),
+                        ],
                     )
                     .unwrap();
                 Ok(())
@@ -365,7 +366,7 @@ mod takeover_fixtures {
                     .unwrap();
                 conn.execute(
                     "INSERT INTO work_tasks VALUES('task','intent',1,0,'ready',?1)",
-                    [serde_json::to_string(&task).unwrap()],
+                    params![serde_json::to_string(&task).unwrap()],
                 )
                 .unwrap();
                 Ok(())
@@ -631,7 +632,7 @@ mod takeover_fixtures {
                     tx.connection()
                         .execute(
                             "UPDATE work_tasks SET payload_json=?1 WHERE id='task'",
-                            [&saved_task],
+                            params![&saved_task],
                         )
                         .unwrap();
                     Ok(())
@@ -817,7 +818,7 @@ mod takeover_fixtures {
                     .connection()
                     .query_row(
                         "SELECT generation, phase FROM workflow_session_claims WHERE session_id=?1",
-                        [resumed.session_id.as_str()],
+                        params![resumed.session_id.as_str()],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .unwrap())

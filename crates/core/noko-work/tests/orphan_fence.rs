@@ -1,6 +1,8 @@
 #![cfg(unix)]
 use chrono::{TimeZone, Utc};
 use noko_session::model::{FailureKind, SessionId, SessionSnapshot, SessionStatus};
+use noko_sqlitex::turso::TransactionBehavior;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{Tx, session};
 use noko_work::{
     attempt::{Attempt, AttemptEntry, AttemptLaunchMetadata},
@@ -10,7 +12,6 @@ use noko_work::{
     workstore::{cancel, lease, orphan, schema},
 };
 use noko_workflow::model::WorkflowId;
-use rusqlite::TransactionBehavior;
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 
@@ -83,9 +84,9 @@ fn expired_orphan_fences_prior_owner_and_settles_snapshot_atomically() {
             [],
         )
         .unwrap();
-    transaction.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,3,'running',?1)", [serde_json::to_string(&task).unwrap()]).unwrap();
-    transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase,payload_json) VALUES ('session','attempt','task','running','nodeStarted',?1)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
-    transaction.execute("INSERT INTO work_leases(session_id,fence,state,expires_at) VALUES ('session',4,'active',?1)", [expires.to_rfc3339()]).unwrap();
+    transaction.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,3,'running',?1)", params![serde_json::to_string(&task).unwrap()]).unwrap();
+    transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase,payload_json) VALUES ('session','attempt','task','running','nodeStarted',?1)", params![serde_json::to_string(&attempt).unwrap()]).unwrap();
+    transaction.execute("INSERT INTO work_leases(session_id,fence,state,expires_at) VALUES ('session',4,'active',?1)", params![expires.to_rfc3339()]).unwrap();
     assert!(orphan::fence_orphan(&tx, "session", expires).is_err());
     cancel::request(&tx, "session", cancel::CancellationKind::Cancel).unwrap();
     assert!(orphan::fence_orphan(&tx, "session", now).is_err());
@@ -114,7 +115,7 @@ fn expired_orphan_fences_prior_owner_and_settles_snapshot_atomically() {
     );
     assert_eq!(
         transaction
-            .query_row::<i64, _, _>(
+            .query_row::<_, i64, _>(
                 "SELECT count(*) FROM work_evidence WHERE id='evidence-attempt-owner-loss'",
                 [],
                 |row| row.get(0)
@@ -195,10 +196,10 @@ fn exact_handover_reconciliation_is_atomic_and_durable() {
             [],
         )
         .unwrap();
-    transaction.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,3,'running',?1)", [serde_json::to_string(&task).unwrap()]).unwrap();
-    transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase,payload_json) VALUES ('session','attempt','task','running','nodeStarted',?1)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
-    transaction.execute("INSERT INTO work_leases(session_id,fence,state,expires_at) VALUES ('session',3,'active',?1)", [expires.to_rfc3339()]).unwrap();
-    transaction.execute("INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES ('evidence-placement-attempt','task','session',?1)", [json!({"kind":"placement","hostId":"host"}).to_string()]).unwrap();
+    transaction.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,3,'running',?1)", params![serde_json::to_string(&task).unwrap()]).unwrap();
+    transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase,payload_json) VALUES ('session','attempt','task','running','nodeStarted',?1)", params![serde_json::to_string(&attempt).unwrap()]).unwrap();
+    transaction.execute("INSERT INTO work_leases(session_id,fence,state,expires_at) VALUES ('session',3,'active',?1)", params![expires.to_rfc3339()]).unwrap();
+    transaction.execute("INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES ('evidence-placement-attempt','task','session',?1)", params![json!({"kind":"placement","hostId":"host"}).to_string()]).unwrap();
     let record = noko_work::workstore::request::request(
         &tx,
         noko_work::workstore::request::RequestInput {
@@ -239,7 +240,7 @@ fn exact_handover_reconciliation_is_atomic_and_durable() {
         transaction
             .execute(
                 "UPDATE work_cancellations SET cancellation_kind=?1 WHERE session_id='session'",
-                [kind],
+                params![kind],
             )
             .unwrap();
         assert!(
@@ -293,7 +294,7 @@ fn exact_handover_reconciliation_is_atomic_and_durable() {
     );
     assert_eq!(
         transaction
-            .query_row::<i64, _, _>(
+            .query_row::<_, i64, _>(
                 "SELECT count(*) FROM work_evidence WHERE id='evidence-attempt-owner-loss'",
                 [],
                 |r| r.get(0)
@@ -338,7 +339,7 @@ fn exact_handover_reconciliation_is_atomic_and_durable() {
     assert_eq!(evidence["requestId"], "request");
     assert_eq!(evidence["handoverDisposition"], "ownerLoss");
     assert_eq!(
-        conn.query_row::<i64, _, _>("SELECT count(*) FROM work_handovers", [], |r| r.get(0))
+        conn.query_row::<_, i64, _>("SELECT count(*) FROM work_handovers", [], |r| r.get(0))
             .unwrap(),
         0
     );

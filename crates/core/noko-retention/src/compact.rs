@@ -102,14 +102,30 @@ pub fn apply(stores: &[StorePlan], allow_live_vacuum: bool) -> Result<Vec<StoreR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::Connection;
+    use noko_store_sqlite::schema::open_live_writable;
 
     #[test]
     fn plans_without_writing_and_vacuums_deleted_pages() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.sqlite");
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch("CREATE TABLE data (value BLOB); INSERT INTO data VALUES (zeroblob(524288)); DELETE FROM data;").unwrap();
+        let db = open_live_writable(&path).unwrap();
+        db.connection()
+            .execute_batch(
+                "CREATE TABLE data (value BLOB); INSERT INTO data VALUES (zeroblob(524288));",
+            )
+            .unwrap();
+        // Move the payload pages into the main file before freeing them.
+        db.connection()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        db.connection().execute_batch("DELETE FROM data;").unwrap();
+        db.connection()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
         drop(db);
         let before = std::fs::metadata(&path).unwrap();
         let stores = plan(&[dir.path().to_path_buf()]).unwrap();
@@ -126,8 +142,9 @@ mod tests {
     fn refuses_active_writer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.sqlite");
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch("CREATE TABLE data (value INTEGER); BEGIN IMMEDIATE;")
+        let db = open_live_writable(&path).unwrap();
+        db.connection()
+            .execute_batch("CREATE TABLE data (value INTEGER); BEGIN IMMEDIATE;")
             .unwrap();
         let stores = plan(&[path]).unwrap();
         assert!(

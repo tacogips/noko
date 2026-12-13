@@ -5,6 +5,7 @@ use noko_runner::dispatch::{
 };
 use noko_runner::runner::dispatch::{MonitoredDriver, MonitoredKind};
 use noko_session::{AdapterFuture, NestedInvocationStore, NodeOutcome, NodePayload};
+use noko_sqlitex::turso::params;
 use std::time::Duration;
 
 #[derive(Clone, Copy)]
@@ -226,8 +227,8 @@ async fn lifecycle(mode: Mode) {
         assert!(invocation.is_fenced());
         assert!(!snapshot.status.is_terminal());
         let (phase, unsettled): (String, i64) = store.immediate_transaction(|tx| {
-            let phase = tx.connection().query_row("SELECT phase FROM workflow_session_claims WHERE session_id=?1", [child.as_str()], |row| row.get(0)).unwrap();
-            let unsettled = tx.connection().query_row("SELECT count(*) FROM workflow_attempt_proofs WHERE session_id=?1 AND settled=0", [child.as_str()], |row| row.get(0)).unwrap();
+            let phase = tx.connection().query_row("SELECT phase FROM workflow_session_claims WHERE session_id=?1", params![child.as_str()], |row| row.get(0)).unwrap();
+            let unsettled = tx.connection().query_row("SELECT count(*) FROM workflow_attempt_proofs WHERE session_id=?1 AND settled=0", params![child.as_str()], |row| row.get(0)).unwrap();
             Ok((phase, unsettled))
         }).unwrap();
         assert_eq!(phase, "active");

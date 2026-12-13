@@ -1,11 +1,12 @@
+mod test_db;
 use chrono::{Duration, TimeZone, Utc};
 use noko_specialist::{delivery, lease};
 use noko_store_sqlite::Tx;
-use rusqlite::Connection;
+use test_db::TestDb;
 
 #[test]
 fn outbox_head_is_fenced_until_uncertainty_reconciled() {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn = TestDb::open_in_memory().unwrap();
     let transaction = conn.transaction().unwrap();
     let mut tx = Tx::new(&transaction);
     delivery::init_outbox_schema_tx(&mut tx).unwrap();
@@ -58,7 +59,7 @@ fn outbox_head_is_fenced_until_uncertainty_reconciled() {
 
 #[test]
 fn lease_takeover_and_stale_operations_are_fenced() {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn = TestDb::open_in_memory().unwrap();
     let transaction = conn.transaction().unwrap();
     let mut tx = Tx::new(&transaction);
     lease::init_lease_schema_tx(&mut tx).unwrap();
@@ -89,7 +90,7 @@ fn lease_takeover_and_stale_operations_are_fenced() {
 
 #[test]
 fn retry_bounds_and_completion_fence() {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn = TestDb::open_in_memory().unwrap();
     let transaction = conn.transaction().unwrap();
     let mut tx = Tx::new(&transaction);
     delivery::init_outbox_schema_tx(&mut tx).unwrap();

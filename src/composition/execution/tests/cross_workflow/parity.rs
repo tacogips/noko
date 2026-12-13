@@ -3,6 +3,7 @@ use super::*;
 use noko_graphql::execution::{
     RerunSessionInput, RerunSessionOptionsInput, SessionMutationPayload,
 };
+use noko_sqlitex::turso::params;
 
 async fn rerun(
     execution: &LocalExecution,
@@ -37,7 +38,7 @@ fn other_root(execution: &LocalExecution, source: &SessionId) -> SessionId {
                 .query_row(
                     "SELECT session_id FROM workflow_runtime_snapshots \
                      WHERE session_id NOT LIKE 'fanout-%' AND session_id<>?1",
-                    [source.as_str()],
+                    params![source.as_str()],
                     |row| row.get(0),
                 )
                 .map_err(|error| StoreError::Backend(error.to_string()))

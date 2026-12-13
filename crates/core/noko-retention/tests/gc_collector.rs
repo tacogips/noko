@@ -1,8 +1,10 @@
+mod test_db;
 use noko_clock::FakeClock;
 use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult};
 use noko_retention::gc_collector::{Collector, GCScope};
-use rusqlite::Connection;
+use noko_sqlitex::turso::params;
 use std::{future::Future, pin::Pin, sync::Arc};
+use test_db::TestDb;
 use tokio_util::sync::CancellationToken;
 
 struct NoGit;
@@ -52,10 +54,10 @@ async fn user_scope_protects_live_task_and_ignores_legacy_store() {
         std::fs::create_dir_all(root.join("sessions/handovers/live")).unwrap();
         std::fs::create_dir_all(root.join("sessions/handovers/orphan")).unwrap();
         std::fs::create_dir_all(root.join("sessions/payloads")).unwrap();
-        let db = Connection::open(root.join("runtime-message-log.sqlite")).unwrap();
+        let db = TestDb::open(root.join("runtime-message-log.sqlite")).unwrap();
         db.execute_batch("CREATE TABLE work_tasks(id TEXT PRIMARY KEY,state TEXT NOT NULL)")
             .unwrap();
-        db.execute("INSERT INTO work_tasks VALUES ('live',?1)", [state])
+        db.execute("INSERT INTO work_tasks VALUES ('live',?1)", params![state])
             .unwrap();
     }
     let collector = Collector {
@@ -148,7 +150,7 @@ async fn project_scope_handles_real_git_refs_and_corrupt_task_database() {
         .is_empty()
     );
     std::fs::remove_file(&db).unwrap();
-    let conn = Connection::open(&db).unwrap();
+    let conn = TestDb::open(&db).unwrap();
     conn.execute_batch("CREATE TABLE work_tasks(id TEXT PRIMARY KEY,state TEXT NOT NULL); INSERT INTO work_tasks VALUES('live','running');").unwrap();
     drop(conn);
     let report = collector.collect(CancellationToken::new()).await;

@@ -1,4 +1,5 @@
 #![cfg(unix)]
+mod test_db;
 use chrono::{TimeZone, Utc};
 use noko_session::{RuntimeTx, SessionId, SessionSnapshot, SessionStatus, StoreError};
 use noko_specialist::{
@@ -9,6 +10,7 @@ use noko_store_sqlite::{SqliteStore, schema};
 use noko_workflow::model::WorkflowId;
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
+use test_db::TestDb;
 
 fn snapshot(id: &str) -> SessionSnapshot {
     let id = SessionId::new(id).unwrap();
@@ -80,7 +82,7 @@ fn shared_transaction_commits_and_rolls_back_dispatch_and_snapshot() {
 
 #[test]
 fn task_capacity_versions_and_principal_visibility() {
-    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = TestDb::open_in_memory().unwrap();
     let transaction = conn.transaction().unwrap();
     let mut tx = noko_store_sqlite::Tx::new(&transaction);
     store::init_schema_tx(&mut tx).unwrap();
@@ -125,7 +127,7 @@ fn task_capacity_versions_and_principal_visibility() {
 
 #[test]
 fn outbox_tracks_versions_and_capacity_reopen_is_optimistic() {
-    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = TestDb::open_in_memory().unwrap();
     let transaction = conn.transaction().unwrap();
     let mut tx = noko_store_sqlite::Tx::new(&transaction);
     store::init_schema_tx(&mut tx).unwrap();
@@ -151,7 +153,7 @@ fn outbox_tracks_versions_and_capacity_reopen_is_optimistic() {
         .query_row(
             "SELECT capacity_wait FROM specialist_tasks WHERE task_id='wait'",
             [],
-            |r| r.get(0),
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
         )
         .unwrap();
     assert!(!wait);
@@ -160,7 +162,7 @@ fn outbox_tracks_versions_and_capacity_reopen_is_optimistic() {
 #[test]
 fn status_limits_and_continuations_are_stable() {
     use noko_specialist::status_reply;
-    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = TestDb::open_in_memory().unwrap();
     let transaction = conn.transaction().unwrap();
     let mut tx = noko_store_sqlite::Tx::new(&transaction);
     store::init_schema_tx(&mut tx).unwrap();
@@ -272,7 +274,7 @@ fn reopen_restarts_launch_gates_and_started_dispatch_stays_fenced() {
 
 #[test]
 fn task_mutation_does_not_precede_earlier_enqueued_event() {
-    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = TestDb::open_in_memory().unwrap();
     let transaction = conn.transaction().unwrap();
     let mut tx = noko_store_sqlite::Tx::new(&transaction);
     store::init_schema_tx(&mut tx).unwrap();

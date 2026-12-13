@@ -13,6 +13,7 @@ use noko_sandbox::{
     DefaultContainerOverrides, HostPaths, NetworkPolicy, SandboxBackend, SandboxIpcProfile,
     SandboxPolicy,
 };
+use noko_sqlitex::turso::params;
 use std::{path::PathBuf, sync::atomic::Ordering};
 
 #[derive(Default)]
@@ -516,9 +517,9 @@ async fn cancellation_fixture(unverified: bool) {
         let (_, conflict) = post(address, "Authorization: Bearer operate\r\n", "mutation { executeWorkflow(input: {workflowName: \"default\", maxSteps: 1}) { sessionId status } }").await;
         assert!(conflict.get("errors").is_some(), "{conflict}");
         assert_eq!(native.processes.load(Ordering::SeqCst), 1);
-        let owner_count: i64 = store.transaction(|tx| Ok(tx.connection().query_row("SELECT COUNT(*) FROM workflow_execution_owners WHERE session_id = ?1 AND owner = 'fixture'", [&session], |row| row.get(0)).unwrap())).unwrap();
+        let owner_count: i64 = store.transaction(|tx| Ok(tx.connection().query_row("SELECT COUNT(*) FROM workflow_execution_owners WHERE session_id = ?1 AND owner = 'fixture'", params![&session], |row| row.get(0)).unwrap())).unwrap();
         assert_eq!(owner_count, 1);
-        let unsettled: i64 = store.transaction(|tx| Ok(tx.connection().query_row("SELECT COUNT(*) FROM workflow_attempt_proofs WHERE session_id = ?1 AND owner = 'fixture' AND settled = 0", [&session], |row| row.get(0)).unwrap())).unwrap();
+        let unsettled: i64 = store.transaction(|tx| Ok(tx.connection().query_row("SELECT COUNT(*) FROM workflow_attempt_proofs WHERE session_id = ?1 AND owner = 'fixture' AND settled = 0", params![&session], |row| row.get(0)).unwrap())).unwrap();
         assert_eq!(unsettled, 1);
     } else {
         let result = result.unwrap();

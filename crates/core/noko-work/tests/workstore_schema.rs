@@ -1,11 +1,13 @@
 #![cfg(unix)]
 
+mod test_db;
+use noko_sqlitex::turso::TransactionBehavior;
 use noko_store_sqlite::Tx;
 use noko_store_sqlite::policy::CURRENT_GENERATION;
 use noko_work::error::WorkStoreError;
 use noko_work::workstore::schema::initialize;
-use rusqlite::{Connection, TransactionBehavior};
 use std::os::unix::fs::PermissionsExt;
+use test_db::TestDb;
 
 #[test]
 fn initializes_current_runtime_generation_and_preserves_stub_rows() {
@@ -66,11 +68,11 @@ fn initializes_current_runtime_generation_and_preserves_stub_rows() {
 fn incompatible_generation_is_rejected_without_mutating_database_bytes() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("runtime-message-log.sqlite");
-    let mut connection = Connection::open(&path).unwrap();
+    let mut connection = TestDb::open(&path).unwrap();
     connection.execute_batch("PRAGMA user_version = 99; CREATE TABLE marker (value TEXT); INSERT INTO marker VALUES ('untouched');").unwrap();
     drop(connection);
     let before = std::fs::read(&path).unwrap();
-    connection = Connection::open(&path).unwrap();
+    connection = TestDb::open(&path).unwrap();
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
@@ -82,7 +84,7 @@ fn incompatible_generation_is_rejected_without_mutating_database_bytes() {
             ..
         }) if expected == i64::from(CURRENT_GENERATION)
     ));
-    transaction.rollback().unwrap();
+    drop(transaction);
     drop(connection);
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }

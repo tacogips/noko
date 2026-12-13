@@ -3,6 +3,7 @@
 mod common;
 
 use common::config_db::IsolatedNokoEnv;
+use noko_sqlitex::turso::params;
 
 use std::{
     path::Path,
@@ -41,7 +42,7 @@ fn authority(store: &noko_store_sqlite::SqliteStore, id: &SessionId) -> Option<(
                 .connection()
                 .query_row(
                     "SELECT epoch, active FROM workflow_monitor_authority WHERE session_id = ?1",
-                    [id.as_str()],
+                    params![id.as_str()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .ok())
@@ -88,11 +89,11 @@ fn serve_attaches_cleans_up_and_reattaches_resumed_session() {
     store.transaction(|tx| {
         tx.connection().execute(
             "INSERT INTO workflow_execution_owners(session_id,owner,workflow_name) VALUES(?1,'test','fixture')",
-            [id.as_str()],
+            params![id.as_str()],
         ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
         tx.connection().execute(
             "INSERT INTO workflow_execution_admissions(session_id,version,admission_json) VALUES(?1,1,?2)",
-            (id.as_str(), br#"{"monitorPolicy":{"enabled":true,"intervalSeconds":10}}"#.as_slice()),
+            params![id.as_str(), br#"{"monitorPolicy":{"enabled":true,"intervalSeconds":10}}"#.as_slice()],
         ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
         Ok(())
     }).unwrap();
@@ -272,7 +273,7 @@ fn real_serve_launch_attaches_but_concurrent_direct_run_is_ignored() {
     let sessions = || {
         store.transaction(|tx| {
         let mut statement = tx.connection().prepare("SELECT s.session_id, a.session_id IS NOT NULL FROM workflow_runtime_snapshots s LEFT JOIN workflow_serve_admissions a ON a.session_id=s.session_id").map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
-        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1).map(|v| v != 0)?))).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| noko_session::StoreError::Backend(e.to_string()))
     }).unwrap()
     };

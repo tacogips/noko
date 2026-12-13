@@ -4,6 +4,7 @@
 mod config_db;
 
 use config_db::IsolatedNokoEnv;
+use noko_sqlitex::turso::params;
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -575,7 +576,7 @@ fn specialist_execute_rejects_running_and_recovery_dispatches() {
                 )?;
                 tx.connection().execute(
                     "UPDATE specialist_dispatches SET state=?1 WHERE dispatch_id='synthetic-task'",
-                    [state],
+                    params![state],
                 )?;
                 Ok(())
             })

@@ -2,6 +2,7 @@ use super::*;
 use noko_clock::SystemClock;
 use noko_registry::mutable::{PinOperation, PinReceipt};
 use noko_session::{ExecutionId, ExecutionStatus, StepExecution};
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{
     definition_apply::{DefinitionApplyIntent, DefinitionApplySettlement},
     schema,
@@ -242,7 +243,7 @@ fn recovery_settles_only_an_exact_owned_receipt() {
                     tx.connection()
                         .execute(
                             "INSERT INTO work_cancellations VALUES(?1,1,0)",
-                            [snapshot.session_id.as_str()],
+                            params![snapshot.session_id.as_str()],
                         )
                         .unwrap();
                     Ok(())

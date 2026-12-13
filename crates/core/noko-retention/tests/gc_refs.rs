@@ -1,8 +1,9 @@
+mod test_db;
 use noko_clock::FakeClock;
 use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult};
 use noko_retention::gc_refs::collect_refs;
-use rusqlite::Connection;
 use std::{future::Future, pin::Pin, sync::Mutex};
+use test_db::TestDb;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
@@ -40,7 +41,7 @@ async fn refs_use_all_task_databases_and_expected_object_ids() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let db = root.join("tasks.sqlite");
-    let conn = Connection::open(&db).unwrap();
+    let conn = TestDb::open(&db).unwrap();
     conn.execute_batch("CREATE TABLE work_tasks(id TEXT PRIMARY KEY,state TEXT NOT NULL); INSERT INTO work_tasks VALUES('live','running');").unwrap();
     drop(conn);
     let runner = FakeRunner::default();

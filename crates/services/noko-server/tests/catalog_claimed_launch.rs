@@ -24,6 +24,7 @@ use noko_server::builtin_execution::{
     default_builtin_ports, monitored_routes,
 };
 use noko_session::{AdapterFuture, NodeOutcome, NodePayload, SessionId, SessionStore, StoreError};
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{SqliteStore, schema};
 use noko_workflow::{
     model::{AuthoredWorkflow, NodeId, WorkflowId},
@@ -114,7 +115,7 @@ impl Fixture {
                     .prepare(&sql)
                     .map_err(|e| StoreError::Backend(e.to_string()))?;
                 match session {
-                    Some(id) => stmt.query_row([id], |r| r.get(0)),
+                    Some(id) => stmt.query_row(params![id], |r| r.get(0)),
                     None => stmt.query_row([], |r| r.get(0)),
                 }
                 .map_err(|e| StoreError::Backend(e.to_string()))

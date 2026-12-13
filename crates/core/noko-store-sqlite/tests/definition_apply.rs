@@ -2,6 +2,7 @@ use chrono::Utc;
 use noko_session::{
     ExecutionId, ExecutionStatus, SessionId, SessionSnapshot, SessionStatus, StepExecution,
 };
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{
     SqliteStore,
     definition_apply::{DefinitionApplyIntent, DefinitionApplySettlement},
@@ -276,7 +277,7 @@ fn cancellation_blocks_begin() {
             tx.connection()
                 .execute(
                     "INSERT INTO work_cancellations(session_id,pending) VALUES (?1,1)",
-                    [snap.session_id.as_str()],
+                    params![snap.session_id.as_str()],
                 )
                 .unwrap();
             Ok(())
@@ -313,7 +314,7 @@ fn recovery_settlement_rechecks_after_receipt_read() {
                     tx.connection()
                         .execute(
                             "INSERT INTO work_cancellations(session_id,pending) VALUES (?1,1)",
-                            [snap.session_id.as_str()],
+                            params![snap.session_id.as_str()],
                         )
                         .unwrap();
                     Ok(())
@@ -398,7 +399,7 @@ fn fence_orders_cancellation_and_preserves_settlement() {
                 tx.connection()
                     .execute(
                         "INSERT INTO work_cancellations(session_id,pending) VALUES (?1,1)",
-                        [snap.session_id.as_str()],
+                        params![snap.session_id.as_str()],
                     )
                     .unwrap();
                 Ok(())

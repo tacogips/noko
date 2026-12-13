@@ -5,10 +5,8 @@ use crate::{
     family::{ByteKind, Family, FamilyPolicy, SessionMetadata, plan_families},
     triggers::ensure_session_retention_triggers,
 };
-use noko_sqlitex::{Database, OpenMode, SqliteOptions};
-use rusqlite::{Connection, TransactionBehavior};
+use noko_sqlitex::turso::{Connection, TransactionBehavior};
 use std::collections::BTreeSet;
-use tokio_util::sync::CancellationToken;
 
 /// Reads all metadata and protection state using the admission transaction.
 pub trait TaskStateReader {
@@ -55,9 +53,7 @@ pub enum FamilyExecutionError {
     #[error(transparent)]
     Lock(#[from] ExecutionLockError),
     #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
-    #[error(transparent)]
-    Sqlitex(#[from] noko_sqlitex::SqlitexError),
+    Sqlite(#[from] noko_sqlitex::turso::SqlitexError),
     #[error(transparent)]
     Recovery(#[from] RecoveryError),
     #[error("foreign database")]
@@ -133,22 +129,16 @@ pub(crate) fn execute_family_mode(
     adapters
         .fault
         .check(RetentionFaultPoint::BeforeTransaction)?;
-    let mut db = Database::open(
-        registry.database(),
-        OpenMode::ReadWriteCreate,
-        &SqliteOptions::writable_default(),
-        CancellationToken::new(),
-    )?;
-    db.connection().execute_batch("PRAGMA secure_delete=ON")?;
+    let mut db = noko_store_sqlite::schema::open_live_writable(registry.database())?;
     let tx = db
         .connection_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let recognized: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('workflow_runtime_snapshots','cli_workflow_sessions'))", [], |r| r.get(0))?;
+    let recognized: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('workflow_runtime_snapshots','cli_workflow_sessions'))", [], |r| r.get::<_, i64>(0).map(|v| v != 0))?;
     if !recognized {
         return Err(FamilyExecutionError::ForeignDatabase);
     }
-    ensure_session_retention_triggers(&tx)?;
-    let fresh = plan_families(adapters.reader.sessions(&tx)?, policy, now)
+    ensure_session_retention_triggers(tx.connection())?;
+    let fresh = plan_families(adapters.reader.sessions(tx.connection())?, policy, now)
         .map_err(|_| FamilyExecutionError::ChangedDuringAdmission)?;
     let selected = fresh
         .selected
@@ -166,23 +156,28 @@ pub(crate) fn execute_family_mode(
     for member in &selected.members {
         let bytes =
             i64::try_from(member.result_bytes).map_err(|_| FamilyExecutionError::InvalidBytes)?;
-        tx.execute("INSERT INTO session_retention_tombstones(session_id,workflow_id,root_id,pruned_at,artifact_root,memory_root,payload_bytes,cleanup_pending) VALUES (?1,?2,?3,?4,?5,?6,?7,1)", (&member.session_id, &member.workflow_id, &selected.root_id, context.pruned_at, context.artifact_root, context.memory_root, bytes))?;
+        tx.execute("INSERT INTO session_retention_tombstones(session_id,workflow_id,root_id,pruned_at,artifact_root,memory_root,payload_bytes,cleanup_pending) VALUES (?1,?2,?3,?4,?5,?6,?7,1)", noko_sqlitex::turso::params![member.session_id, member.workflow_id, selected.root_id, context.pruned_at, context.artifact_root, context.memory_root, bytes])?;
     }
-    adapters.bot_deleter.delete_runtime_rows(&tx, selected)?;
+    adapters
+        .bot_deleter
+        .delete_runtime_rows(tx.connection(), selected)?;
     if preserve_messages {
         adapters
             .family_deleter
-            .delete_family_preserving_messages_tx(&tx, selected)?;
+            .delete_family_preserving_messages_tx(tx.connection(), selected)?;
     } else {
-        adapters.family_deleter.delete_family_tx(&tx, selected)?;
+        adapters
+            .family_deleter
+            .delete_family_tx(tx.connection(), selected)?;
     }
+    crate::scrub::mark_pending(tx.connection())?;
     tx.commit()?;
     adapters
         .fault
         .check(RetentionFaultPoint::BeforeSecondaryCleanup)?;
     for id in &ids {
         if cleanup.cleanup(id)? {
-            let changed = db.connection().execute("UPDATE session_retention_tombstones SET cleanup_pending=0,payload_bytes=0 WHERE session_id=?1 AND cleanup_pending=1 AND artifact_root=?2 AND memory_root=?3", (id, context.artifact_root, context.memory_root))?;
+            let changed = db.connection().execute("UPDATE session_retention_tombstones SET cleanup_pending=0,payload_bytes=0 WHERE session_id=?1 AND cleanup_pending=1 AND artifact_root=?2 AND memory_root=?3", noko_sqlitex::turso::params![id, context.artifact_root, context.memory_root])?;
             if changed != 1 {
                 return Err(FamilyExecutionError::ChangedDuringAdmission);
             }

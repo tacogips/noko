@@ -3,6 +3,7 @@ use super::{ClaimedWorkAttempt, WorkAdmissionError, takeover};
 use noko_clock::InstantUtc;
 use noko_graphql::handover::HandoverRuntimeBinding;
 use noko_session::StoreError;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{SqliteStore, Tx};
 use noko_work::workstore::start::{StartInput, reserve_and_admit};
 use zeroize::Zeroizing;
@@ -53,7 +54,7 @@ pub(super) fn admit_in(
     }
     let (fence, host_id): (i64, String) = tx.connection().query_row(
         "SELECT json_extract(admission_json, '$.fence'), json_extract(admission_json, '$.hostId') FROM workflow_execution_admissions WHERE session_id=?1",
-        [input.snapshot.session_id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
+        params![input.snapshot.session_id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
     ).map_err(|error| StoreError::Backend(format!("work admission evidence: {error}")))?;
     Ok(ClaimedWorkAttempt {
         workflow_name: input.snapshot.workflow_id.as_str().to_owned(),

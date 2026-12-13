@@ -1,4 +1,5 @@
 #![cfg(unix)]
+mod test_db;
 use noko_fsafe::Root;
 use noko_retention::{
     artifacts::{
@@ -9,8 +10,9 @@ use noko_retention::{
     executor::{RecoveryError, SecondaryCleanup, resume_pending},
     triggers::ensure_session_retention_tables,
 };
-use rusqlite::Connection;
+use noko_sqlitex::turso::params;
 use std::path::{Path, PathBuf};
+use test_db::TestDb;
 
 fn temp() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
@@ -124,12 +126,12 @@ impl SecondaryCleanup for Keep {
 fn kept_and_other_root_tombstones_do_not_use_the_work_limit() {
     let (_temp, root) = temp();
     let database = root.join("runtime.db");
-    let conn = Connection::open(&database).unwrap();
+    let conn = TestDb::open(&database).unwrap();
     ensure_session_retention_tables(&conn).unwrap();
     for (id, artifacts) in [("a-other", "x"), ("b-kept", "a"), ("c-done", "a")] {
         conn.execute(
             "INSERT INTO session_retention_tombstones VALUES (?1,'w',?1,'t',?2,'m',10,1)",
-            (id, artifacts),
+            params![id, artifacts],
         )
         .unwrap();
     }

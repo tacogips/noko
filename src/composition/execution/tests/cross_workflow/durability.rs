@@ -3,6 +3,7 @@ use super::*;
 use noko_graphql::execution::{
     RerunSessionInput, RerunSessionOptionsInput, SessionMutationPayload,
 };
+use noko_sqlitex::turso::params;
 
 /// The caller output is staged, but the journal refuses to pin the call.
 const BEFORE_PIN: &str = "BEFORE INSERT ON workflow_local_fanout_waves";
@@ -247,7 +248,7 @@ async fn an_interrupted_rerun_refuses_its_running_callee() {
                 .query_row(
                     "SELECT session_id FROM workflow_runtime_snapshots \
                      WHERE session_id NOT LIKE 'fanout-%' AND session_id<>?1",
-                    [source.as_str()],
+                    params![source.as_str()],
                     |row| row.get(0),
                 )
                 .map_err(|error| StoreError::Backend(error.to_string()))

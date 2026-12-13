@@ -1,5 +1,6 @@
 use super::*;
 use noko_session::StoreError;
+use noko_sqlitex::turso::params;
 use std::{sync::mpsc, time::Duration};
 
 #[test]
@@ -317,18 +318,18 @@ async fn real_report_scenario() {
         let report_snapshot = store.immediate_transaction(|tx| {
             launch::mark_node_started(tx, &binding.session_id, fixture::now()).unwrap();
             request::request(tx, request::RequestInput { request_id: "request", task_id: "task", reason: "handover", immediate: true, target: None, sinks: &[], requested_at: fixture::now() }).unwrap();
-            tx.connection().execute("UPDATE work_leases SET expires_at=?1 WHERE session_id=?2", ["2026-12-01T04:00:01+00:00", &binding.session_id]).unwrap();
+            tx.connection().execute("UPDATE work_leases SET expires_at=?1 WHERE session_id=?2", params!["2026-12-01T04:00:01+00:00", &binding.session_id]).unwrap();
             let task_json: String = tx.connection().query_row("SELECT payload_json FROM work_tasks WHERE id='task'", [], |r| r.get(0)).unwrap();
             let mut task: Task = serde_json::from_str(&task_json).unwrap();
             task.id = TaskId::new("report-task").unwrap();
-            let attempt_json: String = tx.connection().query_row("SELECT payload_json FROM work_attempts WHERE attempt_id=?1", [&binding.attempt_id], |r| r.get(0)).unwrap();
+            let attempt_json: String = tx.connection().query_row("SELECT payload_json FROM work_attempts WHERE attempt_id=?1", params![&binding.attempt_id], |r| r.get(0)).unwrap();
             let mut attempt: Attempt = serde_json::from_str(&attempt_json).unwrap();
             attempt.id = AttemptId::new("report-attempt").unwrap();
             attempt.task_id = task.id.clone();
             attempt.session_id = "report-session".into();
-            tx.connection().execute("INSERT INTO work_tasks SELECT 'report-task',intent_id,version,fence,state,?1 FROM work_tasks WHERE id='task'", [serde_json::to_string(&task).unwrap()]).unwrap();
-            tx.connection().execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) SELECT 'report-session','report-attempt','report-task',state,generation,launch_phase,?1 FROM work_attempts WHERE attempt_id=?2", [serde_json::to_string(&attempt).unwrap(), binding.attempt_id.clone()]).unwrap();
-            tx.connection().execute("INSERT INTO work_leases VALUES('report-session',?1,'active',?2,'2026-12-01T04:10:00Z')", (i64::try_from(binding.fence).unwrap(), lease::credential_digest(&credential))).unwrap();
+            tx.connection().execute("INSERT INTO work_tasks SELECT 'report-task',intent_id,version,fence,state,?1 FROM work_tasks WHERE id='task'", params![serde_json::to_string(&task).unwrap()]).unwrap();
+            tx.connection().execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) SELECT 'report-session','report-attempt','report-task',state,generation,launch_phase,?1 FROM work_attempts WHERE attempt_id=?2", params![serde_json::to_string(&attempt).unwrap(), binding.attempt_id.clone()]).unwrap();
+            tx.connection().execute("INSERT INTO work_leases VALUES('report-session',?1,'active',?2,'2026-12-01T04:10:00Z')", params![i64::try_from(binding.fence).unwrap(), lease::credential_digest(&credential)]).unwrap();
             tx.connection().execute("INSERT INTO work_evidence VALUES('evidence-placement-report-attempt','report-task','report-session','{\"hostId\":\"host\"}')", []).unwrap();
             let source = SessionId::new("source-session").unwrap();
             let mut snapshot = noko_store_sqlite::session::load(tx, &source).unwrap();

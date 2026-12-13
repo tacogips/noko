@@ -1,7 +1,7 @@
 //! Durable transport metadata and explicit recovery operations.
 use chrono::{DateTime, Utc};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use noko_store_sqlite::Tx;
-use rusqlite::{OptionalExtension, params};
 
 use crate::store::{self, SpecialistError, SqliteSpecialistStore};
 
@@ -13,7 +13,7 @@ pub struct Recipient {
     pub thread_id: String,
 }
 
-pub fn init_schema_tx(tx: &mut Tx<'_>) -> rusqlite::Result<()> {
+pub fn init_schema_tx(tx: &mut Tx<'_>) -> Result<(), noko_sqlitex::turso::SqlitexError> {
     tx.connection().execute_batch("CREATE TABLE IF NOT EXISTS specialist_intake_metadata (
         task_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, actor_id TEXT NOT NULL,
         room_id TEXT NOT NULL, thread_id TEXT NOT NULL, route TEXT NOT NULL, source_event_id TEXT NOT NULL
@@ -51,7 +51,7 @@ pub fn ingest_principal_request_tx(
     }
     let old: Option<(String,String,String,String,String,String)> = tx.connection().query_row(
         "SELECT account_id,actor_id,room_id,thread_id,route,source_event_id FROM specialist_intake_metadata WHERE task_id=?1",
-        [task_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+        params![task_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
     ).optional()?;
     let metadata = (
         recipient.account_id.clone(),
@@ -97,7 +97,7 @@ pub fn map_tracker_task_tx(
         .connection()
         .query_row(
             "SELECT remote_task_id FROM specialist_tracker_tasks WHERE task_id=?1",
-            [task_id],
+            params![task_id],
             |r| r.get(0),
         )
         .optional()?;
@@ -112,8 +112,8 @@ pub fn map_tracker_task_tx(
     }
     let occupied: bool = tx.connection().query_row(
         "SELECT EXISTS(SELECT 1 FROM specialist_tracker_tasks WHERE remote_task_id=?1)",
-        [remote_task_id],
-        |r| r.get(0),
+        params![remote_task_id],
+        |r| r.get::<_, i64>(0).map(|v| v != 0),
     )?;
     if occupied {
         return Err(SpecialistError::Conflict(
@@ -127,11 +127,14 @@ pub fn map_tracker_task_tx(
     Ok(())
 }
 
-pub fn tracker_task_tx(tx: &Tx<'_>, task_id: &str) -> rusqlite::Result<Option<String>> {
+pub fn tracker_task_tx(
+    tx: &Tx<'_>,
+    task_id: &str,
+) -> Result<Option<String>, noko_sqlitex::turso::SqlitexError> {
     tx.connection()
         .query_row(
             "SELECT remote_task_id FROM specialist_tracker_tasks WHERE task_id=?1",
-            [task_id],
+            params![task_id],
             |r| r.get(0),
         )
         .optional()
@@ -151,7 +154,7 @@ pub fn reconcile_dispatch_tx(
     }
     let prior: Option<(String, i64, String, String)> = tx.connection().query_row(
         "SELECT task_id,expected_version,outcome,evidence FROM specialist_dispatch_reconciliations WHERE dispatch_id=?1",
-        [request_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        params![request_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
     ).optional()?;
     let evidence: String = evidence.chars().take(2_000).collect();
     if let Some((old_task, old_version, old_outcome, old_evidence)) = prior {
@@ -175,7 +178,7 @@ pub fn reconcile_dispatch_tx(
     if state != "recovery_required" {
         return Err(SpecialistError::InvalidTransition);
     }
-    tx.connection().execute("UPDATE specialist_dispatches SET state='completed' WHERE dispatch_id=?1 AND state='recovery_required'",[request_id])?;
+    tx.connection().execute("UPDATE specialist_dispatches SET state='completed' WHERE dispatch_id=?1 AND state='recovery_required'",params![request_id])?;
     tx.connection().execute("UPDATE specialist_tasks SET state='failed',version=version+1 WHERE task_id=?1 AND version=?2",params![task_id,expected_version])?;
     tx.connection().execute("INSERT INTO specialist_dispatch_reconciliations(dispatch_id,task_id,expected_version,outcome,evidence) VALUES(?1,?2,?3,?4,?5)",params![request_id,task_id,expected_version,outcome,evidence])?;
     Ok(())

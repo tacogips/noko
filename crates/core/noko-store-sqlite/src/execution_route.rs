@@ -1,10 +1,10 @@
 //! Host-recorded dispatch evidence, separate from mutable execution metadata.
 use crate::SqliteStore;
 use noko_session::{ExecutionId, SessionId, SessionSnapshot, StoreError};
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 
 fn insert_route(
-    connection: &rusqlite::Connection,
+    connection: &noko_sqlitex::turso::Connection,
     session: &SessionId,
     execution: &ExecutionId,
     identity: Option<&str>,
@@ -48,7 +48,7 @@ impl SqliteStore {
             let active: bool = tx.connection().query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND owner=?2 AND generation=?3 AND phase='active' AND execution_id=?4)",
                 params![expected.session_id.as_str(), owner, generation, execution.as_str()],
-                |row| row.get(0),
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(|e| StoreError::Backend(e.to_string()))?;
             if !active || !expected.executions.last().is_some_and(|entry| {
                 &entry.execution_id == execution && entry.status == noko_session::ExecutionStatus::Running

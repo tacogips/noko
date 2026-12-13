@@ -1,6 +1,6 @@
 use chrono::{DateTime, Duration, Utc};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use noko_store_sqlite::Tx;
-use rusqlite::{OptionalExtension, params};
 
 use crate::router::format_utc_seconds;
 
@@ -19,7 +19,7 @@ pub struct OutboxHead {
     pub operation: String,
 }
 
-pub fn init_outbox_schema_tx(tx: &mut Tx<'_>) -> rusqlite::Result<()> {
+pub fn init_outbox_schema_tx(tx: &mut Tx<'_>) -> Result<(), noko_sqlitex::turso::SqlitexError> {
     let conn = tx.connection();
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS specialist_outbox (
@@ -42,8 +42,8 @@ pub fn init_outbox_schema_tx(tx: &mut Tx<'_>) -> rusqlite::Result<()> {
     ] {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('specialist_outbox') WHERE name=?1)",
-            [column],
-            |row| row.get(0),
+            params![column],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )?;
         if !exists {
             conn.execute_batch(&format!(
@@ -72,7 +72,7 @@ pub fn enqueue_tx(
     destination: &str,
     payload: &str,
     created_at: DateTime<Utc>,
-) -> rusqlite::Result<i64> {
+) -> Result<i64, noko_sqlitex::turso::SqlitexError> {
     let conn = tx.connection();
     conn.execute(
         "INSERT INTO specialist_outbox(task_id,destination,payload,created_at) VALUES(?1,?2,?3,?4)",
@@ -91,7 +91,7 @@ pub fn select_outbox_head_tx(
     task_id: &str,
     destination: &str,
     now: DateTime<Utc>,
-) -> rusqlite::Result<Option<OutboxHead>> {
+) -> Result<Option<OutboxHead>, noko_sqlitex::turso::SqlitexError> {
     tx.connection()
         .prepare_cached(SELECT_OUTBOX_HEAD_SQL)?
         .query_row(
@@ -120,7 +120,7 @@ pub fn begin_delivery_tx(
     head: &OutboxHead,
     now: DateTime<Utc>,
     stale_after: DateTime<Utc>,
-) -> rusqlite::Result<Option<i64>> {
+) -> Result<Option<i64>, noko_sqlitex::turso::SqlitexError> {
     let selected = select_outbox_head_tx(tx, &head.task_id, &head.destination, now)?;
     if selected.as_ref().map(|h| (h.seq, h.generation)) != Some((head.seq, head.generation)) {
         return Ok(None);
@@ -150,7 +150,7 @@ pub fn fail_delivery_tx(
     generation: i64,
     now: DateTime<Utc>,
     retry_seconds: Option<i64>,
-) -> rusqlite::Result<bool> {
+) -> Result<bool, noko_sqlitex::turso::SqlitexError> {
     let (state, retry) = match retry_seconds {
         Some(seconds) => (
             "retryable_failure",
@@ -163,15 +163,18 @@ pub fn fail_delivery_tx(
     Ok(tx.connection().execute("UPDATE specialist_outbox SET state=?3,next_retry_at=?4 WHERE seq=?1 AND generation=?2 AND state='delivering'", params![seq,generation,state,retry])? == 1)
 }
 
-pub fn fence_stale_delivering_tx(tx: &mut Tx<'_>, now: DateTime<Utc>) -> rusqlite::Result<usize> {
-    tx.connection().execute("UPDATE specialist_outbox SET state='uncertain' WHERE state='delivering' AND stale_after<?1", [format_utc_seconds(now)])
+pub fn fence_stale_delivering_tx(
+    tx: &mut Tx<'_>,
+    now: DateTime<Utc>,
+) -> Result<usize, noko_sqlitex::turso::SqlitexError> {
+    tx.connection().execute("UPDATE specialist_outbox SET state='uncertain' WHERE state='delivering' AND stale_after<?1", params![format_utc_seconds(now)])
 }
 
 pub fn reconcile_uncertain_tx(
     tx: &mut Tx<'_>,
     seq: i64,
     delivered: bool,
-) -> rusqlite::Result<bool> {
+) -> Result<bool, noko_sqlitex::turso::SqlitexError> {
     // A missing receipt is not evidence that a remote write had no effect.
     // Keep the event fenced until an explicit reconciliation settles it.
     if !delivered {
@@ -185,14 +188,17 @@ pub fn reconcile_uncertain_tx(
 }
 
 /// List eligible per-task destination heads in deterministic order.
-pub fn list_pending_tx(tx: &Tx<'_>, now: DateTime<Utc>) -> rusqlite::Result<Vec<OutboxHead>> {
+pub fn list_pending_tx(
+    tx: &Tx<'_>,
+    now: DateTime<Utc>,
+) -> Result<Vec<OutboxHead>, noko_sqlitex::turso::SqlitexError> {
     let mut stmt = tx.connection().prepare(
         "SELECT DISTINCT task_id,destination FROM specialist_outbox
          WHERE state NOT IN ('delivered','permanent_failure') ORDER BY task_id,destination",
     )?;
     let keys: Vec<(String, String)> = stmt
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect::<Result<_, noko_sqlitex::turso::SqlitexError>>()?;
     let mut heads = Vec::new();
     for (task, destination) in keys {
         if let Some(head) = select_outbox_head_tx(tx, &task, &destination, now)? {
@@ -202,7 +208,9 @@ pub fn list_pending_tx(tx: &Tx<'_>, now: DateTime<Utc>) -> rusqlite::Result<Vec<
     Ok(heads)
 }
 
-pub fn list_uncertain_tx(tx: &Tx<'_>) -> rusqlite::Result<Vec<OutboxHead>> {
+pub fn list_uncertain_tx(
+    tx: &Tx<'_>,
+) -> Result<Vec<OutboxHead>, noko_sqlitex::turso::SqlitexError> {
     let mut stmt = tx.connection().prepare(
         "SELECT seq,task_id,destination,payload,generation,event_id,account_id,actor_id,room_id,thread_id,operation
          FROM specialist_outbox WHERE state='uncertain' ORDER BY seq",
@@ -225,7 +233,11 @@ pub fn list_uncertain_tx(tx: &Tx<'_>) -> rusqlite::Result<Vec<OutboxHead>> {
     .collect()
 }
 
-pub fn mark_uncertain_tx(tx: &mut Tx<'_>, seq: i64, generation: i64) -> rusqlite::Result<bool> {
+pub fn mark_uncertain_tx(
+    tx: &mut Tx<'_>,
+    seq: i64,
+    generation: i64,
+) -> Result<bool, noko_sqlitex::turso::SqlitexError> {
     Ok(tx.connection().execute(
         "UPDATE specialist_outbox SET state='uncertain' WHERE seq=?1 AND generation=?2 AND state='delivering'",
         params![seq, generation],
@@ -273,12 +285,14 @@ pub fn reconcile_delivery_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::Connection;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn head_selection_uses_the_outbox_head_index() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        let transaction = conn.transaction().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut db = noko_store_sqlite::schema::open(&root.path().canonicalize().unwrap()).unwrap();
+        let transaction = db.connection_mut().transaction().unwrap();
         let mut tx = Tx::new(&transaction);
         init_outbox_schema_tx(&mut tx).unwrap();
         // Initialization runs on every open and must stay repeatable.

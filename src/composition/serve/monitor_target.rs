@@ -1,4 +1,5 @@
 //! Session-backed monitor authority; unavailable execution controls fail closed.
+use noko_sqlitex::turso::params;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -65,7 +66,7 @@ impl MonitorTarget for SessionMonitorTarget {
         let header: String = self.store.transaction(|tx| {
             tx.connection().query_row(
                 "SELECT s.header_json FROM workflow_runtime_snapshots s JOIN workflow_monitor_authority a ON a.session_id=s.session_id WHERE s.session_id=?1 AND a.epoch=?2 AND a.active=1",
-                (self.session.as_str(), epoch), |row| row.get(0),
+                params![self.session.as_str(), epoch], |row| row.get(0),
             ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))
         }).map_err(|e| e.to_string())?;
         let snapshot: noko_session::SessionSnapshot =
@@ -115,7 +116,7 @@ impl MonitorTarget for SessionMonitorTarget {
                 tx.connection()
                     .query_row(
                         "SELECT owner FROM workflow_execution_owners WHERE session_id=?1",
-                        [self.session.as_str()],
+                        params![self.session.as_str()],
                         |row| row.get(0),
                     )
                     .map_err(|e| noko_session::StoreError::Backend(e.to_string()))
@@ -195,7 +196,7 @@ impl MonitorTarget for SessionMonitorTarget {
         let (owner, header): (String, String) = self.store.transaction(|tx| {
             tx.connection().query_row(
                 "SELECT o.owner,s.header_json FROM workflow_execution_owners o JOIN workflow_runtime_snapshots s ON s.session_id=o.session_id JOIN workflow_monitor_authority a ON a.session_id=o.session_id WHERE o.session_id=?1 AND a.epoch=?2 AND a.active=1",
-                (self.session.as_str(), epoch), |row| Ok((row.get(0)?, row.get(1)?)),
+                params![self.session.as_str(), epoch], |row| Ok((row.get(0)?, row.get(1)?)),
             ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))
         }).map_err(|e| e.to_string())?;
         let snapshot: noko_session::SessionSnapshot =
@@ -217,7 +218,7 @@ impl MonitorTarget for SessionMonitorTarget {
                             let terminal = self.store.transaction(|tx| {
                                 tx.connection().query_row(
                                     "SELECT s.header_json FROM workflow_runtime_snapshots s JOIN workflow_monitor_authority a ON a.session_id=s.session_id WHERE s.session_id=?1 AND a.epoch=?2 AND a.active=1",
-                                    (self.session.as_str(), epoch), |row| row.get::<_, String>(0),
+                                    params![self.session.as_str(), epoch], |row| row.get::<_, String>(0),
                                 ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))
                             }).map_err(|e| e.to_string())?;
                             let terminal: noko_session::SessionSnapshot = serde_json::from_str(&terminal).map_err(|e| e.to_string())?;
@@ -241,7 +242,7 @@ impl MonitorTarget for SessionMonitorTarget {
         let header: String = self.store.transaction(|tx| {
             tx.connection().query_row(
                 "SELECT s.header_json FROM workflow_runtime_snapshots s JOIN workflow_monitor_authority a ON a.session_id=s.session_id WHERE a.session_id=?1 AND a.epoch=?2 AND a.active=1",
-                (self.session.as_str(), epoch), |row| row.get(0),
+                params![self.session.as_str(), epoch], |row| row.get(0),
             ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))
         }).map_err(|e| e.to_string())?;
         let snapshot: noko_session::SessionSnapshot =
@@ -265,7 +266,7 @@ impl MonitorTarget for SessionMonitorTarget {
         let (owner, header): (String, String) = self.store.transaction(|tx| {
             tx.connection().query_row(
                 "SELECT o.owner,s.header_json FROM workflow_execution_owners o JOIN workflow_runtime_snapshots s ON s.session_id=o.session_id JOIN workflow_monitor_authority a ON a.session_id=o.session_id JOIN workflow_monitor_drains d ON d.session_id=a.session_id AND d.epoch=a.epoch AND d.snapshot_header=s.header_json WHERE o.session_id=?1 AND a.epoch=?2 AND a.active=1",
-                (self.session.as_str(), epoch), |row| Ok((row.get(0)?, row.get(1)?)),
+                params![self.session.as_str(), epoch], |row| Ok((row.get(0)?, row.get(1)?)),
             ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))
         }).map_err(|e| e.to_string())?;
         let snapshot: noko_session::SessionSnapshot =

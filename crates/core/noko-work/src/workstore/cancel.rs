@@ -1,7 +1,8 @@
 //! Transactional cancellation compatibility flags.
 use crate::error::{WorkStoreError, backend};
+use noko_sqlitex::turso::OptionalExtension;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::Tx;
-use rusqlite::OptionalExtension;
 use std::path::Path;
 
 /// Supported cancellation operations.
@@ -45,18 +46,18 @@ pub fn attempt_cancellation(
     let conn = db.connection();
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_cancellations')",
-        [], |row| row.get(0),
+        [], |row| row.get::<_, i64>(0).map(|v| v != 0),
     ).map_err(backend)?;
     if !exists {
         return Ok(None);
     }
     conn.query_row(
         "SELECT pending, pending_handover FROM work_cancellations WHERE session_id=?1",
-        [session_id],
+        params![session_id],
         |row| {
             Ok(CancellationFlags {
-                pending: row.get(0)?,
-                pending_handover: row.get(1)?,
+                pending: row.get::<_, i64>(0).map(|v| v != 0)?,
+                pending_handover: row.get::<_, i64>(1).map(|v| v != 0)?,
             })
         },
     )
@@ -75,14 +76,14 @@ pub fn request(
     let exists: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM work_attempts WHERE session_id=?1)",
-            [session_id],
-            |row| row.get(0),
+            params![session_id],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(backend)?;
     if !exists {
         return Err(WorkStoreError::Backend("attempt not found".into()));
     }
-    let changed = conn.execute("INSERT INTO work_cancellations(session_id,pending,pending_handover,cancellation_kind) VALUES(?1,1,?2,?3) ON CONFLICT(session_id) DO UPDATE SET pending=1,pending_handover=excluded.pending_handover,cancellation_kind=excluded.cancellation_kind WHERE work_cancellations.pending=0 AND work_cancellations.pending_handover=0", rusqlite::params![session_id, kind == CancellationKind::Handover, kind.as_str()]).map_err(backend)?;
+    let changed = conn.execute("INSERT INTO work_cancellations(session_id,pending,pending_handover,cancellation_kind) VALUES(?1,1,?2,?3) ON CONFLICT(session_id) DO UPDATE SET pending=1,pending_handover=excluded.pending_handover,cancellation_kind=excluded.cancellation_kind WHERE work_cancellations.pending=0 AND work_cancellations.pending_handover=0", noko_sqlitex::turso::params![session_id, kind == CancellationKind::Handover, kind.as_str()]).map_err(backend)?;
     if changed != 1 {
         return Err(WorkStoreError::CancellationPending);
     }
@@ -91,7 +92,7 @@ pub fn request(
 
 /// Clear compatibility flags after the caller has completed cancellation settlement.
 pub fn acknowledge(tx: &Tx<'_>, session_id: &str) -> Result<(), WorkStoreError> {
-    let changed = tx.connection().execute("UPDATE work_cancellations SET pending=0,pending_handover=0 WHERE session_id=?1 AND pending=1", [session_id]).map_err(backend)?;
+    let changed = tx.connection().execute("UPDATE work_cancellations SET pending=0,pending_handover=0 WHERE session_id=?1 AND pending=1", params![session_id]).map_err(backend)?;
     if changed != 1 {
         return Err(WorkStoreError::Backend("no pending cancellation".into()));
     }

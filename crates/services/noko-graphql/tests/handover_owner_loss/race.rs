@@ -9,6 +9,7 @@ use noko_runner::{
     },
 };
 use noko_session::{ExecutionId, SessionSnapshot, StepExecution};
+use noko_sqlitex::turso::params;
 use noko_workflow::{
     model::{StepId, WorkflowDefinition},
     validate::{NodePayloads, PluginCatalog, ValidatedStep, ValidationContext},
@@ -161,7 +162,7 @@ async fn contested(reconcile_first: bool) {
             tx.connection()
                 .execute(
                     "UPDATE work_leases SET expires_at=?1 WHERE session_id=?2",
-                    ["2026-12-01T04:00:01+00:00", &binding.session_id],
+                    params!["2026-12-01T04:00:01+00:00", &binding.session_id],
                 )
                 .unwrap();
             Ok(())
@@ -265,7 +266,7 @@ async fn contested(reconcile_first: bool) {
     let _ = tokio::time::timeout(Duration::from_secs(10), running)
         .await
         .unwrap();
-    let durable = store.transaction(|tx| Ok(tx.connection().query_row("SELECT c.pending,c.pending_handover,r.consumed,l.state,l.fence FROM work_cancellations c JOIN work_handover_requests r ON r.session_id=c.session_id JOIN work_leases l ON l.session_id=c.session_id WHERE c.session_id=?1 AND r.id='request'", [&binding.session_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3)?, row.get::<_, i64>(4)?))).unwrap())).unwrap();
+    let durable = store.transaction(|tx| Ok(tx.connection().query_row("SELECT c.pending,c.pending_handover,r.consumed,l.state,l.fence FROM work_cancellations c JOIN work_handover_requests r ON r.session_id=c.session_id JOIN work_leases l ON l.session_id=c.session_id WHERE c.session_id=?1 AND r.id='request'", params![&binding.session_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3)?, row.get::<_, i64>(4)?))).unwrap())).unwrap();
     assert_eq!(
         durable,
         (

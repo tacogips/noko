@@ -13,6 +13,7 @@ use noko_server::builtin_execution::{
     InlineCatalogFactory, InlineDispatchPorts, PersonaRouterAuthority, ServerNativeHost,
     catalog_execution_factory,
 };
+use noko_sqlitex::turso::params;
 use noko_workflow::{
     model::{NodeId, PluginId},
     validate::PluginCatalog,
@@ -185,7 +186,7 @@ async fn inbound_router_is_bound_to_host_event() {
         .transaction(|tx| {
             let (outcome, terminal): (String, Option<i64>) = tx.connection().query_row(
             "SELECT outcome, terminal_at FROM workflow_inbound_receipt_state WHERE session_id=?1",
-            [&result.session_id], |row| Ok((row.get(0)?, row.get(1)?)),
+            params![&result.session_id], |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
             assert_eq!(outcome, "no_effect");
             assert!(terminal.is_some());

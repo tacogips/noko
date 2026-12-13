@@ -370,7 +370,15 @@ async fn exercise_runtime(
     let epoch = dispatched.claim.lease.attempt_epoch;
     let (bundle, head) = host.result.lock().unwrap().clone().unwrap();
     if fenced_completion {
-        let db = noko_store_sqlite::Connection::open(root.join("tasks.sqlite")).unwrap();
+        // `tasks.sqlite` stays on the legacy SQLite engine until its own wave.
+        let handle = noko_sqlitex::Database::open(
+            &root.join("tasks.sqlite"),
+            noko_sqlitex::OpenMode::ReadWriteExisting,
+            &noko_sqlitex::SqliteOptions::writable_default(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+        let db = handle.connection();
         db.execute(
             "UPDATE autonomous_tasks SET leased_until=1 WHERE item_id=?1",
             [item.id.0.to_string()],
@@ -462,7 +470,14 @@ async fn exercise_runtime(
         store.get_item(&proposal.id).unwrap().unwrap().status,
         KanbanStatus::Todo
     );
-    let db = noko_store_sqlite::Connection::open(root.join("tasks.sqlite")).unwrap();
+    let handle = noko_sqlitex::Database::open(
+        &root.join("tasks.sqlite"),
+        noko_sqlitex::OpenMode::ReadWriteExisting,
+        &noko_sqlitex::SqliteOptions::writable_default(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
+    let db = handle.connection();
     let approved: bool = db
         .query_row(
             "SELECT approved FROM autonomous_tasks WHERE item_id=?1",

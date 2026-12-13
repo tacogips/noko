@@ -1,8 +1,9 @@
 #![cfg(unix)]
+mod test_db;
 use noko_fsafe::Root;
 use noko_retention::gc_handover::collect_handovers;
-use rusqlite::Connection;
 use std::os::unix::fs::symlink;
+use test_db::TestDb;
 
 #[test]
 fn missing_database_and_live_legacy_task_protect_handovers() {
@@ -22,18 +23,18 @@ fn missing_database_and_live_legacy_task_protect_handovers() {
     let first = path.join("first.sqlite");
     let second = path.join("second.sqlite");
     for db in [&first, &second] {
-        let conn = Connection::open(db).unwrap();
+        let conn = TestDb::open(db).unwrap();
         conn.execute_batch("CREATE TABLE work_tasks (id TEXT PRIMARY KEY, state TEXT NOT NULL)")
             .unwrap();
     }
-    let conn = Connection::open(&first).unwrap();
+    let conn = TestDb::open(&first).unwrap();
     conn.execute(
         "INSERT INTO work_tasks VALUES ('terminal','succeeded'), ('live','failed')",
         [],
     )
     .unwrap();
     drop(conn);
-    let conn = Connection::open(&second).unwrap();
+    let conn = TestDb::open(&second).unwrap();
     conn.execute("INSERT INTO work_tasks VALUES ('live','running')", [])
         .unwrap();
     drop(conn);

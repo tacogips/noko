@@ -226,10 +226,16 @@ for line in sys.stdin:
             let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
             assert_eq!(error["error_class"], "permission_refused");
         }
-        let db = noko_store_sqlite::Connection::open(env.database_path()).unwrap();
-        let receipt: String = db.query_row(
+        let handle = noko_sqlitex::turso::Database::open(
+            env.database_path(),
+            noko_sqlitex::turso::OpenMode::StrictReadOnly,
+            &noko_sqlitex::turso::SqliteOptions::read_only_default(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+        let receipt: String = handle.connection().query_row(
             "SELECT event_json FROM workflow_backend_event_receipts WHERE json_extract(event_json, '$.kind') = 'permission_denied'",
-            [], |row| row.get(0),
+            (), |row| row.get(0),
         ).unwrap();
         let event: serde_json::Value = serde_json::from_str(&receipt).unwrap();
         assert_eq!(event["toolName"], "execute");

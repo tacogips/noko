@@ -1,11 +1,14 @@
 #![cfg(unix)]
 
+mod test_db;
 use chrono::{DateTime, Utc};
+use noko_sqlitex::turso::TransactionBehavior;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::Tx;
 use noko_work::error::WorkStoreError;
 use noko_work::workstore::{cancel, launch, lease, schema};
-use rusqlite::{Connection, TransactionBehavior};
 use std::os::unix::fs::PermissionsExt;
+use test_db::TestDb;
 
 fn now() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
@@ -13,8 +16,8 @@ fn now() -> DateTime<Utc> {
         .to_utc()
 }
 
-fn fixture() -> Connection {
-    let mut conn = Connection::open_in_memory().unwrap();
+fn fixture() -> TestDb {
+    let mut conn = TestDb::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA user_version=13; CREATE TABLE work_attempts(session_id TEXT PRIMARY KEY); CREATE TABLE work_cancellations(session_id TEXT PRIMARY KEY,pending INTEGER NOT NULL DEFAULT 0,pending_handover INTEGER NOT NULL DEFAULT 0);").unwrap();
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -31,7 +34,7 @@ fn fixture() -> Connection {
         )
         .unwrap();
     transaction.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,1,'running','{}')", []).unwrap();
-    transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase,launch_token_digest) VALUES ('session','attempt','task','prepared','reserved',?1)", [lease::credential_digest(b"launch")]).unwrap();
+    transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase,launch_token_digest) VALUES ('session','attempt','task','prepared','reserved',?1)", params![lease::credential_digest(b"launch")]).unwrap();
     transaction.execute("INSERT INTO work_leases(session_id,fence,state,expires_at) VALUES ('session',1,'active','2026-01-01T00:05:00.000Z')", []).unwrap();
     transaction.commit().unwrap();
     conn

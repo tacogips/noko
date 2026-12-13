@@ -14,6 +14,7 @@ use noko_session::{
     Attachment, AttachmentProjector, ProjectedAttachment, ProjectionError, SessionId,
     SessionSnapshot, SessionStatus, StepExecution,
 };
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{SqliteStore, schema};
 use noko_workflow::{
     model::{NodeId, StepId, WorkflowDefinition},
@@ -273,7 +274,7 @@ async fn local_serve_rerun_creates_admitted_successor() {
                     tx.connection()
                         .query_row(
                             "SELECT active FROM workflow_monitor_authority WHERE session_id=?1",
-                            [id.as_str()],
+                            params![id.as_str()],
                             |row| row.get::<_, i64>(0),
                         )
                         .map_err(|e| noko_session::StoreError::Backend(e.to_string()))

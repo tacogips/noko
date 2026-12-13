@@ -8,6 +8,7 @@ use noko_retention::{
     family::{Family, SessionMetadata, SessionStatus},
 };
 use noko_session::{SessionId, SessionSnapshot};
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::Connection;
 use std::path::PathBuf;
 pub(super) struct Adapter {
@@ -19,7 +20,7 @@ impl TaskStateReader for Adapter {
         let attempt_has_state: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_attempts') WHERE name='state')",
             [],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )?;
         let mut stmt = conn
             .prepare("SELECT header_json, length(header_json) FROM workflow_runtime_snapshots")?;
@@ -32,11 +33,11 @@ impl TaskStateReader for Adapter {
             let snapshot: SessionSnapshot = serde_json::from_str(&header)
                 .map_err(|_| FamilyExecutionError::ChangedDuringAdmission)?;
             let id = snapshot.session_id.as_str();
-            let payload_bytes: i64 = conn.query_row("SELECT COALESCE(sum(length(p.payload)),0) FROM workflow_runtime_executions e JOIN workflow_runtime_payloads p ON p.root_session_id=e.root_session_id AND p.sha256=e.payload_sha256 WHERE e.session_id=?1", [id], |r| r.get(0))?;
-            let active_lease: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND phase != 'released')", [id], |r| r.get(0))?;
+            let payload_bytes: i64 = conn.query_row("SELECT COALESCE(sum(length(p.payload)),0) FROM workflow_runtime_executions e JOIN workflow_runtime_payloads p ON p.root_session_id=e.root_session_id AND p.sha256=e.payload_sha256 WHERE e.session_id=?1", params![id], |r| r.get(0))?;
+            let active_lease: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND phase != 'released')", params![id], |r| r.get::<_, i64>(0).map(|v| v != 0))?;
             let active_task = has_active_task(conn, id, attempt_has_state)?;
-            let pending_handover: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?1 AND pending_handover != 0)", [id], |r| r.get(0))?;
-            let pinned: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM definition_pins WHERE session_id=?1 UNION ALL SELECT 1 FROM workflow_loop_baselines WHERE session_id=?1)", [id], |r| r.get(0))?;
+            let pending_handover: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?1 AND pending_handover != 0)", params![id], |r| r.get::<_, i64>(0).map(|v| v != 0))?;
+            let pinned: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM definition_pins WHERE session_id=?1) OR EXISTS(SELECT 1 FROM workflow_loop_baselines WHERE session_id=?1)", params![id], |r| r.get::<_, i64>(0).map(|v| v != 0))?;
             let status = match snapshot.status {
                 noko_session::SessionStatus::Created => SessionStatus::Created,
                 noko_session::SessionStatus::Running => SessionStatus::Running,
@@ -45,8 +46,8 @@ impl TaskStateReader for Adapter {
                 noko_session::SessionStatus::Failed => SessionStatus::Failed,
                 noko_session::SessionStatus::Cancelled => SessionStatus::Cancelled,
             };
-            let message_bytes: i64 = if conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_messages')", [], |r| r.get(0))? {
-                conn.query_row("SELECT COALESCE(sum(length(CAST(payload_json AS BLOB)) + length(CAST(artifact_refs_json AS BLOB))),0) FROM workflow_messages WHERE workflow_execution_id=?1", [id], |r| r.get(0))?
+            let message_bytes: i64 = if conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_messages')", [], |r| r.get::<_, i64>(0).map(|v| v != 0))? {
+                conn.query_row("SELECT COALESCE(sum(length(CAST(payload_json AS BLOB)) + length(CAST(artifact_refs_json AS BLOB))),0) FROM workflow_messages WHERE workflow_execution_id=?1", params![id], |r| r.get(0))?
             } else { 0 };
             result.push(SessionMetadata {
                 session_id: id.to_owned(),
@@ -82,7 +83,9 @@ fn has_active_task(
     } else {
         "SELECT EXISTS(SELECT 1 FROM work_attempts WHERE session_id=?1)"
     };
-    Ok(conn.query_row(query, [session_id], |row| row.get(0))?)
+    Ok(conn.query_row(query, params![session_id], |row| {
+        row.get::<_, i64>(0).map(|v| v != 0)
+    })?)
 }
 impl BotRuntimeRowDeleter for Adapter {
     fn delete_runtime_rows(&self, _: &Connection, _: &Family) -> Result<(), FamilyExecutionError> {
@@ -109,13 +112,13 @@ impl SessionFamilyDeleter for Adapter {
             for table in ["workflow_message_payload_index", "workflow_messages"] {
                 let exists: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                    [table],
-                    |r| r.get(0),
+                    params![table],
+                    |r| r.get::<_, i64>(0).map(|v| v != 0),
                 )?;
                 if exists {
                     conn.execute(
                         &format!("DELETE FROM {table} WHERE workflow_execution_id=?1"),
-                        [&member.session_id],
+                        params![&member.session_id],
                     )?;
                 }
             }

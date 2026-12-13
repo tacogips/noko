@@ -1,8 +1,10 @@
+mod test_db;
+use noko_sqlitex::turso::params;
 use noko_work::error::WorkStoreError;
 use noko_work::handover::model::{HandoverContract, HandoverPacket};
 use noko_work::workstore::handover::{awaiting_handovers, latest_handover, load_handover};
-use rusqlite::{Connection, params};
 use serde_json::{Map, json};
+use test_db::TestDb;
 
 fn packet(task: &str, created: &str) -> HandoverPacket {
     let mut packet = HandoverPacket::new(HandoverContract {
@@ -28,7 +30,7 @@ fn disk_reads_select_latest_and_check_integrity() {
     let root_dir = tempfile::tempdir().unwrap();
     let root = root_dir.path().canonicalize().unwrap();
     let path = root.join("runtime-message-log.sqlite");
-    let conn = Connection::open(&path).unwrap();
+    let conn = TestDb::open(&path).unwrap();
     conn.execute_batch("PRAGMA user_version=13; CREATE TABLE work_tasks(id TEXT PRIMARY KEY, state TEXT NOT NULL); CREATE TABLE work_handovers(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,session_id TEXT,payload_json TEXT NOT NULL,digest TEXT NOT NULL,status TEXT NOT NULL); INSERT INTO work_tasks VALUES('task','waiting'),('done','succeeded');").unwrap();
     for (id, task, time) in [
         ("old", "task", "2026-01-01T00:00:00.000Z"),

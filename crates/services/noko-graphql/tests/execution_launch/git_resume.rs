@@ -6,6 +6,7 @@ use noko_session::{
     GitAttemptRecord, GitDisposition, GitFinalizationReceipt, GitFinalizeOutcome, NodeOutcome,
     PluginAuthoredContext, PluginDispatchContext, PluginExecutionRequest, PluginExecutor,
 };
+use noko_sqlitex::turso::params;
 use noko_workflow::{model::PluginId, plugin::AuthorizedPluginTarget};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -368,7 +369,7 @@ async fn run_scenario_with(plugin: &'static str, unknown: bool) {
         .immediate_transaction(|tx| {
             let (execution, owner, state): (String, String, String) = tx.connection().query_row(
             "SELECT execution_id, owner, state FROM workflow_git_attempts WHERE session_id = ?1",
-            [id.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+            params![id.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
             assert_eq!(execution, record.binding.execution_id.as_str());
             assert_eq!(owner, "owner");
             assert_eq!(state, "committed");

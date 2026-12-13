@@ -4,6 +4,7 @@ use crate::{
     composition::{Composition, session_store::LocalSessionStore},
 };
 use noko_session::{SessionId, SessionStore};
+use noko_sqlitex::turso::params;
 
 fn sorted(mut value: serde_json::Value) -> serde_json::Value {
     value.sort_all_objects();
@@ -99,7 +100,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                         .connection()
                         .query_row(
                             "SELECT task_id FROM work_attempts WHERE session_id=?1",
-                            [session],
+                            params![session],
                             |row| row.get(0),
                         )
                         .map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;

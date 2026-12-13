@@ -28,7 +28,7 @@ pub(crate) fn enforce_catalog_write_guard(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflows')
                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_id_claims')",
             [],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
     if !has_catalog {

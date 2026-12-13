@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use noko_session::store::StoreError;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use noko_sqlitex::turso::{Connection, OptionalExtension, Row, params};
 
 use crate::{SqliteStore, Tx};
 
@@ -61,24 +61,22 @@ pub(crate) fn db_err(error: impl std::fmt::Display) -> WorkflowCatalogError {
     WorkflowCatalogError::Store(StoreError::Backend(error.to_string()))
 }
 
-pub(crate) fn row_to_workflow_record(row: &Row<'_>) -> rusqlite::Result<WorkflowRecord> {
+pub(crate) fn row_to_workflow_record(
+    row: &Row<'_>,
+) -> Result<WorkflowRecord, noko_sqlitex::turso::SqlitexError> {
     let source_kind_raw: String = row.get(4)?;
     let source_scope_raw: Option<String> = row.get(5)?;
     let active_raw: i64 = row.get(9)?;
     let source_kind = WorkflowSourceKind::parse(&source_kind_raw).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            4,
-            rusqlite::types::Type::Text,
-            format!("invalid source_kind '{source_kind_raw}'").into(),
-        )
+        noko_sqlitex::turso::SqlitexError::FromSqlConversionFailure(format!(
+            "invalid source_kind '{source_kind_raw}'"
+        ))
     })?;
     let source_scope = match source_scope_raw {
         Some(raw) => Some(PackageScope::parse(&raw).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
-                5,
-                rusqlite::types::Type::Text,
-                format!("invalid source_scope '{raw}'").into(),
-            )
+            noko_sqlitex::turso::SqlitexError::FromSqlConversionFailure(format!(
+                "invalid source_scope '{raw}'"
+            ))
         })?),
         None => None,
     };
@@ -99,15 +97,15 @@ pub(crate) fn row_to_workflow_record(row: &Row<'_>) -> rusqlite::Result<Workflow
     })
 }
 
-pub(crate) fn row_to_workflow_asset(row: &Row<'_>) -> rusqlite::Result<WorkflowAsset> {
+pub(crate) fn row_to_workflow_asset(
+    row: &Row<'_>,
+) -> Result<WorkflowAsset, noko_sqlitex::turso::SqlitexError> {
     let kind_raw: String = row.get(1)?;
     let is_exec_raw: i64 = row.get(2)?;
     let kind = AssetKind::parse(&kind_raw).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            1,
-            rusqlite::types::Type::Text,
-            format!("invalid asset_kind '{kind_raw}'").into(),
-        )
+        noko_sqlitex::turso::SqlitexError::FromSqlConversionFailure(format!(
+            "invalid asset_kind '{kind_raw}'"
+        ))
     })?;
     Ok(WorkflowAsset {
         relative_path: row.get(0)?,
@@ -127,7 +125,7 @@ pub(crate) fn read_workflow_row_in_conn(
                 source_store_root, source_package, source_package_version, active,
                 revision, created_at, updated_at
          FROM workflows WHERE id = ?1",
-        [id],
+        params![id],
         row_to_workflow_record,
     )
     .optional()
@@ -141,15 +139,13 @@ pub(crate) fn read_claim_in_conn(
     conn.query_row(
         "SELECT workflow_id, claim_tx_id, source_scope, store_root, package_name, created_at
          FROM workflow_id_claims WHERE workflow_id = ?1",
-        [workflow_id],
+        params![workflow_id],
         |row| {
             let scope_raw: String = row.get(2)?;
             let source_scope = PackageScope::parse(&scope_raw).ok_or_else(|| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    2,
-                    rusqlite::types::Type::Text,
-                    format!("invalid source_scope '{scope_raw}'").into(),
-                )
+                noko_sqlitex::turso::SqlitexError::FromSqlConversionFailure(format!(
+                    "invalid source_scope '{scope_raw}'"
+                ))
             })?;
             Ok(WorkflowClaim {
                 workflow_id: row.get(0)?,
@@ -203,7 +199,7 @@ fn check_not_pinned_by_active_session(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_execution_owners')
                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_session_claims')",
             [],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(db_err)?;
     if !has_session_tables {
@@ -217,8 +213,8 @@ fn check_not_pinned_by_active_session(
                 JOIN workflow_session_claims c ON c.session_id = o.session_id
                 WHERE o.workflow_name = ?1 AND c.phase <> 'released'
             )",
-            [workflow_id],
-            |row| row.get(0),
+            params![workflow_id],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(db_err)?;
     if pinned {
@@ -448,7 +444,7 @@ pub fn delete_user_workflow_in_tx(tx: &Tx<'_>, id: &str) -> Result<(), WorkflowC
     tx.connection()
         .execute(
             "DELETE FROM workflows WHERE id = ?1 AND source_kind = 'user'",
-            [id],
+            params![id],
         )
         .map_err(db_err)?;
     Ok(())

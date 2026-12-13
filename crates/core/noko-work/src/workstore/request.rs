@@ -1,7 +1,7 @@
 //! Durable handover request admission.
 use chrono::{DateTime, Utc};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use noko_store_sqlite::Tx;
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -62,13 +62,10 @@ pub fn committed_immediate_cancellation(
     root: &Path,
     input: CancellationAdmission<'_>,
 ) -> Result<Option<HandoverRequest>, TransitionError> {
-    let Some(db) = super::open_read_only(root)? else {
+    let Some(mut db) = super::open_read_only(root)? else {
         return Ok(None);
     };
-    let transaction = db
-        .connection()
-        .unchecked_transaction()
-        .map_err(transition_backend)?;
+    let transaction = db.transaction().map_err(transition_backend)?;
     let tx = Tx::new(&transaction);
     let conn = tx.connection();
     let task = load_task(conn, input.task_id)?;
@@ -176,7 +173,7 @@ pub fn request(tx: &Tx<'_>, input: RequestInput<'_>) -> Result<HandoverRequest, 
     let conn = tx.connection();
     let attempt: Option<(String, String)> = conn.query_row(
         "SELECT session_id,attempt_id FROM work_attempts WHERE task_id=?1 AND state='running' ORDER BY generation DESC,attempt_id DESC LIMIT 1",
-        [input.task_id], |row| Ok((row.get(0)?,row.get(1)?)),
+        params![input.task_id], |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional().map_err(backend)?;
     let (session_id, attempt_id) = attempt.ok_or_else(|| {
         WorkStoreError::Backend("handover request requires a running attempt".into())
@@ -184,7 +181,7 @@ pub fn request(tx: &Tx<'_>, input: RequestInput<'_>) -> Result<HandoverRequest, 
     let existing: Option<String> = conn
         .query_row(
             "SELECT payload_json FROM work_handover_requests WHERE session_id=?1 AND consumed=0",
-            [&session_id],
+            params![&session_id],
             |row| row.get(0),
         )
         .optional()
@@ -250,7 +247,7 @@ pub fn cancel_pending_for_session(tx: &Tx<'_>, session_id: &str) -> Result<usize
     tx.connection()
         .execute(
             "UPDATE work_handover_requests SET consumed=1,payload_json=json_set(payload_json,'$.cancelled',json('true')) WHERE session_id=?1 AND consumed=0",
-            [session_id],
+            params![session_id],
         )
         .map_err(backend)
 }

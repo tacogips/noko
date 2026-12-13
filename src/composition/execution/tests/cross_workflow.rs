@@ -26,6 +26,7 @@ use noko_session::{
     AdapterError, AdapterFuture, ExecutionStatus, FailureKind, NodeOutcome, NodePayload, SessionId,
     SessionSnapshot, SessionStatus, SessionStore, StoreError,
 };
+use noko_sqlitex::turso::params;
 use serde_json::{Value, json};
 mod branch_calls;
 mod call_free;
@@ -220,7 +221,7 @@ fn only_session(execution: &LocalExecution, workflow: &str) -> SessionId {
             tx.connection()
                 .query_row(
                     "SELECT session_id FROM workflow_execution_owners WHERE workflow_name=?1",
-                    [workflow],
+                    params![workflow],
                     |row| row.get(0),
                 )
                 .map_err(|error| StoreError::Backend(error.to_string()))

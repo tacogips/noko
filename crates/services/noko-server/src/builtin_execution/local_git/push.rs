@@ -390,6 +390,7 @@ mod tests {
         MessageLifecycleStatus, PluginExecutionIdentity, SessionId, SessionSnapshot, SessionStatus,
         SessionStore, StepExecution, WorkflowMessage,
     };
+    use noko_sqlitex::turso::params;
     use noko_store_sqlite::attempt_proof::{self, ClaimedStore};
     use noko_workflow::{
         model::{NodeId, PluginId, StepId, WorkflowDefinition, WorkflowId},
@@ -599,11 +600,11 @@ mod tests {
         store.immediate_transaction(|tx| {
             tx.connection().execute(
                 "INSERT INTO workflow_attempt_proofs(session_id,attempt_id,owner,settled) VALUES (?1,?2,'owner',1)",
-                (session_id.as_str(), commit_id.as_str()),
+                params![session_id.as_str(), commit_id.as_str()],
             ).unwrap();
             tx.connection().execute(
                 "INSERT INTO workflow_git_attempts(session_id,execution_id,owner,workflow_id,step_id,node_id,route,chain_id,ordinal,capability_digest,state,receipt_json,receipt_digest,journal_key) VALUES (?1,?2,'owner','gitfixture','commit','commit','commit',?3,1,?3,'committed',?4,?5,'key')",
-                (session_id.as_str(), commit_id.as_str(), "a".repeat(64), receipt_bytes, receipt_digest),
+                params![session_id.as_str(), commit_id.as_str(), "a".repeat(64), receipt_bytes, receipt_digest],
             ).unwrap();
             Ok(())
         }).unwrap();

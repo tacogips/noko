@@ -2,6 +2,7 @@ use super::super::super::monitor_target::SessionMonitorTarget;
 use super::*;
 use noko_orchestrator::monitor::instance::MonitorTarget;
 use noko_session::SessionStore;
+use noko_sqlitex::turso::params;
 use std::time::Duration;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -193,7 +194,7 @@ async fn exercise_target(timeout: bool) {
     let (original_admission, restart_admission) = store.transaction(|tx| {
         let bytes: Vec<u8> = tx.connection().query_row(
             "SELECT admission_json FROM workflow_execution_admissions WHERE session_id=?1",
-            [id.as_str()], |row| row.get(0),
+            params![id.as_str()], |row| row.get(0),
         ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
         let original = bytes;
         let mut value: Value = serde_json::from_slice(&original)
@@ -202,7 +203,7 @@ async fn exercise_target(timeout: bool) {
         value["monitorPolicy"] = json!({"enabled": true, "intervalSeconds": 900, "maxInstanceRestarts": 3});
         let bytes = serde_json::to_vec(&value)
             .map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
-        tx.connection().execute("UPDATE workflow_execution_admissions SET admission_json=?2 WHERE session_id=?1", (id.as_str(), &bytes))
+        tx.connection().execute("UPDATE workflow_execution_admissions SET admission_json=?2 WHERE session_id=?1", params![id.as_str(), &bytes])
             .map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
         Ok((original, bytes))
     }).unwrap();
@@ -222,7 +223,7 @@ async fn exercise_target(timeout: bool) {
         .transaction(|tx| {
             tx.connection().execute(
             "UPDATE workflow_execution_admissions SET admission_json=?2 WHERE session_id=?1",
-            (id.as_str(), &original_admission),
+            params![id.as_str(), &original_admission],
         ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
             Ok(())
         })
@@ -249,7 +250,7 @@ async fn exercise_target(timeout: bool) {
             tx.connection()
                 .query_row(
                     "SELECT epoch FROM workflow_monitor_drains WHERE session_id=?1",
-                    [id.as_str()],
+                    params![id.as_str()],
                     |row| row.get(0),
                 )
                 .map_err(|e| noko_session::StoreError::Backend(e.to_string()))
@@ -260,7 +261,7 @@ async fn exercise_target(timeout: bool) {
         .transaction(|tx| {
             tx.connection().execute(
             "UPDATE workflow_execution_admissions SET admission_json=?2 WHERE session_id=?1",
-            (id.as_str(), &restart_admission),
+            params![id.as_str(), &restart_admission],
         ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
             Ok(())
         })
@@ -282,7 +283,7 @@ async fn exercise_target(timeout: bool) {
         .transaction(|tx| {
             tx.connection().query_row(
         "SELECT successor_id FROM workflow_monitor_restarts WHERE session_id=?1 AND epoch=?2",
-        (id.as_str(), drain), |row| row.get(0),
+        params![id.as_str(), drain], |row| row.get(0),
     ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))
         })
         .unwrap();
@@ -307,7 +308,7 @@ async fn wait_for_epoch(store: &SqliteStore, id: &SessionId, after: i64) -> i64 
             let epoch = store.transaction(|tx| {
                 tx.connection().query_row(
                     "SELECT epoch FROM workflow_monitor_authority WHERE session_id=?1 AND active=1",
-                    [id.as_str()], |row| row.get::<_, i64>(0),
+                    params![id.as_str()], |row| row.get::<_, i64>(0),
                 ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))
             });
             if let Ok(epoch) = epoch
@@ -458,7 +459,7 @@ async fn serve_launch_keeps_monitor_policy_after_catalog_disable() {
                     tx.connection()
                         .query_row(
                             "SELECT active FROM workflow_monitor_authority WHERE session_id=?1",
-                            [id.as_str()],
+                            params![id.as_str()],
                             |row| row.get::<_, i64>(0),
                         )
                         .map_err(|e| noko_session::StoreError::Backend(e.to_string()))

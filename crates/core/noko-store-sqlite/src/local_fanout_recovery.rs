@@ -9,7 +9,7 @@ use noko_session::{
     ExecutionId, ExecutionStatus, FailureKind, LocalFanoutWave, NestedInvocationPhase, SessionId,
     SessionSnapshot, SessionStatus, StoreError,
 };
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 
 fn invalid() -> StoreError {
     StoreError::InvocationConflict
@@ -46,7 +46,7 @@ impl SqliteStore {
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM workflow_local_fanout_waves WHERE parent_session_id=?1 AND execution_id=?2)",
                     params![expected.session_id.as_str(), execution.as_str()],
-                    |row| row.get(0),
+                    |row| row.get::<_, i64>(0).map(|v| v != 0),
                 )
                 .map_err(backend)?;
             if pinned {
@@ -71,7 +71,7 @@ impl SqliteStore {
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1 AND owner=?2 AND attempt_id=?3 AND settled=1)",
                     params![expected.session_id.as_str(), owner, execution.as_str()],
-                    |row| row.get(0),
+                    |row| row.get::<_, i64>(0).map(|v| v != 0),
                 )
                 .map_err(backend)?;
             if !proven {
@@ -177,7 +177,7 @@ fn uncertain_callee(tx: &Tx<'_>, wave: &LocalFanoutWave) -> Result<Option<Sessio
             .connection()
             .query_row(
                 &format!("{CALLEE_TREE}SELECT p.session_id FROM workflow_attempt_proofs p JOIN tree ON p.session_id=tree.id WHERE p.settled=0 LIMIT 1"),
-                [child.as_str()],
+                params![child.as_str()],
                 |row| row.get(0),
             )
             .optional()
@@ -240,7 +240,7 @@ fn settle_callee_tree(
         .prepare(&format!("{CALLEE_TREE}SELECT id FROM tree"))
         .map_err(backend)?;
     let ids = statement
-        .query_map([root.as_str()], |row| row.get::<_, String>(0))
+        .query_map(params![root.as_str()], |row| row.get::<_, String>(0))
         .map_err(backend)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(backend)?;

@@ -5,6 +5,7 @@
 mod config_db;
 
 use noko_specialist::store::SqliteSpecialistStore;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::SqliteStore;
 use std::{
     fs,
@@ -58,7 +59,7 @@ impl Fixture {
         let payload =
             serde_json::json!({"state":"succeeded", "detail":"x".repeat(300)}).to_string();
         self.with_store(|s| s.immediate(|tx| {
-            tx.connection().execute("INSERT INTO specialist_outbox(task_id,destination,payload,created_at,operation) VALUES('task-test','tracker',?1,'2026-01-01T00:00:00Z',?2)", [payload.as_str(), operation])?;
+            tx.connection().execute("INSERT INTO specialist_outbox(task_id,destination,payload,created_at,operation) VALUES('task-test','tracker',?1,'2026-01-01T00:00:00Z',?2)", params![payload.as_str(), operation])?;
             Ok(())
         }).unwrap());
     }

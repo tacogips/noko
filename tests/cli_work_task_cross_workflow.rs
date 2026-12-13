@@ -8,6 +8,7 @@ mod common;
 mod work_task_support;
 
 use common::config_db::IsolatedNokoEnv;
+use noko_sqlitex::turso::params;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use work_task_support::{
@@ -167,7 +168,7 @@ fn assert_grand_refused(kind: Grand, reason: &str) {
         db.connection()
             .execute(
                 "UPDATE workflows SET definition_json=?1, digest=?2 WHERE id='grand'",
-                [&definition, &digest],
+                params![&definition, &digest],
             )
             .unwrap();
     } else {

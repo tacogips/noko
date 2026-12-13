@@ -24,6 +24,7 @@ use noko_server::{
     },
 };
 use noko_session::{SessionId, SessionSnapshot, SessionStatus, SessionStore, StepExecution};
+use noko_sqlitex::turso::params;
 use noko_work::{
     enums::TaskState,
     ids::{AttemptId, DecisionId, IntentId, TaskId},
@@ -245,7 +246,7 @@ fn offer(
             tx.connection()
                 .execute(
                     "INSERT INTO work_tasks VALUES('task','intent',1,0,'ready',?1)",
-                    [serde_json::to_string(&task).unwrap()],
+                    params![serde_json::to_string(&task).unwrap()],
                 )
                 .unwrap();
             Ok(())
@@ -479,7 +480,7 @@ async fn a_root_failing_after_a_callee_handover_request_retires_the_request_in_i
         .immediate_transaction(|tx| noko_store_sqlite::session::save(tx, &root))
         .unwrap();
     assert_eq!(pending(&run.store), (1, 1));
-    let cancelled: bool = run.store.transaction(|tx| Ok(tx.connection().query_row("SELECT json_extract(payload_json,'$.cancelled') FROM work_handover_requests WHERE session_id='session'", [], |row| row.get(0)).unwrap())).unwrap();
+    let cancelled: bool = run.store.transaction(|tx| Ok(tx.connection().query_row("SELECT json_extract(payload_json,'$.cancelled') FROM work_handover_requests WHERE session_id='session'", [], |row| row.get::<_, i64>(0).map(|v| v != 0)).unwrap())).unwrap();
     assert!(cancelled);
 }
 

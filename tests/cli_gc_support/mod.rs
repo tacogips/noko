@@ -97,9 +97,15 @@ pub fn store(dir: &Path, sessions: &[(&str, SessionStatus)]) {
 }
 
 pub fn sessions(dir: &Path) -> i64 {
-    noko_store_sqlite::Connection::open(dir.join("runtime-message-log.sqlite"))
-        .unwrap()
-        .query_row("SELECT count(*) FROM workflow_runtime_snapshots", [], |r| {
+    let db = noko_sqlitex::turso::Database::open(
+        &dir.join("runtime-message-log.sqlite"),
+        noko_sqlitex::turso::OpenMode::StrictReadOnly,
+        &noko_sqlitex::turso::SqliteOptions::read_only_default(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
+    db.connection()
+        .query_row("SELECT count(*) FROM workflow_runtime_snapshots", (), |r| {
             r.get(0)
         })
         .unwrap()

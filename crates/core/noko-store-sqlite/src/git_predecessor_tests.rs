@@ -3,10 +3,11 @@ use noko_session::{
     CommunicationId, GitCommitPredecessorRequest, GitRoute, MessageDeliveryKind,
     MessageLifecycleStatus, WorkflowMessage,
 };
+use noko_sqlitex::turso::params;
 
 #[test]
 fn exact_commit_delivery_is_bound_to_active_transport_and_sealed_settlement() {
-    let mut db = Connection::open_in_memory().unwrap();
+    let mut db = crate::test_db::TestDb::open_in_memory().unwrap();
     schemas(&db);
     let (snap, commit) = fixture();
     let t = db.transaction().unwrap();
@@ -102,7 +103,7 @@ fn exact_commit_delivery_is_bound_to_active_transport_and_sealed_settlement() {
     tx.connection()
         .execute(
             "INSERT INTO workflow_claim_protocol(session_id,version) VALUES (?1,1)",
-            [request.transport.session_id.as_str()],
+            params![request.transport.session_id.as_str()],
         )
         .unwrap();
     tx.connection().execute("INSERT INTO workflow_session_claims(session_id,generation,owner,phase,execution_id) VALUES (?1,'generation','owner','active',?2)", params![request.transport.session_id.as_str(),request.transport.execution_id.as_str()]).unwrap();
@@ -115,13 +116,13 @@ fn exact_commit_delivery_is_bound_to_active_transport_and_sealed_settlement() {
     tx.connection()
         .execute(
             "DELETE FROM workflow_session_claims WHERE session_id=?1",
-            [request.transport.session_id.as_str()],
+            params![request.transport.session_id.as_str()],
         )
         .unwrap();
     tx.connection()
         .execute(
             "DELETE FROM workflow_claim_protocol WHERE session_id=?1",
-            [request.transport.session_id.as_str()],
+            params![request.transport.session_id.as_str()],
         )
         .unwrap();
     // A settled transport retry must not replace the Commit settlement identity.
@@ -151,20 +152,20 @@ fn exact_commit_delivery_is_bound_to_active_transport_and_sealed_settlement() {
     tx.connection()
         .execute(
             "UPDATE workflow_git_attempts SET state='ambiguous' WHERE execution_id=?1",
-            [request.commit_execution_id.as_str()],
+            params![request.commit_execution_id.as_str()],
         )
         .unwrap();
     assert!(read(&request, "owner").is_none());
     tx.connection()
         .execute(
             "UPDATE workflow_git_attempts SET state='committed' WHERE execution_id=?1",
-            [request.commit_execution_id.as_str()],
+            params![request.commit_execution_id.as_str()],
         )
         .unwrap();
     tx.connection()
         .execute(
             "DELETE FROM workflow_attempt_proofs WHERE attempt_id=?1",
-            [request.commit_execution_id.as_str()],
+            params![request.commit_execution_id.as_str()],
         )
         .unwrap();
     assert!(read(&request, "owner").is_none());
@@ -177,7 +178,7 @@ fn exact_commit_delivery_is_bound_to_active_transport_and_sealed_settlement() {
     tx.connection()
         .execute(
             "UPDATE workflow_git_attempts SET receipt_digest='wrong' WHERE execution_id=?1",
-            [request.commit_execution_id.as_str()],
+            params![request.commit_execution_id.as_str()],
         )
         .unwrap();
     assert!(read(&request, "owner").is_none());

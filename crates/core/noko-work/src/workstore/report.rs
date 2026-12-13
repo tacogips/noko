@@ -11,8 +11,8 @@ use noko_session::{
     model::{ExecutionStatus, SessionSnapshot, SessionStatus},
     store::StoreError,
 };
+use noko_sqlitex::turso::{Connection, OptionalExtension, params};
 use noko_store_sqlite::{Tx, session};
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -67,7 +67,7 @@ struct Receipt {
 pub fn lease_fence(tx: &Tx<'_>, attempt_id: &AttemptId) -> Result<u64, TransitionError> {
     let fence: i64 = tx.connection().query_row(
         "SELECT l.fence FROM work_leases l JOIN work_attempts a ON a.session_id=l.session_id WHERE a.attempt_id=?1",
-        [attempt_id.as_str()], |row| row.get(0),
+        params![attempt_id.as_str()], |row| row.get(0),
     ).optional().map_err(backend)?.ok_or(TransitionError::NotFound)?;
     u64::try_from(fence).map_err(backend)
 }
@@ -277,7 +277,7 @@ fn reconcile_inner(
         ).map_err(backend)?;
         conn.execute(
             "UPDATE work_handover_requests SET consumed=1 WHERE session_id=?1 AND consumed=0",
-            [&attempt.session_id],
+            params![&attempt.session_id],
         )
         .map_err(backend)?;
         if cancellation.0 && cancellation.1 {
@@ -490,8 +490,13 @@ fn cancellation_flags(
 ) -> Result<(bool, bool), TransitionError> {
     conn.query_row(
         "SELECT pending,pending_handover FROM work_cancellations WHERE session_id=?1",
-        [session_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        params![session_id],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0).map(|v| v != 0)?,
+                r.get::<_, i64>(1).map(|v| v != 0)?,
+            ))
+        },
     )
     .optional()
     .map(|flags| flags.unwrap_or_default())

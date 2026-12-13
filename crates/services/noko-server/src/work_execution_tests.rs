@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use super::*;
+use noko_sqlitex::turso::params;
 
 use std::{future::Future, num::NonZeroUsize, os::unix::fs::PermissionsExt, pin::Pin, sync::Arc};
 
@@ -198,7 +199,7 @@ async fn graphql_request_during_step(immediate: bool, repeat: bool) {
                 .unwrap();
             conn.execute(
                 "INSERT INTO work_tasks VALUES('task','intent',1,0,'ready',?1)",
-                [serde_json::to_string(&task).unwrap()],
+                params![serde_json::to_string(&task).unwrap()],
             )
             .unwrap();
             Ok(())
@@ -463,7 +464,7 @@ async fn graphql_request_during_step(immediate: bool, repeat: bool) {
                 tx.connection()
                     .execute(
                         "UPDATE work_tasks SET payload_json=?1 WHERE id='task'",
-                        [&saved_task],
+                        params![&saved_task],
                     )
                     .unwrap();
                 Ok(())
@@ -635,7 +636,7 @@ async fn graphql_request_during_step(immediate: bool, repeat: bool) {
                 .connection()
                 .query_row(
                     "SELECT generation, phase FROM workflow_session_claims WHERE session_id=?1",
-                    [resumed.session_id.as_str()],
+                    params![resumed.session_id.as_str()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .unwrap())

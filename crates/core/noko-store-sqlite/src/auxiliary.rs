@@ -1,6 +1,7 @@
 //! Bounds for user-facing web queries.
 use crate::error::backend;
 use noko_session::store::StoreError;
+use noko_sqlitex::turso::params;
 
 /// Validate a bounded summary page size.
 pub fn summary_limit(value: usize) -> Result<usize, StoreError> {
@@ -51,15 +52,15 @@ pub fn startup_identity(
     tx: &crate::tx::Tx<'_>,
     id: &noko_session::model::SessionId,
 ) -> Result<Option<StartupIdentity>, StoreError> {
-    use rusqlite::OptionalExtension;
-    tx.connection().query_row("SELECT session_id,root_session_id,parent_session_id FROM workflow_startup_identities WHERE session_id=?1", [id.as_str()], |r| Ok(StartupIdentity {session_id:r.get(0)?,root_session_id:r.get(1)?,parent_session_id:r.get(2)?})).optional().map_err(backend)
+    use noko_sqlitex::turso::OptionalExtension;
+    tx.connection().query_row("SELECT session_id,root_session_id,parent_session_id FROM workflow_startup_identities WHERE session_id=?1", params![id.as_str()], |r| Ok(StartupIdentity {session_id:r.get(0)?,root_session_id:r.get(1)?,parent_session_id:r.get(2)?})).optional().map_err(backend)
 }
 /// Return at most 200 ordered session identities.
 pub fn summaries(tx: &crate::tx::Tx<'_>, limit: usize) -> Result<Vec<StartupIdentity>, StoreError> {
     let limit = summary_limit(limit)?;
     let mut stmt = tx.connection().prepare("SELECT session_id,root_session_id,parent_session_id FROM workflow_startup_identities ORDER BY session_id LIMIT ?1").map_err(backend)?;
     let rows = stmt
-        .query_map([limit as i64], |r| {
+        .query_map(params![limit as i64], |r| {
             Ok(StartupIdentity {
                 session_id: r.get(0)?,
                 root_session_id: r.get(1)?,

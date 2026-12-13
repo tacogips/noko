@@ -51,9 +51,16 @@ pub(crate) fn tasks(app_root: &Path) -> Result<Value, String> {
     let path = dir.join("tasks.sqlite");
     let clock: Arc<dyn noko_clock::Clock> = Arc::new(noko_clock::SystemClock);
     let _store = noko_tasks::SqliteTaskStore::open(&path, clock).map_err(|e| e.to_string())?;
-    let mut uri = url::Url::from_file_path(&path).map_err(|_| "invalid task database path")?;
-    uri.set_query(Some("mode=ro"));
-    let db = noko_store_sqlite::Connection::open(uri.as_str()).map_err(|e| e.to_string())?;
+    // `tasks.sqlite` stays on the legacy SQLite engine until the task-store
+    // wave migrates it; one engine per live file.
+    let handle = noko_sqlitex::Database::open(
+        &path,
+        noko_sqlitex::OpenMode::StrictReadOnly,
+        &noko_sqlitex::SqliteOptions::read_only_default(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .map_err(|e| e.to_string())?;
+    let db = handle.connection();
     let mut query = db.prepare("SELECT w.id,w.kind,w.title,w.status,w.revision,w.created_at,w.updated_at,e.parent_id,a.origin,a.drone,a.epoch,a.leased_until FROM work_items w LEFT JOIN work_item_edges e ON e.child_id=w.id AND e.is_primary=1 LEFT JOIN autonomous_tasks a ON a.item_id=w.id ORDER BY w.id").map_err(|e| e.to_string())?;
     let mut rows = query.query([]).map_err(|e| e.to_string())?;
     let mut tasks = Vec::<TaskSnapshot>::new();
@@ -149,8 +156,14 @@ mod tests {
         };
         let parent = make("parent", None);
         let child = make("child", Some(parent.id));
-        let db = noko_store_sqlite::Connection::open(path).unwrap();
-        db.execute("INSERT INTO autonomous_tasks(item_id,topic,repo_id,category,priority,deps,zones,approved,origin,epoch,max_attempts,max_merge_failures,drone,leased_until) VALUES (?1,'topic:synthetic','repo','cat',0,'[]','[]',1,?2,4,1,1,'drone',12345)", [child.id.0.to_string(), serde_json::to_string(&noko_tasks::TaskOrigin::Discovery { cycle: 2, drone_id: "drone".into() }).unwrap()]).unwrap();
+        let handle = noko_sqlitex::Database::open(
+            &path,
+            noko_sqlitex::OpenMode::ReadWriteExisting,
+            &noko_sqlitex::SqliteOptions::writable_default(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+        handle.connection().execute("INSERT INTO autonomous_tasks(item_id,topic,repo_id,category,priority,deps,zones,approved,origin,epoch,max_attempts,max_merge_failures,drone,leased_until) VALUES (?1,'topic:synthetic','repo','cat',0,'[]','[]',1,?2,4,1,1,'drone',12345)", [child.id.0.to_string(), serde_json::to_string(&noko_tasks::TaskOrigin::Discovery { cycle: 2, drone_id: "drone".into() }).unwrap()]).unwrap();
         let output: Vec<noko_app_core::tui_bridge::TaskSnapshot> =
             serde_json::from_value(tasks(&root).unwrap()).unwrap();
         let actual = output

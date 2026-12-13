@@ -28,6 +28,7 @@ use noko_session::{
     Attachment, AttachmentProjector, ProjectedAttachment, ProjectionError, SessionId,
     SessionSnapshot, SessionStatus, StepExecution,
 };
+use noko_sqlitex::turso::params;
 use noko_work::{
     enums::TaskState,
     ids::{AttemptId, DecisionId, IntentId, TaskId},
@@ -249,7 +250,7 @@ async fn catalog_handover_runs_only_with_admitted_work_authority() {
             tx.connection()
                 .execute(
                     "INSERT INTO work_tasks VALUES('task','intent',1,0,'ready',?1)",
-                    [serde_json::to_string(&task).unwrap()],
+                    params![serde_json::to_string(&task).unwrap()],
                 )
                 .unwrap();
             Ok(())

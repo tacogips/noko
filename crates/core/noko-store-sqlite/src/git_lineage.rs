@@ -5,7 +5,7 @@ use noko_session::{
     ExecutionId, ExecutionStatus, GitAttemptRecord, GitAttemptRequest, GitDisposition,
     GitFinalizationReceipt, GitLineageError as Error, SessionId, SessionSnapshot, StoreError,
 };
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS workflow_git_attempts (
@@ -75,8 +75,8 @@ fn owned(tx: &Tx<'_>, r: &GitAttemptRequest, owner: &str) -> Result<SessionSnaps
         .connection()
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1)",
-            [r.session_id.as_str()],
-            |row| row.get(0),
+            params![r.session_id.as_str()],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(backend)?;
     if claimed {
@@ -92,7 +92,7 @@ fn check_dispatch_claim(tx: &Tx<'_>, r: &GitAttemptRequest, owner: &str) -> Resu
         .query_row(
             "SELECT CASE WHEN EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1) THEN EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND owner=?2 AND phase='active' AND execution_id=?3) ELSE NOT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND phase IN ('reserved','active')) END",
             params![r.session_id.as_str(), owner, r.execution_id.as_str()],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(backend)?;
     if !bound {
@@ -157,7 +157,7 @@ fn stage_record(
     };
     for e in &snap.executions[..snap.executions.len() - 1] {
         if e.step_id.as_str() == r.step_id && e.status != ExecutionStatus::Completed {
-            let authorized: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM workflow_git_attempts WHERE session_id=?1 AND execution_id=?2 AND chain_id=?3 AND state IN ('no_effect','stopped_unknown'))", params![r.session_id.as_str(),e.execution_id.as_str(),chain_id], |row| row.get(0)).map_err(backend)?;
+            let authorized: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM workflow_git_attempts WHERE session_id=?1 AND execution_id=?2 AND chain_id=?3 AND state IN ('no_effect','stopped_unknown'))", params![r.session_id.as_str(),e.execution_id.as_str(),chain_id], |row| row.get::<_, i64>(0).map(|v| v != 0)).map_err(backend)?;
             if !authorized {
                 return Err(Error::Unresolved);
             }
@@ -197,7 +197,7 @@ pub(crate) fn stage_claimed(
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_session_claims c JOIN workflow_attempt_proofs p ON p.session_id=c.session_id AND p.owner=c.owner AND p.attempt_id=c.execution_id WHERE c.session_id=?1 AND c.owner=?2 AND c.generation=?3 AND c.phase='active' AND c.execution_id=?4 AND p.settled=0)",
                 params![r.session_id.as_str(), owner, generation, r.execution_id.as_str()],
-                |row| row.get(0),
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
             )
             .map_err(backend)?;
         if !active {
@@ -337,7 +337,7 @@ fn settle_inner(
             {
                 return Err(Error::InvocationConflict);
             }
-            let foreign: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM workflow_git_attempts WHERE session_id=?1 AND route=?2 AND journal_key=?3 AND state='committed' AND chain_id<>?4)", params![r.session_id.as_str(),r.route.as_str(),receipt.journal_key,record.chain_id], |row| row.get(0)).map_err(backend)?;
+            let foreign: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM workflow_git_attempts WHERE session_id=?1 AND route=?2 AND journal_key=?3 AND state='committed' AND chain_id<>?4)", params![r.session_id.as_str(),r.route.as_str(),receipt.journal_key,record.chain_id], |row| row.get::<_, i64>(0).map(|v| v != 0)).map_err(backend)?;
             if foreign {
                 return Err(Error::InvocationConflict);
             }
@@ -478,8 +478,8 @@ pub fn adopt_recovery(
             .connection()
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1)",
-                [r.session_id.as_str()],
-                |row| row.get(0),
+                params![r.session_id.as_str()],
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
             )
             .map_err(backend)?;
         if covered {
@@ -488,7 +488,7 @@ pub fn adopt_recovery(
             tx.connection()
                 .execute(
                     "INSERT INTO workflow_claim_protocol(session_id,version) VALUES(?1,1)",
-                    [r.session_id.as_str()],
+                    params![r.session_id.as_str()],
                 )
                 .map_err(backend)?;
         }

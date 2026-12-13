@@ -15,6 +15,7 @@ use noko_retention::{
     family::{ByteKind, Family, FamilyPolicy, Scope, SessionMetadata, SessionStatus},
 };
 use noko_session::{SessionId, SessionSnapshot};
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::Connection;
 use std::{
     collections::BTreeSet,
@@ -33,7 +34,7 @@ impl TaskStateReader for Adapter {
         let attempt_has_state: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_attempts') WHERE name='state')",
             [],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )?;
         let mut stmt = conn
             .prepare("SELECT header_json, length(header_json) FROM workflow_runtime_snapshots")?;
@@ -46,11 +47,11 @@ impl TaskStateReader for Adapter {
             let snapshot: SessionSnapshot = serde_json::from_str(&header)
                 .map_err(|_| FamilyExecutionError::ChangedDuringAdmission)?;
             let id = snapshot.session_id.as_str();
-            let payload_bytes: i64 = conn.query_row("SELECT COALESCE(sum(length(p.payload)),0) FROM workflow_runtime_executions e JOIN workflow_runtime_payloads p ON p.root_session_id=e.root_session_id AND p.sha256=e.payload_sha256 WHERE e.session_id=?1", [id], |r| r.get(0))?;
-            let active_lease: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND phase != 'released')", [id], |r| r.get(0))?;
+            let payload_bytes: i64 = conn.query_row("SELECT COALESCE(sum(length(p.payload)),0) FROM workflow_runtime_executions e JOIN workflow_runtime_payloads p ON p.root_session_id=e.root_session_id AND p.sha256=e.payload_sha256 WHERE e.session_id=?1", params![id], |r| r.get(0))?;
+            let active_lease: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND phase != 'released')", params![id], |r| r.get::<_, i64>(0).map(|v| v != 0))?;
             let active_task = has_active_task(conn, id, attempt_has_state)?;
-            let pending_handover: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?1 AND pending_handover != 0)", [id], |r| r.get(0))?;
-            let pinned: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM definition_pins WHERE session_id=?1 UNION ALL SELECT 1 FROM workflow_loop_baselines WHERE session_id=?1)", [id], |r| r.get(0))?;
+            let pending_handover: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?1 AND pending_handover != 0)", params![id], |r| r.get::<_, i64>(0).map(|v| v != 0))?;
+            let pinned: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM definition_pins WHERE session_id=?1) OR EXISTS(SELECT 1 FROM workflow_loop_baselines WHERE session_id=?1)", params![id], |r| r.get::<_, i64>(0).map(|v| v != 0))?;
             let status = match snapshot.status {
                 noko_session::SessionStatus::Created => SessionStatus::Created,
                 noko_session::SessionStatus::Running => SessionStatus::Running,
@@ -92,7 +93,9 @@ fn has_active_task(
     } else {
         "SELECT EXISTS(SELECT 1 FROM work_attempts WHERE session_id=?1)"
     };
-    Ok(conn.query_row(query, [session_id], |row| row.get(0))?)
+    Ok(conn.query_row(query, params![session_id], |row| {
+        row.get::<_, i64>(0).map(|v| v != 0)
+    })?)
 }
 impl BotRuntimeRowDeleter for Adapter {
     fn delete_runtime_rows(&self, _: &Connection, _: &Family) -> Result<(), FamilyExecutionError> {
@@ -254,17 +257,24 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
 #[cfg(test)]
 mod tests {
     use super::has_active_task;
-    use noko_store_sqlite::Connection;
+    use noko_sqlitex::turso::{Database, SqliteOptions};
 
     #[test]
     fn legacy_and_terminal_attempts_are_handled_conservatively() {
-        let conn = Connection::open_in_memory().unwrap();
+        let options = SqliteOptions {
+            enable_wal: false,
+            multiprocess_wal: false,
+            ..SqliteOptions::default()
+        };
+        let db =
+            Database::open_in_memory(&options, tokio_util::sync::CancellationToken::new()).unwrap();
+        let conn = db.connection();
         conn.execute_batch("CREATE TABLE work_attempts(session_id TEXT PRIMARY KEY); INSERT INTO work_attempts VALUES('legacy');").unwrap();
-        assert!(has_active_task(&conn, "legacy", false).unwrap());
-        assert!(!has_active_task(&conn, "absent", false).unwrap());
+        assert!(has_active_task(conn, "legacy", false).unwrap());
+        assert!(!has_active_task(conn, "absent", false).unwrap());
         conn.execute_batch("ALTER TABLE work_attempts ADD COLUMN state TEXT; INSERT INTO work_attempts VALUES('done','terminal'),('running','running');").unwrap();
-        assert!(has_active_task(&conn, "legacy", true).unwrap());
-        assert!(!has_active_task(&conn, "done", true).unwrap());
-        assert!(has_active_task(&conn, "running", true).unwrap());
+        assert!(has_active_task(conn, "legacy", true).unwrap());
+        assert!(!has_active_task(conn, "done", true).unwrap());
+        assert!(has_active_task(conn, "running", true).unwrap());
     }
 }

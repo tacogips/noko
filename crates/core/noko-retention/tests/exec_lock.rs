@@ -1,17 +1,19 @@
 #![cfg(unix)]
+mod test_db;
 use noko_fsafe::Root;
 use noko_retention::{
     exec_lock::{ExecutionLockError, SessionExecutionLockRegistry},
     triggers::ensure_session_retention_tables,
 };
-use rusqlite::Connection;
+use noko_sqlitex::turso::params;
+use test_db::TestDb;
 
 #[test]
 fn contention_and_retirement_are_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let root_path = dir.path().canonicalize().unwrap();
     let db_path = root_path.join("runtime.db");
-    let conn = Connection::open(&db_path).unwrap();
+    let conn = TestDb::open(&db_path).unwrap();
     ensure_session_retention_tables(&conn).unwrap();
     let registry =
         SessionExecutionLockRegistry::new(Root::open(&root_path, false, None).unwrap(), &db_path);
@@ -30,7 +32,7 @@ fn contention_and_retirement_are_enforced() {
         let id = format!("retired{pending}");
         conn.execute(
             "INSERT INTO session_retention_tombstones VALUES (?1,'w','r','t','a','m',0,?2)",
-            (&id, pending),
+            params![&id, pending],
         )
         .unwrap();
         assert!(matches!(

@@ -1,8 +1,8 @@
 //! Bounded owner- and source-bound reads of terminal workflow sessions.
 use crate::{SqliteStore, session};
 use noko_session::{SessionId, SessionSnapshot, StoreError};
+use noko_sqlitex::turso::params;
 use noko_workflow::model::WorkflowId;
-use rusqlite::params;
 
 impl SqliteStore {
     /// Read at most 100 terminal sessions for an owner, workflow and admitted origin.

@@ -7,7 +7,7 @@ use noko_session::{
     LocalFanoutWave, MessageDeliveryKind, MessageLifecycleStatus, NestedInvocationPhase,
     SessionSnapshot, SessionStatus, StoreError, WorkflowMessage,
 };
-use rusqlite::params;
+use noko_sqlitex::turso::params;
 use serde_json::json;
 
 fn invalid() -> StoreError {
@@ -214,9 +214,9 @@ impl SqliteStore {
             source.metadata = previous.metadata.clone();
             normalized.executions[index] = source;
             if normalized != *expected { return Err(invalid()); }
-            let cancelled: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?1 AND (pending=1 OR pending_handover=1))", params![expected.session_id.as_str()], |row| row.get(0)).map_err(backend)?;
+            let cancelled: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?1 AND (pending=1 OR pending_handover=1))", params![expected.session_id.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0)).map_err(backend)?;
             if cancelled { return Err(StoreError::CancellationPending); }
-            let proven: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM workflow_attempt_proofs p JOIN workflow_session_claims c ON c.session_id=p.session_id AND c.owner=p.owner AND c.execution_id=p.attempt_id WHERE p.session_id=?1 AND p.owner=?2 AND p.attempt_id=?4 AND p.settled=1 AND c.generation=?3 AND c.phase='active')", params![expected.session_id.as_str(), owner, generation, wave.execution.as_str()], |row| row.get(0)).map_err(backend)?;
+            let proven: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM workflow_attempt_proofs p JOIN workflow_session_claims c ON c.session_id=p.session_id AND c.owner=p.owner AND c.execution_id=p.attempt_id WHERE p.session_id=?1 AND p.owner=?2 AND p.attempt_id=?4 AND p.settled=1 AND c.generation=?3 AND c.phase='active')", params![expected.session_id.as_str(), owner, generation, wave.execution.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0)).map_err(backend)?;
             if !proven { return Err(invalid()); }
             let callee = local_fanout::wave_callee(wave)?;
             let mut branches = Vec::with_capacity(wave.branches.len());

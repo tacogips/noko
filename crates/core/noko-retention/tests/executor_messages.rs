@@ -1,4 +1,7 @@
 #![cfg(unix)]
+#[path = "executor_messages/scrub.rs"]
+mod scrub;
+mod test_db;
 use noko_fsafe::Root;
 use noko_retention::{
     exec_lock::{ExecutionLockError, SessionExecutionLockRegistry},
@@ -9,8 +12,9 @@ use noko_retention::{
     },
     family::{ByteKind, Family, FamilyPolicy, Scope, SessionMetadata, SessionStatus},
 };
-use rusqlite::Connection;
+use noko_sqlitex::turso::Connection;
 use std::collections::BTreeSet;
+use test_db::TestDb;
 
 struct Adapter;
 impl TaskStateReader for Adapter {
@@ -62,7 +66,7 @@ fn preview_apply_and_tombstone_fence() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let path = root.join("runtime.db");
-    let c = Connection::open(&path).unwrap();
+    let c = TestDb::open(&path).unwrap();
     c.execute_batch("CREATE TABLE cli_workflow_sessions(session_id TEXT); INSERT INTO cli_workflow_sessions VALUES('s'); CREATE TABLE workflow_messages(workflow_execution_id TEXT, payload_json TEXT, artifact_refs_json TEXT, created_at TEXT); INSERT INTO workflow_messages VALUES('s','abc','[]','1970-01-01 00:00:01'); CREATE TABLE workflow_message_payload_index(workflow_execution_id TEXT); INSERT INTO workflow_message_payload_index VALUES('s');").unwrap();
     let registry =
         SessionExecutionLockRegistry::new(Root::open(&root, false, None).unwrap(), &path);
@@ -137,7 +141,7 @@ struct ChangeBeforeTx(std::path::PathBuf);
 impl RetentionFaultHook for ChangeBeforeTx {
     fn check(&self, point: RetentionFaultPoint) -> Result<(), FamilyExecutionError> {
         if matches!(point, RetentionFaultPoint::BeforeTransaction) {
-            Connection::open(&self.0)?
+            TestDb::open(&self.0)?
                 .execute("UPDATE workflow_messages SET payload_json='changed'", [])?;
         }
         Ok(())
@@ -149,7 +153,7 @@ fn changed_admission_and_lock_contention_protect_rows() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let path = root.join("runtime.db");
-    let c = Connection::open(&path).unwrap();
+    let c = TestDb::open(&path).unwrap();
     c.execute_batch("CREATE TABLE cli_workflow_sessions(session_id TEXT); INSERT INTO cli_workflow_sessions VALUES('s'); CREATE TABLE workflow_messages(workflow_execution_id TEXT, payload_json TEXT, artifact_refs_json TEXT, created_at TEXT); INSERT INTO workflow_messages VALUES('s','abc','[]','1970-01-01 00:00:01');").unwrap();
     let registry =
         SessionExecutionLockRegistry::new(Root::open(&root, false, None).unwrap(), &path);
@@ -203,7 +207,7 @@ fn orphan_cleanup_and_interrupted_message_cleanup() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let path = root.join("runtime.db");
-    let c = Connection::open(&path).unwrap();
+    let c = TestDb::open(&path).unwrap();
     c.execute_batch("CREATE TABLE cli_workflow_sessions(session_id TEXT); INSERT INTO cli_workflow_sessions VALUES('s'); CREATE TABLE workflow_messages(workflow_execution_id TEXT, payload_json TEXT, artifact_refs_json TEXT, created_at TEXT); INSERT INTO workflow_messages VALUES('s','abc','[]','1970-01-01 00:00:01'),('orphan','abc','[]','1970-01-01 00:00:01'); CREATE TABLE session_message_retention_tombstones(session_id TEXT PRIMARY KEY, pruned_at TEXT NOT NULL); INSERT INTO session_message_retention_tombstones VALUES('s','now');").unwrap();
     noko_retention::triggers::ensure_session_retention_tables(&c).unwrap();
     c.execute(
@@ -288,7 +292,7 @@ fn byte_cap_replans_with_retired_orphan_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let path = root.join("runtime.db");
-    let c = Connection::open(&path).unwrap();
+    let c = TestDb::open(&path).unwrap();
     c.execute_batch("CREATE TABLE cli_workflow_sessions(session_id TEXT); INSERT INTO cli_workflow_sessions VALUES('live'); CREATE TABLE workflow_messages(workflow_execution_id TEXT, payload_json TEXT, artifact_refs_json TEXT, created_at TEXT); INSERT INTO workflow_messages VALUES('live','abc','[]','1970-01-01 00:00:01'),('orphan','abc','[]','1970-01-01 00:00:02');").unwrap();
     noko_retention::triggers::ensure_session_retention_tables(&c).unwrap();
     c.execute(

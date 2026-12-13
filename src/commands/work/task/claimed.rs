@@ -4,6 +4,7 @@ use noko_session::{
     SessionSnapshot,
     model::{FailureKind, SessionStatus},
 };
+use noko_sqlitex::turso::params;
 use std::{num::NonZeroUsize, sync::Arc};
 
 pub(super) fn local_host_runtime(
@@ -136,7 +137,7 @@ pub(super) fn release_failed_attempt(
     store.immediate_transaction(|tx| {
         let changed = tx.connection().execute(
             "UPDATE work_leases SET expires_at=?1 WHERE session_id=?2 AND fence=?3 AND state='active' AND credential_digest=?4 AND EXISTS(SELECT 1 FROM work_attempts a JOIN work_tasks t ON t.id=a.task_id WHERE a.session_id=work_leases.session_id AND a.attempt_id=?5 AND a.state IN ('prepared','running') AND t.fence=work_leases.fence)",
-            (expired.to_rfc3339(), session, fence, digest, attempt),
+            params![expired.to_rfc3339(), session, fence, digest, attempt],
         ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
         if changed != 1 { return Err(noko_session::StoreError::InvocationConflict); }
         noko_work::workstore::orphan::fence_orphan(tx, session, now)

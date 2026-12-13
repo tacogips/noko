@@ -7,6 +7,7 @@ use crate::composition::execution::{
     resolve::WorkflowRef,
 };
 use noko_registry::catalog::WorkflowScope;
+use noko_sqlitex::turso::params;
 
 #[test]
 fn env_override_reaches_hosts() {
@@ -123,7 +124,7 @@ async fn agent_resume_requires_owned_session_and_matching_node() {
         "source execution not found"
     );
     execution.store.store.transaction(|tx| {
-        tx.connection().execute("UPDATE workflow_execution_owners SET owner='foreign-owner' WHERE session_id=?1", [session.as_str()]).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
+        tx.connection().execute("UPDATE workflow_execution_owners SET owner='foreign-owner' WHERE session_id=?1", params![session.as_str()]).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
         Ok(())
     }).unwrap();
     assert_eq!(

@@ -1,4 +1,5 @@
 #![cfg(unix)]
+mod test_db;
 use noko_fsafe::Root;
 use noko_retention::{
     exec_lock::SessionExecutionLockRegistry,
@@ -12,8 +13,9 @@ use noko_retention::{
         ByteKind, Family, FamilyPolicy, Scope, SessionMetadata, SessionStatus, plan_families,
     },
 };
-use rusqlite::Connection;
+use noko_sqlitex::turso::Connection;
 use std::collections::BTreeSet;
+use test_db::TestDb;
 
 struct Adapter {
     fail_delete: bool,
@@ -76,7 +78,7 @@ fn rollback_and_post_commit_restart_preserve_family_atomicity() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let path = root.join("runtime.db");
-    let conn = Connection::open(&path).unwrap();
+    let conn = TestDb::open(&path).unwrap();
     conn.execute_batch("CREATE TABLE cli_workflow_sessions(session_id TEXT); INSERT INTO cli_workflow_sessions VALUES ('s');").unwrap();
     let registry =
         SessionExecutionLockRegistry::new(Root::open(&root, false, None).unwrap(), &path);
@@ -134,7 +136,7 @@ fn new_lease_aborts_admission_without_writes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let path = root.join("runtime.db");
-    let conn = Connection::open(&path).unwrap();
+    let conn = TestDb::open(&path).unwrap();
     conn.execute_batch("CREATE TABLE cli_workflow_sessions(session_id TEXT); INSERT INTO cli_workflow_sessions VALUES ('s');").unwrap();
     let registry =
         SessionExecutionLockRegistry::new(Root::open(&root, false, None).unwrap(), &path);
@@ -180,6 +182,6 @@ fn new_lease_aborts_admission_without_writes() {
         })
         .unwrap();
     assert_eq!(count, 1);
-    let tombstones: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_retention_tombstones')", [], |r| r.get(0)).unwrap();
+    let tombstones: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_retention_tombstones')", [], |r| r.get::<_, i64>(0).map(|v| v != 0)).unwrap();
     assert!(!tombstones);
 }

@@ -1,5 +1,6 @@
 //! One-use launch authorization and node-start fencing.
 use chrono::{DateTime, SecondsFormat, Utc};
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::Tx;
 
 use super::lease::credential_digest;
@@ -25,14 +26,14 @@ pub fn authorize_launch_issuing_lease_credential(
         reject_pending(tx, session_id)?;
         let changed = conn.execute(
             "UPDATE work_attempts SET launch_phase='authorized', launch_token_digest=NULL, authorized_at=?1, payload_json=CASE WHEN payload_json IS NULL THEN NULL ELSE json_set(payload_json,'$.launch.phase','authorized','$.launch.tokenDigest','','$.launch.authorizedAt',?1,'$.launch.updatedAt',?1) END WHERE session_id=?2 AND state='prepared' AND launch_phase='reserved' AND launch_token_digest=?3 AND EXISTS (SELECT 1 FROM work_leases l JOIN work_tasks t ON t.id=work_attempts.task_id WHERE l.session_id=work_attempts.session_id AND l.state='active' AND l.credential_digest IS NULL AND l.fence=t.fence)",
-            rusqlite::params![now.to_rfc3339_opts(SecondsFormat::Millis, true), session_id, credential_digest(launch_token)],
+            noko_sqlitex::turso::params![now.to_rfc3339_opts(SecondsFormat::Millis, true), session_id, credential_digest(launch_token)],
         ).map_err(backend)?;
         if changed != 1 {
             return Err(WorkStoreError::LaunchTokenInvalid);
         }
         let changed = conn.execute(
             "UPDATE work_leases SET credential_digest=?1 WHERE session_id=?2 AND state='active' AND credential_digest IS NULL",
-            rusqlite::params![credential_digest(lease_credential), session_id],
+            noko_sqlitex::turso::params![credential_digest(lease_credential), session_id],
         ).map_err(backend)?;
         if changed != 1 {
             return Err(WorkStoreError::LaunchTokenInvalid);
@@ -86,7 +87,7 @@ pub fn recover_pre_launch(tx: &Tx<'_>, input: RecoverPreLaunch<'_>) -> Result<()
     reject_pending(tx, input.session_id)?;
     let changed = tx.connection().execute(
         "UPDATE work_attempts SET launch_token_digest=?1, payload_json=json_remove(json_set(payload_json,'$.id',attempt_id,'$.taskId',task_id,'$.sessionId',session_id,'$.generation',generation,'$.state',state,'$.launch.phase',launch_phase,'$.launch.tokenDigest',?1,'$.launch.updatedAt',?2,'$.supersededByFence',superseded_by_fence),'$.launch.authorizedAt','$.launch.nodeStartedAt') WHERE session_id=?3 AND attempt_id=?4 AND task_id=?5 AND state='prepared' AND launch_phase='reserved' AND generation IS NOT NULL AND superseded_by_fence IS NULL AND authorized_at IS NULL AND node_started_at IS NULL AND launch_token_digest=?6 AND payload_json IS NOT NULL AND json_valid(payload_json) AND json_type(payload_json,'$.launch')='object' AND EXISTS (SELECT 1 FROM work_tasks t JOIN work_leases l ON l.session_id=work_attempts.session_id WHERE t.id=work_attempts.task_id AND t.state='running' AND t.version=?7 AND t.fence=?8 AND l.fence=t.fence AND l.state='active' AND l.credential_digest IS NULL AND julianday(l.expires_at)>julianday(?2)) AND EXISTS (SELECT 1 FROM work_evidence e WHERE e.id='evidence-placement-' || work_attempts.attempt_id AND e.task_id=work_attempts.task_id AND e.session_id=work_attempts.session_id AND json_valid(e.payload_json) AND json_extract(e.payload_json,'$.kind')='placement' AND json_extract(e.payload_json,'$.hostId')=?9) AND NOT EXISTS (SELECT 1 FROM work_cancellations c WHERE c.session_id=work_attempts.session_id AND (c.pending != 0 OR c.pending_handover != 0))",
-        rusqlite::params![replacement, input.now.to_rfc3339_opts(SecondsFormat::Millis, true), input.session_id, input.attempt_id, input.task_id, input.expected_token_digest, version, fence, input.host_id],
+        noko_sqlitex::turso::params![replacement, input.now.to_rfc3339_opts(SecondsFormat::Millis, true), input.session_id, input.attempt_id, input.task_id, input.expected_token_digest, version, fence, input.host_id],
     ).map_err(backend)?;
     if changed == 1 {
         Ok(())
@@ -104,7 +105,7 @@ pub fn mark_node_started(
     reject_pending(tx, session_id)?;
     let changed = tx.connection().execute(
         "UPDATE work_attempts SET launch_phase='nodeStarted', state='running', node_started_at=?1, payload_json=CASE WHEN payload_json IS NULL THEN NULL ELSE json_set(payload_json,'$.state','running','$.launch.phase','nodeStarted','$.launch.nodeStartedAt',?1,'$.launch.updatedAt',?1) END WHERE session_id=?2 AND state='prepared' AND launch_phase='authorized' AND EXISTS (SELECT 1 FROM work_leases l JOIN work_tasks t ON t.id=work_attempts.task_id WHERE l.session_id=work_attempts.session_id AND l.state='active' AND l.fence=t.fence)",
-        rusqlite::params![now.to_rfc3339_opts(SecondsFormat::Millis, true), session_id],
+        noko_sqlitex::turso::params![now.to_rfc3339_opts(SecondsFormat::Millis, true), session_id],
     ).map_err(backend)?;
     if changed == 1 {
         Ok(())
@@ -116,7 +117,7 @@ pub fn mark_node_started(
 fn reject_pending(tx: &Tx<'_>, session_id: &str) -> Result<(), WorkStoreError> {
     let pending: bool = tx.connection().query_row(
         "SELECT EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?1 AND (pending != 0 OR pending_handover != 0))",
-        [session_id], |row| row.get(0),
+        params![session_id], |row| row.get::<_, i64>(0).map(|v| v != 0),
     ).map_err(backend)?;
     if pending {
         Err(WorkStoreError::CancellationPending)

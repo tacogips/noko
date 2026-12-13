@@ -6,8 +6,9 @@ use crate::{
     workstore,
 };
 use chrono::{DateTime, Utc};
+use noko_sqlitex::turso::OptionalExtension;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::Tx;
-use rusqlite::OptionalExtension;
 use std::path::{Path, PathBuf};
 
 /// Read-only initialization of a local task execution.
@@ -58,7 +59,7 @@ impl TaskDispatcher {
         };
         let connection = db.connection();
         let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_tasks')", [], |row| row.get(0),
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_tasks')", [], |row| row.get::<_, i64>(0).map(|v| v != 0),
         ).map_err(backend)?;
         if !exists {
             return Ok(None);
@@ -66,7 +67,7 @@ impl TaskDispatcher {
         let json: Option<String> = connection
             .query_row(
                 "SELECT payload_json FROM work_tasks WHERE id=?1",
-                [task_id.as_str()],
+                params![task_id.as_str()],
                 |row| row.get(0),
             )
             .optional()

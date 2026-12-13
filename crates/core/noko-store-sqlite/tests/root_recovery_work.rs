@@ -6,6 +6,7 @@ use noko_session::{
     ExecutionId, ExecutionStatus, SessionId, SessionSnapshot, SessionStatus, StepExecution,
     StoreError,
 };
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{SqliteStore, attempt_proof, schema};
 use noko_workflow::model::{NodeId, StepId, WorkflowId};
 use serde_json::{Value, json};
@@ -91,7 +92,7 @@ fn live_claims(store: &SqliteStore, session: &SessionId) -> i64 {
                 .connection()
                 .query_row(
                     "SELECT COUNT(*) FROM workflow_session_claims WHERE session_id=?1 AND phase!='released'",
-                    [session.as_str()],
+                    params![session.as_str()],
                     |row| row.get(0),
                 )
                 .unwrap())
@@ -106,7 +107,7 @@ fn unsettled_proofs(store: &SqliteStore, session: &SessionId) -> i64 {
                 .connection()
                 .query_row(
                     "SELECT COUNT(*) FROM workflow_attempt_proofs WHERE session_id=?1 AND settled=0",
-                    [session.as_str()],
+                    params![session.as_str()],
                     |row| row.get(0),
                 )
                 .unwrap())

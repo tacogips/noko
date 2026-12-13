@@ -2,7 +2,7 @@
 use crate::SqliteStore;
 use crate::error::backend;
 use noko_session::{model::SessionId, store::StoreError};
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 
 /// Counters and fencing epoch assigned to a monitor attachment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,7 +35,7 @@ impl SqliteStore {
             tx.connection()
                 .execute(
                     "INSERT OR IGNORE INTO workflow_serve_admissions(session_id) VALUES(?1)",
-                    [id.as_str()],
+                    params![id.as_str()],
                 )
                 .map(|_| ())
                 .map_err(backend)
@@ -48,8 +48,8 @@ impl SqliteStore {
             tx.connection()
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM workflow_serve_admissions WHERE session_id=?1)",
-                    [id.as_str()],
-                    |row| row.get(0),
+                    params![id.as_str()],
+                    |row| row.get::<_, i64>(0).map(|v| v != 0),
                 )
                 .map_err(backend)
         })
@@ -91,7 +91,7 @@ impl SqliteStore {
     pub fn monitor_escalation_unchanged(&self, id: &SessionId) -> Result<bool, StoreError> {
         self.transaction(|tx| tx.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM workflow_monitor_escalations e JOIN workflow_runtime_snapshots s ON s.session_id=e.session_id WHERE e.session_id=?1 AND e.snapshot_header=s.header_json)",
-            [id.as_str()], |row| row.get(0),
+            params![id.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0),
         ).map_err(backend))
     }
 
@@ -102,7 +102,7 @@ impl SqliteStore {
             let conn = tx.connection();
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_runtime_snapshots WHERE session_id=?1)",
-                [id.as_str()], |row| row.get(0),
+                params![id.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(backend)?;
             if !exists { return Err(StoreError::NotFound); }
             conn.query_row(
@@ -111,7 +111,7 @@ impl SqliteStore {
                  ON CONFLICT(session_id) DO UPDATE SET epoch=epoch+1,active=1
                  WHERE active=0 AND epoch < 9223372036854775807
                  RETURNING epoch,intervention_count,restart_count",
-                [id.as_str()], |row| Ok(MonitorAuthority { epoch: row.get(0)?, intervention_count: row.get(1)?, restart_count: row.get(2)? }),
+                params![id.as_str()], |row| Ok(MonitorAuthority { epoch: row.get(0)?, intervention_count: row.get(1)?, restart_count: row.get(2)? }),
             ).optional().map_err(backend)
         })
     }

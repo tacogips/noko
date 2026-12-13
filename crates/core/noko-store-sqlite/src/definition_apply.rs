@@ -5,8 +5,8 @@
 use crate::error::backend;
 use crate::{SqliteStore, Tx, session};
 use noko_session::{ExecutionId, ExecutionStatus, SessionId, SessionStatus, StoreError};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use noko_workflow::model::StepId;
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const SCHEMA: &str = "
@@ -107,7 +107,7 @@ fn validate_binding(i: &DefinitionApplyIntent) -> Result<(), StoreError> {
 }
 fn read(tx: &Tx<'_>, id: &SessionId) -> Result<Option<DefinitionApplyRecord>, StoreError> {
     let row: Option<(String, Option<String>, Option<String>)> = tx.connection().query_row(
-        "SELECT r.binding_json,r.result_json,f.transaction_id FROM workflow_definition_apply_receipts r LEFT JOIN workflow_definition_apply_fences f ON f.session_id=r.session_id WHERE r.session_id=?1", [id.as_str()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        "SELECT r.binding_json,r.result_json,f.transaction_id FROM workflow_definition_apply_receipts r LEFT JOIN workflow_definition_apply_fences f ON f.session_id=r.session_id WHERE r.session_id=?1", params![id.as_str()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
     ).optional().map_err(backend)?;
     row.map(|(binding, result, fence)| {
         Ok(DefinitionApplyRecord {
@@ -136,7 +136,7 @@ fn authenticate(tx: &Tx<'_>, intent: &DefinitionApplyIntent) -> Result<(), Store
     {
         return Err(conflict());
     }
-    let cancelled: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?1 AND (pending != 0 OR pending_handover != 0))", [intent.session_id.as_str()], |r| r.get(0)).map_err(backend)?;
+    let cancelled: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?1 AND (pending != 0 OR pending_handover != 0))", params![intent.session_id.as_str()], |r| r.get::<_, i64>(0).map(|v| v != 0)).map_err(backend)?;
     let admission = session::admission::read(tx, &intent.session_id)?.ok_or_else(conflict)?;
     let source = serde_json::json!({"originId":intent.origin_id,"mutableRegistryDigest":intent.registry_digest,"definitionRevision":intent.base_revision});
     if cancelled

@@ -1,5 +1,7 @@
+mod test_db;
 use chrono::DateTime;
 use noko_session::outputschema::ValidatorOptions;
+use noko_sqlitex::turso::{Connection, TransactionBehavior, params};
 use noko_store_sqlite::Tx;
 use noko_work::enums::TaskState;
 use noko_work::error::WorkStoreError;
@@ -11,11 +13,11 @@ use noko_work::workstore::{
     handover::{self, AnswerIds},
     schema,
 };
-use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
+use test_db::TestDb;
 
-fn fixture() -> Connection {
-    let mut conn = Connection::open_in_memory().unwrap();
+fn fixture() -> TestDb {
+    let mut conn = TestDb::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA user_version=13; CREATE TABLE work_attempts(session_id TEXT PRIMARY KEY); CREATE TABLE work_cancellations(session_id TEXT PRIMARY KEY,pending INTEGER NOT NULL DEFAULT 0,pending_handover INTEGER NOT NULL DEFAULT 0);").unwrap();
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -38,7 +40,7 @@ fn fixture() -> Connection {
             [],
         )
         .unwrap();
-    transaction.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,0,'waiting',?1)", [serde_json::to_string(&task).unwrap()]).unwrap();
+    transaction.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,0,'waiting',?1)", params![serde_json::to_string(&task).unwrap()]).unwrap();
     transaction
         .execute(
             "INSERT INTO work_attempts(session_id) VALUES ('session')",

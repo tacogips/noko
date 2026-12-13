@@ -21,9 +21,8 @@ pub enum StoreLayout {
 pub enum StoreLayoutError {
     #[error(
         "unsupported Riela session store layout (generation 13): {}; nothing was removed or \
-         migrated. To migrate it to Noko (irreversible), make the directory mode 0700 and the \
-         database files mode 0600, configure [paths].database in ~/.config/noko/config.toml, \
-         then run `noko session list` and gc",
+         migrated. The storage engine cannot load its stored generated columns, so this \
+         store cannot be migrated in place; keep using Riela for it or move its sessions out",
         .store.display()
     )]
     RielaGeneration13 { store: PathBuf },
@@ -38,7 +37,7 @@ pub enum StoreLayoutError {
     #[error("cannot inspect session store {}: {source}", .store.display())]
     Query {
         store: PathBuf,
-        source: rusqlite::Error,
+        source: noko_sqlitex::turso::SqlitexError,
     },
     #[error("cannot inspect session store {}: {source}", .store.display())]
     Io {
@@ -100,6 +99,11 @@ pub fn admit_db_file(db_path: &Path) -> Result<StoreLayout, StoreLayoutError> {
     let db = match noko_store_sqlite::schema::open_db_file_strict_read_only(db_path) {
         Ok(db) => db,
         Err(StoreError::NotFound) => return Ok(StoreLayout::Absent),
+        Err(source) if is_riela_refusal(&source) => {
+            return Err(StoreLayoutError::RielaGeneration13 {
+                store: db_path.to_owned(),
+            });
+        }
         Err(source) => {
             return Err(StoreLayoutError::Inspect {
                 store: db_path.to_owned(),
@@ -116,25 +120,36 @@ pub fn admit_db_file(db_path: &Path) -> Result<StoreLayout, StoreLayoutError> {
     }
 }
 
+/// Riela generation-13 schemas use stored generated columns, which the Turso
+/// engine refuses to load; that refusal identifies the layout.
+fn is_riela_refusal(error: &StoreError) -> bool {
+    matches!(error, StoreError::Backend(message)
+        if message.contains("enerated columns"))
+}
+
 fn is_riela_generation13(store: &Path) -> Result<bool, StoreLayoutError> {
-    let db = noko_store_sqlite::schema::open_strict_read_only(store).map_err(|source| {
-        StoreLayoutError::Inspect {
-            store: store.to_owned(),
-            source,
+    let db = match noko_store_sqlite::schema::open_strict_read_only(store) {
+        Ok(db) => db,
+        Err(source) if is_riela_refusal(&source) => return Ok(true),
+        Err(source) => {
+            return Err(StoreLayoutError::Inspect {
+                store: store.to_owned(),
+                source,
+            });
         }
-    })?;
+    };
     is_riela_connection(db.connection(), store)
 }
 
 fn is_riela_connection(
-    conn: &rusqlite::Connection,
+    conn: &noko_sqlitex::turso::Connection,
     store: &Path,
 ) -> Result<bool, StoreLayoutError> {
     conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workflow_runtime_snapshots') WHERE name='workflow_execution_id')",
             [],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(|source| StoreLayoutError::Query {
             store: store.to_owned(),
@@ -168,15 +183,16 @@ mod tests {
     #[test]
     fn store_layout_diagnostics_point_to_configuration() {
         let path = PathBuf::from("/example");
-        for error in [
-            StoreLayoutError::RielaGeneration13 {
-                store: path.clone(),
-            },
-            StoreLayoutError::NestedDatabase { store: path },
-        ] {
-            let text = error.to_string();
-            assert!(text.contains("[paths].database"));
-            assert!(!text.contains("--session-store"));
+        let nested = StoreLayoutError::NestedDatabase {
+            store: path.clone(),
         }
+        .to_string();
+        assert!(nested.contains("[paths].database"));
+        assert!(!nested.contains("--session-store"));
+        // Turso cannot load Riela's generated columns, so no migration is offered.
+        let riela = StoreLayoutError::RielaGeneration13 { store: path }.to_string();
+        assert!(riela.contains("cannot be migrated"));
+        assert!(riela.contains("nothing was removed or migrated"));
+        assert!(!riela.contains("--session-store"));
     }
 }

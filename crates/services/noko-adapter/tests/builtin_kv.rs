@@ -363,8 +363,16 @@ async fn adapter_cancels_set_while_sqlite_write_lock_is_held() {
     .unwrap();
     let store = KvStore::new(owner_root.as_path(), "state").unwrap();
     store.set("flow", "key", &json!(1), "first").unwrap();
-    let lock = rusqlite::Connection::open(owner_root.as_path().join("state.sqlite")).unwrap();
-    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // Hold the write lock through the same Turso multi-process WAL engine the
+    // store uses, so the adapter's writer genuinely waits on it.
+    let lock = noko_sqlitex::turso::Database::open(
+        &owner_root.as_path().join("state.sqlite"),
+        noko_sqlitex::turso::OpenMode::ReadWriteExisting,
+        &noko_sqlitex::turso::SqliteOptions::default(),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    lock.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
 
     let adapter = adapter(&root, "flow", &[]);
     let cancel = CancellationToken::new();
@@ -399,7 +407,7 @@ async fn adapter_cancels_set_while_sqlite_write_lock_is_held() {
         .unwrap()
         .unwrap();
     assert!(result.is_err());
-    lock.execute_batch("ROLLBACK").unwrap();
+    lock.connection().execute_batch("ROLLBACK").unwrap();
     let record = store.get_entry("flow", "key").unwrap().unwrap();
     assert_eq!(record.value, json!(1));
     assert_eq!(record.updated_at, "first");

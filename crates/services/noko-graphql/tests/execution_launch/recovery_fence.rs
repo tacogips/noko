@@ -1,5 +1,6 @@
 use super::*;
 use noko_graphql::execution::ResumeSessionInput;
+use noko_sqlitex::turso::params;
 
 #[tokio::test]
 async fn reopened_pending_session_rejects_resume_before_lock_or_dispatch() {
@@ -117,8 +118,8 @@ async fn resume_settles_inbound_crash_after_commit_before_dispatch() {
         })
         .unwrap();
     store.transaction(|tx| {
-        let protocol: i64 = tx.connection().query_row("SELECT count(*) FROM workflow_claim_protocol WHERE session_id=?1", [id.as_str()], |row| row.get(0)).unwrap();
-        let reserved: i64 = tx.connection().query_row("SELECT count(*) FROM workflow_session_claims WHERE session_id=?1 AND generation='crash-generation' AND phase='reserved'", [id.as_str()], |row| row.get(0)).unwrap();
+        let protocol: i64 = tx.connection().query_row("SELECT count(*) FROM workflow_claim_protocol WHERE session_id=?1", params![id.as_str()], |row| row.get(0)).unwrap();
+        let reserved: i64 = tx.connection().query_row("SELECT count(*) FROM workflow_session_claims WHERE session_id=?1 AND generation='crash-generation' AND phase='reserved'", params![id.as_str()], |row| row.get(0)).unwrap();
         assert_eq!((protocol, reserved), (1, 1));
         Ok(())
     }).unwrap();
@@ -148,7 +149,7 @@ async fn resume_settles_inbound_crash_after_commit_before_dispatch() {
         .transaction(|tx| {
             let (outcome, terminal): (String, Option<i64>) = tx.connection().query_row(
             "SELECT outcome, terminal_at FROM workflow_inbound_receipt_state WHERE session_id=?1",
-            [id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
+            params![id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
             assert_eq!(outcome, "no_effect");
             assert!(terminal.is_some());

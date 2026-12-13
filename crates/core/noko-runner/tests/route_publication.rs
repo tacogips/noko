@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use noko_sqlitex::turso::params;
 use std::{
     collections::BTreeMap,
     fmt::Display,
@@ -119,7 +120,7 @@ impl MonitoredOutput for RouteOutput {
                 "SELECT next_step,label FROM fixture_route_receipts WHERE session=?1 AND execution=?2"
             ).map_err(fixture_store_error)?;
             let key = [snapshot.session_id.as_str(), execution.execution_id.as_str()];
-            let mut rows = statement.query(key).map_err(fixture_store_error)?;
+            let mut rows = statement.query(params![key[0], key[1]]).map_err(fixture_store_error)?;
             let (next_step, label) = if let Some(row) = rows.next().map_err(fixture_store_error)? {
                 (row.get::<_, String>(0).map_err(fixture_store_error)?, row.get::<_, String>(1).map_err(fixture_store_error)?)
             } else {
@@ -133,7 +134,7 @@ impl MonitoredOutput for RouteOutput {
                 };
                 conn.execute(
                     "INSERT INTO fixture_route_receipts VALUES (?1,?2,?3,?4)",
-                    [key[0], key[1], "end", label],
+                    params![key[0], key[1], "end", label],
                 ).map_err(fixture_store_error)?;
                 ("end".into(), label.into())
             };

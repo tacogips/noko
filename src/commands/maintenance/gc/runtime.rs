@@ -297,11 +297,22 @@ pub(super) fn run_store(target: &Target, policy: &Policy, dry: bool) -> Result<S
         .map_err(|e| e.to_string())?;
     outcome.skipped_artifacts = adapter.artifacts.skipped();
     if !dry {
-        outcome.reclamation.push(ReclamationReport::observe(
-            database,
-            file_bytes_before,
-            results,
-        ));
+        let physical_scrub_pending = outcome
+            .results
+            .as_ref()
+            .is_some_and(|r| r.physical_scrub_pending)
+            || outcome
+                .messages
+                .as_ref()
+                .is_some_and(|r| r.physical_scrub_pending);
+        outcome
+            .reclamation
+            .push(ReclamationReport::observe_with_scrub_pending(
+                database,
+                file_bytes_before,
+                results,
+                physical_scrub_pending,
+            ));
     }
     Ok(outcome)
 }
@@ -321,6 +332,7 @@ fn category(report: &RetentionReport, policy: &CategoryPolicy) -> CategoryReport
     value.pending_cleanup_count = report.pending_cleanup_count;
     value.work_limit_reached = report.work_limit_reached;
     value.orphan_session_count = report.orphan_sessions as u64;
+    value.physical_scrub_pending = report.physical_scrub_pending;
     value.protect(&report.protected);
     value
 }
@@ -436,10 +448,15 @@ fn add(total: &mut Option<RetentionReport>, next: &RetentionReport) {
     total.remaining_bytes = total.remaining_bytes.saturating_add(next.remaining_bytes);
     total.cap_achieved &= next.cap_achieved;
     total.work_limit_reached |= next.work_limit_reached;
+    total.physical_scrub_pending |= next.physical_scrub_pending;
 }
 
 fn legacy(r: &RetentionReport) -> serde_json::Value {
-    serde_json::json!({"state":"active","selectedFamilies":r.selected_families,"deletedFamilies":r.deleted_families,"protectedFamilies":r.protected_families,"beforeBytes":r.before_bytes,"remainingBytes":r.remaining_bytes,"capAchieved":r.cap_achieved,"workLimitReached":r.work_limit_reached,"executionLocked":r.execution_locked,"changedDuringAdmission":r.changed_during_admission,"pendingCleanup":r.pending_cleanup_count})
+    let mut value = serde_json::json!({"state":"active","selectedFamilies":r.selected_families,"deletedFamilies":r.deleted_families,"protectedFamilies":r.protected_families,"beforeBytes":r.before_bytes,"remainingBytes":r.remaining_bytes,"capAchieved":r.cap_achieved,"workLimitReached":r.work_limit_reached,"executionLocked":r.execution_locked,"changedDuringAdmission":r.changed_during_admission,"pendingCleanup":r.pending_cleanup_count});
+    if r.physical_scrub_pending {
+        value["physicalScrubPending"] = serde_json::Value::Bool(true);
+    }
+    value
 }
 fn inactive(state: &str) -> serde_json::Value {
     serde_json::json!({"state":state,"selectedFamilies":0,"deletedFamilies":0,"protectedFamilies":0,"beforeBytes":0,"remainingBytes":0,"capAchieved":true})

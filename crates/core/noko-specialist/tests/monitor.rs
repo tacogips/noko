@@ -1,7 +1,9 @@
+mod test_db;
 use chrono::{Duration, TimeZone, Utc};
 use noko_specialist::monitor::{
     MonitorDecision, ObservationFreshness, classify_observation, decide_monitor_poll,
 };
+use test_db::TestDb;
 
 #[test]
 fn token_and_binding_precede_cancellation() {
@@ -51,7 +53,7 @@ fn observation_freshness_boundary() {
 #[test]
 fn rejected_and_unbound_polls_do_not_mutate_heartbeat() {
     use noko_specialist::monitor::{create_monitor_tx, init_monitor_schema_tx, poll_monitor_tx};
-    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = TestDb::open_in_memory().unwrap();
     let transaction = conn.transaction().unwrap();
     let mut tx = noko_store_sqlite::Tx::new(&transaction);
     init_monitor_schema_tx(&mut tx).unwrap();

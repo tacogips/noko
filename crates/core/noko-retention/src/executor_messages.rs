@@ -8,26 +8,42 @@ use crate::{
     family::{Family, FamilyPolicy, Scope, SessionMetadata, SessionStatus, plan_families},
     triggers::ensure_session_retention_triggers,
 };
-use noko_sqlitex::{Database, OpenMode, SqliteOptions};
-use rusqlite::{Connection, TransactionBehavior};
+use noko_sqlitex::turso::{Connection, TransactionBehavior, params};
+use noko_sqlitex::turso::{Database, OpenMode, SqliteOptions};
 use std::collections::BTreeSet;
 use tokio_util::sync::CancellationToken;
 
-fn exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+fn exists(conn: &Connection, table: &str) -> Result<bool, noko_sqlitex::turso::SqlitexError> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-        [table],
-        |r| r.get(0),
+        params![table],
+        |r| r.get::<_, i64>(0).map(|v| v != 0),
     )
 }
-fn delete_messages(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+/// Delete one session's message rows, returning how many rows were removed.
+fn delete_messages(
+    conn: &Connection,
+    id: &str,
+) -> Result<usize, noko_sqlitex::turso::SqlitexError> {
+    let mut removed = 0;
     for table in ["workflow_message_payload_index", "workflow_messages"] {
         if exists(conn, table)? {
-            conn.execute(
+            removed += conn.execute(
                 &format!("DELETE FROM {table} WHERE workflow_execution_id=?1"),
-                [id],
+                params![id],
             )?;
         }
+    }
+    Ok(removed)
+}
+
+/// Mark durable physical erasure pending when this transaction removed payload rows.
+fn mark_if_removed(
+    conn: &Connection,
+    removed: usize,
+) -> Result<(), noko_sqlitex::turso::SqlitexError> {
+    if removed > 0 {
+        crate::scrub::mark_pending(conn)?;
     }
     Ok(())
 }
@@ -59,18 +75,12 @@ pub fn execute_message_family(
     adapters
         .fault
         .check(RetentionFaultPoint::BeforeTransaction)?;
-    let mut db = Database::open(
-        registry.database(),
-        OpenMode::ReadWriteCreate,
-        &SqliteOptions::writable_default(),
-        CancellationToken::new(),
-    )?;
-    db.connection().execute_batch("PRAGMA secure_delete=ON")?;
+    let mut db = noko_store_sqlite::schema::open_live_writable(registry.database())?;
     let tx = db
         .connection_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    ensure_session_retention_triggers(&tx)?;
-    let current = metadata(&tx, adapters.reader)?;
+    ensure_session_retention_triggers(tx.connection())?;
+    let current = metadata(tx.connection(), adapters.reader)?;
     let fresh = plan_families(current, &policy(policy_in), now)
         .map_err(|_| FamilyExecutionError::ChangedDuringAdmission)?;
     let actual = fresh
@@ -81,12 +91,14 @@ pub fn execute_message_family(
     if actual.members != expected.members || actual.bytes != expected.bytes {
         return Err(FamilyExecutionError::ChangedDuringAdmission);
     }
+    let mut removed = 0;
     for member in &actual.members {
         let bytes =
             i64::try_from(member.message_bytes).map_err(|_| FamilyExecutionError::InvalidBytes)?;
-        tx.execute("INSERT INTO session_message_retention_tombstones(session_id,workflow_id,pruned_at,message_bytes) VALUES (?1,?2,?3,?4)", (&member.session_id, &member.workflow_id, context.pruned_at, bytes))?;
-        delete_messages(&tx, &member.session_id)?;
+        tx.execute("INSERT INTO session_message_retention_tombstones(session_id,workflow_id,pruned_at,message_bytes) VALUES (?1,?2,?3,?4)", noko_sqlitex::turso::params![member.session_id, member.workflow_id, context.pruned_at, bytes])?;
+        removed += delete_messages(tx.connection(), &member.session_id)?;
     }
+    mark_if_removed(tx.connection(), removed)?;
     tx.commit()?;
     drop(guards);
     Ok(())
@@ -179,9 +191,11 @@ pub fn run_messages(run: &RetentionRun<'_>) -> Result<RetentionReport, Retention
         return Err(RetentionExecutionError::ForeignDatabase);
     }
     drop(db);
-    if !run.dry_run {
-        recover_tombstoned_messages(run)?;
-    }
+    let recovered = if run.dry_run {
+        0
+    } else {
+        recover_tombstoned_messages(run)?
+    };
     let db = read()?;
     let (sessions, actual_ids) = metadata_with_reader_ids(db.connection(), run.adapters.reader)?;
     let plan = plan_families(sessions, &policy(run.policy), run.now)
@@ -244,6 +258,17 @@ pub fn run_messages(run: &RetentionRun<'_>) -> Result<RetentionReport, Retention
         )
         .map_err(|_| RetentionExecutionError::InvalidPolicyOrMetadata)?
         .before_bytes;
+        drop(db);
+        // Every message handle and lock guard is released before finalization.
+        run.adapters
+            .fault
+            .check(RetentionFaultPoint::BeforeFinalCompaction)?;
+        // Every removing transaction committed a durable marker; finalization
+        // also completes a scrub deferred by an earlier contended run.
+        report.physical_scrub_pending =
+            crate::scrub::finalize_physical_scrub(run.registry.database(), recovered > 0)?;
+    } else {
+        report.physical_scrub_pending = crate::scrub::read_pending(run.registry.database())?;
     }
     report.cap_achieved = run
         .policy
@@ -258,46 +283,41 @@ fn execute_orphan(run: &RetentionRun<'_>, family: &Family) -> Result<(), FamilyE
     run.adapters
         .fault
         .check(RetentionFaultPoint::BeforeTransaction)?;
-    let mut db = Database::open(
-        run.registry.database(),
-        OpenMode::ReadWriteCreate,
-        &SqliteOptions::writable_default(),
-        CancellationToken::new(),
-    )?;
-    db.connection().execute_batch("PRAGMA secure_delete=ON")?;
+    let mut db = noko_store_sqlite::schema::open_live_writable(run.registry.database())?;
     let tx = db
         .connection_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    ensure_session_retention_triggers(&tx)?;
+    ensure_session_retention_triggers(tx.connection())?;
     let retired: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_retention_tombstones WHERE session_id=?1)",
-        [id],
-        |r| r.get(0),
+        params![id],
+        |r| r.get::<_, i64>(0).map(|v| v != 0),
     )?;
     if !retired
         || run
             .adapters
             .reader
-            .sessions(&tx)?
+            .sessions(tx.connection())?
             .iter()
             .any(|s| s.session_id == *id)
     {
         return Err(FamilyExecutionError::ChangedDuringAdmission);
     }
     let (updated, bytes): (Option<i64>, Option<i64>) = tx.query_row(
-        "SELECT max(CAST(strftime('%s', created_at) AS INTEGER)), sum(length(CAST(payload_json AS BLOB)) + length(CAST(artifact_refs_json AS BLOB))) FROM workflow_messages WHERE workflow_execution_id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        "SELECT max(CAST(strftime('%s', created_at) AS INTEGER)), sum(length(CAST(payload_json AS BLOB)) + length(CAST(artifact_refs_json AS BLOB))) FROM workflow_messages WHERE workflow_execution_id=?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     if updated != family.updated_at
         || bytes.and_then(|b| u64::try_from(b).ok()) != Some(family.bytes)
     {
         return Err(FamilyExecutionError::ChangedDuringAdmission);
     }
-    delete_messages(&tx, id)?;
+    let removed = delete_messages(tx.connection(), id)?;
+    mark_if_removed(tx.connection(), removed)?;
     tx.commit()?;
     Ok(())
 }
 
 // A prior interrupted or legacy cleanup may leave rows behind a durable fence.
-fn recover_tombstoned_messages(run: &RetentionRun<'_>) -> Result<(), RetentionExecutionError> {
+fn recover_tombstoned_messages(run: &RetentionRun<'_>) -> Result<usize, RetentionExecutionError> {
     let db = Database::open(
         run.registry.database(),
         OpenMode::StrictReadOnly,
@@ -307,42 +327,39 @@ fn recover_tombstoned_messages(run: &RetentionRun<'_>) -> Result<(), RetentionEx
     if !exists(db.connection(), "session_message_retention_tombstones")?
         || !exists(db.connection(), "workflow_messages")?
     {
-        return Ok(());
+        return Ok(0);
     }
     let mut statement = db.connection().prepare("SELECT DISTINCT t.session_id FROM session_message_retention_tombstones t JOIN workflow_messages m ON m.workflow_execution_id=t.session_id ORDER BY t.session_id LIMIT ?1")?;
     let ids = statement
         .query_map(
-            [i64::try_from(run.policy.family_limit).unwrap_or(i64::MAX)],
+            params![i64::try_from(run.policy.family_limit).unwrap_or(i64::MAX)],
             |r| r.get::<_, String>(0),
         )?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
     drop(db);
+    let mut recovered = 0;
     for id in ids {
         let _guard = match run.registry.acquire_file(&id) {
             Ok(g) => g,
             Err(ExecutionLockError::Contended) => continue,
             Err(e) => return Err(FamilyExecutionError::Lock(e).into()),
         };
-        let mut db = Database::open(
-            run.registry.database(),
-            OpenMode::ReadWriteCreate,
-            &SqliteOptions::writable_default(),
-            CancellationToken::new(),
-        )?;
-        db.connection().execute_batch("PRAGMA secure_delete=ON")?;
+        let mut db = noko_store_sqlite::schema::open_live_writable(run.registry.database())?;
         let tx = db
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let message_retired: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM session_message_retention_tombstones WHERE session_id=?1)",
-            [&id],
-            |r| r.get(0),
+            params![&id],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
         )?;
         if message_retired {
-            delete_messages(&tx, &id)?;
+            let removed = delete_messages(tx.connection(), &id)?;
+            mark_if_removed(tx.connection(), removed)?;
+            recovered += removed;
         }
         tx.commit()?;
     }
-    Ok(())
+    Ok(recovered)
 }

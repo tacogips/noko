@@ -10,6 +10,7 @@ pub mod request;
 pub mod takeover;
 mod terminal_policy;
 mod transition;
+use noko_sqlitex::turso::params;
 pub use transition::TransitionError;
 pub mod schema;
 pub mod start;
@@ -80,15 +81,15 @@ pub fn contains_attempt_session(root: &Path, session_id: &str) -> Result<bool, W
         return Ok(false);
     };
     let conn = db.connection();
-    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_attempts')", [], |row| row.get(0))
+    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_attempts')", [], |row| row.get::<_, i64>(0).map(|v| v != 0))
         .map_err(|error| WorkStoreError::Backend(error.to_string()))?;
     if !exists {
         return Ok(false);
     }
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM work_attempts WHERE session_id=?1)",
-        [session_id],
-        |row| row.get(0),
+        params![session_id],
+        |row| row.get::<_, i64>(0).map(|v| v != 0),
     )
     .map_err(|error| WorkStoreError::Backend(error.to_string()))
 }

@@ -2,6 +2,7 @@
 //!
 //! The Lean task model only contains version, owner and activity; the public
 //! SQLite API additionally validates task state and records an outbox event.
+use noko_sqlitex::turso::params;
 use std::{path::Path, time::Duration};
 
 use chrono::{DateTime, Utc};
@@ -32,7 +33,7 @@ fn rows(db: &noko_store_sqlite::SqliteStore) -> Result<Vec<Value>, String> {
             "SELECT version, COALESCE(owner,''), state IN ('queued','running','needs_clarification','cancel_requested') FROM specialist_tasks ORDER BY task_id"
         ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
         let values = stmt.query_map([], |row| {
-            Ok(json!({"version": row.get::<_, i64>(0)?.to_string(), "owner": row.get::<_, String>(1)?, "active": row.get::<_, bool>(2)?}))
+            Ok(json!({"version": row.get::<_, i64>(0)?.to_string(), "owner": row.get::<_, String>(1)?, "active": row.get::<_, i64>(2).map(|v| v != 0)?}))
         }).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
         values.collect::<Result<Vec<_>, _>>().map_err(|e| noko_session::StoreError::Backend(e.to_string()))
     }).map_err(|e| format!("store: {e}"))
@@ -76,7 +77,7 @@ fn outbox_projection(
             tx.connection()
                 .query_row(
                     "SELECT state,generation,next_retry_at FROM specialist_outbox WHERE seq=?1",
-                    [seq],
+                    params![seq],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .map_err(|e| noko_session::StoreError::Backend(e.to_string()))

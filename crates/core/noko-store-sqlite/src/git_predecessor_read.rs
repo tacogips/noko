@@ -6,7 +6,7 @@ use noko_session::{
     GitFinalizationReceipt, GitLineageError, GitRoute, MessageDeliveryKind, MessageLifecycleStatus,
     SessionStatus, StoreError,
 };
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 
 fn backend(error: impl std::fmt::Display) -> GitLineageError {
     GitLineageError::Store(StoreError::Backend(error.to_string()))
@@ -43,7 +43,7 @@ pub fn read(
     }
     let claim_bound: bool = tx.connection().query_row(
         "SELECT CASE WHEN EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1) THEN EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND owner=?2 AND generation=?3 AND phase='active' AND execution_id=?4) ELSE ?3 IS NULL AND NOT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND phase IN ('reserved','active')) END",
-        params![r.session_id.as_str(), owner, request.claim_generation, r.execution_id.as_str()], |row| row.get(0),
+        params![r.session_id.as_str(), owner, request.claim_generation, r.execution_id.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0),
     ).map_err(backend)?;
     if !claim_bound {
         return Ok(None);
@@ -51,7 +51,7 @@ pub fn read(
     // The route is authenticated by the transport reservation, not by caller text alone.
     let reserved: bool = tx.connection().query_row(
         "SELECT EXISTS(SELECT 1 FROM workflow_git_attempts g JOIN workflow_attempt_proofs p ON p.session_id=g.session_id AND p.attempt_id=g.execution_id AND p.owner=g.owner WHERE g.session_id=?1 AND g.owner=?2 AND g.workflow_id=?3 AND g.step_id=?4 AND g.node_id=?5 AND g.execution_id=?6 AND g.route=?7 AND g.capability_digest=?8 AND g.state='staged' AND p.settled=0)",
-        params![r.session_id.as_str(), owner, r.workflow_id, r.step_id, r.node_id, r.execution_id.as_str(), r.route.as_str(), r.capability_digest], |row| row.get(0),
+        params![r.session_id.as_str(), owner, r.workflow_id, r.step_id, r.node_id, r.execution_id.as_str(), r.route.as_str(), r.capability_digest], |row| row.get::<_, i64>(0).map(|v| v != 0),
     ).map_err(backend)?;
     if !reserved {
         return Ok(None);
@@ -91,7 +91,7 @@ pub fn read(
     for prior in &snapshot.executions[source_index + 1..snapshot.executions.len() - 1] {
         let retry: bool = tx.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM workflow_git_attempts g JOIN workflow_git_attempts current ON current.session_id=g.session_id AND current.chain_id=g.chain_id JOIN workflow_attempt_proofs p ON p.session_id=g.session_id AND p.attempt_id=g.execution_id AND p.owner=g.owner WHERE current.session_id=?1 AND current.execution_id=?2 AND g.execution_id=?3 AND g.owner=?4 AND g.workflow_id=?5 AND g.step_id=?6 AND g.node_id=?7 AND g.route=?8 AND g.ordinal<current.ordinal AND g.state IN ('no_effect','stopped_unknown') AND p.settled=1)",
-            params![r.session_id.as_str(), r.execution_id.as_str(), prior.execution_id.as_str(), owner, r.workflow_id, r.step_id, r.node_id, r.route.as_str()], |row| row.get(0),
+            params![r.session_id.as_str(), r.execution_id.as_str(), prior.execution_id.as_str(), owner, r.workflow_id, r.step_id, r.node_id, r.route.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0),
         ).map_err(backend)?;
         if !retry
             || prior.step_id.as_str() != r.step_id

@@ -1,5 +1,6 @@
 use crate::catalog_fixture::CatalogFixture;
 use noko_server::builtin_execution::WorkflowGrants;
+use noko_sqlitex::turso::params;
 use serde_json::{Value, json};
 
 const IDS: &[&str] = &[
@@ -663,7 +664,7 @@ async fn routine_complete_rejects_foreign_legacy_deactivation_target() {
         noko_store_sqlite::schema::open(&routine_root(&f)).unwrap(),
     );
     store.transaction(|tx| {
-        tx.connection().execute("UPDATE routines SET record = json_set(record, '$.workflow', 'other', '$.deactivate_workflow_on_completion', json('true')) WHERE id = ?1", [created["routineId"].as_str().unwrap()]).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
+        tx.connection().execute("UPDATE routines SET record = json_set(record, '$.workflow', 'other', '$.deactivate_workflow_on_completion', json('true')) WHERE id = ?1", params![created["routineId"].as_str().unwrap()]).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
         Ok(())
     }).unwrap();
     refused(

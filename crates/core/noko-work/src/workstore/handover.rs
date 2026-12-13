@@ -2,8 +2,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use noko_sqlitex::turso::{Connection, OptionalExtension, params};
 use noko_store_sqlite::Tx;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -52,7 +52,7 @@ pub fn latest_handover(
     }
     let id: Option<String> = conn.query_row(
         "SELECT id FROM work_handovers WHERE task_id=?1 ORDER BY json_extract(payload_json,'$.createdAt') DESC, id DESC LIMIT 1",
-        [task_id], |row| row.get(0),
+        params![task_id], |row| row.get(0),
     ).optional().map_err(backend)?;
     id.map(|id| load_verified(conn, &id))
         .transpose()
@@ -107,7 +107,7 @@ pub(super) fn load_verified(
     let row: Option<(String, Option<String>, String, String, String)> = conn
         .query_row(
             "SELECT task_id, session_id, status, json(payload_json), digest FROM work_handovers WHERE id=?1",
-            [id],
+            params![id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()
@@ -363,7 +363,7 @@ pub fn record_answer(
     let (payload, version): (String, i64) = conn
         .query_row(
             "SELECT payload_json, version FROM work_tasks WHERE id=?1 AND state='waiting'",
-            [decision.task_id.as_str()],
+            params![decision.task_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -449,8 +449,8 @@ pub fn record_answer(
 fn table_exists(conn: &Connection, name: &str) -> Result<bool, WorkStoreError> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-        [name],
-        |row| row.get(0),
+        params![name],
+        |row| row.get::<_, i64>(0).map(|v| v != 0),
     )
     .map_err(backend)
 }

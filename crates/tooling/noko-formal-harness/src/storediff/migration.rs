@@ -44,7 +44,7 @@ pub fn replay_observed(sql: &str) -> Result<ReplayObservation, String> {
         conn.execute_batch("PRAGMA foreign_keys=OFF;")
             .map_err(|e| e.to_string())?;
         let tables = {
-            let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").map_err(|e| e.to_string())?;
+            let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso_internal_%'").map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))
                 .map_err(|e| e.to_string())?;

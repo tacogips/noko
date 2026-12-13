@@ -1,11 +1,12 @@
 #![cfg(unix)]
+mod test_db;
 use noko_fsafe::Root;
 use noko_retention::{
     exec_lock::{ExecutionLockError, SessionExecutionLockRegistry},
     executor::{RecoveryError, SecondaryCleanup, resume_pending},
     triggers::ensure_session_retention_tables,
 };
-use rusqlite::Connection;
+use test_db::TestDb;
 
 struct Cleanup(bool);
 impl SecondaryCleanup for Cleanup {
@@ -19,7 +20,7 @@ fn pending_recovery_is_locked_root_checked_and_restartable() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let database = root.join("runtime.db");
-    let conn = Connection::open(&database).unwrap();
+    let conn = TestDb::open(&database).unwrap();
     ensure_session_retention_tables(&conn).unwrap();
     let locks =
         SessionExecutionLockRegistry::new(Root::open(&root, false, None).unwrap(), &database);

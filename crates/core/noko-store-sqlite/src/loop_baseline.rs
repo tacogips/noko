@@ -2,12 +2,13 @@
 use crate::Tx;
 use crate::error::backend;
 use noko_session::StoreError;
-use rusqlite::{Connection, OptionalExtension};
+use noko_sqlitex::turso::params;
+use noko_sqlitex::turso::{Connection, OptionalExtension};
 
 /// Create the baseline table and transfer the legacy singleton without losing it.
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS workflow_loop_baselines (workflow_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, note TEXT)").map_err(backend)?;
-    let legacy: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cli_loop_baseline')", [], |row| row.get(0)).map_err(backend)?;
+    let legacy: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cli_loop_baseline')", [], |row| row.get::<_, i64>(0).map(|v| v != 0)).map_err(backend)?;
     if legacy {
         let count: i64 = conn
             .query_row("SELECT count(*) FROM cli_loop_baseline", [], |row| {
@@ -31,7 +32,7 @@ pub fn get(tx: &Tx<'_>, workflow_id: &str) -> Result<Option<(String, Option<Stri
     tx.connection()
         .query_row(
             "SELECT session_id,note FROM workflow_loop_baselines WHERE workflow_id=?1",
-            [workflow_id],
+            params![workflow_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -45,7 +46,7 @@ pub fn set(
     session_id: &str,
     note: Option<&str>,
 ) -> Result<(), StoreError> {
-    tx.connection().execute("INSERT INTO workflow_loop_baselines(workflow_id,session_id,note) VALUES (?1,?2,?3) ON CONFLICT(workflow_id) DO UPDATE SET session_id=excluded.session_id,note=excluded.note", (workflow_id,session_id,note)).map_err(backend)?;
+    tx.connection().execute("INSERT INTO workflow_loop_baselines(workflow_id,session_id,note) VALUES (?1,?2,?3) ON CONFLICT(workflow_id) DO UPDATE SET session_id=excluded.session_id,note=excluded.note", params![workflow_id,session_id,note]).map_err(backend)?;
     Ok(())
 }
 
@@ -54,7 +55,7 @@ pub fn clear(tx: &Tx<'_>, workflow_id: &str) -> Result<(), StoreError> {
     tx.connection()
         .execute(
             "DELETE FROM workflow_loop_baselines WHERE workflow_id=?1",
-            [workflow_id],
+            params![workflow_id],
         )
         .map_err(backend)?;
     Ok(())
@@ -80,7 +81,7 @@ mod tests {
 
     #[test]
     fn migrates_legacy_and_scopes_baselines() {
-        let mut conn = Connection::open_in_memory().unwrap();
+        let mut conn = crate::test_db::TestDb::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE workflow_runtime_snapshots(session_id TEXT PRIMARY KEY, header_json TEXT NOT NULL); INSERT INTO workflow_runtime_snapshots VALUES('s1','{\"workflowId\":\"wf1\"}'); CREATE TABLE cli_loop_baseline(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, note TEXT); INSERT INTO cli_loop_baseline VALUES(1,'s1','original');").unwrap();
         migrate(&conn).unwrap();
         let transaction = conn.transaction().unwrap();
@@ -97,7 +98,7 @@ mod tests {
 
     #[test]
     fn refuses_to_discard_unresolvable_legacy_baseline() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::test_db::TestDb::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE workflow_runtime_snapshots(session_id TEXT PRIMARY KEY, header_json TEXT NOT NULL); CREATE TABLE cli_loop_baseline(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, note TEXT); INSERT INTO cli_loop_baseline VALUES(1,'missing',NULL);").unwrap();
         assert!(migrate(&conn).is_err());
         let count: i64 = conn

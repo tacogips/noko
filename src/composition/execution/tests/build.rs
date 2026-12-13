@@ -15,6 +15,7 @@ use crate::composition::{
 use noko_graphql::execution::LaunchControls;
 use noko_registry::catalog::WorkflowScope;
 use noko_session::{SessionId, SessionStatus};
+use noko_sqlitex::turso::params;
 use serde_json::json;
 use std::{path::Path, sync::Arc};
 
@@ -150,7 +151,7 @@ fn count_for(store: &noko_store_sqlite::SqliteStore, sql: &str, value: &str) -> 
     store
         .transaction(|tx| {
             tx.connection()
-                .query_row(sql, [value], |row| row.get(0))
+                .query_row(sql, params![value], |row| row.get(0))
                 .map_err(|e| noko_session::StoreError::Backend(e.to_string()))
         })
         .unwrap()
@@ -301,7 +302,7 @@ async fn receipt_rows_written_for_observed_events() {
         .unwrap();
     let count = store.transaction(|tx| tx.connection().query_row(
         "SELECT COUNT(*) FROM workflow_backend_event_receipts WHERE session_id = ?1 AND execution_id = ?2",
-        [launched.session_id.as_str(), step.execution_id.as_str()], |row| row.get::<_, i64>(0)
+        params![launched.session_id.as_str(), step.execution_id.as_str()], |row| row.get::<_, i64>(0)
     ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))).unwrap();
     assert_eq!(count, 1);
 }

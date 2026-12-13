@@ -1,5 +1,6 @@
 //! Connect a single authorized runtime attempt to a sequential runner.
 
+use noko_sqlitex::turso::params;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -213,8 +214,8 @@ fn ensure_timeout_admission(
              JOIN work_tasks t ON t.id=n.task_id AND t.fence=n.fence
              WHERE n.session_id=?1 AND n.task_id=?2 AND n.attempt_id=?3
                AND n.fence=CAST(?4 AS INTEGER) AND n.host_id=?5)",
-            [binding.session_id.as_str(), binding.task_id.as_str(), binding.attempt_id.as_str(), fence.as_str(), binding.host_id.as_str()],
-            |row| row.get(0),
+            params![binding.session_id.as_str(), binding.task_id.as_str(), binding.attempt_id.as_str(), fence.as_str(), binding.host_id.as_str()],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         ).map_err(|_| StoreError::InvalidHistory("handover admission unavailable".into()))?;
         Ok(value)
     }).map_err(|_| RuntimePublisherError::TimeoutAdmissionUnavailable)?;
@@ -364,8 +365,8 @@ impl RuntimeEvidencePublisher {
             let allowed = store.transaction(|tx| {
                 tx.connection().query_row(
                     "SELECT NOT EXISTS(SELECT 1 FROM work_attempts a WHERE a.attempt_id=?1 AND (json_extract(a.payload_json, '$.entry.kind')='takeover' OR EXISTS(SELECT 1 FROM work_handover_requests r WHERE r.session_id=a.session_id AND r.consumed=0)))",
-                    [&binding.attempt_id],
-                    |row| row.get::<_, bool>(0),
+                    params![&binding.attempt_id],
+                    |row| row.get::<_, i64>(0).map(|v| v != 0),
                 ).map_err(|_| StoreError::Backend("handover admission unavailable".into()))
             }).map_err(|_| RuntimePublisherError::Evidence(HandoverErrorCode::Unauthorized))?;
             if !allowed {
@@ -475,7 +476,7 @@ impl RuntimeEvidencePublisher {
                         let now = clock.now().to_rfc3339();
                         let valid: bool = tx.connection().query_row(
                             "SELECT EXISTS(SELECT 1 FROM workflow_execution_admissions d JOIN workflow_execution_owners o ON o.session_id=d.session_id JOIN workflow_session_claims c ON c.session_id=o.session_id AND c.owner=o.owner JOIN work_attempts a ON a.session_id=o.session_id JOIN work_tasks t ON t.id=a.task_id JOIN work_leases l ON l.session_id=a.session_id JOIN work_evidence e ON e.id='evidence-placement-' || a.attempt_id AND e.task_id=a.task_id AND e.session_id=a.session_id WHERE o.session_id=?1 AND o.owner=?2 AND c.generation=?3 AND c.phase='reserved' AND a.task_id=?4 AND a.attempt_id=?5 AND t.fence=CAST(?6 AS INTEGER) AND l.fence=CAST(?6 AS INTEGER) AND l.state='active' AND l.credential_digest=?7 AND julianday(l.expires_at)>julianday(?8) AND json_extract(e.payload_json,'$.hostId')=?9 AND json_extract(d.admission_json,'$.kind')='workStart' AND json_extract(d.admission_json,'$.taskId')=?4 AND json_extract(d.admission_json,'$.attemptId')=?5 AND json_extract(d.admission_json,'$.hostId')=?9 AND json_extract(d.admission_json,'$.claimGeneration')=?3 AND o.workflow_name=?10 AND json_extract(d.admission_json,'$.workflowEvidence')=json(?11) AND json_extract(d.admission_json,'$.fence')=CAST(?6 AS INTEGER) AND json_extract(d.admission_json,'$.sessionId')=?1 AND json_extract(d.admission_json,'$.leaseCredentialDigest')=?7 AND a.state='running' AND a.launch_phase='nodeStarted')",
-                            [session.as_str(), owner, generation, &observer.binding.task_id, &observer.binding.attempt_id, &fence, &credential_digest, &now, &observer.binding.host_id, request.definition.authored().id.as_str(), &evidence], |row| row.get(0),
+                            params![session.as_str(), owner, generation, &observer.binding.task_id, &observer.binding.attempt_id, &fence, &credential_digest, &now, &observer.binding.host_id, request.definition.authored().id.as_str(), &evidence], |row| row.get::<_, i64>(0).map(|v| v != 0),
                         ).map_err(|_| StoreError::InvocationConflict)?;
                         if valid {
                             let current = noko_store_sqlite::session::load(tx, &session)?;

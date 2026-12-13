@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS catalog_authority (
     id           INTEGER PRIMARY KEY CHECK (id = 1),
     authority_id TEXT NOT NULL CHECK (length(authority_id) > 0 AND instr(CAST(authority_id AS BLOB), X'00') = 0),
     created_at   TEXT NOT NULL CHECK (length(created_at) > 0)
-) WITHOUT ROWID;
+);
 
 CREATE TABLE IF NOT EXISTS workflows (
     id                     TEXT PRIMARY KEY NOT NULL
@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS workflows (
             AND source_store_root IS NOT NULL AND length(source_store_root) > 0 AND substr(source_store_root, 1, 1) = '/' AND instr(CAST(source_store_root AS BLOB), X'00') = 0
             AND source_package IS NOT NULL AND length(source_package) > 0 AND instr(CAST(source_package AS BLOB), X'00') = 0)
     )
-) WITHOUT ROWID;
+);
 
 CREATE INDEX IF NOT EXISTS idx_workflows_package_owner
     ON workflows(source_scope, source_store_root, source_package)
@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS workflow_assets (
             AND sha256 IS NULL
             AND content IS NULL)
     )
-) WITHOUT ROWID;
+);
 
 CREATE TABLE IF NOT EXISTS workflow_id_claims (
     workflow_id   TEXT PRIMARY KEY NOT NULL
@@ -117,7 +117,7 @@ CREATE TABLE IF NOT EXISTS workflow_id_claims (
     store_root    TEXT NOT NULL CHECK (length(store_root) > 0 AND substr(store_root, 1, 1) = '/' AND instr(CAST(store_root AS BLOB), X'00') = 0),
     package_name  TEXT NOT NULL CHECK (length(package_name) > 0 AND instr(CAST(package_name AS BLOB), X'00') = 0),
     created_at    TEXT NOT NULL CHECK (length(created_at) > 0)
-) WITHOUT ROWID;
+);
 
 CREATE TABLE IF NOT EXISTS staged_sync_batches (
     sync_tx_id    TEXT PRIMARY KEY NOT NULL CHECK (length(sync_tx_id) > 0),
@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS staged_sync_batches (
     intent_digest TEXT NOT NULL CHECK (length(intent_digest) = 64 AND length(CAST(intent_digest AS BLOB)) = 64 AND intent_digest NOT GLOB '*[^0-9a-f]*'),
     batch_json    TEXT NOT NULL CHECK (length(batch_json) >= 2 AND json_valid(batch_json) = 1 AND json_type(batch_json) = 'object'),
     created_at    TEXT NOT NULL CHECK (length(created_at) > 0)
-) WITHOUT ROWID;
+);
 
 CREATE TABLE IF NOT EXISTS staged_sync_assets (
     sync_tx_id    TEXT NOT NULL REFERENCES staged_sync_batches(sync_tx_id) ON DELETE CASCADE,
@@ -159,7 +159,7 @@ CREATE TABLE IF NOT EXISTS staged_sync_assets (
             AND sha256 IS NULL
             AND content IS NULL)
     )
-) WITHOUT ROWID;
+);
 
 CREATE TABLE IF NOT EXISTS package_sync_state (
     store_scope        TEXT NOT NULL CHECK (store_scope IN ('user', 'project')),
@@ -169,5 +169,5 @@ CREATE TABLE IF NOT EXISTS package_sync_state (
     last_intent_digest TEXT NOT NULL CHECK (length(last_intent_digest) = 64 AND length(CAST(last_intent_digest AS BLOB)) = 64 AND last_intent_digest NOT GLOB '*[^0-9a-f]*'),
     synced_at          TEXT NOT NULL CHECK (length(synced_at) > 0),
     PRIMARY KEY (store_scope, store_root)
-) WITHOUT ROWID;
+);
 "#;

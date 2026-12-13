@@ -6,6 +6,7 @@ use super::*;
 use async_graphql::{EmptySubscription, Request, Schema};
 use noko_graphql::execution::{ExecutionMutation, ExecutionQuery, ResumeSessionInput};
 use noko_retention::exec_lock::SessionExecutionLockRegistry;
+use noko_sqlitex::turso::params;
 use std::time::Duration;
 
 struct Host {
@@ -64,7 +65,7 @@ impl Host {
         self.store
             .immediate_transaction(|tx| {
                 tx.connection()
-                    .query_row(query, [id.as_str()], |row| row.get(0))
+                    .query_row(query, params![id.as_str()], |row| row.get(0))
                     .map_err(|error| noko_session::StoreError::Backend(error.to_string()))
             })
             .unwrap()
@@ -278,7 +279,7 @@ async fn a_work_owned_interrupted_session_is_not_resumed() {
                     "UPDATE workflow_execution_admissions SET admission_json = \
                      CAST(json_set(CAST(admission_json AS TEXT), '$.kind', 'workAttempt') AS BLOB) \
                      WHERE session_id=?1",
-                    [id.as_str()],
+                    params![id.as_str()],
                 )
                 .map_err(|error| noko_session::StoreError::Backend(error.to_string()))?;
             Ok(())

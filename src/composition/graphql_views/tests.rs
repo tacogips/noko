@@ -5,6 +5,7 @@ use noko_graphql::{
     session_views::{SessionViewAction, ViewScope},
 };
 use noko_session::{SessionId, SessionSnapshot, SessionStatus, SessionStore};
+use noko_sqlitex::turso::params;
 use serde_json::json;
 
 fn admin_scope() -> ViewScope {
@@ -256,7 +257,7 @@ fn owner_scopes_hide_foreign_and_unowned_sessions_and_children() {
         store.store.transaction(|tx| {
             tx.connection().execute(
                 "INSERT INTO workflow_execution_owners(session_id, owner, workflow_name) VALUES (?1, ?2, 'flow')",
-                [id, owner],
+                params![id, owner],
             ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
             Ok(())
         }).unwrap();

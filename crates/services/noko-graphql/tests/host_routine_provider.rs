@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use noko_sqlitex::turso::params;
 use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf, sync::Arc};
 
 use async_graphql::{EmptySubscription, Request, Schema, Variables};
@@ -424,7 +425,7 @@ async fn routine_completion_uses_durable_authenticated_owner() {
         Some("alice")
     );
     fixture.store().immediate_transaction(|tx| {
-        tx.connection().execute("UPDATE routines SET record = json_set(record, '$.origin', json_object('source', 'fixture')) WHERE id = ?1", [id]).unwrap();
+        tx.connection().execute("UPDATE routines SET record = json_set(record, '$.origin', json_object('source', 'fixture')) WHERE id = ?1", params![id]).unwrap();
         Ok(())
     }).unwrap();
     let complete = format!(
@@ -554,7 +555,7 @@ async fn routine_access_requires_authenticated_or_locally_trusted_principal() {
             tx.connection()
                 .execute(
                     "UPDATE routines SET record = json_remove(record, '$.owner') WHERE id = ?1",
-                    [unowned_id],
+                    params![unowned_id],
                 )
                 .unwrap();
             Ok(())

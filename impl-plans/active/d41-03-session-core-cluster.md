@@ -128,11 +128,11 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 
 ## 7. Completion Criteria
 
-- [ ] `noko-store-sqlite`, `noko-work`, `noko-specialist`, `noko-retention`, `noko-adapter`, `noko-graphql`, `noko-server`, `noko-formal-harness` (`storediff`/session), `noko-runner` tests, and session/work/specialist `src/` and root `tests/` callers migrated to `noko_sqlitex::turso::*`.
-- [ ] `noko-store-sqlite` read-only inspection uses single-copy pure-RAM `PinnedInspection` -> `Database::open_memory_readonly_snapshot` with zero named disk staging files.
-- [ ] `noko-retention` physical scrubbing covers results AND all 3 messages routes with `finalize_physical_scrub`, strict `pending == 1` vs `pending == 0` ordinary-WAL separation, caller-visible `physical_scrub_pending` / `ReclamationReport::warning` propagation, and all 4 `executor_messages` tests passing.
-- [ ] `tui_snapshot.rs`, `tests/serve_autonomy_e2e.rs:373,465`, and `webhooky_security.rs` temporarily repointed to legacy SQLite `noko_sqlitex::Database` (single engine per live file preserved).
-- [ ] Every touched file is `< 1000` lines; all verification commands exit `0`; progress log updated.
+- [x] `noko-store-sqlite`, `noko-work`, `noko-specialist`, `noko-retention`, `noko-adapter`, `noko-graphql`, `noko-server`, `noko-formal-harness` (`storediff`/session), `noko-runner` tests, and session/work/specialist `src/` and root `tests/` callers migrated to `noko_sqlitex::turso::*`.
+- [x] `noko-store-sqlite` read-only inspection uses single-copy pure-RAM `PinnedInspection` -> `Database::open_memory_readonly_snapshot` with zero named disk staging files.
+- [x] `noko-retention` physical scrubbing covers results AND all 3 messages routes with `finalize_physical_scrub`, strict `pending == 1` vs `pending == 0` ordinary-WAL separation, caller-visible `physical_scrub_pending` / `ReclamationReport::warning` propagation, and all 4 `executor_messages` tests passing.
+- [x] `tui_snapshot.rs`, `tests/serve_autonomy_e2e.rs:373,465`, and `webhooky_security.rs` temporarily repointed to legacy SQLite `noko_sqlitex::Database` (single engine per live file preserved).
+- [x] Every touched file is `< 1000` lines; all verification commands exit `0`; progress log updated.
 
 ## Amendment 2026-12-14 (blocked-wave-scope-or-contract, round 1)
 
@@ -154,6 +154,55 @@ The host is macOS (APFS rejects non-UTF-8 file names), so Linux-only regressions
 
 Both wrapper scripts live in the regenerable `target/zig-cross/` directory and are not committed. The architect verified this path on 2026-12-14 with `run-linux-tests.sh -p noko-fsafe --test shared_wal_lock` (1 passed).
 
+## Implementer notes 2026-12-14
+
+Where the plan met real facade or Turso behaviour, these fail-closed decisions were taken:
+
+1. **Riela generation-13 stores are refused.** Turso 0.8.4 cannot parse `GENERATED ALWAYS AS (...) STORED` columns (or indexed `WITHOUT ROWID` tables), so the captured Riela schemas cannot be materialized or loaded. Store admission of such a file returns an error naming the generated-column limitation, without migrating or writing anything. The tests were rewritten as refusal tests instead of migration tests:
+   - `noko-store-sqlite/tests/riela_gen13.rs`
+   - `noko-runner` `riela_resume` (a real `sqlite3`-built capture now fails at `schema::open`; the file bytes are unchanged and nothing is dispatched)
+   - `noko-formal-harness/tests/interop_session.rs` (the capture is refused and SD-2 replay stays `Err`)
+
+   The Riela import branch in `schema/migrate.rs` still compiles but cannot be reached under Turso. Removing it is left to the owner.
+2. **`WITHOUT ROWID` was dropped** from the gen-15 workflow catalog DDL (`workflows/schema.rs`, `workflows/ephemeral.rs`), because Turso rejects it. Primary keys and uniqueness are unchanged.
+3. **Compound `SELECT` inside `EXISTS` is rewritten as `EXISTS(...) OR EXISTS(...)`** (`payload.rs`, `noko-work` `report/suspension.rs`). Turso rejects compound selects in WHERE subqueries. The result is semantically identical.
+4. **A hot rollback `-journal` fails closed.** A non-empty `-journal` next to a session store is refused before any capture, and no staging file is written. Turso has no rollback-journal recovery.
+5. **`-shm` and `-tshm` are pinned by lstat identity only and never opened.** `PinnedInspection` has five entries: `[main, -wal, -shm, -journal, -tshm]`. Shared-memory rewrites or growth by a live peer are not treated as mutations; replacement or a symlink is.
+6. **In-process liveness registry (`schema/live.rs`).** POSIX fcntl locks are per process, so closing any descriptor on a live inode drops that process's locks.
+   - Every store-admitted writable `Database` is registered by `(dev, ino)` under a global admission mutex.
+   - Lock order is the per-root schema flock first, then the admission mutex.
+   - Read-only inspection of a live inode attaches through the facade's live `query_only` view instead of pinning content descriptors.
+   - `compact::open_exclusive` refuses a registered inode with `Locked`.
+   - New public opener `schema::open_live_writable(path)`, for maintenance callers such as retention and fixtures that must not bypass the registry.
+
+   Residual risk: a facade `Database` opened on a session store outside these openers (raw test writers, other crates) is invisible to the registry.
+7. **`vacuum(path, allow_live_vacuum)` never bypasses the exclusive lock.** `allow_live_vacuum == true` is still fail-closed with "vacuum refused: database is in use". This applies to both in-process (registry) and cross-process peers.
+8. **`ReadOnlyDatabase::transaction()` was added**, replacing rusqlite's `unchecked_transaction` for read-only snapshot callers (`noko-work` `request.rs`).
+9. **The old delete-mode header recheck was removed.** Turso stores are always WAL, and identity plus content is pinned by `PinnedInspection`.
+10. **`noko-specialist` test fixtures open through `noko_store_sqlite::schema::open`** in a private tempdir, because the crate has no `tokio-util` dependency to build a facade `CancellationToken`. Cargo manifests were not touched.
+11. **Turso enforces foreign keys immediately.** `PRAGMA defer_foreign_keys` is silently ignored. The `storediff::work` fixture that re-keyed a task now does insert, re-point, delete.
+12. **Turso adds internal tables for `AUTOINCREMENT`** (`__turso_internal_seq_*`). Table-dropping replay loops (`storediff/migration.rs`, `interop_session`) skip them.
+13. **Turso error text is prefixed** (for example `Turso driver error: reject`). The formal `RemoteReport` adapter accepts the prefixed trigger message.
+14. **Turso leaves `-wal` and `-tshm` files on disk after close.**
+    - Tests that asserted the WAL was absent now compare WAL bytes (or the directory listing) before and after.
+    - The `-tshm` bytes are excluded from file comparisons.
+15. **Retention scrub marking.**
+    - Messages routes mark `pending = 1` only when the transaction removed at least one row.
+    - Results families always mark, because tombstones and payload deletion commit together.
+    - `finalize_physical_scrub` treats the durable marker as authoritative and also completes scrubs deferred by earlier contended runs.
+    - Turso ignores `PRAGMA secure_delete` and cannot run `incremental_vacuum`, so both were removed.
+    - Retention write handles go through `schema::open_live_writable`.
+16. **Cross-wave files repointed to the legacy engine** (single engine per live file):
+    - `src/composition/instances/tui_snapshot.rs`: `StrictReadOnly`, plus a `ReadWriteExisting` test fixture.
+    - `tests/serve_autonomy_e2e.rs`: `ReadWriteExisting`, both sites.
+    - `webhooky_security.rs`: `ReadWriteCreate`.
+17. **Store transactions probe the schema after `BEGIN`.** Turso fails a statement inside an explicit transaction with `SchemaChanged` when another process (for example `noko serve`) changed the schema. The `SqliteStore::transaction` and `immediate_transaction` closures are `FnOnce` and cannot be re-run. The store therefore:
+    - probes `sqlite_schema` right after `BEGIN`;
+    - on a stale schema, rolls back the empty transaction, reparses in autocommit, and retries `BEGIN` (at most 3 times).
+
+    The probe also pins the read snapshot. A schema change while the closure runs still fails closed.
+18. **The Riela refusal is typed, and the operator message changed.** The retention `store_layout` maps the engine's generated-column refusal to `RielaGeneration13`. The message no longer suggests the in-place migration, which is now impossible. `cli_gc_envelope::riela_store_with_private_permissions_can_be_migrated` became `..._is_refused_without_migration`.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored and amended (round 1 `target/d41-03`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
@@ -161,3 +210,44 @@ Both wrapper scripts live in the regenerable `target/zig-cross/` directory and a
 - 2026-12-14 (blocked-wave-scope-or-contract, round 1): Removed `CARGO_TARGET_DIR=target/d41-03`, authorized default Cargo output artifactRoots (`target/debug`, `target/nextest`, `target/CACHEDIR.TAG`), and serialized `dependsOn` (`["d41-01-foundation-sqlitex-turso", "d41-02-memory-turso"]`) to resolve Step 6 build-output conflict.
 
 - 2026-12-14 (architect, outside the workflow amendment budget): Every wave blocked because Cargo and nextest write outside the narrow artifact roots (for example `target/tmp` for integration tests). Replaced the `target/debug`, `target/nextest`, `target/CACHEDIR.TAG` artifact roots and write paths with the whole `target` directory for all D41 plans. Build output under `target/` is regenerable and is never committed. The 30-test compatibility probe suite (`cargo nextest run --offline -p noko-sqlitex --test turso_compat`) passed when the architect ran it.
+
+- 2026-12-14 (implementation, d41-03): Migrated the session-store cluster to `noko_sqlitex::turso`. Deviations and residual risks are in "Implementer notes 2026-12-14" above.
+  - Store:
+    - Pure-RAM `PinnedInspection` (5 entries).
+    - Liveness registry `schema/live.rs`.
+    - `schema/migrate.rs`.
+    - `schema::open_live_writable`.
+    - `SqliteStore` transactions probe the schema after `BEGIN` and retry when it is stale. This fixes cross-process `SchemaChanged` under `noko serve`.
+    - New `tests/turso_guarantees.rs`: crash recovery, multi-process contention, read-only inspection in a 0500 directory, compaction.
+  - Retention:
+    - New `src/scrub.rs` (`mark_pending`, `read_pending`, `finalize_physical_scrub`), wired into results and all three message routes.
+    - `physical_scrub_pending` added to `RetentionReport`, `CategoryReport` and `ReclamationReport::observe_with_scrub_pending`. Root `gc/runtime.rs` propagates it through `add`, `category`, `legacy` and the reclamation report.
+    - Four scrub tests in `tests/executor_messages/scrub.rs`.
+    - Riela stores now map to the typed refusal.
+  - Callers: noko-work, noko-specialist, noko-runner, noko-adapter (`builtin_kv` lock fixture now holds the lock through the Turso facade), noko-graphql, noko-server, noko-formal-harness, root `src/` and `tests/`.
+  - Cross-wave files repointed to legacy `noko_sqlitex::Database`:
+    - `tui_snapshot.rs`
+    - `serve_autonomy_e2e.rs`, both sites
+    - `webhooky_security.rs`
+  - Verification (macOS):
+    - §6.1: `cargo check --all-targets` passes for all 10 crates.
+    - §6.2: executor_messages, 9 passed.
+    - §6.3: store 214, work, specialist and retention 54 passed. Store plus all dependents were rerun after the transaction change: 1483 passed, 4 skipped.
+    - §6.4: noko-adapter, noko-graphql (269) and noko-server (464, 3 skipped) passed.
+    - §6.5: noko-formal-harness passed in full, including `tier1`.
+    - §6.6: noko-runner targets passed.
+    - §6.7: the root filtered set passed, 117 tests including `cli_gc*`, `cli_run_overrides`, `cli_bundle_container_command`, `cli_d39*`, `cli_serve_monitor`, `run_direct`, `serve_autonomy_e2e`, `tui_snapshot`, `busy_turn` and `serve::control`. The last fixes were re-verified by rerunning the failing binaries.
+    - §6.8: clippy `-D warnings` is clean.
+    - §6.9: fmt `--check` is clean.
+    - Every touched file is under 1000 lines, and no Cargo manifests changed.
+  - Linux:
+    - aarch64 cross-clippy `-D warnings` is clean for noko-store-sqlite and noko-retention.
+    - `run-linux-tests.sh -p noko-store-sqlite --test turso_guarantees`: 5 passed.
+    - `run-linux-tests.sh -p noko-retention --test executor_messages`: 9 passed.
+
+
+**Architect ruling 2026-12-14**:
+- Accepted the 18 implementer notes.
+- Refusing Riela generation-13 stores is accepted for now, with the new operator message. Turso 0.8.4 cannot load their stored generated columns. This drops in-place Riela store import and is surfaced to the owner as a behaviour change.
+- The unreachable Riela import branch in `schema/migrate.rs` is removed in d41-10a, unless the owner asks to keep import support through an offline converter.
+- `src/commands/mesh.rs` `unchecked_transaction` on noko-tasks stores is handed to d41-06.
