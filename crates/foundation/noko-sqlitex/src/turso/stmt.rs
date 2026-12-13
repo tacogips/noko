@@ -6,12 +6,18 @@ use turso::core::{Connection as CoreConnection, Statement as CoreStatement, Step
 
 use super::{Params, Row, SqlValue, SqlitexError};
 
+#[cfg(test)]
+thread_local! {
+    static SCHEMA_FAILURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A prepared statement associated with a connection.
 pub struct Statement<'conn> {
     inner: CoreStatement,
     connection: Arc<CoreConnection>,
     cancel: CancellationToken,
     names: Vec<String>,
+    returned_row: bool,
     _connection: PhantomData<&'conn CoreConnection>,
 }
 
@@ -32,6 +38,7 @@ impl<'conn> Statement<'conn> {
             connection,
             cancel,
             names,
+            returned_row: false,
             _connection: PhantomData,
         }
     }
@@ -41,6 +48,7 @@ impl<'conn> Statement<'conn> {
             return Err(SqlitexError::Cancelled);
         }
         self.inner.reset()?;
+        self.returned_row = false;
         self.inner.clear_bindings();
         for (index, value) in params.into_values()?.iter().enumerate() {
             let index = NonZeroUsize::new(index + 1).expect("one-based parameter index");
@@ -49,16 +57,60 @@ impl<'conn> Statement<'conn> {
         Ok(())
     }
 
+    pub(crate) fn tail_offset(&self) -> usize {
+        self.inner.tail_offset()
+    }
+
     fn step(&mut self) -> Result<bool, SqlitexError> {
+        let mut retries = 0;
         loop {
             if self.cancel.is_cancelled() {
                 return Err(SqlitexError::Cancelled);
             }
-            match self.inner.step()? {
-                StepResult::Row => return Ok(true),
+            #[cfg(test)]
+            let injected = SCHEMA_FAILURES.with(|remaining| {
+                let count = remaining.get();
+                if count > 0 {
+                    remaining.set(count - 1);
+                    true
+                } else {
+                    false
+                }
+            });
+            #[cfg(test)]
+            let step = if injected {
+                Err(::turso::core::LimboError::SchemaUpdated)
+            } else {
+                self.inner.step()
+            };
+            #[cfg(not(test))]
+            let step = self.inner.step();
+            let result = match step {
+                Err(::turso::core::LimboError::SchemaUpdated)
+                    if retries < 3 && !self.returned_row && self.connection.get_auto_commit() =>
+                {
+                    retries += 1;
+                    self.inner.reset()?;
+                    self.connection.maybe_reparse_schema()?;
+                    continue;
+                }
+                result => result
+                    .map_err(|error| super::conn::map_cancelled_driver(error, &self.cancel))?,
+            };
+            match result {
+                StepResult::Row => {
+                    self.returned_row = true;
+                    return Ok(true);
+                }
                 StepResult::Done => return Ok(false),
                 StepResult::Interrupt => return Err(SqlitexError::Cancelled),
-                StepResult::Busy => return Err(SqlitexError::Busy),
+                StepResult::Busy => {
+                    return Err(if self.cancel.is_cancelled() {
+                        SqlitexError::Cancelled
+                    } else {
+                        SqlitexError::Busy
+                    });
+                }
                 StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
                     self.inner._io().step()?
                 }
@@ -123,6 +175,8 @@ pub struct Rows<'stmt, 'conn> {
 
 impl Rows<'_, '_> {
     /// Advances to the next row, borrowing it until the next advance.
+    // Iterator cannot express a row borrowing from this call to `next`.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<Row<'_>>, SqlitexError> {
         if self.done {
             return Ok(None);
@@ -170,5 +224,47 @@ where
                 Some(Err(error))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SCHEMA_FAILURES;
+    use crate::turso::{Database, SqliteOptions, params};
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn schema_retry_preserves_bindings_and_bounds_retries() {
+        let opts = SqliteOptions {
+            enable_wal: false,
+            multiprocess_wal: false,
+            require_jsonb: false,
+            ..SqliteOptions::default()
+        };
+        let db = Database::open_in_memory(&opts, CancellationToken::new()).unwrap();
+        SCHEMA_FAILURES.with(|count| count.set(2));
+        assert_eq!(
+            db.connection()
+                .query_row("SELECT ?1", params![17_i64], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            17
+        );
+        SCHEMA_FAILURES.with(|count| count.set(2));
+        db.connection()
+            .execute_batch("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (7)")
+            .unwrap();
+        assert_eq!(
+            db.connection()
+                .query_row("SELECT v FROM t", (), |r| r.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+        SCHEMA_FAILURES.with(|count| count.set(4));
+        assert!(
+            db.connection()
+                .query_row("SELECT 1", (), |r| r.get::<_, i64>(0))
+                .is_err()
+        );
+        SCHEMA_FAILURES.with(|count| count.set(0));
     }
 }

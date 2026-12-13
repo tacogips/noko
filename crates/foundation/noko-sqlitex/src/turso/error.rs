@@ -56,6 +56,22 @@ impl SqlitexError {
     }
 }
 
+/// Converts a missing query row into an optional value.
+pub trait OptionalExtension<T> {
+    /// Returns `None` when the query returned no rows.
+    fn optional(self) -> Result<Option<T>, SqlitexError>;
+}
+
+impl<T> OptionalExtension<T> for Result<T, SqlitexError> {
+    fn optional(self) -> Result<Option<T>, SqlitexError> {
+        match self {
+            Ok(value) => Ok(Some(value)),
+            Err(SqlitexError::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl From<::turso::core::LimboError> for SqlitexError {
     fn from(error: ::turso::core::LimboError) -> Self {
         use ::turso::core::LimboError;
@@ -78,6 +94,21 @@ impl From<::turso::core::LimboError> for SqlitexError {
 mod tests {
     use super::SqlitexError;
     use ::turso::core::LimboError;
+
+    #[test]
+    fn optional_preserves_values_and_non_missing_errors() {
+        use super::OptionalExtension;
+
+        assert!(matches!(Ok::<_, SqlitexError>(7).optional(), Ok(Some(7))));
+        assert!(matches!(
+            Err::<i32, _>(SqlitexError::QueryReturnedNoRows).optional(),
+            Ok(None)
+        ));
+        assert!(matches!(
+            Err::<i32, _>(SqlitexError::Busy).optional(),
+            Err(SqlitexError::Busy)
+        ));
+    }
 
     #[test]
     fn classifies_driver_errors() {

@@ -63,7 +63,10 @@ impl Drop for HoldGuard<'_> {
 }
 
 impl CancelWatcher {
-    pub(crate) fn install(conn: Arc<::turso::core::Connection>, cancel: &CancellationToken) -> Self {
+    pub(crate) fn install(
+        conn: Arc<::turso::core::Connection>,
+        cancel: &CancellationToken,
+    ) -> Self {
         let held = Arc::new(AtomicBool::new(false));
         let progress_held = Arc::clone(&held);
         let progress_cancel = cancel.clone();
@@ -94,7 +97,11 @@ impl CancelWatcher {
     }
 
     pub(crate) fn hold(&self) -> HoldGuard<'_> {
-        let gate = self.target.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let gate = self
+            .target
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.held.store(true, Ordering::Release);
         HoldGuard {
             held: &self.held,

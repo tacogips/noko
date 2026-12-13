@@ -24,14 +24,14 @@ mod identity_read;
 mod ops;
 mod path;
 #[cfg(unix)]
+mod private;
+#[cfg(unix)]
+mod publication;
+#[cfg(unix)]
 pub mod shared_wal;
 #[cfg(not(unix))]
 #[path = "shared_wal_other.rs"]
 pub mod shared_wal;
-#[cfg(unix)]
-mod private;
-#[cfg(unix)]
-mod publication;
 #[cfg(unix)]
 pub use private::{PrivateDirOptions, ensure_private_dir, read_private, write_private};
 #[cfg(unix)]

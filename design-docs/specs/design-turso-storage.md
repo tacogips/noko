@@ -113,7 +113,7 @@ No Turso experimental feature may be enabled in production except the three expl
 - **Mitigations & Required Test Coverage**:
   - `NoFollowIo` enforces kernel `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` on `<db>`, `<db>-wal`, AND `<db>-tshm` (`open_shared_wal_file`) while implementing `supports_shared_wal_coordination() == !self.read_only` via audited `noko_fsafe::shared_wal` primitives.
   - All read-only opens disable `experimental_multiprocess_wal` (`supports_shared_wal_coordination() == false`) and capture `[main, -wal]` into pure-RAM `MemoryReadSnapshot` / `ReadOnlyMemorySnapshotIo` (zero disk staging files, zero `-tshm` access, §5.1).
-  - `noko-sqlitex` retries `LimboError::SchemaUpdated` via `conn.maybe_reparse_schema()`.
+  - `noko-sqlitex` retries `LimboError::SchemaUpdated` via `conn.maybe_reparse_schema()` only for autocommit statements before the first returned row; otherwise it fails closed with a typed schema-changed error and the caller retries the whole transaction.
   - `PinnedInspection` pins `<db>-tshm` by `(dev, ino)` identity and excludes it from `StagedCopy`.
   - Covered by `turso_compat::multiprocess_and_readonly::*` plus crate-level multi-process contention, hard-crash `abort()`, interrupted-open, and concurrent non-mutating read-only inspection tests in `noko-sqlitex`, `noko-store-sqlite`, `noko-memory`, and `noko-bot`.
 
@@ -220,7 +220,7 @@ To avoid async impedance mismatch and keep `noko-sqlitex` at workspace `unsafe_c
   - **Statement stepping invariant (Row 19 caveat)**: `noko_sqlitex::turso::Statement` MUST drive execution via `Statement::step()` or `Statement::run_with_row_callback(...)` — **NEVER `Statement::run_collect_rows()` or `run_ignore_rows()`** (which mis-map `StepResult::Interrupt` to `LimboError::Busy` in `turso_core 0.8.4`).
   - **Cancellation & busy handler**: Cancellation-aware `set_busy_handler` (exponential backoff capped at 25 ms up to `opts.busy_timeout`, checking `CancellationToken` on every tick) + `CancelWatcher` (`Waker` -> `conn.interrupt()` gated by `HoldGuard`, plus `conn.set_progress_handler(1_000, ...)` checking `cancel.is_cancelled()` AND pre-operation `check_cancel(&self.cancel)?`, since `turso_core::Connection::interrupt()` is a no-op when no root statement is active; `Connection::is_interrupted()` checks `cancel.is_cancelled() || inner.is_interrupted()`).
   - `verify_features(conn, opts.require_jsonb)`: verifies `SELECT jsonb('{"a":1}')` (cached via `AtomicU8`); generated-columns probe removed per §3 #13.
-  - On `LimboError::SchemaUpdated` during `prepare`/`step` in `multiprocess_wal` mode, call `conn.maybe_reparse_schema()` and retry transparently (bounded to 3 attempts).
+  - On `LimboError::SchemaUpdated` during `prepare`/`step` in `multiprocess_wal` mode: for an autocommit statement that has not returned a row, call `conn.maybe_reparse_schema()` and retry transparently (bounded to 3 attempts). Inside an explicit transaction or after a returned row, fail closed with a typed schema-changed error; replay there is not safe (Turso 0.8.4 does not reparse inside an active transaction, and replay after a row could duplicate results).
   - `Txn::drop` executes synchronous `ROLLBACK` if not committed.
 
 ### 5.2 `crates/core/noko-memory`: `MemoryStore`, `KvStore`, and Safe-Rust `CacheStore` (`BoundIo`)

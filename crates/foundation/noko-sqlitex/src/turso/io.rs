@@ -93,7 +93,7 @@ impl NoFollowIo {
             return self.main_os.clone();
         }
         if let Some(suffix) = requested.strip_prefix(&self.logical_main)
-            && matches!(suffix, "-wal" | "-tshm" | "-wal-tshm")
+            && matches!(suffix, "-wal" | "-tshm" | "-wal-tshm" | "-journal")
         {
             return append_os_suffix(&self.main_os, suffix);
         }
@@ -212,7 +212,8 @@ impl IO for NoFollowIo {
     }
     fn file_id(&self, path: &str) -> Result<FileId> {
         let native_path = self.resolve_native_path(path);
-        let metadata = fs::symlink_metadata(&native_path).map_err(|error| io_error(error, "file_id"))?;
+        let metadata =
+            fs::symlink_metadata(&native_path).map_err(|error| io_error(error, "file_id"))?;
         if metadata.file_type().is_symlink() {
             self.record_failure(super::SqlitexError::SymlinkRejected(native_path));
             return Err(LimboError::InternalError("symlink rejected".into()));
@@ -353,12 +354,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn native_paths_preserve_non_utf8_main_and_sidecars() {
         let dir = tempfile::tempdir().unwrap();
-        let main = dir.path().join(std::ffi::OsString::from_vec(b"db-\xff".to_vec()));
+        let main = dir
+            .path()
+            .join(std::ffi::OsString::from_vec(b"db-\xff".to_vec()));
         let io = NoFollowIo::from_native_path(main.clone(), true, false, None);
         let logical = io.logical_main();
         io.open_file(logical, OpenFlags::Create | OpenFlags::NoLock, false)
             .unwrap();
-        assert_eq!(io.file_id(logical).unwrap().ino, fs::metadata(&main).unwrap().ino());
+        assert_eq!(
+            io.file_id(logical).unwrap().ino,
+            fs::metadata(&main).unwrap().ino()
+        );
         let wal = format!("{logical}-wal");
         io.open_file(&wal, OpenFlags::Create | OpenFlags::NoLock, false)
             .unwrap();
@@ -375,7 +381,10 @@ mod tests {
         let logical = io.logical_main();
         io.open_file(logical, OpenFlags::Create | OpenFlags::NoLock, false)
             .unwrap();
-        assert_eq!(io.file_id(logical).unwrap().ino, fs::metadata(&main).unwrap().ino());
+        assert_eq!(
+            io.file_id(logical).unwrap().ino,
+            fs::metadata(&main).unwrap().ino()
+        );
         let wal = format!("{logical}-wal");
         io.open_file(&wal, OpenFlags::Create | OpenFlags::NoLock, false)
             .unwrap();

@@ -8,7 +8,11 @@ use noko_fsafe::shared_wal::{file_lock, file_unlock};
 fn whole_file_lock_conflicts_across_processes() {
     const CHILD_PATH: &str = "NOKO_SHARED_WAL_LOCK_TEST_PATH";
     if let Some(path) = std::env::var_os(CHILD_PATH) {
-        let file = OpenOptions::new().read(true).write(true).open(path).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
         let error = file_lock(&file, true).unwrap_err();
         assert!(matches!(
             error.raw_os_error(),

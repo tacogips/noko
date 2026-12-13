@@ -39,9 +39,9 @@ pub fn probe_wal(conn: &Connection) -> Result<(), SqlitexError> {
 
 fn probe_error(error: SqlitexError, feature: &'static str) -> SqlitexError {
     match error {
-        SqlitexError::Driver(_) | SqlitexError::InvalidQuery(_) | SqlitexError::QueryReturnedNoRows => {
-            SqlitexError::MissingFeature(feature)
-        }
+        SqlitexError::Driver(_)
+        | SqlitexError::InvalidQuery(_)
+        | SqlitexError::QueryReturnedNoRows => SqlitexError::MissingFeature(feature),
         other => other,
     }
 }

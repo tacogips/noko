@@ -36,7 +36,7 @@ impl Connection {
                 Err(::turso::core::LimboError::SchemaUpdated) if attempt < 3 => {
                     self.inner.maybe_reparse_schema()?
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(map_cancelled_driver(error, &self.cancel)),
             }
         }
         unreachable!("bounded schema retry")
@@ -59,9 +59,12 @@ impl Connection {
         let mut remaining = sql;
         while !remaining.trim().is_empty() {
             check_cancel(&self.cancel)?;
-            let mut statement = self.inner.prepare(remaining)?;
+            let mut statement = self.prepare(remaining)?;
             let offset = statement.tail_offset();
-            statement.run_with_row_callback(|_| Ok(()))?;
+            {
+                let mut rows = statement.query(())?;
+                while rows.next()?.is_some() {}
+            }
             if offset == 0 || offset > remaining.len() || !remaining.is_char_boundary(offset) {
                 return Err(SqlitexError::InvalidQuery(
                     "invalid statement boundary".into(),
@@ -132,6 +135,22 @@ impl Connection {
             connection: self,
             finished: false,
         })
+    }
+}
+
+pub(crate) fn map_cancelled_driver(
+    error: ::turso::core::LimboError,
+    cancel: &CancellationToken,
+) -> SqlitexError {
+    if cancel.is_cancelled()
+        && matches!(
+            error,
+            ::turso::core::LimboError::Busy | ::turso::core::LimboError::BusySnapshot
+        )
+    {
+        SqlitexError::Cancelled
+    } else {
+        error.into()
     }
 }
 
@@ -259,7 +278,7 @@ impl Database {
         }
         let io = Arc::new(NoFollowIo::from_native_path(
             path.to_path_buf(),
-            opts.nofollow,
+            true,
             mode == OpenMode::ReadWriteExisting,
             expected,
         ));
@@ -286,6 +305,50 @@ impl Database {
         Self::finish_open(db, inner, opts, cancel, true)
     }
 
+    /// Opens a writable database using a caller-provided, prevalidated IO adapter.
+    pub fn open_with_io(
+        io: Arc<dyn ::turso::core::IO>,
+        path: &str,
+        mode: super::OpenMode,
+        opts: &super::SqliteOptions,
+        cancel: CancellationToken,
+    ) -> Result<Self, SqlitexError> {
+        check_cancel(&cancel)?;
+        if opts.enable_vacuum && opts.multiprocess_wal {
+            return Err(SqlitexError::InvalidOptions(
+                "vacuum and multiprocess WAL cannot be combined".into(),
+            ));
+        }
+        if opts.max_supported_version.is_some() {
+            return Err(SqlitexError::InvalidOptions(
+                "custom IO does not support schema-version preflight".into(),
+            ));
+        }
+        let flags = match mode {
+            super::OpenMode::ReadWriteCreate => ::turso::core::OpenFlags::Create,
+            super::OpenMode::ReadWriteExisting => ::turso::core::OpenFlags::empty(),
+            _ => {
+                return Err(SqlitexError::InvalidOptions(
+                    "custom IO only supports writable opens".into(),
+                ));
+            }
+        };
+        let dbopts = ::turso::core::DatabaseOpts::new()
+            .with_multiprocess_wal(opts.multiprocess_wal)
+            .with_vacuum(opts.enable_vacuum)
+            .with_attach(opts.enable_attach);
+        let database = ::turso::core::Database::open_file_with_flags(
+            io,
+            path,
+            flags,
+            dbopts,
+            None,
+            Arc::new(::turso::core::SqliteDialect),
+        )?;
+        let connection = database.connect()?;
+        Self::finish_open(database, connection, opts, cancel, true)
+    }
+
     pub fn open_memory_readonly_snapshot(
         main_bytes: Vec<u8>,
         wal_bytes: Option<Vec<u8>>,
@@ -303,6 +366,11 @@ impl Database {
         cancel: CancellationToken,
     ) -> Result<Self, SqlitexError> {
         check_cancel(&cancel)?;
+        if opts.enable_vacuum && opts.multiprocess_wal {
+            return Err(SqlitexError::InvalidOptions(
+                "vacuum and multiprocess WAL cannot be combined".into(),
+            ));
+        }
         let io = Arc::new(::turso::core::MemoryIO::new());
         let db = ::turso::core::Database::open_file_with_flags(
             io,
