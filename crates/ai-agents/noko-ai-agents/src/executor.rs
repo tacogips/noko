@@ -150,6 +150,12 @@ impl ReadinessChecker for DefaultReadinessChecker {
         if params.protocol_version != AGENT_PROTOCOL_VERSION {
             return ReadinessStatus::Unavailable(ReadinessDetail::UnsupportedVersion);
         }
+        // The Codex driver needs the Unix app-server runtime; elsewhere it can
+        // never open a session, so there is no usable Codex CLI to report.
+        #[cfg(not(unix))]
+        if params.vendor == Vendor::Codex {
+            return ReadinessStatus::Unavailable(ReadinessDetail::MissingExecutable);
+        }
         if params.vendor.is_cli() {
             let executable =
                 resolve_vendor_executable(params.vendor, params.executable.as_deref(), &params.env);
@@ -432,5 +438,25 @@ mod live_follow_up_tests {
             },
         );
         assert!(session.live_follow_up().is_none());
+    }
+}
+
+#[cfg(all(test, not(unix)))]
+mod platform_readiness_tests {
+    use super::*;
+
+    #[test]
+    fn codex_is_never_ready_without_unix_runtime() {
+        let params = ReadinessParams {
+            vendor: Vendor::Codex,
+            protocol_version: AGENT_PROTOCOL_VERSION.into(),
+            executable: Some("codex".into()),
+            api_key_env: None,
+            env: EnvMap::new(),
+        };
+        assert_eq!(
+            DefaultReadinessChecker.readiness(&params),
+            ReadinessStatus::Unavailable(ReadinessDetail::MissingExecutable)
+        );
     }
 }
