@@ -57,6 +57,10 @@
       {
         "decision": "Temporary additive noko_sqlitex::turso::* facade (Wave 1 -> Wave 4) with atomic single-engine cutover waves and externalized testdata/archtest/storage-isolation-bans.toml",
         "rationale": "Keeps every intermediate wave compilable and testable with --locked, guarantees zero mixed-engine access on live tasks.sqlite and replay.sqlite, and achieves zero literal rusqlite matches under crates/ src/ tests/ without weakening CoreIsolation ban coverage."
+      },
+      {
+        "decision": "Amendment 2026-12-13 round 1: authorize plan-disjoint target/d41-* Cargo artifact roots and set CARGO_TARGET_DIR on Cargo verification commands across all 13 pending plans",
+        "rationale": "Blocked plan d41-01-foundation-sqlitex-turso stopped before generating Cargo verification outputs in repo-root target/ because artifactRoots was empty. Authorizing target/d41-<id> in each plan writePaths and artifactRoots and passing CARGO_TARGET_DIR=target/d41-<id> on every Cargo verification command resolves the blocker across all 13 plans while retaining the configured shared build_directory (/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8) and CARGO_HOME and preserving 100% intra-wave disjointness."
       }
     ],
     "intentionalTradeoffs": [
@@ -122,10 +126,13 @@
         "crates/services/noko-graphql/Cargo.toml",
         "crates/services/noko-server/Cargo.toml",
         "crates/tooling/noko-formal-harness/Cargo.toml",
+        "target/d41-01",
         "impl-plans/active/d41-01-foundation-sqlitex-turso.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d41-01"
+      ],
       "acceptanceCriteria": [
         "turso = \"=0.8.4\" (default-features = false, features = [\"pure-rust-crypto\"]) is pinned in root Cargo.toml, Cargo.lock is updated, and deny.toml passes workspace cargo deny check and cargo audit.",
         "noko_fsafe::shared_wal is implemented under audited unsafe_code = \"deny\" and (\"noko-sqlitex\", \"noko-fsafe\") is allowed in noko-archtest FoundationDeps.",
@@ -133,12 +140,12 @@
         "All ported and new Turso regression, nofollow, interrupted-open, cancellation, watcher, and multi-process tests pass, and progress log is updated."
       ],
       "verification": [
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check -p noko-fsafe -p noko-sqlitex -p noko-tasks -p noko-store-sqlite -p noko-formal-harness --all-targets",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run -p noko-fsafe -p noko-sqlitex -p noko-archtest",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy -p noko-fsafe -p noko-sqlitex -p noko-archtest --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-fsafe -p noko-sqlitex -p noko-archtest -- --check",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo audit",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo deny check advisories bans licenses sources"
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo check -p noko-fsafe -p noko-sqlitex -p noko-tasks -p noko-store-sqlite -p noko-formal-harness --all-targets",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo nextest run -p noko-fsafe -p noko-sqlitex -p noko-archtest",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo clippy -p noko-fsafe -p noko-sqlitex -p noko-archtest --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo fmt -p noko-fsafe -p noko-sqlitex -p noko-archtest -- --check",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo audit",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo deny check advisories bans licenses sources"
       ]
     },
     {
@@ -151,10 +158,13 @@
         "crates/core/noko-memory/src",
         "crates/core/noko-memory/tests",
         "crates/core/noko-memory/build.rs",
+        "target/d41-02",
         "impl-plans/active/d41-02-memory-turso.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d41-02"
+      ],
       "acceptanceCriteria": [
         "crates/core/noko-memory/build.rs is deleted and BoundIo is implemented in pure safe Rust (unsafe_code = \"forbid\") routing etilqs_* temp files to MemoryIO.",
         "MemoryStore, KvStore, and CacheStore are migrated completely onto noko_sqlitex::turso::* with zero rusqlite references in src/ and tests/.",
@@ -163,10 +173,10 @@
       ],
       "verification": [
         "sh -c 'rg -ni 'rusqlite' crates/core/noko-memory/src crates/core/noko-memory/tests; rc=$?; [ \"$rc\" -eq 1 ]'",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-memory",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-memory -E 'test(cache_nfc_admission)'",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko-memory --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-memory -- --check"
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-02 cargo nextest run --locked -p noko-memory",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-02 cargo nextest run --locked -p noko-memory -E 'test(cache_nfc_admission)'",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-02 cargo clippy --locked -p noko-memory --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-02 cargo fmt -p noko-memory -- --check"
       ]
     },
     {
@@ -378,10 +388,13 @@
         "tests/run_hidden_worker.rs",
         "tests/serve_autonomy_e2e.rs",
         "tests/work_task_support/mod.rs",
+        "target/d41-03",
         "impl-plans/active/d41-03-session-core-cluster.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d41-03"
+      ],
       "acceptanceCriteria": [
         "noko-store-sqlite, noko-work, noko-specialist, noko-retention, noko-adapter, noko-graphql, noko-server, noko-formal-harness (storediff/session), noko-runner tests, and session/work/specialist src/ and root tests/ callers are migrated atomically onto noko_sqlitex::turso::*.",
         "tui_snapshot.rs, tests/serve_autonomy_e2e.rs (tasks.sqlite opens), and webhooky_security.rs are temporarily repointed to legacy SQLite noko_sqlitex::Database to preserve the single-engine-per-live-file invariant until Wave 3.",
@@ -389,14 +402,14 @@
         "Every touched Rust file is strictly < 1000 lines; all verification commands exit 0; progress log is updated."
       ],
       "verification": [
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner --all-targets",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-adapter -p noko-graphql -p noko-server",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-formal-harness -E 'test(storediff) | test(interop_session) | test(session_migration)'",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-runner -E 'test(fanout_external) | test(rerun_review_findings) | test(route_publication) | test(riela_resume)'",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko -E 'test(cli_gc) | test(cli_run_overrides) | test(cli_bundle_container_command) | test(cli_d39_db_workflows_and_packages) | test(cli_serve_monitor) | test(run_direct) | test(serve_autonomy_e2e)'",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner -- --check"
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo check --locked -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner --all-targets",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --locked -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --locked -p noko-adapter -p noko-graphql -p noko-server",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --locked -p noko-formal-harness -E 'test(storediff) | test(interop_session) | test(session_migration)'",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --locked -p noko-runner -E 'test(fanout_external) | test(rerun_review_findings) | test(route_publication) | test(riela_resume)'",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --locked -p noko -E 'test(cli_gc) | test(cli_run_overrides) | test(cli_bundle_container_command) | test(cli_d39_db_workflows_and_packages) | test(cli_serve_monitor) | test(run_direct) | test(serve_autonomy_e2e)'",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo clippy --locked -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo fmt -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner -- --check"
       ]
     },
     {
@@ -410,10 +423,13 @@
         "crates/services/noko-knowledge/tests",
         "crates/services/noko-search/src",
         "crates/services/noko-search/tests",
+        "target/d41-04",
         "impl-plans/active/d41-04-knowledge-search-stores.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d41-04"
+      ],
       "acceptanceCriteria": [
         "noko-knowledge and noko-search are migrated completely onto noko_sqlitex::turso::* with zero rusqlite references in src/ and tests/.",
         "noko-search sync.sqlite retains explicit PRAGMA synchronous = FULL and non-mutating StrictReadOnly status inspection.",
@@ -421,9 +437,9 @@
       ],
       "verification": [
         "sh -c 'rg -ni 'rusqlite' crates/services/noko-knowledge/src crates/services/noko-knowledge/tests crates/services/noko-search/src crates/services/noko-search/tests; rc=$?; [ \"$rc\" -eq 1 ]'",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-knowledge -p noko-search",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko-knowledge -p noko-search --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-knowledge -p noko-search -- --check"
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-04 cargo nextest run --locked -p noko-knowledge -p noko-search",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-04 cargo clippy --locked -p noko-knowledge -p noko-search --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-04 cargo fmt -p noko-knowledge -p noko-search -- --check"
       ]
     },
     {
@@ -447,10 +463,13 @@
         "bins/noko-apple/src",
         "bins/noko-apple-reader/src",
         "bins/noko-instagram-reader/src",
+        "target/d41-05",
         "impl-plans/active/d41-05-web-x-apple-plugins.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d41-05"
+      ],
       "acceptanceCriteria": [
         "noko-plugin-web-{store,cli}, noko-plugin-x-read, and noko-plugin-apple-{mail,notifications} are migrated onto noko_sqlitex::turso::* with zero rusqlite references in src/ and tests/.",
         "x/read retains binary JSONB BLOB size guards, replaces journal_mode = DELETE with verified PRAGMA wal_checkpoint(TRUNCATE) single-file publication, and passes multibyte UTF-8 boundary and single-file publication tests.",
@@ -459,10 +478,10 @@
       ],
       "verification": [
         "sh -c 'rg -ni 'rusqlite' crates/plugins/web/store/src crates/plugins/web/cli/src crates/plugins/x/read/src crates/plugins/x/read/tests crates/plugins/apple/mail/src crates/plugins/apple/mail/tests crates/plugins/apple/notifications/src crates/plugins/apple/notifications/tests; rc=$?; [ \"$rc\" -eq 1 ]'",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader -- --check"
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo nextest run --locked -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo check --locked -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo clippy --locked -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo fmt -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader -- --check"
       ]
     },
     {
@@ -476,10 +495,13 @@
         "crates/services/noko-tasks/tests",
         "src/composition/instances/tui_snapshot.rs",
         "tests/serve_autonomy_e2e.rs",
+        "target/d41-06",
         "impl-plans/active/d41-06-tasks-store-and-snapshot.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d41-06"
+      ],
       "acceptanceCriteria": [
         "crates/services/noko-tasks, src/composition/instances/tui_snapshot.rs, and tests/serve_autonomy_e2e.rs are migrated atomically onto noko_sqlitex::turso::*.",
         "tui_snapshot::tasks() opens tasks.sqlite explicitly read-only via OpenMode::ReadOnly with Turso-on-Turso consistency, and tests/serve_autonomy_e2e.rs passes on Turso-on-Turso tasks.sqlite.",
@@ -487,11 +509,11 @@
       ],
       "verification": [
         "sh -c 'rg -ni 'rusqlite' crates/services/noko-tasks/src crates/services/noko-tasks/tests src/composition/instances/tui_snapshot.rs tests/serve_autonomy_e2e.rs; rc=$?; [ \"$rc\" -eq 1 ]'",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko -p noko-tasks --all-targets",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-tasks",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko -E 'test(tui_snapshot) | test(serve_autonomy_e2e)'",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko -p noko-tasks --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko -p noko-tasks -- --check"
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo check --locked -p noko -p noko-tasks --all-targets",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo nextest run --locked -p noko-tasks",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo nextest run --locked -p noko -E 'test(tui_snapshot) | test(serve_autonomy_e2e)'",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo clippy --locked -p noko -p noko-tasks --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo fmt -p noko -p noko-tasks -- --check"
       ]
     },
     {
@@ -527,10 +549,13 @@
         "tests/mesh_composition_wiring.rs",
         "tests/mesh_e2e.rs",
         "tests/send_escalation.rs",
+        "target/d41-07",
         "impl-plans/active/d41-07-bot-orchestrator-mesh.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d41-07"
+      ],
       "acceptanceCriteria": [
         "noko-bot, noko-orchestrator, noko-mesh, all 11 owned src/ callers, and all 7 owned root tests/ integration suites are migrated onto noko_sqlitex::turso::*.",
         "policy_insert_and_lookup_hold_one_write_transaction runs in crates/services/noko-orchestrator/src/approval.rs with a deterministic barrier proving competing Busy and ApprovalDecision::AutoIssued.",
@@ -539,12 +564,12 @@
       ],
       "verification": [
         "sh -c 'rg -ni 'rusqlite' crates/services/noko-bot/src crates/services/noko-bot/tests crates/services/noko-orchestrator/src crates/services/noko-orchestrator/tests crates/services/noko-mesh/src crates/services/noko-mesh/tests tests/bot_host.rs tests/cli_send.rs tests/cli_mesh.rs tests/cli_drone.rs tests/send_escalation.rs tests/mesh_composition_wiring.rs tests/mesh_e2e.rs; rc=$?; [ \"$rc\" -eq 1 ]'",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-app-core -p noko-tui --all-targets",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-orchestrator -E 'test(policy_insert_and_lookup_hold_one_write_transaction)'",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-bot -p noko-orchestrator -p noko-mesh",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko -E 'test(bot_host) | test(cli_send) | test(cli_mesh) | test(cli_drone) | test(send_escalation) | test(mesh_composition_wiring) | test(mesh_e2e)'",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko -p noko-bot -p noko-orchestrator -p noko-mesh --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko -p noko-bot -p noko-orchestrator -p noko-mesh -- --check"
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo check --locked -p noko -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-app-core -p noko-tui --all-targets",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo nextest run --locked -p noko-orchestrator -E 'test(policy_insert_and_lookup_hold_one_write_transaction)'",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo nextest run --locked -p noko-bot -p noko-orchestrator -p noko-mesh",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo nextest run --locked -p noko -E 'test(bot_host) | test(cli_send) | test(cli_mesh) | test(cli_drone) | test(send_escalation) | test(mesh_composition_wiring) | test(mesh_e2e)'",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo clippy --locked -p noko -p noko-bot -p noko-orchestrator -p noko-mesh --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo fmt -p noko -p noko-bot -p noko-orchestrator -p noko-mesh -- --check"
       ]
     },
     {
@@ -558,10 +583,13 @@
         "crates/plugins/webhooky/cli/src",
         "bins/noko-webhooky/src",
         "crates/tooling/noko-formal-harness/src/adapters/plugins_swa/webhooky_security.rs",
+        "target/d41-08",
         "impl-plans/active/d41-08-webhooky-plugin-and-harness.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d41-08"
+      ],
       "acceptanceCriteria": [
         "noko-plugin-webhooky-{verify,cli}, bins/noko-webhooky, and crates/tooling/noko-formal-harness/src/adapters/plugins_swa/webhooky_security.rs are migrated atomically onto noko_sqlitex::turso::* with multiprocess_wal: true.",
         "All signature, replay detection, expiry pruning, saturation, and formal-harness webhooky security adapter tests pass on Turso-on-Turso replay.sqlite.",
@@ -569,11 +597,11 @@
       ],
       "verification": [
         "sh -c 'rg -ni 'rusqlite' crates/plugins/webhooky/verify/src crates/plugins/webhooky/cli/src crates/tooling/noko-formal-harness/src/adapters/plugins_swa/webhooky_security.rs; rc=$?; [ \"$rc\" -eq 1 ]'",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko-formal-harness -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky --all-targets",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-formal-harness -E 'test(webhooky)'",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky -p noko-formal-harness --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky -p noko-formal-harness -- --check"
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo check --locked -p noko-formal-harness -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky --all-targets",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo nextest run --locked -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo nextest run --locked -p noko-formal-harness -E 'test(webhooky)'",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo clippy --locked -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky -p noko-formal-harness --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo fmt -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky -p noko-formal-harness -- --check"
       ]
     },
     {
@@ -612,10 +640,13 @@
         "crates/services/noko-orchestrator/Cargo.toml",
         "crates/services/noko-search/Cargo.toml",
         "crates/services/noko-tasks/Cargo.toml",
+        "target/d41-09",
         "impl-plans/active/d41-09-promote-facade-and-remove-sqlite.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d41-09"
+      ],
       "acceptanceCriteria": [
         "noko-sqlitex is promoted to top-level Turso API (with temporary 1-line pub use crate as turso; alias) and all legacy SQLite code is deleted.",
         "rusqlite, libsqlite3-sys, sqlite-plugin, direct workspace bindgen, and [profile.dev.package.libsqlite3-sys] are removed from root Cargo.toml, all 17 member Cargo.toml files, noko-workspace-hack, and Cargo.lock.",
@@ -625,12 +656,12 @@
       "verification": [
         "sh -c 'rg -ni 'rusqlite' crates/ src/ tests/; rc=$?; [ \"$rc\" -eq 1 ]'",
         "sh -c 'rg -n 'rusqlite|libsqlite3-sys|sqlite-plugin' Cargo.toml Cargo.lock; rc=$?; [ \"$rc\" -eq 1 ]'",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run -p noko-sqlitex -p noko-archtest",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --workspace",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy -p noko-sqlitex -p noko-archtest --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-sqlitex -p noko-archtest -- --check",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo audit",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo deny check advisories bans licenses sources"
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo nextest run -p noko-sqlitex -p noko-archtest",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo check --workspace",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo clippy -p noko-sqlitex -p noko-archtest --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo fmt -p noko-sqlitex -p noko-archtest -- --check",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo audit",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo deny check advisories bans licenses sources"
       ]
     },
     {
@@ -650,19 +681,22 @@
         "crates/core/noko-specialist/tests",
         "crates/core/noko-retention/src",
         "crates/core/noko-retention/tests",
+        "target/d41-10a",
         "impl-plans/active/d41-10a-clean-imports-core.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d41-10a"
+      ],
       "acceptanceCriteria": [
         "Zero noko_sqlitex::turso:: references remain across noko-memory, noko-store-sqlite, noko-work, noko-specialist, and noko-retention.",
         "All five core crates pass cargo check --locked --all-targets, clippy, and fmt; progress log is updated."
       ],
       "verification": [
         "sh -c 'rg -n 'noko_sqlitex::turso' crates/core/noko-memory crates/core/noko-store-sqlite crates/core/noko-work crates/core/noko-specialist crates/core/noko-retention; rc=$?; [ \"$rc\" -eq 1 ]'",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko-memory -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention --all-targets",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko-memory -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-memory -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -- --check"
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10a cargo check --locked -p noko-memory -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention --all-targets",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10a cargo clippy --locked -p noko-memory -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10a cargo fmt -p noko-memory -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -- --check"
       ]
     },
     {
@@ -791,19 +825,22 @@
         "bins/noko-apple/src",
         "bins/noko-apple-reader/src",
         "bins/noko-instagram-reader/src",
+        "target/d41-10b",
         "impl-plans/active/d41-10b-clean-imports-services-plugins.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d41-10b"
+      ],
       "acceptanceCriteria": [
         "Zero noko_sqlitex::turso:: references remain across crates/services/, crates/plugins/, and bins/.",
         "Every modified service, plugin, and binary crate passes cargo check --locked --all-targets, clippy, and fmt; progress log is updated."
       ],
       "verification": [
         "sh -c 'rg -n 'noko_sqlitex::turso' crates/services/ crates/plugins/ bins/; rc=$?; [ \"$rc\" -eq 1 ]'",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko-tasks -p noko-knowledge -p noko-search -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-adapter -p noko-graphql -p noko-server -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-webhooky -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko-tasks -p noko-knowledge -p noko-search -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-adapter -p noko-graphql -p noko-server -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-webhooky -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-tasks -p noko-knowledge -p noko-search -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-adapter -p noko-graphql -p noko-server -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-webhooky -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader -- --check"
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10b cargo check --locked -p noko-tasks -p noko-knowledge -p noko-search -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-adapter -p noko-graphql -p noko-server -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-webhooky -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10b cargo clippy --locked -p noko-tasks -p noko-knowledge -p noko-search -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-adapter -p noko-graphql -p noko-server -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-webhooky -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10b cargo fmt -p noko-tasks -p noko-knowledge -p noko-search -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-adapter -p noko-graphql -p noko-server -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-webhooky -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader -- --check"
       ]
     },
     {
@@ -936,19 +973,22 @@
         "tests/send_escalation.rs",
         "tests/serve_autonomy_e2e.rs",
         "tests/work_task_support/mod.rs",
+        "target/d41-10c",
         "impl-plans/active/d41-10c-clean-imports-root-and-harness.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d41-10c"
+      ],
       "acceptanceCriteria": [
         "Zero noko_sqlitex::turso:: references remain across src/, tests/, crates/tooling/, and crates/core/noko-runner/.",
         "noko, noko-formal-harness, and noko-runner pass cargo check --locked --all-targets, clippy, and fmt; progress log is updated."
       ],
       "verification": [
         "sh -c 'rg -n 'noko_sqlitex::turso' src/ tests/ crates/tooling/ crates/core/noko-runner/; rc=$?; [ \"$rc\" -eq 1 ]'",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko -p noko-formal-harness -p noko-runner --all-targets",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko -p noko-formal-harness -p noko-runner --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko -p noko-formal-harness -p noko-runner -- --check"
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10c cargo check --locked -p noko -p noko-formal-harness -p noko-runner --all-targets",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10c cargo clippy --locked -p noko -p noko-formal-harness -p noko-runner --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10c cargo fmt -p noko -p noko-formal-harness -p noko-runner -- --check"
       ]
     },
     {
@@ -962,10 +1002,13 @@
       "writePaths": [
         "crates/foundation/noko-sqlitex/src/lib.rs",
         "impl-plans/README.md",
+        "target/d41-11",
         "impl-plans/active/d41-11-final-integration-gate.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/d41-11"
+      ],
       "acceptanceCriteria": [
         "Temporary pub use crate as turso; alias is removed from crates/foundation/noko-sqlitex/src/lib.rs.",
         "All three rg scans (rusqlite in crates/ src/ tests/, rusqlite|libsqlite3-sys|sqlite-plugin in Cargo.toml Cargo.lock, noko_sqlitex::turso in crates/ src/ bins/ tests/) exit 1 with zero matches.",
@@ -976,13 +1019,13 @@
         "sh -c 'rg -ni 'rusqlite' crates/ src/ tests/; rc=$?; [ \"$rc\" -eq 1 ]'",
         "sh -c 'rg -n 'rusqlite|libsqlite3-sys|sqlite-plugin' Cargo.toml Cargo.lock; rc=$?; [ \"$rc\" -eq 1 ]'",
         "sh -c 'rg -n 'noko_sqlitex::turso' crates/ src/ bins/ tests/; rc=$?; [ \"$rc\" -eq 1 ]'",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-archtest -E 'test(core_isolation)'",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-archtest -p noko-sqlitex",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko-sqlitex --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-sqlitex -- --check",
-        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked --workspace",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo audit",
-        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo deny check advisories bans licenses sources"
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo nextest run --locked -p noko-archtest -E 'test(core_isolation)'",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo nextest run --locked -p noko-archtest -p noko-sqlitex",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo clippy --locked -p noko-sqlitex --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo fmt -p noko-sqlitex -- --check",
+        "TMPDIR=\"$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo check --locked --workspace",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo audit",
+        "CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo deny check advisories bans licenses sources"
       ]
     }
   ]

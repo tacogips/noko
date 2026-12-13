@@ -18,8 +18,10 @@
   - `crates/services/noko-tasks/tests`
   - `src/composition/instances/tui_snapshot.rs`
   - `tests/serve_autonomy_e2e.rs`
+  - `target/d41-06`
   - `impl-plans/active/d41-06-tasks-store-and-snapshot.md`
 - **Shared Paths**: `[]`
+- **Artifact Roots**: `["target/d41-06"]`
 
 ## 1. Intent & Repository Context
 
@@ -64,11 +66,11 @@ Patterns to imitate: `crates/services/noko-tasks/src/{lib.rs,board.rs,tree.rs,sc
 Run in the foreground with symlink-free `REAL_TMP`:
 
 1. `rg -ni 'rusqlite' crates/services/noko-tasks/src crates/services/noko-tasks/tests src/composition/instances/tui_snapshot.rs tests/serve_autonomy_e2e.rs` -> exit `1` (zero matches).
-2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko -p noko-tasks --all-targets` -> exit `0`.
-3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-tasks` -> exit `0`.
-4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko -E 'test(tui_snapshot) | test(serve_autonomy_e2e)'` -> exit `0`.
-5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko -p noko-tasks --all-targets -- -D warnings` -> exit `0`.
-6. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko -p noko-tasks -- --check` -> exit `0`.
+2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo check --locked -p noko -p noko-tasks --all-targets` -> exit `0`.
+3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo nextest run --locked -p noko-tasks` -> exit `0`.
+4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo nextest run --locked -p noko -E 'test(tui_snapshot) | test(serve_autonomy_e2e)'` -> exit `0`.
+5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo clippy --locked -p noko -p noko-tasks --all-targets -- -D warnings` -> exit `0`.
+6. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo fmt -p noko -p noko-tasks -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
 
@@ -76,7 +78,14 @@ Run in the foreground with symlink-free `REAL_TMP`:
 - [ ] `tui_snapshot::tasks()` opens `tasks.sqlite` explicitly read-only via `OpenMode::ReadOnly` with Turso-on-Turso consistency, and `tests/serve_autonomy_e2e.rs` passes on Turso-on-Turso `tasks.sqlite`.
 - [ ] Every touched file is `< 1000` lines; all verification commands exit `0`; progress log updated.
 
+## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
+- **Decision**: Authorize the plan-disjoint directory `target/d41-06` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-06"]`), and pass `CARGO_TARGET_DIR=target/d41-06` on every Cargo verification command in §6.
+- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
 - 2026-12-13: Revised per `D41-PLAN-01` and `D41-PLAN-03` to include atomic cutover of `tests/serve_autonomy_e2e.rs` alongside `noko-tasks` and `tui_snapshot.rs`, plus `-p noko` `nextest`/`clippy`/`fmt` gates.
+- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-06` and pass `CARGO_TARGET_DIR=target/d41-06` in §6 while preserving shared `build_directory` and `CARGO_HOME`.

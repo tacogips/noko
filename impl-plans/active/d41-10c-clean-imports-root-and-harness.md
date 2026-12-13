@@ -12,8 +12,9 @@
   - **Depends On**: `d41-09-promote-facade-and-remove-sqlite.md`
   - **Parallel Siblings (Wave 5)**: `d41-10a-clean-imports-core.md`, `d41-10b-clean-imports-services-plugins.md`
   - **Next (Wave 6)**: `d41-11-final-integration-gate.md`
-- **Write Paths**: See manifest `plans[d41-10c-clean-imports-root-and-harness].writePaths` (exact validated set covering 100% of Wave 2–3 files in root `src/` and `tests/`, `crates/tooling/noko-formal-harness` including `src/storediff/specialist`, `crates/core/noko-runner/{src/runner/execution/tests/riela_resume.rs,tests/{fanout_external,rerun_review_findings,route_publication}.rs}`, split-safe companion submodules `src/composition/execution/resolve/helpers.rs`, `src/composition/execution/tests/build/helpers.rs`, `src/composition/mesh/helpers.rs`, plus `impl-plans/active/d41-10c-clean-imports-root-and-harness.md`).
+- **Write Paths**: See manifest `plans[d41-10c-clean-imports-root-and-harness].writePaths` (exact validated set covering 100% of Wave 2–3 files in root `src/` and `tests/`, `crates/tooling/noko-formal-harness` including `src/storediff/specialist`, `crates/core/noko-runner/{src/runner/execution/tests/riela_resume.rs,tests/{fanout_external,rerun_review_findings,route_publication}.rs}`, split-safe companion submodules `src/composition/execution/resolve/helpers.rs`, `src/composition/execution/tests/build/helpers.rs`, `src/composition/mesh/helpers.rs`, artifact root `target/d41-10c`, plus `impl-plans/active/d41-10c-clean-imports-root-and-harness.md`).
 - **Shared Paths**: `[]`
+- **Artifact Roots**: `["target/d41-10c"]`
 
 ## 1. Intent & Repository Context
 
@@ -40,15 +41,22 @@ Parallel sibling to `d41-10a` (core crates) and `d41-10b` (services, plugins, bi
 ## 6. Verification Commands
 
 1. `rg -n 'noko_sqlitex::turso' src/ tests/ crates/tooling/ crates/core/noko-runner/` -> exit `1` (zero matches).
-2. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko -p noko-formal-harness -p noko-runner --all-targets` -> exit `0`.
-3. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko -p noko-formal-harness -p noko-runner --all-targets -- -D warnings` -> exit `0`.
-4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko -p noko-formal-harness -p noko-runner -- --check` -> exit `0`.
+2. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10c cargo check --locked -p noko -p noko-formal-harness -p noko-runner --all-targets` -> exit `0`.
+3. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10c cargo clippy --locked -p noko -p noko-formal-harness -p noko-runner --all-targets -- -D warnings` -> exit `0`.
+4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10c cargo fmt -p noko -p noko-formal-harness -p noko-runner -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
 
 - [ ] `rg -n 'noko_sqlitex::turso' src/ tests/ crates/tooling/ crates/core/noko-runner/` exits `1`.
 - [ ] `noko`, `noko-formal-harness`, and `noko-runner` pass `cargo check --locked --all-targets`, `clippy`, and `fmt`; progress log updated.
 
+## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
+- **Decision**: Authorize the plan-disjoint directory `target/d41-10c` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-10c"]`), and pass `CARGO_TARGET_DIR=target/d41-10c` on every Cargo verification command in §6.
+- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored per `D41-PLAN-01` and `D41-PLAN-03` to split Wave 5 cleanly under the 512-entry cap with 100% coverage of Wave 2–3 `src/`, `tests/`, `noko-formal-harness`, and `noko-runner` files.
+- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-10c` and pass `CARGO_TARGET_DIR=target/d41-10c` in §6 while preserving shared `build_directory` and `CARGO_HOME`.

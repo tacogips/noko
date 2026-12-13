@@ -12,8 +12,9 @@
   - **Depends On**: `d41-09-promote-facade-and-remove-sqlite.md`
   - **Parallel Siblings (Wave 5)**: `d41-10a-clean-imports-core.md`, `d41-10c-clean-imports-root-and-harness.md`
   - **Next (Wave 6)**: `d41-11-final-integration-gate.md`
-- **Write Paths**: See manifest `plans[d41-10b-clean-imports-services-plugins].writePaths` (exact validated set covering `crates/services/noko-{tasks,knowledge,search,bot,orchestrator,mesh}/{src,tests}`, ALL `d41-03`-owned files in `crates/services/{noko-adapter,noko-graphql,noko-server}` including `crates/services/noko-graphql/tests/handover_disk/helpers.rs`, `crates/plugins/{web,webhooky,x/read,apple}` source/test dirs, and `bins/noko-{web,webhooky,x-reader,apple,apple-reader,instagram-reader}`, plus `impl-plans/active/d41-10b-clean-imports-services-plugins.md`).
+- **Write Paths**: See manifest `plans[d41-10b-clean-imports-services-plugins].writePaths` (exact validated set covering `crates/services/noko-{tasks,knowledge,search,bot,orchestrator,mesh}/{src,tests}`, ALL `d41-03`-owned files in `crates/services/{noko-adapter,noko-graphql,noko-server}` including `crates/services/noko-graphql/tests/handover_disk/helpers.rs`, `crates/plugins/{web,webhooky,x/read,apple}` source/test dirs, and `bins/noko-{web,webhooky,x-reader,apple,apple-reader,instagram-reader}`, artifact root `target/d41-10b`, plus `impl-plans/active/d41-10b-clean-imports-services-plugins.md`).
 - **Shared Paths**: `[]`
+- **Artifact Roots**: `["target/d41-10b"]`
 
 ## 1. Intent & Repository Context
 
@@ -40,16 +41,23 @@ Parallel sibling to `d41-10a` (core crates) and `d41-10c` (root `src/`, `tests/`
 ## 6. Verification Commands
 
 1. `rg -n 'noko_sqlitex::turso' crates/services/ crates/plugins/ bins/` -> exit `1` (zero matches).
-2. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko-tasks -p noko-knowledge -p noko-search -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-adapter -p noko-graphql -p noko-server -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-webhooky -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets` -> exit `0`.
-3. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko-tasks -p noko-knowledge -p noko-search -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-adapter -p noko-graphql -p noko-server -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-webhooky -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets -- -D warnings` -> exit `0`.
-4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-tasks -p noko-knowledge -p noko-search -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-adapter -p noko-graphql -p noko-server -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-webhooky -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader -- --check` -> exit `0`.
+2. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10b cargo check --locked -p noko-tasks -p noko-knowledge -p noko-search -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-adapter -p noko-graphql -p noko-server -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-webhooky -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets` -> exit `0`.
+3. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10b cargo clippy --locked -p noko-tasks -p noko-knowledge -p noko-search -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-adapter -p noko-graphql -p noko-server -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-webhooky -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets -- -D warnings` -> exit `0`.
+4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10b cargo fmt -p noko-tasks -p noko-knowledge -p noko-search -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-adapter -p noko-graphql -p noko-server -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-webhooky -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
 
 - [ ] `rg -n 'noko_sqlitex::turso' crates/services/ crates/plugins/ bins/` exits `1`.
 - [ ] Every modified service, plugin, and binary crate passes `cargo check --locked --all-targets`, `clippy`, and `fmt`; progress log updated.
 
+## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
+- **Decision**: Authorize the plan-disjoint directory `target/d41-10b` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-10b"]`), and pass `CARGO_TARGET_DIR=target/d41-10b` on every Cargo verification command in §6.
+- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
 - 2026-12-13: Revised per `D41-PLAN-03` to include 100% of `d41-03`-owned `noko-adapter`/`noko-graphql`/`noko-server` files, move `src/`/`tests/`/`noko-formal-harness`/`noko-runner` to parallel sibling `d41-10c`, and add `clippy`/`fmt` coverage for every modified crate.
+- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-10b` and pass `CARGO_TARGET_DIR=target/d41-10b` in §6 while preserving shared `build_directory` and `CARGO_HOME`.

@@ -23,8 +23,10 @@
   - `crates/core/noko-specialist/tests`
   - `crates/core/noko-retention/src`
   - `crates/core/noko-retention/tests`
+  - `target/d41-10a`
   - `impl-plans/active/d41-10a-clean-imports-core.md`
 - **Shared Paths**: `[]`
+- **Artifact Roots**: `["target/d41-10a"]`
 
 ## 1. Intent & Repository Context
 
@@ -51,16 +53,23 @@
 ## 6. Verification Commands
 
 1. `rg -n 'noko_sqlitex::turso' crates/core/noko-memory crates/core/noko-store-sqlite crates/core/noko-work crates/core/noko-specialist crates/core/noko-retention` -> exit `1` (zero matches).
-2. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko-memory -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention --all-targets` -> exit `0`.
-3. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko-memory -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention --all-targets -- -D warnings` -> exit `0`.
-4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-memory -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -- --check` -> exit `0`.
+2. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10a cargo check --locked -p noko-memory -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention --all-targets` -> exit `0`.
+3. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10a cargo clippy --locked -p noko-memory -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention --all-targets -- -D warnings` -> exit `0`.
+4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10a cargo fmt -p noko-memory -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
 
 - [ ] `rg -n 'noko_sqlitex::turso' crates/core/noko-memory crates/core/noko-store-sqlite crates/core/noko-work crates/core/noko-specialist crates/core/noko-retention` exits `1`.
 - [ ] All five core crates pass `cargo check --locked --all-targets`, `clippy`, and `fmt`; progress log updated.
 
+## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
+- **Decision**: Authorize the plan-disjoint directory `target/d41-10a` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-10a"]`), and pass `CARGO_TARGET_DIR=target/d41-10a` on every Cargo verification command in §6.
+- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
 - 2026-12-13: Scoped `rg` gate strictly to the 5 owned core crates to stay disjoint from Wave 5 sibling `d41-10c` (`noko-runner`).
+- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-10a` and pass `CARGO_TARGET_DIR=target/d41-10a` in §6 while preserving shared `build_directory` and `CARGO_HOME`.

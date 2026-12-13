@@ -18,8 +18,10 @@
   - `crates/plugins/webhooky/cli/src`
   - `bins/noko-webhooky/src`
   - `crates/tooling/noko-formal-harness/src/adapters/plugins_swa/webhooky_security.rs`
+  - `target/d41-08`
   - `impl-plans/active/d41-08-webhooky-plugin-and-harness.md`
 - **Shared Paths**: `[]`
+- **Artifact Roots**: `["target/d41-08"]`
 
 ## 1. Intent & Repository Context
 
@@ -61,18 +63,25 @@ Patterns to imitate: `crates/plugins/webhooky/verify/src/lib.rs`, `crates/plugin
 Run in the foreground with symlink-free `REAL_TMP`:
 
 1. `rg -ni 'rusqlite' crates/plugins/webhooky/verify/src crates/plugins/webhooky/cli/src crates/tooling/noko-formal-harness/src/adapters/plugins_swa/webhooky_security.rs` -> exit `1` (zero matches).
-2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko-formal-harness -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky --all-targets` -> exit `0`.
-3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli` -> exit `0`.
-4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-formal-harness -E 'test(webhooky)'` -> exit `0`.
-5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky -p noko-formal-harness --all-targets -- -D warnings` -> exit `0`.
-6. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky -p noko-formal-harness -- --check` -> exit `0`.
+2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo check --locked -p noko-formal-harness -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky --all-targets` -> exit `0`.
+3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo nextest run --locked -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli` -> exit `0`.
+4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo nextest run --locked -p noko-formal-harness -E 'test(webhooky)'` -> exit `0`.
+5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo clippy --locked -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky -p noko-formal-harness --all-targets -- -D warnings` -> exit `0`.
+6. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo fmt -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky -p noko-formal-harness -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
 
 - [ ] `noko-plugin-webhooky-{verify,cli}`, `bins/noko-webhooky`, and `noko-formal-harness` `webhooky_security.rs` migrated atomically onto `noko_sqlitex::turso::*` (`multiprocess_wal: true`).
 - [ ] All verification commands exit `0` and progress log is updated.
 
+## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
+- **Decision**: Authorize the plan-disjoint directory `target/d41-08` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-08"]`), and pass `CARGO_TARGET_DIR=target/d41-08` on every Cargo verification command in §6.
+- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
 - 2026-12-13: Revised per `D41-PLAN-03` to add `clippy` and `fmt --check` coverage for `-p noko-webhooky -p noko-formal-harness`.
+- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-08` and pass `CARGO_TARGET_DIR=target/d41-08` in §6 while preserving shared `build_directory` and `CARGO_HOME`.

@@ -29,8 +29,10 @@
   - `bins/noko-apple/src`
   - `bins/noko-apple-reader/src`
   - `bins/noko-instagram-reader/src`
+  - `target/d41-05`
   - `impl-plans/active/d41-05-web-x-apple-plugins.md`
 - **Shared Paths**: `[]`
+- **Artifact Roots**: `["target/d41-05"]`
 
 ## 1. Intent & Repository Context
 
@@ -83,10 +85,10 @@ Patterns to imitate: `crates/plugins/web/store/src/lib.rs`, `crates/plugins/x/re
 Run in the foreground with symlink-free `REAL_TMP`:
 
 1. `rg -ni 'rusqlite' crates/plugins/web/store/src crates/plugins/web/cli/src crates/plugins/x/read/src crates/plugins/x/read/tests crates/plugins/apple/mail/src crates/plugins/apple/mail/tests crates/plugins/apple/notifications/src crates/plugins/apple/notifications/tests` -> exit `1` (zero matches).
-2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --locked -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications` -> exit `0`.
-3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --locked -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets` -> exit `0`.
-4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --locked -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets -- -D warnings` -> exit `0`.
-5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader -- --check` -> exit `0`.
+2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo nextest run --locked -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications` -> exit `0`.
+3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo check --locked -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets` -> exit `0`.
+4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo clippy --locked -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets -- -D warnings` -> exit `0`.
+5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo fmt -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
 
@@ -94,7 +96,14 @@ Run in the foreground with symlink-free `REAL_TMP`:
 - [ ] `x/read` multibyte JSONB boundary + single-file publication tests and Apple SQLite 3 snapshot tests pass.
 - [ ] All verification commands exit `0` and progress log is updated.
 
+## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
+- **Decision**: Authorize the plan-disjoint directory `target/d41-05` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-05"]`), and pass `CARGO_TARGET_DIR=target/d41-05` on every Cargo verification command in §6.
+- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
 - 2026-12-13: Synchronized §6 verification commands (including bin crates in `clippy`/`fmt` and explicit test dirs in `rg`) with the Step 4 dispatch manifest per `D41-PLAN-07`.
+- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-05` and pass `CARGO_TARGET_DIR=target/d41-05` in §6 while preserving shared `build_directory` and `CARGO_HOME`.
