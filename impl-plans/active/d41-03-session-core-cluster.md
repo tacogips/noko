@@ -5,16 +5,16 @@
 - **Wave**: `2`
 - **Depends On**: `["d41-01-foundation-sqlitex-turso"]`
 - **Created**: `2026-12-13`
-- **Last Updated**: `2026-12-13`
+- **Last Updated**: `2026-12-14`
 - **Design References**:
-  - `design-docs/specs/design-turso-storage.md` (§3 rows 1–14, 18–21; §4.1–§4.2; §5.3–§5.4; §6.1 boundaries #2–#3; §6.2 Wave 2; §6.3; §7)
+  - `design-docs/specs/design-turso-storage.md` (§3 rows 1–14, 18–21; §4.1–§4.2; §5.1, §5.3–§5.4; §6.1 boundaries #2–#3; §6.2 Wave 2; §6.3; §7)
   - `design-docs/specs/decisions.md` (`D41`)
 - **Related Plans**:
   - **Depends On**: `d41-01-foundation-sqlitex-turso.md`
   - **Parallel Siblings (Wave 2)**: `d41-02-memory-turso.md`, `d41-04-knowledge-search-stores.md`, `d41-05-web-x-apple-plugins.md`
   - **Unblocks (Wave 3)**: `d41-06-tasks-store-and-snapshot.md`, `d41-07-bot-orchestrator-mesh.md`, `d41-08-webhooky-plugin-and-harness.md`
   - **Next**: `d41-09-promote-facade-and-remove-sqlite.md`, `d41-10a-clean-imports-core.md`, `d41-10b-clean-imports-services-plugins.md`, `d41-10c-clean-imports-root-and-harness.md`
-- **Write Paths**: See manifest `plans[d41-03-session-core-cluster].writePaths` (exact validated set covering `crates/core/noko-store-sqlite/{src,tests}`, `crates/core/noko-work/{src,tests}`, `crates/core/noko-specialist/{src,tests}`, `crates/core/noko-retention/{src,tests}`, exact affected files in `crates/core/noko-runner`, `crates/services/{noko-adapter,noko-graphql,noko-server}`, `crates/tooling/noko-formal-harness` including directory `src/storediff/specialist`, root `src/` session/work/specialist/gc/prune + `src/composition/instances/tui_snapshot.rs`, root `tests/` session-DB integration tests + `tests/serve_autonomy_e2e.rs`, split-safe companion submodule paths `crates/services/noko-graphql/tests/handover_disk/helpers.rs`, `src/composition/execution/resolve/helpers.rs`, `src/composition/execution/tests/build/helpers.rs`, artifact root `target/d41-03`, plus `impl-plans/active/d41-03-session-core-cluster.md`).
+- **Write Paths**: See manifest `plans[d41-03-session-core-cluster].writePaths` (exact validated set covering `crates/core/noko-store-sqlite/{src,tests}`, `crates/core/noko-work/{src,tests}`, `crates/core/noko-specialist/{src,tests}`, `crates/core/noko-retention/{src,tests}`, exact affected files in `crates/core/noko-runner`, `crates/services/{noko-adapter,noko-graphql,noko-server}`, `crates/tooling/noko-formal-harness` including `src/adapters/core/session_store.rs`, `src/storediff/specialist`, and `tests/storediff_session.rs`, root `src/` session/work/specialist/gc/prune + `src/composition/instances/tui_snapshot.rs`, root `tests/` session-DB integration tests + `tests/serve_autonomy_e2e.rs`, split-safe companion submodule paths `crates/services/noko-graphql/tests/handover_disk/helpers.rs`, `src/composition/execution/resolve/helpers.rs`, `src/composition/execution/tests/build/helpers.rs`, artifact root `target/d41-03`, plus `impl-plans/active/d41-03-session-core-cluster.md`).
 - **Shared Paths**: `[]`
 - **Artifact Roots**: `["target/d41-03"]`
 
@@ -22,27 +22,32 @@
 
 `noko-store-sqlite` exposes `SqliteStore`, `Tx<'a>`, `ReadOnlyDatabase`, and `pub use rusqlite::Connection` (`crates/core/noko-store-sqlite/src/lib.rs:36`) across `noko-work`, `noko-specialist` (`*_tx` returning `rusqlite::Result`), `noko-retention`, `noko-adapter`, `noko-graphql`, `noko-server`, `noko-formal-harness`, `noko-runner` dev-tests, and root package `noko` (`src/`).
 
-This plan switches that entire coupled cluster atomically onto `noko_sqlitex::turso::*` while preserving the **single-engine-per-live-file invariant** for the three cross-wave `noko_store_sqlite::Connection` callers whose writers migrate in Wave 3 (`src/composition/instances/tui_snapshot.rs` and `tests/serve_autonomy_e2e.rs` with `noko-tasks` in `d41-06`, and `crates/tooling/noko-formal-harness/src/adapters/plugins_swa/webhooky_security.rs` with `noko-plugin-webhooky-verify` in `d41-08`).
+This plan switches that entire coupled cluster atomically onto `noko_sqlitex::turso::*` while:
+1. Replacing on-disk `/tmp/noko-schema-*` `StagedCopy` in `noko-store-sqlite` with checked fallible pure-RAM `PinnedInspection` streaming into `Zeroizing<Vec<u8>>` handed directly to `Database::open_memory_readonly_snapshot` (single-copy, zero named disk files, zero double-buffer peak RAM);
+2. Implementing complete non-silent physical scrubbing in `noko-retention` across results (`executor_family.rs`) AND all three messages routes (`executor_messages.rs`), with shared post-handle-drop `finalize_physical_scrub`, strict `pending == 1` vs `pending == 0` ordinary-WAL separation, and caller-visible `physical_scrub_pending` / `ReclamationReport::warning` reporting (`D41-RETENTION-SCRUB`, `D41-RETENTION-SCRUB-STATE`); and
+3. Preserving the **single-engine-per-live-file invariant** for the three cross-wave `noko_store_sqlite::Connection` callers whose writers migrate in Wave 3 (`src/composition/instances/tui_snapshot.rs` and `tests/serve_autonomy_e2e.rs` with `noko-tasks` in `d41-06`, and `crates/tooling/noko-formal-harness/src/adapters/plugins_swa/webhooky_security.rs` with `noko-plugin-webhooky-verify` in `d41-08`).
 
 ## 2. Non-Goals & Forbidden Changes
 
-- Do NOT modify any `Cargo.toml` or `Cargo.lock` (`d41-01` already added `noko-sqlitex` to all needed manifests; Wave 2 runs in parallel with `--locked`).
+- Do NOT modify any `Cargo.toml` or `Cargo.lock` (`d41-01` already added `noko-sqlitex` and `zeroize.workspace = true` to all needed manifests; Wave 2 runs in parallel with `--locked`).
 - Do NOT migrate `tui_snapshot.rs`, `tests/serve_autonomy_e2e.rs:373,465`, or `webhooky_security.rs` to Turso yet — temporarily repoint all three to the Wave 1 legacy SQLite `noko_sqlitex::Database` so `tasks.sqlite` and `replay.sqlite` stay 100% SQLite-on-SQLite until `d41-06` and `d41-08`.
-- Do NOT weaken `noko-retention` physical scrubbing silently: when a live peer holds `runtime-message-log.sqlite` open, persist `session_retention_scrub_state.pending = 1` and return `RetentionReport::physical_scrub_pending = true`.
+- Do NOT create named plaintext staging files on disk under `/tmp` or `TMPDIR` in `noko-store-sqlite`'s read-only inspection path (`D41-SNAPSHOT-PAYLOAD-LIFETIME`).
+- Do NOT weaken `noko-retention` physical scrubbing, dry-run non-mutation, tombstone fences, or existing CLI JSON fields; never conflate ordinary `pending == 0` WAL traffic with `pending == 1` deferred physical scrubbing (`D41-RETENTION-SCRUB-STATE`).
 - Do NOT touch `noko-tasks`, `noko-bot`, `noko-orchestrator`, `noko-mesh`, `noko-knowledge`, `noko-search`, `noko-memory`, or plugins.
-- **File-size guardrail**: `workflows/tests.rs` (996), `remote_handover.rs` (990), `attempt_proof.rs` (984), `crates/services/noko-graphql/tests/handover_disk.rs` (980), `src/composition/execution/tests/build.rs` (980), `src/composition/execution/resolve.rs` (971), `crates/tooling/noko-formal-harness/src/storediff/specialist.rs` (961), `fanout_join.rs` (936), `session.rs` (918) are near `1000` lines; split into authorized submodules (`storediff/specialist/`, `handover_disk/helpers.rs`, `build/helpers.rs`, `resolve/helpers.rs`) if edits approach `1000` lines so `noko-archtest` Rule 7 (`>= 1000` lines) never trips.
+- **File-size guardrail**: `workflows/tests.rs` (996), `remote_handover.rs` (990), `attempt_proof.rs` (984), `tests/rerun_history.rs` (981), `crates/services/noko-graphql/tests/handover_disk.rs` (980), `src/composition/execution/tests/build.rs` (980), `src/composition/execution/resolve.rs` (971), `crates/tooling/noko-formal-harness/src/storediff/specialist.rs` (961), `fanout_join.rs` (936), `session.rs` (918) are near `1000` lines; split into authorized submodules (`storediff/specialist/`, `handover_disk/helpers.rs`, `build/helpers.rs`, `resolve/helpers.rs`, or submodules inside directory-owned `src/`/`tests/`) so EVERY touched Rust file stays strictly `< 1000` lines.
 
 ## 3. Target Files, Exact Symbols & Signatures
 
-Patterns to imitate: `crates/core/noko-store-sqlite/src/{tx.rs,compact.rs,schema/mod.rs,schema/preflight.rs,workflows/schema.rs}` and `crates/core/noko-retention/src/{executor.rs,executor_family.rs,executor_messages.rs}`.
+Patterns to imitate: `crates/core/noko-store-sqlite/src/{tx.rs,compact.rs,schema/mod.rs,schema/preflight.rs,schema/staged.rs,workflows/schema.rs}`, `crates/core/noko-retention/src/{executor.rs,executor_family.rs,executor_messages.rs,report.rs}`, and `src/commands/maintenance/gc/runtime.rs`.
 
 ### 3.1 `crates/core/noko-store-sqlite` (49 files)
 - `src/lib.rs`: change `pub use rusqlite::Connection;` -> `pub use noko_sqlitex::turso::Connection;`.
 - `src/tx.rs`: update `Tx<'a>` to borrow `&'a noko_sqlitex::turso::Connection` / `&'a noko_sqlitex::turso::Txn<'_>`; preserve `Tx::new`, `Tx::from_connection`, `Tx::connection(&self) -> &noko_sqlitex::turso::Connection`.
 - `src/workflows/schema.rs` & `src/workflows/ephemeral.rs`: drop `WITHOUT ROWID` from the 7 catalog tables and 2 temp tables; preserve EVERY `PRIMARY KEY`, `NOT NULL`, `CHECK` (`GLOB`, `CAST AS BLOB`, `instr(X'00')`, `json_valid`, `json_type`), `FOREIGN KEY ... ON DELETE CASCADE`, and partial index `idx_workflows_package_owner` verbatim.
-- `src/schema/{mod.rs,preflight.rs,staged.rs}`:
-  - Expand `PinnedInspection` to 5 entries `[main, -wal, -shm, -journal, -tshm]`, pinning `-shm` and `-tshm` by `(dev, ino)` identity only (never copying either into `StagedCopy`).
-  - In `open_strict_read_only_once`: open `StagedCopy` directly via `OpenMode::ImmutableReadOnly` (`NoFollowIo`), removing the SQLite-only `PRAGMA journal_mode = DELETE` recovery step while keeping `pinned.verify_unchanged()?`.
+- `src/schema/{mod.rs,preflight.rs,staged.rs}` (**Pure-RAM single-copy inspection**, `D41-SNAPSHOT-PAYLOAD-LIFETIME`, `D41-MEMORY-SNAPSHOT-IDENTITY`, `D41-SNAPSHOT-ALLOCATION-FAILURE`):
+  - Expand `PinnedInspection` to 5 entries `[main, -wal, -shm, -journal, -tshm]`, pinning `-shm` and `-tshm` by `(dev, ino)` identity only (neither read into the snapshot).
+  - Replace on-disk `/tmp/noko-schema-*` `StagedCopy` with a checked fallible pure-RAM capture: stream pinned `[main]` (plus `[-wal]` when present/non-empty) once directly into `Zeroizing<Vec<u8>>` (`zeroize.workspace = true`, pre-added in `d41-01`) via `usize::try_from` + `Vec::try_reserve_exact` + 64 KiB chunks while verifying exact `(device, inode, size, SHA-256)` against `PinnedInspection` (mapping mid-read growth/mismatch to `StoreError::ConcurrentProbeMutation` and overflow/`TryReserveError` allocation refusal to recoverable `StoreError::Backend`) and running bounded-scratch `pinned.verify_unchanged()?` (preserving `StoreError::OrphanSidecarsPresent`).
+  - Pass `(main_bytes, wal_bytes)` directly to **`noko_sqlitex::turso::Database::open_memory_readonly_snapshot(main_bytes, wal_bytes, &options, cancel)`** (removing both the SQLite-only `PRAGMA journal_mode = DELETE` recovery step and any named disk staging files).
   - Keep `require_jsonb: true` and `multiprocess_wal: true` on normal opens.
 - `src/compact.rs`:
   - `page_stats(path)` uses `OpenMode::StrictReadOnly`.
@@ -52,77 +57,84 @@ Patterns to imitate: `crates/core/noko-store-sqlite/src/{tx.rs,compact.rs,schema
 - Migrate all `rusqlite::*` calls and `noko-specialist`'s `*_tx` functions (`transport_store.rs`, `lease.rs`, `status_reply.rs`, `delivery.rs`, `monitor.rs`) from `rusqlite::Result` to `noko_sqlitex::turso::SqlitexError` (or `SpecialistError`).
 - Update callers in `src/commands/work/{specialist,task}/` and `crates/tooling/noko-formal-harness/src/storediff/`.
 
-### 3.3 `crates/core/noko-retention`: Non-Silent Physical Scrubbing
-- Ensure `CREATE TABLE IF NOT EXISTS session_retention_scrub_state (id INTEGER PRIMARY KEY CHECK (id = 1), pending INTEGER NOT NULL CHECK (pending IN (0, 1)))`.
-- Inside `executor_family.rs` and `executor_messages.rs` deletion `BEGIN IMMEDIATE` transactions: remove silent no-op `PRAGMA secure_delete = ON` and atomically upsert `pending = 1`.
-- Remove `PRAGMA incremental_vacuum(64)`.
-- During `BeforeFinalCompaction` (`executor.rs`): attempt exclusive Turso open (`multiprocess_wal = false, enable_vacuum = true, wait_for_locks = false`):
-  - On success: run `VACUUM` + verified `PRAGMA wal_checkpoint(TRUNCATE)`, clear `pending = 0` + final verified `TRUNCATE`, set `physical_scrub_pending = false`.
-  - On live-peer contention (`Busy`/`LockingError`): keep `pending = 1` durably on disk, run `PRAGMA wal_checkpoint(PASSIVE)` on a normal `mp_wal` handle, and set `RetentionReport::physical_scrub_pending = true`.
+### 3.3 `crates/core/noko-retention` & `src/commands/maintenance/gc/runtime.rs`: Non-Silent Physical Scrubbing Across Results & Messages (`D41-RETENTION-SCRUB`, `D41-RETENTION-SCRUB-STATE`)
+- Create a focused submodule (e.g. `crates/core/noko-retention/src/scrub.rs`) owning `session_retention_scrub_state` helpers and `finalize_physical_scrub`:
+  - Schema: `CREATE TABLE IF NOT EXISTS session_retention_scrub_state (id INTEGER PRIMARY KEY CHECK (id = 1), pending INTEGER NOT NULL CHECK (pending IN (0, 1)))`.
+  - **Atomic marking on ALL payload-removing transactions**: Remove silent no-op `PRAGMA secure_delete = ON` and atomically upsert `pending = 1` inside `BEGIN IMMEDIATE` before `COMMIT` across:
+    1. Results path (`executor_family.rs`: `execute_family_mode`); AND
+    2. ALL THREE messages routes (`executor_messages.rs`): (a) `execute_message_family`, (b) `execute_orphan`, (c) `recover_tombstoned_messages` (whenever `delete_messages` runs).
+  - Remove `PRAGMA incremental_vacuum(64)`.
+  - **Shared post-handle-drop `finalize_physical_scrub`** invoked by BOTH `run_retention_mode` (results, after `RetentionFaultPoint::BeforeFinalCompaction`) AND `run_messages` (messages, after all message handles/guards drop and honoring `RetentionFaultPoint::BeforeFinalCompaction`), skipped strictly on `run.dry_run == true` (dry-run performs zero DB writes, never creates `session_retention_scrub_state`, never runs `VACUUM`, and leaves main + `-wal` byte-identical; it may only inspect an existing `session_retention_scrub_state` read-only):
+    - **State A (`pending == 0` or table absent AND zero payload deletions committed in this run)**: Physical erasure is NOT pending even when `wal_len > 0` from ordinary peer writes or a leftover Stage B marker-clear frame. Do NOT require an exclusive open, do NOT set `physical_scrub_pending = true`, and do NOT emit a warning; run a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` on a normal `mp_wal` handle (ignoring busy frames cleanly).
+    - **State B (`pending == 1`, either newly marked or durable from a prior contended/crashed run even when the current apply selects 0 new families)**: Attempt exclusive Turso open (`OpenMode::ReadWriteExisting`, `multiprocess_wal = false`, `enable_vacuum = true`, `wait_for_locks = false`, `NoFollowIo`):
+      - On quiescent success: Stage A (`VACUUM` + verified `PRAGMA wal_checkpoint(TRUNCATE)` asserting `busy == 0 && log == checkpointed && wal_len == 0`; any error leaves `pending = 1` and returns `Err`) -> Stage B (`BEGIN IMMEDIATE; UPDATE session_retention_scrub_state SET pending = 0 WHERE id = 1; COMMIT;` + verified `PRAGMA wal_checkpoint(TRUNCATE)`), set `report.physical_scrub_pending = false`.
+      - On live-peer contention (`SqlitexError::Busy` / `Locked`): leave durable `pending = 1` on disk, run `PRAGMA wal_checkpoint(PASSIVE)` on a normal `mp_wal` handle, and set `report.physical_scrub_pending = true`.
+- **Caller-visible reporting contract**:
+  - `crates/core/noko-retention/src/executor.rs`: add `pub physical_scrub_pending: bool` (default `false`) to `RetentionReport`.
+  - `crates/core/noko-retention/src/report.rs`:
+    - Update `space()` to open via `noko_sqlitex::turso::Database::open(..., OpenMode::StrictReadOnly, ...)`.
+    - Add `#[serde(default, skip_serializing_if = "is_false")] pub physical_scrub_pending: bool` (with local helper `fn is_false(v: &bool) -> bool { !*v }`) to `CategoryReport` (initialized `false` in `CategoryReport::inactive`), so clean JSON snapshots stay unchanged while deferred scrubs serialize `"physicalScrubPending": true`.
+    - Add `ReclamationReport::observe_with_scrub_pending(database: &Path, file_bytes_before: u64, vacuum_ran: bool, physical_scrub_pending: bool) -> Self` (keeping `ReclamationReport::observe` calling it with `false` for compatibility) setting `report.warning = Some("physical scrub pending: close live peers and run quiescent retention or `noko storage compact --apply`".into())` ONLY when `physical_scrub_pending == true` (leaving `warning = None` when `pending == 0` and clean).
+  - `src/commands/maintenance/gc/runtime.rs`:
+    - `add` (line 424): `total.physical_scrub_pending |= next.physical_scrub_pending;`.
+    - `category` (line 309): `value.physical_scrub_pending = report.physical_scrub_pending;`.
+    - `legacy` (line 441): preserve all existing camelCase keys and include `"physicalScrubPending": true` when `r.physical_scrub_pending` is true.
+    - Line 300: compute `physical_scrub_pending = outcome.results.as_ref().is_some_and(|r| r.physical_scrub_pending) || outcome.messages.as_ref().is_some_and(|r| r.physical_scrub_pending)` and pass to `ReclamationReport::observe_with_scrub_pending`.
 
 ### 3.4 Downstream Cluster Callers, Root `tests/`, & Cross-Wave Legacy Preservation
-- Update `crates/services/noko-adapter`, `crates/services/noko-graphql`, `crates/services/noko-server`, `crates/core/noko-runner/{src/runner/execution/tests/riela_resume.rs,tests/{fanout_external,rerun_review_findings,route_publication}.rs}`, `crates/tooling/noko-formal-harness` (`storediff/*`, `adapters/core/nested_fanout.rs`, `adapters/runtime/*`, `tests/{interop_session,session_migration}.rs`), root `src/` session/work/specialist/gc/prune callers, and root `tests/` session-DB integration tests (`tests/cli_gc_envelope.rs`, `tests/cli_gc_retention.rs`, `tests/cli_gc_support/mod.rs`, `tests/cli_run_overrides.rs`, `tests/work_task_support/mod.rs`, `tests/cli_bundle_container_command.rs`, `tests/bundle_command_support/mod.rs`, `tests/cli_d39_db_workflows_and_packages.rs`, `tests/cli_serve_monitor.rs`, `tests/run_direct.rs`, plus any owned session-DB `.connection()` test callers in `writePaths`) to use `noko_sqlitex::turso::*` / updated `noko-store-sqlite::Tx` / `noko-specialist::*_tx`.
+- Update `crates/services/noko-adapter`, `crates/services/noko-graphql`, `crates/services/noko-server`, `crates/core/noko-runner/{src/runner/execution/tests/riela_resume.rs,tests/{fanout_external,rerun_review_findings,route_publication}.rs}`, `crates/tooling/noko-formal-harness` (`storediff/*`, `adapters/core/{nested_fanout,session_store}.rs`, `adapters/runtime/*`, `tests/{interop_session,session_migration,storediff_session}.rs`), root `src/` session/work/specialist/gc/prune callers, and root `tests/` session-DB integration tests to use `noko_sqlitex::turso::*` / updated `noko-store-sqlite::Tx` / `noko-specialist::*_tx`.
 - **Cross-wave single-engine preservation**:
   - `src/composition/instances/tui_snapshot.rs` (lines 51–56 & test line 152): switch from `noko_store_sqlite::Connection::open` to legacy SQLite `noko_sqlitex::Database::open(&path, OpenMode::StrictReadOnly, ...)` (stays SQLite-on-SQLite with `noko-tasks` until `d41-06`).
-  - `tests/serve_autonomy_e2e.rs` (lines 373 & 465 opening live `tasks.sqlite`): switch from `noko_store_sqlite::Connection::open` to legacy SQLite `noko_sqlitex::Database::open(&root.join("tasks.sqlite"), OpenMode::ReadWriteExisting, ...)` so `tasks.sqlite` stays SQLite-on-SQLite with `noko-tasks` until atomic cutover in `d41-06`.
-  - `crates/tooling/noko-formal-harness/src/adapters/plugins_swa/webhooky_security.rs` (lines 340, 461, 477, 527): switch from `noko_store_sqlite::Connection::open` to legacy SQLite `noko_sqlitex::Database::open(&path, OpenMode::ReadWriteCreate, ...)` (stays SQLite-on-SQLite with `noko-plugin-webhooky-verify` until `d41-08`).
+  - `tests/serve_autonomy_e2e.rs` (lines 373 & 465 opening live `tasks.sqlite`): switch from `noko_store_sqlite::Connection::open` to legacy SQLite `noko_sqlitex::Database::open(&root.join("tasks.sqlite"), OpenMode::ReadWriteExisting, ...)` until `d41-06`.
+  - `crates/tooling/noko-formal-harness/src/adapters/plugins_swa/webhooky_security.rs` (lines 340, 461, 477, 527): switch from `noko_store_sqlite::Connection::open` to legacy SQLite `noko_sqlitex::Database::open(&path, OpenMode::ReadWriteCreate, ...)` until `d41-08`.
 
 ## 4. Key Pitfalls & What Not To Do
 
-- Do NOT leave `noko-formal-harness` `interop_session` or `session_migration` expecting SQLite rollback-journal sidecar behavior; align to greenfield Turso WAL + `-tshm` pinning.
-- Do NOT use `execute` for `PRAGMA wal_checkpoint(TRUNCATE)` — read and assert `(busy == 0 && log == checkpointed && wal_len == 0)`.
+- Do NOT use `std::ops::Not::is_false` in serde attributes (does not exist in `std`); use a local `fn is_false(v: &bool) -> bool { !*v }`.
+- Do NOT leave `noko-formal-harness` `interop_session`, `session_migration`, or `storediff_session` expecting SQLite rollback-journal sidecar behavior; align to greenfield Turso WAL + `-tshm` pinning.
+- Do NOT use `execute` for `PRAGMA wal_checkpoint(TRUNCATE)` — query and assert `(busy == 0 && log == checkpointed && wal_len == 0)`.
 - Do NOT break `src/commands/tui/busy_turn_test.rs`, `src/composition/serve/control.rs`, or `src/composition/serve/control_transport_tests.rs` (`noko_orchestrator::db::open` remains legacy SQLite until `d41-07`).
 
 ## 5. Test Cases
 
 - `noko-store-sqlite`:
-  - Existing 49-file test suite (including gen-15 workflows catalog DDL, partial index, `CHECK` constraints, fanout, `StagedCopy`) passes on Turso.
+  - Existing 49-file test suite (including gen-15 workflows catalog DDL, partial index, `CHECK` constraints, fanout, pure-RAM `PinnedInspection`) passes on Turso with zero `/tmp/noko-schema-*` files created.
   - Session-store crash recovery: child `abort()` mid-`BEGIN IMMEDIATE` rolls back; uncheckpointed WAL recovers all committed rows; interrupted open recovers cleanly (`integrity_check = ok`).
   - Multi-process contention: concurrent `BEGIN IMMEDIATE` (`busy_timeout=0` -> `Busy`; `busy_timeout=5s` waits & commits).
-  - Read-only inspection: live main + non-empty `-wal` SHA-256 unchanged, zero `-tshm`/`-shm` created, succeeds in `0500` dir.
+  - Read-only inspection: live main + non-empty `-wal` SHA-256 unchanged, zero `-tshm`/`-shm` created, succeeds in `0500` dir, zero staging files in `TMPDIR` while held or after child `abort()`.
   - Compaction: exclusive `vacuum` shrinks file + `wal_len == 0`; live peer causes fail-closed `"database is in use"` error.
-- `noko-retention`:
-  - Quiescent delete physically erases inline + overflow sentinel bytes from main and `-wal` (`wal_len == 0`, `physical_scrub_pending == false`, `pending == 0`).
-  - Live peer holding `runtime-message-log.sqlite` open -> `physical_scrub_pending == true` and `session_retention_scrub_state.pending == 1`; subsequent quiescent `compact::vacuum` or retention run clears `pending == 0` and erases bytes.
+- `noko-retention` (`--test executor_messages` and results tests):
+  - **Positive quiescent scrub (results & all 3 messages routes)**: deleting inline and overflow sentinel payloads across ordinary-family, orphan, and tombstone-recovery routes leaves zero sentinel bytes in main DB and `-wal` when quiescent (`pending == 0`, `physical_scrub_pending == false`, `ReclamationReport::warning.is_none()`), INCLUDING while a read-only `MemoryReadSnapshot` reader is held open or after it aborts (zero staging files in `TMPDIR`).
+  - **Positive contention & deferred zero-deletion recovery**: under live-peer writable contention, messages-only retention preserves durable `session_retention_scrub_state.pending == 1`, surfaces `physical_scrub_pending == true` across `RetentionReport`, `CategoryReport`, and `ReclamationReport::warning`, and a subsequent quiescent messages-only apply with **zero new deletions** completes the deferred scrub, clears `pending = 0`, sets `physical_scrub_pending == false`, and erases all sentinel bytes from main and `-wal`.
+  - **Negative clear-marker contended-WAL test (`D41-RETENTION-SCRUB-STATE`)**: after a completed quiescent scrub (`pending == 0`), a live peer commits an ordinary non-deletion write into `-wal` (`wal_len > 0`) while holding the store open, then messages-only retention runs with zero eligible deletions -> assert `physical_scrub_pending == false`, `CategoryReport::physical_scrub_pending == false`, and `ReclamationReport::warning.is_none()`.
+  - **Dry-run non-mutation**: `dry_run == true` on both results and messages leaves main DB and `-wal` byte-identical (never creating `session_retention_scrub_state` or running `VACUUM`).
 - `noko-work`, `noko-specialist`, `noko-adapter`, `noko-graphql`, `noko-server`, `noko-formal-harness`: existing suites pass on Turso.
 
 ## 6. Verification Commands
 
-**Authoritative wrapper policy (Round 2)**: Execute every Cargo command below verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled); this explicit `workflowInput` and repository (`mise.toml:31-33`) requirement supersedes any generic Step 6 Fast Verification `sccache` default.
+**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled), and `CARGO_TARGET_DIR=target/d41-03`.
 
-Run in the foreground with symlink-free `REAL_TMP`:
+Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"`:
 
-1. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo check --locked -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner --all-targets` -> exit `0`.
-2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --locked -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention` -> exit `0`.
-3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --locked -p noko-adapter -p noko-graphql -p noko-server` -> exit `0`.
-4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --locked -p noko-formal-harness -E 'test(storediff) | test(interop_session) | test(session_migration)'` -> exit `0`.
-5. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --locked -p noko-runner -E 'test(fanout_external) | test(rerun_review_findings) | test(route_publication) | test(riela_resume)'` -> exit `0`.
-6. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --locked -p noko -E 'test(cli_gc) | test(cli_run_overrides) | test(cli_bundle_container_command) | test(cli_d39_db_workflows_and_packages) | test(cli_serve_monitor) | test(run_direct) | test(serve_autonomy_e2e)'` -> exit `0`.
-7. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo clippy --locked -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner --all-targets -- -D warnings` -> exit `0`.
-8. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo fmt -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner -- --check` -> exit `0`.
+1. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo check --offline --locked -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner --all-targets` -> exit `0`.
+2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --offline --locked -p noko-retention --test executor_messages` -> exit `0`.
+3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --offline --locked -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention` -> exit `0`.
+4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --offline --locked -p noko-adapter -p noko-graphql -p noko-server` -> exit `0`.
+5. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --offline --locked -p noko-formal-harness -E 'test(storediff) | test(interop_session) | test(session_migration)'` -> exit `0`.
+6. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --offline --locked -p noko-runner -E 'test(fanout_external) | test(rerun_review_findings) | test(route_publication) | test(riela_resume)'` -> exit `0`.
+7. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --offline --locked -p noko -E 'test(cli_gc) | test(cli_run_overrides) | test(cli_bundle_container_command) | test(cli_d39_db_workflows_and_packages) | test(cli_serve_monitor) | test(run_direct) | test(serve_autonomy_e2e)'` -> exit `0`.
+8. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo clippy --offline --locked -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner --all-targets -- -D warnings` -> exit `0`.
+9. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo fmt -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
 
 - [ ] `noko-store-sqlite`, `noko-work`, `noko-specialist`, `noko-retention`, `noko-adapter`, `noko-graphql`, `noko-server`, `noko-formal-harness` (`storediff`/session), `noko-runner` tests, and session/work/specialist `src/` and root `tests/` callers migrated to `noko_sqlitex::turso::*`.
+- [ ] `noko-store-sqlite` read-only inspection uses single-copy pure-RAM `PinnedInspection` -> `Database::open_memory_readonly_snapshot` with zero named disk staging files.
+- [ ] `noko-retention` physical scrubbing covers results AND all 3 messages routes with `finalize_physical_scrub`, strict `pending == 1` vs `pending == 0` ordinary-WAL separation, caller-visible `physical_scrub_pending` / `ReclamationReport::warning` propagation, and all 4 `executor_messages` tests passing.
 - [ ] `tui_snapshot.rs`, `tests/serve_autonomy_e2e.rs:373,465`, and `webhooky_security.rs` temporarily repointed to legacy SQLite `noko_sqlitex::Database` (single engine per live file preserved).
-- [ ] Session-store crash-recovery, interrupted-open, multi-process contention, read-only inspection, and `noko-retention` secure-deletion tests pass.
 - [ ] Every touched file is `< 1000` lines; all verification commands exit `0`; progress log updated.
-
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
-
-- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
-- **Decision**: Authorize the plan-disjoint directory `target/d41-03` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-03"]`), and pass `CARGO_TARGET_DIR=target/d41-03` on every Cargo verification command in §6.
-- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
-
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 2)
-
-- **Blocker**: Wave 1 attempt 2 (`d41-01-foundation-sqlitex-turso`) stopped on a conflict between §6 (`env RUSTC_WRAPPER=`) and the generic Step 6 Fast Verification `sccache` default.
-- **Decision**: Run all committed Cargo verification commands verbatim with **`env RUSTC_WRAPPER=`** (`sccache` disabled) and **`CARGO_TARGET_DIR=target/d41-03`** (do NOT enable `sccache`).
-- **Rationale & Precedence**: Authoritative `workflowInput.constraints` and `workflowInput.verificationHint` explicitly require `mise exec -- env RUSTC_WRAPPER= cargo ...`, and `mise exec -- sccache --show-stats` resolves `Cache location` to `/Users/taco/gits/tacogips/noko/.mise/cache/sccache` outside this linked worktree. Per `mise.toml:31-33`, empty `RUSTC_WRAPPER=` is the sanctioned mechanism for sandboxed builds and explicitly supersedes the generic Fast Verification `sccache` default.
 
 ## Progress Log
 
-- 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
-- 2026-12-13: Revised per `D41-PLAN-01`, `D41-PLAN-03`, and `D41-PLAN-04` to add root `tests/` session callers and temporary legacy SQLite preservation for `tests/serve_autonomy_e2e.rs`, split-safe submodule paths for near-1000-line files, and complete `nextest`/`clippy`/`fmt` gates across `noko`, `noko-formal-harness`, and `noko-runner`.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-03` and pass `CARGO_TARGET_DIR=target/d41-03` in §6 while preserving shared `build_directory` and `CARGO_HOME`.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 2) to confirm all §6 Cargo commands run verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled) and `CARGO_TARGET_DIR=target/d41-03`, superseding the generic Fast Verification `sccache` default.
+- 2026-12-13: Plan authored and amended (round 1 `target/d41-03`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
+- 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): replaced on-disk `StagedCopy` with single-copy pure-RAM `PinnedInspection` -> `Database::open_memory_readonly_snapshot`, specified complete `noko-retention` §5.4 results + all-3-messages-routes scrubbing, `D41-RETENTION-SCRUB-STATE` strict clear-marker separation, `CategoryReport`/`ReclamationReport`/`gc/runtime.rs` reporting, added `session_store.rs` and `storediff_session.rs` to `writePaths`, added explicit `--test executor_messages` gate, and added `--offline` flags to all `--locked` Cargo verification commands.

@@ -5,14 +5,14 @@
 - **Wave**: `5`
 - **Depends On**: `["d41-09-promote-facade-and-remove-sqlite"]`
 - **Created**: `2026-12-13`
-- **Last Updated**: `2026-12-13`
+- **Last Updated**: `2026-12-14`
 - **Design References**:
   - `design-docs/specs/design-turso-storage.md` (§5.1, §6.2 Wave 5)
 - **Related Plans**:
   - **Depends On**: `d41-09-promote-facade-and-remove-sqlite.md`
   - **Parallel Siblings (Wave 5)**: `d41-10a-clean-imports-core.md`, `d41-10b-clean-imports-services-plugins.md`
   - **Next (Wave 6)**: `d41-11-final-integration-gate.md`
-- **Write Paths**: See manifest `plans[d41-10c-clean-imports-root-and-harness].writePaths` (exact validated set covering 100% of Wave 2–3 files in root `src/` and `tests/`, `crates/tooling/noko-formal-harness` including `src/storediff/specialist`, `crates/core/noko-runner/{src/runner/execution/tests/riela_resume.rs,tests/{fanout_external,rerun_review_findings,route_publication}.rs}`, split-safe companion submodules `src/composition/execution/resolve/helpers.rs`, `src/composition/execution/tests/build/helpers.rs`, `src/composition/mesh/helpers.rs`, artifact root `target/d41-10c`, plus `impl-plans/active/d41-10c-clean-imports-root-and-harness.md`).
+- **Write Paths**: See manifest `plans[d41-10c-clean-imports-root-and-harness].writePaths` (exact validated set covering 100% of Wave 2–3 files in root `src/` and `tests/`, `crates/tooling/noko-formal-harness` including `src/adapters/core/session_store.rs`, `src/storediff/specialist`, and `tests/storediff_session.rs`, `crates/core/noko-runner/{src/runner/execution/tests/riela_resume.rs,tests/{fanout_external,rerun_review_findings,route_publication}.rs}`, split-safe companion submodules `src/composition/execution/resolve/helpers.rs`, `src/composition/execution/tests/build/helpers.rs`, `src/composition/mesh/helpers.rs`, artifact root `target/d41-10c`, plus `impl-plans/active/d41-10c-clean-imports-root-and-harness.md`).
 - **Shared Paths**: `[]`
 - **Artifact Roots**: `["target/d41-10c"]`
 
@@ -36,36 +36,23 @@ Parallel sibling to `d41-10a` (core crates) and `d41-10b` (services, plugins, bi
 
 ## 5. Test Cases
 
-- Verify zero remaining `noko_sqlitex::turso` imports across `src/`, `tests/`, `crates/tooling/`, and `crates/core/noko-runner/`, and verify `noko`, `noko-formal-harness`, and `noko-runner` pass `cargo check --locked --all-targets`, `clippy`, and `fmt`.
+- Verify zero remaining `noko_sqlitex::turso` imports across `src/`, `tests/`, `crates/tooling/`, and `crates/core/noko-runner/`, and verify `noko`, `noko-formal-harness`, and `noko-runner` pass `cargo check --offline --locked --all-targets`, `clippy`, and `fmt`.
 
 ## 6. Verification Commands
 
-**Authoritative wrapper policy (Round 2)**: Execute every Cargo command below verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled); this explicit `workflowInput` and repository (`mise.toml:31-33`) requirement supersedes any generic Step 6 Fast Verification `sccache` default.
+**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled), and `CARGO_TARGET_DIR=target/d41-10c`.
 
-1. `rg -n 'noko_sqlitex::turso' src/ tests/ crates/tooling/ crates/core/noko-runner/` -> exit `1` (zero matches).
-2. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10c cargo check --locked -p noko -p noko-formal-harness -p noko-runner --all-targets` -> exit `0`.
-3. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10c cargo clippy --locked -p noko -p noko-formal-harness -p noko-runner --all-targets -- -D warnings` -> exit `0`.
+1. `sh -c 'rg -n "noko_sqlitex::turso" src/ tests/ crates/tooling/ crates/core/noko-runner/; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches).
+2. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10c cargo check --offline --locked -p noko -p noko-formal-harness -p noko-runner --all-targets` -> exit `0`.
+3. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10c cargo clippy --offline --locked -p noko -p noko-formal-harness -p noko-runner --all-targets -- -D warnings` -> exit `0`.
 4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-10c cargo fmt -p noko -p noko-formal-harness -p noko-runner -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
 
 - [ ] `rg -n 'noko_sqlitex::turso' src/ tests/ crates/tooling/ crates/core/noko-runner/` exits `1`.
-- [ ] `noko`, `noko-formal-harness`, and `noko-runner` pass `cargo check --locked --all-targets`, `clippy`, and `fmt`; progress log updated.
-
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
-
-- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
-- **Decision**: Authorize the plan-disjoint directory `target/d41-10c` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-10c"]`), and pass `CARGO_TARGET_DIR=target/d41-10c` on every Cargo verification command in §6.
-- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
-
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 2)
-
-- **Blocker**: Wave 1 attempt 2 (`d41-01-foundation-sqlitex-turso`) stopped on a conflict between §6 (`env RUSTC_WRAPPER=`) and the generic Step 6 Fast Verification `sccache` default.
-- **Decision**: Run all committed Cargo verification commands verbatim with **`env RUSTC_WRAPPER=`** (`sccache` disabled) and **`CARGO_TARGET_DIR=target/d41-10c`** (do NOT enable `sccache`).
-- **Rationale & Precedence**: Authoritative `workflowInput.constraints` and `workflowInput.verificationHint` explicitly require `mise exec -- env RUSTC_WRAPPER= cargo ...`, and `mise exec -- sccache --show-stats` resolves `Cache location` to `/Users/taco/gits/tacogips/noko/.mise/cache/sccache` outside this linked worktree. Per `mise.toml:31-33`, empty `RUSTC_WRAPPER=` is the sanctioned mechanism for sandboxed builds and explicitly supersedes the generic Fast Verification `sccache` default.
+- [ ] `noko`, `noko-formal-harness`, and `noko-runner` pass `cargo check --offline --locked --all-targets`, `clippy`, and `fmt`; progress log updated.
 
 ## Progress Log
 
-- 2026-12-13: Plan authored per `D41-PLAN-01` and `D41-PLAN-03` to split Wave 5 cleanly under the 512-entry cap with 100% coverage of Wave 2–3 `src/`, `tests/`, `noko-formal-harness`, and `noko-runner` files.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-10c` and pass `CARGO_TARGET_DIR=target/d41-10c` in §6 while preserving shared `build_directory` and `CARGO_HOME`.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 2) to confirm all §6 Cargo commands run verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled) and `CARGO_TARGET_DIR=target/d41-10c`, superseding the generic Fast Verification `sccache` default.
+- 2026-12-13: Plan authored and amended (round 1 `target/d41-10c`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
+- 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): mirrored `d41-03` formal-harness paths (`session_store.rs`, `storediff_session.rs`) and added `--offline` flags to all `--locked` Cargo verification commands.

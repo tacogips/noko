@@ -40,19 +40,19 @@ Large features are split into multiple related plans with cross-references.
 
 | Plan | Status | Design Reference | Last Updated |
 |------|--------|------------------|--------------|
-| [d41-01-foundation-sqlitex-turso.md](active/d41-01-foundation-sqlitex-turso.md) | Ready (Wave 1) | `design-docs/specs/design-turso-storage.md` (§1–§4, §5.1, §6.2, §7), `D41` | 2026-12-13 |
-| [d41-02-memory-turso.md](active/d41-02-memory-turso.md) | Ready (Wave 2) | `design-docs/specs/design-turso-storage.md` (§3–§4, §5.2, §6.2, §7), `D41` | 2026-12-13 |
-| [d41-03-session-core-cluster.md](active/d41-03-session-core-cluster.md) | Ready (Wave 2) | `design-docs/specs/design-turso-storage.md` (§3–§4, §5.3–§5.4, §6.1–§6.2, §7), `D41` | 2026-12-13 |
-| [d41-04-knowledge-search-stores.md](active/d41-04-knowledge-search-stores.md) | Ready (Wave 2) | `design-docs/specs/design-turso-storage.md` (§3–§4, §6.2, §7), `D40`, `D41` | 2026-12-13 |
-| [d41-05-web-x-apple-plugins.md](active/d41-05-web-x-apple-plugins.md) | Ready (Wave 2) | `design-docs/specs/design-turso-storage.md` (§3, §5.5, §6.1–§6.2, §7), `D41` | 2026-12-13 |
-| [d41-06-tasks-store-and-snapshot.md](active/d41-06-tasks-store-and-snapshot.md) | Ready (Wave 3) | `design-docs/specs/design-turso-storage.md` (§3, §6.1–§6.2, §7), `D41` | 2026-12-13 |
-| [d41-07-bot-orchestrator-mesh.md](active/d41-07-bot-orchestrator-mesh.md) | Ready (Wave 3) | `design-docs/specs/design-turso-storage.md` (§3, §4.3, §5.5, §6.1–§6.2, §7), `D41` | 2026-12-13 |
-| [d41-08-webhooky-plugin-and-harness.md](active/d41-08-webhooky-plugin-and-harness.md) | Ready (Wave 3) | `design-docs/specs/design-turso-storage.md` (§3, §6.1–§6.2, §7), `D41` | 2026-12-13 |
-| [d41-09-promote-facade-and-remove-sqlite.md](active/d41-09-promote-facade-and-remove-sqlite.md) | Ready (Wave 4) | `design-docs/specs/design-turso-storage.md` (§1.4, §2, §5.1, §5.5, §6.2, §7), `D41` | 2026-12-13 |
-| [d41-10a-clean-imports-core.md](active/d41-10a-clean-imports-core.md) | Ready (Wave 5) | `design-docs/specs/design-turso-storage.md` (§5.1, §6.2), `D41` | 2026-12-13 |
-| [d41-10b-clean-imports-services-plugins.md](active/d41-10b-clean-imports-services-plugins.md) | Ready (Wave 5) | `design-docs/specs/design-turso-storage.md` (§5.1, §6.2), `D41` | 2026-12-13 |
-| [d41-10c-clean-imports-root-and-harness.md](active/d41-10c-clean-imports-root-and-harness.md) | Ready (Wave 5) | `design-docs/specs/design-turso-storage.md` (§5.1, §6.2), `D41` | 2026-12-13 |
-| [d41-11-final-integration-gate.md](active/d41-11-final-integration-gate.md) | Ready (Wave 6) | `design-docs/specs/design-turso-storage.md` (§1.4, §6.2, §7), `D41` | 2026-12-13 |
+| [d41-01-foundation-sqlitex-turso.md](active/d41-01-foundation-sqlitex-turso.md) | Ready (Wave 1) | `design-docs/specs/design-turso-storage.md` (§1–§4, §5.1, §6.2, §7), `D41` | 2026-12-14 |
+| [d41-02-memory-turso.md](active/d41-02-memory-turso.md) | Ready (Wave 2) | `design-docs/specs/design-turso-storage.md` (§3–§4, §5.2, §6.2, §7), `D41` | 2026-12-14 |
+| [d41-03-session-core-cluster.md](active/d41-03-session-core-cluster.md) | Ready (Wave 2) | `design-docs/specs/design-turso-storage.md` (§3–§4, §5.1, §5.3–§5.4, §6.1–§6.2, §7), `D41` | 2026-12-14 |
+| [d41-04-knowledge-search-stores.md](active/d41-04-knowledge-search-stores.md) | Ready (Wave 2) | `design-docs/specs/design-turso-storage.md` (§3–§4, §5.1, §6.2, §7), `D40`, `D41` | 2026-12-14 |
+| [d41-05-web-x-apple-plugins.md](active/d41-05-web-x-apple-plugins.md) | Ready (Wave 2) | `design-docs/specs/design-turso-storage.md` (§3, §5.1, §5.5, §6.1–§6.2, §7), `D41` | 2026-12-14 |
+| [d41-06-tasks-store-and-snapshot.md](active/d41-06-tasks-store-and-snapshot.md) | Ready (Wave 3) | `design-docs/specs/design-turso-storage.md` (§3, §5.1, §6.1–§6.2, §7), `D41` | 2026-12-14 |
+| [d41-07-bot-orchestrator-mesh.md](active/d41-07-bot-orchestrator-mesh.md) | Ready (Wave 3) | `design-docs/specs/design-turso-storage.md` (§3, §4.3, §5.5, §6.1–§6.2, §7), `D41` | 2026-12-14 |
+| [d41-08-webhooky-plugin-and-harness.md](active/d41-08-webhooky-plugin-and-harness.md) | Ready (Wave 3) | `design-docs/specs/design-turso-storage.md` (§3, §6.1–§6.2, §7), `D41` | 2026-12-14 |
+| [d41-09-promote-facade-and-remove-sqlite.md](active/d41-09-promote-facade-and-remove-sqlite.md) | Ready (Wave 4) | `design-docs/specs/design-turso-storage.md` (§1.4, §2, §5.1, §5.5, §6.2, §7), `D41` | 2026-12-14 |
+| [d41-10a-clean-imports-core.md](active/d41-10a-clean-imports-core.md) | Ready (Wave 5) | `design-docs/specs/design-turso-storage.md` (§5.1, §6.2), `D41` | 2026-12-14 |
+| [d41-10b-clean-imports-services-plugins.md](active/d41-10b-clean-imports-services-plugins.md) | Ready (Wave 5) | `design-docs/specs/design-turso-storage.md` (§5.1, §6.2), `D41` | 2026-12-14 |
+| [d41-10c-clean-imports-root-and-harness.md](active/d41-10c-clean-imports-root-and-harness.md) | Ready (Wave 5) | `design-docs/specs/design-turso-storage.md` (§5.1, §6.2), `D41` | 2026-12-14 |
+| [d41-11-final-integration-gate.md](active/d41-11-final-integration-gate.md) | Ready (Wave 6) | `design-docs/specs/design-turso-storage.md` (§1.4, §6.2, §7), `D41` | 2026-12-14 |
 | [d40-01-sqlitex-fts5-removal.md](active/d40-01-sqlitex-fts5-removal.md) | Ready (Wave 1) | `design-docs/specs/design-search-tantivy.md` (§1, §6, §7), `D40` | 2026-12-13 |
 | [d40-02-memory-changefeed-port.md](active/d40-02-memory-changefeed-port.md) | Ready (Wave 1) | `design-docs/specs/design-search-tantivy.md` (§2, §4.1–§4.4, §7), `D40` | 2026-12-13 |
 | [d40-03-surface-catalog-search.md](active/d40-03-surface-catalog-search.md) | Ready (Wave 1) | `design-docs/specs/design-search-tantivy.md` (§5.1), `command.md` (§4.0), `D40` | 2026-12-13 |

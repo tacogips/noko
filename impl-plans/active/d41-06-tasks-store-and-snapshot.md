@@ -5,9 +5,9 @@
 - **Wave**: `3`
 - **Depends On**: `["d41-03-session-core-cluster"]`
 - **Created**: `2026-12-13`
-- **Last Updated**: `2026-12-13`
+- **Last Updated**: `2026-12-14`
 - **Design References**:
-  - `design-docs/specs/design-turso-storage.md` (§3 rows 1–2, 6, 8, 19–21; §6.1 boundary #3; §6.2 Wave 3; §6.3; §7)
+  - `design-docs/specs/design-turso-storage.md` (§3 rows 1–2, 6, 8, 19–21; §5.1; §6.1 boundary #3; §6.2 Wave 3; §6.3; §7)
   - `design-docs/specs/decisions.md` (`D41`)
 - **Related Plans**:
   - **Depends On**: `d41-03-session-core-cluster.md`
@@ -33,7 +33,7 @@ In Wave 2 (`d41-03`), both `tui_snapshot.rs` and `tests/serve_autonomy_e2e.rs` w
 
 - Do NOT modify any `Cargo.toml` or `Cargo.lock` (Wave 3 runs in parallel with `--locked`; `d41-01` already added `noko-sqlitex` to root `Cargo.toml`, and `d41-09` removes `rusqlite`).
 - Do NOT touch `noko-bot`, `noko-orchestrator`, `noko-mesh`, or any root `src/`/`tests/` file other than `src/composition/instances/tui_snapshot.rs` and `tests/serve_autonomy_e2e.rs`.
-- Do NOT open `tasks.sqlite` writable inside `tui_snapshot::tasks()`'s read-only snapshot connection; use explicit `OpenMode::ReadOnly`.
+- Do NOT open `tasks.sqlite` writable inside `tui_snapshot::tasks()`'s read-only snapshot connection; use explicit `OpenMode::ReadOnly` (which captures a non-mutating pure-RAM `MemoryReadSnapshot` without writing live files or creating disk staging files).
 - **File-size guardrail**: `crates/services/noko-tasks/tests/autonomous.rs` is `991` lines; split into a submodule if edits approach `1000` lines.
 
 ## 3. Target Files, Exact Symbols & Signatures
@@ -46,7 +46,7 @@ Patterns to imitate: `crates/services/noko-tasks/src/{lib.rs,board.rs,tree.rs,sc
 - Preserve `SqliteTaskStore::open`, `SqliteTaskStore::open_read_only`, autonomous pull-queue `BEGIN IMMEDIATE` `claim_next_task`, conflict-zone checks, and all domain traits unchanged.
 
 ### 3.2 `src/composition/instances/tui_snapshot.rs` & `tests/serve_autonomy_e2e.rs`
-- In `src/composition/instances/tui_snapshot.rs` (`pub(crate) fn tasks(app_root: &Path) -> Result<Value, String>`, lines 51–56): replace the temporary legacy SQLite `noko_sqlitex::Database::open` with `noko_sqlitex::turso::Database::open(&path, OpenMode::ReadOnly, &SqliteOptions { multiprocess_wal: true, nofollow: true, require_jsonb: false, ..Default::default() }, CancellationToken::new())`, querying through `db.connection().prepare(...)` so the live snapshot is read-only Turso-on-Turso alongside `_store`.
+- In `src/composition/instances/tui_snapshot.rs` (`pub(crate) fn tasks(app_root: &Path) -> Result<Value, String>`, lines 51–56): replace the temporary legacy SQLite `noko_sqlitex::Database::open` with `noko_sqlitex::turso::Database::open(&path, OpenMode::ReadOnly, &SqliteOptions { multiprocess_wal: true, nofollow: true, require_jsonb: false, ..Default::default() }, CancellationToken::new())`, querying through `db.connection().prepare(...)` so the live snapshot is read-only Turso-on-Turso alongside `_store` via pure-RAM `MemoryReadSnapshot`.
 - Update the `tui_snapshot.rs` unit test at line `152` to use `noko_sqlitex::turso::Database::open` with `OpenMode::ReadWriteCreate` (or `SqliteTaskStore`) so the fixture and `tasks()` share Turso on the same file.
 - In `tests/serve_autonomy_e2e.rs` (lines `373` and `465`): replace the temporary legacy SQLite `noko_sqlitex::Database::open` on `root.join("tasks.sqlite")` with `noko_sqlitex::turso::Database::open(&root.join("tasks.sqlite"), OpenMode::ReadWriteExisting, &SqliteOptions { multiprocess_wal: true, nofollow: true, require_jsonb: false, ..Default::default() }, CancellationToken::new())` so the integration test reads/mutates live `tasks.sqlite` Turso-on-Turso alongside `noko-tasks`.
 
@@ -63,15 +63,15 @@ Patterns to imitate: `crates/services/noko-tasks/src/{lib.rs,board.rs,tree.rs,sc
 
 ## 6. Verification Commands
 
-**Authoritative wrapper policy (Round 2)**: Execute every Cargo command below verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled); this explicit `workflowInput` and repository (`mise.toml:31-33`) requirement supersedes any generic Step 6 Fast Verification `sccache` default.
+**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled), and `CARGO_TARGET_DIR=target/d41-06`.
 
-Run in the foreground with symlink-free `REAL_TMP`:
+Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"`:
 
-1. `rg -ni 'rusqlite' crates/services/noko-tasks/src crates/services/noko-tasks/tests src/composition/instances/tui_snapshot.rs tests/serve_autonomy_e2e.rs` -> exit `1` (zero matches).
-2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo check --locked -p noko -p noko-tasks --all-targets` -> exit `0`.
-3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo nextest run --locked -p noko-tasks` -> exit `0`.
-4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo nextest run --locked -p noko -E 'test(tui_snapshot) | test(serve_autonomy_e2e)'` -> exit `0`.
-5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo clippy --locked -p noko -p noko-tasks --all-targets -- -D warnings` -> exit `0`.
+1. `sh -c 'rg -ni "rusqlite" crates/services/noko-tasks/src crates/services/noko-tasks/tests src/composition/instances/tui_snapshot.rs tests/serve_autonomy_e2e.rs; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches).
+2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo check --offline --locked -p noko -p noko-tasks --all-targets` -> exit `0`.
+3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo nextest run --offline --locked -p noko-tasks` -> exit `0`.
+4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo nextest run --offline --locked -p noko -E 'test(tui_snapshot) | test(serve_autonomy_e2e)'` -> exit `0`.
+5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo clippy --offline --locked -p noko -p noko-tasks --all-targets -- -D warnings` -> exit `0`.
 6. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo fmt -p noko -p noko-tasks -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
@@ -80,21 +80,7 @@ Run in the foreground with symlink-free `REAL_TMP`:
 - [ ] `tui_snapshot::tasks()` opens `tasks.sqlite` explicitly read-only via `OpenMode::ReadOnly` with Turso-on-Turso consistency, and `tests/serve_autonomy_e2e.rs` passes on Turso-on-Turso `tasks.sqlite`.
 - [ ] Every touched file is `< 1000` lines; all verification commands exit `0`; progress log updated.
 
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
-
-- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
-- **Decision**: Authorize the plan-disjoint directory `target/d41-06` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-06"]`), and pass `CARGO_TARGET_DIR=target/d41-06` on every Cargo verification command in §6.
-- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
-
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 2)
-
-- **Blocker**: Wave 1 attempt 2 (`d41-01-foundation-sqlitex-turso`) stopped on a conflict between §6 (`env RUSTC_WRAPPER=`) and the generic Step 6 Fast Verification `sccache` default.
-- **Decision**: Run all committed Cargo verification commands verbatim with **`env RUSTC_WRAPPER=`** (`sccache` disabled) and **`CARGO_TARGET_DIR=target/d41-06`** (do NOT enable `sccache`).
-- **Rationale & Precedence**: Authoritative `workflowInput.constraints` and `workflowInput.verificationHint` explicitly require `mise exec -- env RUSTC_WRAPPER= cargo ...`, and `mise exec -- sccache --show-stats` resolves `Cache location` to `/Users/taco/gits/tacogips/noko/.mise/cache/sccache` outside this linked worktree. Per `mise.toml:31-33`, empty `RUSTC_WRAPPER=` is the sanctioned mechanism for sandboxed builds and explicitly supersedes the generic Fast Verification `sccache` default.
-
 ## Progress Log
 
-- 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
-- 2026-12-13: Revised per `D41-PLAN-01` and `D41-PLAN-03` to include atomic cutover of `tests/serve_autonomy_e2e.rs` alongside `noko-tasks` and `tui_snapshot.rs`, plus `-p noko` `nextest`/`clippy`/`fmt` gates.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-06` and pass `CARGO_TARGET_DIR=target/d41-06` in §6 while preserving shared `build_directory` and `CARGO_HOME`.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 2) to confirm all §6 Cargo commands run verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled) and `CARGO_TARGET_DIR=target/d41-06`, superseding the generic Fast Verification `sccache` default.
+- 2026-12-13: Plan authored and amended (round 1 `target/d41-06`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
+- 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): aligned `tui_snapshot::tasks()` `OpenMode::ReadOnly` expectation with pure-RAM `MemoryReadSnapshot` and added `--offline` flags to all `--locked` Cargo verification commands.

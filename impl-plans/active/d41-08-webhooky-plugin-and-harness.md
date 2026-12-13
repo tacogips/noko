@@ -5,7 +5,7 @@
 - **Wave**: `3`
 - **Depends On**: `["d41-03-session-core-cluster"]`
 - **Created**: `2026-12-13`
-- **Last Updated**: `2026-12-13`
+- **Last Updated**: `2026-12-14`
 - **Design References**:
   - `design-docs/specs/design-turso-storage.md` (§3 rows 1–2, 6, 8; §6.1 boundary #3; §6.2 Wave 4; §7)
   - `design-docs/specs/decisions.md` (`D41`)
@@ -60,15 +60,15 @@ Patterns to imitate: `crates/plugins/webhooky/verify/src/lib.rs`, `crates/plugin
 
 ## 6. Verification Commands
 
-**Authoritative wrapper policy (Round 2)**: Execute every Cargo command below verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled); this explicit `workflowInput` and repository (`mise.toml:31-33`) requirement supersedes any generic Step 6 Fast Verification `sccache` default.
+**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled), and `CARGO_TARGET_DIR=target/d41-08`.
 
-Run in the foreground with symlink-free `REAL_TMP`:
+Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"`:
 
-1. `rg -ni 'rusqlite' crates/plugins/webhooky/verify/src crates/plugins/webhooky/cli/src crates/tooling/noko-formal-harness/src/adapters/plugins_swa/webhooky_security.rs` -> exit `1` (zero matches).
-2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo check --locked -p noko-formal-harness -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky --all-targets` -> exit `0`.
-3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo nextest run --locked -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli` -> exit `0`.
-4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo nextest run --locked -p noko-formal-harness -E 'test(webhooky)'` -> exit `0`.
-5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo clippy --locked -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky -p noko-formal-harness --all-targets -- -D warnings` -> exit `0`.
+1. `sh -c 'rg -ni "rusqlite" crates/plugins/webhooky/verify/src crates/plugins/webhooky/cli/src crates/tooling/noko-formal-harness/src/adapters/plugins_swa/webhooky_security.rs; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches).
+2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo check --offline --locked -p noko-formal-harness -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky --all-targets` -> exit `0`.
+3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo nextest run --offline --locked -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli` -> exit `0`.
+4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo nextest run --offline --locked -p noko-formal-harness -E 'test(webhooky)'` -> exit `0`.
+5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo clippy --offline --locked -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky -p noko-formal-harness --all-targets -- -D warnings` -> exit `0`.
 6. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-08 cargo fmt -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky -p noko-formal-harness -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
@@ -76,21 +76,7 @@ Run in the foreground with symlink-free `REAL_TMP`:
 - [ ] `noko-plugin-webhooky-{verify,cli}`, `bins/noko-webhooky`, and `noko-formal-harness` `webhooky_security.rs` migrated atomically onto `noko_sqlitex::turso::*` (`multiprocess_wal: true`).
 - [ ] All verification commands exit `0` and progress log is updated.
 
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
-
-- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
-- **Decision**: Authorize the plan-disjoint directory `target/d41-08` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-08"]`), and pass `CARGO_TARGET_DIR=target/d41-08` on every Cargo verification command in §6.
-- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
-
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 2)
-
-- **Blocker**: Wave 1 attempt 2 (`d41-01-foundation-sqlitex-turso`) stopped on a conflict between §6 (`env RUSTC_WRAPPER=`) and the generic Step 6 Fast Verification `sccache` default.
-- **Decision**: Run all committed Cargo verification commands verbatim with **`env RUSTC_WRAPPER=`** (`sccache` disabled) and **`CARGO_TARGET_DIR=target/d41-08`** (do NOT enable `sccache`).
-- **Rationale & Precedence**: Authoritative `workflowInput.constraints` and `workflowInput.verificationHint` explicitly require `mise exec -- env RUSTC_WRAPPER= cargo ...`, and `mise exec -- sccache --show-stats` resolves `Cache location` to `/Users/taco/gits/tacogips/noko/.mise/cache/sccache` outside this linked worktree. Per `mise.toml:31-33`, empty `RUSTC_WRAPPER=` is the sanctioned mechanism for sandboxed builds and explicitly supersedes the generic Fast Verification `sccache` default.
-
 ## Progress Log
 
-- 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
-- 2026-12-13: Revised per `D41-PLAN-03` to add `clippy` and `fmt --check` coverage for `-p noko-webhooky -p noko-formal-harness`.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-08` and pass `CARGO_TARGET_DIR=target/d41-08` in §6 while preserving shared `build_directory` and `CARGO_HOME`.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 2) to confirm all §6 Cargo commands run verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled) and `CARGO_TARGET_DIR=target/d41-08`, superseding the generic Fast Verification `sccache` default.
+- 2026-12-13: Plan authored and amended (round 1 `target/d41-08`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
+- 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): added `--offline` flags to all `--locked` Cargo verification commands.

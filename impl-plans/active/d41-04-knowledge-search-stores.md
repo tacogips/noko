@@ -5,9 +5,9 @@
 - **Wave**: `2`
 - **Depends On**: `["d41-01-foundation-sqlitex-turso"]`
 - **Created**: `2026-12-13`
-- **Last Updated**: `2026-12-13`
+- **Last Updated**: `2026-12-14`
 - **Design References**:
-  - `design-docs/specs/design-turso-storage.md` (§3 rows 1–2, 6, 19–21; §4.1; §6.2 Wave 3; §7)
+  - `design-docs/specs/design-turso-storage.md` (§3 rows 1–2, 6, 8, 19–21; §4.1; §5.1; §6.2 Wave 3; §7)
   - `design-docs/specs/decisions.md` (`D40`, `D41`)
 - **Related Plans**:
   - **Depends On**: `d41-01-foundation-sqlitex-turso.md`
@@ -47,7 +47,7 @@ Patterns to imitate: `crates/services/noko-knowledge/src/{lib.rs,schema.rs,error
 ### 3.2 `crates/services/noko-search`
 - Replace all `rusqlite::*` and legacy `noko_sqlitex::*` imports across `src/{adapters,error,indexer,indexer_tests,lib,reindex,retrieve,status,watermark}.rs` and `tests/*` with `noko_sqlitex::turso::*`.
 - Preserve `PRAGMA synchronous = FULL` on `sync.sqlite` (`enable_wal: true` + explicit `PRAGMA synchronous = FULL` after open, or `enable_wal: false` which retains Turso WAL with `synchronous = FULL` per `design-turso-storage.md` §5.1).
-- Preserve `OpenMode::StrictReadOnly` for `noko search status` (zero mutation to live `sync.sqlite` and zero `-tshm` creation).
+- Preserve `OpenMode::StrictReadOnly` for `noko search status` (pure-RAM `MemoryReadSnapshot`: zero mutation to live `sync.sqlite`, zero `-tshm` creation, zero disk staging files).
 
 ## 4. Key Pitfalls & What Not To Do
 
@@ -57,18 +57,18 @@ Patterns to imitate: `crates/services/noko-knowledge/src/{lib.rs,schema.rs,error
 
 ## 5. Test Cases
 
-- `noko-knowledge`: all existing `notes`, `attachments`, `chatlog_distill`, and change-log tests pass on Turso, plus read-only open check.
+- `noko-knowledge`: all existing `notes`, `attachments`, `chatlog_distill`, and change-log tests pass on Turso, plus non-mutating read-only open check.
 - `noko-search`: all existing `index_sync`, `reindex_and_crash`, `retrieve`, `cross_store`, `memory_source`, and `store_adapters` tests pass on Turso, verifying `PRAGMA synchronous == 2` (`FULL`) on `sync.sqlite` and non-mutating `status` read-only inspection.
 
 ## 6. Verification Commands
 
-**Authoritative wrapper policy (Round 2)**: Execute every Cargo command below verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled); this explicit `workflowInput` and repository (`mise.toml:31-33`) requirement supersedes any generic Step 6 Fast Verification `sccache` default.
+**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled), and `CARGO_TARGET_DIR=target/d41-04`.
 
-Run in the foreground with symlink-free `REAL_TMP`:
+Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"`:
 
-1. `rg -ni 'rusqlite' crates/services/noko-knowledge/src crates/services/noko-knowledge/tests crates/services/noko-search/src crates/services/noko-search/tests` -> exit `1` (zero matches).
-2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-04 cargo nextest run --locked -p noko-knowledge -p noko-search` -> exit `0`.
-3. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-04 cargo clippy --locked -p noko-knowledge -p noko-search --all-targets -- -D warnings` -> exit `0`.
+1. `sh -c 'rg -ni "rusqlite" crates/services/noko-knowledge/src crates/services/noko-knowledge/tests crates/services/noko-search/src crates/services/noko-search/tests; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches).
+2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-04 cargo nextest run --offline --locked -p noko-knowledge -p noko-search` -> exit `0`.
+3. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-04 cargo clippy --offline --locked -p noko-knowledge -p noko-search --all-targets -- -D warnings` -> exit `0`.
 4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-04 cargo fmt -p noko-knowledge -p noko-search -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
@@ -77,20 +77,7 @@ Run in the foreground with symlink-free `REAL_TMP`:
 - [ ] `noko-search` `sync.sqlite` retains `synchronous = FULL` and non-mutating read-only `status` inspection.
 - [ ] All verification commands exit `0` and progress log is updated.
 
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
-
-- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
-- **Decision**: Authorize the plan-disjoint directory `target/d41-04` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-04"]`), and pass `CARGO_TARGET_DIR=target/d41-04` on every Cargo verification command in §6.
-- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
-
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 2)
-
-- **Blocker**: Wave 1 attempt 2 (`d41-01-foundation-sqlitex-turso`) stopped on a conflict between §6 (`env RUSTC_WRAPPER=`) and the generic Step 6 Fast Verification `sccache` default.
-- **Decision**: Run all committed Cargo verification commands verbatim with **`env RUSTC_WRAPPER=`** (`sccache` disabled) and **`CARGO_TARGET_DIR=target/d41-04`** (do NOT enable `sccache`).
-- **Rationale & Precedence**: Authoritative `workflowInput.constraints` and `workflowInput.verificationHint` explicitly require `mise exec -- env RUSTC_WRAPPER= cargo ...`, and `mise exec -- sccache --show-stats` resolves `Cache location` to `/Users/taco/gits/tacogips/noko/.mise/cache/sccache` outside this linked worktree. Per `mise.toml:31-33`, empty `RUSTC_WRAPPER=` is the sanctioned mechanism for sandboxed builds and explicitly supersedes the generic Fast Verification `sccache` default.
-
 ## Progress Log
 
-- 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-04` and pass `CARGO_TARGET_DIR=target/d41-04` in §6 while preserving shared `build_directory` and `CARGO_HOME`.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 2) to confirm all §6 Cargo commands run verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled) and `CARGO_TARGET_DIR=target/d41-04`, superseding the generic Fast Verification `sccache` default.
+- 2026-12-13: Plan authored and amended (round 1 `target/d41-04`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
+- 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): aligned `StrictReadOnly` inspection with pure-RAM `MemoryReadSnapshot` and added `--offline` flags to all `--locked` Cargo verification commands.

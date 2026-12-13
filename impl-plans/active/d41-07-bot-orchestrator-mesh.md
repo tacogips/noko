@@ -5,7 +5,7 @@
 - **Wave**: `3`
 - **Depends On**: `["d41-03-session-core-cluster", "d41-04-knowledge-search-stores"]`
 - **Created**: `2026-12-13`
-- **Last Updated**: `2026-12-13`
+- **Last Updated**: `2026-12-14`
 - **Design References**:
   - `design-docs/specs/design-turso-storage.md` (§3 rows 1–2, 6, 11, 15, 17, 19; §4.1, §4.3; §5.5; §6.1 boundary #4; §6.2 Wave 3; §6.3; §7)
   - `design-docs/specs/decisions.md` (`D41`)
@@ -47,7 +47,7 @@
 ## 1. Intent & Repository Context
 
 `noko-bot`, `noko-orchestrator`, and `noko-mesh` share `Database` handles across their public openers (`noko_bot::schema::open`, `noko_orchestrator::db::open`, `noko_mesh::db::open`, `noko_mesh::scheduler::MeshScheduler`), consumed by each other and by 11 root `noko` (`src/`) command/composition modules. In addition:
-- `crates/services/noko-orchestrator/src/host.rs:95–113` (`BotHostLease::try_acquire`) uses `ATTACH DATABASE ?1 AS botdb` under `bot/host.lock` (`experimental_attach`).
+- `crates/services/noko-orchestrator/src/host.rs:95–113` (`BotHostLease::try_acquire`) uses `ATTACH DATABASE ?1 AS botdb` under `bot/host.lock` (`experimental_attach`, probe-verified by `turso_compat::scrub_and_attach::attach_host_lease_rollback_and_split_crash_recovery`).
 - `crates/services/noko-orchestrator/tests/approval.rs:406` (`policy_insert_and_lookup_hold_one_write_transaction`) currently uses a SQLite-only `INSTEAD OF INSERT` view trigger + `pause_lookup` custom scalar function, which must move into a `#[cfg(test)]` unit test inside `crates/services/noko-orchestrator/src/approval.rs` sharing a private `#[cfg(test)]` synchronization barrier (`D41-APPROVAL-TEST`).
 - Migration hash-pin tests exist in `noko-bot/src/schema.rs`, `noko-orchestrator/src/db.rs`, and `noko-mesh/src/db.rs`.
 
@@ -61,7 +61,7 @@
 
 ## 3. Target Files, Exact Symbols & Signatures
 
-Patterns to imitate: `crates/services/noko-bot/src/schema.rs`, `crates/services/noko-orchestrator/src/{db.rs,host.rs,approval.rs}`, `crates/services/noko-mesh/src/{db.rs,scheduler.rs}`.
+Patterns to imitate: `crates/services/noko-bot/src/schema.rs`, `crates/services/noko-orchestrator/src/{db.rs,host.rs,approval.rs}`, `crates/services/noko-mesh/src/{db.rs,scheduler.rs}`, and `crates/foundation/noko-sqlitex/tests/turso_compat/scrub_and_attach.rs:attach_host_lease_rollback_and_split_crash_recovery`.
 
 ### 3.1 `crates/services/noko-bot`
 - Migrate `src/{activity,epochs,jobs,memory,requests,schema,store,suggestions}.rs` and `tests/*` onto `noko_sqlitex::turso::*` (`multiprocess_wal = true`, `nofollow = true`).
@@ -102,16 +102,16 @@ Patterns to imitate: `crates/services/noko-bot/src/schema.rs`, `crates/services/
 
 ## 6. Verification Commands
 
-**Authoritative wrapper policy (Round 2)**: Execute every Cargo command below verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled); this explicit `workflowInput` and repository (`mise.toml:31-33`) requirement supersedes any generic Step 6 Fast Verification `sccache` default.
+**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled), and `CARGO_TARGET_DIR=target/d41-07`.
 
-Run in the foreground with symlink-free `REAL_TMP`:
+Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"`:
 
-1. `rg -ni 'rusqlite' crates/services/noko-bot/src crates/services/noko-bot/tests crates/services/noko-orchestrator/src crates/services/noko-orchestrator/tests crates/services/noko-mesh/src crates/services/noko-mesh/tests tests/bot_host.rs tests/cli_send.rs tests/cli_mesh.rs tests/cli_drone.rs tests/send_escalation.rs tests/mesh_composition_wiring.rs tests/mesh_e2e.rs` -> exit `1` (zero matches).
-2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo check --locked -p noko -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-app-core -p noko-tui --all-targets` -> exit `0`.
-3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo nextest run --locked -p noko-orchestrator -E 'test(policy_insert_and_lookup_hold_one_write_transaction)'` -> exit `0`.
-4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo nextest run --locked -p noko-bot -p noko-orchestrator -p noko-mesh` -> exit `0`.
-5. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo nextest run --locked -p noko -E 'test(bot_host) | test(cli_send) | test(cli_mesh) | test(cli_drone) | test(send_escalation) | test(mesh_composition_wiring) | test(mesh_e2e)'` -> exit `0`.
-6. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo clippy --locked -p noko -p noko-bot -p noko-orchestrator -p noko-mesh --all-targets -- -D warnings` -> exit `0`.
+1. `sh -c 'rg -ni "rusqlite" crates/services/noko-bot/src crates/services/noko-bot/tests crates/services/noko-orchestrator/src crates/services/noko-orchestrator/tests crates/services/noko-mesh/src crates/services/noko-mesh/tests tests/bot_host.rs tests/cli_send.rs tests/cli_mesh.rs tests/cli_drone.rs tests/send_escalation.rs tests/mesh_composition_wiring.rs tests/mesh_e2e.rs; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches).
+2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo check --offline --locked -p noko -p noko-bot -p noko-orchestrator -p noko-mesh -p noko-app-core -p noko-tui --all-targets` -> exit `0`.
+3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo nextest run --offline --locked -p noko-orchestrator -E 'test(policy_insert_and_lookup_hold_one_write_transaction)'` -> exit `0`.
+4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo nextest run --offline --locked -p noko-bot -p noko-orchestrator -p noko-mesh` -> exit `0`.
+5. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo nextest run --offline --locked -p noko -E 'test(bot_host) | test(cli_send) | test(cli_mesh) | test(cli_drone) | test(send_escalation) | test(mesh_composition_wiring) | test(mesh_e2e)'` -> exit `0`.
+6. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo clippy --offline --locked -p noko -p noko-bot -p noko-orchestrator -p noko-mesh --all-targets -- -D warnings` -> exit `0`.
 7. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-07 cargo fmt -p noko -p noko-bot -p noko-orchestrator -p noko-mesh -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
@@ -121,21 +121,7 @@ Run in the foreground with symlink-free `REAL_TMP`:
 - [ ] `BotHostLease::try_acquire` trigger-rollback, pre-commit abort, and restart-recovery tests pass with `enable_attach` scoped strictly to `host.rs`.
 - [ ] Every touched file is `< 1000` lines; all verification commands exit `0`; progress log updated.
 
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
-
-- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
-- **Decision**: Authorize the plan-disjoint directory `target/d41-07` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-07"]`), and pass `CARGO_TARGET_DIR=target/d41-07` on every Cargo verification command in §6.
-- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
-
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 2)
-
-- **Blocker**: Wave 1 attempt 2 (`d41-01-foundation-sqlitex-turso`) stopped on a conflict between §6 (`env RUSTC_WRAPPER=`) and the generic Step 6 Fast Verification `sccache` default.
-- **Decision**: Run all committed Cargo verification commands verbatim with **`env RUSTC_WRAPPER=`** (`sccache` disabled) and **`CARGO_TARGET_DIR=target/d41-07`** (do NOT enable `sccache`).
-- **Rationale & Precedence**: Authoritative `workflowInput.constraints` and `workflowInput.verificationHint` explicitly require `mise exec -- env RUSTC_WRAPPER= cargo ...`, and `mise exec -- sccache --show-stats` resolves `Cache location` to `/Users/taco/gits/tacogips/noko/.mise/cache/sccache` outside this linked worktree. Per `mise.toml:31-33`, empty `RUSTC_WRAPPER=` is the sanctioned mechanism for sandboxed builds and explicitly supersedes the generic Fast Verification `sccache` default.
-
 ## Progress Log
 
-- 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
-- 2026-12-13: Revised per `D41-PLAN-01`, `D41-PLAN-03`, and `D41-PLAN-04` to add the 7 root bot/orchestrator/mesh `tests/` suites, authorize `src/composition/mesh/helpers.rs` for `src/composition/mesh.rs` (978 lines), and add `-p noko` `nextest`/`clippy`/`fmt` gates.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-07` and pass `CARGO_TARGET_DIR=target/d41-07` in §6 while preserving shared `build_directory` and `CARGO_HOME`.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 2) to confirm all §6 Cargo commands run verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled) and `CARGO_TARGET_DIR=target/d41-07`, superseding the generic Fast Verification `sccache` default.
+- 2026-12-13: Plan authored and amended (round 1 `target/d41-07`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
+- 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): cited committed probe `turso_compat::scrub_and_attach::attach_host_lease_rollback_and_split_crash_recovery` and added `--offline` flags to all `--locked` Cargo verification commands.

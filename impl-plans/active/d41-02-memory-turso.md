@@ -5,7 +5,7 @@
 - **Wave**: `2`
 - **Depends On**: `["d41-01-foundation-sqlitex-turso"]`
 - **Created**: `2026-12-13`
-- **Last Updated**: `2026-12-13`
+- **Last Updated**: `2026-12-14`
 - **Design References**:
   - `design-docs/specs/design-turso-storage.md` (§3 rows 4, 6–8, 10, 15, 20–21; §4.1–§4.2; §5.2; §6.2 Wave 1; §6.3; §7)
   - `design-docs/specs/decisions.md` (`D41`)
@@ -26,7 +26,7 @@
 
 `crates/core/noko-memory` owns `MemoryStore` (v9 change-log feed + `MemoryTextSearcher` port per `D40`), `KvStore`, and `CacheStore` (`RetrievalCache` with descriptor-pinned VFS `bound_vfs.rs`, Unicode NFC lookup via `cache_nfc`, seed serialization via `rusqlite::Connection::serialize`, and `PRAGMA secure_delete = ON`).
 
-This plan migrates all three stores onto `noko_sqlitex::turso::*`, replaces the `sqlite-plugin`/`bindgen` C VFS with pure safe-Rust `BoundIo` implementing `noko_sqlitex::turso::core::IO`, deletes `crates/core/noko-memory/build.rs`, replaces `cache_nfc` with indexed Rust-normalized `(scope_nfc, key_nfc)` plus fail-closed stored-vs-recomputed admission validation, replaces `serialize` with temp-file seed materialization, and implements two-stage crash-recoverable physical secure deletion (`cache_scrub_state` + admission WAL finalization).
+This plan migrates all three stores onto `noko_sqlitex::turso::*`, replaces the `sqlite-plugin`/`bindgen` C VFS with pure safe-Rust `BoundIo` implementing `noko_sqlitex::turso::core::IO`, deletes `crates/core/noko-memory/build.rs`, replaces `cache_nfc` with indexed Rust-normalized `(scope_nfc, key_nfc)` plus fail-closed stored-vs-recomputed admission validation, replaces `serialize` with temp-file seed materialization, and implements two-stage crash-recoverable physical secure deletion (`cache_scrub_state` + admission WAL finalization, probe-verified by `turso_compat::scrub_and_attach::cache_scrub_two_stage_crash_recovery`).
 
 ## 2. Non-Goals & Forbidden Changes
 
@@ -38,7 +38,7 @@ This plan migrates all three stores onto `noko_sqlitex::turso::*`, replaces the 
 
 ## 3. Target Files, Exact Symbols & Signatures
 
-Patterns to imitate: `crates/core/noko-memory/src/cache/{bound_vfs.rs,admission.rs,admission/seed.rs}` and `crates/core/noko-memory/src/{store.rs,kv.rs,cache.rs}`.
+Patterns to imitate: `crates/core/noko-memory/src/cache/{bound_vfs.rs,admission.rs,admission/seed.rs}`, `crates/core/noko-memory/src/{store.rs,kv.rs,cache.rs}`, and `crates/foundation/noko-sqlitex/tests/turso_compat/scrub_and_attach.rs:cache_scrub_two_stage_crash_recovery`.
 
 ### 3.1 `MemoryStore` (`src/store*.rs`, `src/schema.rs`) & `KvStore` (`src/kv*.rs`)
 - Replace all `rusqlite::*` usage with `noko_sqlitex::turso::*` (`multiprocess_wal = true`, `nofollow = true`).
@@ -89,18 +89,18 @@ Patterns to imitate: `crates/core/noko-memory/src/cache/{bound_vfs.rs,admission.
   - Injected Stage A `ckpt1` WAL `truncate` failure -> fails closed, `pending=1` survives -> retry clears all sentinels.
   - Injected Stage B `ckpt2` WAL `truncate` failure after `pending=0` commit -> fails closed (`pending=0, wal_len>0, leaked=false`) -> next admission finalizes WAL to `wal_len=0`.
   - Child `SIGABRT` after `pending=0` commit before `ckpt2` -> next admission finalizes WAL to `wal_len=0, integrity=ok, live_preserved=true`.
-- `memory_store_crash_and_mp_contention`: multi-process `BEGIN IMMEDIATE` contention, child `abort()` uncommitted rollback + uncheckpointed WAL recovery, and non-mutating `StrictReadOnly` inspection (SHA-256 unchanged on main + `-wal`, zero `-tshm` created).
+- `memory_store_crash_and_mp_contention`: multi-process `BEGIN IMMEDIATE` contention, child `abort()` uncommitted rollback + uncheckpointed WAL recovery, and non-mutating `StrictReadOnly` inspection (SHA-256 unchanged on main + `-wal`, zero `-tshm` created, zero disk staging files in `TMPDIR`).
 
 ## 6. Verification Commands
 
-**Authoritative wrapper policy (Round 2)**: Execute every Cargo command below verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled); this explicit `workflowInput` and repository (`mise.toml:31-33`) requirement supersedes any generic Step 6 Fast Verification `sccache` default.
+**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled), and `CARGO_TARGET_DIR=target/d41-02`.
 
-Run in the foreground with symlink-free `REAL_TMP`:
+Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"`:
 
-1. `rg -ni 'rusqlite' crates/core/noko-memory/src crates/core/noko-memory/tests` -> exit `1` (zero matches).
-2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-02 cargo nextest run --locked -p noko-memory` -> exit `0`.
-3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-02 cargo nextest run --locked -p noko-memory -E 'test(cache_nfc_admission)'` -> exit `0`.
-4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-02 cargo clippy --locked -p noko-memory --all-targets -- -D warnings` -> exit `0`.
+1. `sh -c 'rg -ni "rusqlite" crates/core/noko-memory/src crates/core/noko-memory/tests; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches).
+2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-02 cargo nextest run --offline --locked -p noko-memory` -> exit `0`.
+3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-02 cargo nextest run --offline --locked -p noko-memory -E 'test(cache_nfc_admission)'` -> exit `0`.
+4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-02 cargo clippy --offline --locked -p noko-memory --all-targets -- -D warnings` -> exit `0`.
 5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-02 cargo fmt -p noko-memory -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
@@ -108,22 +108,9 @@ Run in the foreground with symlink-free `REAL_TMP`:
 - [ ] `crates/core/noko-memory/build.rs` deleted and `BoundIo` implemented in pure safe Rust (`unsafe_code = "forbid"`).
 - [ ] `MemoryStore`, `KvStore`, and `CacheStore` migrated completely to `noko_sqlitex::turso::*` with zero `rusqlite` references in `src/` and `tests/`.
 - [ ] `cache_nfc_admission` and all 5 `cache_scrub_recovery` + crash/contention/read-only tests pass.
-- [ ] Every touched file is `< 1000` lines; clippy, fmt, and nextest pass with `--locked`; progress log updated.
-
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
-
-- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
-- **Decision**: Authorize the plan-disjoint directory `target/d41-02` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-02"]`), and pass `CARGO_TARGET_DIR=target/d41-02` on every Cargo verification command in §6.
-- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
-
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 2)
-
-- **Blocker**: Wave 1 attempt 2 (`d41-01-foundation-sqlitex-turso`) stopped on a conflict between §6 (`env RUSTC_WRAPPER=`) and the generic Step 6 Fast Verification `sccache` default.
-- **Decision**: Run all committed Cargo verification commands verbatim with **`env RUSTC_WRAPPER=`** (`sccache` disabled) and **`CARGO_TARGET_DIR=target/d41-02`** (do NOT enable `sccache`).
-- **Rationale & Precedence**: Authoritative `workflowInput.constraints` and `workflowInput.verificationHint` explicitly require `mise exec -- env RUSTC_WRAPPER= cargo ...`, and `mise exec -- sccache --show-stats` resolves `Cache location` to `/Users/taco/gits/tacogips/noko/.mise/cache/sccache` outside this linked worktree. Per `mise.toml:31-33`, empty `RUSTC_WRAPPER=` is the sanctioned mechanism for sandboxed builds and explicitly supersedes the generic Fast Verification `sccache` default.
+- [ ] Every touched file is `< 1000` lines; clippy, fmt, and nextest pass with `--offline --locked`; progress log updated.
 
 ## Progress Log
 
-- 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-02` and pass `CARGO_TARGET_DIR=target/d41-02` in §6 while preserving shared `build_directory` and `CARGO_HOME`.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 2) to confirm all §6 Cargo commands run verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled) and `CARGO_TARGET_DIR=target/d41-02`, superseding the generic Fast Verification `sccache` default.
+- 2026-12-13: Plan authored and amended (round 1 `target/d41-02`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
+- 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): cited committed probe `turso_compat::scrub_and_attach::cache_scrub_two_stage_crash_recovery`, aligned non-mutating read-only test expectations with zero-disk-staging `MemoryReadSnapshot`, and added `--offline` flags to all `--locked` Cargo verification commands.

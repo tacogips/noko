@@ -5,9 +5,9 @@
 - **Wave**: `2`
 - **Depends On**: `["d41-01-foundation-sqlitex-turso"]`
 - **Created**: `2026-12-13`
-- **Last Updated**: `2026-12-13`
+- **Last Updated**: `2026-12-14`
 - **Design References**:
-  - `design-docs/specs/design-turso-storage.md` (§3 rows 4, 8–9, 14; §5.5; §6.1 boundary #5; §6.2 Wave 4; §7)
+  - `design-docs/specs/design-turso-storage.md` (§3 rows 4, 8–9, 14; §5.1, §5.5; §6.1 boundary #5; §6.2 Wave 4; §7)
   - `design-docs/specs/decisions.md` (`D41`)
 - **Related Plans**:
   - **Depends On**: `d41-01-foundation-sqlitex-turso.md`
@@ -39,14 +39,14 @@
 Four plugin groups depend on `noko-sqlitex`/`rusqlite` independently of `noko-store-sqlite` and `noko-formal-harness`:
 1. `crates/plugins/web/{store,cli}` + `bins/noko-web`: `StrategyStore` currently returns `rusqlite::Result<T>` consumed by `web/cli`.
 2. `crates/plugins/x/read` + `bins/noko-x-reader`: digest `StateStorage::Kv` (`src/digest/state.rs:259–368`) uses `jsonb(?3)`, bounded `length(value_json) <= ?3`, and `PRAGMA journal_mode = DELETE` before reading single-file scratch bytes for atomic publication.
-3. `crates/plugins/apple/{mail,notifications}` + `bins/noko-apple*`: read macOS SQLite 3 snapshots (`DELETE` and uncheckpointed `WAL`) via `noko-sqlitex` `OpenMode::StrictReadOnly`.
+3. `crates/plugins/apple/{mail,notifications}` + `bins/noko-apple*`: read macOS SQLite 3 snapshots (`DELETE` and uncheckpointed `WAL`) via `noko-sqlitex` `OpenMode::StrictReadOnly` (pure-RAM `MemoryReadSnapshot`, zero mutation).
 4. `bins/noko-instagram-reader`: links `noko-sqlitex` without direct `rusqlite` code; verified compatible.
 
 ## 2. Non-Goals & Forbidden Changes
 
 - Do NOT modify any `Cargo.toml` or `Cargo.lock` (Wave 2 runs in parallel with `--locked`; `d41-09` removes `rusqlite`).
 - Do NOT touch `crates/plugins/webhooky/` (owned by `d41-08-webhooky-plugin-and-harness` in Wave 3 to synchronize with `noko-formal-harness`).
-- Do NOT remove either size guard in `crates/plugins/x/read/src/digest/state.rs` (`length(value_json) <= ?3` SQL guard and `payload.len() <= STATE_BYTES` Rust guard); probe `digest-jsonb-size` proved 100% binary JSONB BLOB parity between SQLite and Turso `0.8.4`.
+- Do NOT remove either size guard in `crates/plugins/x/read/src/digest/state.rs` (`length(value_json) <= ?3` SQL guard and `payload.len() <= STATE_BYTES` Rust guard); committed probe `turso_compat::features_and_gaps::json_jsonb_functions_and_digest_byte_length_boundaries` proved 100% binary JSONB BLOB parity between SQLite and Turso `0.8.4`.
 - Keep every touched Rust file strictly `< 1000` lines with `#![forbid(unsafe_code)]`.
 
 ## 3. Target Files, Exact Symbols & Signatures
@@ -64,7 +64,7 @@ Patterns to imitate: `crates/plugins/web/store/src/lib.rs`, `crates/plugins/x/re
 
 ### 3.3 `crates/plugins/apple/{mail,notifications}`
 - Migrate `crates/plugins/apple/mail/src/lib.rs` and `crates/plugins/apple/notifications/src/usernoted.rs` onto `noko_sqlitex::turso::*` (`OpenMode::StrictReadOnly`, `multiprocess_wal = false`, `nofollow = true`).
-- Add small committed binary SQLite 3 fixture files under `crates/plugins/apple/mail/tests/` and `crates/plugins/apple/notifications/tests/` (covering standard SQLite 3 `DELETE` and uncheckpointed `WAL` layouts created by SQLite 3, not `rusqlite` at runtime) so ongoing read-only compatibility is verified without `rusqlite`.
+- Add regression tests in `crates/plugins/apple/mail/tests/` and `crates/plugins/apple/notifications/tests/` reading the committed SQLite 3 fixtures already in `testdata/turso_compat/` (`sqlite3_wal_apple_mail.sqlite` + `sqlite3_wal_apple_mail.sqlite-wal` and `sqlite3_delete_usernoted.sqlite`, copied into a read-only tempdir for SHA-256 non-mutation checks without using `rusqlite` at runtime) to verify ongoing SQLite 3 `DELETE` and uncheckpointed `WAL` read-only compatibility.
 
 ## 4. Key Pitfalls & What Not To Do
 
@@ -78,18 +78,18 @@ Patterns to imitate: `crates/plugins/web/store/src/lib.rs`, `crates/plugins/x/re
 - `noko-plugin-x-read`:
   - Round-trip KV digest write + `StrictReadOnly` read on published single file (zero `-wal`/`-tshm` sidecars left in target dir).
   - Multibyte UTF-8 (`"あ"`) boundary tests: JSONB bytes `<= 1_048_576` -> `Ok(Object)`; UTF-8 text `<= 1_048_576` with JSONB bytes `> 1_048_576` -> `Ok(empty)`; SQL char count `< 1_048_576` with UTF-8 bytes `> 1_048_576` -> `Ok(empty)` (never `Err(storage_error)`).
-- `noko-plugin-apple-mail` & `noko-plugin-apple-notifications`: existing suites pass plus committed SQLite 3 `DELETE` and uncheckpointed `WAL` read-only snapshot tests asserting zero byte mutation.
+- `noko-plugin-apple-mail` & `noko-plugin-apple-notifications`: existing suites pass plus read-only snapshot tests against `testdata/turso_compat/` SQLite 3 `DELETE` and uncheckpointed `WAL` fixtures asserting exact rows and zero byte mutation.
 
 ## 6. Verification Commands
 
-**Authoritative wrapper policy (Round 2)**: Execute every Cargo command below verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled); this explicit `workflowInput` and repository (`mise.toml:31-33`) requirement supersedes any generic Step 6 Fast Verification `sccache` default.
+**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled), and `CARGO_TARGET_DIR=target/d41-05`.
 
-Run in the foreground with symlink-free `REAL_TMP`:
+Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"`:
 
-1. `rg -ni 'rusqlite' crates/plugins/web/store/src crates/plugins/web/cli/src crates/plugins/x/read/src crates/plugins/x/read/tests crates/plugins/apple/mail/src crates/plugins/apple/mail/tests crates/plugins/apple/notifications/src crates/plugins/apple/notifications/tests` -> exit `1` (zero matches).
-2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo nextest run --locked -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications` -> exit `0`.
-3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo check --locked -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets` -> exit `0`.
-4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo clippy --locked -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets -- -D warnings` -> exit `0`.
+1. `sh -c 'rg -ni "rusqlite" crates/plugins/web/store/src crates/plugins/web/cli/src crates/plugins/x/read/src crates/plugins/x/read/tests crates/plugins/apple/mail/src crates/plugins/apple/mail/tests crates/plugins/apple/notifications/src crates/plugins/apple/notifications/tests; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches).
+2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo nextest run --offline --locked -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications` -> exit `0`.
+3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo check --offline --locked -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets` -> exit `0`.
+4. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo clippy --offline --locked -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader --all-targets -- -D warnings` -> exit `0`.
 5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-05 cargo fmt -p noko-plugin-web-store -p noko-plugin-web-cli -p noko-plugin-x-read -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-web -p noko-x-reader -p noko-apple -p noko-apple-reader -p noko-instagram-reader -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
@@ -98,21 +98,7 @@ Run in the foreground with symlink-free `REAL_TMP`:
 - [ ] `x/read` multibyte JSONB boundary + single-file publication tests and Apple SQLite 3 snapshot tests pass.
 - [ ] All verification commands exit `0` and progress log is updated.
 
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
-
-- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) stopped before generating Cargo verification outputs in repo-root `target/` because `artifactRoots` was empty while `cargo metadata` resolved `target_directory` to `<repo>/target` and `build_directory` to `/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`.
-- **Decision**: Authorize the plan-disjoint directory `target/d41-05` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-05"]`), and pass `CARGO_TARGET_DIR=target/d41-05` on every Cargo verification command in §6.
-- **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
-
-## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 2)
-
-- **Blocker**: Wave 1 attempt 2 (`d41-01-foundation-sqlitex-turso`) stopped on a conflict between §6 (`env RUSTC_WRAPPER=`) and the generic Step 6 Fast Verification `sccache` default.
-- **Decision**: Run all committed Cargo verification commands verbatim with **`env RUSTC_WRAPPER=`** (`sccache` disabled) and **`CARGO_TARGET_DIR=target/d41-05`** (do NOT enable `sccache`).
-- **Rationale & Precedence**: Authoritative `workflowInput.constraints` and `workflowInput.verificationHint` explicitly require `mise exec -- env RUSTC_WRAPPER= cargo ...`, and `mise exec -- sccache --show-stats` resolves `Cache location` to `/Users/taco/gits/tacogips/noko/.mise/cache/sccache` outside this linked worktree. Per `mise.toml:31-33`, empty `RUSTC_WRAPPER=` is the sanctioned mechanism for sandboxed builds and explicitly supersedes the generic Fast Verification `sccache` default.
-
 ## Progress Log
 
-- 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
-- 2026-12-13: Synchronized §6 verification commands (including bin crates in `clippy`/`fmt` and explicit test dirs in `rg`) with the Step 4 dispatch manifest per `D41-PLAN-07`.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-05` and pass `CARGO_TARGET_DIR=target/d41-05` in §6 while preserving shared `build_directory` and `CARGO_HOME`.
-- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 2) to confirm all §6 Cargo commands run verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled) and `CARGO_TARGET_DIR=target/d41-05`, superseding the generic Fast Verification `sccache` default.
+- 2026-12-13: Plan authored and amended (round 1 `target/d41-05`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
+- 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): cited committed `turso_compat::features_and_gaps::json_jsonb_functions_and_digest_byte_length_boundaries` probe and committed `testdata/turso_compat/` Apple fixtures, and added `--offline` flags to all `--locked` Cargo verification commands.
