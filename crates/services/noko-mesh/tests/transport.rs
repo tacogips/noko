@@ -57,6 +57,14 @@ impl Drop for Pair {
 }
 
 async fn pair(limits: MeshLimits, handler: Arc<dyn InboundHandler>) -> Pair {
+    pair_with_limits(limits.clone(), limits, handler).await
+}
+
+async fn pair_with_limits(
+    client_limits: MeshLimits,
+    server_limits: MeshLimits,
+    handler: Arc<dyn InboundHandler>,
+) -> Pair {
     let a = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let b = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let ga = start_node_epoch(a.path()).unwrap();
@@ -72,13 +80,13 @@ async fn pair(limits: MeshLimits, handler: Arc<dyn InboundHandler>) -> Pair {
     let client_resolver = StaticPeerResolver(BTreeMap::from([(address.ip(), sub_peer)]));
     let server_resolver = StaticPeerResolver(BTreeMap::from([(address.ip(), main_peer)]));
     let (client, server) = tokio::join!(
-        MeshConnection::dial(address, &client_resolver, main.clone(), limits.clone()),
+        MeshConnection::dial(address, &client_resolver, main.clone(), client_limits),
         MeshConnection::accept(
             &listener,
             ListenPolicy::Loopback,
             &server_resolver,
             sub.clone(),
-            limits
+            server_limits
         )
     );
     let client = client.unwrap();
@@ -641,11 +649,20 @@ async fn request_store_failure_returns_internal_error() {
 #[tokio::test]
 async fn stalled_artifact_finish_times_out_and_releases_priority_gate() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let limits = MeshLimits {
+    let client_limits = MeshLimits {
         handler_timeout: Duration::from_millis(250),
         ..MeshLimits::default()
     };
-    let pair = pair(limits, Arc::new(SlowArtifactHandler(tx))).await;
+    let server_limits = MeshLimits {
+        handler_timeout: Duration::from_secs(10),
+        ..MeshLimits::default()
+    };
+    let pair = pair_with_limits(
+        client_limits,
+        server_limits,
+        Arc::new(SlowArtifactHandler(tx)),
+    )
+    .await;
     let data = vec![7u8; 8 * 1024 * 1024];
     let mut writer = pair
         .client

@@ -10,6 +10,7 @@ trap 'rm -rf "$task_home"' EXIT
 export CARGO_TERM_QUIET=true
 export LIMA_HOME=${LIMA_HOME:-/private/tmp/noko-linux.UwXVxa}
 export NEXTEST_STATUS_LEVEL=pass NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1
+export NOKO_CUTOVER_SKIP_DUPLICATE_GATES=1
 failed=0
 # Preserve the independently collected Lima evidence without rewriting its contents.
 linux_latest=$(find "$PWD/target/IMPL-07/evidence/P10-C5-LINUX-PLATFORM/aarch64-taco" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort | tail -n 1)
@@ -18,9 +19,9 @@ if [[ -n $linux_latest ]]; then
   [[ ! -f $linux_latest/nextest-root.log ]] || ln -sf "$linux_latest/nextest-root.log" "$out/linux-root.log"
 fi
 run_gate() {
-  local name=$1 rc
+  local name=$1 label=$2 rc
   shift 2
-  { printf '%q ' "$@"; printf '\nREVISION=%s\n' "$rev"; } > "$out/$name.log"
+  { printf '%s\nREVISION=%s\n' "$label" "$rev"; } > "$out/$name.log"
   "$@" >> "$out/$name.log" 2>&1
   rc=$?
   printf 'EXIT_STATUS=%s\n' "$rc" >> "$out/$name.log"

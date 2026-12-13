@@ -2938,7 +2938,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/config.rs"]
 plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
-test_evidence = ["noko::cli_d39_config_and_flags d39_config_cli_crud_and_permissions"]
+test_evidence = ["noko::cli_d39_config_and_flags d39_config_init_force_refuses_symlink"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -2948,7 +2948,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/config.rs"]
 plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
-test_evidence = ["noko::cli_d39_config_and_flags d39_config_cli_crud_and_permissions"]
+test_evidence = ["noko::cli_d39_config_and_flags d39_config_path_and_validate_reachable_on_invalid_file"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -2958,7 +2958,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/config.rs"]
 plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
-test_evidence = ["noko::cli_d39_config_and_flags d39_config_cli_crud_and_permissions"]
+test_evidence = ["noko::cli_d39_config_and_flags d39_config_set_and_show_effective"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -2968,7 +2968,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/config.rs"]
 plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
-test_evidence = ["noko::cli_d39_config_and_flags d39_config_cli_crud_and_permissions"]
+test_evidence = ["noko::cli_d39_config_and_flags d39_config_set_and_show_effective"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -2978,7 +2978,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/config.rs"]
 plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
-test_evidence = ["noko::cli_d39_config_and_flags d39_config_cli_crud_and_permissions"]
+test_evidence = ["noko::cli_d39_config_and_flags d39_config_path_and_validate_reachable_on_invalid_file"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -2988,7 +2988,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package/sync.rs"]
 plan_ref = "impl-plans/active/d39-09-cli-package-sync-commands.md"
-test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_package_install_sync_uninstall_and_drift_fence"]
+test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_package_sync_idempotent_gen14_upgrade"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -3008,7 +3008,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow/import.rs"]
 plan_ref = "impl-plans/active/d39-08-cli-workflow-commands.md"
-test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_workflow_import_atomic_rollback_and_conflict"]
+test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_bundle_runs_after_import_dir_deleted"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -3018,4 +3018,4 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow/show.rs"]
 plan_ref = "impl-plans/active/d39-08-cli-workflow-commands.md"
-test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_workflow_crud_compact_pretty_validate_export"]
+test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_compact_json_persisted_and_pretty_shown"]

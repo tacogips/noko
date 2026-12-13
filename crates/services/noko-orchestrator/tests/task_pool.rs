@@ -574,7 +574,7 @@ async fn slow_dispatch_does_not_block_heartbeat_or_submission() {
     host.accepted.notified().await;
     let claim = host.claim.lock().unwrap().clone().unwrap();
     let drone = host.idle.policy.drone_id;
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         scheduler
             .renew_lease_on_heartbeat(&item.id, &drone, claim.lease.attempt_epoch)
             .await

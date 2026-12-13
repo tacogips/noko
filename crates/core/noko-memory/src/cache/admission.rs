@@ -19,6 +19,8 @@ mod unix {
     use std::path::{Path, PathBuf};
 
     const COPY_LIMIT: u64 = 256 * 1024 * 1024;
+    /// Position of the `-shm` wal-index in [`Inspection::names`].
+    const SHM_INDEX: usize = 2;
     #[cfg(test)]
     thread_local! {
         static AFTER_LOCKED_REVALIDATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -75,9 +77,21 @@ mod unix {
                 let opened = fs::fstat(&fd).map_err(io_error)?;
                 if opened.st_dev != stat.st_dev
                     || opened.st_ino != stat.st_ino
-                    || opened.st_size != stat.st_size
+                    || (i != SHM_INDEX && opened.st_size != stat.st_size)
                 {
                     return Err(invalid());
+                }
+                if i == SHM_INDEX {
+                    // The wal-index is shared memory rewritten in place by every
+                    // live connection and rebuilt from the WAL on open. Pin its
+                    // identity (device, inode, regular-file mode), not its bytes.
+                    entries[i] = Some(Fingerprint {
+                        device: stat.st_dev as u64,
+                        inode: stat.st_ino as u64,
+                        size: 0,
+                        digest: Vec::new(),
+                    });
+                    continue;
                 }
                 let mut file = std::fs::File::from(fd);
                 let mut hash = Context::new(&SHA256);
@@ -161,7 +175,11 @@ mod unix {
                     device: stat.st_dev as u64,
                     inode: stat.st_ino as u64,
                     size: 0,
-                    digest: ring::digest::digest(&SHA256, b"").as_ref().to_vec(),
+                    digest: if index == SHM_INDEX {
+                        Vec::new()
+                    } else {
+                        ring::digest::digest(&SHA256, b"").as_ref().to_vec()
+                    },
                 });
                 file.sync_all()?;
                 fs::fsync(&self.dir).map_err(io_error)?;
@@ -202,14 +220,15 @@ mod unix {
                     || stat.st_dev as u64 != expected.device
                     || stat.st_ino as u64 != expected.inode
                     || stat.st_size < 0
-                    || (!(journal_may_change && i == 3) && stat.st_size as u64 != expected.size)
+                    || (!(i == SHM_INDEX || (journal_may_change && i == 3))
+                        && stat.st_size as u64 != expected.size)
                     || opened.st_dev != stat.st_dev
                     || opened.st_ino != stat.st_ino
-                    || opened.st_size != stat.st_size
+                    || (i != SHM_INDEX && opened.st_size != stat.st_size)
                 {
                     return Err(invalid());
                 }
-                if journal_may_change && i == 3 {
+                if i == SHM_INDEX || (journal_may_change && i == 3) {
                     continue;
                 }
                 let mut hash = Context::new(&SHA256);
@@ -278,7 +297,7 @@ mod unix {
                 dir,
             };
             for (i, name) in inspection.names.iter().enumerate() {
-                if i == 2 {
+                if i == SHM_INDEX {
                     continue;
                 }
                 let Some(expected) = &inspection.entries[i] else {
@@ -843,6 +862,8 @@ mod unix {
             }
         }
     }
+    #[cfg(test)]
+    mod shm_tests;
 }
 #[cfg(unix)]
 use unix::open;
