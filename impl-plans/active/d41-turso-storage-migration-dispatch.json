@@ -65,6 +65,10 @@
       {
         "decision": "Amendment 2026-12-14 (blocked-wave-scope-or-contract, round 1): default Cargo target layout (no CARGO_TARGET_DIR override) with authorized target/debug, target/nextest, target/CACHEDIR.TAG artifactRoots and serialized dependsOn across all 13 pending plans",
         "rationale": "Wave 1 (d41-01-foundation-sqlitex-turso) blocked because Step 6 fanout instructions prohibit overriding CARGO_TARGET_DIR and defer unowned/shared build-output mutations to serial verification. Removing CARGO_TARGET_DIR=target/d41-* from all 13 plans, authorizing exact Cargo default output paths (target/debug, target/nextest, target/CACHEDIR.TAG \u2014 excluding live target/TURSO logs) in writePaths and artifactRoots, and ordering all 13 plans serially via dependsOn guarantees a single-owner serial verification lifecycle with zero CARGO_TARGET_DIR override, zero shared build_directory/CARGO_HOME override, and zero same-level write clashes."
+      },
+      {
+        "decision": "Amendment 2026-12-14 round 1: checkpoint default Cargo target layout and serial 13-wave dispatch after Wave 1 build-output blocker",
+        "rationale": "Blocked plan d41-01-foundation-sqlitex-turso (blocked-wave-scope-or-contract) conflicted with fanout rules prohibiting CARGO_TARGET_DIR overrides; resolved across all 13 pending plans by removing CARGO_TARGET_DIR=target/d41-*, authorizing default Cargo output artifactRoots (target/debug, target/nextest, target/CACHEDIR.TAG), and serializing dependsOn into 13 single-plan waves while preserving originalHead, taskId, evidenceRoot, and stable plan IDs."
       }
     ],
     "intentionalTradeoffs": [
