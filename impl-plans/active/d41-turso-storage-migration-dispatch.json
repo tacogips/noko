@@ -4,7 +4,7 @@
   "implementationBranch": "feat/turso-storage-migration",
   "baseBranch": "main",
   "remote": "origin",
-  "originalHead": "644d1559b7a58b2e015c251f6e9d5409014ee5c7",
+  "originalHead": "6c9ff2f798316b558266f434451c1befcd638808",
   "designDocPaths": [
     "design-docs/specs/design-turso-storage.md",
     "design-docs/specs/architecture.md",
@@ -77,6 +77,10 @@
       {
         "decision": "Run 3 checkpoint baseline at HEAD 644d1559b7a58b2e015c251f6e9d5409014ee5c7 with committed P15 JSON subtype probe assertions and aligned design/plan wording",
         "rationale": "Run 3 resumes from HEAD 644d1559b7a58b2e015c251f6e9d5409014ee5c7 (which already landed zeroize.workspace in noko-sqlitex and noko-store-sqlite, noko-sqlitex promotion in noko-specialist, whole_file_lock_conflicts_across_processes relocation to noko-fsafe/tests/shared_wal_lock.rs, partial unwired src/turso/* drafts, and Linux-only verification via target/zig-cross/run-linux-tests.sh), adds exact parsed-value P15 JSON subtype assertions to crates/foundation/noko-sqlitex/tests/turso_compat/features_and_gaps.rs, narrows Row 14 / JSONB parity wording in design-docs/specs/design-turso-storage.md and d41-05, and updates d41-01/d41-03/d41-10b/d41-10c to match Run 3 state and artifactRoots=[\"target\"]."
+      },
+      {
+        "decision": "Step 4 revision at HEAD 6c9ff2f for D41-PLAN-01-SCHEMA-CHANGED-CONTRACT and D41-PLAN-01-WAL-SYNCHRONOUS-NORMAL",
+        "rationale": "Updates d41-01 resume baseline to HEAD 6c9ff2f (wired/formatted src/turso/* passing 184/184 noko-sqlitex + noko-fsafe tests), specifies exact typed SqlitexError::SchemaChanged and is_schema_changed(&self) -> bool mapping from LimboError::SchemaUpdated, requires get_auto_commit() gating in both Connection::prepare (src/turso/conn.rs:36-38) and Statement::step (src/turso/stmt.rs:89-96) plus !self.returned_row in step, restores Database::finish_open PRAGMA synchronous = NORMAL (writable && opts.enable_wal) vs FULL (2, writable && !opts.enable_wal), and adds concrete fail-closed SchemaChanged and wal_uses_synchronous_normal_and_other_modes_keep_the_default regression tests."
       }
     ],
     "intentionalTradeoffs": [
@@ -155,8 +159,8 @@
       "acceptanceCriteria": [
         "turso = \"=0.8.4\" (default-features = false, features = [\"pure-rust-crypto\"]) is pinned in root Cargo.toml, zeroize.workspace = true is added to noko-sqlitex and pre-added to noko-store-sqlite, noko-sqlitex = { path = \"../../foundation/noko-sqlitex\" } is promoted from [dev-dependencies] to [dependencies] in crates/core/noko-specialist/Cargo.toml, Cargo.lock is updated, and cargo audit --no-fetch and cargo deny --offline check exit 0.",
         "whole_file_lock_conflicts_across_processes is moved from crates/foundation/noko-fsafe/src/shared_wal.rs to crates/foundation/noko-fsafe/tests/shared_wal_lock.rs and noko-archtest passes with zero EnvIsolation failures.",
-        "Complete synchronous noko_sqlitex::turso::* facade + lossless native-path NoFollowIo + pure-RAM MemoryReadSnapshot/ReadOnlyMemorySnapshotIo (Database::do_open, monotonic snapshot_id/FileId, checked try_reserve_exact, bounded-scratch Pass 2, 32-byte WAL magic guard, Zeroizing<Vec<u8>>) + Database::open_memory_readonly_snapshot + Statement::step()/run_with_row_callback + idle-safe CancelWatcher is implemented with unsafe_code = \"forbid\", leaving legacy top-level noko_sqlitex::* untouched.",
-        "All 30 committed tests/turso_compat/ probes and all ported/new Turso regression, nofollow, pure-RAM read-only snapshot, Linux non-UTF-8, interrupted-open, cancellation, watcher, and multi-process tests pass; progress log is updated."
+        "Complete synchronous noko_sqlitex::turso::* facade + lossless native-path NoFollowIo + pure-RAM MemoryReadSnapshot/ReadOnlyMemorySnapshotIo (Database::do_open, monotonic snapshot_id/FileId, checked try_reserve_exact, bounded-scratch Pass 2, 32-byte WAL magic guard, Zeroizing<Vec<u8>>) + Database::open_memory_readonly_snapshot + Database::finish_open WAL PRAGMA synchronous = NORMAL (writable && opts.enable_wal) / FULL (2, writable && !opts.enable_wal) + SqlitexError::SchemaChanged / is_schema_changed(&self) -> bool / From<LimboError> mapping LimboError::SchemaUpdated => SqlitexError::SchemaChanged + strict get_auto_commit() gating in both Connection::prepare and Statement::step (plus !self.returned_row in Statement::step) + Statement::step()/run_with_row_callback + idle-safe CancelWatcher is implemented with unsafe_code = \"forbid\", leaving legacy top-level noko_sqlitex::* untouched.",
+        "All 30 committed tests/turso_compat/ probes and all ported/new Turso regression, nofollow, pure-RAM read-only snapshot, Linux non-UTF-8, interrupted-open, cancellation, watcher, multi-process, typed/fail-closed SchemaChanged (SqlitexError::from(LimboError::SchemaUpdated), explicit-transaction prepare/step fail-closed, post-row step fail-closed, autocommit pre-row 3-attempt retry), and ported wal_uses_synchronous_normal_and_other_modes_keep_the_default (tests/turso_cancellation_and_modes.rs asserting synchronous == 1 for enable_wal: true and 2 for enable_wal: false) tests pass; progress log is updated."
       ],
       "verification": [
         "TMPDIR=\"$(cd -P -- \"${TMPDIR:-/tmp}\" && pwd -P)\" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --offline -p noko-fsafe -p noko-sqlitex -p noko-tasks -p noko-store-sqlite -p noko-specialist -p noko-formal-harness --all-targets",

@@ -46,7 +46,7 @@ Four plugin groups depend on `noko-sqlitex`/`rusqlite` independently of `noko-st
 
 - Do NOT modify any `Cargo.toml` or `Cargo.lock` (Wave 2 runs in parallel with `--locked`; `d41-09` removes `rusqlite`).
 - Do NOT touch `crates/plugins/webhooky/` (owned by `d41-08-webhooky-plugin-and-harness` in Wave 3 to synchronize with `noko-formal-harness`).
-- Do NOT remove either size guard in `crates/plugins/x/read/src/digest/state.rs` (`length(value_json) <= ?3` SQL guard and `payload.len() <= STATE_BYTES` Rust guard); committed probe `turso_compat::features_and_gaps::json_jsonb_functions_and_digest_byte_length_boundaries` proved 100% binary JSONB BLOB parity between SQLite and Turso `0.8.4`.
+- Do NOT remove either size guard in `crates/plugins/x/read/src/digest/state.rs` (`length(value_json) <= ?3` SQL guard and `payload.len() <= STATE_BYTES` Rust guard); committed probe `turso_compat::features_and_gaps::json_jsonb_functions_and_digest_byte_length_boundaries` verified binary JSONB `BLOB` storage class, exact byte lengths, and `STATE_BYTES` selection outcomes on Turso `0.8.4`.
 - Keep every touched Rust file strictly `< 1000` lines with `#![forbid(unsafe_code)]`.
 
 ## 3. Target Files, Exact Symbols & Signatures
