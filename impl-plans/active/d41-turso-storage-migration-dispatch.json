@@ -69,6 +69,10 @@
       {
         "decision": "Amendment 2026-12-14 round 1: checkpoint default Cargo target layout and serial 13-wave dispatch after Wave 1 build-output blocker",
         "rationale": "Blocked plan d41-01-foundation-sqlitex-turso (blocked-wave-scope-or-contract) conflicted with fanout rules prohibiting CARGO_TARGET_DIR overrides; resolved across all 13 pending plans by removing CARGO_TARGET_DIR=target/d41-*, authorizing default Cargo output artifactRoots (target/debug, target/nextest, target/CACHEDIR.TAG), and serializing dependsOn into 13 single-plan waves while preserving originalHead, taskId, evidenceRoot, and stable plan IDs."
+      },
+      {
+        "decision": "Amendment 2026-12-14 round 2: authorize whole target directory as artifactRoots across all 13 D41 plans",
+        "rationale": "Blocked plan d41-01-foundation-sqlitex-turso (and subsequent waves under wave-005) failed fanout output bounds when Cargo and nextest wrote target/tmp (CARGO_TARGET_TMPDIR) outside the narrow target/debug, target/nextest, and target/CACHEDIR.TAG subpaths. Architect commit 5d4bd5c9f99b5622c686595ceed097c277a89cda expanded writePaths and artifactRoots to [\"target\"] across all 13 serial D41 plans while preserving originalHead (4bfcf11f97832b10a97223d29255cc595c7b9082), taskId, evidenceRoot, and stable plan IDs; Step 5 review (comm-000074) accepted 5d4bd5c9f99b5622c686595ceed097c277a89cda."
       }
     ],
     "intentionalTradeoffs": [
