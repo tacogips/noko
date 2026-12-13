@@ -10,6 +10,12 @@ use std::{
     path::Path,
 };
 
+/// Position of the `-shm` wal-index in [`PinnedInspection::names`].
+pub(crate) const SHM_INDEX: usize = 2;
+
+/// Identity of one entry. For every entry except the `-shm` wal-index the size
+/// and the SHA-256 of the content are pinned as well; the wal-index is pinned
+/// by identity only (`size == 0` and an empty `digest`), see [`SHM_INDEX`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EntryFingerprint {
     pub(crate) device: u64,
@@ -102,9 +108,23 @@ fn inspect(
         let opened = fs::fstat(&fd).map_err(backend)?;
         if opened.st_dev != before.st_dev
             || opened.st_ino != before.st_ino
-            || opened.st_size != before.st_size
+            || (i != SHM_INDEX && opened.st_size != before.st_size)
         {
             return Err(StoreError::ConcurrentProbeMutation);
+        }
+        if i == SHM_INDEX {
+            // The wal-index is shared memory that every live connection, in any
+            // process, rewrites in place (read marks, header) without changing
+            // its size or inode. It is not an input to the admission decision:
+            // SQLite discards and rebuilds it from the WAL when the first
+            // connection opens. Pin which file it is, not what it holds.
+            result[i] = Some(EntryFingerprint {
+                device: before.st_dev as u64,
+                inode: before.st_ino as u64,
+                size: 0,
+                digest: Vec::new(),
+            });
+            continue;
         }
         let mut file = std::fs::File::from(fd);
         let mut hash = Context::new(&SHA256);
@@ -132,3 +152,6 @@ fn inspect(
     }
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests;

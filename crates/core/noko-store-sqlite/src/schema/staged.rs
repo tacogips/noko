@@ -1,6 +1,6 @@
 //! Isolated copy used for WAL and rollback-journal admission probes.
 #![forbid(unsafe_code)]
-use super::preflight::PinnedInspection;
+use super::preflight::{PinnedInspection, SHM_INDEX};
 use crate::error::backend;
 use noko_session::store::StoreError;
 use ring::{
@@ -43,6 +43,11 @@ impl StagedCopy {
             let Some(expected) = &pinned.entries[index] else {
                 continue;
             };
+            if index == SHM_INDEX {
+                // Not copied: it is live shared memory of other connections and
+                // is rebuilt from the copied WAL by the first connection.
+                continue;
+            }
             let fd = fs::openat(
                 &pinned.dir,
                 name.as_str(),
