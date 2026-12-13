@@ -100,7 +100,7 @@ NOKO_LIVE_PI_MODEL=''
 run_candidate() {
     NOKO_LIVE_PI_MODEL=$1
     export NOKO_LIVE_PI_MODEL
-    CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=pass NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-ai-agents --test pi_live
+    CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=pass NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-ai-agents --test integration -E 'test(/^pi_live::/)'
 }
 run_candidates
 exit "$status"

@@ -408,7 +408,7 @@ category = "workflow_feature"
 disposition = "replaced"
 rust_targets = ["src/commands/catalog.rs", "crates/services/noko-modelcatalog/src/registry.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_catalog model_list_json_shape", "noko::cli_catalog provider_refresh_is_passive"]
+test_evidence = ["noko::integration cli_catalog::model_list_json_shape", "noko::integration cli_catalog::provider_refresh_is_passive"]
 
 [[row]]
 id = "vemna-feature:delta-53f3a229.md:Model catalog and provider instances"
@@ -427,7 +427,7 @@ category = "workflow_feature"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/src/providers.rs"]
 plan_ref = "impl-plans/completed/p7-bots-pairing.md"
-test_evidence = ["noko-graphql::providers_graphql operations_enforce_scope_and_forward_trusted_principal"]
+test_evidence = ["noko-graphql::integration providers_graphql::operations_enforce_scope_and_forward_trusted_principal"]
 
 [[row]]
 id = "vemna-feature:delta-53f3a229.md:Models view"
@@ -561,7 +561,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["crates/core/noko-registry/src/service/mod.rs", "crates/services/noko-graphql/src/registry/provider.rs"]
 plan_ref = "impl-plans/active/p5-pkg-registry.md"
-test_evidence = ["noko-registry::registry_service registry_service_update_and_stale_preserve_definition_and_history", "noko-registry::registry_service guarded_directory_update_publishes_adjacent_inputs_and_returns_the_raw_revision", "noko-graphql::workflow_registry_schema valid_mutations_dispatch_each_domain_action_and_preserve_expected_revisions"]
+test_evidence = ["noko-registry::integration registry_service::registry_service_update_and_stale_preserve_definition_and_history", "noko-registry::integration registry_service::guarded_directory_update_publishes_adjacent_inputs_and_returns_the_raw_revision", "noko-graphql::integration workflow_registry_schema::valid_mutations_dispatch_each_domain_action_and_preserve_expected_revisions"]
 
 [[row]]
 id = "vemna-feature:delta-53f3a229.md:`riela ask` CLI, GraphQL provider glue, remote provider"
@@ -608,7 +608,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["crates/ai-agents/noko-ai-agents/src/driver/antigravity/mod.rs", "crates/ai-agents/noko-ai-agents/src/core/vendor.rs"]
 plan_ref = "impl-plans/active/p2-aiagents-codex-antigravity.md"
-test_evidence = ["noko-ai-agents::cli_drivers mock_cli::parses_claude_and_antigravity_events", "noko-ai-agents::cli_drivers mock_cli::antigravity_tool_status_and_kind_matrix", "noko-ai-agents::core_contracts vendor_capabilities_and_catalog_are_closed"]
+test_evidence = ["noko-ai-agents::integration cli_drivers::mock_cli::parses_claude_and_antigravity_events", "noko-ai-agents::integration cli_drivers::mock_cli::antigravity_tool_status_and_kind_matrix", "noko-ai-agents::integration core_contracts::vendor_capabilities_and_catalog_are_closed"]
 
 [[row]]
 id = "vemna-feature:infra.md:RielaApp launch flags (from README)"
@@ -626,7 +626,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/services/events.rs", "src/commands/services/routine.rs", "src/commands/hook.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_events events_emit_dispatches_mock_scenario", "noko::cli_routine routine_create_list_inspect_roundtrip", "noko::cli_hook hook_codex_reports_session_start_capture"]
+test_evidence = ["noko::integration cli_events::events_emit_dispatches_mock_scenario", "noko::integration cli_routine::routine_create_list_inspect_roundtrip", "noko::integration cli_hook::hook_codex_reports_session_start_capture"]
 
 [[row]]
 id = "vemna-feature:infra.md:loop"
@@ -635,7 +635,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/session/loops.rs", "src/commands/session/baseline.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop loop_gate_exit_3", "noko::cli_session_loop loop_list_json_envelopes_populated_rows"]
+test_evidence = ["noko::integration cli_session_loop::loop_gate_exit_3", "noko::integration cli_session_loop::loop_list_json_envelopes_populated_rows"]
 
 [[row]]
 id = "vemna-feature:infra.md:memory / cache"
@@ -644,7 +644,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs", "src/commands/maintenance/cache.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog", "noko::cli_maintenance cache_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog", "noko::integration cli_maintenance::cache_paths_match_catalog"]
 
 [[row]]
 id = "vemna-feature:infra.md:node / rrun"
@@ -653,7 +653,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/node.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_exec builtin_standalone_node_run", "noko::cli_exec rrun_uses_local_execution"]
+test_evidence = ["noko::integration cli_exec::builtin_standalone_node_run", "noko::integration cli_exec::rrun_uses_local_execution"]
 
 [[row]]
 id = "vemna-feature:infra.md:package (also `workflow package`)"
@@ -662,7 +662,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs", "src/commands/work/package"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_init", "noko::cli_work package_install_from_local_fixture"]
+test_evidence = ["noko::integration cli_work_package::package_init", "noko::integration cli_work::package_install_from_local_fixture"]
 
 [[row]]
 id = "vemna-feature:infra.md:session"
@@ -671,7 +671,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/session", "src/commands/session/inspect.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog", "noko::cli_session_loop session_list_after_run"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog", "noko::integration cli_session_loop::session_list_after_run"]
 
 [[row]]
 id = "vemna-feature:infra.md:specialist"
@@ -680,7 +680,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/work/specialist.rs", "src/commands/work/specialist"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_specialist specialist_catalog", "noko::cli_work_specialist specialist_execute"]
+test_evidence = ["noko::integration cli_work_specialist::specialist_catalog", "noko::integration cli_work_specialist::specialist_execute"]
 
 [[row]]
 id = "vemna-feature:infra.md:task (Work Runtime)"
@@ -689,7 +689,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/work/task.rs", "src/commands/work/task"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_task task_run_completes_ready_task", "noko::cli_work_task task_handover_suspended_exit_5"]
+test_evidence = ["noko::integration cli_work_task::task_run_completes_ready_task", "noko::integration cli_work_task::task_handover_suspended_exit_5"]
 
 [[row]]
 id = "vemna-feature:infra.md:workflow"
@@ -698,7 +698,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs", "src/commands/workflow"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow workflow_register_roundtrip", "noko::cli_workflow workflow_inspect_reads_local_definition"]
+test_evidence = ["noko::integration cli_workflow::workflow_register_roundtrip", "noko::integration cli_workflow::workflow_inspect_reads_local_definition"]
 
 [[row]]
 id = "vemna-feature:app-web.md:A10. Kaiba touchpoints inside RielaApp (excluded)"
@@ -1307,7 +1307,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow workflow_register_roundtrip", "noko::cli_workflow workflow_inspect_reads_local_definition"]
+test_evidence = ["noko::integration cli_workflow::workflow_register_roundtrip", "noko::integration cli_workflow::workflow_inspect_reads_local_definition"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko package` command family.
@@ -1317,7 +1317,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/work.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_paths_match_catalog", "noko::cli_work_package package_init"]
+test_evidence = ["noko::integration cli_work_package::package_paths_match_catalog", "noko::integration cli_work_package::package_init"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko node` command family.
@@ -1327,7 +1327,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/node.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_node_package_contract node_install_rejects_workflow_package"]
+test_evidence = ["noko::integration cli_node_package_contract::node_install_rejects_workflow_package"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko rrun` command family.
@@ -1337,7 +1337,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/rrun.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_exec rrun_uses_local_execution", "noko::cli_exec rrun_synthetic_ref_is_not_resolvable"]
+test_evidence = ["noko::integration cli_exec::rrun_uses_local_execution", "noko::integration cli_exec::rrun_synthetic_ref_is_not_resolvable"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko setup` command family.
@@ -1347,7 +1347,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/sandbox.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_sandbox_container setup_container_dry_run_executes_nothing", "noko::cli_sandbox_container setup_container_print_script_stdout"]
+test_evidence = ["noko::integration cli_sandbox_container::setup_container_dry_run_executes_nothing", "noko::integration cli_sandbox_container::setup_container_print_script_stdout"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko memory` command family.
@@ -1357,7 +1357,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko cache` command family.
@@ -1367,7 +1367,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/cache.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::cache_paths_match_catalog"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko environment` command family.
@@ -1377,7 +1377,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/services/instance.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_environment environment_paths_match_catalog", "noko::cli_environment environment_reload_bumps_generation"]
+test_evidence = ["noko::integration cli_environment::environment_paths_match_catalog", "noko::integration cli_environment::environment_reload_bumps_generation"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko voice` command family.
@@ -1387,7 +1387,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/voice.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_voice voice_help_stdout", "noko::cli_voice voice_listen_validates_options"]
+test_evidence = ["noko::integration cli_voice::voice_help_stdout", "noko::integration cli_voice::voice_listen_validates_options"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko instance` command family.
@@ -1397,7 +1397,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/services/instance.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_instance instance_paths_match_catalog", "noko::cli_instance instance_create_show_update_remove_roundtrip"]
+test_evidence = ["noko::integration cli_instance::instance_paths_match_catalog", "noko::integration cli_instance::instance_create_show_update_remove_roundtrip"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko doctor` command family.
@@ -1407,7 +1407,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/doctor.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance doctor_reports_legacy_dir_without_reading", "noko::cli_maintenance doctor_storage_honors_scope_and_top"]
+test_evidence = ["noko::integration cli_maintenance::doctor_reports_legacy_dir_without_reading", "noko::integration cli_maintenance::doctor_storage_honors_scope_and_top"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko storage` command family.
@@ -1417,7 +1417,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/storage.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance storage_compact_roundtrip", "noko::cli_maintenance doctor_storage_honors_scope_and_top"]
+test_evidence = ["noko::integration cli_maintenance::storage_compact_roundtrip", "noko::integration cli_maintenance::doctor_storage_honors_scope_and_top"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko gc` command family.
@@ -1427,7 +1427,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/gc.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_gc_envelope scope_selects_stores_and_reports_protected_families", "noko::cli_gc_envelope failed_target_is_reported_and_other_targets_still_run"]
+test_evidence = ["noko::integration cli_gc_envelope::scope_selects_stores_and_reports_protected_families", "noko::integration cli_gc_envelope::failed_target_is_reported_and_other_targets_still_run"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko specialist` command family.
@@ -1437,7 +1437,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/work.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_specialist specialist_paths_match_catalog", "noko::cli_work_specialist specialist_catalog"]
+test_evidence = ["noko::integration cli_work_specialist::specialist_paths_match_catalog", "noko::integration cli_work_specialist::specialist_catalog"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko session` command family.
@@ -1447,7 +1447,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog", "noko::cli_session_loop session_list_after_run"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog", "noko::integration cli_session_loop::session_list_after_run"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko loop` command family.
@@ -1457,7 +1457,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/session/loops.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_loop loop_promote_success", "noko::cli_success_loop loop_baseline_set_show_diff_and_regress_success"]
+test_evidence = ["noko::integration cli_success_loop::loop_promote_success", "noko::integration cli_success_loop::loop_baseline_set_show_diff_and_regress_success"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko task` command family.
@@ -1467,7 +1467,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/work.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_task task_list_json_envelopes_real_rows", "noko::cli_success_task task_answer_success"]
+test_evidence = ["noko::integration cli_work_task::task_list_json_envelopes_real_rows", "noko::integration cli_success_task::task_answer_success"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko graphql` command family.
@@ -1477,7 +1477,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql graphql_paths_match_catalog", "noko::cli_graphql graphql_execute_query_file_with_variables"]
+test_evidence = ["noko::integration cli_graphql::graphql_paths_match_catalog", "noko::integration cli_graphql::graphql_execute_query_file_with_variables"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko gql` command family.
@@ -1487,7 +1487,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql gql_alias_matches_graphql"]
+test_evidence = ["noko::integration cli_graphql::gql_alias_matches_graphql"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko hook` command family.
@@ -1497,7 +1497,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/hook.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_hook hook_four_vendors_parse", "noko::cli_hook hook_codex_reports_session_start_capture"]
+test_evidence = ["noko::integration cli_hook::hook_four_vendors_parse", "noko::integration cli_hook::hook_codex_reports_session_start_capture"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko events` command family.
@@ -1507,7 +1507,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/services/events.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_events events_paths_match_catalog", "noko::cli_events events_validate_cli"]
+test_evidence = ["noko::integration cli_events::events_paths_match_catalog", "noko::integration cli_events::events_validate_cli"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko routine` command family.
@@ -1517,7 +1517,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/services/routine.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_routine routine_create_list_inspect_roundtrip", "noko::cli_routine routine_enable_disable_complete_delete"]
+test_evidence = ["noko::integration cli_routine::routine_create_list_inspect_roundtrip", "noko::integration cli_routine::routine_enable_disable_complete_delete"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko serve` command family.
@@ -1527,7 +1527,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/services/serve.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_serve serve_paths_match_catalog", "noko::cli_serve serve_help_stdout_exit_0"]
+test_evidence = ["noko::integration cli_serve::serve_paths_match_catalog", "noko::integration cli_serve::serve_help_stdout_exit_0"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko call-step` command family.
@@ -1537,7 +1537,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/call_step.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_exec call_step_mock", "noko::cli_exec call_step_rejects_resume_with_mock_scenario"]
+test_evidence = ["noko::integration cli_exec::call_step_mock", "noko::integration cli_exec::call_step_rejects_resume_with_mock_scenario"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko workflow-call` command family.
@@ -1547,7 +1547,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/workflow_call.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_exec call_commands_reject_supervisor_mode"]
+test_evidence = ["noko::integration cli_exec::call_commands_reject_supervisor_mode"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko version` command family.
@@ -1557,7 +1557,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/security.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_help version_prints_and_exits_zero", "noko::cli_inventory retained_top_level_commands_exact"]
+test_evidence = ["noko::integration cli_help::version_prints_and_exits_zero", "noko::integration cli_inventory::retained_top_level_commands_exact"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko auth` command family.
@@ -1567,7 +1567,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/security.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_auth auth_paths_match_catalog", "noko::cli_auth auth_users_lists_invited_user"]
+test_evidence = ["noko::integration cli_auth::auth_paths_match_catalog", "noko::integration cli_auth::auth_users_lists_invited_user"]
 
 [[row]]
 # per-behaviour split of the whole-bundle router inventory: `noko sandbox` command family.
@@ -1577,7 +1577,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/sandbox.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_sandbox_run unavailable_backend_never_executes_command", "noko::cli_sandbox_container container_register_list_show"]
+test_evidence = ["noko::integration cli_sandbox_run::unavailable_backend_never_executes_command", "noko::integration cli_sandbox_container::container_register_list_show"]
 
 [[row]]
 # D12 removed the gateway CLI name from Noko's own surface and D25 retired the family; no Noko command exists (tests/cli_excluded_legacy.rs asserts the exclusion inventory).
@@ -1697,7 +1697,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["crates/services/noko-graphql/src/providers.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::providers_graphql operations_enforce_scope_and_forward_trusted_principal"]
+test_evidence = ["noko-graphql::integration providers_graphql::operations_enforce_scope_and_forward_trusted_principal"]
 
 [[row]]
 # Noko provider/model-catalog GraphQL root in providers.rs; the `remote` argument is not carried (D25).
@@ -1707,7 +1707,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["crates/services/noko-graphql/src/providers.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::providers_graphql operations_enforce_scope_and_forward_trusted_principal"]
+test_evidence = ["noko-graphql::integration providers_graphql::operations_enforce_scope_and_forward_trusted_principal"]
 
 [[row]]
 # Noko provider/model-catalog GraphQL root in providers.rs; the `remote` argument is not carried (D25).
@@ -1717,7 +1717,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["crates/services/noko-graphql/src/providers.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::providers_graphql operations_enforce_scope_and_forward_trusted_principal"]
+test_evidence = ["noko-graphql::integration providers_graphql::operations_enforce_scope_and_forward_trusted_principal"]
 
 [[row]]
 # pairing/remote root retired by D25 (no remote registry or pairing grants).
@@ -1887,7 +1887,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["crates/services/noko-graphql/src/providers.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::providers_graphql operations_enforce_scope_and_forward_trusted_principal"]
+test_evidence = ["noko-graphql::integration providers_graphql::operations_enforce_scope_and_forward_trusted_principal"]
 
 [[row]]
 # Noko provider-instance GraphQL mutation in providers.rs; the `remote` argument is not carried (D25).
@@ -1897,7 +1897,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["crates/services/noko-graphql/src/providers.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::providers_graphql operations_enforce_scope_and_forward_trusted_principal"]
+test_evidence = ["noko-graphql::integration providers_graphql::operations_enforce_scope_and_forward_trusted_principal"]
 
 [[row]]
 # Noko provider-instance GraphQL mutation in providers.rs; the `remote` argument is not carried (D25).
@@ -1907,7 +1907,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["crates/services/noko-graphql/src/providers.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::providers_graphql operations_enforce_scope_and_forward_trusted_principal"]
+test_evidence = ["noko-graphql::integration providers_graphql::operations_enforce_scope_and_forward_trusted_principal"]
 
 [[row]]
 # pairing/remote root retired by D25 (no remote registry or pairing grants).
@@ -2097,4 +2097,4 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["crates/services/noko-graphql/src/providers.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::providers_graphql operations_enforce_scope_and_forward_trusted_principal"]
+test_evidence = ["noko-graphql::integration providers_graphql::operations_enforce_scope_and_forward_trusted_principal"]

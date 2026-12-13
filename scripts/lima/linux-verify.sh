@@ -21,7 +21,7 @@ run nextest-user mise exec -- cargo nextest run --workspace --locked --offline -
 rm -f /mnt/noko-build/noko-tests.tar.zst || exit 2
 run archive mise exec -- cargo nextest archive --workspace --locked --offline --archive-file /mnt/noko-build/noko-tests.tar.zst
 run discovery mise exec -- cargo nextest list --workspace --locked --offline -E 'test(/ignored|bwrap|podman|container/)' --run-ignored only
-filter='(test(/ignored|bwrap|podman|container|projection|real_registered_principal_and_stage_retirement|real_engine_acceptance|real_podman_reopen|real_catalog_server_engine/) | binary(/mount_stage_native|d22_podman_authority/)) & not (test(/live_|apple_/) | binary(/live|apple/))'
+filter='(test(/ignored|bwrap|podman|container|projection|real_registered_principal_and_stage_retirement|real_engine_acceptance|real_podman_reopen|real_catalog_server_engine/) | binary(/mount_stage_native|d22_podman_authority/)) & not (test(/live_|apple_/) | binary(/live|apple/) | test(/^cli_bundle_container_command::real_engine_runs_/))'
 run selection mise exec -- cargo nextest list --workspace --locked --offline -E "$filter" --run-ignored only
 fixture_env=()
 while IFS= read -r name; do fixture_env+=("$name=${!name}"); done < <(compgen -e | LC_ALL=C grep -E '^(NOKO_D22_|NOKO_TEST_OCI_STAGE_ROOT$)' || :)

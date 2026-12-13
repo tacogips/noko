@@ -817,7 +817,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["src/cli"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql gql_help_uses_invoked_alias"]
+test_evidence = ["noko::integration cli_graphql::gql_help_uses_invoked_alias"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md; target/IMPL-07/evidence/P7-20b3/nextest_targeted_retry1.log.
 [[row]]
@@ -827,7 +827,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["src/cli"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql gql_help_uses_invoked_alias"]
+test_evidence = ["noko::integration cli_graphql::gql_help_uses_invoked_alias"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md; target/IMPL-07/evidence/P7-20b3/nextest_targeted_retry1.log.
 [[row]]
@@ -838,7 +838,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["src/cli"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql gql_help_uses_invoked_alias"]
+test_evidence = ["noko::integration cli_graphql::gql_help_uses_invoked_alias"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md; target/IMPL-07/evidence/P7-20b3/nextest_targeted_retry1.log.
 [[row]]
@@ -849,7 +849,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["src/cli"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql gql_help_uses_invoked_alias"]
+test_evidence = ["noko::integration cli_graphql::gql_help_uses_invoked_alias"]
 
 # note: design-verification-cutover.md section 2.1; P7-E90-GATE/nextest-workspace-verified.log.
 [[row]]
@@ -1053,7 +1053,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["src"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_help version_prints_and_exits_zero"]
+test_evidence = ["noko::integration cli_help::version_prints_and_exits_zero"]
 
 # note: Owning plan and targeted-nextest.log.
 [[row]]

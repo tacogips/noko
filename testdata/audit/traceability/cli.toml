@@ -338,7 +338,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/instance.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_environment environment_status_via_control_socket"]
+test_evidence = ["noko::integration cli_environment::environment_status_via_control_socket"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command.
 [[row]]
@@ -348,7 +348,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/instance.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_environment environment_reload_bumps_generation"]
+test_evidence = ["noko::integration cli_environment::environment_reload_bumps_generation"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command.
 [[row]]
@@ -358,7 +358,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_events events_emit_dispatches_mock_scenario"]
+test_evidence = ["noko::integration cli_events::events_emit_dispatches_mock_scenario"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command.
 [[row]]
@@ -368,7 +368,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_events events_list_filters_status_and_limit"]
+test_evidence = ["noko::integration cli_events::events_list_filters_status_and_limit"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command.
 [[row]]
@@ -378,7 +378,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_events events_replay_read_only_cli"]
+test_evidence = ["noko::integration cli_events::events_replay_read_only_cli"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command.
 [[row]]
@@ -388,7 +388,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_events events_replies_lists_inbound_receipts"]
+test_evidence = ["noko::integration cli_events::events_replies_lists_inbound_receipts"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command.
 [[row]]
@@ -398,7 +398,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_events events_schedules_list_json_uses_named_envelope"]
+test_evidence = ["noko::integration cli_events::events_schedules_list_json_uses_named_envelope"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command.
 [[row]]
@@ -408,7 +408,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_events events_schedules_cancel_pauses_cron_source"]
+test_evidence = ["noko::integration cli_events::events_schedules_cancel_pauses_cron_source"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command.
 [[row]]
@@ -418,7 +418,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_events events_serve_limit_stops_and_exits_0"]
+test_evidence = ["noko::integration cli_events::events_serve_limit_stops_and_exits_0"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command.
 [[row]]
@@ -428,7 +428,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_events events_validate_cli"]
+test_evidence = ["noko::integration cli_events::events_validate_cli"]
 
 # note: D12 and D20 retire the gateway umbrella command.
 [[row]]
@@ -448,7 +448,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/security.rs", "crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_auth auth_invite_prints_token_only_on_stdout"]
+test_evidence = ["noko::integration cli_auth::auth_invite_prints_token_only_on_stdout"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns the CLI.
 [[row]]
@@ -458,7 +458,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/security.rs", "crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_auth auth_users_lists_invited_user"]
+test_evidence = ["noko::integration cli_auth::auth_users_lists_invited_user"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns the CLI.
 [[row]]
@@ -468,7 +468,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/security.rs", "crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_auth auth_revoke_user_and_unknown_user_exit_1"]
+test_evidence = ["noko::integration cli_auth::auth_revoke_user_and_unknown_user_exit_1"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns the CLI.
 [[row]]
@@ -478,7 +478,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/security.rs", "crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_auth auth_revoke_key_unknown_exit_1"]
+test_evidence = ["noko::integration cli_auth::auth_revoke_key_unknown_exit_1"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
 [[row]]
@@ -488,7 +488,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/instance.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_instance instance_create_show_update_remove_roundtrip"]
+test_evidence = ["noko::integration cli_instance::instance_create_show_update_remove_roundtrip"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
 [[row]]
@@ -498,7 +498,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/instance.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_instance instance_create_show_update_remove_roundtrip"]
+test_evidence = ["noko::integration cli_instance::instance_create_show_update_remove_roundtrip"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
 [[row]]
@@ -508,7 +508,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/instance.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_instance instance_create_show_update_remove_roundtrip"]
+test_evidence = ["noko::integration cli_instance::instance_create_show_update_remove_roundtrip"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
 [[row]]
@@ -518,7 +518,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/instance.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_instance instance_create_show_update_remove_roundtrip"]
+test_evidence = ["noko::integration cli_instance::instance_create_show_update_remove_roundtrip"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
 [[row]]
@@ -528,7 +528,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/instance.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_instance instance_list_scope_all"]
+test_evidence = ["noko::integration cli_instance::instance_list_scope_all"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
 [[row]]
@@ -538,7 +538,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/instance.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_instance instance_executions_and_cancel_via_control_socket"]
+test_evidence = ["noko::integration cli_instance::instance_executions_and_cancel_via_control_socket"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
 [[row]]
@@ -548,7 +548,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/instance.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_instance instance_executions_and_cancel_via_control_socket"]
+test_evidence = ["noko::integration cli_instance::instance_executions_and_cancel_via_control_socket"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
 [[row]]
@@ -558,7 +558,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/instance.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_instance instance_executions_and_cancel_via_control_socket"]
+test_evidence = ["noko::integration cli_instance::instance_executions_and_cancel_via_control_socket"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
 [[row]]
@@ -568,7 +568,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/instance.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_instance instance_executions_and_cancel_via_control_socket"]
+test_evidence = ["noko::integration cli_instance::instance_executions_and_cancel_via_control_socket"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns plugin commands.
 [[row]]
@@ -578,7 +578,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_plugin plugin_list_empty_json_and_flag_shaped_values"]
+test_evidence = ["noko::integration cli_plugin::plugin_list_empty_json_and_flag_shaped_values"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns plugin commands.
 [[row]]
@@ -588,7 +588,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_plugin plugin_search_lists_official"]
+test_evidence = ["noko::integration cli_plugin::plugin_search_lists_official"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns plugin commands.
 [[row]]
@@ -598,7 +598,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_plugin plugin_download_dry_run_writes_nothing"]
+test_evidence = ["noko::integration cli_plugin::plugin_download_dry_run_writes_nothing"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
 [[row]]
@@ -608,7 +608,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/routine.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_routine routine_create_list_inspect_roundtrip"]
+test_evidence = ["noko::integration cli_routine::routine_create_list_inspect_roundtrip"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
 lean_spec = "NokoSpec.Foundation.Routine"
@@ -619,7 +619,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/routine.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_routine routine_create_list_inspect_roundtrip"]
+test_evidence = ["noko::integration cli_routine::routine_create_list_inspect_roundtrip"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
 lean_spec = "NokoSpec.Foundation.Routine"
@@ -630,7 +630,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/routine.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_routine routine_create_list_inspect_roundtrip"]
+test_evidence = ["noko::integration cli_routine::routine_create_list_inspect_roundtrip"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
 lean_spec = "NokoSpec.Foundation.Routine"
@@ -641,7 +641,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/routine.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_routine routine_enable_disable_complete_delete"]
+test_evidence = ["noko::integration cli_routine::routine_enable_disable_complete_delete"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
 lean_spec = "NokoSpec.Foundation.Routine"
@@ -652,7 +652,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/routine.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_routine routine_enable_disable_complete_delete"]
+test_evidence = ["noko::integration cli_routine::routine_enable_disable_complete_delete"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
 lean_spec = "NokoSpec.Foundation.Routine"
@@ -663,7 +663,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/routine.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_routine routine_enable_disable_complete_delete"]
+test_evidence = ["noko::integration cli_routine::routine_enable_disable_complete_delete"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
 lean_spec = "NokoSpec.Foundation.Routine"
@@ -674,7 +674,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/routine.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_routine routine_enable_disable_complete_delete"]
+test_evidence = ["noko::integration cli_routine::routine_enable_disable_complete_delete"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
 lean_spec = "NokoSpec.Foundation.Routine"
@@ -685,7 +685,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/routine.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_routine routine_set_overlap_policy_and_clear"]
+test_evidence = ["noko::integration cli_routine::routine_set_overlap_policy_and_clear"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command.
 lean_spec = "NokoSpec.Foundation.Routine"
@@ -696,7 +696,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_list_after_run"]
+test_evidence = ["noko::integration cli_session_loop::session_list_after_run"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command.
 [[row]]
@@ -706,7 +706,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop loop_list_json_envelopes_populated_rows"]
+test_evidence = ["noko::integration cli_session_loop::loop_list_json_envelopes_populated_rows"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command.
 [[row]]
@@ -716,7 +716,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop loop_status_direct_run_without_registry_pin"]
+test_evidence = ["noko::integration cli_session_loop::loop_status_direct_run_without_registry_pin"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
 [[row]]
@@ -726,7 +726,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow workflow_inspect_reads_local_definition"]
+test_evidence = ["noko::integration cli_workflow::workflow_inspect_reads_local_definition"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
 [[row]]
@@ -736,7 +736,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow workflow_register_roundtrip"]
+test_evidence = ["noko::integration cli_workflow::workflow_register_roundtrip"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
 [[row]]
@@ -746,7 +746,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow workflow_validate_reports_diagnostics"]
+test_evidence = ["noko::integration cli_workflow::workflow_validate_reports_diagnostics"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
 lean_spec = "NokoSpec.Core.WorkflowValidate"
@@ -757,7 +757,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_lifecycle_changes_activation_and_deletes"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_lifecycle_changes_activation_and_deletes"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
 [[row]]
@@ -767,7 +767,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_lifecycle_changes_activation_and_deletes"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_lifecycle_changes_activation_and_deletes"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
 [[row]]
@@ -777,7 +777,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_lifecycle_changes_activation_and_deletes"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_lifecycle_changes_activation_and_deletes"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
 [[row]]
@@ -787,7 +787,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_definition_undo_redo_export_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
 [[row]]
@@ -797,7 +797,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_definition_undo_redo_export_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
 [[row]]
@@ -807,7 +807,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_definition_undo_redo_export_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
 [[row]]
@@ -817,7 +817,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_definition_undo_redo_export_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
 [[row]]
@@ -827,7 +827,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_definition_undo_redo_export_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns maintenance commands.
 [[row]]
@@ -837,7 +837,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/doctor.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance doctor_reports_legacy_dir_without_reading"]
+test_evidence = ["noko::integration cli_maintenance::doctor_reports_legacy_dir_without_reading"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns maintenance commands.
 [[row]]
@@ -847,7 +847,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/doctor.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance doctor_storage_honors_scope_and_top"]
+test_evidence = ["noko::integration cli_maintenance::doctor_storage_honors_scope_and_top"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns maintenance commands.
 [[row]]
@@ -857,7 +857,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/gc.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance gc_dry_run_deletes_nothing"]
+test_evidence = ["noko::integration cli_maintenance::gc_dry_run_deletes_nothing"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns maintenance commands.
 [[row]]
@@ -867,7 +867,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/storage.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance storage_compact_roundtrip"]
+test_evidence = ["noko::integration cli_maintenance::storage_compact_roundtrip"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns maintenance commands.
 [[row]]
@@ -877,7 +877,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/storage_container.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance container_storage_text_output_is_readable"]
+test_evidence = ["noko::integration cli_maintenance::container_storage_text_output_is_readable"]
 
 # note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
 [[row]]
@@ -1117,7 +1117,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/call_step.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_exec call_step_mock"]
+test_evidence = ["noko::integration cli_exec::call_step_mock"]
 
 # note: D12/D20 replace gateway tools with standalone plugin binaries.
 [[row]]
@@ -1217,7 +1217,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql graphql_execute_errors_exit_1"]
+test_evidence = ["noko::integration cli_graphql::graphql_execute_errors_exit_1"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1227,7 +1227,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql graphql_schema_has_no_superseded_roots"]
+test_evidence = ["noko::integration cli_graphql::graphql_schema_has_no_superseded_roots"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1237,7 +1237,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql graphql_send_manager_message_wakes_launched_session"]
+test_evidence = ["noko::integration cli_graphql::graphql_send_manager_message_wakes_launched_session"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1247,7 +1247,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql graphql_session_queries_read_local_store"]
+test_evidence = ["noko::integration cli_graphql::graphql_session_queries_read_local_store"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1257,7 +1257,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/hook.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_hook hook_four_vendors_parse"]
+test_evidence = ["noko::integration cli_hook::hook_four_vendors_parse"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1267,7 +1267,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/hook.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_hook hook_codex_reports_session_start_capture"]
+test_evidence = ["noko::integration cli_hook::hook_codex_reports_session_start_capture"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1277,7 +1277,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/hook.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_hook hook_four_vendors_parse"]
+test_evidence = ["noko::integration cli_hook::hook_four_vendors_parse"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1287,7 +1287,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop loop_gates_with_missing_decision_are_pending"]
+test_evidence = ["noko::integration cli_session_loop::loop_gates_with_missing_decision_are_pending"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1297,7 +1297,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop loop_start_rejects_endpoint", "noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::loop_start_rejects_endpoint", "noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1307,7 +1307,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/catalog.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_catalog model_list_json_shape"]
+test_evidence = ["noko::integration cli_catalog::model_list_json_shape"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1317,7 +1317,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/node.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_exec_overrides registry_tests::node_install_registry_archive"]
+test_evidence = ["noko::integration cli_exec_overrides::registry_tests::node_install_registry_archive"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1327,7 +1327,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/node.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_exec node_list_table_output"]
+test_evidence = ["noko::integration cli_exec::node_list_table_output"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1337,7 +1337,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/node.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_exec_overrides registry_tests::node_search_list_cached_registry"]
+test_evidence = ["noko::integration cli_exec_overrides::registry_tests::node_search_list_cached_registry"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1347,7 +1347,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_checkout"]
+test_evidence = ["noko::integration cli_work_package::package_checkout"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1357,7 +1357,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_ci"]
+test_evidence = ["noko::integration cli_work_package::package_ci"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1367,7 +1367,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_init"]
+test_evidence = ["noko::integration cli_work_package::package_init"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1377,7 +1377,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work package_install_from_local_fixture"]
+test_evidence = ["noko::integration cli_work::package_install_from_local_fixture"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1387,7 +1387,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_list_envelopes package_list_json_uses_packages_envelope"]
+test_evidence = ["noko::integration cli_list_envelopes::package_list_json_uses_packages_envelope"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1397,7 +1397,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_pack_overwrite"]
+test_evidence = ["noko::integration cli_work_package::package_pack_overwrite"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1407,7 +1407,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_publish"]
+test_evidence = ["noko::integration cli_work_package::package_publish"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1427,7 +1427,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_registry_add"]
+test_evidence = ["noko::integration cli_work_package::package_registry_add"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1437,7 +1437,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_registry_list_check_validates_configuration"]
+test_evidence = ["noko::integration cli_work_package::package_registry_list_check_validates_configuration"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1447,7 +1447,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_run"]
+test_evidence = ["noko::integration cli_work_package::package_run"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1457,7 +1457,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_search"]
+test_evidence = ["noko::integration cli_work_package::package_search"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1467,7 +1467,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_temp_run"]
+test_evidence = ["noko::integration cli_work_package::package_temp_run"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1477,7 +1477,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_update"]
+test_evidence = ["noko::integration cli_work_package::package_update"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1487,7 +1487,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_plugin plugin_config_set_sandbox_user_only"]
+test_evidence = ["noko::integration cli_plugin::plugin_config_set_sandbox_user_only"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1497,7 +1497,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_plugin plugin_exec_child_exit_passthrough"]
+test_evidence = ["noko::integration cli_plugin::plugin_exec_child_exit_passthrough"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1507,7 +1507,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage plugin_link_config_dir_log_unlink"]
+test_evidence = ["noko::integration cli_success_coverage::plugin_link_config_dir_log_unlink"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1517,7 +1517,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/catalog.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_catalog provider_add_and_update_persist_supported_options"]
+test_evidence = ["noko::integration cli_catalog::provider_add_and_update_persist_supported_options"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1527,7 +1527,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/catalog.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_catalog provider_refresh_is_passive"]
+test_evidence = ["noko::integration cli_catalog::provider_refresh_is_passive"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1537,7 +1537,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/catalog.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_catalog provider_remove_roundtrip"]
+test_evidence = ["noko::integration cli_catalog::provider_remove_roundtrip"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1547,7 +1547,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/run.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_inventory run_row_has_no_remote_options"]
+test_evidence = ["noko::integration cli_inventory::run_row_has_no_remote_options"]
 
 # Local backend dispatch has success and fail-closed coverage; container and nonempty options remain incomplete (P11-E5F-SANDBOXRUN/items.md).
 [[row]]
@@ -1557,7 +1557,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/sandbox.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_sandbox_run seatbelt_streams_output_limits_writes_and_environment"]
+test_evidence = ["noko::integration cli_sandbox_run::seatbelt_streams_output_limits_writes_and_environment"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1567,7 +1567,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/sandbox.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_sandbox_container container_default_profile_and_runtime"]
+test_evidence = ["noko::integration cli_sandbox_container::container_default_profile_and_runtime"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1577,7 +1577,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/sandbox.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_sandbox_container container_register_list_show"]
+test_evidence = ["noko::integration cli_sandbox_container::container_register_list_show"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1587,7 +1587,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/sandbox.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_sandbox_container container_register_list_show"]
+test_evidence = ["noko::integration cli_sandbox_container::container_register_list_show"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1597,7 +1597,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/sandbox.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_sandbox_container container_remove_default_requires_force"]
+test_evidence = ["noko::integration cli_sandbox_container::container_remove_default_requires_force"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1607,7 +1607,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/sandbox.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_sandbox_container container_register_list_show"]
+test_evidence = ["noko::integration cli_sandbox_container::container_register_list_show"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1617,7 +1617,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/serve.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_serve serve_sigint_exits_0"]
+test_evidence = ["noko::integration cli_serve::serve_sigint_exits_0"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1627,7 +1627,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/serve.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_serve_graphql_views served_views_match_cli_and_execute_over_loopback"]
+test_evidence = ["noko::integration cli_serve_graphql_views::served_views_match_cli_and_execute_over_loopback"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1637,7 +1637,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/serve.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_serve serve_health_probe_against_running_server"]
+test_evidence = ["noko::integration cli_serve::serve_health_probe_against_running_server"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1647,7 +1647,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/serve.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_serve_graphql_views served_views_match_cli_and_execute_over_loopback"]
+test_evidence = ["noko::integration cli_serve_graphql_views::served_views_match_cli_and_execute_over_loopback"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1657,7 +1657,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_run_overrides session_continue_delivers_message_json"]
+test_evidence = ["noko::integration cli_run_overrides::session_continue_delivers_message_json"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1667,7 +1667,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_run_overrides session_rerun_max_steps_bounds_destination"]
+test_evidence = ["noko::integration cli_run_overrides::session_rerun_max_steps_bounds_destination"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1677,7 +1677,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_run_overrides session_resume_max_steps_extends_exhausted_budget"]
+test_evidence = ["noko::integration cli_run_overrides::session_resume_max_steps_extends_exhausted_budget"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1687,7 +1687,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/sandbox.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_sandbox_container setup_container_dry_run_executes_nothing"]
+test_evidence = ["noko::integration cli_sandbox_container::setup_container_dry_run_executes_nothing"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1697,7 +1697,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/specialist.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_specialist specialist_cancel"]
+test_evidence = ["noko::integration cli_work_specialist::specialist_cancel"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1707,7 +1707,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/specialist.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_specialist specialist_catalog"]
+test_evidence = ["noko::integration cli_work_specialist::specialist_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1717,7 +1717,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/specialist.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_specialist specialist_catalog_refresh"]
+test_evidence = ["noko::integration cli_work_specialist::specialist_catalog_refresh"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1727,7 +1727,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/specialist.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_specialist specialist_execute"]
+test_evidence = ["noko::integration cli_work_specialist::specialist_execute"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1737,7 +1737,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/specialist.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_specialist specialist_reconcile"]
+test_evidence = ["noko::integration cli_work_specialist::specialist_reconcile"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1747,7 +1747,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/specialist.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_specialist_serve service_rejects_held_lease"]
+test_evidence = ["noko::integration cli_specialist_serve::service_rejects_held_lease"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1757,7 +1757,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/specialist.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_specialist specialist_smoke"]
+test_evidence = ["noko::integration cli_work_specialist::specialist_smoke"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1767,7 +1767,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/specialist.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_specialist specialist_status"]
+test_evidence = ["noko::integration cli_work_specialist::specialist_status"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1777,7 +1777,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/specialist.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_specialist specialist_submit"]
+test_evidence = ["noko::integration cli_work_specialist::specialist_submit"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1787,7 +1787,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/task.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_task task_handover_suspended_exit_5"]
+test_evidence = ["noko::integration cli_work_task::task_handover_suspended_exit_5"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1797,7 +1797,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/task.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_task task_list_json_envelopes_real_rows"]
+test_evidence = ["noko::integration cli_work_task::task_list_json_envelopes_real_rows"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1807,7 +1807,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/task.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_task task_run_completes_ready_task"]
+test_evidence = ["noko::integration cli_work_task::task_run_completes_ready_task"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1817,7 +1817,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/task.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_task_remote task_serve_cancellation_exits_success"]
+test_evidence = ["noko::integration cli_work_task_remote::task_serve_cancellation_exits_success"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1827,7 +1827,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/task.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_task task_takeover_token_from_env_only"]
+test_evidence = ["noko::integration cli_work_task::task_takeover_token_from_env_only"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1837,7 +1837,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/main.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_help version_prints_and_exits_zero"]
+test_evidence = ["noko::integration cli_help::version_prints_and_exits_zero"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1847,7 +1847,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/voice.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_voice voice_listen_requires_inbox"]
+test_evidence = ["noko::integration cli_voice::voice_listen_requires_inbox"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1857,7 +1857,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop workflow_run_accepts_catalog_overrides"]
+test_evidence = ["noko::integration cli_session_loop::workflow_run_accepts_catalog_overrides"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1867,7 +1867,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_version_diff_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_version_diff_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1877,7 +1877,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_version_diff_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_version_diff_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1887,7 +1887,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_versions workflow_versions_paging_and_usage"]
+test_evidence = ["noko::integration cli_workflow_versions::workflow_versions_paging_and_usage"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
 [[row]]
@@ -1897,7 +1897,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow_call.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_exec workflow_call_happy_path"]
+test_evidence = ["noko::integration cli_exec::workflow_call_happy_path"]
 
 # note: D12/D20 replace the gateway with the standalone Apple plugin binary.
 [[row]]
@@ -1917,7 +1917,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql graphql_session_queries_read_local_store"]
+test_evidence = ["noko::integration cli_graphql::graphql_session_queries_read_local_store"]
 
 # note: p7-cli-noko-root.md owns the GraphQL session query commands.
 [[row]]
@@ -1927,7 +1927,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql graphql_session_queries_read_local_store"]
+test_evidence = ["noko::integration cli_graphql::graphql_session_queries_read_local_store"]
 
 # note: p7-cli-noko-root.md owns the GraphQL session query commands.
 [[row]]
@@ -1937,7 +1937,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql graphql_session_queries_read_local_store"]
+test_evidence = ["noko::integration cli_graphql::graphql_session_queries_read_local_store"]
 
 # note: p7-cli-noko-root.md owns the GraphQL session query commands.
 [[row]]
@@ -1947,7 +1947,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql graphql_session_queries_read_local_store"]
+test_evidence = ["noko::integration cli_graphql::graphql_session_queries_read_local_store"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
 [[row]]
@@ -1957,7 +1957,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/catalog.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_catalog provider_add_and_update_persist_supported_options"]
+test_evidence = ["noko::integration cli_catalog::provider_add_and_update_persist_supported_options"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
 [[row]]
@@ -1967,7 +1967,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/catalog.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_catalog provider_add_and_update_persist_supported_options"]
+test_evidence = ["noko::integration cli_catalog::provider_add_and_update_persist_supported_options"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
 [[row]]
@@ -1977,7 +1977,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_definition_undo_redo_export_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
 [[row]]
@@ -1987,7 +1987,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_definition_undo_redo_export_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
 [[row]]
@@ -1997,7 +1997,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_definition_undo_redo_export_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
 [[row]]
@@ -2007,7 +2007,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_definition_undo_redo_export_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
 [[row]]
@@ -2017,7 +2017,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_definition_undo_redo_export_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
 [[row]]
@@ -2027,7 +2027,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_version_diff_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_version_diff_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
 [[row]]
@@ -2037,7 +2037,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_version_diff_and_restore"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_version_diff_and_restore"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns the loop evidence command, exercised by the cited test.
 [[row]]
@@ -2047,7 +2047,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop loop_status_direct_run_without_registry_pin"]
+test_evidence = ["noko::integration cli_session_loop::loop_status_direct_run_without_registry_pin"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2057,7 +2057,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_copy_overwrite_and_consolidation"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_copy_overwrite_and_consolidation"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2067,7 +2067,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_copy_overwrite_and_consolidation"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_copy_overwrite_and_consolidation"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2077,7 +2077,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_copy_overwrite_and_consolidation"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_copy_overwrite_and_consolidation"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2087,7 +2087,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_copy_overwrite_and_consolidation"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_copy_overwrite_and_consolidation"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2097,7 +2097,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_lifecycle_and_definition_operations"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_lifecycle_and_definition_operations"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2107,7 +2107,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths definition::workflow_definition_prompt_updates"]
+test_evidence = ["noko::integration cli_workflow_paths::definition::workflow_definition_prompt_updates"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2117,7 +2117,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/task.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_task task_paths_match_catalog"]
+test_evidence = ["noko::integration cli_work_task::task_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2127,7 +2127,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/task.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_task task_paths_match_catalog"]
+test_evidence = ["noko::integration cli_work_task::task_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2137,7 +2137,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/task.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_task task_paths_match_catalog"]
+test_evidence = ["noko::integration cli_work_task::task_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2147,7 +2147,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_plugin_bindir installed_plugin_lifecycle_uses_approved_binary_directory"]
+test_evidence = ["noko::integration cli_plugin_bindir::installed_plugin_lifecycle_uses_approved_binary_directory"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2157,7 +2157,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_plugin_bindir installed_plugin_lifecycle_uses_approved_binary_directory"]
+test_evidence = ["noko::integration cli_plugin_bindir::installed_plugin_lifecycle_uses_approved_binary_directory"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2167,7 +2167,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_plugin_bindir installed_plugin_lifecycle_uses_approved_binary_directory"]
+test_evidence = ["noko::integration cli_plugin_bindir::installed_plugin_lifecycle_uses_approved_binary_directory"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2177,7 +2177,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_plugin_bindir installed_plugin_lifecycle_uses_approved_binary_directory"]
+test_evidence = ["noko::integration cli_plugin_bindir::installed_plugin_lifecycle_uses_approved_binary_directory"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2187,7 +2187,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_plugin_acquire action_implicitly_acquires_plugin"]
+test_evidence = ["noko::integration cli_plugin_acquire::action_implicitly_acquires_plugin"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2197,7 +2197,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_retirement_enforces_complete_scope_atomically"]
+test_evidence = ["noko::integration cli_maintenance::memory_retirement_enforces_complete_scope_atomically"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2207,7 +2207,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/cache.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::cache_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2217,7 +2217,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/cache.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::cache_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2227,7 +2227,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/cache.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::cache_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2237,7 +2237,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/cache.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::cache_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2247,7 +2247,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/cache.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::cache_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2257,7 +2257,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/cache.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::cache_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2267,7 +2267,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/cache.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::cache_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2277,7 +2277,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/cache.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::cache_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2287,7 +2287,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/cache.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::cache_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2297,7 +2297,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2307,7 +2307,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2317,7 +2317,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2327,7 +2327,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2337,7 +2337,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2347,7 +2347,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2357,7 +2357,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2367,7 +2367,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2377,7 +2377,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2387,7 +2387,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2397,7 +2397,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2407,7 +2407,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2417,7 +2417,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql graphql_manager_commands_read_and_requeue_owned_session"]
+test_evidence = ["noko::integration cli_graphql::graphql_manager_commands_read_and_requeue_owned_session"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2427,7 +2427,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql graphql_manager_commands_read_and_requeue_owned_session"]
+test_evidence = ["noko::integration cli_graphql::graphql_manager_commands_read_and_requeue_owned_session"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2437,7 +2437,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql graphql_manager_commands_read_and_requeue_owned_session"]
+test_evidence = ["noko::integration cli_graphql::graphql_manager_commands_read_and_requeue_owned_session"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2447,7 +2447,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_graphql graphql_manager_commands_read_and_requeue_owned_session"]
+test_evidence = ["noko::integration cli_graphql::graphql_manager_commands_read_and_requeue_owned_session"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
 [[row]]
@@ -2457,7 +2457,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths workflow_manifest_executable_and_output_formats"]
+test_evidence = ["noko::integration cli_workflow_paths::workflow_manifest_executable_and_output_formats"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns provider inventory; the cited test exercises list.
 [[row]]
@@ -2467,7 +2467,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/catalog.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_catalog provider_remove_roundtrip"]
+test_evidence = ["noko::integration cli_catalog::provider_remove_roundtrip"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns session export; the cited recovery test exports and inspects a session.
 [[row]]
@@ -2477,7 +2477,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_run_overrides session_resume_max_steps_extends_exhausted_budget"]
+test_evidence = ["noko::integration cli_run_overrides::session_resume_max_steps_extends_exhausted_budget"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns workflow self-improvement; the cited test publishes and replays it.
 [[row]]
@@ -2487,7 +2487,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_paths self_improve::self_improve_publishes_and_replays"]
+test_evidence = ["noko::integration cli_workflow_paths::self_improve::self_improve_publishes_and_replays"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2497,7 +2497,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2507,7 +2507,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2517,7 +2517,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2527,7 +2527,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2537,7 +2537,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2547,7 +2547,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2557,7 +2557,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2567,7 +2567,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2577,7 +2577,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2587,7 +2587,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_task session_handover_success"]
+test_evidence = ["noko::integration cli_success_task::session_handover_success"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2597,7 +2597,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2607,7 +2607,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2617,7 +2617,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_loop loop_baseline_set_show_diff_and_regress_success"]
+test_evidence = ["noko::integration cli_success_loop::loop_baseline_set_show_diff_and_regress_success"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2627,7 +2627,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_loop loop_baseline_set_show_diff_and_regress_success"]
+test_evidence = ["noko::integration cli_success_loop::loop_baseline_set_show_diff_and_regress_success"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2637,7 +2637,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_loop loop_baseline_set_show_diff_and_regress_success"]
+test_evidence = ["noko::integration cli_success_loop::loop_baseline_set_show_diff_and_regress_success"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2647,7 +2647,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2657,7 +2657,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # Promotion captures authored definitions; the success regression covers registered and direct workflows.
 [[row]]
@@ -2667,7 +2667,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_loop loop_promote_success"]
+test_evidence = ["noko::integration cli_success_loop::loop_promote_success"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2677,7 +2677,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_loop loop_recover_success"]
+test_evidence = ["noko::integration cli_success_loop::loop_recover_success"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2687,7 +2687,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_loop loop_baseline_set_show_diff_and_regress_success"]
+test_evidence = ["noko::integration cli_success_loop::loop_baseline_set_show_diff_and_regress_success"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2697,7 +2697,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/session.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2707,7 +2707,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/node.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_exec builtin_standalone_node_run"]
+test_evidence = ["noko::integration cli_exec::builtin_standalone_node_run"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2717,7 +2717,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_init"]
+test_evidence = ["noko::integration cli_work_package::package_init"]
 
 # note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
 [[row]]
@@ -2727,7 +2727,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_plugin plugin_exec_denied_before_download"]
+test_evidence = ["noko::integration cli_plugin::plugin_exec_denied_before_download"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2737,7 +2737,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/events"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage events_schedules_inspect_success"]
+test_evidence = ["noko::integration cli_success_coverage::events_schedules_inspect_success"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2747,7 +2747,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/graphql.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage graphql_document_success"]
+test_evidence = ["noko::integration cli_success_coverage::graphql_document_success"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2757,7 +2757,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage package_registry_index_success"]
+test_evidence = ["noko::integration cli_success_coverage::package_registry_index_success"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2767,7 +2767,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage package_status_remove_success"]
+test_evidence = ["noko::integration cli_success_coverage::package_status_remove_success"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2777,7 +2777,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage package_status_remove_success"]
+test_evidence = ["noko::integration cli_success_coverage::package_status_remove_success"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2787,7 +2787,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage plugin_config_allow_set_auto_install_show"]
+test_evidence = ["noko::integration cli_success_coverage::plugin_config_allow_set_auto_install_show"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2797,7 +2797,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage plugin_config_allow_set_auto_install_show"]
+test_evidence = ["noko::integration cli_success_coverage::plugin_config_allow_set_auto_install_show"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2807,7 +2807,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage plugin_config_allow_set_auto_install_show"]
+test_evidence = ["noko::integration cli_success_coverage::plugin_config_allow_set_auto_install_show"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2817,7 +2817,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage plugin_link_config_dir_log_unlink"]
+test_evidence = ["noko::integration cli_success_coverage::plugin_link_config_dir_log_unlink"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2827,7 +2827,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage plugin_link_config_dir_log_unlink"]
+test_evidence = ["noko::integration cli_success_coverage::plugin_link_config_dir_log_unlink"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2837,7 +2837,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage plugin_link_config_dir_log_unlink"]
+test_evidence = ["noko::integration cli_success_coverage::plugin_link_config_dir_log_unlink"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2847,7 +2847,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/plugin.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage plugin_update_success"]
+test_evidence = ["noko::integration cli_success_coverage::plugin_update_success"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2857,7 +2857,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/services/serve.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage serve_status_success_against_loopback"]
+test_evidence = ["noko::integration cli_success_coverage::serve_status_success_against_loopback"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2867,7 +2867,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/task.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_task task_answer_success"]
+test_evidence = ["noko::integration cli_success_task::task_answer_success"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2877,7 +2877,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/task.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_task task_decide_reject_success"]
+test_evidence = ["noko::integration cli_success_task::task_decide_reject_success"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2887,7 +2887,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage workflow_package_success"]
+test_evidence = ["noko::integration cli_success_coverage::workflow_package_success"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2897,7 +2897,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage workflow_usage_status_version_show_success"]
+test_evidence = ["noko::integration cli_success_coverage::workflow_usage_status_version_show_success"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2907,7 +2907,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage workflow_usage_status_version_show_success"]
+test_evidence = ["noko::integration cli_success_coverage::workflow_usage_status_version_show_success"]
 
 # Command success verified in P11-E5F-COVERAGE.
 [[row]]
@@ -2917,7 +2917,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_success_coverage workflow_usage_status_version_show_success"]
+test_evidence = ["noko::integration cli_success_coverage::workflow_usage_status_version_show_success"]
 
 # partial: the success path `noko::cli_success_voice voice_devices_success_with_verified_helper` (P11-E5F-COVERAGE) is gated by feature voice-test-support
 # (run by `mise run test`), so it is absent from the default nextest inventory; the cited default-inventory test covers `voice devices --help`.
@@ -2928,7 +2928,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/voice.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_voice voice_help_stdout"]
+test_evidence = ["noko::integration cli_voice::voice_help_stdout"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -2938,7 +2938,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/config.rs"]
 plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
-test_evidence = ["noko::cli_d39_config_and_flags d39_config_init_force_refuses_symlink"]
+test_evidence = ["noko::integration cli_d39_config_and_flags::d39_config_init_force_refuses_symlink"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -2948,7 +2948,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/config.rs"]
 plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
-test_evidence = ["noko::cli_d39_config_and_flags d39_config_path_and_validate_reachable_on_invalid_file"]
+test_evidence = ["noko::integration cli_d39_config_and_flags::d39_config_path_and_validate_reachable_on_invalid_file"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -2958,7 +2958,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/config.rs"]
 plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
-test_evidence = ["noko::cli_d39_config_and_flags d39_config_set_and_show_effective"]
+test_evidence = ["noko::integration cli_d39_config_and_flags::d39_config_set_and_show_effective"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -2968,7 +2968,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/config.rs"]
 plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
-test_evidence = ["noko::cli_d39_config_and_flags d39_config_set_and_show_effective"]
+test_evidence = ["noko::integration cli_d39_config_and_flags::d39_config_set_and_show_effective"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -2978,7 +2978,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/config.rs"]
 plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
-test_evidence = ["noko::cli_d39_config_and_flags d39_config_path_and_validate_reachable_on_invalid_file"]
+test_evidence = ["noko::integration cli_d39_config_and_flags::d39_config_path_and_validate_reachable_on_invalid_file"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -2988,7 +2988,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/work/package/sync.rs"]
 plan_ref = "impl-plans/active/d39-09-cli-package-sync-commands.md"
-test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_package_sync_idempotent_gen14_upgrade"]
+test_evidence = ["noko::integration cli_d39_db_workflows_and_packages::d39_package_sync_idempotent_gen14_upgrade"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -2998,7 +2998,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow/export.rs"]
 plan_ref = "impl-plans/active/d39-08-cli-workflow-commands.md"
-test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_export_round_trips_blocked_payload_directories"]
+test_evidence = ["noko::integration cli_d39_db_workflows_and_packages::d39_export_round_trips_blocked_payload_directories"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -3008,7 +3008,7 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow/import.rs"]
 plan_ref = "impl-plans/active/d39-08-cli-workflow-commands.md"
-test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_bundle_runs_after_import_dir_deleted"]
+test_evidence = ["noko::integration cli_d39_db_workflows_and_packages::d39_bundle_runs_after_import_dir_deleted"]
 
 # note: D39 config-only paths and DB-only compact-JSON workflow registry.
 [[row]]
@@ -3018,4 +3018,4 @@ category = "cli_command"
 disposition = "ported"
 rust_targets = ["src/commands/workflow/show.rs"]
 plan_ref = "impl-plans/active/d39-08-cli-workflow-commands.md"
-test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_compact_json_persisted_and_pretty_shown"]
+test_evidence = ["noko::integration cli_d39_db_workflows_and_packages::d39_compact_json_persisted_and_pretty_shown"]

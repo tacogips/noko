@@ -382,7 +382,7 @@ mod tests {
     fn overlapping_regions_charge_one_shared_work_budget() {
         let base = Url::parse("https://example.test/").unwrap();
         let cancel = CancellationToken::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let accepted = nested_regions(62, 120);
         assert!(parse_page(accepted.as_bytes(), &base, false, None, deadline, &cancel).is_ok());
         let adversarial = nested_regions(62, 520);

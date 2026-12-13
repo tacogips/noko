@@ -14,7 +14,7 @@ use noko_workflow::validate::ValidationContext;
 use std::{future::Future, pin::Pin};
 use tokio_util::sync::CancellationToken;
 
-pub(super) struct Driver {
+pub(crate) struct Driver {
     pub signal: Mutex<Option<oneshot::Sender<String>>>,
     pub wait: bool,
 }
@@ -104,7 +104,7 @@ impl MonitoredOutput for Output {
         .publish(step, snapshot, execution)
     }
 }
-pub(super) struct FixtureFactory {
+pub(crate) struct FixtureFactory {
     pub driver: Arc<dyn StepExecutionDriver>,
     pub clock: Arc<dyn Clock>,
     pub local: bool,
@@ -147,7 +147,7 @@ impl ExecutionFactory for FixtureFactory {
         })
     }
 }
-pub(super) fn provider(
+pub(crate) fn provider(
     store: Arc<SqliteStore>,
     factory: Arc<FixtureFactory>,
     registry: Arc<SessionExecutionLockRegistry>,
@@ -213,7 +213,7 @@ impl SuspensionBoundary for Boundary<'_> {
         Ok(true)
     }
 }
-pub(super) async fn suspend(
+pub(crate) async fn suspend(
     store: &SqliteStore,
     registry: &SessionExecutionLockRegistry,
     factory: &FixtureFactory,
@@ -223,7 +223,7 @@ pub(super) async fn suspend(
     suspend_as(store, registry, factory, initial, admission, "owner").await
 }
 
-pub(super) async fn suspend_as(
+pub(crate) async fn suspend_as(
     store: &SqliteStore,
     registry: &SessionExecutionLockRegistry,
     factory: &FixtureFactory,

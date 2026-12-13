@@ -149,7 +149,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/run/execute.rs", "crates/core/noko-runner/src/runner/execution.rs", "src/composition/session_store.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::run_direct run_resume_session"]
+test_evidence = ["noko::integration run_direct::run_resume_session"]
 
 [[row]]
 id = "vemna-feature:cli-3.md:B2. `riela sandbox run` command"
@@ -169,7 +169,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/work/specialist.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_specialist specialist_execute"]
+test_evidence = ["noko::integration cli_work_specialist::specialist_execute"]
 
 [[row]]
 id = "vemna-feature:cli-3.md:D7. Automatic storage maintenance conversion"
@@ -179,7 +179,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/doctor.rs", "src/commands/maintenance/storage.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance doctor_storage_honors_scope_and_top", "noko::cli_maintenance storage_compact_roundtrip"]
+test_evidence = ["noko::integration cli_maintenance::doctor_storage_honors_scope_and_top", "noko::integration cli_maintenance::storage_compact_roundtrip"]
 
 [[row]]
 id = "vemna-feature:cli-3.md:E4. Director child dispatch (bounded agent director)"
@@ -189,7 +189,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/work/task/run.rs", "crates/core/noko-work/src/dispatch.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_task task_run_completes_ready_task", "noko::cli_work_task task_run_dry_run_no_effect"]
+test_evidence = ["noko::integration cli_work_task::task_run_completes_ready_task", "noko::integration cli_work_task::task_run_dry_run_no_effect"]
 
 [[row]]
 id = "vemna-feature:cli-3.md:K3. Embedding facade and workflow-registry re-exports"
@@ -199,7 +199,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/main.rs", "src/cli/help.rs", "src/cli/inventory.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_help help_stdout_exit_zero_for_every_command", "noko::cli_help global_help_omits_hidden_and_superseded"]
+test_evidence = ["noko::integration cli_help::help_stdout_exit_zero_for_every_command", "noko::integration cli_help::global_help_omits_hidden_and_superseded"]
 
 [[row]]
 id = "vemna-feature:cli-3.md:K4. Web workflow-editor runtime shell and assistant vendor resolution"
@@ -229,7 +229,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/work/package.rs", "src/commands/work/package"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_package package_paths_match_catalog", "noko::cli_work_package package_locked_local_registry_replay"]
+test_evidence = ["noko::integration cli_work_package::package_paths_match_catalog", "noko::integration cli_work_package::package_locked_local_registry_replay"]
 
 [[row]]
 id = "vemna-feature:delta-53f3a229.md:11.1 What the package is"
@@ -599,7 +599,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs", "src/commands/workflow"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow workflow_register_roundtrip", "noko::cli_workflow workflow_inspect_reads_local_definition"]
+test_evidence = ["noko::integration cli_workflow::workflow_register_roundtrip", "noko::integration cli_workflow::workflow_inspect_reads_local_definition"]
 
 [[row]]
 id = "vemna-feature:infra.md:Router subcommands (28)"
@@ -609,7 +609,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs", "src/commands/workflow"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow workflow_register_roundtrip", "noko::cli_workflow workflow_inspect_reads_local_definition"]
+test_evidence = ["noko::integration cli_workflow::workflow_register_roundtrip", "noko::integration cli_workflow::workflow_inspect_reads_local_definition"]
 
 [[row]]
 id = "vemna-feature:infra.md:Stores (all SQLite, WAL)"
@@ -619,7 +619,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/maintenance/memory.rs", "src/commands/maintenance/cache.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance memory_paths_match_catalog", "noko::cli_maintenance cache_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::memory_paths_match_catalog", "noko::integration cli_maintenance::cache_paths_match_catalog"]
 
 [[row]]
 id = "vemna-feature:infra.md:Tooling (`mise.toml`)"
@@ -639,7 +639,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs", "src/commands/workflow"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow workflow_register_roundtrip", "noko::cli_workflow workflow_inspect_reads_local_definition"]
+test_evidence = ["noko::integration cli_workflow::workflow_register_roundtrip", "noko::integration cli_workflow::workflow_inspect_reads_local_definition"]
 
 [[row]]
 id = "vemna-feature:infra.md:gateway / setup / sandbox / voice / doctor / storage / gc"
@@ -649,7 +649,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/session", "src/commands/session/inspect.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog", "noko::cli_session_loop session_list_after_run"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog", "noko::integration cli_session_loop::session_list_after_run"]
 
 [[row]]
 id = "vemna-feature:infra.md:instance / environment"
@@ -659,7 +659,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/session", "src/commands/session/inspect.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop session_paths_match_catalog", "noko::cli_session_loop session_list_after_run"]
+test_evidence = ["noko::integration cli_session_loop::session_paths_match_catalog", "noko::integration cli_session_loop::session_list_after_run"]
 
 [[row]]
 id = "vemna-feature:infra.md:serve / graphql / call-step / workflow-call / auth / worker"
@@ -669,7 +669,7 @@ category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["src/commands/workflow.rs", "src/commands/workflow"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow workflow_register_roundtrip", "noko::cli_workflow workflow_inspect_reads_local_definition"]
+test_evidence = ["noko::integration cli_workflow::workflow_register_roundtrip", "noko::integration cli_workflow::workflow_inspect_reads_local_definition"]
 
 [[row]]
 id = "vemna-plan:active:px-swift-relocation.md"

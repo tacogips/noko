@@ -198,7 +198,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/application.rs", "crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::csrf csrf_http_application_browser_and_bearer_gate", "noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries", "noko-server::listener health_and_graphql_are_real_and_unmounted_routes_return_not_found"]
+test_evidence = ["noko-server::integration csrf::csrf_http_application_browser_and_bearer_gate", "noko-server::integration passkey_http::signed_http_lifecycle_and_transport_boundaries", "noko-server::integration listener::health_and_graphql_are_real_and_unmounted_routes_return_not_found"]
 
 # Browser /graphql and /api/v1/bootstrap have tested CSRF and passkey cookie handling; profile conflict and stale revision behavior remain unverified.
 [[row]]
@@ -208,7 +208,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/application.rs", "crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::csrf csrf_http_application_browser_and_bearer_gate", "noko-server::production_principals real_passkey_cookie_uses_browser_policy_and_respects_revocation", "noko-server::phase6_domains_http assembled_profiles_and_http_identity"]
+test_evidence = ["noko-server::integration csrf::csrf_http_application_browser_and_bearer_gate", "noko-server::integration production_principals::real_passkey_cookie_uses_browser_policy_and_respects_revocation", "noko-server::integration phase6_domains_http::assembled_profiles_and_http_identity"]
 
 # Authenticated /graphql configuration requests use the schema and owner guard; botExists and synchronous AssistantConfiguration remain unverified.
 [[row]]
@@ -218,7 +218,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-graphql/src/configuration.rs", "crates/services/noko-graphql/src/schema.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::authenticated_owner_guard authenticated_owner_guard", "noko-server::csrf csrf_http_application_browser_and_bearer_gate"]
+test_evidence = ["noko-graphql::integration authenticated_owner_guard::authenticated_owner_guard", "noko-server::integration csrf::csrf_http_application_browser_and_bearer_gate"]
 
 # Loopback /health and /graphql listener enforces principal authentication for protected requests.
 [[row]]
@@ -228,7 +228,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/application.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::listener health_and_graphql_are_real_and_unmounted_routes_return_not_found", "noko-server::production_principals real_client_and_plugin_tokens_are_disjoint_over_loopback"]
+test_evidence = ["noko-server::integration listener::health_and_graphql_are_real_and_unmounted_routes_return_not_found", "noko-server::integration production_principals::real_client_and_plugin_tokens_are_disjoint_over_loopback"]
 
 # Machine tokens authenticate /graphql and are distinct from plugin credentials; scope-policy tests cover denied roots, not token touch or long-held activity.
 [[row]]
@@ -238,7 +238,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/api_keys", "crates/services/noko-graphql/src/schema.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::production_principals real_client_and_plugin_tokens_are_disjoint_over_loopback", "noko-graphql::authenticated_owner_guard authenticated_owner_guard", "noko-server::api_keys stored_worker_credentials_are_not_client_credentials", "noko-graphql::retained_scope_policy unknown_root_denied", "noko-graphql::retained_scope_policy multi_root_document_denied_if_any_insufficient"]
+test_evidence = ["noko-server::integration production_principals::real_client_and_plugin_tokens_are_disjoint_over_loopback", "noko-graphql::integration authenticated_owner_guard::authenticated_owner_guard", "noko-server::integration api_keys::stored_worker_credentials_are_not_client_credentials", "noko-graphql::integration retained_scope_policy::unknown_root_denied", "noko-graphql::integration retained_scope_policy::multi_root_document_denied_if_any_insufficient"]
 
 # Passkey HTTP lifecycle including this route.
 [[row]]
@@ -248,7 +248,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+test_evidence = ["noko-server::integration passkey_http::signed_http_lifecycle_and_transport_boundaries"]
 
 # Passkey HTTP lifecycle including this route.
 [[row]]
@@ -258,7 +258,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+test_evidence = ["noko-server::integration passkey_http::signed_http_lifecycle_and_transport_boundaries"]
 
 # Passkey HTTP lifecycle including this route.
 [[row]]
@@ -268,7 +268,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+test_evidence = ["noko-server::integration passkey_http::signed_http_lifecycle_and_transport_boundaries"]
 
 # Passkey HTTP lifecycle including this route.
 [[row]]
@@ -278,7 +278,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+test_evidence = ["noko-server::integration passkey_http::signed_http_lifecycle_and_transport_boundaries"]
 
 # Passkey HTTP lifecycle including this route.
 [[row]]
@@ -288,7 +288,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+test_evidence = ["noko-server::integration passkey_http::signed_http_lifecycle_and_transport_boundaries"]
 
 # Passkey HTTP lifecycle including this route.
 [[row]]
@@ -298,7 +298,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+test_evidence = ["noko-server::integration passkey_http::signed_http_lifecycle_and_transport_boundaries"]
 
 # Passkey HTTP lifecycle including this route.
 [[row]]
@@ -308,7 +308,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+test_evidence = ["noko-server::integration passkey_http::signed_http_lifecycle_and_transport_boundaries"]
 
 # Passkey HTTP lifecycle including this route.
 [[row]]
@@ -318,7 +318,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+test_evidence = ["noko-server::integration passkey_http::signed_http_lifecycle_and_transport_boundaries"]
 
 # Passkey HTTP lifecycle including this route.
 [[row]]
@@ -328,7 +328,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+test_evidence = ["noko-server::integration passkey_http::signed_http_lifecycle_and_transport_boundaries"]
 
 # Passkey HTTP lifecycle including this route.
 [[row]]
@@ -338,7 +338,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/passkeys"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+test_evidence = ["noko-server::integration passkey_http::signed_http_lifecycle_and_transport_boundaries"]
 
 # D25 retires pairing.
 [[row]]
@@ -358,7 +358,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::execution_launch resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
+test_evidence = ["noko-graphql::integration execution_launch::resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
 
 # GraphQL workflowExecution provides the owner-scoped session snapshot.
 [[row]]
@@ -368,7 +368,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::execution_launch resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
+test_evidence = ["noko-graphql::integration execution_launch::resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
 
 # The server provides the browser bootstrap endpoint and CSRF token.
 [[row]]
@@ -378,7 +378,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-server/src/application.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::csrf csrf_http_application_browser_and_bearer_gate"]
+test_evidence = ["noko-server::integration csrf::csrf_http_application_browser_and_bearer_gate"]
 
 # Design verification cutover line 330 specifies a GPUI replacement; partial: the listener test only shows that unmounted routes (no asset routes) return not_found, it does not demonstrate the GPUI replacement. Desktop assets belong to the separate desktop project (owner: Skip Phase 8).
 [[row]]
@@ -388,7 +388,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-server/src/application.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-server::listener health_and_graphql_are_real_and_unmounted_routes_return_not_found"]
+test_evidence = ["noko-server::integration listener::health_and_graphql_are_real_and_unmounted_routes_return_not_found"]
 
 # partial: instance data and environmentVariables configuration are exposed through GraphQL createWorkflowInstance/workflowInstance; the evidence shows resolver dispatch and environment-name validation only, so a dedicated environment read response is not proven field-for-field.
 [[row]]
@@ -418,7 +418,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::execution_launch_controls stop_session_cancels_child_without_cancelling_parent", "noko-graphql::execution_launch_controls controlled_launch_parent_cancel_persists_cancelled"]
+test_evidence = ["noko-graphql::integration execution_launch_controls::stop_session_cancels_child_without_cancelling_parent", "noko-graphql::integration execution_launch_controls::controlled_launch_parent_cancel_persists_cancelled"]
 
 # partial: GraphQL stopSession cancels one session and leaves the parent running (stop_session_cancels_child_without_cancelling_parent); instance-wide cancel maps to the operator instanceCancel mutation (crates/services/noko-graphql/src/operator.rs) whose dispatch is only exercised through instanceRun in operator_control; exact request/response parity is unproven.
 [[row]]
@@ -428,7 +428,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::execution_launch_controls stop_session_cancels_child_without_cancelling_parent", "noko-graphql::execution_launch_controls controlled_launch_parent_cancel_persists_cancelled"]
+test_evidence = ["noko-graphql::integration execution_launch_controls::stop_session_cancels_child_without_cancelling_parent", "noko-graphql::integration execution_launch_controls::controlled_launch_parent_cancel_persists_cancelled"]
 
 # GraphQL workflowExecution provides owner-scoped execution snapshot; field parity requires review.
 [[row]]
@@ -438,7 +438,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::execution_launch resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
+test_evidence = ["noko-graphql::integration execution_launch::resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
 
 # GraphQL workflowExecution provides owner-scoped execution snapshot; field parity requires review.
 [[row]]
@@ -448,7 +448,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::execution_launch resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
+test_evidence = ["noko-graphql::integration execution_launch::resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
 
 # GraphQL workflowExecution provides owner-scoped execution snapshot; field parity requires review.
 [[row]]
@@ -458,7 +458,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::execution_launch resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
+test_evidence = ["noko-graphql::integration execution_launch::resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
 
 # GraphQL workflowDefinition and updateWorkflowDefinition provide definition operations; exact legacy workflow parity requires review.
 [[row]]
@@ -508,7 +508,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::execution_launch trusted_run_completes_and_denied_requests_do_not_launch"]
+test_evidence = ["noko-graphql::integration execution_launch::trusted_run_completes_and_denied_requests_do_not_launch"]
 
 # GraphQL executeWorkflow starts an owner-scoped workflow run.
 [[row]]
@@ -518,7 +518,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::execution_launch trusted_run_completes_and_denied_requests_do_not_launch"]
+test_evidence = ["noko-graphql::integration execution_launch::trusted_run_completes_and_denied_requests_do_not_launch"]
 
 # GraphQL workflowSessions lists session views.
 [[row]]
@@ -648,4 +648,4 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/src/registry/mod.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko-graphql::workflow_registry_schema registry_queries_dispatch_typed_inputs_and_domain_failures"]
+test_evidence = ["noko-graphql::integration workflow_registry_schema::registry_queries_dispatch_typed_inputs_and_domain_failures"]

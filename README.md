@@ -320,24 +320,24 @@ NOKO_TEST_LIVE_WEBHOOKY=1 mise exec -- cargo test --locked \
   -- --ignored --exact live_webhooky_stream_readiness
 
 NOKO_TEST_LIVE_OPENROUTER=1 mise exec -- cargo test --locked \
-  -p noko-ai-agents --test models_openrouter \
-  -- --ignored --exact live_openrouter_model_listing
+  -p noko-ai-agents --test integration \
+  -- --ignored --exact models_openrouter::live_openrouter_model_listing
 
 NOKO_TEST_LIVE_OPENAI=1 mise exec -- cargo test --locked \
-  -p noko-ai-agents --test models_openai \
-  -- --ignored --exact live_openai_model_listing
+  -p noko-ai-agents --test integration \
+  -- --ignored --exact models_openai::live_openai_model_listing
 
 NOKO_TEST_LIVE_ANTHROPIC=1 mise exec -- cargo test --locked \
-  -p noko-ai-agents --test models_anthropic \
-  -- --ignored --exact live_anthropic_model_listing
+  -p noko-ai-agents --test integration \
+  -- --ignored --exact models_anthropic::live_anthropic_model_listing
 
 NOKO_TEST_LIVE_GEMINI=1 mise exec -- cargo test --locked \
-  -p noko-ai-agents --test models_gemini \
-  -- --ignored --exact live_gemini_model_listing
+  -p noko-ai-agents --test integration \
+  -- --ignored --exact models_gemini::live_gemini_model_listing
 
 NOKO_TEST_LIVE_CURSOR=1 mise exec -- cargo test --locked \
-  -p noko-ai-agents --test models_cursor \
-  -- --ignored --exact live_cursor_model_listing
+  -p noko-ai-agents --test integration \
+  -- --ignored --exact models_cursor::live_cursor_model_listing
 ```
 
 See the [coverage tracker](impl-plans/active/external-api-test-policy.md)
