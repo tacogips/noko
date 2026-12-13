@@ -12,6 +12,8 @@
   - `design-docs/specs/decisions.md` (`D40`)
 - **Write Paths**:
   - `Cargo.lock`
+  - `crates/core/noko-memory/src/store/changes.rs`
+  - `crates/core/noko-memory/tests/memory_search_feed.rs`
   - `crates/services/noko-search/Cargo.toml`
   - `crates/services/noko-search/src/lib.rs`
   - `crates/services/noko-search/src/error.rs`
@@ -212,6 +214,45 @@ Run in the foreground with `CARGO_TERM_QUIET=true` and `mise exec --` (whole-cra
 3. `CARGO_TERM_QUIET=true mise exec -- cargo check -p noko-orchestrator -p noko-formal-harness --tests` -> exit `0`.
 4. `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-search --all-targets -- -D warnings` -> exit `0`.
 5. `mise exec -- cargo fmt -p noko-search -- --check` -> exit `0`.
+6. `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-memory --test memory_search_feed` -> pinned-root discovery and existing feed tests pass, exit `0`.
+7. `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p noko-memory --all-targets -- -D warnings` -> exit `0`.
+8. `mise exec -- cargo fmt -p noko-memory -- --check` -> exit `0`.
+
+## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
+
+### Blocker Decision
+- **Blocker**: Path-based `MemoryStore::list_memory_ids` cannot pin the memory root directory descriptor across enumeration, allowing a concurrent replace-and-restore of the memory root between identity checks to produce an incomplete ID list and delete live indexed documents.
+- **Authorized Extra Write Paths (disjoint from pending `d40-05-cli-search-commands`)**:
+  - `crates/core/noko-memory/src/store/changes.rs` (additive pinned-root discovery methods on `impl MemoryStore<'_>`; requires zero edits to `store.rs` or `noko-memory/Cargo.toml`, which already depends on `noko-fsafe`).
+  - `crates/core/noko-memory/tests/memory_search_feed.rs` (pinned-root replace-and-restore regression test).
+- **Non-Goals**: Do NOT redesign `noko-memory` schemas, do NOT touch `crates/core/noko-memory/src/store.rs` or `Cargo.toml`, and do NOT weaken any existing Wave 1 symlink/non-directory/mixed-root admission behavior.
+
+### Additive Pinned-Root Discovery Contract
+- In `crates/core/noko-memory/src/store/changes.rs` on `impl MemoryStore<'_>`:
+  ```rust
+  pub fn list_memory_ids_pinned(
+      &self,
+  ) -> Result<Option<(noko_fsafe::Root, Vec<MemoryId>)>, MemoryError>;
+  pub fn list_memory_ids_in_pinned_root(
+      &self,
+      pinned: &noko_fsafe::Root,
+  ) -> Result<Vec<MemoryId>, MemoryError>;
+  ```
+- `list_memory_ids_pinned(&self)`:
+  1. Open `&self.root` via `noko_fsafe::Root::open(&self.root, true, None)` (strict no-symlink walk; never creates directories). Map `FsafeError::NotFound { .. }` to `Ok(None)`; map `Symlink`, `NotDirectory`, `InvalidPath`, and all other errors to `Err(MemoryError::Io(...))`.
+  2. Call `let ids = self.list_memory_ids_in_pinned_root(&pinned)?;`.
+  3. Re-verify that `&self.root` still resolves via `noko_fsafe::Root::open(&self.root, true, None)` to `pinned.identity()` (fail closed on swap). Return `Ok(Some((pinned, ids)))`.
+- `list_memory_ids_in_pinned_root(&self, pinned: &noko_fsafe::Root)`:
+  1. Verify `pinned.require_identity()`.
+  2. Enumerate child names strictly from the pinned directory FD via `pinned.names_at("")` (never `std::fs::read_dir(&self.root)`).
+  3. For each `.sqlite` entry whose stem passes `MemoryId::new(stem)`: inspect via `pinned.stat_at(&name)` (`NotFound` continues; non-`FileKind::Regular` such as symlink/dir skips); resolve `pinned.stable_path()?.join(&name)` and verify child `(dev, ino)` equals `stat.info.identity` before and after read-only SQLite admission (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NOFOLLOW`, 5-second `busy_timeout`, same v7..=9 / skip-KV-and-CacheStore / fail-closed-on-corrupt-or->v9 rules).
+- Keep `list_memory_ids(&self) -> Result<Vec<MemoryId>, MemoryError>` unchanged in signature, delegating to `Ok(self.list_memory_ids_pinned()?.map_or_else(Vec::new, |(_, ids)| ids))`.
+- In `crates/services/noko-search/src/memory.rs`:
+  - `prepare_memory_sources` calls `store.list_memory_ids_pinned()?`, returns the pinned `noko_fsafe::Root` per existing memory source, and fails closed if an enrolled root is `None`.
+  - `replay_memory_sources` enumerates via `store.list_memory_ids_in_pinned_root(&pinned)?` on that pinned FD and verifies `noko_fsafe::Root::open(store.root(), true, None)?.identity() == pinned.identity()` before deleting any missing `memory:<source>:<id>` and before committing.
+- **Required Regressions**:
+  - `crates/core/noko-memory/tests/memory_search_feed.rs`: pin root `D1` containing `a.sqlite`, rename `D1 -> D1.bak`, place empty `D2` at `memory_root`, assert `list_memory_ids_in_pinned_root(&pinned)` still returns `["a"]` (never empty `D2`), then restore `D1.bak -> memory_root` and assert `list_memory_ids_pinned()` returns `["a"]`.
+  - `crates/services/noko-search/src/memory.rs` / `tests/memory_source.rs`: prove (a) pinned discovery during a simulated swap-to-empty-and-restore retains indexed docs with zero false deletions, and (b) an un-restored root swap fails closed without deleting documents or advancing watermarks.
 
 ## 7. Completion Criteria
 
@@ -222,5 +263,9 @@ Run in the foreground with `CARGO_TERM_QUIET=true` and `mise exec --` (whole-cra
 
 ## Progress Log
 
+- 2026-12-13: Amendment round 1 (`blocked-wave-scope-or-contract`): authorized `crates/core/noko-memory/src/store/changes.rs` and `crates/core/noko-memory/tests/memory_search_feed.rs` in `d40-04-search-engine-tantivy` with additive pinned-root discovery contract (`list_memory_ids_pinned`, `list_memory_ids_in_pinned_root`) and `noko-memory` verification commands.
+- 2026-12-13: Added healthy fast-open, stale-handle rebinding, durable corrupt-metadata recovery marker, streaming memory candidates, root identity checks, and concurrency, recovery, mixed-root, replacement, deletion, and memory mutation regressions. Path-based root discovery still has a replace-and-restore race; final verification and review remain pending.
+- 2026-12-13: Continued with schema v4, generation recovery and staged reindex, index and status APIs, memory integration, and initial crash, enrollment, reporting and determinism tests. Concurrent indexing during staging and memory replacement/deletion and mixed-root coverage remain outstanding; direct reindex on corrupt metadata also remains incomplete. Completion criteria remain open pending those changes and final verification.
+- 2026-12-13: Implementation started: raw trigram tokenizer, All-scope filtering, watermark metadata foundations, and unregistered generation helpers added. Schema v4, lifecycle cutover, memory integration, public operations, required tests, and final verification remain incomplete; all completion criteria remain open.
 - 2026-12-13: Plan authored from accepted design `design-docs/specs/design-search-tantivy.md` (D40).
 - 2026-12-13: Addressed Step 5 review findings `PLAN-D40-01`, `PLAN-D40-02`, `PLAN-D40-04`, and `PLAN-D40-05`: declared `pub(crate)` post-commit/pre-watermark fault hook, moved all `pub(crate)` fault/pause tests into crate-internal `src/indexer_tests.rs`, added `v1_uuid_topic_facets_are_removed_on_v2_rebuild` generation/index_meta cleanup instructions, upgraded verification to whole-crate `cargo nextest run -p noko-search`, added explicit `serde` derive feature note, and noted empty pre-created `search-index/` handling in `inspect_status`.
