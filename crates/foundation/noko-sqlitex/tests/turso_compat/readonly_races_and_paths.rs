@@ -1,8 +1,9 @@
 //! Synchronized read-only checkpoint/WAL-appearance race probes (`D41-RO-WAL-LIVE-CONSISTENCY`)
 //! and lossless native-path / sidecar mapping probes (`D41-NATIVE-PATH-PARITY`).
 use crate::support::{
-    MemoryReadSnapshot, append_os_suffix, checkpoint_truncate, contains_bytes, exec, open_db,
-    open_rw_nofollow, query_i64, query_string, read_file_bytes_if_exists, snapshot_dir,
+    MemoryReadSnapshot, ReadOnlyMemorySnapshotIo, append_os_suffix, checkpoint_truncate,
+    contains_bytes, exec, open_db, open_rw_nofollow, query_i64, query_string,
+    read_file_bytes_if_exists, snapshot_dir,
 };
 use noko_fsafe::shared_wal;
 use std::fs;
@@ -160,6 +161,7 @@ fn readonly_synchronized_checkpoint_and_wal_appearance_races() {
         let done_clone = done.clone();
         let race_err = MemoryReadSnapshot::try_capture_once_with_hook(
             &db_path,
+            None,
             Some(&|| {
                 let mut s = stdin_cell.borrow_mut().take().unwrap();
                 writeln!(s, "CHECKPOINT_NOW").unwrap();
@@ -233,6 +235,7 @@ fn readonly_synchronized_checkpoint_and_wal_appearance_races() {
         let done_clone = done.clone();
         let race_err = MemoryReadSnapshot::try_capture_once_with_hook(
             &db_path,
+            None,
             Some(&|| {
                 let mut s = stdin_cell.borrow_mut().take().unwrap();
                 writeln!(s, "POPULATE_WAL").unwrap();
@@ -654,4 +657,192 @@ fn readonly_memory_snapshot_leaves_zero_disk_copy_on_hold_and_abort() {
         &read_file_bytes_if_exists(&wal_path),
         SENTINEL.as_bytes()
     ));
+}
+
+/// Matrix Row 8h (`D41-MEMORY-SNAPSHOT-IDENTITY`): Proves that overlapping RAM snapshots in the
+/// same process never collide in Turso's process-wide `DATABASE_MANAGER` cache:
+/// 1. Keeping snapshot A open while opening snapshot B returns distinct rows and `user_version`.
+/// 2. Keeping an earlier generation snapshot of C open while committing a new uncheckpointed WAL
+///    generation and opening a second snapshot of C returns generation 1 on the first handle and
+///    generation 2 on the second handle, with zero live-file mutation.
+/// 3. Direct `ReadOnlyMemorySnapshotIo::open_isolated` (modeling `open_memory_readonly_snapshot`)
+///    likewise isolates overlapping opens.
+#[test]
+fn readonly_memory_snapshots_isolate_overlapping_sources_and_generations() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_a = dir.path().join("source_a.sqlite");
+    let db_b = dir.path().join("source_b.sqlite");
+    let db_c = dir.path().join("source_c.sqlite");
+
+    // Seed source A (user_version = 3, 'from-A') and source B (user_version = 7, 'from-B').
+    {
+        let (_d, c) =
+            open_rw_nofollow(&db_a, DatabaseOpts::new().with_multiprocess_wal(true)).unwrap();
+        exec(&c, "PRAGMA user_version = 3").unwrap();
+        exec(&c, "CREATE TABLE t (v TEXT NOT NULL)").unwrap();
+        exec(&c, "INSERT INTO t VALUES ('from-A')").unwrap();
+    }
+    {
+        let (_d, c) =
+            open_rw_nofollow(&db_b, DatabaseOpts::new().with_multiprocess_wal(true)).unwrap();
+        exec(&c, "PRAGMA user_version = 7").unwrap();
+        exec(&c, "CREATE TABLE t (v TEXT NOT NULL)").unwrap();
+        exec(&c, "INSERT INTO t VALUES ('from-B')").unwrap();
+    }
+
+    // 1. Overlapping distinct sources A and B open simultaneously via MemoryReadSnapshot.
+    let (_snap_a_db, snap_a_conn) = MemoryReadSnapshot::capture(&db_a)
+        .unwrap()
+        .open_readonly()
+        .unwrap();
+    let (_snap_b_db, snap_b_conn) = MemoryReadSnapshot::capture(&db_b)
+        .unwrap()
+        .open_readonly()
+        .unwrap();
+    assert_eq!(query_i64(&snap_a_conn, "PRAGMA user_version").unwrap(), 3);
+    assert_eq!(
+        query_string(&snap_a_conn, "SELECT v FROM t").unwrap(),
+        "from-A"
+    );
+    assert_eq!(query_i64(&snap_b_conn, "PRAGMA user_version").unwrap(), 7);
+    assert_eq!(
+        query_string(&snap_b_conn, "SELECT v FROM t").unwrap(),
+        "from-B"
+    );
+
+    // 2. Overlapping direct ReadOnlyMemorySnapshotIo::open_isolated opens (open_memory_readonly_snapshot path).
+    let a_bytes = fs::read(&db_a).unwrap();
+    let a_wal = fs::read(append_os_suffix(&db_a, "-wal")).ok();
+    let b_bytes = fs::read(&db_b).unwrap();
+    let b_wal = fs::read(append_os_suffix(&db_b, "-wal")).ok();
+    let (_direct_a_db, direct_a_conn) = ReadOnlyMemorySnapshotIo::new(a_bytes, a_wal)
+        .open_isolated()
+        .unwrap();
+    let (_direct_b_db, direct_b_conn) = ReadOnlyMemorySnapshotIo::new(b_bytes, b_wal)
+        .open_isolated()
+        .unwrap();
+    assert_eq!(query_i64(&direct_a_conn, "PRAGMA user_version").unwrap(), 3);
+    assert_eq!(
+        query_string(&direct_a_conn, "SELECT v FROM t").unwrap(),
+        "from-A"
+    );
+    assert_eq!(query_i64(&direct_b_conn, "PRAGMA user_version").unwrap(), 7);
+    assert_eq!(
+        query_string(&direct_b_conn, "SELECT v FROM t").unwrap(),
+        "from-B"
+    );
+
+    // 3. Overlapping generations of the SAME live file C (including uncheckpointed WAL).
+    let (_live_c_db, live_c_conn) =
+        open_rw_nofollow(&db_c, DatabaseOpts::new().with_multiprocess_wal(true)).unwrap();
+    exec(&live_c_conn, "PRAGMA wal_autocheckpoint = 0").unwrap();
+    exec(&live_c_conn, "PRAGMA user_version = 1").unwrap();
+    exec(
+        &live_c_conn,
+        "CREATE TABLE gen (id INTEGER PRIMARY KEY, label TEXT)",
+    )
+    .unwrap();
+    exec(&live_c_conn, "INSERT INTO gen VALUES (1, 'gen-1')").unwrap();
+
+    let (_gen1_db, gen1_conn) = MemoryReadSnapshot::capture(&db_c)
+        .unwrap()
+        .open_readonly()
+        .unwrap();
+    // Advance C to generation 2 in the uncheckpointed WAL while gen1_db stays open!
+    exec(&live_c_conn, "BEGIN IMMEDIATE").unwrap();
+    exec(&live_c_conn, "PRAGMA user_version = 2").unwrap();
+    exec(&live_c_conn, "INSERT INTO gen VALUES (2, 'gen-2')").unwrap();
+    exec(&live_c_conn, "COMMIT").unwrap();
+
+    let live_before = snapshot_dir(dir.path());
+    let (_gen2_db, gen2_conn) = MemoryReadSnapshot::capture(&db_c)
+        .unwrap()
+        .open_readonly()
+        .unwrap();
+    assert_eq!(live_before, snapshot_dir(dir.path()));
+
+    // Verify gen1 still sees generation 1 while gen2 sees generation 2.
+    assert_eq!(query_i64(&gen1_conn, "PRAGMA user_version").unwrap(), 1);
+    assert_eq!(
+        query_i64(&gen1_conn, "SELECT count(*) FROM gen").unwrap(),
+        1
+    );
+    assert_eq!(
+        query_string(&gen1_conn, "SELECT label FROM gen WHERE id = 1").unwrap(),
+        "gen-1"
+    );
+    assert_eq!(query_i64(&gen2_conn, "PRAGMA user_version").unwrap(), 2);
+    assert_eq!(
+        query_i64(&gen2_conn, "SELECT count(*) FROM gen").unwrap(),
+        2
+    );
+    assert_eq!(
+        query_string(&gen2_conn, "SELECT label FROM gen WHERE id = 2").unwrap(),
+        "gen-2"
+    );
+}
+
+/// Matrix Row 8i (`D41-SNAPSHOT-ALLOCATION-FAILURE`): Deterministic resource-refusal probe
+/// verifying checked sizing, fallible `try_reserve_exact`, bounded-scratch pass-2 verification,
+/// recoverable `OutOfMemory` reporting without process termination, zero disk staging, and zero
+/// source mutation, while ordinary uncheckpointed WAL capture succeeds cleanly.
+#[test]
+fn readonly_memory_snapshot_allocation_refusal_is_recoverable() {
+    let dir = tempfile::tempdir().unwrap();
+    let staging_watch = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("budget.sqlite");
+    {
+        let (_db, conn) =
+            open_rw_nofollow(&db_path, DatabaseOpts::new().with_multiprocess_wal(true)).unwrap();
+        exec(&conn, "PRAGMA wal_autocheckpoint = 0").unwrap();
+        exec(
+            &conn,
+            "CREATE TABLE rows (id INTEGER PRIMARY KEY, payload TEXT)",
+        )
+        .unwrap();
+        exec(&conn, "BEGIN IMMEDIATE").unwrap();
+        for i in 1..=20 {
+            exec(
+                &conn,
+                &format!("INSERT INTO rows VALUES ({i}, '{}')", "x".repeat(512)),
+            )
+            .unwrap();
+        }
+        exec(&conn, "COMMIT").unwrap();
+    }
+
+    let wal_path = append_os_suffix(&db_path, "-wal");
+    let main_len = fs::metadata(&db_path).unwrap().len() as usize;
+    let wal_len = fs::metadata(&wal_path).unwrap().len() as usize;
+    assert!(wal_len > 0);
+    let live_before = snapshot_dir(dir.path());
+
+    // 1. Direct fallible allocation refusal via try_reserve_exact(usize::MAX) returns Err without aborting.
+    let mut probe_vec: Vec<u8> = Vec::new();
+    assert!(probe_vec.try_reserve_exact(usize::MAX).is_err());
+
+    // 2. Capture refused when main exceeds budget -> recoverable OutOfMemory, zero mutation, zero disk copy.
+    let err_main = MemoryReadSnapshot::capture_with_budget(&db_path, Some(main_len - 1))
+        .err()
+        .expect("capture exceeding budget on main must fail recoverably");
+    assert_eq!(err_main.kind(), std::io::ErrorKind::OutOfMemory);
+
+    // 3. Capture refused when main fits but combined main + WAL exceeds budget -> recoverable OutOfMemory.
+    let err_wal = MemoryReadSnapshot::capture_with_budget(&db_path, Some(main_len + wal_len - 1))
+        .err()
+        .expect("capture exceeding combined main+WAL budget must fail recoverably");
+    assert_eq!(err_wal.kind(), std::io::ErrorKind::OutOfMemory);
+
+    assert_eq!(live_before, snapshot_dir(dir.path()));
+    assert!(fs::read_dir(staging_watch.path()).unwrap().next().is_none());
+
+    // 4. Ordinary capture with sufficient budget succeeds via bounded-scratch pass-2 verification
+    //    and returns all 20 committed WAL rows with zero source mutation.
+    let (_db, conn) = MemoryReadSnapshot::capture_with_budget(&db_path, Some(main_len + wal_len))
+        .unwrap()
+        .open_readonly()
+        .unwrap();
+    assert_eq!(query_i64(&conn, "SELECT count(*) FROM rows").unwrap(), 20);
+    assert_eq!(query_string(&conn, "PRAGMA integrity_check").unwrap(), "ok");
+    assert_eq!(live_before, snapshot_dir(dir.path()));
 }

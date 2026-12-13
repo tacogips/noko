@@ -7,12 +7,13 @@ use std::io::{self, Read};
 use std::num::NonZero;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use turso::core::io::{FileId, FileSyncType, SharedWalLockKind, SharedWalMappedRegion};
 use turso::core::{
     Buffer, Clock, Completion, Connection, Database, DatabaseOpts, File as TursoFile, IO,
-    LimboError, MemoryIO, MonotonicInstant, OpenFlags, SqliteDialect, Value, WallClockInstant,
+    LimboError, MemoryIO, MonotonicInstant, OpenFlags, OpenOptions, SqliteDialect, Value,
+    WallClockInstant,
 };
 
 pub fn open_db(
@@ -158,20 +159,45 @@ pub fn has_valid_wal_header(raw: &[u8]) -> bool {
         )
 }
 
+static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Pure in-memory read-only `IO` backed by verified RAM buffers (`main` + optional `-wal`),
 /// creating zero named staging files on disk (immune to held-reader disk leakage and `SIGABRT`
 /// remnants) and disabling shared-WAL coordination so live `-tshm` is never opened or locked.
+/// Each instance allocates a monotonic process-unique `snapshot_id` (unique virtual path and
+/// unique `FileId`) and opens via `Database::do_open` (bypassing Turso's process-wide
+/// `DATABASE_MANAGER` cache) so overlapping snapshots never collide across sources or generations.
 pub struct ReadOnlyMemorySnapshotIo {
+    snapshot_id: u64,
+    main_key: String,
+    wal_key: String,
     main_bytes: Arc<Vec<u8>>,
     wal_bytes: Option<Arc<Vec<u8>>>,
 }
 
 impl ReadOnlyMemorySnapshotIo {
     pub fn new(main_bytes: Vec<u8>, wal_bytes: Option<Vec<u8>>) -> Self {
+        let snapshot_id = NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed);
+        let main_key = format!("noko-mem-snapshot-{snapshot_id}.db");
+        let wal_key = format!("{main_key}-wal");
         Self {
+            snapshot_id,
+            main_key,
+            wal_key,
             main_bytes: Arc::new(main_bytes),
             wal_bytes: wal_bytes.filter(|b| !b.is_empty()).map(Arc::new),
         }
+    }
+
+    pub fn open_isolated(self) -> Result<(Arc<Database>, Arc<Connection>), LimboError> {
+        let main_key = self.main_key.clone();
+        let io: Arc<dyn IO> = Arc::new(self);
+        let options = OpenOptions::new(Arc::new(SqliteDialect))
+            .flags(OpenFlags::ReadOnly | OpenFlags::NoLock)
+            .db_opts(DatabaseOpts::new());
+        let db = Database::do_open(io, &main_key, options)?;
+        let conn = db.connect()?;
+        Ok((db, conn))
     }
 }
 
@@ -265,11 +291,11 @@ impl IO for ReadOnlyMemorySnapshotIo {
         _flags: OpenFlags,
         _direct: bool,
     ) -> Result<Arc<dyn TursoFile>, LimboError> {
-        if path == "snapshot.db" {
+        if path == self.main_key {
             Ok(Arc::new(MemReadOnlyFile {
                 bytes: Arc::clone(&self.main_bytes),
             }))
-        } else if path == "snapshot.db-wal" {
+        } else if path == self.wal_key {
             match &self.wal_bytes {
                 Some(bytes) => Ok(Arc::new(MemReadOnlyFile {
                     bytes: Arc::clone(bytes),
@@ -300,10 +326,16 @@ impl IO for ReadOnlyMemorySnapshotIo {
     }
 
     fn file_id(&self, path: &str) -> Result<FileId, LimboError> {
-        if path == "snapshot.db" {
-            Ok(FileId { dev: 0, ino: 1 })
-        } else if path == "snapshot.db-wal" && self.wal_bytes.is_some() {
-            Ok(FileId { dev: 0, ino: 2 })
+        if path == self.main_key {
+            Ok(FileId {
+                dev: u64::MAX,
+                ino: self.snapshot_id.wrapping_mul(2),
+            })
+        } else if path == self.wal_key && self.wal_bytes.is_some() {
+            Ok(FileId {
+                dev: u64::MAX,
+                ino: self.snapshot_id.wrapping_mul(2) | 1,
+            })
         } else {
             Err(turso::core::io_error(
                 io::Error::from(io::ErrorKind::NotFound),
@@ -314,17 +346,24 @@ impl IO for ReadOnlyMemorySnapshotIo {
 }
 
 /// Coherent in-memory snapshot of `[main, -wal]` (excluding `-tshm`/`-shm`), verified stable
-/// via pre/post `(dev, ino, size, content)` checks across both `main` and `-wal` without
-/// writing any named staging files to disk. Uses lossless native `OsString` path bytes.
+/// via checked fallible allocation on pass 1 and fixed 64 KiB bounded-scratch byte-equality
+/// verification on pass 2 across both `main` and `-wal` without writing any named staging files
+/// to disk. Uses lossless native `OsString` path bytes.
 pub struct MemoryReadSnapshot {
     pub main_bytes: Vec<u8>,
     pub wal_bytes: Option<Vec<u8>>,
 }
 
+const VERIFY_SCRATCH_BYTES: usize = 64 * 1024;
+
 impl MemoryReadSnapshot {
     pub fn capture(live_main: &Path) -> io::Result<Self> {
+        Self::capture_with_budget(live_main, None)
+    }
+
+    pub fn capture_with_budget(live_main: &Path, max_bytes: Option<usize>) -> io::Result<Self> {
         for attempt in 0..16 {
-            match Self::try_capture_once_with_hook(live_main, None) {
+            match Self::try_capture_once_with_hook(live_main, max_bytes, None) {
                 Ok(snapshot) => return Ok(snapshot),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && attempt < 15 => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -337,20 +376,22 @@ impl MemoryReadSnapshot {
 
     pub fn try_capture_once_with_hook(
         live_main: &Path,
+        max_bytes: Option<usize>,
         after_pre_read: Option<&dyn Fn()>,
     ) -> io::Result<Self> {
         let live_wal = append_os_suffix(live_main, "-wal");
+        let mut remaining_budget = max_bytes.unwrap_or(usize::MAX);
 
-        let (m_id, m_bytes) = read_regular_nofollow(live_main)?;
-        let wal_pre = match read_regular_nofollow(&live_wal) {
-            Ok(pair) => {
-                if !pair.1.is_empty() && !has_valid_wal_header(&pair.1) {
+        let (m_id, m_bytes) = read_regular_nofollow_checked(live_main, &mut remaining_budget)?;
+        let wal_pre = match read_regular_nofollow_checked(&live_wal, &mut remaining_budget) {
+            Ok((w_id, w_bytes)) => {
+                if !w_bytes.is_empty() && !has_valid_wal_header(&w_bytes) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "corrupt WAL header",
                     ));
                 }
-                Some(pair)
+                Some((w_id, w_bytes))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -358,15 +399,26 @@ impl MemoryReadSnapshot {
         if let Some(hook) = after_pre_read {
             hook();
         }
-        // Re-verify live main + -wal are unchanged after capture (including absent -> present WAL
-        // transitions and checkpoint/reset races) to rule out stale or torn reads.
-        let (m_id2, m_bytes2) = read_regular_nofollow(live_main)?;
-        let wal_post = match read_regular_nofollow(&live_wal) {
-            Ok(pair) => Some(pair),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
+        // Pass 2: verify live main + -wal are byte-identical using a fixed 64 KiB scratch buffer
+        // (zero buffer duplication; detects checkpoint/reset, growth, and absent -> present WAL).
+        let mut scratch = vec![0_u8; VERIFY_SCRATCH_BYTES];
+        if !verify_regular_nofollow_bounded(live_main, m_id, &m_bytes, &mut scratch)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "concurrent main mutation during memory snapshot capture",
+            ));
+        }
+        let wal_unchanged = match &wal_pre {
+            Some((w_id, w_bytes)) => {
+                verify_regular_nofollow_bounded(&live_wal, *w_id, w_bytes, &mut scratch)?
+            }
+            None => match shared_wal::open_nofollow(&live_wal, false, false) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                Ok(_) => false,
+                Err(e) => return Err(e),
+            },
         };
-        if m_id == m_id2 && m_bytes == m_bytes2 && wal_pre == wal_post {
+        if wal_unchanged {
             Ok(Self {
                 main_bytes: m_bytes,
                 wal_bytes: wal_pre.map(|(_, b)| b).filter(|b| !b.is_empty()),
@@ -374,35 +426,94 @@ impl MemoryReadSnapshot {
         } else {
             Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "concurrent mutation during memory snapshot capture",
+                "concurrent WAL mutation during memory snapshot capture",
             ))
         }
     }
 
     pub fn open_readonly(self) -> Result<(Arc<Database>, Arc<Connection>), LimboError> {
-        let io = Arc::new(ReadOnlyMemorySnapshotIo::new(
-            self.main_bytes,
-            self.wal_bytes,
-        ));
-        let db = Database::open_file_with_flags(
-            io,
-            "snapshot.db",
-            OpenFlags::ReadOnly | OpenFlags::NoLock,
-            DatabaseOpts::new(),
-            None,
-            Arc::new(SqliteDialect),
-        )?;
-        let conn = db.connect()?;
-        Ok((db, conn))
+        ReadOnlyMemorySnapshotIo::new(self.main_bytes, self.wal_bytes).open_isolated()
     }
 }
 
-fn read_regular_nofollow(path: &Path) -> io::Result<((u64, u64, u64), Vec<u8>)> {
+fn read_regular_nofollow_checked(
+    path: &Path,
+    remaining_budget: &mut usize,
+) -> io::Result<((u64, u64, u64), Vec<u8>)> {
     let mut file = shared_wal::open_nofollow(path, false, false)?;
     let meta = file.metadata()?;
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut bytes)?;
+    let expected_len = usize::try_from(meta.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "file length exceeds address space",
+        )
+    })?;
+    if expected_len > *remaining_budget {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "snapshot capture exceeds memory budget",
+        ));
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(expected_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "snapshot buffer allocation refused",
+        )
+    })?;
+    let mut chunk = [0_u8; VERIFY_SCRATCH_BYTES];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len().saturating_add(n) > expected_len {
+            // File grew during capture -> treat as retriable concurrent mutation without unbounded growth.
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "file grew during snapshot capture",
+            ));
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    if bytes.len() != expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "file shrank during snapshot capture",
+        ));
+    }
+    *remaining_budget = remaining_budget.saturating_sub(bytes.len());
     Ok(((meta.dev(), meta.ino(), meta.len()), bytes))
+}
+
+fn verify_regular_nofollow_bounded(
+    path: &Path,
+    expected_id: (u64, u64, u64),
+    expected_bytes: &[u8],
+    scratch: &mut [u8],
+) -> io::Result<bool> {
+    let mut file = match shared_wal::open_nofollow(path, false, false) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if (meta.dev(), meta.ino(), meta.len()) != expected_id {
+        return Ok(false);
+    }
+    let mut offset = 0_usize;
+    loop {
+        let n = file.read(scratch)?;
+        if n == 0 {
+            break;
+        }
+        let end = offset.saturating_add(n);
+        if end > expected_bytes.len() || scratch[..n] != expected_bytes[offset..end] {
+            return Ok(false);
+        }
+        offset = end;
+    }
+    Ok(offset == expected_bytes.len())
 }
 
 /// Deterministic fault-injection and sync-recording IO wrapping `NoFollowIo` (with optional
