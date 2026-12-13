@@ -3,7 +3,7 @@
 - **Plan ID**: `d41-03-session-core-cluster`
 - **Status**: `Ready`
 - **Wave**: `2`
-- **Depends On**: `["d41-01-foundation-sqlitex-turso"]`
+- **Depends On**: `["d41-01-foundation-sqlitex-turso", "d41-02-memory-turso"]`
 - **Created**: `2026-12-13`
 - **Last Updated**: `2026-12-14`
 - **Design References**:
@@ -14,9 +14,9 @@
   - **Parallel Siblings (Wave 2)**: `d41-02-memory-turso.md`, `d41-04-knowledge-search-stores.md`, `d41-05-web-x-apple-plugins.md`
   - **Unblocks (Wave 3)**: `d41-06-tasks-store-and-snapshot.md`, `d41-07-bot-orchestrator-mesh.md`, `d41-08-webhooky-plugin-and-harness.md`
   - **Next**: `d41-09-promote-facade-and-remove-sqlite.md`, `d41-10a-clean-imports-core.md`, `d41-10b-clean-imports-services-plugins.md`, `d41-10c-clean-imports-root-and-harness.md`
-- **Write Paths**: See manifest `plans[d41-03-session-core-cluster].writePaths` (exact validated set covering `crates/core/noko-store-sqlite/{src,tests}`, `crates/core/noko-work/{src,tests}`, `crates/core/noko-specialist/{src,tests}`, `crates/core/noko-retention/{src,tests}`, exact affected files in `crates/core/noko-runner`, `crates/services/{noko-adapter,noko-graphql,noko-server}`, `crates/tooling/noko-formal-harness` including `src/adapters/core/session_store.rs`, `src/storediff/specialist`, and `tests/storediff_session.rs`, root `src/` session/work/specialist/gc/prune + `src/composition/instances/tui_snapshot.rs`, root `tests/` session-DB integration tests + `tests/serve_autonomy_e2e.rs`, split-safe companion submodule paths `crates/services/noko-graphql/tests/handover_disk/helpers.rs`, `src/composition/execution/resolve/helpers.rs`, `src/composition/execution/tests/build/helpers.rs`, artifact root `target/d41-03`, plus `impl-plans/active/d41-03-session-core-cluster.md`).
+- **Write Paths**: See manifest `plans[d41-03-session-core-cluster].writePaths` (exact validated set covering `crates/core/noko-store-sqlite/{src,tests}`, `crates/core/noko-work/{src,tests}`, `crates/core/noko-specialist/{src,tests}`, `crates/core/noko-retention/{src,tests}`, exact affected files in `crates/core/noko-runner`, `crates/services/{noko-adapter,noko-graphql,noko-server}`, `crates/tooling/noko-formal-harness` including `src/adapters/core/session_store.rs`, `src/storediff/specialist`, and `tests/storediff_session.rs`, root `src/` session/work/specialist/gc/prune + `src/composition/instances/tui_snapshot.rs`, root `tests/` session-DB integration tests + `tests/serve_autonomy_e2e.rs`, split-safe companion submodule paths `crates/services/noko-graphql/tests/handover_disk/helpers.rs`, `src/composition/execution/resolve/helpers.rs`, `src/composition/execution/tests/build/helpers.rs`, artifact roots `target/debug`, `target/nextest`, `target/CACHEDIR.TAG`, plus `impl-plans/active/d41-03-session-core-cluster.md`).
 - **Shared Paths**: `[]`
-- **Artifact Roots**: `["target/d41-03"]`
+- **Artifact Roots**: `["target/debug", "target/nextest", "target/CACHEDIR.TAG"]`
 
 ## 1. Intent & Repository Context
 
@@ -112,19 +112,19 @@ Patterns to imitate: `crates/core/noko-store-sqlite/src/{tx.rs,compact.rs,schema
 
 ## 6. Verification Commands
 
-**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled), and `CARGO_TARGET_DIR=target/d41-03`.
+**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled); do NOT override `CARGO_TARGET_DIR`, `CARGO_HOME`, or Cargo's shared `build_directory` (uses authorized default `target/debug`, `target/nextest`, `target/CACHEDIR.TAG` in this serial wave).
 
 Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"`:
 
-1. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo check --offline --locked -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner --all-targets` -> exit `0`.
-2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --offline --locked -p noko-retention --test executor_messages` -> exit `0`.
-3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --offline --locked -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention` -> exit `0`.
-4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --offline --locked -p noko-adapter -p noko-graphql -p noko-server` -> exit `0`.
-5. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --offline --locked -p noko-formal-harness -E 'test(storediff) | test(interop_session) | test(session_migration)'` -> exit `0`.
-6. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --offline --locked -p noko-runner -E 'test(fanout_external) | test(rerun_review_findings) | test(route_publication) | test(riela_resume)'` -> exit `0`.
-7. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo nextest run --offline --locked -p noko -E 'test(cli_gc) | test(cli_run_overrides) | test(cli_bundle_container_command) | test(cli_d39_db_workflows_and_packages) | test(cli_serve_monitor) | test(run_direct) | test(serve_autonomy_e2e)'` -> exit `0`.
-8. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo clippy --offline --locked -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner --all-targets -- -D warnings` -> exit `0`.
-9. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-03 cargo fmt -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner -- --check` -> exit `0`.
+1. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --offline --locked -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner --all-targets` -> exit `0`.
+2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --offline --locked -p noko-retention --test executor_messages` -> exit `0`.
+3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --offline --locked -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention` -> exit `0`.
+4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --offline --locked -p noko-adapter -p noko-graphql -p noko-server` -> exit `0`.
+5. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --offline --locked -p noko-formal-harness -E 'test(storediff) | test(interop_session) | test(session_migration)'` -> exit `0`.
+6. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --offline --locked -p noko-runner -E 'test(fanout_external) | test(rerun_review_findings) | test(route_publication) | test(riela_resume)'` -> exit `0`.
+7. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --offline --locked -p noko -E 'test(cli_gc) | test(cli_run_overrides) | test(cli_bundle_container_command) | test(cli_d39_db_workflows_and_packages) | test(cli_serve_monitor) | test(run_direct) | test(serve_autonomy_e2e)'` -> exit `0`.
+8. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --offline --locked -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner --all-targets -- -D warnings` -> exit `0`.
+9. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko -p noko-store-sqlite -p noko-work -p noko-specialist -p noko-retention -p noko-adapter -p noko-graphql -p noko-server -p noko-formal-harness -p noko-runner -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
 
@@ -134,7 +134,17 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 - [ ] `tui_snapshot.rs`, `tests/serve_autonomy_e2e.rs:373,465`, and `webhooky_security.rs` temporarily repointed to legacy SQLite `noko_sqlitex::Database` (single engine per live file preserved).
 - [ ] Every touched file is `< 1000` lines; all verification commands exit `0`; progress log updated.
 
+## Amendment 2026-12-14 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) blocked in Step 6 because §6 required `CARGO_TARGET_DIR=target/d41-01`, whereas Step 6 fanout instructions prohibit overriding `CARGO_TARGET_DIR` and defer shared build-output mutations to serial verification.
+- **Decision**:
+  1. Remove `CARGO_TARGET_DIR=target/d41-*` from every Cargo verification command across all 13 pending D41 plans. NEVER override `CARGO_TARGET_DIR`, `CARGO_HOME`, or Cargo's configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`).
+  2. Replace `target/d41-*` in `writePaths` and `artifactRoots` with Cargo's exact default output paths inside `target/`: `["target/debug", "target/nextest", "target/CACHEDIR.TAG"]` (excluding live Riela logs under `target/TURSO`).
+  3. Order all 13 pending D41 plans serially via `dependsOn` (`d41-01` -> `d41-02` -> `d41-03` -> `d41-04` -> `d41-05` -> `d41-06` -> `d41-07` -> `d41-08` -> `d41-09` -> `d41-10a` -> `d41-10b` -> `d41-10c` -> `d41-11`) so every plan executes in a single-plan serial wave with exclusive ownership of Cargo's default output paths and zero same-level write clashes.
+- **Verification**: Run every §6 Cargo command verbatim with `--offline` (and `--locked` where specified), `env RUSTC_WRAPPER=` (`sccache` disabled), symlink-free `REAL_TMP`, and NO `CARGO_TARGET_DIR` override.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored and amended (round 1 `target/d41-03`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
 - 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): replaced on-disk `StagedCopy` with single-copy pure-RAM `PinnedInspection` -> `Database::open_memory_readonly_snapshot`, specified complete `noko-retention` §5.4 results + all-3-messages-routes scrubbing, `D41-RETENTION-SCRUB-STATE` strict clear-marker separation, `CategoryReport`/`ReclamationReport`/`gc/runtime.rs` reporting, added `session_store.rs` and `storediff_session.rs` to `writePaths`, added explicit `--test executor_messages` gate, and added `--offline` flags to all `--locked` Cargo verification commands.
+- 2026-12-14 (blocked-wave-scope-or-contract, round 1): Removed `CARGO_TARGET_DIR=target/d41-03`, authorized default Cargo output artifactRoots (`target/debug`, `target/nextest`, `target/CACHEDIR.TAG`), and serialized `dependsOn` (`["d41-01-foundation-sqlitex-turso", "d41-02-memory-turso"]`) to resolve Step 6 build-output conflict.

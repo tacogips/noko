@@ -3,7 +3,7 @@
 - **Plan ID**: `d41-11-final-integration-gate`
 - **Status**: `Ready`
 - **Wave**: `6`
-- **Depends On**: `["d41-10a-clean-imports-core", "d41-10b-clean-imports-services-plugins", "d41-10c-clean-imports-root-and-harness"]`
+- **Depends On**: `["d41-10c-clean-imports-root-and-harness"]`
 - **Created**: `2026-12-13`
 - **Last Updated**: `2026-12-14`
 - **Design References**:
@@ -16,10 +16,12 @@
   - `crates/foundation/noko-sqlitex/src/lib.rs`
   - `design-docs/specs/dependencies.md`
   - `impl-plans/README.md`
-  - `target/d41-11`
+  - `target/debug`
+  - `target/nextest`
+  - `target/CACHEDIR.TAG`
   - `impl-plans/active/d41-11-final-integration-gate.md`
 - **Shared Paths**: `[]`
-- **Artifact Roots**: `["target/d41-11"]`
+- **Artifact Roots**: `["target/debug", "target/nextest", "target/CACHEDIR.TAG"]`
 
 ## 1. Intent & Repository Context
 
@@ -47,21 +49,21 @@ After `d41-10a`, `d41-10b`, and `d41-10c` canonicalize every consumer import to 
 
 ## 6. Verification Commands
 
-**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled), and `CARGO_TARGET_DIR=target/d41-11`.
+**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled); do NOT override `CARGO_TARGET_DIR`, `CARGO_HOME`, or Cargo's shared `build_directory` (uses authorized default `target/debug`, `target/nextest`, `target/CACHEDIR.TAG` in this serial wave).
 
 Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"`:
 
 1. `sh -c 'rg -ni "rusqlite" crates/ src/ tests/; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches, zero error).
 2. `sh -c 'rg -n "rusqlite|libsqlite3-sys|sqlite-plugin" Cargo.toml Cargo.lock; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches, zero error).
 3. `sh -c 'rg -n "noko_sqlitex::turso" crates/ src/ bins/ tests/; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches, zero error).
-4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo nextest run --offline --locked -p noko-sqlitex --test turso_compat` -> exit `0` (30 probe tests pass).
-5. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo nextest run --offline --locked -p noko-archtest -E 'test(core_isolation)'` -> exit `0`.
-6. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo nextest run --offline --locked -p noko-archtest -p noko-sqlitex` -> exit `0`.
-7. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo clippy --offline --locked -p noko-sqlitex --all-targets -- -D warnings` -> exit `0`.
-8. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo fmt -p noko-sqlitex -- --check` -> exit `0`.
-9. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo check --offline --locked --workspace` -> exit `0`.
-10. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo audit --no-fetch` -> exit `0`.
-11. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-11 cargo deny --offline check advisories bans licenses sources` -> exit `0`.
+4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --offline --locked -p noko-sqlitex --test turso_compat` -> exit `0` (30 probe tests pass).
+5. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --offline --locked -p noko-archtest -E 'test(core_isolation)'` -> exit `0`.
+6. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --offline --locked -p noko-archtest -p noko-sqlitex` -> exit `0`.
+7. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --offline --locked -p noko-sqlitex --all-targets -- -D warnings` -> exit `0`.
+8. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-sqlitex -- --check` -> exit `0`.
+9. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --offline --locked --workspace` -> exit `0`.
+10. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo audit --no-fetch` -> exit `0`.
+11. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo deny --offline check advisories bans licenses sources` -> exit `0`.
 
 ## 7. Completion Criteria
 
@@ -69,7 +71,17 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 - [ ] All three `rg` scans exit `1` with zero matches; 30-test `turso_compat`, `noko-archtest`, `noko-sqlitex`, `cargo check --offline --locked --workspace`, `cargo audit --no-fetch`, and `cargo deny --offline check` exit `0`.
 - [ ] `design-docs/specs/dependencies.md`, `impl-plans/README.md`, and progress log updated.
 
+## Amendment 2026-12-14 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) blocked in Step 6 because §6 required `CARGO_TARGET_DIR=target/d41-01`, whereas Step 6 fanout instructions prohibit overriding `CARGO_TARGET_DIR` and defer shared build-output mutations to serial verification.
+- **Decision**:
+  1. Remove `CARGO_TARGET_DIR=target/d41-*` from every Cargo verification command across all 13 pending D41 plans. NEVER override `CARGO_TARGET_DIR`, `CARGO_HOME`, or Cargo's configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`).
+  2. Replace `target/d41-*` in `writePaths` and `artifactRoots` with Cargo's exact default output paths inside `target/`: `["target/debug", "target/nextest", "target/CACHEDIR.TAG"]` (excluding live Riela logs under `target/TURSO`).
+  3. Order all 13 pending D41 plans serially via `dependsOn` (`d41-01` -> `d41-02` -> `d41-03` -> `d41-04` -> `d41-05` -> `d41-06` -> `d41-07` -> `d41-08` -> `d41-09` -> `d41-10a` -> `d41-10b` -> `d41-10c` -> `d41-11`) so every plan executes in a single-plan serial wave with exclusive ownership of Cargo's default output paths and zero same-level write clashes.
+- **Verification**: Run every §6 Cargo command verbatim with `--offline` (and `--locked` where specified), `env RUSTC_WRAPPER=` (`sccache` disabled), symlink-free `REAL_TMP`, and NO `CARGO_TARGET_DIR` override.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored and amended (round 1 `target/d41-11`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
 - 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): added `design-docs/specs/dependencies.md` to `writePaths` for final post-removal record, added explicit `--test turso_compat` gate, and added `--offline` / `--no-fetch` verification flags.
+- 2026-12-14 (blocked-wave-scope-or-contract, round 1): Removed `CARGO_TARGET_DIR=target/d41-11`, authorized default Cargo output artifactRoots (`target/debug`, `target/nextest`, `target/CACHEDIR.TAG`), and serialized `dependsOn` (`["d41-10c-clean-imports-root-and-harness"]`) to resolve Step 6 build-output conflict.

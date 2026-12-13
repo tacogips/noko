@@ -3,7 +3,7 @@
 - **Plan ID**: `d41-09-promote-facade-and-remove-sqlite`
 - **Status**: `Ready`
 - **Wave**: `4`
-- **Depends On**: `["d41-02-memory-turso", "d41-03-session-core-cluster", "d41-04-knowledge-search-stores", "d41-05-web-x-apple-plugins", "d41-06-tasks-store-and-snapshot", "d41-07-bot-orchestrator-mesh", "d41-08-webhooky-plugin-and-harness"]`
+- **Depends On**: `["d41-08-webhooky-plugin-and-harness"]`
 - **Created**: `2026-12-13`
 - **Last Updated**: `2026-12-14`
 - **Design References**:
@@ -40,10 +40,12 @@
   - `crates/services/noko-orchestrator/Cargo.toml`
   - `crates/services/noko-search/Cargo.toml`
   - `crates/services/noko-tasks/Cargo.toml`
-  - `target/d41-09`
+  - `target/debug`
+  - `target/nextest`
+  - `target/CACHEDIR.TAG`
   - `impl-plans/active/d41-09-promote-facade-and-remove-sqlite.md`
 - **Shared Paths**: `[]`
-- **Artifact Roots**: `["target/d41-09"]`
+- **Artifact Roots**: `["target/debug", "target/nextest", "target/CACHEDIR.TAG"]`
 
 ## 1. Intent & Repository Context
 
@@ -107,7 +109,7 @@ storage = [
 
 ## 6. Verification Commands
 
-**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline`, `env RUSTC_WRAPPER=` (`sccache` disabled), and `CARGO_TARGET_DIR=target/d41-09`.
+**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline`, `env RUSTC_WRAPPER=` (`sccache` disabled); do NOT override `CARGO_TARGET_DIR`, `CARGO_HOME`, or Cargo's shared `build_directory` (uses authorized default `target/debug`, `target/nextest`, `target/CACHEDIR.TAG` in this serial wave).
 
 Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"`:
 
@@ -115,13 +117,13 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 2. `sh -c 'rg -n "rusqlite|libsqlite3-sys|sqlite-plugin" Cargo.toml Cargo.lock; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches).
 3. `sh -c 'rg -n "noko_sqlitex::turso" crates/foundation/noko-sqlitex/tests/; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches).
 4. `sh -c '! test -e crates/core/noko-memory/build.rs'` -> exit `0` (`build.rs` deleted atomically with `sqlite-plugin`/`bindgen`).
-5. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo nextest run --offline -p noko-sqlitex --test turso_compat` -> exit `0` (30 probe tests pass).
-6. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo nextest run --offline -p noko-sqlitex -p noko-archtest` -> exit `0`.
-7. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo check --offline --workspace` -> exit `0`.
-8. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo clippy --offline -p noko-sqlitex -p noko-archtest --all-targets -- -D warnings` -> exit `0`.
-9. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo fmt -p noko-sqlitex -p noko-archtest -- --check` -> exit `0`.
-10. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo audit --no-fetch` -> exit `0`.
-11. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-09 cargo deny --offline check advisories bans licenses sources` -> exit `0`.
+5. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --offline -p noko-sqlitex --test turso_compat` -> exit `0` (30 probe tests pass).
+6. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --offline -p noko-sqlitex -p noko-archtest` -> exit `0`.
+7. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --offline --workspace` -> exit `0`.
+8. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --offline -p noko-sqlitex -p noko-archtest --all-targets -- -D warnings` -> exit `0`.
+9. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko-sqlitex -p noko-archtest -- --check` -> exit `0`.
+10. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo audit --no-fetch` -> exit `0`.
+11. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo deny --offline check advisories bans licenses sources` -> exit `0`.
 
 ## 7. Completion Criteria
 
@@ -130,8 +132,18 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 - [ ] `testdata/archtest/storage-isolation-bans.toml` created and loaded by `noko-archtest`; `core_isolation` tests pass.
 - [ ] All three `rg` scans exit `1` (zero matches), 30-test `turso_compat`, `noko-sqlitex`, `noko-archtest`, workspace `cargo check --offline`, `cargo audit --no-fetch`, and `cargo deny --offline check` exit `0`, and progress log is updated.
 
+## Amendment 2026-12-14 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) blocked in Step 6 because §6 required `CARGO_TARGET_DIR=target/d41-01`, whereas Step 6 fanout instructions prohibit overriding `CARGO_TARGET_DIR` and defer shared build-output mutations to serial verification.
+- **Decision**:
+  1. Remove `CARGO_TARGET_DIR=target/d41-*` from every Cargo verification command across all 13 pending D41 plans. NEVER override `CARGO_TARGET_DIR`, `CARGO_HOME`, or Cargo's configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`).
+  2. Replace `target/d41-*` in `writePaths` and `artifactRoots` with Cargo's exact default output paths inside `target/`: `["target/debug", "target/nextest", "target/CACHEDIR.TAG"]` (excluding live Riela logs under `target/TURSO`).
+  3. Order all 13 pending D41 plans serially via `dependsOn` (`d41-01` -> `d41-02` -> `d41-03` -> `d41-04` -> `d41-05` -> `d41-06` -> `d41-07` -> `d41-08` -> `d41-09` -> `d41-10a` -> `d41-10b` -> `d41-10c` -> `d41-11`) so every plan executes in a single-plan serial wave with exclusive ownership of Cargo's default output paths and zero same-level write clashes.
+- **Verification**: Run every §6 Cargo command verbatim with `--offline` (and `--locked` where specified), `env RUSTC_WRAPPER=` (`sccache` disabled), symlink-free `REAL_TMP`, and NO `CARGO_TARGET_DIR` override.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored and amended (round 1 `target/d41-09`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
 - 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): included `snapshot.rs` in promotion, required cleaning `noko_sqlitex::turso::` inside `crates/foundation/noko-sqlitex/tests/` (including `tests/turso_compat/`), added explicit `--test turso_compat` gate, and added `--offline` / `--no-fetch` verification flags.
 - 2026-12-14 (Step 5 review fixes `D41-PLAN-MEMORY-BUILD-RS-TIMING` & `D41-PLAN-LOW-NOTES`): Added `crates/core/noko-memory/build.rs` to `writePaths` for atomic deletion alongside `sqlite-plugin`/`bindgen` removal (with `! test -e crates/core/noko-memory/build.rs` verification), and required updating `$crate::turso::ToSql` -> `$crate::ToSql` inside `macro_rules! __noko_turso_params`.
+- 2026-12-14 (blocked-wave-scope-or-contract, round 1): Removed `CARGO_TARGET_DIR=target/d41-09`, authorized default Cargo output artifactRoots (`target/debug`, `target/nextest`, `target/CACHEDIR.TAG`), and serialized `dependsOn` (`["d41-08-webhooky-plugin-and-harness"]`) to resolve Step 6 build-output conflict.

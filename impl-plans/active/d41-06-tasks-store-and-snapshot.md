@@ -3,7 +3,7 @@
 - **Plan ID**: `d41-06-tasks-store-and-snapshot`
 - **Status**: `Ready`
 - **Wave**: `3`
-- **Depends On**: `["d41-03-session-core-cluster"]`
+- **Depends On**: `["d41-05-web-x-apple-plugins"]`
 - **Created**: `2026-12-13`
 - **Last Updated**: `2026-12-14`
 - **Design References**:
@@ -18,10 +18,12 @@
   - `crates/services/noko-tasks/tests`
   - `src/composition/instances/tui_snapshot.rs`
   - `tests/serve_autonomy_e2e.rs`
-  - `target/d41-06`
+  - `target/debug`
+  - `target/nextest`
+  - `target/CACHEDIR.TAG`
   - `impl-plans/active/d41-06-tasks-store-and-snapshot.md`
 - **Shared Paths**: `[]`
-- **Artifact Roots**: `["target/d41-06"]`
+- **Artifact Roots**: `["target/debug", "target/nextest", "target/CACHEDIR.TAG"]`
 
 ## 1. Intent & Repository Context
 
@@ -63,16 +65,16 @@ Patterns to imitate: `crates/services/noko-tasks/src/{lib.rs,board.rs,tree.rs,sc
 
 ## 6. Verification Commands
 
-**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled), and `CARGO_TARGET_DIR=target/d41-06`.
+**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline --locked`, `env RUSTC_WRAPPER=` (`sccache` disabled); do NOT override `CARGO_TARGET_DIR`, `CARGO_HOME`, or Cargo's shared `build_directory` (uses authorized default `target/debug`, `target/nextest`, `target/CACHEDIR.TAG` in this serial wave).
 
 Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"`:
 
 1. `sh -c 'rg -ni "rusqlite" crates/services/noko-tasks/src crates/services/noko-tasks/tests src/composition/instances/tui_snapshot.rs tests/serve_autonomy_e2e.rs; rc=$?; [ "$rc" -eq 1 ]'` -> exit `0` (zero matches).
-2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo check --offline --locked -p noko -p noko-tasks --all-targets` -> exit `0`.
-3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo nextest run --offline --locked -p noko-tasks` -> exit `0`.
-4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo nextest run --offline --locked -p noko -E 'test(tui_snapshot) | test(serve_autonomy_e2e)'` -> exit `0`.
-5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo clippy --offline --locked -p noko -p noko-tasks --all-targets -- -D warnings` -> exit `0`.
-6. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-06 cargo fmt -p noko -p noko-tasks -- --check` -> exit `0`.
+2. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo check --offline --locked -p noko -p noko-tasks --all-targets` -> exit `0`.
+3. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --offline --locked -p noko-tasks` -> exit `0`.
+4. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env RUSTC_WRAPPER= cargo nextest run --offline --locked -p noko -E 'test(tui_snapshot) | test(serve_autonomy_e2e)'` -> exit `0`.
+5. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo clippy --offline --locked -p noko -p noko-tasks --all-targets -- -D warnings` -> exit `0`.
+6. `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo fmt -p noko -p noko-tasks -- --check` -> exit `0`.
 
 ## 7. Completion Criteria
 
@@ -80,7 +82,17 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 - [ ] `tui_snapshot::tasks()` opens `tasks.sqlite` explicitly read-only via `OpenMode::ReadOnly` with Turso-on-Turso consistency, and `tests/serve_autonomy_e2e.rs` passes on Turso-on-Turso `tasks.sqlite`.
 - [ ] Every touched file is `< 1000` lines; all verification commands exit `0`; progress log updated.
 
+## Amendment 2026-12-14 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) blocked in Step 6 because §6 required `CARGO_TARGET_DIR=target/d41-01`, whereas Step 6 fanout instructions prohibit overriding `CARGO_TARGET_DIR` and defer shared build-output mutations to serial verification.
+- **Decision**:
+  1. Remove `CARGO_TARGET_DIR=target/d41-*` from every Cargo verification command across all 13 pending D41 plans. NEVER override `CARGO_TARGET_DIR`, `CARGO_HOME`, or Cargo's configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`).
+  2. Replace `target/d41-*` in `writePaths` and `artifactRoots` with Cargo's exact default output paths inside `target/`: `["target/debug", "target/nextest", "target/CACHEDIR.TAG"]` (excluding live Riela logs under `target/TURSO`).
+  3. Order all 13 pending D41 plans serially via `dependsOn` (`d41-01` -> `d41-02` -> `d41-03` -> `d41-04` -> `d41-05` -> `d41-06` -> `d41-07` -> `d41-08` -> `d41-09` -> `d41-10a` -> `d41-10b` -> `d41-10c` -> `d41-11`) so every plan executes in a single-plan serial wave with exclusive ownership of Cargo's default output paths and zero same-level write clashes.
+- **Verification**: Run every §6 Cargo command verbatim with `--offline` (and `--locked` where specified), `env RUSTC_WRAPPER=` (`sccache` disabled), symlink-free `REAL_TMP`, and NO `CARGO_TARGET_DIR` override.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored and amended (round 1 `target/d41-06`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
 - 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`): aligned `tui_snapshot::tasks()` `OpenMode::ReadOnly` expectation with pure-RAM `MemoryReadSnapshot` and added `--offline` flags to all `--locked` Cargo verification commands.
+- 2026-12-14 (blocked-wave-scope-or-contract, round 1): Removed `CARGO_TARGET_DIR=target/d41-06`, authorized default Cargo output artifactRoots (`target/debug`, `target/nextest`, `target/CACHEDIR.TAG`), and serialized `dependsOn` (`["d41-05-web-x-apple-plugins"]`) to resolve Step 6 build-output conflict.
