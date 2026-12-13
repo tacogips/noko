@@ -2,7 +2,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +23,8 @@ fn io_error(error: io::Error, operation: &'static str) -> LimboError {
 
 /// Host IO that opens database files without following their final symlink.
 pub struct NoFollowIo {
-    main_path: String,
+    main_os: PathBuf,
+    logical_main: String,
     nofollow: bool,
     main_must_exist: bool,
     expected_main_id: Option<FileId>,
@@ -38,13 +41,63 @@ impl NoFollowIo {
         expected_main_id: Option<FileId>,
     ) -> Self {
         Self {
-            main_path,
+            main_os: PathBuf::from(&main_path),
+            logical_main: main_path,
             nofollow,
             main_must_exist,
             expected_main_id,
             read_only: false,
             failure: Mutex::new(None),
         }
+    }
+
+    /// Configures a lossless native path and an injective UTF-8 driver identity.
+    pub fn from_native_path(
+        main_path: PathBuf,
+        nofollow: bool,
+        main_must_exist: bool,
+        expected_main_id: Option<FileId>,
+    ) -> Self {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let bytes = main_path.as_os_str().as_bytes();
+        let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
+        for byte in bytes {
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        let name = format!(".noko-native-{encoded}");
+        let logical_main = main_path
+            .parent()
+            .and_then(Path::to_str)
+            .filter(|parent| !parent.is_empty())
+            .map(|parent| format!("{}/{name}", parent.trim_end_matches('/')))
+            .unwrap_or(name);
+        Self {
+            main_os: main_path,
+            logical_main,
+            nofollow,
+            main_must_exist,
+            expected_main_id,
+            read_only: false,
+            failure: Mutex::new(None),
+        }
+    }
+
+    /// Returns the UTF-8 identity to pass to Turso for this native path.
+    pub fn logical_main(&self) -> &str {
+        &self.logical_main
+    }
+
+    fn resolve_native_path(&self, requested: &str) -> PathBuf {
+        if requested == self.logical_main {
+            return self.main_os.clone();
+        }
+        if let Some(suffix) = requested.strip_prefix(&self.logical_main)
+            && matches!(suffix, "-wal" | "-tshm" | "-wal-tshm")
+        {
+            return append_os_suffix(&self.main_os, suffix);
+        }
+        PathBuf::from(requested)
     }
 
     /// Restricts all files, including WAL sidecars, to read-only opens.
@@ -69,6 +122,12 @@ impl NoFollowIo {
     }
 }
 
+fn append_os_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut path = base.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
 impl Clock for NoFollowIo {
     fn current_time_monotonic(&self) -> MonotonicInstant {
         MonotonicInstant::now()
@@ -80,15 +139,16 @@ impl Clock for NoFollowIo {
 
 impl IO for NoFollowIo {
     fn open_file(&self, path: &str, flags: OpenFlags, _direct: bool) -> Result<Arc<dyn TursoFile>> {
+        let native_path = self.resolve_native_path(path);
         let write = !self.read_only && !flags.contains(OpenFlags::ReadOnly);
         let create = write
             && flags.contains(OpenFlags::Create)
-            && !(path == self.main_path
+            && !(path == self.logical_main
                 && (self.main_must_exist || self.expected_main_id.is_some()));
         let file = if self.nofollow {
-            shared_wal::open_nofollow(path.as_ref(), write, create).map_err(|error| {
+            shared_wal::open_nofollow(&native_path, write, create).map_err(|error| {
                 if shared_wal::is_symlink_error(&error) {
-                    self.record_failure(super::SqlitexError::SymlinkRejected(path.into()));
+                    self.record_failure(super::SqlitexError::SymlinkRejected(native_path.clone()));
                 }
                 io_error(error, "open")
             })?
@@ -97,7 +157,7 @@ impl IO for NoFollowIo {
                 .read(true)
                 .write(write)
                 .create(create)
-                .open(path)
+                .open(&native_path)
                 .map_err(|error| io_error(error, "open"))?;
             if !file
                 .metadata()
@@ -111,7 +171,7 @@ impl IO for NoFollowIo {
             }
             file
         };
-        if path == self.main_path
+        if path == self.logical_main
             && let Some(expected) = self.expected_main_id
         {
             let metadata = file
@@ -122,7 +182,7 @@ impl IO for NoFollowIo {
                 ino: metadata.ino(),
             }) != expected
             {
-                self.record_failure(super::SqlitexError::FileReplaced(path.into()));
+                self.record_failure(super::SqlitexError::FileReplaced(native_path));
                 return Err(LimboError::InternalError(
                     "database file replaced during open".into(),
                 ));
@@ -145,15 +205,16 @@ impl IO for NoFollowIo {
         if self.read_only {
             return Err(LimboError::ReadOnly);
         }
-        fs::remove_file(path).map_err(|error| io_error(error, "remove"))
+        fs::remove_file(self.resolve_native_path(path)).map_err(|error| io_error(error, "remove"))
     }
     fn supports_shared_wal_coordination(&self) -> bool {
         !self.read_only
     }
     fn file_id(&self, path: &str) -> Result<FileId> {
-        let metadata = fs::symlink_metadata(path).map_err(|error| io_error(error, "file_id"))?;
+        let native_path = self.resolve_native_path(path);
+        let metadata = fs::symlink_metadata(&native_path).map_err(|error| io_error(error, "file_id"))?;
         if metadata.file_type().is_symlink() {
-            self.record_failure(super::SqlitexError::SymlinkRejected(path.into()));
+            self.record_failure(super::SqlitexError::SymlinkRejected(native_path));
             return Err(LimboError::InternalError("symlink rejected".into()));
         }
         Ok(FileId {
@@ -284,7 +345,44 @@ impl TursoFile for HostFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn native_paths_preserve_non_utf8_main_and_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join(std::ffi::OsString::from_vec(b"db-\xff".to_vec()));
+        let io = NoFollowIo::from_native_path(main.clone(), true, false, None);
+        let logical = io.logical_main();
+        io.open_file(logical, OpenFlags::Create | OpenFlags::NoLock, false)
+            .unwrap();
+        assert_eq!(io.file_id(logical).unwrap().ino, fs::metadata(&main).unwrap().ino());
+        let wal = format!("{logical}-wal");
+        io.open_file(&wal, OpenFlags::Create | OpenFlags::NoLock, false)
+            .unwrap();
+        assert!(append_os_suffix(&main, "-wal").exists());
+        io.remove_file(&wal).unwrap();
+        assert!(!append_os_suffix(&main, "-wal").exists());
+    }
+
+    #[test]
+    fn native_paths_open_main_and_sidecar_using_real_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("native.db");
+        let io = NoFollowIo::from_native_path(main.clone(), true, false, None);
+        let logical = io.logical_main();
+        io.open_file(logical, OpenFlags::Create | OpenFlags::NoLock, false)
+            .unwrap();
+        assert_eq!(io.file_id(logical).unwrap().ino, fs::metadata(&main).unwrap().ino());
+        let wal = format!("{logical}-wal");
+        io.open_file(&wal, OpenFlags::Create | OpenFlags::NoLock, false)
+            .unwrap();
+        assert!(append_os_suffix(&main, "-wal").exists());
+        io.remove_file(&wal).unwrap();
+        assert!(!append_os_suffix(&main, "-wal").exists());
+    }
 
     #[test]
     fn rejects_symlinks_and_replacement_and_does_not_create_existing_main() {

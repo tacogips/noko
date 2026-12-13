@@ -12959,6 +12959,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "turso",
+ "zeroize",
 ]
 
 [[package]]
@@ -12983,6 +12984,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio-util",
+ "zeroize",
 ]
 
 [[package]]

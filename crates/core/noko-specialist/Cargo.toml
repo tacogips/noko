@@ -15,6 +15,7 @@ formal-hooks = []
 [dependencies]
 noko-session = { path = "../noko-session" }
 noko-store-sqlite = { path = "../noko-store-sqlite" }
+noko-sqlitex = { path = "../../foundation/noko-sqlitex" }
 chrono = { workspace = true, features = ["serde"] }
 ring = { workspace = true }
 rusqlite = { workspace = true }
@@ -24,6 +25,5 @@ noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace
 [dev-dependencies]
 noko-workflow = { path = "../noko-workflow" }
 serde_json = { workspace = true }
-noko-sqlitex = { path = "../../foundation/noko-sqlitex" }
 proptest = { workspace = true }
 tempfile = { workspace = true }

@@ -172,6 +172,17 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
   3. Order all 13 pending D41 plans serially via `dependsOn` (`d41-01` -> `d41-02` -> `d41-03` -> `d41-04` -> `d41-05` -> `d41-06` -> `d41-07` -> `d41-08` -> `d41-09` -> `d41-10a` -> `d41-10b` -> `d41-10c` -> `d41-11`) so every plan executes in a single-plan serial wave with exclusive ownership of Cargo's default output paths and zero same-level write clashes.
 - **Verification**: Run every §6 Cargo command verbatim with `--offline` (and `--locked` where specified), `env RUSTC_WRAPPER=` (`sccache` disabled), symlink-free `REAL_TMP`, and NO `CARGO_TARGET_DIR` override.
 
+
+### Linux-only verification (architect amendment 2026-12-14)
+
+The host is macOS (APFS rejects non-UTF-8 file names), so Linux-only regressions such as the non-UTF-8 file name test cannot run natively. Use this path instead; it does not need cargo inside a container:
+
+1. Cross-lint: `mise exec -- env RUSTC_WRAPPER= CC_aarch64_unknown_linux_gnu=target/zig-cross/cc-aarch64-linux AR_aarch64_unknown_linux_gnu=target/zig-cross/ar-aarch64-linux cargo clippy --offline --target aarch64-unknown-linux-gnu -p <crate> --all-targets -- -D warnings`
+2. Run on Linux: `target/zig-cross/run-linux-tests.sh -p <crate> --test <test-target> [-- <test filter>]`. It cross-builds the test binary with zig and runs it in an `ubuntu:24.04` container on the local colima VM (no network).
+3. If the container runtime is unreachable from the implementation sandbox, do not block. Complete step 1 plus `cargo test --no-run` for the Linux target, record the exact `run-linux-tests.sh` command in the progress log as pending, and finish the plan. The architect runs it after the wave and records the result.
+
+Both wrapper scripts live in the regenerable `target/zig-cross/` directory and are not committed. The architect verified this path on 2026-12-14 with `run-linux-tests.sh -p noko-fsafe --test shared_wal_lock` (1 passed).
+
 ## Progress Log
 
 - 2026-12-13: Plan authored and amended (round 1 `target/d41-01` artifact root, round 2 `env RUSTC_WRAPPER=`) during Run 1; WIP `7463889` landed Turso pin, manifest pre-wiring, `FoundationDeps`, `shared_wal`, and partial `src/turso/` before blocking on read-only uncheckpointed-WAL inspection.
@@ -180,3 +191,6 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 - 2026-12-14 (blocked-wave-scope-or-contract, round 1): Removed `CARGO_TARGET_DIR=target/d41-01`, authorized default Cargo output artifactRoots (`target/debug`, `target/nextest`, `target/CACHEDIR.TAG`), and serialized `dependsOn` (`[]`) to resolve Step 6 build-output conflict.
 
 - 2026-12-14 (architect, outside the workflow amendment budget): Every wave blocked because Cargo and nextest write outside the narrow artifact roots (for example `target/tmp` for integration tests). Replaced the `target/debug`, `target/nextest`, `target/CACHEDIR.TAG` artifact roots and write paths with the whole `target` directory for all D41 plans. Build output under `target/` is regenerable and is never committed. The 30-test compatibility probe suite (`cargo nextest run --offline -p noko-sqlitex --test turso_compat`) passed when the architect ran it.
+
+- 2026-12-14 (Step 6 in progress): Added workspace zeroize dependencies to `noko-sqlitex` and `noko-store-sqlite`, promoted `noko-specialist`'s `noko-sqlitex` dependency, updated `Cargo.lock`, and moved the subprocess lock test to `noko-fsafe/tests/shared_wal_lock.rs`. The offline multi-crate check and focused lock and architecture tests passed. The Turso facade, snapshot integration, regression coverage, and final plan gates remain incomplete.
+- 2026-12-14 (Step 6 continued): Added native-path mapping with focused macOS tests and drafted unwired `cancel.rs`, `conn.rs`, `probe.rs`, `snapshot.rs`, and `stmt.rs`. These drafts are uncompiled and require integration and review; the full acceptance suite remains outstanding. Linux non-UTF-8 verification requires a Linux environment with the project Rust toolchain and offline dependencies; the current host is macOS and the checked local Linux container has no Rust toolchain.

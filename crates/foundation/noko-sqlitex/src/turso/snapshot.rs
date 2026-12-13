@@ -1,0 +1,327 @@
+//! Pure-RAM, read-only database snapshots.
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::time::{Duration, Instant};
+use noko_fsafe::shared_wal;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+use ::turso::core::{Buffer, Clock, Completion, Connection, Database, DatabaseOpts, File as TursoFile, IO, LimboError, MonotonicInstant, OpenFlags, OpenOptions, SqliteDialect, WallClockInstant};
+use ::turso::core::io::{FileId, FileSyncType, SharedWalLockKind, SharedWalMappedRegion};
+use super::{SqlitexError, SqliteOptions};
+
+fn has_valid_wal_header(raw: &[u8]) -> bool {
+    raw.len() >= 32 && matches!(&raw[..4], [0x37, 0x7f, 0x06, 0x82] | [0x37, 0x7f, 0x06, 0x83])
+}
+
+static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Pure in-memory read-only `IO` backed by verified RAM buffers (`main` + optional `-wal`),
+/// creating zero named staging files on disk (immune to held-reader disk leakage and `SIGABRT`
+/// remnants) and disabling shared-WAL coordination so live `-tshm` is never opened or locked.
+/// Each instance allocates a monotonic process-unique `snapshot_id` (unique virtual path and
+/// unique `FileId`) and opens via `Database::do_open` (bypassing Turso's process-wide
+/// `DATABASE_MANAGER` cache) so overlapping snapshots never collide across sources or generations.
+pub struct ReadOnlyMemorySnapshotIo {
+    snapshot_id: u64,
+    main_key: String,
+    wal_key: String,
+    main_bytes: Arc<Zeroizing<Vec<u8>>>,
+    wal_bytes: Option<Arc<Zeroizing<Vec<u8>>>>,
+}
+
+impl ReadOnlyMemorySnapshotIo {
+    pub fn from_bytes(main_bytes: Vec<u8>, wal_bytes: Option<Vec<u8>>) -> Result<Self, SqlitexError> {
+        let main_bytes = Zeroizing::new(main_bytes);
+        let wal_bytes = wal_bytes.map(Zeroizing::new);
+        if wal_bytes.as_ref().is_some_and(|b| !b.is_empty() && !has_valid_wal_header(b)) {
+            return Err(SqlitexError::CantOpen("corrupt WAL header".into()));
+        }
+        Self::from_zeroizing(main_bytes, wal_bytes)
+    }
+
+    fn from_zeroizing(main_bytes: Zeroizing<Vec<u8>>, wal_bytes: Option<Zeroizing<Vec<u8>>>) -> Result<Self, SqlitexError> {
+        let snapshot_id = NEXT_SNAPSHOT_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| (id < u64::MAX / 2).then_some(id + 1)).map_err(|_| SqlitexError::Driver("snapshot identity exhausted".into()))?;
+        let main_key = format!("noko-mem-snapshot-{snapshot_id}.db");
+        let wal_key = format!("{main_key}-wal");
+        Ok(Self {
+            snapshot_id,
+            main_key,
+            wal_key,
+            main_bytes: Arc::new(main_bytes),
+            wal_bytes: wal_bytes.filter(|b| !b.is_empty()).map(Arc::new),
+        })
+    }
+
+    pub fn open_isolated(self) -> Result<(Arc<Database>, Arc<Connection>), LimboError> {
+        let main_key = self.main_key.clone();
+        let io: Arc<dyn IO> = Arc::new(self);
+        let options = OpenOptions::new(Arc::new(SqliteDialect))
+            .flags(OpenFlags::ReadOnly | OpenFlags::NoLock)
+            .db_opts(DatabaseOpts::new());
+        let db = Database::do_open(io, &main_key, options)?;
+        let conn = db.connect()?;
+        Ok((db, conn))
+    }
+}
+
+impl Clock for ReadOnlyMemorySnapshotIo {
+    fn current_time_monotonic(&self) -> MonotonicInstant {
+        MonotonicInstant::now()
+    }
+    fn current_time_wall_clock(&self) -> WallClockInstant {
+        WallClockInstant::now()
+    }
+}
+
+struct MemReadOnlyFile {
+    bytes: Arc<Zeroizing<Vec<u8>>>,
+}
+
+impl TursoFile for MemReadOnlyFile {
+    fn lock_file(&self, _exclusive: bool) -> Result<(), LimboError> {
+        Ok(())
+    }
+    fn unlock_file(&self) -> Result<(), LimboError> {
+        Ok(())
+    }
+    fn pread(&self, pos: u64, c: Completion) -> Result<Completion, LimboError> {
+        let buf = c.as_read().buf().as_mut_slice();
+        let start = usize::try_from(pos).unwrap_or(self.bytes.len());
+        let avail = self.bytes.len().saturating_sub(start);
+        let to_copy = buf.len().min(avail);
+        if to_copy > 0 {
+            buf[..to_copy].copy_from_slice(&self.bytes[start..start + to_copy]);
+        }
+        c.complete(i32::try_from(to_copy).map_err(|_| LimboError::InternalError("read size overflow".into()))?);
+        Ok(c)
+    }
+    fn pwrite(
+        &self,
+        _pos: u64,
+        _buffer: Arc<Buffer>,
+        _c: Completion,
+    ) -> Result<Completion, LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn sync(&self, _c: Completion, _sync_type: FileSyncType) -> Result<Completion, LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn size(&self) -> Result<u64, LimboError> {
+        Ok(self.bytes.len() as u64)
+    }
+    fn truncate(&self, _len: u64, _c: Completion) -> Result<Completion, LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn shared_wal_lock_byte(
+        &self,
+        _offset: u64,
+        _exclusive: bool,
+        _kind: SharedWalLockKind,
+    ) -> Result<(), LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn shared_wal_try_lock_byte(
+        &self,
+        _offset: u64,
+        _exclusive: bool,
+        _kind: SharedWalLockKind,
+    ) -> Result<bool, LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn shared_wal_unlock_byte(
+        &self,
+        _offset: u64,
+        _kind: SharedWalLockKind,
+    ) -> Result<(), LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn shared_wal_set_len(&self, _len: u64) -> Result<(), LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+    fn shared_wal_map(
+        &self,
+        _offset: u64,
+        _len: usize,
+    ) -> Result<Box<dyn SharedWalMappedRegion>, LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+}
+
+impl IO for ReadOnlyMemorySnapshotIo {
+    fn open_file(
+        &self,
+        path: &str,
+        _flags: OpenFlags,
+        _direct: bool,
+    ) -> Result<Arc<dyn TursoFile>, LimboError> {
+        if path == self.main_key {
+            Ok(Arc::new(MemReadOnlyFile {
+                bytes: Arc::clone(&self.main_bytes),
+            }))
+        } else if path == self.wal_key {
+            match &self.wal_bytes {
+                Some(bytes) => Ok(Arc::new(MemReadOnlyFile {
+                    bytes: Arc::clone(bytes),
+                })),
+                None => Err(::turso::core::io_error(
+                    io::Error::from(io::ErrorKind::NotFound),
+                    "open",
+                )),
+            }
+        } else {
+            Err(::turso::core::io_error(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open",
+            ))
+        }
+    }
+
+    fn open_shared_wal_file(&self, _path: &str) -> Result<Arc<dyn TursoFile>, LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+
+    fn remove_file(&self, _path: &str) -> Result<(), LimboError> {
+        Err(LimboError::ReadOnly)
+    }
+
+    fn supports_shared_wal_coordination(&self) -> bool {
+        false
+    }
+
+    fn file_id(&self, path: &str) -> Result<FileId, LimboError> {
+        if path == self.main_key {
+            Ok(FileId {
+                dev: u64::MAX,
+                ino: self.snapshot_id * 2,
+            })
+        } else if path == self.wal_key && self.wal_bytes.is_some() {
+            Ok(FileId {
+                dev: u64::MAX,
+                ino: self.snapshot_id * 2 | 1,
+            })
+        } else {
+            Err(::turso::core::io_error(
+                io::Error::from(io::ErrorKind::NotFound),
+                "file_id",
+            ))
+        }
+    }
+}
+
+const CHUNK: usize = 64 * 1024;
+type Identity = (u64, u64, u64);
+
+/// Captured source bytes and the main file identity verified across both passes.
+pub struct MemoryReadSnapshot {
+    main: Zeroizing<Vec<u8>>,
+    wal: Option<Zeroizing<Vec<u8>>>,
+    source: FileId,
+}
+
+impl MemoryReadSnapshot {
+    /// Capture a stable main file and optional WAL without touching either file.
+    pub fn capture(path: &Path, opts: &SqliteOptions, cancel: &CancellationToken) -> Result<Self, SqlitexError> {
+        let deadline = Instant::now().checked_add(opts.busy_timeout);
+        let mut delay = Duration::from_millis(1);
+        loop {
+            match Self::capture_once(path, cancel) {
+                Err(SqlitexError::Busy) if opts.wait_for_locks && deadline.is_some_and(|end| Instant::now() < end) => {
+                    cancelled(cancel)?;
+                    let remaining = deadline.unwrap().saturating_duration_since(Instant::now());
+                    std::thread::sleep(delay.min(remaining));
+                    delay = (delay * 2).min(Duration::from_millis(25));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn capture_once(path: &Path, cancel: &CancellationToken) -> Result<Self, SqlitexError> {
+        let mut wal_name = path.as_os_str().to_os_string();
+        wal_name.push("-wal");
+        let wal_path = PathBuf::from(wal_name);
+        let (main_id, main) = capture_file(path, cancel)?;
+        let wal = match capture_file(&wal_path, cancel) {
+            Ok((id, bytes)) => {
+                if !bytes.is_empty() && !has_valid_wal_header(&bytes) {
+                    return Err(SqlitexError::CantOpen("corrupt WAL header".into()));
+                }
+                Some((id, bytes))
+            }
+            Err(SqlitexError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(SqlitexError::Io(error)) => return Err(SqlitexError::CantOpen(error.to_string())),
+            Err(error) => return Err(error),
+        };
+        let mut scratch = [0_u8; CHUNK];
+        if !verify_file(path, main_id, &main, &mut scratch, cancel)? {
+            return Err(SqlitexError::Busy);
+        }
+        match &wal {
+            Some((id, bytes)) if !verify_file(&wal_path, *id, bytes, &mut scratch, cancel)? => return Err(SqlitexError::Busy),
+            None => match open_file(&wal_path) {
+                Err(SqlitexError::Io(error)) if error.kind() == io::ErrorKind::NotFound => (),
+                Ok(_) => return Err(SqlitexError::Busy),
+                Err(error) => return Err(error),
+            },
+            _ => (),
+        }
+        Ok(Self { main, wal: wal.map(|(_, bytes)| bytes), source: FileId { dev: main_id.0, ino: main_id.1 } })
+    }
+
+    pub fn source_id(&self) -> FileId { self.source }
+
+    pub fn open_readonly(self) -> Result<(Arc<Database>, Arc<Connection>), SqlitexError> {
+        ReadOnlyMemorySnapshotIo::from_zeroizing(self.main, self.wal)?.open_isolated().map_err(Into::into)
+    }
+}
+
+fn cancelled(cancel: &CancellationToken) -> Result<(), SqlitexError> {
+    if cancel.is_cancelled() { Err(SqlitexError::Cancelled) } else { Ok(()) }
+}
+
+fn open_file(path: &Path) -> Result<std::fs::File, SqlitexError> {
+    shared_wal::open_nofollow(path, false, false).map_err(|error| {
+        if shared_wal::is_symlink_error(&error) { SqlitexError::SymlinkRejected(path.to_owned()) } else { SqlitexError::Io(error) }
+    })
+}
+
+fn capture_file(path: &Path, cancel: &CancellationToken) -> Result<(Identity, Zeroizing<Vec<u8>>), SqlitexError> {
+    cancelled(cancel)?;
+    let mut file = open_file(path)?;
+    let meta = file.metadata()?;
+    let size = usize::try_from(meta.len()).map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "snapshot length exceeds address space"))?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    bytes.try_reserve_exact(size).map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "snapshot allocation refused"))?;
+    let mut scratch = [0_u8; CHUNK];
+    loop {
+        cancelled(cancel)?;
+        let count = file.read(&mut scratch)?;
+        if count == 0 { break; }
+        if count > size.saturating_sub(bytes.len()) { return Err(SqlitexError::Busy); }
+        bytes.extend_from_slice(&scratch[..count]);
+    }
+    if bytes.len() != size { return Err(SqlitexError::Busy); }
+    Ok(((meta.dev(), meta.ino(), meta.len()), bytes))
+}
+
+fn verify_file(path: &Path, id: Identity, bytes: &[u8], scratch: &mut [u8], cancel: &CancellationToken) -> Result<bool, SqlitexError> {
+    cancelled(cancel)?;
+    let mut file = match open_file(path) {
+        Err(SqlitexError::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    let meta = file.metadata()?;
+    if (meta.dev(), meta.ino(), meta.len()) != id { return Ok(false); }
+    let mut offset = 0usize;
+    loop {
+        cancelled(cancel)?;
+        let count = file.read(scratch)?;
+        if count == 0 { break; }
+        let end = offset.saturating_add(count);
+        if end > bytes.len() || scratch[..count] != bytes[offset..end] { return Ok(false); }
+        offset = end;
+    }
+    Ok(offset == bytes.len())
+}
