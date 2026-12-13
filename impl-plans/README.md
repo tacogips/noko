@@ -91,6 +91,16 @@ Large features are split into multiple related plans with cross-references.
 
 | Plan | Completed | Design Reference |
 |------|-----------|------------------|
+| [inttests-01-noko.md](completed/inttests-01-noko.md) | 2026-12-13 | `design-docs/specs/design-integration-test-consolidation.md` (#1-root-noko-tests), `design-docs/user-qa/pending-integration-test-lima-selection.md` |
+| [inttests-02-noko-registry.md](completed/inttests-02-noko-registry.md) | 2026-12-13 | `design-docs/specs/design-integration-test-consolidation.md` (#2-noko-registry-cratescorenoko-registrytests) |
+| [inttests-03-noko-runner.md](completed/inttests-03-noko-runner.md) | 2026-12-13 | `design-docs/specs/design-integration-test-consolidation.md` (#3-noko-runner-cratescorenoko-runnertests) |
+| [inttests-04-noko-pkg.md](completed/inttests-04-noko-pkg.md) | 2026-12-13 | `design-docs/specs/design-integration-test-consolidation.md` (#4-noko-pkg-cratescorenoko-pkgtests) |
+| [inttests-05-noko-ai-agents.md](completed/inttests-05-noko-ai-agents.md) | 2026-12-13 | `design-docs/specs/design-integration-test-consolidation.md` (#5-noko-ai-agents-cratesai-agentsnoko-ai-agentstests) |
+| [inttests-06-noko-adapter.md](completed/inttests-06-noko-adapter.md) | 2026-12-13 | `design-docs/specs/design-integration-test-consolidation.md` (#6-noko-adapter-cratesservicesnoko-adaptertests) |
+| [inttests-07-noko-server.md](completed/inttests-07-noko-server.md) | 2026-12-13 | `design-docs/specs/design-integration-test-consolidation.md` (#7-noko-server-cratesservicesnoko-servertests) |
+| [inttests-08-noko-graphql.md](completed/inttests-08-noko-graphql.md) | 2026-12-13 | `design-docs/specs/design-integration-test-consolidation.md` (#8-noko-graphql-cratesservicesnoko-graphqltests) |
+| [inttests-09-noko-publicweb.md](completed/inttests-09-noko-publicweb.md) | 2026-12-13 | `design-docs/specs/design-integration-test-consolidation.md` (#3-noko-publicweb-debug-mode-deadline-widening) |
+| [inttests-10-audit-traceability.md](completed/inttests-10-audit-traceability.md) | 2026-12-13 | `design-docs/specs/design-integration-test-consolidation.md` (#final-dependency-wave-traceability-synchronization) |
 | [cli-skills-01-root-and-workflow.md](completed/cli-skills-01-root-and-workflow.md) | 2026-12-13 | `design-docs/specs/design-cli-skills.md` (§1–§3), `design-docs/specs/command.md` (§1.1, §2–§4), `design-docs/specs/design-config-db-workflows.md` (§1–§5) |
 | [cli-skills-02-services-and-catalog.md](completed/cli-skills-02-services-and-catalog.md) | 2026-12-13 | `design-docs/specs/design-cli-skills.md` (§2.2, §3), `design-docs/specs/command.md` (§1.1, §2–§4), `design-docs/specs/design-config-db-workflows.md` (§2, §4) |
 | [cli-skills-03-maintenance-config-security.md](completed/cli-skills-03-maintenance-config-security.md) | 2026-12-13 | `design-docs/specs/design-cli-skills.md` (§2–§3), `design-docs/specs/design-config-db-workflows.md` (§2–§3), `design-docs/specs/command.md` (§1.1, §2–§4) |
@@ -228,6 +238,7 @@ This inventory includes historical and dispatch files; their presence in `active
 - [impl-04b-p4b-core-crates-dispatch.json](active/impl-04b-p4b-core-crates-dispatch.json)
 - [impl-05-cont-pkg-registry-dispatch.json](active/impl-05-cont-pkg-registry-dispatch.json)
 - [impl-05-p5-work-dirtxn-retention-pkg-registry-dispatch.json](active/impl-05-p5-work-dirtxn-retention-pkg-registry-dispatch.json)
+- [inttests-consolidation-dispatch.json](active/inttests-consolidation-dispatch.json)
 - [noko-cli-skills-dispatch.json](active/noko-cli-skills-dispatch.json)
 - [noko-plan-wave-1-dispatch.json](active/noko-plan-wave-1-dispatch.json)
 - [noko-plan-wave-3-dispatch.json](active/noko-plan-wave-3-dispatch.json)
@@ -409,6 +420,16 @@ This inventory includes historical and dispatch files; their presence in `active
 - [d20-git-config-admission.md](completed/d20-git-config-admission.md)
 - [d20-git-transport-no-effect.md](completed/d20-git-transport-no-effect.md)
 - [d39-13a-tests-workflow-package-run.md](completed/d39-13a-tests-workflow-package-run.md)
+- [inttests-01-noko.md](completed/inttests-01-noko.md)
+- [inttests-02-noko-registry.md](completed/inttests-02-noko-registry.md)
+- [inttests-03-noko-runner.md](completed/inttests-03-noko-runner.md)
+- [inttests-04-noko-pkg.md](completed/inttests-04-noko-pkg.md)
+- [inttests-05-noko-ai-agents.md](completed/inttests-05-noko-ai-agents.md)
+- [inttests-06-noko-adapter.md](completed/inttests-06-noko-adapter.md)
+- [inttests-07-noko-server.md](completed/inttests-07-noko-server.md)
+- [inttests-08-noko-graphql.md](completed/inttests-08-noko-graphql.md)
+- [inttests-09-noko-publicweb.md](completed/inttests-09-noko-publicweb.md)
+- [inttests-10-audit-traceability.md](completed/inttests-10-audit-traceability.md)
 - [p0-01-workspace-buildinfo-clock.md](completed/p0-01-workspace-buildinfo-clock.md)
 - [p0-02-noko-redact.md](completed/p0-02-noko-redact.md)
 - [p0-03-noko-fsafe.md](completed/p0-03-noko-fsafe.md)

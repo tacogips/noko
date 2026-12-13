@@ -229,7 +229,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["src/composition/instances/client.rs", "src/composition/instances/control.rs", "src/composition/serve/control.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko composition::serve::control::tests::retains_partial_pipelined_request_when_first_finishes", "noko::cli_instance instance_run_wait_via_control_socket"]
+test_evidence = ["noko composition::serve::control::tests::retains_partial_pipelined_request_when_first_finishes", "noko::integration cli_instance::instance_run_wait_via_control_socket"]
 
 [[row]]
 id = "vemna-plan:active:p8-app-webapi.md"
@@ -238,7 +238,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["src/composition/serve/", "crates/services/noko-graphql/"]
 plan_ref = "impl-plans/active/p6-server-http-graphql.md"
-test_evidence = ["noko-graphql::inventory published_inventory_matches_the_current_catalog_with_planned_differences", "noko::cli_serve_graphql_views served_views_match_cli_and_execute_over_loopback"]
+test_evidence = ["noko-graphql::integration inventory::published_inventory_matches_the_current_catalog_with_planned_differences", "noko::integration cli_serve_graphql_views::served_views_match_cli_and_execute_over_loopback"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P3 Anydoc in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -323,7 +323,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/ai-agents/noko-ai-agents/src/driver/antigravity/", "crates/ai-agents/noko-ai-agents/src/core/vendor.rs"]
 plan_ref = "impl-plans/active/p2-06-cli-drivers.md"
-test_evidence = ["noko-ai-agents::cli_drivers mock_cli::antigravity_tool_status_and_kind_matrix", "noko-ai-agents::cli_drivers mock_cli::parses_claude_and_antigravity_events"]
+test_evidence = ["noko-ai-agents::integration cli_drivers::mock_cli::antigravity_tool_status_and_kind_matrix", "noko-ai-agents::integration cli_drivers::mock_cli::parses_claude_and_antigravity_events"]
 
 [[row]]
 id = "vemna-plan:active:p3-gmail-core-config.md"
@@ -370,7 +370,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/ai-agents/noko-ai-agents/src/core/"]
 plan_ref = "impl-plans/active/p2-aiagents-core-drivers.md"
-test_evidence = ["noko-ai-agents::core_contracts executable_alias_conflicts_are_rejected"]
+test_evidence = ["noko-ai-agents::integration core_contracts::executable_alias_conflicts_are_rejected"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P2 AI agents in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -381,7 +381,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/ai-agents/noko-ai-agents/src/driver/"]
 plan_ref = "impl-plans/active/p2-aiagents-core-drivers.md"
-test_evidence = ["noko-ai-agents::cli_drivers mock_cli::antigravity_tool_status_and_kind_matrix"]
+test_evidence = ["noko-ai-agents::integration cli_drivers::mock_cli::antigravity_tool_status_and_kind_matrix"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P2 AI agents in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -403,7 +403,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/ai-agents/noko-ai-agents/src/driver/httpturn/"]
 plan_ref = "impl-plans/active/p2-07-http-vendors.md"
-test_evidence = ["noko-ai-agents::http_vendors anthropic_headers_and_thinking_are_forwarded"]
+test_evidence = ["noko-ai-agents::integration http_vendors::anthropic_headers_and_thinking_are_forwarded"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P2 AI agents in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -425,7 +425,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/ai-agents/noko-ai-agents/src/utilities/"]
 plan_ref = "impl-plans/active/p2-aiagents-agent-cli-embed.md"
-test_evidence = ["noko-ai-agents::http_utilities model_requests_use_vendor_authentication_and_ignore_blank_keys"]
+test_evidence = ["noko-ai-agents::integration http_utilities::model_requests_use_vendor_authentication_and_ignore_blank_keys"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P1 ACP in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -879,7 +879,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-core.md"
-test_evidence = ["noko-runner::entry_step absent_entry_step_keeps_first_step"]
+test_evidence = ["noko-runner::integration entry_step::absent_entry_step_keeps_first_step"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -890,7 +890,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
-test_evidence = ["noko-runner::fanout_external completed_fanout_child_can_be_resumed"]
+test_evidence = ["noko-runner::integration fanout_external::completed_fanout_child_can_be_resumed"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -912,7 +912,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-node-stall-recovery.md"
-test_evidence = ["noko-runner::stall_ingress ingress_prevents_false_exhaustion_on_delivery_timeout_while_receipt_is_pending"]
+test_evidence = ["noko-runner::integration stall_ingress::ingress_prevents_false_exhaustion_on_delivery_timeout_while_receipt_is_pending"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1308,7 +1308,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-pkg/"]
 plan_ref = "impl-plans/active/p5-pkg-registry.md"
-test_evidence = ["noko-pkg::runner_contract archive_execution_propagates_exit_and_cleans_up_on_success_and_error"]
+test_evidence = ["noko-pkg::integration runner_contract::archive_execution_propagates_exit_and_cleans_up_on_success_and_error"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1319,7 +1319,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-pkg/"]
 plan_ref = "impl-plans/active/p5-pkg-registry.md"
-test_evidence = ["noko-pkg::lockfile_contract deterministic_current_and_trusted_digest"]
+test_evidence = ["noko-pkg::integration lockfile_contract::deterministic_current_and_trusted_digest"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1330,7 +1330,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-registry/"]
 plan_ref = "impl-plans/active/p5-pkg-registry.md"
-test_evidence = ["noko-registry::definition_document definition_document_captures_exact_authored_text_from_the_loaded_source"]
+test_evidence = ["noko-registry::integration definition_document::definition_document_captures_exact_authored_text_from_the_loaded_source"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1341,7 +1341,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-registry/"]
 plan_ref = "impl-plans/active/p5-pkg-registry.md"
-test_evidence = ["noko-registry::history_root history_root_rejects_escaping_overlapping_and_symlink_paths"]
+test_evidence = ["noko-registry::integration history_root::history_root_rejects_escaping_overlapping_and_symlink_paths"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1352,7 +1352,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-registry/"]
 plan_ref = "impl-plans/active/p5-pkg-registry.md"
-test_evidence = ["noko-registry::history_bundle history_bundle_multifile_roundtrip_and_corruption"]
+test_evidence = ["noko-registry::integration history_bundle::history_bundle_multifile_roundtrip_and_corruption"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1363,7 +1363,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-registry/"]
 plan_ref = "impl-plans/active/p5-pkg-registry.md"
-test_evidence = ["noko-registry::mutable mutable_new_workflow_id_enforces_d21_w6_09"]
+test_evidence = ["noko-registry::integration mutable::mutable_new_workflow_id_enforces_d21_w6_09"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1374,7 +1374,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-registry/"]
 plan_ref = "impl-plans/active/p5-pkg-registry.md"
-test_evidence = ["noko-registry::registry_service guarded_directory_update_bounds_the_current_and_replacement_raw_definitions"]
+test_evidence = ["noko-registry::integration registry_service::guarded_directory_update_bounds_the_current_and_replacement_raw_definitions"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1439,7 +1439,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/"]
 plan_ref = "impl-plans/active/p6-server-http-graphql.md"
-test_evidence = ["noko-graphql::preflight every_operation_and_original_root_name_constrain_scope"]
+test_evidence = ["noko-graphql::integration preflight::every_operation_and_original_root_name_constrain_scope"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P6 server GraphQL in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1450,7 +1450,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/"]
 plan_ref = "impl-plans/active/p6-server-http-graphql.md"
-test_evidence = ["noko-graphql::sdl_contract mounted_schema_contracts"]
+test_evidence = ["noko-graphql::integration sdl_contract::mounted_schema_contracts"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P6 server GraphQL in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1461,7 +1461,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/"]
 plan_ref = "impl-plans/active/p6-server-http-graphql.md"
-test_evidence = ["noko-graphql::workflow_registry_schema built_sdl_matches_implemented_inventory_on_every_profile"]
+test_evidence = ["noko-graphql::integration workflow_registry_schema::built_sdl_matches_implemented_inventory_on_every_profile"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P6 server GraphQL in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1472,7 +1472,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-server/"]
 plan_ref = "impl-plans/active/p6-server-http-graphql.md"
-test_evidence = ["noko-server::listener_unix unix_listener_mode_is_0600"]
+test_evidence = ["noko-server::integration listener_unix::unix_listener_mode_is_0600"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P6 server GraphQL in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1483,7 +1483,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-server/"]
 plan_ref = "impl-plans/active/p6-server-http-graphql.md"
-test_evidence = ["noko-server::passkeys device_exchange_requires_signed_assertion_and_its_secret_then_consumes_once"]
+test_evidence = ["noko-server::integration passkeys::device_exchange_requires_signed_assertion_and_its_secret_then_consumes_once"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1494,7 +1494,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_instance disconnected_wait_does_not_block_server_shutdown"]
+test_evidence = ["noko::integration cli_instance::disconnected_wait_does_not_block_server_shutdown"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1505,7 +1505,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_session_loop loop_gate_exit_3"]
+test_evidence = ["noko::integration cli_session_loop::loop_gate_exit_3"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1516,7 +1516,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_events events_emit_deduplicates_payload_event_id_across_processes"]
+test_evidence = ["noko::integration cli_events::events_emit_deduplicates_payload_event_id_across_processes"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1527,7 +1527,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_serve csrf_token_bootstrap_protects_browser_mutations_and_is_process_local"]
+test_evidence = ["noko::integration cli_serve::csrf_token_bootstrap_protects_browser_mutations_and_is_process_local"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1538,7 +1538,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow_versions workflow_versions_paging_and_usage"]
+test_evidence = ["noko::integration cli_workflow_versions::workflow_versions_paging_and_usage"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1549,7 +1549,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_task_takeover snapshot_failure_fences_attempt"]
+test_evidence = ["noko::integration cli_task_takeover::snapshot_failure_fences_attempt"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1560,7 +1560,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_gc_retention messages_retirement_blocks_resume_and_preserves_running"]
+test_evidence = ["noko::integration cli_gc_retention::messages_retirement_blocks_resume_and_preserves_running"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P3 Meta S3 Web in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1934,7 +1934,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_sandbox_container container_default_profile_and_runtime"]
+test_evidence = ["noko::integration cli_sandbox_container::container_default_profile_and_runtime"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1945,7 +1945,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_inventory every_catalog_cli_path_maps_to_toplevel"]
+test_evidence = ["noko::integration cli_inventory::every_catalog_cli_path_maps_to_toplevel"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1956,7 +1956,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_events events_emit_deduplicates_payload_event_id_across_processes"]
+test_evidence = ["noko::integration cli_events::events_emit_deduplicates_payload_event_id_across_processes"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1967,7 +1967,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_list_envelopes instance_and_loop_list_json_use_named_envelopes"]
+test_evidence = ["noko::integration cli_list_envelopes::instance_and_loop_list_json_use_named_envelopes"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1978,7 +1978,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_list_envelopes instance_and_loop_list_json_use_named_envelopes"]
+test_evidence = ["noko::integration cli_list_envelopes::instance_and_loop_list_json_use_named_envelopes"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -1989,7 +1989,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_specialist_tracker conflicting_mapping_remains_uncertain"]
+test_evidence = ["noko::integration cli_specialist_tracker::conflicting_mapping_remains_uncertain"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2000,7 +2000,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_work_task task_handover_suspended_exit_5"]
+test_evidence = ["noko::integration cli_work_task::task_handover_suspended_exit_5"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2011,7 +2011,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_run_instance default_identity_and_invalid_scope"]
+test_evidence = ["noko::integration cli_run_instance::default_identity_and_invalid_scope"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2022,7 +2022,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow workflow_inspect_reads_local_definition"]
+test_evidence = ["noko::integration cli_workflow::workflow_inspect_reads_local_definition"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2033,7 +2033,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+test_evidence = ["noko::integration cli_maintenance::cache_paths_match_catalog"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: Gmail amendments in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2055,7 +2055,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
-test_evidence = ["noko-adapter::builtin_durable_queue concurrent_claims_are_serialized_and_receipts_are_bounded"]
+test_evidence = ["noko-adapter::integration builtin_durable_queue::concurrent_claims_are_serialized_and_receipts_are_bounded"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2066,7 +2066,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
-test_evidence = ["noko-adapter::builtin_data_runtime authorized_builtin_reaches_real_adapter"]
+test_evidence = ["noko-adapter::integration builtin_data_runtime::authorized_builtin_reaches_real_adapter"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2077,7 +2077,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
-test_evidence = ["noko-adapter::builtin_memory four_actions_persist_across_reopen_and_are_workflow_bound"]
+test_evidence = ["noko-adapter::integration builtin_memory::four_actions_persist_across_reopen_and_are_workflow_bound"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2088,7 +2088,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
-test_evidence = ["noko-adapter::builtin_cache authored_exchange_checks_revision_scope_budget_and_reopen"]
+test_evidence = ["noko-adapter::integration builtin_cache::authored_exchange_checks_revision_scope_budget_and_reopen"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2099,7 +2099,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
-test_evidence = ["noko-adapter::builtin_routine authorized_routine_operations_survive_reopen_and_preserve_origin"]
+test_evidence = ["noko-adapter::integration builtin_routine::authorized_routine_operations_survive_reopen_and_preserve_origin"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2110,7 +2110,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
-test_evidence = ["noko-adapter::builtin_public_web authored_page_and_response_timing_honor_host_ceiling"]
+test_evidence = ["noko-adapter::integration builtin_public_web::authored_page_and_response_timing_honor_host_ceiling"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P6 services in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2121,7 +2121,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-acp-agents-typed-providers.md"
-test_evidence = ["noko-adapter::agent_routes backend_mapping_is_exhaustive"]
+test_evidence = ["noko-adapter::integration agent_routes::backend_mapping_is_exhaustive"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P6 services in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2154,7 +2154,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/"]
 plan_ref = "impl-plans/active/p6-server-http-graphql.md"
-test_evidence = ["noko-graphql::preflight every_operation_and_original_root_name_constrain_scope"]
+test_evidence = ["noko-graphql::integration preflight::every_operation_and_original_root_name_constrain_scope"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P6 services in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2176,7 +2176,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-pkg/"]
 plan_ref = "impl-plans/active/p5-pkg-registry.md"
-test_evidence = ["noko-pkg::manifest_contract current_manifest_binds_complete_typed_metadata_and_omits_only_self_referential_fields"]
+test_evidence = ["noko-pkg::integration manifest_contract::current_manifest_binds_complete_typed_metadata_and_omits_only_self_referential_fields"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P6 services in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2737,7 +2737,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-node-stall-recovery.md"
-test_evidence = ["noko-runner::stall_ingress ingress_prevents_false_exhaustion_on_delivery_timeout_while_receipt_is_pending"]
+test_evidence = ["noko-runner::integration stall_ingress::ingress_prevents_false_exhaustion_on_delivery_timeout_while_receipt_is_pending"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2748,7 +2748,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-core.md"
-test_evidence = ["noko-runner::entry_step absent_entry_step_keeps_first_step"]
+test_evidence = ["noko-runner::integration entry_step::absent_entry_step_keeps_first_step"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2759,7 +2759,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-node-stall-recovery.md"
-test_evidence = ["noko-runner::stall_ingress ingress_prevents_false_exhaustion_on_delivery_timeout_while_receipt_is_pending"]
+test_evidence = ["noko-runner::integration stall_ingress::ingress_prevents_false_exhaustion_on_delivery_timeout_while_receipt_is_pending"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2770,7 +2770,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
-test_evidence = ["noko-runner::fanout_external completed_fanout_child_can_be_resumed"]
+test_evidence = ["noko-runner::integration fanout_external::completed_fanout_child_can_be_resumed"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2781,7 +2781,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
-test_evidence = ["noko-runner::git_identity_runner durable_git_is_staged_once_and_settled_with_snapshot"]
+test_evidence = ["noko-runner::integration git_identity_runner::durable_git_is_staged_once_and_settled_with_snapshot"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2803,7 +2803,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
-test_evidence = ["noko-runner::fanout_external completed_fanout_child_can_be_resumed"]
+test_evidence = ["noko-runner::integration fanout_external::completed_fanout_child_can_be_resumed"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2825,7 +2825,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
-test_evidence = ["noko-runner::rerun_capture monitored_agent_history_is_persisted_and_preservable"]
+test_evidence = ["noko-runner::integration rerun_capture::monitored_agent_history_is_persisted_and_preservable"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2836,7 +2836,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-core.md"
-test_evidence = ["noko-runner::entry_step absent_entry_step_keeps_first_step"]
+test_evidence = ["noko-runner::integration entry_step::absent_entry_step_keeps_first_step"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2946,7 +2946,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::run_hidden_worker hidden_worker_signal_cancels_read"]
+test_evidence = ["noko::integration run_hidden_worker::hidden_worker_signal_cancels_read"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 worker and transactions in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2990,7 +2990,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
-test_evidence = ["noko-adapter::native_apple_container binding_apple_nodes_requires_admission_and_dispatches_both_forms"]
+test_evidence = ["noko-adapter::integration native_apple_container::binding_apple_nodes_requires_admission_and_dispatches_both_forms"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3001,7 +3001,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
-test_evidence = ["noko-adapter::web_authored_launch registered_web_collect_dispatches_authored_synthetic_request"]
+test_evidence = ["noko-adapter::integration web_authored_launch::registered_web_collect_dispatches_authored_synthetic_request"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3045,7 +3045,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
-test_evidence = ["noko-adapter::web_authored_launch registered_web_collect_dispatches_authored_synthetic_request"]
+test_evidence = ["noko-adapter::integration web_authored_launch::registered_web_collect_dispatches_authored_synthetic_request"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3056,7 +3056,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
-test_evidence = ["noko-adapter::x_reader_launch_smoke real_x_digest_reader_through_workflow_adapter"]
+test_evidence = ["noko-adapter::integration x_reader_launch_smoke::real_x_digest_reader_through_workflow_adapter"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3078,7 +3078,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/ai-agents/noko-ai-agents/"]
 plan_ref = "impl-plans/active/p2-07-http-vendors.md"
-test_evidence = ["noko-ai-agents::http_vendors anthropic_headers_and_thinking_are_forwarded"]
+test_evidence = ["noko-ai-agents::integration http_vendors::anthropic_headers_and_thinking_are_forwarded"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3199,7 +3199,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/ai-agents/noko-ai-agents/"]
 plan_ref = "impl-plans/active/p2-aiagents-core-drivers.md"
-test_evidence = ["noko-ai-agents::core_contracts executable_alias_conflicts_are_rejected"]
+test_evidence = ["noko-ai-agents::integration core_contracts::executable_alias_conflicts_are_rejected"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P2 P6 Run11 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3210,7 +3210,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
-test_evidence = ["noko-adapter::agent_routes backend_mapping_is_exhaustive"]
+test_evidence = ["noko-adapter::integration agent_routes::backend_mapping_is_exhaustive"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P2 P6 Run11 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3386,7 +3386,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_environment environment_paths_match_catalog"]
+test_evidence = ["noko::integration cli_environment::environment_paths_match_catalog"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3397,7 +3397,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_inventory every_catalog_cli_path_maps_to_toplevel"]
+test_evidence = ["noko::integration cli_inventory::every_catalog_cli_path_maps_to_toplevel"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3408,7 +3408,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_help global_help_omits_hidden_and_superseded"]
+test_evidence = ["noko::integration cli_help::global_help_omits_hidden_and_superseded"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3419,7 +3419,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_routine completing_routine_deactivates_workflow"]
+test_evidence = ["noko::integration cli_routine::completing_routine_deactivates_workflow"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3430,7 +3430,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_inventory every_catalog_cli_path_maps_to_toplevel"]
+test_evidence = ["noko::integration cli_inventory::every_catalog_cli_path_maps_to_toplevel"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3441,7 +3441,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_workflow workflow_inspect_reads_local_definition"]
+test_evidence = ["noko::integration cli_workflow::workflow_inspect_reads_local_definition"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3452,7 +3452,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_voice voice_help_stdout"]
+test_evidence = ["noko::integration cli_voice::voice_help_stdout"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3594,7 +3594,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-core.md"
-test_evidence = ["noko-runner::scenario_interaction in_process_run_resumes_after_answers"]
+test_evidence = ["noko-runner::integration scenario_interaction::in_process_run_resumes_after_answers"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3605,7 +3605,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-core.md"
-test_evidence = ["noko-runner::scenario_interaction in_process_run_resumes_after_answers"]
+test_evidence = ["noko-runner::integration scenario_interaction::in_process_run_resumes_after_answers"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3616,7 +3616,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-core.md"
-test_evidence = ["noko-runner::scenario_interaction in_process_run_resumes_after_answers"]
+test_evidence = ["noko-runner::integration scenario_interaction::in_process_run_resumes_after_answers"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3627,7 +3627,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-core.md"
-test_evidence = ["noko-runner::entry_step absent_entry_step_keeps_first_step"]
+test_evidence = ["noko-runner::integration entry_step::absent_entry_step_keeps_first_step"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3638,7 +3638,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-core.md"
-test_evidence = ["noko-runner::scenario_interaction in_process_run_resumes_after_answers"]
+test_evidence = ["noko-runner::integration scenario_interaction::in_process_run_resumes_after_answers"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3649,7 +3649,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-node-stall-recovery.md"
-test_evidence = ["noko-runner::stall_ingress ingress_prevents_false_exhaustion_on_delivery_timeout_while_receipt_is_pending"]
+test_evidence = ["noko-runner::integration stall_ingress::ingress_prevents_false_exhaustion_on_delivery_timeout_while_receipt_is_pending"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3660,7 +3660,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
-test_evidence = ["noko-runner::fanout_external completed_fanout_child_can_be_resumed"]
+test_evidence = ["noko-runner::integration fanout_external::completed_fanout_child_can_be_resumed"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3671,7 +3671,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
-test_evidence = ["noko-runner::fanout_external_nested external_cycle_and_depth_overflow_are_rejected_before_branch_effects"]
+test_evidence = ["noko-runner::integration fanout_external_nested::external_cycle_and_depth_overflow_are_rejected_before_branch_effects"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3682,7 +3682,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-runner/"]
 plan_ref = "impl-plans/active/p4-runner-core.md"
-test_evidence = ["noko-runner::scenario_interaction in_process_run_resumes_after_answers"]
+test_evidence = ["noko-runner::integration scenario_interaction::in_process_run_resumes_after_answers"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P6 services and W0 bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3704,7 +3704,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/"]
 plan_ref = "impl-plans/active/p6-server-http-graphql.md"
-test_evidence = ["noko-graphql::operator_control operator_scope_and_authenticated_owner"]
+test_evidence = ["noko-graphql::integration operator_control::operator_scope_and_authenticated_owner"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P6 services and W0 bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3715,7 +3715,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-server/"]
 plan_ref = "impl-plans/active/p6-server-http-graphql.md"
-test_evidence = ["noko-server::overview overview_is_actual_status_and_unconfigured_is_unavailable"]
+test_evidence = ["noko-server::integration overview::overview_is_actual_status_and_unconfigured_is_unavailable"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P6 services and W0 bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3737,7 +3737,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-server/"]
 plan_ref = "impl-plans/active/p6-server-http-graphql.md"
-test_evidence = ["noko-server::overview overview_is_actual_status_and_unconfigured_is_unavailable"]
+test_evidence = ["noko-server::integration overview::overview_is_actual_status_and_unconfigured_is_unavailable"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: services and CLI integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3759,7 +3759,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-server/"]
 plan_ref = "impl-plans/active/p6-media-http-tts.md"
-test_evidence = ["noko-server::media_durability media_binding_store_reopens_in_another_process_and_preserves_first_winner"]
+test_evidence = ["noko-server::integration media_durability::media_binding_store_reopens_in_another_process_and_preserves_first_winner"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: services and CLI integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3803,7 +3803,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
-test_evidence = ["noko-adapter::x_reader_launch_smoke real_x_digest_reader_through_workflow_adapter"]
+test_evidence = ["noko-adapter::integration x_reader_launch_smoke::real_x_digest_reader_through_workflow_adapter"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: services and CLI integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3814,7 +3814,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_inventory every_catalog_cli_path_maps_to_toplevel"]
+test_evidence = ["noko::integration cli_inventory::every_catalog_cli_path_maps_to_toplevel"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: services and CLI integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3825,7 +3825,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["src/commands/"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
-test_evidence = ["noko::cli_serve_graphql_views served_views_match_cli_and_execute_over_loopback"]
+test_evidence = ["noko::integration cli_serve_graphql_views::served_views_match_cli_and_execute_over_loopback"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: native and web integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3836,7 +3836,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-adapter/"]
 plan_ref = "impl-plans/active/p6-sandbox-publicweb.md"
-test_evidence = ["noko-adapter::native_apple_container binding_apple_nodes_requires_admission_and_dispatches_both_forms"]
+test_evidence = ["noko-adapter::integration native_apple_container::binding_apple_nodes_requires_admission_and_dispatches_both_forms"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: native and web integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3858,7 +3858,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-server/"]
 plan_ref = "impl-plans/active/p6-server-http-graphql.md"
-test_evidence = ["noko-server::assets deny_invalid_and_reserved_and_forward_other_routes"]
+test_evidence = ["noko-server::integration assets::deny_invalid_and_reserved_and_forward_other_routes"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: native and web integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -4012,7 +4012,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-pkg/"]
 plan_ref = "impl-plans/active/p5-pkg-registry.md"
-test_evidence = ["noko-pkg::lockfile_contract deterministic_current_and_trusted_digest"]
+test_evidence = ["noko-pkg::integration lockfile_contract::deterministic_current_and_trusted_digest"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: cross-cutting and W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
