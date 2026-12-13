@@ -61,9 +61,10 @@ pub(super) fn sandbox_arguments(
         AgentBackend::Codex => Ok(vec!["--sandbox".into(), name.into()]),
         // Unrestricted access is granted only to Codex.
         _ if matches!(sandbox, AgentSandbox::DangerFullAccess) => Err(unsupported()),
-        AgentBackend::CursorAcp | AgentBackend::KiroAcp | AgentBackend::OpenCodeAcp => {
-            Ok(vec!["--sandbox".into(), name.into()])
-        }
+        AgentBackend::CursorAcp
+        | AgentBackend::KiroAcp
+        | AgentBackend::MuseAcp
+        | AgentBackend::OpenCodeAcp => Ok(vec!["--sandbox".into(), name.into()]),
         AgentBackend::ClaudeCode => {
             let mode = if matches!(sandbox, AgentSandbox::ReadOnly) {
                 "plan"
@@ -94,6 +95,19 @@ fn antigravity_sandbox_arguments(sandbox: Option<&AgentSandbox>) -> Vec<String> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn muse_sandbox_is_bounded() {
+        for mode in ["read-only", "workspace-write"] {
+            assert_eq!(
+                sandbox_arguments(AgentBackend::MuseAcp, Some(&json!(mode))).unwrap(),
+                ["--sandbox", mode]
+            );
+        }
+        assert!(
+            sandbox_arguments(AgentBackend::MuseAcp, Some(&json!("danger-full-access"))).is_err()
+        );
+    }
 
     #[test]
     fn cursor_effort_follows_riela_model_names() {

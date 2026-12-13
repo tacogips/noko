@@ -9,6 +9,7 @@ pub enum Vendor {
     CursorAcp,
     KiroAcp,
     OpenCodeAcp,
+    MuseAcp,
     PiRpc,
     Antigravity,
     CursorApi,
@@ -19,13 +20,14 @@ pub enum Vendor {
 }
 
 impl Vendor {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::Cursor,
         Self::CursorAcp,
         Self::KiroAcp,
         Self::OpenCodeAcp,
+        Self::MuseAcp,
         Self::PiRpc,
         Self::Antigravity,
         Self::CursorApi,
@@ -42,6 +44,7 @@ impl Vendor {
             Self::CursorAcp => "cursor-acp",
             Self::KiroAcp => "kiro-acp",
             Self::OpenCodeAcp => "opencode-acp",
+            Self::MuseAcp => "muse-acp",
             Self::PiRpc => "pi-rpc",
             Self::Antigravity => "antigravity",
             Self::CursorApi => "cursor-api",
@@ -59,6 +62,7 @@ impl Vendor {
             Self::CursorAcp => Some("agent"),
             Self::KiroAcp => Some("kiro-cli"),
             Self::OpenCodeAcp => Some("opencode"),
+            Self::MuseAcp => Some("muse"),
             Self::PiRpc => Some("pi"),
             Self::Antigravity => Some("agy"),
             _ => None,
@@ -73,6 +77,7 @@ impl Vendor {
                 | Self::CursorAcp
                 | Self::KiroAcp
                 | Self::OpenCodeAcp
+                | Self::MuseAcp
                 | Self::PiRpc
                 | Self::Antigravity
         )
@@ -84,7 +89,15 @@ impl Vendor {
         !self.is_cli()
     }
     pub const fn supports_usage(&self) -> bool {
-        matches!(self, Self::ClaudeCode | Self::Codex)
+        matches!(
+            self,
+            Self::ClaudeCode
+                | Self::Codex
+                | Self::Antigravity
+                | Self::Gemini
+                | Self::KiroAcp
+                | Self::MuseAcp
+        )
     }
     pub const fn supports_transcription(&self) -> bool {
         matches!(self, Self::OpenAi | Self::Gemini | Self::OpenRouter)

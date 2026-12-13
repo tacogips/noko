@@ -510,3 +510,27 @@ async fn dropping_streaming_runner_kills_process_group() {
     }
     assert!(absent.is_ok(), "dropping runner leaked its process group");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_line_exchange_kills_process_group() {
+    let mut exchange = LineExchange::spawn(
+        request("sleep 30 & printf '%s\\n' $$; wait"),
+        Arc::new(SystemClock),
+        Redactor::new(),
+    )
+    .await
+    .unwrap();
+    let line = tokio::time::timeout(
+        Duration::from_secs(3),
+        exchange.read_line(&CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let pgid = rustix::process::Pid::from_raw(std::str::from_utf8(&line).unwrap().parse().unwrap())
+        .unwrap();
+    drop(exchange);
+    wait_for_group_absence(pgid).await;
+}

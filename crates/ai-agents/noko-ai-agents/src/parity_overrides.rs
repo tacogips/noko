@@ -19,6 +19,7 @@ pub struct ParityOverrideInputs {
     pub cursor: Option<LauncherOverride>,
     pub kiro: Option<LauncherOverride>,
     pub opencode: Option<LauncherOverride>,
+    pub muse: Option<LauncherOverride>,
     pub pi: Option<LauncherOverride>,
 }
 
@@ -29,6 +30,7 @@ pub struct ParityOverrides {
     cursor: Option<LauncherOverride>,
     kiro: Option<LauncherOverride>,
     opencode: Option<LauncherOverride>,
+    muse: Option<LauncherOverride>,
     pi: Option<LauncherOverride>,
 }
 
@@ -60,6 +62,10 @@ impl ParityOverrides {
     pub fn opencode(&self) -> Option<&LauncherOverride> {
         self.opencode.as_ref()
     }
+    /// Return the validated Muse launcher paths.
+    pub fn muse(&self) -> Option<&LauncherOverride> {
+        self.muse.as_ref()
+    }
     /// Return the validated pi launcher paths.
     pub fn pi(&self) -> Option<&LauncherOverride> {
         self.pi.as_ref()
@@ -73,6 +79,7 @@ impl ParityOverrides {
             || inputs.cursor.is_some()
             || inputs.kiro.is_some()
             || inputs.opencode.is_some()
+            || inputs.muse.is_some()
             || inputs.pi.is_some();
         if has_overrides && !enabled {
             return Err(ParityOverrideError::ModeRequired);
@@ -100,9 +107,15 @@ impl ParityOverrides {
                 Ok(url)
             })
             .transpose()?;
-        for launcher in [&inputs.cursor, &inputs.kiro, &inputs.opencode, &inputs.pi]
-            .into_iter()
-            .flatten()
+        for launcher in [
+            &inputs.cursor,
+            &inputs.kiro,
+            &inputs.opencode,
+            &inputs.muse,
+            &inputs.pi,
+        ]
+        .into_iter()
+        .flatten()
         {
             if !launcher.launcher.is_absolute() || !launcher.working_dir.is_absolute() {
                 return Err(ParityOverrideError::InvalidLauncherPath);
@@ -113,6 +126,7 @@ impl ParityOverrides {
             cursor: inputs.cursor,
             kiro: inputs.kiro,
             opencode: inputs.opencode,
+            muse: inputs.muse,
             pi: inputs.pi,
         })
     }

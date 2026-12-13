@@ -1,7 +1,7 @@
 # Muse ACP Adapter and Server SDK Worker Wiring Plan
 
 **Plan ID**: `muse-05-adapter-and-server`
-**Status**: Ready (amended round 1)
+**Status**: In Progress (implementation verified; review pending)
 **Design Reference**: `design-docs/specs/design-muse-acp-and-unified-usage.md` (§2.2, §2.3)
 **Created**: 2026-12-13
 **Last Updated**: 2026-12-13
@@ -23,7 +23,7 @@ Wire `MuseAcp` into `crates/services/noko-adapter` (so workflow agent nodes auth
 ### 1. Agent Adapter (`noko-adapter`)
 
 #### `crates/services/noko-adapter/src/agent.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `AgentBackend::KiroAcp` in `crates/services/noko-adapter/src/agent.rs:8-125`.
 ```rust
 pub enum AgentBackend {
@@ -37,7 +37,7 @@ pub enum AgentBackend {
 - `FromStr`: `"museAcpAgent" => Ok(Self::MuseAcp)`
 
 #### `crates/services/noko-adapter/src/agent_routes.rs`, `vendor_options.rs`, `rendering.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `KiroAcp` in `agent_routes.rs:44-58,234-240`, `vendor_options.rs:60-67`, and `rendering.rs:66-79`.
 - `agent_routes::agent_backend`: `Backend::MuseAcpAgent => AgentBackend::MuseAcp`.
 - `agent_routes`: reject authored `effort` for `AgentBackend::MuseAcp` (grouped with `KiroAcp | OpenCodeAcp | PiRpc`). Allow session resume (unlike `OpenCodeAcp`/`PiRpc`).
@@ -45,13 +45,13 @@ Imitate `KiroAcp` in `agent_routes.rs:44-58,234-240`, `vendor_options.rs:60-67`,
 - `rendering::deliverable`: include `AgentBackend::MuseAcp` in system-prompt folding (`"{system}\n\n{prompt}"`).
 
 #### `crates/services/noko-adapter/tests/agent_routes.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `KiroAcp` / `OpenCodeAcp` route tests in `crates/services/noko-adapter/tests/agent_routes.rs:40-46,145-165`.
 
 ### 2. Server Built-in SDK Worker (`noko-server`)
 
 #### `crates/services/noko-server/src/builtin_execution/sdk_worker.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `SdkWorkerKind::Kiro` and `SdkWorkerGrant::kiro_acp` in `crates/services/noko-server/src/builtin_execution/sdk_worker.rs:14-69,118-138,216-240`.
 ```rust
 pub enum SdkWorkerKind {
@@ -73,7 +73,7 @@ impl SdkWorkerGrant {
 - In `authorizes`: include `SdkWorkerKind::Muse` with `Cursor | Kiro | OpenCode | Pi` for `acp_launcher` check (`is_absolute`, `cwd.is_dir`, `safe_acp_launcher`), `base_url.is_none()`, empty `credential` (same as `Cursor | Kiro`), non-empty `default_model`, and `models.contains(&default_model)`.
 
 #### `crates/services/noko-server/src/builtin_execution/sdk_worker/config.rs` and `transport.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 - `config.rs`: include `SdkWorkerKind::Muse` alongside `Cursor | Kiro | OpenCode | Pi` for rejecting `maxTokens`/`systemPromptTemplate` and defaulting omitted `model` to `grant.default_model`.
 - `transport.rs`: include `SdkWorkerKind::Muse` alongside `Cursor | Kiro | OpenCode` constructing `ConfinedAcpExecutor::new(AcpBackend::Muse, ...)` with `.with_muse_allowed_model(config.model.clone())`, mapping `Vendor::MuseAcp`, omitting `KEY` env / `api_key_env` / `tool_policy_preset`, and setting `permissions: PermissionMode::None`.
 
@@ -84,20 +84,20 @@ Imitate the Kiro ACP grant & dispatch tests (`sdk_dispatch_tests.rs:442-486`, `p
 ### 3. Built-in Catalog Registration, Parity Inventory, and Pre-existing Server Dead-Code Cleanup (Amendment Round 1)
 
 #### `crates/services/noko-plugin/src/catalog/data.rs` and `crates/services/noko-plugin/tests/catalog_resolution_contract.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `"noko/kiro-sdk-worker"`, `"noko/opencode-sdk-worker"`, and `"noko/pi-sdk-worker"` in `crates/services/noko-plugin/src/catalog/data.rs:6-55` and `crates/services/noko-plugin/tests/catalog_resolution_contract.rs:68-75,280-299`.
 - In `catalog/data.rs`: insert `"noko/muse-sdk-worker"` in strict lexical order between `"noko/memory-update"` and `"noko/opencode-sdk-worker"`, updating `BUILTIN_WORKFLOW_IDS: [&str; 71]` and its doc comment (`70` -> `71`).
 - In `tests/catalog_resolution_contract.rs`: add `"noko/muse-sdk-worker"` to `EXPECTED_BUILTINS: [&str; 71]` so `exact_plan_builtins_are_sorted_and_available_without_a_registry` passes.
 
 #### `crates/tooling/noko-parity/src/inventory/riela_addons.rs`, `crates/tooling/noko-parity/tests/coverage_negative.rs`, and `testdata/parity/differences/node.toml`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `"riela/opencode-sdk-worker"` and `"riela/pi-sdk-worker"` in `crates/tooling/noko-parity/src/inventory/riela_addons.rs:85,113-121` and `crates/tooling/noko-parity/tests/coverage_negative.rs:300-307`.
 - In `riela_addons.rs`: add `"riela/muse-sdk-worker".to_owned()` to `additions` (Noko-only additions), update `all.len() != 71` (keeping `baseline.len() != 66` and `external.len() != 29` unchanged), and mention Muse in the doc comment on line 85.
 - In `coverage_negative.rs`: update the synthetic `BUILTIN_WORKFLOW_IDS: [&str; 71]` fixture in `addon_catalog_reconciliation_fails_closed` to include `"noko/muse-sdk-worker"`.
 - In `testdata/parity/differences/node.toml:25`: insert `\"noko/muse-sdk-worker\",` in lexical order between `\"noko/memory-update\",` and `\"noko/opencode-sdk-worker\",` in `DIFF-SWEEP2-LIST-ROOTS`.
 
 #### `crates/services/noko-server/src/passkeys/storage.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 - Remove the pre-existing unused `#[cfg(test)] pub(super) fn new(home: &Path, origin: &str)` helper at lines 164-167 (confirmed zero callers across the workspace) so `cargo clippy -p noko-adapter -p noko-server -p noko-plugin -p noko-parity --all-targets -- -D warnings` passes cleanly without suppressing lints or modifying production behavior.
 
 ## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
@@ -124,15 +124,15 @@ Bounded checkpoint amendment addressing all three blockers reported by Wave 5 (`
 
 | Module | File Path | Status | Tests |
 |---|---|---|---|
-| Adapter backend enum | `crates/services/noko-adapter/src/agent.rs` | NOT_STARTED | unit |
-| Adapter routes & options | `crates/services/noko-adapter/src/agent_routes{,.rs,/vendor_options.rs,/rendering.rs}` | NOT_STARTED | `agent_routes` |
-| Adapter route tests | `crates/services/noko-adapter/tests/agent_routes.rs` | NOT_STARTED | nextest |
-| Server SdkWorkerKind/Grant | `crates/services/noko-server/src/builtin_execution/sdk_worker.rs` | NOT_STARTED | `p7_sdk_grants` |
-| Server worker config/transport | `crates/services/noko-server/src/builtin_execution/sdk_worker/{config,transport}.rs` | NOT_STARTED | `sdk_dispatch_tests` |
-| Server tests | `sdk_dispatch_tests.rs`, `tests/p7_sdk_grants.rs` | IMPLEMENTED (re-verify) | nextest |
-| Built-in plugin catalog | `crates/services/noko-plugin/src/catalog/data.rs`, `tests/catalog_resolution_contract.rs` | NOT_STARTED | `catalog_resolution_contract` |
-| Parity addon inventory | `crates/tooling/noko-parity/src/inventory/riela_addons.rs`, `tests/coverage_negative.rs`, `testdata/parity/differences/node.toml` | NOT_STARTED | `coverage_negative` |
-| Server passkeys test cleanup | `crates/services/noko-server/src/passkeys/storage.rs` | NOT_STARTED | clippy |
+| Adapter backend enum | `crates/services/noko-adapter/src/agent.rs` | IMPLEMENTED | unit |
+| Adapter routes & options | `crates/services/noko-adapter/src/agent_routes{,.rs,/vendor_options.rs,/rendering.rs}` | IMPLEMENTED | `agent_routes` |
+| Adapter route tests | `crates/services/noko-adapter/tests/agent_routes.rs` | IMPLEMENTED | nextest |
+| Server SdkWorkerKind/Grant | `crates/services/noko-server/src/builtin_execution/sdk_worker.rs` | IMPLEMENTED | `p7_sdk_grants` |
+| Server worker config/transport | `crates/services/noko-server/src/builtin_execution/sdk_worker/{config,transport}.rs` | IMPLEMENTED | `sdk_dispatch_tests` |
+| Server tests | `sdk_dispatch_tests.rs`, `tests/p7_sdk_grants.rs` | IMPLEMENTED | nextest |
+| Built-in plugin catalog | `crates/services/noko-plugin/src/catalog/data.rs`, `tests/catalog_resolution_contract.rs` | IMPLEMENTED | `catalog_resolution_contract` |
+| Parity addon inventory | `crates/tooling/noko-parity/src/inventory/riela_addons.rs`, `tests/coverage_negative.rs`, `testdata/parity/differences/node.toml` | IMPLEMENTED | `coverage_negative` |
+| Server passkeys test cleanup | `crates/services/noko-server/src/passkeys/storage.rs` | IMPLEMENTED | clippy |
 
 ## Verification Commands
 ```bash
@@ -148,13 +148,15 @@ Expected evidence: all seven commands exit `0` with non-zero executed test count
 
 ## Completion Criteria
 - [x] `AgentBackend::MuseAcp` wired and tested in `noko-adapter`
-- [ ] `"noko/muse-sdk-worker"` registered in `noko-plugin` `BUILTIN_WORKFLOW_IDS` (`71`), `noko-parity` `riela_addons` additions, and `testdata/parity/differences/node.toml`, with `catalog_resolution_contract` and `coverage_negative` passing
-- [ ] `SdkWorkerKind::Muse` and `SdkWorkerGrant::muse_acp` wired and tested in `noko-server` (including canonical `muse_acp_grant_routes_through_catalog_factory` and `p7_sdk_grants`)
-- [ ] Unused `#[cfg(test)] Store::new` removed from `crates/services/noko-server/src/passkeys/storage.rs` so crate clippy exits `0`
-- [ ] All touched `.rs` files remain strictly `< 1000` lines with `#![forbid(unsafe_code)]`, zero `std::env` in library source (`src/`), and zero new `std::env` calls in tests (existing `#[ignore]` smoke test in `tests/p7_sdk_grants.rs` preserved untouched)
-- [ ] All seven verification commands pass with exit code `0`
+- [x] `"noko/muse-sdk-worker"` registered in `noko-plugin` `BUILTIN_WORKFLOW_IDS` (`71`), `noko-parity` `riela_addons` additions, and `testdata/parity/differences/node.toml`, with `catalog_resolution_contract` and `coverage_negative` passing
+- [x] `SdkWorkerKind::Muse` and `SdkWorkerGrant::muse_acp` wired and tested in `noko-server` (including canonical `muse_acp_grant_routes_through_catalog_factory` and `p7_sdk_grants`)
+- [x] Unused `#[cfg(test)] Store::new` removed from `crates/services/noko-server/src/passkeys/storage.rs` so crate clippy exits `0`
+- [x] All touched `.rs` files remain strictly `< 1000` lines with `#![forbid(unsafe_code)]`, zero `std::env` in library source (`src/`), and zero new `std::env` calls in tests (existing `#[ignore]` smoke test in `tests/p7_sdk_grants.rs` preserved untouched)
+- [x] All seven verification commands pass with exit code `0`
 
 ## Progress Log
 - Implemented adapter and server Muse wiring and added scoped route, grant, and canonical dispatch tests. Initial adapter verification passed 115 tests; initial server verification failed the new canonical dispatch test because `noko/muse-sdk-worker` is absent from the built-in catalog. See `tmp/muse-acp-and-unified-usage/muse-05-adapter-and-server/verification-server-lib.log`.
 - The required catalog path `crates/services/noko-plugin/src/catalog/data.rs` is explicitly outside this plan's write scope and non-goals. Resolve the catalog/design ownership conflict before completing dispatch verification. Existing `std::env` calls in the assigned `p7_sdk_grants.rs` live smoke test also prevent the literal zero-`std::env` touched-file criterion.
 - Final-source adapter tests passed 115/115 and grant tests passed 10/10; formatting passed. Server library tests failed with two existing dispatch timeouts and 14 tests not run. Clippy failed on `crates/services/noko-server/src/passkeys/storage.rs:165` (dead code), outside this plan's scope. Complete logs are in `tmp/muse-acp-and-unified-usage/muse-05-adapter-and-server/final-*.log`. Formal reviews remain pending.
+
+- Redispatch amendment: registered the Muse catalog and parity entries and removed the unused test constructor. Current-source adapter 115/115, plugin 15/15, parity 1/1, and server library 16/16 passed; grant 10/10, clippy, and format gates also passed. Seven complete logs: `tmp/muse-acp-and-unified-usage/muse-05-adapter-and-server/redispatch-20261213-080803-gate-{1..7}.log`. Earlier scope blockers were resolved by the amendment.

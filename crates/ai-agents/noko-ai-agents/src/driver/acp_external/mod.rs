@@ -4,6 +4,7 @@
 //! network and process confinement before executing the selected ACP entry point.
 mod handler;
 pub mod handoff;
+pub mod muse;
 pub mod opencode;
 mod setup;
 use handler::Handler;
@@ -47,6 +48,7 @@ pub enum AcpBackend {
     Cursor,
     Kiro,
     OpenCode,
+    Muse,
 }
 
 /// Freshly render a validated host sandbox and report whether workspace writes are denied.
@@ -60,6 +62,7 @@ pub struct ConfinedAcpExecutor {
     launcher: PathBuf,
     cwd: PathBuf,
     opencode_allowed_model: Option<String>,
+    muse_allowed_model: Option<String>,
     seatbelt_profile: Option<SeatbeltProfile>,
     clock: Arc<dyn noko_clock::Clock>,
     token_limit: Option<u64>,
@@ -92,6 +95,12 @@ impl ConfinedAcpExecutor {
         self
     }
 
+    /// Grants one catalog-approved Muse model to this executor.
+    pub fn with_muse_allowed_model(mut self, model: String) -> Self {
+        self.muse_allowed_model = Some(model);
+        self
+    }
+
     pub fn new(
         backend: AcpBackend,
         launcher: PathBuf,
@@ -108,6 +117,7 @@ impl ConfinedAcpExecutor {
             launcher,
             cwd,
             opencode_allowed_model: None,
+            muse_allowed_model: None,
             seatbelt_profile: None,
             clock,
             token_limit: None,
@@ -191,6 +201,7 @@ fn accepts_readonly_preset(has_readonly_profile: bool) -> Result<(), AgentError>
 }
 
 struct AcpSession {
+    backend: AcpBackend,
     conn: Conn,
     child: Child,
     pgid: Option<u32>,
@@ -273,14 +284,16 @@ impl Executor for ConfinedAcpExecutor {
                 && !arguments[1].starts_with('-')
                 && !arguments[1].contains('\0')
                 && arguments[1].len() <= 1024;
-            if (!arguments.is_empty() && !agent_args_allowed)
+            if (!arguments.is_empty()
+                && !agent_args_allowed
+                && !matches!(self.backend, AcpBackend::Muse))
                 || (sandbox_mode.is_some() && self.seatbelt_profile.is_none())
                 || config.extra_env.iter_exposed().any(|(key, _)| {
                     !matches!(self.backend, AcpBackend::OpenCode) || key != "OPENROUTER_API_KEY"
                 })
                 || !config.mcp_servers.is_empty()
                 || config.base_url.is_some()
-                || config.provider_name.is_some()
+                || (config.provider_name.is_some() && !matches!(self.backend, AcpBackend::Muse))
                 || config.api_key_env.is_some()
                 || config.web_search
                 || config.vendor_session_id.as_deref().is_some_and(|id| {
@@ -316,6 +329,7 @@ impl Executor for ConfinedAcpExecutor {
                 (AcpBackend::Cursor, crate::core::Vendor::CursorAcp)
                     | (AcpBackend::Kiro, crate::core::Vendor::KiroAcp)
                     | (AcpBackend::OpenCode, crate::core::Vendor::OpenCodeAcp)
+                    | (AcpBackend::Muse, crate::core::Vendor::MuseAcp)
             ) || config.protocol_version != crate::core::AGENT_PROTOCOL_VERSION
             {
                 return Err(AgentError::InvalidParams("ACP backend mismatch".into()));
@@ -331,12 +345,36 @@ impl Executor for ConfinedAcpExecutor {
                     ));
                 }
             }
+            let muse_plan = if matches!(self.backend, AcpBackend::Muse) {
+                Some(muse::build_launch_plan(
+                    arguments,
+                    config.provider_name.as_deref(),
+                    config.model.as_deref(),
+                    self.muse_allowed_model.as_deref(),
+                    config.vendor_session_id.as_deref(),
+                    config.session_reuse,
+                )?)
+            } else {
+                None
+            };
+            let selected_model = match &muse_plan {
+                Some(plan) => match &plan.resolved_model {
+                    muse::ModelSelection::AgentDefault => None,
+                    muse::ModelSelection::Concrete(model) => Some(model.clone()),
+                },
+                None => config.model.clone(),
+            };
             let executable = self
                 .launcher
                 .to_str()
                 .ok_or_else(|| AgentError::InvalidParams("invalid launcher path".into()))?;
-            let mut argv = vec!["acp".into()];
-            argv.extend(arguments.iter().cloned());
+            let argv = if let Some(plan) = muse_plan {
+                plan.argv
+            } else {
+                let mut argv = vec!["acp".into()];
+                argv.extend(arguments.iter().cloned());
+                argv
+            };
             let child_env = if matches!(self.backend, AcpBackend::OpenCode) {
                 opencode::environment(
                     config.model.as_deref(),
@@ -415,6 +453,7 @@ impl Executor for ConfinedAcpExecutor {
                 })),
             );
             let mut session = AcpSession {
+                backend: self.backend,
                 conn,
                 child,
                 pgid,
@@ -422,7 +461,7 @@ impl Executor for ConfinedAcpExecutor {
                 updates,
                 overflow,
                 id: String::new(),
-                model: config.model.clone(),
+                model: selected_model.clone(),
                 clock: self.clock.clone(),
                 closed: false,
                 prompted: false,
@@ -435,7 +474,7 @@ impl Executor for ConfinedAcpExecutor {
                 setup::Request {
                     backend: self.backend,
                     cwd: &self.cwd,
-                    model: config.model.as_deref(),
+                    model: selected_model.as_deref(),
                     resume: config.vendor_session_id.as_deref(),
                 },
             );
@@ -490,10 +529,12 @@ impl Session for AcpSession {
                 || self.prompted
                 || !input.images.is_empty()
                 || input.output_schema.is_some()
-                || input
-                    .model_override
-                    .as_ref()
-                    .is_some_and(|model| Some(model) != self.model.as_ref())
+                || input.model_override.as_deref().is_some_and(|model| {
+                    self.model.as_deref() != Some(model)
+                        && !(matches!(self.backend, AcpBackend::Muse)
+                            && self.model.is_none()
+                            && model == muse::DEFAULT_MODEL_PLACEHOLDER)
+                })
                 || input.effort_override.is_some()
                 || input.prompt.len() > TEXT_LIMIT
             {
@@ -518,15 +559,20 @@ impl Session for AcpSession {
             };
             let result_and_text = {
                 let call_cancel = CancellationToken::new();
-                let call = self.conn.call(
-                    &call_cancel,
-                    "session/prompt",
-                    json!({"sessionId": self.id, "prompt": [{"type": "text", "text": prompt}]}),
-                );
+                let call_started = AtomicBool::new(false);
+                let call = async {
+                    call_started.store(true, Ordering::Release);
+                    self.conn.call(
+                        &call_cancel,
+                        "session/prompt",
+                        json!({"sessionId": self.id, "prompt": [{"type": "text", "text": prompt}]}),
+                    ).await
+                };
                 tokio::pin!(call);
                 let mut text = String::new();
                 let mut usage: Option<Usage> = None;
                 let mut prompt_reply = None;
+                let mut call_finished = false;
                 let result = loop {
                     // Notifications are queued before the response by the connection reader,
                     // but the response may become ready after recv was polled. Drain them first.
@@ -573,13 +619,16 @@ impl Session for AcpSession {
                                     }
                             }
                         }
-                        reply = &mut call, if prompt_reply.is_none() => prompt_reply = Some(reply.map_err(rpc_error)),
+                        reply = &mut call, if prompt_reply.is_none() => { call_finished = true; prompt_reply = Some(reply.map_err(rpc_error)); },
                     }
                 };
                 if result.is_err() {
                     let _ = self
                         .conn
                         .notify("session/cancel", json!({"sessionId": self.id}));
+                    if call_started.load(Ordering::Acquire) && !call_finished {
+                        let _ = tokio::time::timeout(DEFAULT_KILL_GRACE, &mut call).await;
+                    }
                 }
                 result.map(|reply| (reply, text, usage))
             };

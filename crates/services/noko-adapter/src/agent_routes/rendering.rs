@@ -68,6 +68,7 @@ fn deliverable(backend: AgentBackend, mut composed: Composed) -> Composed {
         backend,
         AgentBackend::CursorAcp
             | AgentBackend::KiroAcp
+            | AgentBackend::MuseAcp
             | AgentBackend::OpenCodeAcp
             | AgentBackend::PiRpc
     ) && let Some(system) = composed.system_prompt.take()
@@ -197,6 +198,9 @@ mod tests {
         let combined = deliverable(AgentBackend::CursorAcp, composed());
         assert_eq!(combined.prompt, "rules\n\nask");
         assert_eq!(combined.system_prompt, None);
+        let muse = deliverable(AgentBackend::MuseAcp, composed());
+        assert_eq!(muse.prompt, "rules\n\nask");
+        assert_eq!(muse.system_prompt, None);
         let separate = deliverable(AgentBackend::Codex, composed());
         assert_eq!(separate.prompt, "ask");
         assert_eq!(separate.system_prompt.as_deref(), Some("rules"));

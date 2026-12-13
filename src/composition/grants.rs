@@ -136,6 +136,7 @@ struct Config {
 struct Providers {
     cursor: Option<Cursor>,
     kiro: Option<Cursor>,
+    muse: Option<Cursor>,
     opencode: Option<OpenCode>,
     pi: Option<OpenCode>,
 }
@@ -343,6 +344,42 @@ pub fn kiro_grant(root: &Path, workflow: WorkflowId) -> Option<SdkWorkerGrant> {
     Some(grant)
 }
 
+/// Load the operator-provisioned Muse ACP launcher and catalog model policy.
+pub fn muse_grant(root: &Path, workflow: WorkflowId) -> Option<SdkWorkerGrant> {
+    let config: Config =
+        toml::from_str(&std::fs::read_to_string(root.join("config.toml")).ok()?).ok()?;
+    let muse = config.providers?.muse?;
+    if !muse.launcher.is_absolute()
+        || !muse.cwd.is_absolute()
+        || !muse.cwd.is_dir()
+        || !safe_acp_launcher(&muse.launcher)
+    {
+        return None;
+    }
+    let models: std::collections::BTreeSet<_> = noko_modelcatalog::manifest_models()
+        .into_iter()
+        .filter(|model| model.backend == noko_modelcatalog::ExecutionBackend::MuseAcp)
+        .map(|model| model.id)
+        .collect();
+    let default_model = noko_modelcatalog::ExecutionBackend::MuseAcp
+        .acp_default_model()?
+        .to_owned();
+    if default_model != "muse" || !models.contains(&default_model) {
+        return None;
+    }
+    let mut grant = SdkWorkerGrant::muse_acp(
+        workflow,
+        muse.launcher,
+        muse.cwd,
+        Duration::from_secs(120),
+        1_048_576,
+        1_048_576,
+    );
+    grant.models = models;
+    grant.default_model = default_model;
+    Some(grant)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -459,6 +496,24 @@ mod tests {
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(kiro_grant(&root, WorkflowId::new("fixture").unwrap()).is_some());
     }
+
+    #[test]
+    fn muse_rejects_world_writable_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let launcher = root.join("launcher");
+        std::fs::write(&launcher, "fixture").unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let config = format!(
+            "[providers.muse]\nlauncher = {:?}\ncwd = {:?}\n",
+            launcher.to_str().unwrap(),
+            root.to_str().unwrap()
+        );
+        std::fs::write(root.join("config.toml"), config).unwrap();
+        assert!(muse_grant(&root, WorkflowId::new("fixture").unwrap()).is_none());
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(muse_grant(&root, WorkflowId::new("fixture").unwrap()).is_some());
+    }
 }
 
 /// Construct the same catalog-scoped grant from a validated parity launcher.
@@ -476,6 +531,7 @@ pub(crate) fn parity_worker_grant(
     let backend = match kind {
         SdkWorkerKind::Cursor => ExecutionBackend::CursorAcp,
         SdkWorkerKind::Kiro => ExecutionBackend::KiroAcp,
+        SdkWorkerKind::Muse => ExecutionBackend::MuseAcp,
         SdkWorkerKind::OpenCode => ExecutionBackend::OpenCodeAcp,
         SdkWorkerKind::Pi => ExecutionBackend::PiRpc,
         _ => return None,
@@ -500,6 +556,14 @@ pub(crate) fn parity_worker_grant(
             1_048_576,
         ),
         SdkWorkerKind::Kiro => SdkWorkerGrant::kiro_acp(
+            workflow,
+            launcher.launcher.clone(),
+            launcher.working_dir.clone(),
+            Duration::from_secs(120),
+            1_048_576,
+            1_048_576,
+        ),
+        SdkWorkerKind::Muse => SdkWorkerGrant::muse_acp(
             workflow,
             launcher.launcher.clone(),
             launcher.working_dir.clone(),

@@ -1,7 +1,7 @@
 # Muse ACP Upstream Workflow, Model Catalog, and Orchestrator Enums Plan
 
 **Plan ID**: `muse-01-workflow-catalog-enums`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-muse-acp-and-unified-usage.md` (§2.1, §2.3)
 **Created**: 2026-12-13
 **Last Updated**: 2026-12-13
@@ -24,7 +24,7 @@ Add the upstream `MuseAcp` backend enum variants to `noko-workflow`, `noko-model
 ### 1. Workflow Backend Enum and Validation (`noko-workflow`)
 
 #### `crates/core/noko-workflow/src/instance.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `Backend::KiroAcpAgent` and `Backend::OpenCodeAcpAgent` in `crates/core/noko-workflow/src/instance.rs:12-45`.
 ```rust
 pub enum Backend {
@@ -37,19 +37,19 @@ pub enum Backend {
 - Include `Self::MuseAcpAgent` in `Backend::cli(&self)`.
 
 #### `crates/core/noko-workflow/src/model/backend_policy.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `serialize_models` in `crates/core/noko-workflow/src/model/backend_policy.rs:19-43`.
 - Add canonical sort key `Backend::MuseAcpAgent => "muse-acp-agent"`.
 
 #### `crates/core/noko-workflow/src/validate/payload_semantics.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `supports_tool_preset` in `crates/core/noko-workflow/src/validate/payload_semantics.rs:8-20`.
 - Group `Backend::MuseAcpAgent` with `Backend::CursorCliAgent | Backend::KiroAcpAgent | Backend::OpenCodeAcpAgent => *preset == ToolPreset::ShellReadonly`.
 
 ### 2. Model Catalog Backend and Built-in Manifest (`noko-modelcatalog`)
 
 #### `crates/services/noko-modelcatalog/src/backend.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `ExecutionBackend::KiroAcp` / `OpenCodeAcp` in `crates/services/noko-modelcatalog/src/backend.rs:5-61`.
 ```rust
 pub enum ExecutionBackend {
@@ -64,29 +64,29 @@ impl ExecutionBackend {
 ```
 
 #### `crates/services/noko-modelcatalog/src/manifest.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `KiroAcp`/`OpenCodeAcp` in `crates/services/noko-modelcatalog/src/manifest.rs:8-23,100-104`.
 - Add `(B::MuseAcp, B::MuseAcp.acp_default_model().unwrap())` to `manifest_models()`.
 - Add `(B::MuseAcp, ProviderKind::AcpAgent { launcher: None })` to `builtin_providers()`.
 
 #### `crates/services/noko-modelcatalog/src/instance.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `crates/services/noko-modelcatalog/src/instance.rs:122-127`.
 - Admit `ExecutionBackend::MuseAcp` under `ProviderKind::AcpAgent { .. }`.
 
 #### `crates/services/noko-modelcatalog/tests/instance_validation.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate the `KiroAcp` / `OpenCodeAcp` assertions in `crates/services/noko-modelcatalog/tests/instance_validation.rs:107-145,206-226`.
 
 ### 3. Orchestrator Archetype Dispatch (`noko-orchestrator`)
 
 #### `crates/services/noko-orchestrator/src/send.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `crates/services/noko-orchestrator/src/send.rs:354-364`.
 - Map `"muse-acp" => Backend::MuseAcpAgent`.
 
 #### `crates/services/noko-orchestrator/tests/archetypes.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `crates/services/noko-orchestrator/tests/archetypes.rs:155-162`.
 - Include `Backend::MuseAcpAgent` in the archetype backend binding test matrix.
 
@@ -112,15 +112,15 @@ Imitate `crates/services/noko-orchestrator/tests/archetypes.rs:155-162`.
 
 | Module | File Path | Status | Tests |
 |---|---|---|---|
-| Workflow Backend enum | `crates/core/noko-workflow/src/instance.rs` | NOT_STARTED | unit |
-| Workflow BackendPolicy | `crates/core/noko-workflow/src/model/backend_policy.rs` | NOT_STARTED | unit |
-| Workflow payload semantics | `crates/core/noko-workflow/src/validate/payload_semantics.rs` | NOT_STARTED | unit |
-| Modelcatalog backend | `crates/services/noko-modelcatalog/src/backend.rs` | NOT_STARTED | integration |
-| Modelcatalog manifest | `crates/services/noko-modelcatalog/src/manifest.rs` | NOT_STARTED | integration |
-| Modelcatalog instance | `crates/services/noko-modelcatalog/src/instance.rs` | NOT_STARTED | integration |
-| Modelcatalog tests | `crates/services/noko-modelcatalog/tests/instance_validation.rs` | NOT_STARTED | integration |
-| Orchestrator send mapping | `crates/services/noko-orchestrator/src/send.rs` | NOT_STARTED | integration |
-| Orchestrator tests | `crates/services/noko-orchestrator/tests/archetypes.rs` | NOT_STARTED | integration |
+| Workflow Backend enum | `crates/core/noko-workflow/src/instance.rs` | IMPLEMENTED | unit |
+| Workflow BackendPolicy | `crates/core/noko-workflow/src/model/backend_policy.rs` | IMPLEMENTED | unit |
+| Workflow payload semantics | `crates/core/noko-workflow/src/validate/payload_semantics.rs` | IMPLEMENTED | unit |
+| Modelcatalog backend | `crates/services/noko-modelcatalog/src/backend.rs` | IMPLEMENTED | integration |
+| Modelcatalog manifest | `crates/services/noko-modelcatalog/src/manifest.rs` | IMPLEMENTED | integration |
+| Modelcatalog instance | `crates/services/noko-modelcatalog/src/instance.rs` | IMPLEMENTED | integration |
+| Modelcatalog tests | `crates/services/noko-modelcatalog/tests/instance_validation.rs` | IMPLEMENTED | integration |
+| Orchestrator send mapping | `crates/services/noko-orchestrator/src/send.rs` | IMPLEMENTED | integration |
+| Orchestrator tests | `crates/services/noko-orchestrator/tests/archetypes.rs` | IMPLEMENTED | integration |
 
 ## Verification Commands
 Run all commands with per-plan isolated target dir:
@@ -134,11 +134,11 @@ CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-workflow -p noko-modelcatal
 Expected evidence: all five commands exit `0` with non-zero executed test counts in `noko-workflow` (`backend_policy`, `preset_must_have_compatible_backend`, `layered_patches`), `noko-modelcatalog::instance_validation`, and `noko-orchestrator::archetypes` (including `web_research_rejects_cursor_binding`), zero clippy warnings, and zero fmt diffs.
 
 ## Completion Criteria
-- [ ] `Backend::MuseAcpAgent` added and serialized/validated in `noko-workflow`
-- [ ] `ExecutionBackend::MuseAcp` (`"muse-acp"`, placeholder `"muse"`) added to `noko-modelcatalog` and tested
-- [ ] `"muse-acp" => Backend::MuseAcpAgent` wired and tested in `noko-orchestrator`
-- [ ] All touched `.rs` files remain strictly `< 1000` lines with zero `unsafe` and zero `std::env`
-- [ ] All verification commands pass with exit code `0`
+- [x] `Backend::MuseAcpAgent` added and serialized/validated in `noko-workflow`
+- [x] `ExecutionBackend::MuseAcp` (`"muse-acp"`, placeholder `"muse"`) added to `noko-modelcatalog` and tested
+- [x] `"muse-acp" => Backend::MuseAcpAgent` wired and tested in `noko-orchestrator`
+- [x] All touched `.rs` files remain strictly `< 1000` lines with zero `unsafe` and zero `std::env`
+- [x] All verification commands pass with exit code `0`
 
 ## Progress Log
-- Pending implementation.
+- 2026-12-13: Implemented workflow, catalog, and orchestrator enum wiring and regression tests. Required scoped verification passed: workflow 5, model catalog 12, archetypes 13, dispatch 1; clippy and fmt passed. Formal review and finalization are downstream.

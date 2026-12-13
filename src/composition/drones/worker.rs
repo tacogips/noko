@@ -38,6 +38,7 @@ pub fn plan(
     let backend = match route.harness.as_deref() {
         Some("cursor-acp") => Backend::CursorCliAgent,
         Some("kiro-acp") => Backend::KiroAcpAgent,
+        Some("muse-acp") => Backend::MuseAcpAgent,
         Some("opencode-acp") => Backend::OpenCodeAcpAgent,
         _ => return Err("worker route does not support metered ACP".into()),
     };

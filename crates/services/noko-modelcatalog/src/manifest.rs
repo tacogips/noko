@@ -11,6 +11,7 @@ pub fn manifest_models() -> Vec<ModelEntry> {
         (B::Codex, "codex"),
         (B::CursorAcp, B::CursorAcp.acp_default_model().unwrap()),
         (B::KiroAcp, B::KiroAcp.acp_default_model().unwrap()),
+        (B::MuseAcp, B::MuseAcp.acp_default_model().unwrap()),
         (B::OpenCodeAcp, B::OpenCodeAcp.acp_default_model().unwrap()),
         (B::PiRpc, B::PiRpc.acp_default_model().unwrap()),
         (B::Antigravity, "antigravity"),
@@ -99,6 +100,7 @@ pub fn builtin_providers() -> Vec<(B, ProviderKind)> {
         ),
         (B::CursorAcp, ProviderKind::AcpAgent { launcher: None }),
         (B::KiroAcp, ProviderKind::AcpAgent { launcher: None }),
+        (B::MuseAcp, ProviderKind::AcpAgent { launcher: None }),
         (B::OpenCodeAcp, ProviderKind::AcpAgent { launcher: None }),
         (B::PiRpc, ProviderKind::AcpAgent { launcher: None }),
         (

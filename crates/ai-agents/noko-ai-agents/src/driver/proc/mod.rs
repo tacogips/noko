@@ -5,6 +5,7 @@ mod spawn;
 
 pub use framer::{BoundedLineFramer, StderrTail};
 pub use group::{exit_code, terminate_process_group};
+pub(crate) use spawn::ProcessGroupGuard;
 pub use spawn::{run_streaming_lines, spawn_piped_group};
 
 use crate::core::{ChildEnvironment, EnvMap};

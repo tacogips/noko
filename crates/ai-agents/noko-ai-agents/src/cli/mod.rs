@@ -32,6 +32,7 @@ pub struct CliIo {
 }
 
 const PI_RPC_WORKING_DIR: &str = "NOKO_PI_RPC_WORKING_DIR";
+const MUSE_ACP_WORKING_DIR: &str = "NOKO_MUSE_ACP_WORKING_DIR";
 const OPENCODE_ACP_WORKING_DIR: &str = "NOKO_OPENCODE_ACP_WORKING_DIR";
 const KIRO_ACP_WORKING_DIR: &str = "NOKO_KIRO_ACP_WORKING_DIR";
 const CURSOR_ACP_WORKING_DIR: &str = "NOKO_CURSOR_ACP_WORKING_DIR";
@@ -128,6 +129,34 @@ pub async fn run(args: Vec<String>, env: EnvMap, io: CliIo, cancel: Cancellation
             let mut stderr = io.stderr;
             let _ = stderr
                 .write_all(b"UsageError: incomplete trusted OpenCode ACP configuration\n")
+                .await;
+            return 2;
+        }
+    }
+    match (
+        env.get("NOKO_MUSE_ACP_CONFINED_LAUNCHER"),
+        env.get(MUSE_ACP_WORKING_DIR),
+    ) {
+        (None, None) => {}
+        (Some(launcher), Some(cwd)) => match ConfinedAcpExecutor::new(
+            AcpBackend::Muse,
+            launcher.into(),
+            cwd.into(),
+            clock.clone(),
+        ) {
+            Ok(muse) => executor = executor.with_muse_acp_launcher(muse),
+            Err(_) => {
+                let mut stderr = io.stderr;
+                let _ = stderr
+                    .write_all(b"UsageError: invalid trusted Muse ACP configuration\n")
+                    .await;
+                return 2;
+            }
+        },
+        _ => {
+            let mut stderr = io.stderr;
+            let _ = stderr
+                .write_all(b"UsageError: incomplete trusted Muse ACP configuration\n")
                 .await;
             return 2;
         }

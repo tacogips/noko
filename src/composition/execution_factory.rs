@@ -248,6 +248,7 @@ pub(crate) async fn build_with_cancel(
                     "noko/typesafe-decision",
                     "noko/cursor-sdk-worker",
                     "noko/kiro-sdk-worker",
+                    "noko/muse-sdk-worker",
                     "noko/opencode-sdk-worker",
                     "noko/pi-sdk-worker",
                 ]

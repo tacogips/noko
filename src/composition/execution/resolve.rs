@@ -761,6 +761,7 @@ pub(crate) fn seed_bundle_into_db(store: &LocalSessionStore, dir: &Path) -> Resu
                 "noko/chat-reply-worker",
                 "noko/cursor-sdk-worker",
                 "noko/kiro-sdk-worker",
+                "noko/muse-sdk-worker",
                 "noko/opencode-sdk-worker",
                 "noko/pi-sdk-worker",
             ]

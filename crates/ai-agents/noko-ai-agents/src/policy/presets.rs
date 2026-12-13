@@ -27,6 +27,7 @@ pub fn supports_preset(vendor: Vendor, preset: ToolPolicyPreset) -> bool {
         Vendor::Cursor | Vendor::CursorAcp => Backend::CursorCliAgent,
         Vendor::KiroAcp => Backend::KiroAcpAgent,
         Vendor::OpenCodeAcp => Backend::OpenCodeAcpAgent,
+        Vendor::MuseAcp => Backend::MuseAcpAgent,
         Vendor::PiRpc => Backend::PiRpcAgent,
         Vendor::CursorApi => Backend::Cursor,
         Vendor::OpenAi => Backend::OpenAi,

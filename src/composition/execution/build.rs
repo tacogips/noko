@@ -202,6 +202,7 @@ pub(super) async fn build_with_actions(
                     for launcher in [
                         ctx.parity_overrides.cursor(),
                         ctx.parity_overrides.kiro(),
+                        ctx.parity_overrides.muse(),
                         ctx.parity_overrides.opencode(),
                     ]
                     .into_iter()
@@ -567,6 +568,7 @@ pub(super) async fn build_with_actions(
                 "noko/typesafe-decision",
                 "noko/cursor-sdk-worker",
                 "noko/kiro-sdk-worker",
+                "noko/muse-sdk-worker",
                 "noko/opencode-sdk-worker",
                 "noko/pi-sdk-worker",
             ]

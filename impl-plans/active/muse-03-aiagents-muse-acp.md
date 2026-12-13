@@ -1,7 +1,7 @@
 # Muse ACP Driver, Vendor Capabilities, and Process-Group Drop Guards Plan
 
 **Plan ID**: `muse-03-aiagents-muse-acp`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-muse-acp-and-unified-usage.md` (§2.1, §2.2, §3.1, §3.4, §5.1, §5.2)
 **Created**: 2026-12-13
 **Last Updated**: 2026-12-13
@@ -24,7 +24,7 @@ Implement the first-class `Vendor::MuseAcp` (`"muse-acp"`) driver inside `crates
 ### 1. Core Vendor, Env, Presets, and Parity Overrides
 
 #### `crates/ai-agents/noko-ai-agents/src/core/vendor.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `Vendor::OpenCodeAcp` / `KiroAcp` in `crates/ai-agents/noko-ai-agents/src/core/vendor.rs:5-109`.
 - Add `Vendor::MuseAcp` immediately after `OpenCodeAcp`; update `Vendor::ALL: [Self; 14]`.
 - `as_str()` => `"muse-acp"`; `default_executable()` => `Some("muse")`; `is_cli()` => `true`.
@@ -34,24 +34,24 @@ Imitate `Vendor::OpenCodeAcp` / `KiroAcp` in `crates/ai-agents/noko-ai-agents/sr
   (Keep `Vendor::Gemini.is_cli() == false` and `Vendor::Gemini.default_executable() == None`.)
 
 #### `crates/ai-agents/noko-ai-agents/src/env.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `resolve_vendor_executable` in `crates/ai-agents/noko-ai-agents/src/env.rs:52-88`.
 - For `Vendor::MuseAcp`, check `env.get("NOKO_MUSE_AGENT_EXECUTABLE")` (non-empty) before falling back to `Vendor::MuseAcp.default_executable()` (`"muse"`). No legacy `RIELA_*` alias.
 
 #### `crates/ai-agents/noko-ai-agents/src/policy/presets.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `supports_preset` in `crates/ai-agents/noko-ai-agents/src/policy/presets.rs:22-38`.
 - Add `Vendor::MuseAcp => Backend::MuseAcpAgent`.
 
 #### `crates/ai-agents/noko-ai-agents/src/parity_overrides.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `opencode`/`kiro` in `crates/ai-agents/noko-ai-agents/src/parity_overrides.rs:16-119`.
 - Add `pub muse: Option<LauncherOverride>` to `ParityOverrideInputs` and private `muse: Option<LauncherOverride>` + `pub fn muse(&self) -> Option<&LauncherOverride>` to `ParityOverrides`, validated under `has_overrides` and absolute-path checks.
 
 ### 2. Shared Drop-Safe Process-Group Guard
 
 #### `crates/ai-agents/noko-ai-agents/src/driver/proc/mod.rs` and `spawn.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `StreamingChild` in `crates/ai-agents/noko-ai-agents/src/driver/proc/spawn.rs:17-47`.
 ```rust
 pub(crate) struct ProcessGroupGuard { /* child: Child, pgid: Option<u32>, armed: bool */ }
@@ -66,17 +66,17 @@ impl ProcessGroupGuard {
 - Export `ProcessGroupGuard` from `driver/proc/mod.rs` and reuse it in `run_streaming_lines` (replacing private `StreamingChild`).
 
 #### `crates/ai-agents/noko-ai-agents/src/driver/lineexchange/mod.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 - Wrap `(child, pgid)` in `ProcessGroupGuard` immediately after `spawn_piped_group`, disarming only after `child.wait()` completes in `stop()`/`close()`.
 
 #### `crates/ai-agents/noko-ai-agents/src/driver/codex/appserver.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 - In `read_rate_limits` (`appserver.rs:81-200`), wrap `(child, pgid)` in `ProcessGroupGuard` immediately after `spawn_piped_group` and disarm only after child reaping completes, so dropping `read_rate_limits` on an outer timeout kills the entire `codex app-server` process group.
 
 ### 3. Muse ACP Submodule (`acp_external/muse.rs`) and Executor Wiring
 
 #### `crates/ai-agents/noko-ai-agents/src/driver/acp_external/muse.rs` (NEW)
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `crates/ai-agents/noko-ai-agents/src/driver/acp_external/opencode.rs` for concise structure.
 ```rust
 pub const DEFAULT_MODEL_PLACEHOLDER: &str = "muse";
@@ -122,7 +122,7 @@ pub fn build_launch_plan(
 - **Canonical argv order**: `["acp"]`, then optional `["--provider", p]`, then optional `["--model", m]` (ONLY for `ModelSelection::Concrete(m)` — NEVER literal `--model muse`), then optional `["--no-session-log"]`.
 
 #### `crates/ai-agents/noko-ai-agents/src/driver/acp_external/mod.rs` and `setup.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `AcpBackend::OpenCode` / `Kiro` in `acp_external/mod.rs` and `acp_external/setup.rs`.
 - Add `pub mod muse;` and `AcpBackend::Muse`.
 - Add `muse_allowed_model: Option<String>` and `pub fn with_muse_allowed_model(mut self, model: String) -> Self` on `ConfinedAcpExecutor`.
@@ -133,7 +133,7 @@ Imitate `AcpBackend::OpenCode` / `Kiro` in `acp_external/mod.rs` and `acp_extern
 - In `acp_external/setup.rs`: map `AcpBackend::Muse => noko_modelcatalog::ExecutionBackend::MuseAcp`.
 
 #### `crates/ai-agents/noko-ai-agents/src/driver/dispatch/mod.rs`, `cli/mod.rs`, and `cli/client.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 - `driver/dispatch/mod.rs`: add `muse_acp: Option<ConfinedAcpExecutor>`, `pub fn with_muse_acp_launcher(mut self, muse: ConfinedAcpExecutor) -> Self`, propagate `acp_session_token_limit`, include `Vendor::MuseAcp` in the budgeted ACP vendor check, and fail closed with `AgentError::InvalidParams("Muse ACP confinement not configured")` when absent.
 - `cli/mod.rs`: add `const MUSE_ACP_WORKING_DIR: &str = "NOKO_MUSE_ACP_WORKING_DIR";` and wire `("NOKO_MUSE_ACP_CONFINED_LAUNCHER", MUSE_ACP_WORKING_DIR)` identically to Cursor/Kiro/OpenCode (`UsageError` exit 2 on incomplete/invalid config).
 - `cli/client.rs`: map `Vendor::MuseAcp => super::MUSE_ACP_WORKING_DIR`.
@@ -141,7 +141,7 @@ Imitate `AcpBackend::OpenCode` / `Kiro` in `acp_external/mod.rs` and `acp_extern
 ### 4. Tests
 
 #### `crates/ai-agents/noko-ai-agents/tests/muse_acp.rs` (NEW), `tests/core_contracts.rs`, `tests/proc_lineexchange.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `crates/ai-agents/noko-ai-agents/tests/acp_external/opencode_acp.rs` for mock launcher ACP scripts.
 
 ## Key Pitfalls and What Not To Do
@@ -171,13 +171,13 @@ Imitate `crates/ai-agents/noko-ai-agents/tests/acp_external/opencode_acp.rs` for
 
 | Module | File Path | Status | Tests |
 |---|---|---|---|
-| Vendor catalog & usage cap | `crates/ai-agents/noko-ai-agents/src/core/vendor.rs` | NOT_STARTED | `core_contracts` |
-| Env & presets & parity | `src/{env,policy/presets,parity_overrides}.rs` | NOT_STARTED | unit + `muse_acp` |
-| Drop-safe ProcessGroupGuard | `src/driver/{proc/spawn,proc/mod,lineexchange/mod,codex/appserver}.rs` | NOT_STARTED | `proc_lineexchange` |
-| Muse ACP launch & validation | `src/driver/acp_external/muse.rs` | NOT_STARTED | unit + `muse_acp` |
-| ACP external & setup wiring | `src/driver/acp_external/{mod,setup}.rs` | NOT_STARTED | `muse_acp` |
-| Dispatch & CLI wiring | `src/driver/dispatch/mod.rs`, `src/cli/{mod,client}.rs` | NOT_STARTED | `muse_acp` |
-| Integration test suites | `tests/{muse_acp,core_contracts,proc_lineexchange}.rs` | NOT_STARTED | nextest |
+| Vendor catalog & usage cap | `crates/ai-agents/noko-ai-agents/src/core/vendor.rs` | IMPLEMENTED | `core_contracts` |
+| Env & presets & parity | `src/{env,policy/presets,parity_overrides}.rs` | IMPLEMENTED | unit + `muse_acp` |
+| Drop-safe ProcessGroupGuard | `src/driver/{proc/spawn,proc/mod,lineexchange/mod,codex/appserver}.rs` | IMPLEMENTED | `proc_lineexchange` |
+| Muse ACP launch & validation | `src/driver/acp_external/muse.rs` | IMPLEMENTED | unit + `muse_acp` |
+| ACP external & setup wiring | `src/driver/acp_external/{mod,setup}.rs` | IMPLEMENTED | `muse_acp` |
+| Dispatch & CLI wiring | `src/driver/dispatch/mod.rs`, `src/cli/{mod,client}.rs` | IMPLEMENTED | `muse_acp` |
+| Integration test suites | `tests/{muse_acp,core_contracts,proc_lineexchange}.rs` | IMPLEMENTED | nextest |
 
 ## Verification Commands
 ```bash
@@ -188,12 +188,18 @@ CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-ai-agents -- --check
 Expected evidence: all three commands exit `0`, every `muse_acp`, `core_contracts`, `proc_lineexchange`, and `acp_external` test passes, zero clippy warnings, zero fmt diffs, and every touched `.rs` file `< 1000` lines.
 
 ## Completion Criteria
-- [ ] `Vendor::MuseAcp`, `env.rs`, `policy/presets.rs`, and `parity_overrides.rs` updated
-- [ ] Shared `ProcessGroupGuard` armed across `StreamingChild`, `LineExchange`, and `codex::appserver::read_rate_limits`
-- [ ] `acp_external/muse.rs` implements strict allowlist and unified `resolve_startup_model` with zero literal `--model muse` emission
-- [ ] `AcpBackend::Muse`, `MultiVendorExecutor::with_muse_acp_launcher`, and `cli/{mod,client}.rs` wired
-- [ ] `tests/muse_acp.rs`, `tests/core_contracts.rs`, and `tests/proc_lineexchange.rs` pass with zero live network/credential access
-- [ ] Every touched `.rs` file `< 1000` lines, `#![forbid(unsafe_code)]`, zero `std::env` in library code
+- [x] `Vendor::MuseAcp`, `env.rs`, `policy/presets.rs`, and `parity_overrides.rs` updated
+- [x] Shared `ProcessGroupGuard` armed across `StreamingChild`, `LineExchange`, and `codex::appserver::read_rate_limits`
+- [x] `acp_external/muse.rs` implements strict allowlist and unified `resolve_startup_model` with zero literal `--model muse` emission
+- [x] `AcpBackend::Muse`, `MultiVendorExecutor::with_muse_acp_launcher`, and `cli/{mod,client}.rs` wired
+- [x] `tests/muse_acp.rs`, `tests/core_contracts.rs`, and `tests/proc_lineexchange.rs` pass with zero live network/credential access
+- [x] Every touched `.rs` file `< 1000` lines, `#![forbid(unsafe_code)]`, zero `std::env` in library code
 
 ## Progress Log
-- Pending implementation.
+- 2026-12-13: Implemented initial Muse vendor, ACP launch planning and routing, parity/CLI wiring, process-group guard, and focused unit/integration coverage. Cargo check passed; required nextest, clippy, format, and complete lifecycle coverage remain in progress. Review and finalization are deferred to subsequent workflow steps.
+
+- 2026-12-13: Preliminary aggregate passed 99/99 and focused Muse suite passed 6/6 before additional overflow/cancellation tests. The new cancellation test fails consistently (1/1 on focused reproduction): the `session/cancel` notification is queued but can be discarded when connection close cancels its writer. `crates/sdk/noko-acp/src/conn.rs` is outside this plan's authorized paths; a delivery acknowledgment or other reliable authorized solution is needed. Logs: `tmp/muse-acp-and-unified-usage/muse-03-aiagents-muse-acp/muse-nextest-02.log` and `cancellation-repro-01.log`. The failing regression remains in place. Muse-specific permission/readonly coverage, full current-source aggregate, clippy and format rechecks remain outstanding.
+
+- 2026-12-13: Resolved the cancellation delivery issue in scope by allowing an already-started, unfinished ACP prompt a bounded grace period to settle after `session/cancel`; the peer-observed cancellation regression passed. Added Muse resume, RPC error, invalid stop reason, frame/text overflow, readiness, dispatch, permission denial, and macOS read-only sandbox tests, including granted execute and denied edit. Final source: required nextest aggregate 106/106 passed (`nextest-final-03.log`), clippy exit 0 (`clippy-final-02.log`), fmt exit 0 (`fmt-final-03.log`); logs reside under `tmp/muse-acp-and-unified-usage/muse-03-aiagents-muse-acp/`. Formal review and workflow finalization remain pending.
+
+- 2026-12-13: Repaired MUSE-03-HIGH-01 by retaining the ACP backend for prompt model validation and accepting the Muse placeholder only for AgentDefault. Direct default/concrete model and inproc Host regressions passed; final required nextest 107/107, clippy exit 0 and fmt exit 0. Logs: `tmp/muse-acp-and-unified-usage/muse-03-aiagents-muse-acp/review-high-01-{nextest,clippy,fmt}-final.log`. Independent review remains pending.

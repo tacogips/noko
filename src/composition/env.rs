@@ -120,6 +120,7 @@ pub(crate) fn parity_overrides(
         openrouter_base_url: env.get("NOKO_PARITY_OPENROUTER_BASE_URL").cloned(),
         cursor: launcher(env, "CURSOR")?,
         kiro: launcher(env, "KIRO")?,
+        muse: launcher(env, "MUSE")?,
         opencode: launcher(env, "OPENCODE")?,
         pi: launcher(env, "PI")?,
     };
@@ -153,6 +154,22 @@ mod tests {
             "NOKO_PARITY_OPENROUTER_BASE_URL".into(),
             "http://example.com/api".into(),
         );
+        assert!(parity_overrides(&env).is_err());
+    }
+
+    #[test]
+    fn muse_override_requires_parity_mode_and_both_paths() {
+        let mut env = noko_sandbox::EnvMap::from([
+            ("NOKO_MUSE_ACP_CONFINED_LAUNCHER".into(), "/tmp/muse".into()),
+            ("NOKO_MUSE_ACP_WORKING_DIR".into(), "/tmp".into()),
+        ]);
+        assert!(parity_overrides(&env).is_err());
+        env.insert("NOKO_PARITY_MODE".into(), "1".into());
+        assert_eq!(
+            parity_overrides(&env).unwrap().muse().unwrap().launcher,
+            PathBuf::from("/tmp/muse")
+        );
+        env.remove("NOKO_MUSE_ACP_WORKING_DIR");
         assert!(parity_overrides(&env).is_err());
     }
 

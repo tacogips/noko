@@ -18,25 +18,25 @@
   },
   "counts": {
     "checkTemplate": 200,
-    "classifyReadiness": 52,
+    "classifyReadiness": 56,
     "classifyTranscriptionFailure": 200,
-    "isCLI": 13,
+    "isCLI": 14,
     "openSessionWithEnv": 200,
     "parseCliClientFlags": 16,
     "reservedRuntimeEnvVars": 1,
     "selectPermissionOption": 200,
-    "supportsMCP": 13,
-    "supportsModels": 13,
-    "supportsPreset": 26,
-    "supportsTranscription": 13,
-    "supportsUsage": 13,
+    "supportsMCP": 14,
+    "supportsModels": 14,
+    "supportsPreset": 28,
+    "supportsTranscription": 14,
+    "supportsUsage": 14,
     "validateProvider": 200
   },
-  "vectorsSha256": "a2d5526f315add5df463710e49fd549fd8b58882b9fa239d3068f3068509bdd0",
+  "vectorsSha256": "029c8012c0d1a8dbf2c281b807bf5f26adde3c20bf06805f007d0b7b2c8a1508",
   "inputs": {
-    "crates/tooling/noko-formal-harness/src/gen/agents_protocol/agent_driver_policy.rs": "f628e45f7971ed78fb10fdf11cae07160825159d0114350cae90f35df865602c",
-    "formal/NokoSpec/Agents/AgentDriverPolicy.lean": "a8e36a1f6ff78ce080f93732fbcda35b9b3233b80fda727be078faffe0e32639",
-    "formal/Oracle/Groups/AgentsProtocol/AgentDriverPolicy.lean": "ce96db47dcfd9fcd33bb09b5d63e04ce112bf075e31a882b12dd519e89593bff",
-    "formal/Oracle/Groups/AgentsProtocol/Codecs/AgentDriverPolicy.lean": "1949dbf39260192fcbd9215f12e5fa8f34bff42c6b6e48dcf0170a51cf4a5ecb"
+    "crates/tooling/noko-formal-harness/src/gen/agents_protocol/agent_driver_policy.rs": "55006aff177a4533529f70bd1b186ca88ccd0a8c20e70007c571e58532c7a075",
+    "formal/NokoSpec/Agents/AgentDriverPolicy.lean": "c8feb9cf7657f49d2fd6396f8c7d96913a6e81c903f7898fb3a7ba79def0a939",
+    "formal/Oracle/Groups/AgentsProtocol/AgentDriverPolicy.lean": "4e5897e5e4287cda148fa314996c81446165e77977e6ffbd3301b2cf93f45241",
+    "formal/Oracle/Groups/AgentsProtocol/Codecs/AgentDriverPolicy.lean": "ae73a089b2cedc0aa2a8ba317d2dc2776b866c35daa30ecb602e30b1663cf99e"
   }
 }

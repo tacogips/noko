@@ -204,7 +204,7 @@ impl noko_ai_agents::executor::Executor for ParityAgentExecutor {
         if self.sandboxed
             && !matches!(
                 config.vendor,
-                Vendor::CursorAcp | Vendor::KiroAcp | Vendor::OpenCodeAcp
+                Vendor::CursorAcp | Vendor::KiroAcp | Vendor::MuseAcp | Vendor::OpenCodeAcp
             )
         {
             return Box::pin(async {
@@ -217,6 +217,7 @@ impl noko_ai_agents::executor::Executor for ParityAgentExecutor {
             && match config.vendor {
                 Vendor::CursorAcp => self.overrides.cursor().is_none(),
                 Vendor::KiroAcp => self.overrides.kiro().is_none(),
+                Vendor::MuseAcp => self.overrides.muse().is_none(),
                 Vendor::OpenCodeAcp => self.overrides.opencode().is_none(),
                 _ => true,
             }
@@ -240,6 +241,7 @@ impl noko_ai_agents::executor::Executor for ParityAgentExecutor {
         let launcher = match config.vendor {
             Vendor::CursorAcp => self.overrides.cursor(),
             Vendor::KiroAcp => self.overrides.kiro(),
+            Vendor::MuseAcp => self.overrides.muse(),
             Vendor::OpenCodeAcp => self.overrides.opencode(),
             Vendor::PiRpc => self.overrides.pi(),
             _ => None,
@@ -289,17 +291,20 @@ fn parity_agent_executor(
     for (backend, launcher) in [
         (AcpBackend::Cursor, overrides.cursor()),
         (AcpBackend::Kiro, overrides.kiro()),
+        (AcpBackend::Muse, overrides.muse()),
         (AcpBackend::OpenCode, overrides.opencode()),
     ] {
         if let Some(launcher) = launcher {
             let name = match backend {
                 AcpBackend::Cursor => "cursor",
                 AcpBackend::Kiro => "kiro",
+                AcpBackend::Muse => "muse",
                 AcpBackend::OpenCode => "opencode",
             };
             let vendor = match backend {
                 AcpBackend::Cursor => noko_ai_agents::core::Vendor::CursorAcp,
                 AcpBackend::Kiro => noko_ai_agents::core::Vendor::KiroAcp,
+                AcpBackend::Muse => noko_ai_agents::core::Vendor::MuseAcp,
                 AcpBackend::OpenCode => noko_ai_agents::core::Vendor::OpenCodeAcp,
             };
             if !launcher.working_dir.is_dir()
@@ -342,6 +347,7 @@ fn parity_agent_executor(
             executor = match backend {
                 AcpBackend::Cursor => executor.with_cursor_acp_launcher(driver),
                 AcpBackend::Kiro => executor.with_kiro_acp_launcher(driver),
+                AcpBackend::Muse => executor.with_muse_acp_launcher(driver),
                 AcpBackend::OpenCode => executor.with_opencode_acp_launcher(driver),
             };
         }
@@ -453,6 +459,12 @@ pub(crate) async fn grants(
             kiro,
         );
     }
+    if let Some(muse) = crate::composition::grants::muse_grant(&ctx.app_root, id.clone()) {
+        grant.sdk_workers.insert(
+            noko_server::builtin_execution::sdk_worker::SdkWorkerKind::Muse,
+            muse,
+        );
+    }
     let kinko_executable = ctx.env.get("PATH").and_then(|paths| {
         std::env::split_paths(paths)
             .filter(|dir| dir.is_absolute())
@@ -491,6 +503,10 @@ pub(crate) async fn grants(
         (
             noko_server::builtin_execution::sdk_worker::SdkWorkerKind::Kiro,
             overrides.kiro(),
+        ),
+        (
+            noko_server::builtin_execution::sdk_worker::SdkWorkerKind::Muse,
+            overrides.muse(),
         ),
         (
             noko_server::builtin_execution::sdk_worker::SdkWorkerKind::OpenCode,

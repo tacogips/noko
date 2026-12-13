@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::time::Duration;
 
 use noko::composition::{
@@ -174,4 +176,68 @@ async fn host_recovers_remote_drone_through_enrolled_delegator() {
     assert_eq!(reason, "NodeLost");
     cancel.cancel();
     host.join().await.unwrap();
+}
+
+#[cfg(unix)]
+async fn usage_probe(
+    vendor: noko_ai_agents::core::Vendor,
+    executable: &str,
+    output: &str,
+) -> noko_mesh::rpc::AiQuotaHeadroom {
+    use noko_mesh::telemetry::QuotaProbe;
+    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(executable);
+    std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", output)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let probe = noko::composition::mesh::SubscriptionQuotaProbe {
+        vendors: vec![vendor],
+        env: [("PATH".into(), dir.path().display().to_string())].into(),
+        clock: Arc::new(noko_clock::SystemClock),
+    };
+    let mut results = probe.quotas().await;
+    assert_eq!(results.len(), 1);
+    results.remove(0)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kiro_zero_capacity_without_percentage_is_limited() {
+    let result = usage_probe(
+        noko_ai_agents::core::Vendor::KiroAcp,
+        "kiro-cli",
+        "Trial credits: 0/0",
+    )
+    .await;
+    assert_eq!(result.vendor, "kiro-acp");
+    assert_eq!(result.remaining_ratio, 0.0);
+    assert!(result.rate_limited);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kiro_zero_capacity_with_percentage_is_limited() {
+    let result = usage_probe(
+        noko_ai_agents::core::Vendor::KiroAcp,
+        "kiro-cli",
+        "Credits (0 of 0 covered in plan), 0%",
+    )
+    .await;
+    assert_eq!(result.vendor, "kiro-acp");
+    assert_eq!(result.remaining_ratio, 0.0);
+    assert!(result.rate_limited);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn muse_reports_measured_headroom() {
+    let result = usage_probe(
+        noko_ai_agents::core::Vendor::MuseAcp,
+        "muse",
+        r#"{"allowance":{"fiveHour":{"usedPercent":40},"weekly":{"usedPercent":75}}}"#,
+    )
+    .await;
+    assert_eq!(result.vendor, "muse-acp");
+    assert_eq!(result.remaining_ratio, 0.25);
+    assert!(!result.rate_limited);
 }

@@ -1,7 +1,7 @@
 # Formal AgentDriverPolicy Spec, Oracle, Harness, and Vector Refresh Plan
 
 **Plan ID**: `muse-07-formal-policy-vectors`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-muse-acp-and-unified-usage.md` (§2.3, §3.1, §5.3)
 **Created**: 2026-12-13
 **Last Updated**: 2026-12-13
@@ -24,7 +24,7 @@ Keep the Lean 4 `NokoSpec.Agents.AgentDriverPolicy` specification, its Oracle ha
 ### 1. Lean 4 Formal Spec and Oracle (`formal/`)
 
 #### `formal/NokoSpec/Agents/AgentDriverPolicy.lean`
-**Status**: NOT_STARTED
+**Status**: Implemented
 Imitate `openCodeAcp` and `piRpc` in `formal/NokoSpec/Agents/AgentDriverPolicy.lean:6-36`.
 - Add `museAcp` to `inductive Vendor`, `inductive DriverTarget`, `def dispatch` (`| .museAcp => .museAcp`), and `def isCLI` (`| ... | .museAcp => true`).
 - Update `def supportsUsage : Vendor -> Bool` to:
@@ -32,7 +32,7 @@ Imitate `openCodeAcp` and `piRpc` in `formal/NokoSpec/Agents/AgentDriverPolicy.l
 - Keep all existing theorems (`cursor_acp_is_a_separate_cli_driver`, `dispatch_total_and_injective`, `mcp_implies_cli`, etc.) compiling with zero warnings and zero `sorry`/`admit`.
 
 #### `formal/Oracle/Groups/AgentsProtocol/AgentDriverPolicy.lean` and `Codecs/AgentDriverPolicy.lean`
-**Status**: NOT_STARTED
+**Status**: Implemented
 Imitate `openCodeAcp` / `piRpc` in `formal/Oracle/Groups/AgentsProtocol/AgentDriverPolicy.lean:85-90` and `Codecs/AgentDriverPolicy.lean:20-65`.
 - Add `.museAcp` encode/decode codec arms for `Vendor` and `DriverTarget`.
 - Include `museAcp` in oracle smoke cases for `dispatch`, `isCLI`, and `supportsUsage` (alongside `kiroAcp`, `antigravity`, `gemini` returning `true` for `supportsUsage`).
@@ -40,19 +40,19 @@ Imitate `openCodeAcp` / `piRpc` in `formal/Oracle/Groups/AgentsProtocol/AgentDri
 ### 2. Rust Formal Harness Adapter and Generator (`noko-formal-harness`)
 
 #### `crates/tooling/noko-formal-harness/src/adapters/agents_protocol/agent_driver_policy.rs`
-**Status**: NOT_STARTED
+**Status**: Implemented
 Imitate `"openCodeAcp" => Vendor::OpenCodeAcp` at line 142.
 - Add `"museAcp" => Vendor::MuseAcp` in `vendor(...)`.
 
 #### `crates/tooling/noko-formal-harness/src/gen/agents_protocol/agent_driver_policy.rs`
-**Status**: NOT_STARTED
+**Status**: Implemented
 Imitate `"openCodeAcp"` at line 10.
 - Add `"museAcp"` to `const VENDORS: &[&str]`.
 
 ### 3. Scoped Regenerated Replay, Registry, and Manifest Artifacts (`testdata/formal/`)
 
 #### `testdata/formal/Agents.AgentDriverPolicy.jsonl`, `testdata/formal/Agents.AgentDriverPolicy.manifest.json`, `testdata/formal/registry.json`, and `testdata/formal/manifest.sha256.json`
-**Status**: NOT_STARTED
+**Status**: Implemented
 - Adding `museAcp` and updated `supportsUsage` smoke examples in `formal/Oracle/Groups/AgentsProtocol/AgentDriverPolicy.lean` changes example counts exported by `noko-oracle --registry-json` (`dispatch`, `isCLI`, `supportsUsage`).
 - Refresh `testdata/formal/registry.json` via `noko-formal-vectors update-registry --oracle formal/.lake/build/bin/noko-oracle` after `mise run formal:oracle-build`.
 - Regenerate ONLY `testdata/formal/Agents.AgentDriverPolicy.jsonl` and its sidecar `testdata/formal/Agents.AgentDriverPolicy.manifest.json` (plus the updated `testdata/formal/manifest.sha256.json` tracking both `registry.json` and the regenerated module artifacts) via `mise run formal:vectors -- --module Agents.AgentDriverPolicy`.
@@ -72,12 +72,12 @@ Imitate `"openCodeAcp"` at line 10.
 
 | Module | File Path | Status | Tests |
 |---|---|---|---|
-| Lean AgentDriverPolicy spec | `formal/NokoSpec/Agents/AgentDriverPolicy.lean` | NOT_STARTED | `formal:oracle-build` |
-| Lean Oracle handler & codecs | `formal/Oracle/Groups/AgentsProtocol/{AgentDriverPolicy,Codecs/AgentDriverPolicy}.lean` | NOT_STARTED | `registry_snapshot` |
-| Harness adapter | `crates/tooling/noko-formal-harness/src/adapters/agents_protocol/agent_driver_policy.rs` | NOT_STARTED | `replay_available_vectors` |
-| Harness generator | `crates/tooling/noko-formal-harness/src/gen/agents_protocol/agent_driver_policy.rs` | NOT_STARTED | `manifest_is_current` |
-| Scoped vectors & sidecar | `testdata/formal/Agents.AgentDriverPolicy.{jsonl,manifest.json}` | NOT_STARTED | `verify-manifest` |
-| Registry & root manifest | `testdata/formal/{registry.json,manifest.sha256.json}` | NOT_STARTED | `registry_snapshot`, `verify-manifest` |
+| Lean AgentDriverPolicy spec | `formal/NokoSpec/Agents/AgentDriverPolicy.lean` | Implemented | `formal:oracle-build` |
+| Lean Oracle handler & codecs | `formal/Oracle/Groups/AgentsProtocol/{AgentDriverPolicy,Codecs/AgentDriverPolicy}.lean` | Implemented | `registry_snapshot` |
+| Harness adapter | `crates/tooling/noko-formal-harness/src/adapters/agents_protocol/agent_driver_policy.rs` | Implemented | `replay_available_vectors` |
+| Harness generator | `crates/tooling/noko-formal-harness/src/gen/agents_protocol/agent_driver_policy.rs` | Implemented | `manifest_is_current` |
+| Scoped vectors & sidecar | `testdata/formal/Agents.AgentDriverPolicy.{jsonl,manifest.json}` | Implemented | `verify-manifest` |
+| Registry & root manifest | `testdata/formal/{registry.json,manifest.sha256.json}` | Implemented | `registry_snapshot`, `verify-manifest` |
 
 ## Verification Commands
 ```bash
@@ -92,11 +92,11 @@ CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-formal-harness -- --check
 Expected evidence: all seven commands exit `0`; oracle builds cleanly with zero warnings/sorry; `testdata/formal/registry.json`, `testdata/formal/Agents.AgentDriverPolicy.{jsonl,manifest.json}`, and `testdata/formal/manifest.sha256.json` reflect `museAcp` and updated `supportsUsage`; `verify-manifest`, `replay_available_vectors`, `manifest_is_current`, and `live_registry_matches_snapshot` pass.
 
 ## Completion Criteria
-- [ ] `formal/NokoSpec/Agents/AgentDriverPolicy.lean` and Oracle handler/codecs updated with `museAcp` and updated `supportsUsage`
-- [ ] `noko-formal-harness` adapter and generator updated with `"museAcp"`
-- [ ] `testdata/formal/registry.json` refreshed via `update-registry` from the rebuilt Lean oracle
-- [ ] `testdata/formal/Agents.AgentDriverPolicy.{jsonl,manifest.json}` and `testdata/formal/manifest.sha256.json` refreshed via `mise run formal:vectors -- --module Agents.AgentDriverPolicy`
-- [ ] `verify-manifest`, `replay_available_vectors`, `manifest_is_current`, `NOKO_FORMAL_ORACLE=1 --test registry_snapshot`, and `cargo fmt` exit `0`
+- [x] `formal/NokoSpec/Agents/AgentDriverPolicy.lean` and Oracle handler/codecs updated with `museAcp` and updated `supportsUsage`
+- [x] `noko-formal-harness` adapter and generator updated with `"museAcp"`
+- [x] `testdata/formal/registry.json` refreshed via `update-registry` from the rebuilt Lean oracle
+- [x] `testdata/formal/Agents.AgentDriverPolicy.{jsonl,manifest.json}` and `testdata/formal/manifest.sha256.json` refreshed via `mise run formal:vectors -- --module Agents.AgentDriverPolicy`
+- [x] `verify-manifest`, `replay_available_vectors`, `manifest_is_current`, `NOKO_FORMAL_ORACLE=1 --test registry_snapshot`, and `cargo fmt` exit `0`
 
 ## Progress Log
-- Pending implementation.
+- 2026-12-13: Implemented Muse ACP formal policy, codecs, smoke cases, and harness vendor domain; refreshed the registry and scoped vectors. All seven plan verification gates passed; replay/manifest: 2 tests, live registry: 3 tests. Crate-scoped Clippy also passed. Logs: `tmp/muse-acp-and-unified-usage/muse-07-formal-policy-vectors/gate-{1..8}.log`. Independent review and workflow finalization remain pending.

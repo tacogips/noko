@@ -297,14 +297,14 @@ fn rejects_missing_and_bad_run_evidence() {
 fn addon_catalog_reconciliation_fails_closed() {
     use noko_parity::inventory::riela_addons::{EXCLUDED, parse, reconcile_d20};
     let mut source = String::from("public enum RielaBuiltinAddonCatalog {\n");
-    let mut data = String::from("pub const BUILTIN_WORKFLOW_IDS: [&str; 70] = [\n");
+    let mut data = String::from("pub const BUILTIN_WORKFLOW_IDS: [&str; 71] = [\n");
     for i in 0..66 {
         source.push_str(&format!(
             ".init(name: \"riela/builtin-{i}\", version: \"1\"),\n"
         ));
         data.push_str(&format!("\"noko/builtin-{i}\",\n"));
     }
-    data.push_str("\"noko/kiro-sdk-worker\",\"noko/opencode-sdk-worker\",\"noko/pi-sdk-worker\",\"noko/typesafe-decision\",];\nconst RETAINED: [(&str, OfficialBinding); 29] = [\n");
+    data.push_str("\"noko/kiro-sdk-worker\",\"noko/muse-sdk-worker\",\"noko/opencode-sdk-worker\",\"noko/pi-sdk-worker\",\"noko/typesafe-decision\",];\nconst RETAINED: [(&str, OfficialBinding); 29] = [\n");
     for i in 0..29 {
         source.push_str(&format!(
             ".init(name: \"riela/external-{i}\", version: \"1\"),\n"

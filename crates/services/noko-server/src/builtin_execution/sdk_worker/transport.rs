@@ -125,7 +125,10 @@ pub async fn execute(
             }
             (Vendor::PiRpc, Box::new(executor))
         }
-        SdkWorkerKind::Cursor | SdkWorkerKind::Kiro | SdkWorkerKind::OpenCode => {
+        SdkWorkerKind::Cursor
+        | SdkWorkerKind::Kiro
+        | SdkWorkerKind::Muse
+        | SdkWorkerKind::OpenCode => {
             if config.system_prompt.is_some()
                 || config.max_tokens.is_some()
                 || grant.base_url.is_some()
@@ -137,6 +140,7 @@ pub async fn execute(
                 match grant.kind {
                     SdkWorkerKind::Cursor => AcpBackend::Cursor,
                     SdkWorkerKind::Kiro => AcpBackend::Kiro,
+                    SdkWorkerKind::Muse => AcpBackend::Muse,
                     SdkWorkerKind::OpenCode => AcpBackend::OpenCode,
                     _ => return Err(failure()),
                 },
@@ -147,6 +151,8 @@ pub async fn execute(
             .map_err(|_| failure())?;
             let executor = if grant.kind == SdkWorkerKind::OpenCode {
                 executor.with_opencode_allowed_model(config.model.clone())
+            } else if grant.kind == SdkWorkerKind::Muse {
+                executor.with_muse_allowed_model(config.model.clone())
             } else {
                 executor
             };
@@ -154,6 +160,7 @@ pub async fn execute(
                 match grant.kind {
                     SdkWorkerKind::Cursor => Vendor::CursorAcp,
                     SdkWorkerKind::Kiro => Vendor::KiroAcp,
+                    SdkWorkerKind::Muse => Vendor::MuseAcp,
                     SdkWorkerKind::OpenCode => Vendor::OpenCodeAcp,
                     _ => return Err(failure()),
                 },
@@ -164,7 +171,7 @@ pub async fn execute(
     let mut env = EnvMap::new();
     if !matches!(
         vendor,
-        Vendor::CursorAcp | Vendor::KiroAcp | Vendor::OpenCodeAcp | Vendor::PiRpc
+        Vendor::CursorAcp | Vendor::KiroAcp | Vendor::MuseAcp | Vendor::OpenCodeAcp | Vendor::PiRpc
     ) {
         env.insert(KEY.into(), grant.credential.expose_secret().into());
     }
@@ -188,7 +195,11 @@ pub async fn execute(
         provider_name: None,
         api_key_env: (!matches!(
             vendor,
-            Vendor::CursorAcp | Vendor::KiroAcp | Vendor::OpenCodeAcp | Vendor::PiRpc
+            Vendor::CursorAcp
+                | Vendor::KiroAcp
+                | Vendor::MuseAcp
+                | Vendor::OpenCodeAcp
+                | Vendor::PiRpc
         ))
         .then(|| KEY.into()),
         effort: None,
@@ -197,7 +208,11 @@ pub async fn execute(
         // confine tools that do not request permission.
         tool_policy_preset: (!matches!(
             vendor,
-            Vendor::CursorAcp | Vendor::KiroAcp | Vendor::OpenCodeAcp | Vendor::PiRpc
+            Vendor::CursorAcp
+                | Vendor::KiroAcp
+                | Vendor::MuseAcp
+                | Vendor::OpenCodeAcp
+                | Vendor::PiRpc
         ))
         .then_some(ToolPolicyPreset::NoTools),
         permissions: if vendor == Vendor::OpenCodeAcp {

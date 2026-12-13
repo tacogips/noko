@@ -490,6 +490,8 @@ pub(super) async fn run(
             super::KIRO_ACP_WORKING_DIR
         } else if options.agent.is_none() && vendor == Vendor::PiRpc {
             super::PI_RPC_WORKING_DIR
+        } else if options.agent.is_none() && vendor == Vendor::MuseAcp {
+            super::MUSE_ACP_WORKING_DIR
         } else if options.agent.is_none() && vendor == Vendor::OpenCodeAcp {
             super::OPENCODE_ACP_WORKING_DIR
         } else {

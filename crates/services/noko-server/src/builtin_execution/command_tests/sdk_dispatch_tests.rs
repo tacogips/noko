@@ -543,6 +543,138 @@ for line in sys.stdin:
 
 #[cfg(unix)]
 #[tokio::test]
+async fn muse_acp_grant_routes_through_catalog_factory() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, mut host, _, _) = fixture();
+    host.ports.timeout = Duration::from_secs(15);
+    let root = temp.path().canonicalize().unwrap();
+    let launcher = root.join("fixture-launcher");
+    std::fs::write(&launcher, r##"#!/usr/bin/python3
+import json, os, sys
+assert sys.argv[1:] == ['acp', '--model', 'model-a']
+assert 'PATH' not in os.environ
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get('method')
+    if method == 'initialize': result = {'protocolVersion': 1}
+    elif method == 'session/new':
+        assert os.path.realpath(m['params']['cwd']) == os.getcwd()
+        result = {'sessionId': 'test'}
+    elif method == 'session/set_model':
+        raise AssertionError('placeholder model must not trigger session/set_model')
+    elif method == 'session/prompt':
+        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'test','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'factory-reply'}}}}), flush=True)
+        result = {'stopReason':'end_turn'}
+    else: continue
+    print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}), flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workflow_dir = root.join("workflows/flow");
+    std::fs::create_dir_all(&workflow_dir).unwrap();
+    std::fs::write(workflow_dir.join("workflow.json"), serde_json::to_vec(&json!({"id":"flow","nodes":[{"id":"sdk","kind":"plugin","pluginId":"noko/muse-sdk-worker","version":"1","config":{"promptTemplate":"hello"}}],"steps":[{"id":"s","nodeId":"sdk"}]})).unwrap()).unwrap();
+    let catalog = Arc::new(Catalog::new(
+        root.join("project"),
+        root.clone(),
+        MutableRegistry::new(root.join("temporary-workflows"), root.clone()),
+    ));
+    let origin = catalog
+        .resolve(&WorkflowQuery {
+            scope: WorkflowScope::Auto,
+            name: "flow".into(),
+            origin_id: None,
+            include_deactivated: false,
+        })
+        .unwrap()
+        .candidate
+        .origin_id;
+    let workflow_id = WorkflowId::new("flow").unwrap();
+    let mut grant = host
+        .ports
+        .grants
+        .remove(&("origin".into(), workflow_id.clone()))
+        .unwrap();
+    let mut muse = SdkWorkerGrant::muse_acp(
+        workflow_id.clone(),
+        launcher,
+        root.clone(),
+        Duration::from_secs(15),
+        4096,
+        4096,
+    );
+    muse.models.insert("model-a".into());
+    muse.default_model = "model-a".into();
+    grant.sdk_workers.insert(SdkWorkerKind::Muse, muse);
+    host.ports
+        .grants
+        .insert((origin.clone(), workflow_id.clone()), grant);
+    let factory = Arc::new(InlineCatalogFactory {
+        catalog,
+        selectors: [("flow".into(), (origin, workflow_id.clone()))].into(),
+        plugins: noko_workflow::validate::PluginCatalog {
+            allowed: [PluginId::new(SdkWorkerKind::Muse.id()).unwrap()].into(),
+        },
+        actions: vec![],
+        max_loop_iterations: 0,
+        ports: InlineDispatchPorts {
+            clock: host.ports.clock.clone(),
+            monitored: Arc::new(Ports),
+            monitored_factory: None,
+            output: Arc::new(Ports),
+            projector: Arc::new(Ports),
+            plugin_resolver: None,
+            plugin_executor: None,
+            distributed: None,
+            inputs: Default::default(),
+        },
+    });
+    let composed = catalog_execution_factory(factory, Arc::new(Ports), host.ports).unwrap();
+    let trusted = composed.resolve("flow", None).unwrap();
+    let workflow = DefaultValidator
+        .validate(
+            trusted.definition,
+            &ValidationContext {
+                catalog: &trusted.catalog,
+                actions: &trusted.actions,
+            },
+        )
+        .unwrap();
+    let driver = composed.driver(&workflow, &trusted.payloads).unwrap();
+    let now = chrono::Utc::now();
+    let sid = SessionId::new("session").unwrap();
+    let snapshot = SessionSnapshot {
+        session_id: sid.clone(),
+        root_session_id: sid,
+        parent_session_id: None,
+        workflow_id,
+        status: SessionStatus::Running,
+        failure_kind: None,
+        current_step_id: None,
+        created_at: now,
+        updated_at: now,
+        executions: vec![],
+        messages: vec![],
+        variables: json!({}),
+        recovery_lineage: None,
+        metadata: json!({}),
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        driver.execute_and_validate(
+            &workflow.steps[0],
+            &snapshot,
+            &ExecutionId::new("attempt").unwrap(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.accepted_output["text"], "factory-reply");
+    assert_eq!(outcome.accepted_output["executionBackend"], "museAcpAgent");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn opencode_acp_grant_routes_through_catalog_factory() {
     use std::os::unix::fs::PermissionsExt;
     let (temp, mut host, _, _) = fixture();

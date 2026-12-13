@@ -27,6 +27,7 @@ fn serialize_models<S: Serializer>(
         Backend::ClaudeCodeAgent => "claude-code-agent",
         Backend::CursorCliAgent => "cursor-cli-agent",
         Backend::KiroAcpAgent => "kiro-acp-agent",
+        Backend::MuseAcpAgent => "muse-acp-agent",
         Backend::OpenCodeAcpAgent => "opencode-acp-agent",
         Backend::PiRpcAgent => "pi-rpc-agent",
         Backend::AntigravityAgent => "antigravity-agent",
@@ -83,6 +84,18 @@ mod tests {
     #[test]
     fn backend_policy_constraints() {
         let p: BackendPolicy = serde_json::from_value(json!({"allowed":["codex-agent"],"preferred":["codex-agent"],"modelByBackend":["codex-agent","model"]})).unwrap();
+        let sorted: BackendPolicy = serde_json::from_value(json!({"allowed":["opencode-acp-agent", "muse-acp-agent", "kiro-acp-agent"], "preferred":[], "modelByBackend":["opencode-acp-agent","o", "museAcpAgent","m", "kiro-acp-agent","k"]})).unwrap();
+        assert_eq!(
+            serde_json::to_value(sorted).unwrap()["modelByBackend"],
+            json!([
+                "kiro-acp-agent",
+                "k",
+                "muse-acp-agent",
+                "m",
+                "opencode-acp-agent",
+                "o"
+            ])
+        );
         assert!(p.valid(false, None));
         assert!(!p.valid(true, None));
         assert!(!p.valid(false, Some("shared")));

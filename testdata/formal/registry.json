@@ -4583,7 +4583,7 @@
       "args": [
         "x"
       ],
-      "examples": 5,
+      "examples": 6,
       "fn": "dispatch",
       "group": "AgentsProtocol",
       "module": "Agents.AgentDriverPolicy"
@@ -4592,7 +4592,7 @@
       "args": [
         "x"
       ],
-      "examples": 5,
+      "examples": 6,
       "fn": "isCLI",
       "group": "AgentsProtocol",
       "module": "Agents.AgentDriverPolicy"
@@ -4619,7 +4619,7 @@
       "args": [
         "x"
       ],
-      "examples": 2,
+      "examples": 6,
       "fn": "supportsUsage",
       "group": "AgentsProtocol",
       "module": "Agents.AgentDriverPolicy"

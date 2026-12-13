@@ -11,6 +11,7 @@ pub enum AgentBackend {
     CursorCli,
     CursorAcp,
     KiroAcp,
+    MuseAcp,
     OpenCodeAcp,
     PiRpc,
     Antigravity,
@@ -30,6 +31,7 @@ impl AgentBackend {
             Self::CursorCli => Vendor::Cursor,
             Self::CursorAcp => Vendor::CursorAcp,
             Self::KiroAcp => Vendor::KiroAcp,
+            Self::MuseAcp => Vendor::MuseAcp,
             Self::OpenCodeAcp => Vendor::OpenCodeAcp,
             Self::PiRpc => Vendor::PiRpc,
             Self::Antigravity => Vendor::Antigravity,
@@ -56,6 +58,7 @@ impl AgentBackend {
             Self::ClaudeCode => "Claude Code",
             Self::CursorCli | Self::CursorAcp => "Cursor",
             Self::KiroAcp => "Kiro ACP",
+            Self::MuseAcp => "Muse ACP",
             Self::OpenCodeAcp => "OpenCode ACP",
             Self::PiRpc => "Pi RPC",
             Self::Antigravity => "Antigravity",
@@ -77,6 +80,7 @@ impl FromStr for AgentBackend {
             "cursorCliAgent" => Ok(Self::CursorCli),
             "cursorAcpAgent" => Ok(Self::CursorAcp),
             "kiroAcpAgent" => Ok(Self::KiroAcp),
+            "museAcpAgent" => Ok(Self::MuseAcp),
             "opencodeAcpAgent" => Ok(Self::OpenCodeAcp),
             "piRpcAgent" => Ok(Self::PiRpc),
             "antigravityAgent" => Ok(Self::Antigravity),
@@ -101,6 +105,7 @@ mod tests {
             ("cursorCliAgent", Vendor::Cursor),
             ("cursorAcpAgent", Vendor::CursorAcp),
             ("kiroAcpAgent", Vendor::KiroAcp),
+            ("museAcpAgent", Vendor::MuseAcp),
             ("opencodeAcpAgent", Vendor::OpenCodeAcp),
             ("piRpcAgent", Vendor::PiRpc),
             ("antigravityAgent", Vendor::Antigravity),
@@ -111,6 +116,9 @@ mod tests {
         ] {
             assert_eq!(name.parse::<AgentBackend>().unwrap().vendor(), vendor);
         }
+        let muse = "museAcpAgent".parse::<AgentBackend>().unwrap();
+        assert_eq!(muse.label(), "Muse ACP");
+        assert!(muse.resumes_vendor_session());
         for name in [
             "openCodeAgent",
             "codex",

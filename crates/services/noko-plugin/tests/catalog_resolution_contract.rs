@@ -18,7 +18,7 @@ use noko_plugin::{
 use semver::Version;
 
 // Expected identifiers from the Phase 6 catalog contract.
-const EXPECTED_BUILTINS: [&str; 70] = [
+const EXPECTED_BUILTINS: [&str; 71] = [
     "noko/private-workflow",
     "noko/workflow-create-register-run",
     "noko/chat-reply-worker",
@@ -68,6 +68,7 @@ const EXPECTED_BUILTINS: [&str; 70] = [
     "noko/kv-set",
     "noko/kv-get",
     "noko/kiro-sdk-worker",
+    "noko/muse-sdk-worker",
     "noko/opencode-sdk-worker",
     "noko/pi-sdk-worker",
     "noko/kv-delete",

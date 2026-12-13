@@ -40,7 +40,11 @@ pub fn parse(
     }
     if matches!(
         grant.kind,
-        SdkWorkerKind::Cursor | SdkWorkerKind::Kiro | SdkWorkerKind::OpenCode | SdkWorkerKind::Pi
+        SdkWorkerKind::Cursor
+            | SdkWorkerKind::Kiro
+            | SdkWorkerKind::Muse
+            | SdkWorkerKind::OpenCode
+            | SdkWorkerKind::Pi
     ) && (config.contains_key("maxTokens") || config.contains_key("systemPromptTemplate"))
     {
         return Err(invalid());
@@ -50,6 +54,7 @@ pub fn parse(
             grant.kind,
             SdkWorkerKind::Cursor
                 | SdkWorkerKind::Kiro
+                | SdkWorkerKind::Muse
                 | SdkWorkerKind::OpenCode
                 | SdkWorkerKind::Pi
         ) =>

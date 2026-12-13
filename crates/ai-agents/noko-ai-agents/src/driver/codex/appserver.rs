@@ -87,8 +87,8 @@ pub async fn read_rate_limits(
     use crate::{
         core::{AgentError, ChildEnvironment},
         driver::proc::{
-            BoundedLineFramer, DEFAULT_KILL_GRACE, MAX_STREAM_LINE_BYTES, READ_CHUNK_BYTES,
-            StderrTail, spawn_piped_group, terminate_process_group,
+            BoundedLineFramer, DEFAULT_KILL_GRACE, MAX_STREAM_LINE_BYTES, ProcessGroupGuard,
+            READ_CHUNK_BYTES, StderrTail, spawn_piped_group, terminate_process_group,
         },
     };
     use noko_acp::conn::{AdmissionFuture, Conn, ConnHandler, Disposition, NotificationFuture};
@@ -115,7 +115,7 @@ pub async fn read_rate_limits(
     if cancel.is_cancelled() {
         return Err(AgentError::Cancelled);
     }
-    let (mut child, pgid) = spawn_piped_group(
+    let (child, pgid) = spawn_piped_group(
         executable,
         &["app-server".into()],
         None,
@@ -123,7 +123,8 @@ pub async fn read_rate_limits(
         &ChildEnvironment::new(),
     )
     .map_err(|error| AgentError::Process(error.to_string()))?;
-    let stdout = child.stdout.take().expect("piped stdout");
+    let mut child = ProcessGroupGuard::new(child, pgid);
+    let stdout = child.child_mut().stdout.take().expect("piped stdout");
     let stdin = child.stdin.take().expect("piped stdin");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let overflow = Arc::new(AtomicBool::new(false));
@@ -192,7 +193,9 @@ pub async fn read_rate_limits(
         terminate_process_group(pgid, DEFAULT_KILL_GRACE, clock.as_ref()).await;
     }
     let _ = child.kill().await;
-    let _ = child.wait().await;
+    if child.wait().await.is_ok() {
+        child.disarm();
+    }
     stderr_task.abort();
     let _ = stderr_task.await;
     result

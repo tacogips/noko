@@ -282,6 +282,7 @@ async fn run(
         "claude-code" => noko_workflow::instance::Backend::ClaudeCodeAgent,
         "cursor-acp" => noko_workflow::instance::Backend::CursorCliAgent,
         "kiro-acp" => noko_workflow::instance::Backend::KiroAcpAgent,
+        "muse-acp" => noko_workflow::instance::Backend::MuseAcpAgent,
         "pi-rpc" => noko_workflow::instance::Backend::PiRpcAgent,
         "openai" => noko_workflow::instance::Backend::OpenAi,
         "anthropic" => noko_workflow::instance::Backend::Anthropic,

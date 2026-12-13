@@ -155,6 +155,7 @@ fn web_research_rejects_cursor_binding() {
         Backend::Cursor,
         Backend::CursorCliAgent,
         Backend::KiroAcpAgent,
+        Backend::MuseAcpAgent,
         Backend::OpenCodeAcpAgent,
         Backend::PiRpcAgent,
     ] {
@@ -165,6 +166,20 @@ fn web_research_rejects_cursor_binding() {
         assert!(error.contains("web-research"));
         assert!(error.contains(&name));
     }
+}
+
+#[test]
+fn shell_check_accepts_muse_binding() {
+    let bound = Archetypes::load()
+        .unwrap()
+        .bind(
+            ArchetypeKind::ShellCheck,
+            noko_workflow::instance::Backend::MuseAcpAgent,
+            "muse",
+        )
+        .unwrap();
+    let payload = bound.payloads.values().next().unwrap();
+    assert_eq!(payload["executionBackend"], "muse-acp-agent");
 }
 
 #[test]

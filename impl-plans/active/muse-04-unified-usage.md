@@ -1,7 +1,7 @@
 # Unified Per-Vendor Subscription Usage Interface Plan
 
 **Plan ID**: `muse-04-unified-usage`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-muse-acp-and-unified-usage.md` (§3.1–§3.6, §4, §5.1–§5.3)
 **Created**: 2026-12-13
 **Last Updated**: 2026-12-13
@@ -24,7 +24,7 @@ Replace the two-vendor `crates/ai-agents/noko-ai-agents/src/utilities/usage/mod.
 ### 1. Core Unified Model, Trait, Context, and Registry (`utilities/usage/mod.rs`)
 
 #### `crates/ai-agents/noko-ai-agents/src/utilities/usage/mod.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate dyn-compatible `BoxFuture` traits in `crates/ai-agents/noko-ai-agents/src/executor.rs:21-51` and `StreamingHttpTransport` in `src/driver/httpturn/transport.rs:104-144`.
 ```rust
 pub type RateLimitSnapshot = SubscriptionUsage;
@@ -107,7 +107,7 @@ pub trait SubscriptionUsageProvider: Send + Sync {
 ### 2. Zero-Unsafe Bounded Runner and File Reader (`utilities/usage/runner.rs`)
 
 #### `crates/ai-agents/noko-ai-agents/src/utilities/usage/runner.rs` (NEW)
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Imitate `driver/proc/spawn.rs` (`ProcessGroupGuard`, `spawn_piped_group`, `terminate_process_group`).
 - `DefaultUsageCommandRunner`:
   - Uses `0700` temp working dir when `spec.cwd.is_none()`.
@@ -121,28 +121,28 @@ Imitate `driver/proc/spawn.rs` (`ProcessGroupGuard`, `spawn_piped_group`, `termi
 ### 3. Five Per-Vendor Providers
 
 #### `crates/ai-agents/noko-ai-agents/src/utilities/usage/muse.rs` (NEW)
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Reference `/Users/taco/gits/tacogips/ai-usage-gauge/crates/ai-usage-core/src/rate_limits/muse.rs` (read-only).
 - `MuseUsageProvider` (`Vendor::MuseAcp`): invokes `<muse> usage --json` via `ctx.commands` (`resolve_vendor_executable`).
 - Pure `parse_muse_usage_json(raw: &str, now: DateTime<Utc>) -> Result<SubscriptionUsage, UsageFetchError>` and `classify_muse_error(output: &str) -> UsageErrorCode`.
 - Handle `allowance` (`tier | planType | plan_type`, `observedAtMs | observed_at_ms | observedAt | observed_at`, `window | fiveHour | five_hour`, `weekly`, epoch ms `>= 1e12` vs sec `< 1e12` vs RFC3339), absent `allowance` with `reason == "server_sent_no_usage"` -> `Available` snapshot with 5h + weekly at `0.0%` used / `100.0%` remaining / `resets_at: None`, `"not_logged_in" | "api_key" | "no_allowance"` -> `CredentialsMissing`, `"unauthorized" | "token_expired"` -> `Unauthorized`, else error classification (`source: UsageSource::CliJson`).
 
 #### `crates/ai-agents/noko-ai-agents/src/utilities/usage/claude.rs` (NEW)
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Reference existing `utilities/usage/mod.rs:79-135` AND `/Users/taco/gits/tacogips/ai-usage-gauge/crates/ai-usage-core/src/rate_limits/claude.rs` (read-only).
 - `ClaudeUsageProvider` (`Vendor::ClaudeCode`):
   - `CliStdio`: `LineExchange` (now drop-guarded) `control_request: get_usage` -> `source: UsageSource::CliStdio`.
   - `OAuthApi`: reads `<CLAUDE_CONFIG_DIR|HOME/.claude>/.credentials.json` via `ctx.files`, checks `expires_at <= now_ms` (`TokenExpired`), calls `GET https://api.anthropic.com/api/oauth/usage` via `ctx.http.send_buffered_to(..., Destination::Public, 1_048_576, &cancel)` with redacted `SecretString` bearer header and `anthropic-beta: oauth-2025-04-20`, parses `five_hour`, `seven_day`, `extra_usage` (`CreditUnit::Usd`, cents `/ 100.0`) -> `source: UsageSource::OAuthApi`.
 
 #### `crates/ai-agents/noko-ai-agents/src/utilities/usage/codex.rs` (NEW)
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Reference existing `driver/codex/appserver.rs:81` AND `/Users/taco/gits/tacogips/ai-usage-gauge/crates/ai-usage-core/src/rate_limits/codex.rs` (read-only).
 - `CodexUsageProvider` (`Vendor::Codex`):
   - `AppServerStdio`: `appserver::read_rate_limits` (now drop-guarded) -> `source: UsageSource::CliStdio`.
   - `WhamApiWithFallback`: reads `<CODEX_HOME|HOME/.codex>/auth.json` via `ctx.files`, calls `GET https://chatgpt.com/backend-api/wham/usage` via `ctx.http.send_buffered_to(..., Destination::Public, 1_048_576, &cancel)`, parses `rate_limit.{primary_window, secondary_window}`, `plan_type`, `credits`; on non-cancelled API failure falls back to bounded reverse-line scan of up to 10 newest `<CODEX_HOME>/sessions/**/*.jsonl` (`event_msg`/`token_count`/`rate_limits`, discarding expired windows `resets_at <= now`) returning `status: UsageStatus::Stale`, `source: UsageSource::SessionFallback`.
 
 #### `crates/ai-agents/noko-ai-agents/src/utilities/usage/gemini.rs` (NEW)
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Reference `/Users/taco/gits/tacogips/ai-usage-gauge/crates/ai-usage-core/src/rate_limits/gemini.rs` (read-only).
 - `GeminiUsageProvider::new(vendor: Vendor)` registered for BOTH `Vendor::Antigravity` and `Vendor::Gemini` (resolving executable via `ctx.executable_override` -> `NOKO_ANTIGRAVITY_AGENT_EXECUTABLE` / `RIELA_ANTIGRAVITY_AGENT_EXECUTABLE` -> `"agy"`).
 - Uses `ctx.commands` with `watch_status_file` (`status.json`), `--settings '{"statusLine":{"type":"command","command":"umask 077; /bin/cat > status.tmp && /bin/mv -f status.tmp status.json"}}'`, `TERM=xterm-256color`, `NO_COLOR=1`.
@@ -150,7 +150,7 @@ Reference `/Users/taco/gits/tacogips/ai-usage-gauge/crates/ai-usage-core/src/rat
 - Pure `parse_gemini_status_json(vendor: Vendor, value: &Value, now: DateTime<Utc>) -> Result<SubscriptionUsage, UsageFetchError>` validating `product == "antigravity"`, `plan_tier`, `quota["gemini-5h"]` (18,000s), `quota["gemini-weekly"]` (604,800s), skipping `disabled: true`, validating `remaining_fraction in 0.0..=1.0`, `utilization_pct = (1.0 - remaining_fraction) * 100.0`, `reset_time` or `reset_in_seconds`.
 
 #### `crates/ai-agents/noko-ai-agents/src/utilities/usage/kiro.rs` (NEW)
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 Reference `/Users/taco/gits/tacogips/ai-usage-gauge/crates/ai-usage-core/src/rate_limits/kiro.rs` (read-only).
 - `KiroUsageProvider` (`Vendor::KiroAcp`): invokes `<kiro-cli> chat --v2 --no-interactive /usage`, retrying once without `--v2` when non-zero output references `--v2` + unknown/unrecognized option.
 - Pure `strip_ansi(&str) -> String`, `parse_kiro_usage_text(&str, DateTime<Utc>) -> Result<SubscriptionUsage, UsageFetchError>`, `classify_kiro_error(&str) -> UsageErrorCode`.
@@ -164,11 +164,11 @@ Reference `/Users/taco/gits/tacogips/ai-usage-gauge/crates/ai-usage-core/src/rat
 ### 4. CLI JSON Formatting and Deterministic Test Suites
 
 #### `crates/ai-agents/noko-ai-agents/src/cli/commands.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 - Update `"subscription-usage"` JSON mapping (line 134): keep all existing keys (`vendor`, `status` via `u.status.as_str()`, `limitHit`, `nextResetAt`, `windows` with `kind` adding `"billingCycle"`, `minutes`, `utilizationPct`, `resetsAt`, `limitHit`) and append `planTier`, `source`, `capturedAt`, `credits`, and per-window `windowSeconds`, `remainingPct`, `used`, `limit`.
 
 #### `crates/ai-agents/noko-ai-agents/tests/cli_and_usage/{main,usage,muse_usage,gemini_usage,kiro_usage,usage_contract,usage_process_group}.rs`
-**Status**: NOT_STARTED
+**Status**: IMPLEMENTED
 - Register the 5 new modules in `tests/cli_and_usage/main.rs`, preserve all existing tests in `usage.rs`, and implement full deterministic mock-command / mock-HTTP / mock-file coverage.
 
 ## Key Pitfalls and What Not To Do
@@ -202,14 +202,14 @@ Reference `/Users/taco/gits/tacogips/ai-usage-gauge/crates/ai-usage-core/src/rat
 
 | Module | File Path | Status | Tests |
 |---|---|---|---|
-| Core usage types & trait | `crates/ai-agents/noko-ai-agents/src/utilities/usage/mod.rs` | NOT_STARTED | `usage`, `usage_contract` |
-| Safe runner & file reader | `crates/ai-agents/noko-ai-agents/src/utilities/usage/runner.rs` | NOT_STARTED | `usage_process_group`, `gemini_usage` |
-| Muse provider | `crates/ai-agents/noko-ai-agents/src/utilities/usage/muse.rs` | NOT_STARTED | `muse_usage` |
-| Claude provider | `crates/ai-agents/noko-ai-agents/src/utilities/usage/claude.rs` | NOT_STARTED | `usage`, `usage_contract` |
-| Codex provider | `crates/ai-agents/noko-ai-agents/src/utilities/usage/codex.rs` | NOT_STARTED | `usage`, `usage_contract` |
-| Gemini provider | `crates/ai-agents/noko-ai-agents/src/utilities/usage/gemini.rs` | NOT_STARTED | `gemini_usage` |
-| Kiro provider | `crates/ai-agents/noko-ai-agents/src/utilities/usage/kiro.rs` | NOT_STARTED | `kiro_usage` |
-| CLI JSON & integration tests | `src/cli/commands.rs`, `tests/cli_and_usage/*.rs` | NOT_STARTED | `cli_and_usage` |
+| Core usage types & trait | `crates/ai-agents/noko-ai-agents/src/utilities/usage/mod.rs` | IMPLEMENTED | `usage`, `usage_contract` |
+| Safe runner & file reader | `crates/ai-agents/noko-ai-agents/src/utilities/usage/runner.rs` | IMPLEMENTED | `usage_process_group`, `gemini_usage` |
+| Muse provider | `crates/ai-agents/noko-ai-agents/src/utilities/usage/muse.rs` | IMPLEMENTED | `muse_usage` |
+| Claude provider | `crates/ai-agents/noko-ai-agents/src/utilities/usage/claude.rs` | IMPLEMENTED | `usage`, `usage_contract` |
+| Codex provider | `crates/ai-agents/noko-ai-agents/src/utilities/usage/codex.rs` | IMPLEMENTED | `usage`, `usage_contract` |
+| Gemini provider | `crates/ai-agents/noko-ai-agents/src/utilities/usage/gemini.rs` | IMPLEMENTED | `gemini_usage` |
+| Kiro provider | `crates/ai-agents/noko-ai-agents/src/utilities/usage/kiro.rs` | IMPLEMENTED | `kiro_usage` |
+| CLI JSON & integration tests | `src/cli/commands.rs`, `tests/cli_and_usage/*.rs` | IMPLEMENTED | `cli_and_usage` |
 
 ## Verification Commands
 ```bash
@@ -221,11 +221,15 @@ CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-ai-agents -- --check
 Expected evidence: all four commands exit `0`, every `muse_usage`, `gemini_usage`, `kiro_usage`, `usage_contract`, `usage_process_group`, `usage`, and `noko-archtest` test passes with zero `EnvIsolation` / `FileLengthLimit` / `UnsafeCodeBoundary` violations.
 
 ## Completion Criteria
-- [ ] `SubscriptionUsageProvider`, `SubscriptionUsage` (`RateLimitSnapshot`), `UsageContext`, and `UsageRegistry` implemented with zero `std::env` and zero `unsafe`
-- [ ] All five vendor providers (Claude, Codex, Gemini/Antigravity, Kiro, Muse) implemented and aligned with read-only `ai-usage-gauge` semantics and design divergences
-- [ ] Backward-compatible `subscription_usage(...)` and `cli/commands.rs` JSON output preserve existing callers
-- [ ] Live `agy` `status.json` polling, drop-safe process-group cleanup, and Kiro zero-capacity-first normalization verified by deterministic tests
-- [ ] Every touched `.rs` file `< 1000` lines and all verification commands exit `0`
+- [x] `SubscriptionUsageProvider`, `SubscriptionUsage` (`RateLimitSnapshot`), `UsageContext`, and `UsageRegistry` implemented with zero `std::env` and zero `unsafe`
+- [x] All five vendor providers (Claude, Codex, Gemini/Antigravity, Kiro, Muse) implemented and aligned with read-only `ai-usage-gauge` semantics and design divergences
+- [x] Backward-compatible `subscription_usage(...)` and `cli/commands.rs` JSON output preserve existing callers
+- [x] Live `agy` `status.json` polling, drop-safe process-group cleanup, and Kiro zero-capacity-first normalization verified by deterministic tests
+- [x] Every touched `.rs` file `< 1000` lines and all verification commands exit `0`
 
 ## Progress Log
-- Pending implementation.
+- 2026-12-13: Added the normalized model, context, registry scaffolding, provider modules, command runner, CLI mapping, and initial deterministic tests. An intermediate `noko-ai-agents` nextest aggregate passed 70 tests (log: `tmp/muse-acp-and-unified-usage/muse-04-unified-usage/nextest-attempt-01.log`). Implementation remains incomplete: runner lifecycle and edge-case coverage, injected-clock polling, provider mock matrices, compatibility integration, and the remaining required gates still need work. The aggregate predates subsequent changes and is not final verification.
+
+- 2026-12-13: Implemented the remaining providers, injected credential reader, bounded traversal and Codex session tail reads, status polling and process cleanup tests. Current-source gates passed: ai-agents nextest 79/79 (`nextest-final-05.log`), architecture nextest 45/45 (`archtest-final-05.log`), clippy (`clippy-final-06.log`), and fmt (`fmt-final-04.log`); logs are under `tmp/muse-acp-and-unified-usage/muse-04-unified-usage/`. Independent integrity and implementation review remain pending.
+
+- 2026-12-13: Redispatch repaired usage runner reaping, guard disarming and polling, provider normalization and error mapping, and deterministic regressions. Fresh gates: ai-agents nextest 82/82 (`redispatch-nextest.log`), architecture nextest 45/45 (`redispatch-archtest.log`), clippy (`redispatch-clippy.log`), and fmt (`redispatch-fmt.log`); logs are under `tmp/muse-acp-and-unified-usage/muse-04-unified-usage/`. Independent test-integrity and adversarial reviews remain pending.

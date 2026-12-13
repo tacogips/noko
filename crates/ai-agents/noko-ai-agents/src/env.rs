@@ -57,6 +57,13 @@ pub fn resolve_vendor_executable(
     if let Some(value) = explicit.filter(|value| !value.is_empty()) {
         return Ok(value.to_owned());
     }
+    if vendor == Vendor::MuseAcp
+        && let Some(value) = env
+            .get("NOKO_MUSE_AGENT_EXECUTABLE")
+            .filter(|value| !value.is_empty())
+    {
+        return Ok(value.clone());
+    }
     let aliases = match vendor {
         Vendor::ClaudeCode => Some((
             "NOKO_CLAUDE_CODE_AGENT_EXECUTABLE",

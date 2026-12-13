@@ -7,6 +7,7 @@ pub enum ExecutionBackend {
     Codex,
     CursorAcp,
     KiroAcp,
+    MuseAcp,
     #[serde(rename = "opencode-acp")]
     OpenCodeAcp,
     PiRpc,
@@ -18,11 +19,12 @@ pub enum ExecutionBackend {
     TypeSafe,
 }
 impl ExecutionBackend {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::CursorAcp,
         Self::KiroAcp,
+        Self::MuseAcp,
         Self::OpenCodeAcp,
         Self::PiRpc,
         Self::Antigravity,
@@ -37,6 +39,7 @@ impl ExecutionBackend {
         match self {
             Self::CursorAcp => Some("cursor"),
             Self::KiroAcp => Some("kiro"),
+            Self::MuseAcp => Some("muse"),
             Self::OpenCodeAcp => Some("opencode"),
             Self::PiRpc => Some("pi"),
             _ => None,
@@ -48,6 +51,7 @@ impl ExecutionBackend {
             Self::Codex => "codex",
             Self::CursorAcp => "cursor-acp",
             Self::KiroAcp => "kiro-acp",
+            Self::MuseAcp => "muse-acp",
             Self::OpenCodeAcp => "opencode-acp",
             Self::PiRpc => "pi-rpc",
             Self::Antigravity => "antigravity",

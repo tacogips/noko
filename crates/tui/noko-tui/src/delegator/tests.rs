@@ -53,7 +53,7 @@ fn caps() -> SandboxCaps {
     }
 }
 #[tokio::test]
-async fn six_mock_harnesses_reuse_exact_delta_and_expire() {
+async fn seven_mock_harnesses_reuse_exact_delta_and_expire() {
     let mut redactor = Redactor::new();
     redactor.register_secret("synthetic-secret");
     let mut d = Delegator::new(HarnessId::Codex, 1, caps(), caps());
@@ -65,6 +65,7 @@ async fn six_mock_harnesses_reuse_exact_delta_and_expire() {
         HarnessId::Cursor,
         HarnessId::OpenCode,
         HarnessId::Kiro,
+        HarnessId::Muse,
     ] {
         d.switch(h, caps(), &redactor, &mut mock).await.unwrap();
 
@@ -83,7 +84,7 @@ async fn six_mock_harnesses_reuse_exact_delta_and_expire() {
         HarnessHandoffPlan::ResumeNativeDelta {
             acp_session_id: id,
             from_turn_exclusive: 1,
-            to_turn_inclusive: 6
+            to_turn_inclusive: 7
         }
     );
     assert_eq!(
@@ -93,7 +94,8 @@ async fn six_mock_harnesses_reuse_exact_delta_and_expire() {
             "3:turn [REDACTED]",
             "4:turn [REDACTED]",
             "5:turn [REDACTED]",
-            "6:turn [REDACTED]"
+            "6:turn [REDACTED]",
+            "7:turn [REDACTED]"
         ]
     );
     assert_eq!(
@@ -111,7 +113,7 @@ async fn six_mock_harnesses_reuse_exact_delta_and_expire() {
     assert!(matches!(
         plan,
         HarnessHandoffPlan::FreshSessionWithSummary {
-            new_session_id: 7,
+            new_session_id: 8,
             ..
         }
     ));
@@ -123,7 +125,7 @@ async fn fencing_failures_and_monotonic_caps() {
     let mut m = Mock::default();
     d.begin_turn().unwrap();
     assert_eq!(
-        d.switch(HarnessId::Gemini, caps(), &redactor, &mut m).await,
+        d.switch(HarnessId::Muse, caps(), &redactor, &mut m).await,
         Err(HandoffError::TurnInFlight)
     );
     d.finish_turn(
@@ -143,7 +145,7 @@ async fn fencing_failures_and_monotonic_caps() {
         network: false,
         ..caps()
     };
-    d.switch(HarnessId::Gemini, restricted, &redactor, &mut m)
+    d.switch(HarnessId::Muse, restricted, &redactor, &mut m)
         .await
         .unwrap();
     assert_eq!(d.effective_caps(), restricted);

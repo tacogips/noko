@@ -161,11 +161,6 @@ impl State {
 }
 
 impl Store {
-    #[cfg(test)]
-    pub(super) fn new(home: &Path, origin: &str) -> Result<Self, PasskeyError> {
-        Self::at_root(&home.join(".noko/web-auth"), origin)
-    }
-
     pub(super) fn at_root(root: &Path, origin: &str) -> Result<Self, PasskeyError> {
         if !root.is_absolute()
             || root == Path::new("/")

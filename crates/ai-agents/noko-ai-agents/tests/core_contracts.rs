@@ -44,6 +44,7 @@ fn vendor_capabilities_and_catalog_are_closed() {
         Vendor::CursorAcp,
         Vendor::KiroAcp,
         Vendor::OpenCodeAcp,
+        Vendor::MuseAcp,
         Vendor::PiRpc,
         Vendor::Antigravity,
         Vendor::CursorApi,
@@ -62,13 +63,16 @@ fn vendor_capabilities_and_catalog_are_closed() {
     for vendor in Vendor::ALL {
         assert_eq!(Vendor::from_str(vendor.as_str()), Ok(vendor));
     }
-    assert_eq!(Vendor::ALL.iter().filter(|v| v.is_cli()).count(), 8);
+    assert_eq!(Vendor::ALL.iter().filter(|v| v.is_cli()).count(), 9);
     assert_eq!(
         Vendor::ALL.iter().filter(|v| v.supports_models()).count(),
         5
     );
     assert!(Vendor::from_str("opencode").is_err());
     assert_eq!(Vendor::OpenCodeAcp.default_executable(), Some("opencode"));
+    assert_eq!(Vendor::MuseAcp.default_executable(), Some("muse"));
+    assert!(Vendor::MuseAcp.supports_usage());
+    assert_eq!(Vendor::ALL.iter().filter(|v| v.supports_usage()).count(), 6);
     assert_eq!(Vendor::PiRpc.default_executable(), Some("pi"));
     assert_eq!(Vendor::PiRpc.as_str(), "pi-rpc");
     assert!(Vendor::PiRpc.is_cli());
