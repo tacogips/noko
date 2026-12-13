@@ -1,0 +1,509 @@
+//! Shared helpers, staged read-only snapshot builder, and deterministic fault-injection IO
+//! for the `turso_compat` probe suite.
+use noko_fsafe::shared_wal;
+use noko_sqlitex::turso::NoFollowIo;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::num::NonZero;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use turso::core::io::{FileId, FileSyncType, SharedWalLockKind, SharedWalMappedRegion};
+use turso::core::{
+    Buffer, Clock, Completion, Connection, Database, DatabaseOpts, File as TursoFile, IO,
+    LimboError, MemoryIO, MonotonicInstant, OpenFlags, SqliteDialect, Value, WallClockInstant,
+};
+
+pub fn open_db(
+    path: &Path,
+    flags: OpenFlags,
+    opts: DatabaseOpts,
+    io: Arc<dyn IO>,
+) -> Result<Arc<Database>, LimboError> {
+    let path_str = path.to_str().expect("valid utf-8 path");
+    Database::open_file_with_flags(io, path_str, flags, opts, None, Arc::new(SqliteDialect))
+}
+
+pub fn open_rw_nofollow(
+    path: &Path,
+    opts: DatabaseOpts,
+) -> Result<(Arc<Database>, Arc<Connection>), LimboError> {
+    let io = Arc::new(NoFollowIo::new(
+        path.to_str().unwrap().to_owned(),
+        true,
+        false,
+        None,
+    ));
+    let db = open_db(path, OpenFlags::Create, opts, io)?;
+    let conn = db.connect()?;
+    Ok((db, conn))
+}
+
+pub fn open_ro_nofollow(
+    path: &Path,
+    flags: OpenFlags,
+) -> Result<(Arc<Database>, Arc<Connection>), LimboError> {
+    let io = Arc::new(
+        NoFollowIo::new(path.to_str().unwrap().to_owned(), true, true, None).with_read_only(),
+    );
+    let db = open_db(path, flags, DatabaseOpts::new(), io)?;
+    let conn = db.connect()?;
+    Ok((db, conn))
+}
+
+pub fn exec(conn: &Arc<Connection>, sql: &str) -> Result<(), LimboError> {
+    conn.execute(sql)
+}
+
+pub fn exec_batch(conn: &Arc<Connection>, sql: &str) -> Result<(), LimboError> {
+    conn.prepare_execute_batch(sql)
+}
+
+pub fn query_rows(conn: &Arc<Connection>, sql: &str) -> Result<Vec<Vec<Value>>, LimboError> {
+    let Some(mut stmt) = conn.query(sql)? else {
+        return Ok(Vec::new());
+    };
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(row.get_values().cloned().collect());
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+pub fn query_rows_bound(
+    conn: &Arc<Connection>,
+    sql: &str,
+    params: &[Value],
+) -> Result<Vec<Vec<Value>>, LimboError> {
+    let mut stmt = conn.prepare(sql)?;
+    for (idx, val) in params.iter().enumerate() {
+        let pos = NonZero::new(idx + 1).expect("1-based bind index");
+        stmt.bind_at(pos, val.clone())?;
+    }
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(row.get_values().cloned().collect());
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+pub fn query_i64(conn: &Arc<Connection>, sql: &str) -> Result<i64, LimboError> {
+    let rows = query_rows(conn, sql)?;
+    match rows.first().and_then(|r| r.first()) {
+        Some(Value::Numeric(turso::core::Numeric::Integer(v))) => Ok(*v),
+        other => Err(LimboError::InternalError(format!(
+            "expected integer row from `{sql}`, got {other:?}"
+        ))),
+    }
+}
+
+pub fn query_string(conn: &Arc<Connection>, sql: &str) -> Result<String, LimboError> {
+    let rows = query_rows(conn, sql)?;
+    match rows.first().and_then(|r| r.first()) {
+        Some(Value::Text(t)) => Ok(t.as_str().to_owned()),
+        other => Err(LimboError::InternalError(format!(
+            "expected text row from `{sql}`, got {other:?}"
+        ))),
+    }
+}
+
+pub fn checkpoint_truncate(conn: &Arc<Connection>) -> Result<(i64, i64, i64), LimboError> {
+    let rows = query_rows(conn, "PRAGMA wal_checkpoint(TRUNCATE)")?;
+    let row = rows
+        .first()
+        .ok_or_else(|| LimboError::InternalError("missing wal_checkpoint row".into()))?;
+    let as_i64 = |v: &Value| match v {
+        Value::Numeric(turso::core::Numeric::Integer(n)) => Ok(*n),
+        other => Err(LimboError::InternalError(format!(
+            "expected int in checkpoint row, got {other:?}"
+        ))),
+    };
+    Ok((as_i64(&row[0])?, as_i64(&row[1])?, as_i64(&row[2])?))
+}
+
+pub fn snapshot_dir(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            (path.clone(), fs::read(&path).unwrap())
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+pub fn read_file_bytes_if_exists(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap_or_default()
+}
+
+pub fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+pub fn append_os_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+pub fn has_valid_wal_header(raw: &[u8]) -> bool {
+    raw.len() >= 32
+        && matches!(
+            &raw[0..4],
+            [0x37, 0x7f, 0x06, 0x82] | [0x37, 0x7f, 0x06, 0x83]
+        )
+}
+
+/// Private `0700` staged copy of `[main, -wal]` (excluding `-tshm`/`-shm`), verified stable
+/// via pre/post `(dev, ino, size, content)` checks before returning. Uses lossless native
+/// `OsString` path bytes for live reads and clean ASCII names inside the private staging dir.
+pub struct StagedSnapshot {
+    pub main: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl StagedSnapshot {
+    pub fn create(live_main: &Path) -> io::Result<Self> {
+        for attempt in 0..16 {
+            match Self::try_create_once_with_hook(live_main, None) {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && attempt < 15 => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn try_create_once_with_hook(
+        live_main: &Path,
+        after_pre_read: Option<&dyn Fn()>,
+    ) -> io::Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("noko-turso-stage-")
+            .tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let live_wal = append_os_suffix(live_main, "-wal");
+        // Clean ASCII names inside the private 0700 directory preserve Turso's &str boundary
+        // even when `live_main` contains arbitrary non-UTF-8 Unix bytes.
+        let staged_main = dir.path().join("db");
+        let staged_wal = dir.path().join("db-wal");
+
+        let (m_id, m_bytes) = read_regular_nofollow(live_main)?;
+        let wal_pre = match read_regular_nofollow(&live_wal) {
+            Ok(pair) => {
+                if !pair.1.is_empty() && !has_valid_wal_header(&pair.1) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "corrupt WAL header",
+                    ));
+                }
+                Some(pair)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        write_private_file(&staged_main, &m_bytes)?;
+        if let Some((_, ref w_bytes)) = wal_pre
+            && !w_bytes.is_empty()
+        {
+            write_private_file(&staged_wal, w_bytes)?;
+        }
+        if let Some(hook) = after_pre_read {
+            hook();
+        }
+        // Re-verify live main + -wal are unchanged after staging (including absent -> present WAL
+        // transitions and checkpoint/reset races) to rule out stale or torn reads.
+        let (m_id2, m_bytes2) = read_regular_nofollow(live_main)?;
+        let wal_post = match read_regular_nofollow(&live_wal) {
+            Ok(pair) => Some(pair),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if m_id == m_id2 && m_bytes == m_bytes2 && wal_pre == wal_post {
+            Ok(Self {
+                main: staged_main,
+                _dir: dir,
+            })
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "concurrent mutation during staged snapshot",
+            ))
+        }
+    }
+}
+
+fn read_regular_nofollow(path: &Path) -> io::Result<((u64, u64, u64), Vec<u8>)> {
+    let mut file = shared_wal::open_nofollow(path, false, false)?;
+    let meta = file.metadata()?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes)?;
+    Ok(((meta.dev(), meta.ino(), meta.len()), bytes))
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+/// Deterministic fault-injection and sync-recording IO wrapping `NoFollowIo` (with optional
+/// `MemoryIO` routing for `etilqs_*` temp files like `BoundIo`).
+#[derive(Default)]
+pub struct FaultPlan {
+    pub memory_temp_files: bool,
+    pub fail_pwrite_suffix: Option<(String, usize)>,
+    pub fail_pread_suffix: Option<(String, usize)>,
+    pub abort_on_pread_suffix: Option<(String, usize)>,
+    pub fail_truncate_suffix: Option<(String, usize)>,
+    pub fail_next_truncate_armed: AtomicBool,
+    pub abort_after_sync_before_pwrite: Option<(String, String)>,
+    pub abort_after_pwrite_before_sync: Option<String>,
+    pub record_sync_order: bool,
+    pub pwrite_hits: AtomicUsize,
+    pub pread_hits: AtomicUsize,
+    pub truncate_hits: AtomicUsize,
+    pub trigger_seen: AtomicBool,
+    pub sync_order: Mutex<Vec<String>>,
+}
+
+pub struct FaultIo {
+    inner: Arc<NoFollowIo>,
+    memory: Arc<MemoryIO>,
+    pub plan: Arc<FaultPlan>,
+}
+
+impl FaultIo {
+    pub fn new(main_path: &Path, plan: Arc<FaultPlan>) -> Self {
+        Self {
+            inner: Arc::new(NoFollowIo::new(
+                main_path.to_str().unwrap().to_owned(),
+                true,
+                false,
+                None,
+            )),
+            memory: Arc::new(MemoryIO::new()),
+            plan,
+        }
+    }
+
+    pub fn new_readonly(main_path: &Path, plan: Arc<FaultPlan>) -> Self {
+        Self {
+            inner: Arc::new(
+                NoFollowIo::new(main_path.to_str().unwrap().to_owned(), true, true, None)
+                    .with_read_only(),
+            ),
+            memory: Arc::new(MemoryIO::new()),
+            plan,
+        }
+    }
+}
+
+impl Clock for FaultIo {
+    fn current_time_monotonic(&self) -> MonotonicInstant {
+        self.inner.current_time_monotonic()
+    }
+    fn current_time_wall_clock(&self) -> WallClockInstant {
+        self.inner.current_time_wall_clock()
+    }
+}
+
+impl IO for FaultIo {
+    fn open_file(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        direct: bool,
+    ) -> Result<Arc<dyn TursoFile>, LimboError> {
+        if self.plan.memory_temp_files
+            && (path.contains("etilqs_") || path.contains("tursodb_temp_file"))
+        {
+            return self.memory.open_file(path, flags, direct);
+        }
+        let file = self.inner.open_file(path, flags, direct)?;
+        Ok(Arc::new(FaultFile {
+            path: path.to_owned(),
+            inner: file,
+            plan: Arc::clone(&self.plan),
+        }))
+    }
+
+    fn open_shared_wal_file(&self, path: &str) -> Result<Arc<dyn TursoFile>, LimboError> {
+        self.inner.open_shared_wal_file(path)
+    }
+
+    fn remove_file(&self, path: &str) -> Result<(), LimboError> {
+        if self.plan.memory_temp_files
+            && (path.contains("etilqs_") || path.contains("tursodb_temp_file"))
+        {
+            return self.memory.remove_file(path);
+        }
+        self.inner.remove_file(path)
+    }
+
+    fn supports_shared_wal_coordination(&self) -> bool {
+        self.inner.supports_shared_wal_coordination()
+    }
+
+    fn file_id(&self, path: &str) -> Result<FileId, LimboError> {
+        self.inner.file_id(path)
+    }
+}
+
+struct FaultFile {
+    path: String,
+    inner: Arc<dyn TursoFile>,
+    plan: Arc<FaultPlan>,
+}
+
+impl TursoFile for FaultFile {
+    fn lock_file(&self, exclusive: bool) -> Result<(), LimboError> {
+        self.inner.lock_file(exclusive)
+    }
+    fn unlock_file(&self) -> Result<(), LimboError> {
+        self.inner.unlock_file()
+    }
+    fn pread(&self, pos: u64, c: Completion) -> Result<Completion, LimboError> {
+        if let Some((ref suffix, target)) = self.plan.abort_on_pread_suffix
+            && self.path.ends_with(suffix)
+        {
+            let hit = self.plan.pread_hits.fetch_add(1, Ordering::SeqCst) + 1;
+            if hit == target {
+                std::process::abort();
+            }
+        }
+        if let Some((ref suffix, target)) = self.plan.fail_pread_suffix
+            && self.path.ends_with(suffix)
+        {
+            let hit = self.plan.pread_hits.fetch_add(1, Ordering::SeqCst) + 1;
+            if hit == target {
+                return Err(turso::core::io_error(
+                    io::Error::other("injected pread failure"),
+                    "pread",
+                ));
+            }
+        }
+        self.inner.pread(pos, c)
+    }
+    fn pwrite(
+        &self,
+        pos: u64,
+        buffer: Arc<Buffer>,
+        c: Completion,
+    ) -> Result<Completion, LimboError> {
+        if let Some((ref _synced, ref target_suffix)) = self.plan.abort_after_sync_before_pwrite
+            && self.plan.trigger_seen.load(Ordering::SeqCst)
+            && self.path.ends_with(target_suffix)
+        {
+            std::process::abort();
+        }
+        if let Some((ref suffix, target)) = self.plan.fail_pwrite_suffix
+            && self.path.ends_with(suffix)
+        {
+            let hit = self.plan.pwrite_hits.fetch_add(1, Ordering::SeqCst) + 1;
+            if hit == target {
+                return Err(turso::core::io_error(
+                    io::Error::other("injected pwrite failure"),
+                    "pwrite",
+                ));
+            }
+        }
+        let res = self.inner.pwrite(pos, buffer, c);
+        if let Some(ref target_suffix) = self.plan.abort_after_pwrite_before_sync
+            && self.path.ends_with(target_suffix)
+            && res.is_ok()
+        {
+            self.plan.trigger_seen.store(true, Ordering::SeqCst);
+        }
+        res
+    }
+    fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion, LimboError> {
+        if let Some(ref target_suffix) = self.plan.abort_after_pwrite_before_sync
+            && self.plan.trigger_seen.load(Ordering::SeqCst)
+            && self.path.ends_with(target_suffix)
+        {
+            std::process::abort();
+        }
+        let res = self.inner.sync(c, sync_type);
+        if res.is_ok() {
+            if self.plan.record_sync_order
+                && let Some(name) = Path::new(&self.path).file_name().and_then(|n| n.to_str())
+            {
+                self.plan.sync_order.lock().unwrap().push(name.to_owned());
+            }
+            if let Some((ref synced_suffix, _)) = self.plan.abort_after_sync_before_pwrite
+                && self.path.ends_with(synced_suffix)
+            {
+                self.plan.trigger_seen.store(true, Ordering::SeqCst);
+            }
+        }
+        res
+    }
+    fn size(&self) -> Result<u64, LimboError> {
+        self.inner.size()
+    }
+    fn truncate(&self, len: u64, c: Completion) -> Result<Completion, LimboError> {
+        if self.plan.fail_next_truncate_armed.load(Ordering::SeqCst) && self.path.ends_with("-wal")
+        {
+            self.plan
+                .fail_next_truncate_armed
+                .store(false, Ordering::SeqCst);
+            return Err(turso::core::io_error(
+                io::Error::other("injected armed truncate failure"),
+                "truncate",
+            ));
+        }
+        if let Some((ref suffix, target)) = self.plan.fail_truncate_suffix
+            && self.path.ends_with(suffix)
+        {
+            let hit = self.plan.truncate_hits.fetch_add(1, Ordering::SeqCst) + 1;
+            if hit == target {
+                return Err(turso::core::io_error(
+                    io::Error::other("injected truncate failure"),
+                    "truncate",
+                ));
+            }
+        }
+        self.inner.truncate(len, c)
+    }
+    fn shared_wal_lock_byte(
+        &self,
+        offset: u64,
+        exclusive: bool,
+        kind: SharedWalLockKind,
+    ) -> Result<(), LimboError> {
+        self.inner.shared_wal_lock_byte(offset, exclusive, kind)
+    }
+    fn shared_wal_try_lock_byte(
+        &self,
+        offset: u64,
+        exclusive: bool,
+        kind: SharedWalLockKind,
+    ) -> Result<bool, LimboError> {
+        self.inner.shared_wal_try_lock_byte(offset, exclusive, kind)
+    }
+    fn shared_wal_unlock_byte(
+        &self,
+        offset: u64,
+        kind: SharedWalLockKind,
+    ) -> Result<(), LimboError> {
+        self.inner.shared_wal_unlock_byte(offset, kind)
+    }
+    fn shared_wal_set_len(&self, len: u64) -> Result<(), LimboError> {
+        self.inner.shared_wal_set_len(len)
+    }
+    fn shared_wal_map(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Result<Box<dyn SharedWalMappedRegion>, LimboError> {
+        self.inner.shared_wal_map(offset, len)
+    }
+}

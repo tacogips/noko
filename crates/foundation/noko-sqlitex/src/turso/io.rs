@@ -111,7 +111,9 @@ impl IO for NoFollowIo {
             }
             file
         };
-        if path == self.main_path && let Some(expected) = self.expected_main_id {
+        if path == self.main_path
+            && let Some(expected) = self.expected_main_id
+        {
             let metadata = file
                 .metadata()
                 .map_err(|error| io_error(error, "metadata"))?;
@@ -133,6 +135,12 @@ impl IO for NoFollowIo {
         Ok(file)
     }
 
+    fn open_shared_wal_file(&self, path: &str) -> Result<Arc<dyn TursoFile>> {
+        if self.read_only {
+            return Err(LimboError::ReadOnly);
+        }
+        self.open_file(path, OpenFlags::Create | OpenFlags::NoLock, false)
+    }
     fn remove_file(&self, path: &str) -> Result<()> {
         if self.read_only {
             return Err(LimboError::ReadOnly);
@@ -140,7 +148,7 @@ impl IO for NoFollowIo {
         fs::remove_file(path).map_err(|error| io_error(error, "remove"))
     }
     fn supports_shared_wal_coordination(&self) -> bool {
-        true
+        !self.read_only
     }
     fn file_id(&self, path: &str) -> Result<FileId> {
         let metadata = fs::symlink_metadata(path).map_err(|error| io_error(error, "file_id"))?;
@@ -385,30 +393,47 @@ mod tests {
         let mut stmt = connection.query("SELECT v FROM t").unwrap().unwrap();
         let rows = stmt.run_collect_rows().unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(super::super::SqlValue::from(rows[0][0].as_ref()), super::super::SqlValue::Int(42));
+        assert_eq!(
+            super::super::SqlValue::from(rows[0][0].as_ref()),
+            super::super::SqlValue::Int(42)
+        );
         drop(stmt);
         drop(connection);
         drop(db);
-        let mut before: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|entry| {
-            let path = entry.unwrap().path();
-            (path.clone(), fs::read(path).unwrap())
-        }).collect();
+        let mut before: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (path.clone(), fs::read(path).unwrap())
+            })
+            .collect();
         let readonly = Arc::new(NoFollowIo::new(path.into(), true, true, None).with_read_only());
         let db = ::turso::core::Database::open_file_with_flags(
-            readonly, path, OpenFlags::ReadOnly,
-            ::turso::core::DatabaseOpts::new(), None, Arc::new(::turso::core::SqliteDialect),
-        ).unwrap();
+            readonly,
+            path,
+            OpenFlags::ReadOnly,
+            ::turso::core::DatabaseOpts::new(),
+            None,
+            Arc::new(::turso::core::SqliteDialect),
+        )
+        .unwrap();
         let connection = db.connect().unwrap();
         let mut stmt = connection.query("SELECT v FROM t").unwrap().unwrap();
         let rows = stmt.run_collect_rows().unwrap();
-        assert_eq!(super::super::SqlValue::from(rows[0][0].as_ref()), super::super::SqlValue::Int(42));
+        assert_eq!(
+            super::super::SqlValue::from(rows[0][0].as_ref()),
+            super::super::SqlValue::Int(42)
+        );
         drop(stmt);
         drop(connection);
         drop(db);
-        let mut after: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|entry| {
-            let path = entry.unwrap().path();
-            (path.clone(), fs::read(path).unwrap())
-        }).collect();
+        let mut after: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (path.clone(), fs::read(path).unwrap())
+            })
+            .collect();
         before.sort();
         after.sort();
         assert_eq!(before, after);
