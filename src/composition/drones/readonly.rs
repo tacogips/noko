@@ -48,6 +48,7 @@ pub fn plan(
         Some("claude-code") => Backend::ClaudeCodeAgent,
         Some("cursor-acp") => Backend::CursorCliAgent,
         Some("kiro-acp") => Backend::KiroAcpAgent,
+        Some("muse-acp") => Backend::MuseAcpAgent,
         Some("opencode-acp") => Backend::OpenCodeAcpAgent,
         Some("pi-rpc") => Backend::PiRpcAgent,
         _ => return Err("unsupported or missing ACP harness".into()),

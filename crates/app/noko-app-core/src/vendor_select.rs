@@ -7,12 +7,14 @@ pub enum SelectedVendor {
     CursorAcp,
     KiroAcp,
     OpenCodeAcp,
+    MuseAcp,
     PiRpc,
 }
 fn named(name: &str) -> Option<SelectedVendor> {
     match name {
         "kiro" | "kiro-cli" | "kiro-acp" => Some(SelectedVendor::KiroAcp),
         "opencode" | "opencode-acp" => Some(SelectedVendor::OpenCodeAcp),
+        "muse" | "muse-acp" => Some(SelectedVendor::MuseAcp),
         "pi" | "pi-rpc" => Some(SelectedVendor::PiRpc),
         "codex" => Some(SelectedVendor::Codex),
         "claude" => Some(SelectedVendor::Claude),
@@ -35,6 +37,7 @@ pub fn auto_select(
         "kiro-cli",
         "opencode",
         "pi",
+        "muse",
     ] {
         if path_dirs
             .iter()

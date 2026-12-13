@@ -82,7 +82,7 @@ pub fn kaiba_deferral_error(row: &InventoryRow) -> Option<String> {
 /// Reconcile the D20 partition with the checked-in catalog data and Swift source.
 /// The D20 decision and design-verification-cutover section 2.4 anchor this partition;
 /// catalog/data.rs records its 66 retained built-ins and 29 external descriptors.
-/// Kiro, OpenCode, and Pi SDK workers and typesafe decision are later Noko-only additions.
+/// Kiro, Muse, OpenCode, and Pi SDK workers and typesafe decision are later Noko-only additions.
 pub fn reconcile_d20(
     names: &BTreeSet<String>,
     data: &str,
@@ -112,12 +112,13 @@ pub fn reconcile_d20(
         .collect();
     let additions = BTreeSet::from([
         "riela/kiro-sdk-worker".to_owned(),
+        "riela/muse-sdk-worker".to_owned(),
         "riela/opencode-sdk-worker".to_owned(),
         "riela/pi-sdk-worker".to_owned(),
         "riela/typesafe-decision".to_owned(),
     ]);
     let baseline: BTreeSet<_> = all.difference(&additions).cloned().collect();
-    if all.len() != 70
+    if all.len() != 71
         || !additions.is_subset(&all)
         || baseline.len() != 66
         || external.len() != 29

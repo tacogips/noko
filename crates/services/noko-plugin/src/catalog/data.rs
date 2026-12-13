@@ -3,8 +3,8 @@ use super::{OfficialBinding, binding};
 /// User-facing description for the typed-decision node.
 pub(super) const TYPED_DECISION_DESCRIPTION: &str = "Select the typesafe or openrouter service with decisionProvider; omit it only when exactly one decision service is configured. The host fills the omitted selector with that service, so if only TypeSafe is configured, TypeSafe restrictions apply, including rejection of the provider object. The separate provider object contains OpenRouter routing preferences forwarded upstream.";
 
-/// The 70 canonical built-in workflow action identifiers, in lexical order.
-pub const BUILTIN_WORKFLOW_IDS: [&str; 70] = [
+/// The 71 canonical built-in workflow action identifiers, in lexical order.
+pub const BUILTIN_WORKFLOW_IDS: [&str; 71] = [
     "noko/array-batch",
     "noko/array-gather",
     "noko/array-select",
@@ -49,6 +49,7 @@ pub const BUILTIN_WORKFLOW_IDS: [&str; 70] = [
     "noko/memory-save",
     "noko/memory-search",
     "noko/memory-update",
+    "noko/muse-sdk-worker",
     "noko/opencode-sdk-worker",
     "noko/page-state",
     "noko/pi-sdk-worker",

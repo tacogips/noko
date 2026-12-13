@@ -342,6 +342,7 @@ impl noko_ai_agents::driver::acp_external::handoff::HandoffRegistrar for Executo
                 AcpBackend::Cursor => HarnessId::Cursor,
                 AcpBackend::OpenCode => HarnessId::OpenCode,
                 AcpBackend::Kiro => HarnessId::Kiro,
+                AcpBackend::Muse => HarnessId::Muse,
             };
             self.registry
                 .register_transport(
@@ -399,6 +400,37 @@ mod tests {
         assert_eq!(entry.session.lock().await.harness, HarnessId::Kiro);
         drop(guard);
         assert!(!registry.contains("kiro-session").await);
+    }
+
+    #[tokio::test]
+    async fn executor_registrar_registers_muse_and_removes_it_on_drop() {
+        use noko_ai_agents::driver::acp_external::{
+            AcpBackend,
+            handoff::{HandoffQueue, HandoffRegistrar},
+        };
+
+        let registry = Arc::new(AcpRegistry::new());
+        let caps = SandboxCaps::default();
+        let registrar = ExecutorRegistrar {
+            registry: registry.clone(),
+            host: caps,
+            topic: caps,
+            requested: caps,
+        };
+        let guard = registrar
+            .register("muse-session", AcpBackend::Muse, HandoffQueue::default())
+            .await
+            .unwrap();
+        let entry = registry
+            .sessions
+            .lock()
+            .unwrap()
+            .get("muse-session")
+            .cloned()
+            .unwrap();
+        assert_eq!(entry.session.lock().await.harness, HarnessId::Muse);
+        drop(guard);
+        assert!(!registry.contains("muse-session").await);
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@ pub enum HarnessId {
     Cursor,
     OpenCode,
     Kiro,
+    Muse,
 }
 
 /// A native session and the last canonical turn it has received.

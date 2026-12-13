@@ -37,6 +37,7 @@ pub(crate) fn vendor_backend(v: noko_ai_agents::core::Vendor) -> Option<catalog:
     match v {
         Vendor::CursorAcp => Some(catalog::ExecutionBackend::CursorAcp),
         Vendor::KiroAcp => Some(catalog::ExecutionBackend::KiroAcp),
+        Vendor::MuseAcp => Some(catalog::ExecutionBackend::MuseAcp),
         Vendor::OpenCodeAcp => Some(catalog::ExecutionBackend::OpenCodeAcp),
         Vendor::Cursor | Vendor::CursorApi => None,
         _ => catalog::ExecutionBackend::ALL
@@ -457,6 +458,10 @@ mod tests {
         assert_eq!(
             vendor_backend(Vendor::CursorAcp),
             Some(catalog::ExecutionBackend::CursorAcp)
+        );
+        assert_eq!(
+            vendor_backend(Vendor::MuseAcp),
+            Some(catalog::ExecutionBackend::MuseAcp)
         );
         assert_eq!(vendor_backend(Vendor::Cursor), None);
         assert_eq!(vendor_backend(Vendor::CursorApi), None);

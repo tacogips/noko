@@ -47,6 +47,7 @@ pub fn agent_backend(backend: &Backend) -> AgentBackend {
         Backend::ClaudeCodeAgent => AgentBackend::ClaudeCode,
         Backend::CursorCliAgent => AgentBackend::CursorAcp,
         Backend::KiroAcpAgent => AgentBackend::KiroAcp,
+        Backend::MuseAcpAgent => AgentBackend::MuseAcp,
         Backend::OpenCodeAcpAgent => AgentBackend::OpenCodeAcp,
         Backend::PiRpcAgent => AgentBackend::PiRpc,
         Backend::AntigravityAgent => AgentBackend::Antigravity,
@@ -233,7 +234,10 @@ fn build_route(
             };
             if matches!(
                 backend,
-                AgentBackend::KiroAcp | AgentBackend::OpenCodeAcp | AgentBackend::PiRpc
+                AgentBackend::KiroAcp
+                    | AgentBackend::MuseAcp
+                    | AgentBackend::OpenCodeAcp
+                    | AgentBackend::PiRpc
             ) {
                 return Err(AdapterError("unsupported agent effort for backend".into()));
             }

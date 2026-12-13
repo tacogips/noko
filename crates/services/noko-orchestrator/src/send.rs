@@ -38,6 +38,34 @@ pub enum SendError {
     PlacementMismatch,
 }
 
+fn archetype_backend(vendor: &str) -> Result<noko_workflow::instance::Backend, SendError> {
+    use noko_workflow::instance::Backend;
+    match vendor {
+        "codex" => Ok(Backend::CodexAgent),
+        "claude-code" => Ok(Backend::ClaudeCodeAgent),
+        "cursor-acp" => Ok(Backend::CursorCliAgent),
+        "kiro-acp" => Ok(Backend::KiroAcpAgent),
+        "muse-acp" => Ok(Backend::MuseAcpAgent),
+        "pi-rpc" => Ok(Backend::PiRpcAgent),
+        "openai" => Ok(Backend::OpenAi),
+        "anthropic" => Ok(Backend::Anthropic),
+        "gemini" => Ok(Backend::Gemini),
+        _ => Err(SendError::Other("unsupported archetype vendor".into())),
+    }
+}
+
+#[cfg(test)]
+mod archetype_backend_tests {
+    #[test]
+    fn muse_acp_vendor_maps_to_workflow_backend() {
+        assert_eq!(
+            super::archetype_backend("muse-acp").unwrap(),
+            noko_workflow::instance::Backend::MuseAcpAgent
+        );
+        assert!(super::archetype_backend("unknown").is_err());
+    }
+}
+
 /// Resolve an explicitly requested topic, a matching canonical Git root, or
 /// the general topic. `git_root` is supplied by the caller's Git discovery.
 pub fn resolve_topic(
@@ -350,18 +378,7 @@ impl MainBot<'_> {
                 .as_ref()
                 .and_then(|r| r.archetype)
                 .ok_or_else(|| SendError::Other("archetype route missing".into()))?;
-            use noko_workflow::instance::Backend;
-            let vendor = match self.persona.default_vendor.as_str() {
-                "codex" => Backend::CodexAgent,
-                "claude-code" => Backend::ClaudeCodeAgent,
-                "cursor-acp" => Backend::CursorCliAgent,
-                "kiro-acp" => Backend::KiroAcpAgent,
-                "pi-rpc" => Backend::PiRpcAgent,
-                "openai" => Backend::OpenAi,
-                "anthropic" => Backend::Anthropic,
-                "gemini" => Backend::Gemini,
-                _ => return Err(SendError::Other("unsupported archetype vendor".into())),
-            };
+            let vendor = archetype_backend(&self.persona.default_vendor)?;
             crate::archetypes::Archetypes::load()
                 .and_then(|a| a.bind(kind, vendor, &self.persona.default_model))
                 .map_err(SendError::Other)?

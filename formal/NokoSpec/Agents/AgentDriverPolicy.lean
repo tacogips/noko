@@ -4,25 +4,25 @@ import NokoSpec.Common.ListLemmas
 namespace NokoSpec.Agents.AgentDriverPolicy
 
 inductive Vendor where
-  | claudeCode | codex | cursor | cursorAcp | antigravity | cursorApi | openai | anthropic | gemini | openrouter | kiroAcp | openCodeAcp | piRpc
+  | claudeCode | codex | cursor | cursorAcp | antigravity | cursorApi | openai | anthropic | gemini | openrouter | kiroAcp | openCodeAcp | piRpc | museAcp
   deriving DecidableEq, Repr
 inductive DriverTarget where
-  | claudeCode | codex | cursor | cursorAcp | antigravity | cursorApi | openai | anthropic | gemini | openrouter | kiroAcp | openCodeAcp | piRpc
+  | claudeCode | codex | cursor | cursorAcp | antigravity | cursorApi | openai | anthropic | gemini | openrouter | kiroAcp | openCodeAcp | piRpc | museAcp
   deriving DecidableEq, Repr
 
 def dispatch : Vendor → DriverTarget
   | .claudeCode => .claudeCode | .codex => .codex | .cursor => .cursor
   | .cursorAcp => .cursorAcp | .antigravity => .antigravity | .cursorApi => .cursorApi | .openai => .openai
   | .anthropic => .anthropic | .gemini => .gemini | .openrouter => .openrouter
-  | .kiroAcp => .kiroAcp | .openCodeAcp => .openCodeAcp | .piRpc => .piRpc
+  | .kiroAcp => .kiroAcp | .openCodeAcp => .openCodeAcp | .piRpc => .piRpc | .museAcp => .museAcp
 
 def isCLI : Vendor → Bool
-  | .claudeCode | .codex | .cursor | .cursorAcp | .antigravity | .kiroAcp | .openCodeAcp | .piRpc => true | _ => false
+  | .claudeCode | .codex | .cursor | .cursorAcp | .antigravity | .kiroAcp | .openCodeAcp | .piRpc | .museAcp => true | _ => false
 def supportsMCP : Vendor → Bool
   | .claudeCode | .codex => true | _ => false
 def supportsModels (v : Vendor) : Bool := !(isCLI v)
 def supportsUsage : Vendor → Bool
-  | .claudeCode | .codex => true | _ => false
+  | .claudeCode | .codex | .antigravity | .gemini | .kiroAcp | .museAcp => true | _ => false
 def supportsTranscription : Vendor → Bool
   | .openai | .gemini | .openrouter => true | _ => false
 

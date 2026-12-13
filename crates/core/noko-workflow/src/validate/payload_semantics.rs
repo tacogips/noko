@@ -12,9 +12,10 @@ pub fn supports_tool_preset(preset: &ToolPreset, backend: &Backend) -> bool {
             *preset != ToolPreset::ShellReadonly
         }
         Backend::Cursor => *preset == ToolPreset::None,
-        Backend::CursorCliAgent | Backend::KiroAcpAgent | Backend::OpenCodeAcpAgent => {
-            *preset == ToolPreset::ShellReadonly
-        }
+        Backend::CursorCliAgent
+        | Backend::KiroAcpAgent
+        | Backend::OpenCodeAcpAgent
+        | Backend::MuseAcpAgent => *preset == ToolPreset::ShellReadonly,
         Backend::PiRpcAgent | Backend::AntigravityAgent => false,
     }
 }
@@ -76,6 +77,20 @@ mod tests {
     use serde_json::json;
     #[test]
     fn preset_must_have_compatible_backend() {
+        for (preset, valid) in [
+            ("shell-readonly", true),
+            ("none", false),
+            ("web-search", false),
+        ] {
+            let value =
+                json!({"agentToolPolicy":{"preset":preset},"executionBackend":"muse-acp-agent"});
+            let mut issues = Vec::new();
+            validate(value.as_object().unwrap(), "/node", &mut issues);
+            assert_eq!(issues.is_empty(), valid);
+            if !valid {
+                assert_eq!(issues[0].code, "invalidToolPolicy");
+            }
+        }
         for (value, valid) in [
             (
                 json!({"agentToolPolicy":{"preset":"none"},"executionBackend":"codex-agent"}),

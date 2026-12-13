@@ -122,6 +122,7 @@ impl ProviderInstance {
             ) | (
                 ExecutionBackend::CursorAcp
                     | ExecutionBackend::KiroAcp
+                    | ExecutionBackend::MuseAcp
                     | ExecutionBackend::OpenCodeAcp
                     | ExecutionBackend::PiRpc,
                 ProviderKind::AcpAgent { .. }

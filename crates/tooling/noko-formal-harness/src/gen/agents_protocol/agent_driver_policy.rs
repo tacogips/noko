@@ -8,6 +8,7 @@ const VENDORS: &[&str] = &[
     "cursorAcp",
     "kiroAcp",
     "openCodeAcp",
+    "museAcp",
     "piRpc",
     "antigravity",
     "cursorApi",

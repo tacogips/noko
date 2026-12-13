@@ -90,6 +90,7 @@ pub(super) async fn establish(conn: &Conn, request: Request<'_>) -> Result<Strin
             AcpBackend::Cursor => noko_modelcatalog::ExecutionBackend::CursorAcp,
             AcpBackend::Kiro => noko_modelcatalog::ExecutionBackend::KiroAcp,
             AcpBackend::OpenCode => noko_modelcatalog::ExecutionBackend::OpenCodeAcp,
+            AcpBackend::Muse => noko_modelcatalog::ExecutionBackend::MuseAcp,
         };
         let model_selection = result.get("models").is_some_and(Value::is_object);
         if Some(model) != backend.acp_default_model() && model_selection {

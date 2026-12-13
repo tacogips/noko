@@ -140,6 +140,7 @@ fn vendor(v: &Value) -> Result<Vendor, AdapterError> {
         "cursorAcp" => Vendor::CursorAcp,
         "kiroAcp" => Vendor::KiroAcp,
         "openCodeAcp" => Vendor::OpenCodeAcp,
+        "museAcp" => Vendor::MuseAcp,
         "piRpc" => Vendor::PiRpc,
         "antigravity" => Vendor::Antigravity,
         "cursorApi" => Vendor::CursorApi,

@@ -41,6 +41,7 @@ fn backend_mapping_is_exhaustive() {
         (Backend::ClaudeCodeAgent, AgentBackend::ClaudeCode),
         (Backend::CursorCliAgent, AgentBackend::CursorAcp),
         (Backend::KiroAcpAgent, AgentBackend::KiroAcp),
+        (Backend::MuseAcpAgent, AgentBackend::MuseAcp),
         (Backend::OpenCodeAcpAgent, AgentBackend::OpenCodeAcp),
         (Backend::PiRpcAgent, AgentBackend::PiRpc),
         (Backend::AntigravityAgent, AgentBackend::Antigravity),
@@ -142,7 +143,12 @@ fn rejects_cursor_sdk_and_accepts_acp() {
 
 #[test]
 fn kiro_and_cursor_routes_accept_new_and_resumed_sessions() {
-    for backend in ["kiro-acp-agent", "cursor-cli-agent"] {
+    for backend in [
+        "kiro-acp-agent",
+        "cursor-cli-agent",
+        "muse-acp-agent",
+        "museAcpAgent",
+    ] {
         let p = payload(json!({"id":"bound", "executionBackend":backend, "prompt":"hello"}));
         let mut h = host();
         assert!(agent_route(&h, &p).is_ok(), "{backend}");
@@ -169,4 +175,17 @@ fn opencode_route_accepts_new_session_and_rejects_resume() {
             "OpenCode ACP session resume is unsupported"
         );
     }
+}
+
+#[test]
+fn muse_rejects_effort() {
+    assert!(
+        agent_route(
+            &host(),
+            &payload(
+                json!({"executionBackend":"muse-acp-agent", "prompt":"hello", "effort":"high"})
+            )
+        )
+        .is_err()
+    );
 }

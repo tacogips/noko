@@ -84,6 +84,7 @@ pub(crate) fn trusted_plugin_catalog_for(ctx: &Composition) -> PluginCatalog {
                 "noko/cursor-sdk-worker",
                 "noko/gemini-sdk-worker",
                 "noko/kiro-sdk-worker",
+                "noko/muse-sdk-worker",
                 "noko/opencode-sdk-worker",
                 "noko/pi-sdk-worker",
                 "noko/sdk-worker",

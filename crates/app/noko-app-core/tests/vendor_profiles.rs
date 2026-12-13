@@ -171,3 +171,33 @@ fn pi_selects_rpc() {
         );
     }
 }
+
+#[test]
+fn muse_selects_acp_without_preempting_existing_executables() {
+    let tmp = tempfile::tempdir().unwrap();
+    executable(tmp.path(), "muse");
+    let dirs = [tmp.path().into()];
+    let env = BTreeMap::new();
+    for name in ["muse", "muse-acp"] {
+        assert_eq!(
+            auto_select(&[], &env, Some(name)),
+            Some(SelectedVendor::MuseAcp)
+        );
+    }
+    assert_eq!(
+        auto_select(&dirs, &env, None),
+        Some(SelectedVendor::MuseAcp)
+    );
+    for (name, expected) in [
+        ("codex", SelectedVendor::Codex),
+        ("claude", SelectedVendor::Claude),
+        ("cursor-agent", SelectedVendor::CursorAcp),
+        ("kiro-cli", SelectedVendor::KiroAcp),
+        ("opencode", SelectedVendor::OpenCodeAcp),
+        ("pi", SelectedVendor::PiRpc),
+    ] {
+        executable(tmp.path(), name);
+        assert_eq!(auto_select(&dirs, &env, None), Some(expected));
+        std::fs::remove_file(tmp.path().join(name)).unwrap();
+    }
+}

@@ -19,6 +19,7 @@ def vendorCodec : Codec.ObjectCodec Vendor := Codec.variant
     | .kiroAcp => ("kiroAcp", Json.mkObj [])
     | .openCodeAcp => ("openCodeAcp", Json.mkObj [])
     | .piRpc => ("piRpc", Json.mkObj [])
+    | .museAcp => ("museAcp", Json.mkObj [])
   ) [
     ⟨"claudeCode", [], fun _ => pure .claudeCode⟩,
     ⟨"codex", [], fun _ => pure .codex⟩,
@@ -32,7 +33,8 @@ def vendorCodec : Codec.ObjectCodec Vendor := Codec.variant
     ⟨"openrouter", [], fun _ => pure .openrouter⟩,
     ⟨"kiroAcp", [], fun _ => pure .kiroAcp⟩,
     ⟨"openCodeAcp", [], fun _ => pure .openCodeAcp⟩,
-    ⟨"piRpc", [], fun _ => pure .piRpc⟩]
+    ⟨"piRpc", [], fun _ => pure .piRpc⟩,
+    ⟨"museAcp", [], fun _ => pure .museAcp⟩]
 
 def driverTargetCodec : Codec.ObjectCodec DriverTarget := Codec.variant
   (fun v => match v with
@@ -49,6 +51,7 @@ def driverTargetCodec : Codec.ObjectCodec DriverTarget := Codec.variant
     | .kiroAcp => ("kiroAcp", Json.mkObj [])
     | .openCodeAcp => ("openCodeAcp", Json.mkObj [])
     | .piRpc => ("piRpc", Json.mkObj [])
+    | .museAcp => ("museAcp", Json.mkObj [])
   ) [
     ⟨"claudeCode", [], fun _ => pure .claudeCode⟩,
     ⟨"codex", [], fun _ => pure .codex⟩,
@@ -62,7 +65,8 @@ def driverTargetCodec : Codec.ObjectCodec DriverTarget := Codec.variant
     ⟨"openrouter", [], fun _ => pure .openrouter⟩,
     ⟨"kiroAcp", [], fun _ => pure .kiroAcp⟩,
     ⟨"openCodeAcp", [], fun _ => pure .openCodeAcp⟩,
-    ⟨"piRpc", [], fun _ => pure .piRpc⟩]
+    ⟨"piRpc", [], fun _ => pure .piRpc⟩,
+    ⟨"museAcp", [], fun _ => pure .museAcp⟩]
 
 def permissionPolicyCodec : Codec.ObjectCodec PermissionPolicy := Codec.variant
   (fun v => match v with

@@ -1,22 +1,22 @@
 //! Bounded interactive line exchange with a child process.
 use crate::driver::proc::{
-    BoundedLineFramer, ExitOutcome, ProcessError, ProcessRequest, READ_CHUNK_BYTES, StderrTail,
-    StreamName, exit_code, spawn_piped_group, terminate_process_group,
+    BoundedLineFramer, ExitOutcome, ProcessError, ProcessGroupGuard, ProcessRequest,
+    READ_CHUNK_BYTES, StderrTail, StreamName, exit_code, spawn_piped_group,
+    terminate_process_group,
 };
 use noko_clock::Clock;
 use noko_redact::Redactor;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    process::{Child, ChildStdin, ChildStdout},
+    process::{ChildStdin, ChildStdout},
     sync::mpsc,
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 
 pub struct LineExchange {
-    child: Child,
-    pgid: Option<u32>,
+    child: ProcessGroupGuard,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     frame: BoundedLineFramer,
@@ -34,14 +34,15 @@ impl LineExchange {
         clock: Arc<dyn Clock>,
         redactor: Redactor,
     ) -> Result<Self, ProcessError> {
-        let (mut child, pgid) = spawn_piped_group(
+        let (child, pgid) = spawn_piped_group(
             &req.executable,
             &req.args,
             req.cwd.as_deref(),
             &req.env,
             &req.extra_env,
         )?;
-        let stdin = child.stdin.take();
+        let mut child = ProcessGroupGuard::new(child, pgid);
+        let stdin = child.child_mut().stdin.take();
         let stdout = child
             .stdout
             .take()
@@ -100,7 +101,6 @@ impl LineExchange {
         });
         Ok(Self {
             child,
-            pgid,
             stdin,
             stdout,
             frame: BoundedLineFramer::new(req.max_stdout_line_bytes),
@@ -115,11 +115,13 @@ impl LineExchange {
     }
     async fn stop(&mut self) {
         self.stdin.take();
-        if let Some(pgid) = self.pgid {
+        if let Some(pgid) = self.child.pgid() {
             terminate_process_group(pgid, self.grace, self.clock.as_ref()).await;
         }
         let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        if self.child.wait().await.is_ok() {
+            self.child.disarm();
+        }
     }
     pub async fn write_line(
         &mut self,
@@ -198,10 +200,11 @@ impl LineExchange {
     }
     pub async fn close(mut self) -> Result<ExitOutcome, ProcessError> {
         self.stdin.take();
-        let status = tokio::select! { result = self.child.wait() => result.map_err(|e| ProcessError::Io(e.to_string()))?, _ = self.clock.sleep(self.grace) => { if let Some(pgid) = self.pgid { terminate_process_group(pgid, self.grace, self.clock.as_ref()).await; } self.child.wait().await.map_err(|e| ProcessError::Io(e.to_string()))? } };
-        if let Some(pgid) = self.pgid {
+        let status = tokio::select! { result = self.child.wait() => result.map_err(|e| ProcessError::Io(e.to_string()))?, _ = self.clock.sleep(self.grace) => { if let Some(pgid) = self.child.pgid() { terminate_process_group(pgid, self.grace, self.clock.as_ref()).await; } self.child.wait().await.map_err(|e| ProcessError::Io(e.to_string()))? } };
+        if let Some(pgid) = self.child.pgid() {
             terminate_process_group(pgid, self.grace, self.clock.as_ref()).await;
         }
+        self.child.disarm();
         let tail = self
             .stderr
             .await

@@ -90,5 +90,5 @@
   "formal/Oracle/Table.lean": "f9a5849e6c1190f6f5a4f3d06c3e0dc583b238e4f9bb05402b28e157e08618e5",
   "formal/lake-manifest.json": "3cfb8a2872bacfde03ae26eeec48fd95115d496e81d34035abb94b6685252811",
   "formal/lakefile.toml": "b8c8c84d6ec983571f55fb689d5b552fcf64e91590c8d65b45f50b35c581f4c7",
-  "testdata/formal/registry.json": "cd8a4ed07291032c1cbcd0415dd67046401d8b343bfecb63f7775e135c3b08fe"
+  "testdata/formal/registry.json": "070d58be3132385482af51a1310e5e4549b9c9aceaa35d7cf48b1de79f1f1ffc"
 }

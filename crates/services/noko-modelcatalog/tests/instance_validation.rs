@@ -105,12 +105,14 @@ fn cursor_only_via_acp() {
                     driver,
                     ExecutionBackend::CursorAcp
                         | ExecutionBackend::KiroAcp
+                        | ExecutionBackend::MuseAcp
                         | ExecutionBackend::OpenCodeAcp
                         | ExecutionBackend::PiRpc
                 ) && matches!(
                     other_driver,
                     ExecutionBackend::CursorAcp
                         | ExecutionBackend::KiroAcp
+                        | ExecutionBackend::MuseAcp
                         | ExecutionBackend::OpenCodeAcp
                         | ExecutionBackend::PiRpc
                 );
@@ -140,6 +142,36 @@ fn kiro_catalog_default_and_provider() {
         noko_modelcatalog::builtin_providers()
             .iter()
             .any(|(b, kind)| *b == ExecutionBackend::KiroAcp
+                && matches!(kind, ProviderKind::AcpAgent { launcher: None }))
+    );
+}
+
+#[test]
+fn muse_catalog_default_and_provider() {
+    assert_eq!(ExecutionBackend::ALL.len(), 13);
+    assert_eq!(ExecutionBackend::MuseAcp.id(), "muse-acp");
+    assert_eq!(
+        serde_json::to_string(&ExecutionBackend::MuseAcp).unwrap(),
+        "\"muse-acp\""
+    );
+    assert_eq!(
+        serde_json::from_str::<ExecutionBackend>("\"muse-acp\"").unwrap(),
+        ExecutionBackend::MuseAcp
+    );
+    assert_eq!(ExecutionBackend::MuseAcp.acp_default_model(), Some("muse"));
+    assert_eq!(
+        ProviderId::parse("muse-acp").unwrap_err().to_string(),
+        "provider_instance_reserved"
+    );
+    assert!(
+        noko_modelcatalog::manifest_models()
+            .iter()
+            .any(|m| m.backend == ExecutionBackend::MuseAcp && m.id == "muse")
+    );
+    assert!(
+        noko_modelcatalog::builtin_providers()
+            .iter()
+            .any(|(b, kind)| *b == ExecutionBackend::MuseAcp
                 && matches!(kind, ProviderKind::AcpAgent { launcher: None }))
     );
 }

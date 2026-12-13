@@ -17,6 +17,7 @@ pub enum SdkWorkerKind {
     Claude,
     Cursor,
     Kiro,
+    Muse,
     OpenCode,
     Pi,
 }
@@ -28,6 +29,7 @@ impl SdkWorkerKind {
             "noko/claude-sdk-worker" => Some(Self::Claude),
             "noko/cursor-sdk-worker" => Some(Self::Cursor),
             "noko/kiro-sdk-worker" => Some(Self::Kiro),
+            "noko/muse-sdk-worker" => Some(Self::Muse),
             "noko/opencode-sdk-worker" => Some(Self::OpenCode),
             "noko/pi-sdk-worker" => Some(Self::Pi),
             _ => None,
@@ -40,6 +42,7 @@ impl SdkWorkerKind {
             Self::Claude => "noko/claude-sdk-worker",
             Self::Cursor => "noko/cursor-sdk-worker",
             Self::Kiro => "noko/kiro-sdk-worker",
+            Self::Muse => "noko/muse-sdk-worker",
             Self::OpenCode => "noko/opencode-sdk-worker",
             Self::Pi => "noko/pi-sdk-worker",
         }
@@ -51,6 +54,7 @@ impl SdkWorkerKind {
             Self::Claude => "anthropic",
             Self::Cursor => "cursor",
             Self::Kiro => "kiro",
+            Self::Muse => "muse",
             Self::OpenCode => "opencode",
             Self::Pi => "pi",
         }
@@ -62,6 +66,7 @@ impl SdkWorkerKind {
             Self::Claude => "officialAnthropicSDK",
             Self::Cursor => "cursorAcpAgent",
             Self::Kiro => "kiroAcpAgent",
+            Self::Muse => "museAcpAgent",
             Self::OpenCode => "opencodeAcpAgent",
             Self::Pi => "piRpcAgent",
         }
@@ -133,6 +138,27 @@ impl SdkWorkerGrant {
             max_output_bytes,
         );
         grant.kind = SdkWorkerKind::Kiro;
+        grant
+    }
+
+    /// Provision a Muse ACP grant with a host-confined launcher.
+    pub fn muse_acp(
+        workflow_id: WorkflowId,
+        launcher: std::path::PathBuf,
+        cwd: std::path::PathBuf,
+        timeout: Duration,
+        max_prompt_bytes: usize,
+        max_output_bytes: usize,
+    ) -> Self {
+        let mut grant = Self::cursor_acp(
+            workflow_id,
+            launcher,
+            cwd,
+            timeout,
+            max_prompt_bytes,
+            max_output_bytes,
+        );
+        grant.kind = SdkWorkerKind::Muse;
         grant
     }
 
@@ -217,6 +243,7 @@ impl SdkWorkerGrant {
                 kind,
                 SdkWorkerKind::Cursor
                     | SdkWorkerKind::Kiro
+                    | SdkWorkerKind::Muse
                     | SdkWorkerKind::OpenCode
                     | SdkWorkerKind::Pi
             ) || self.acp_launcher.as_ref().is_some_and(|(launcher, cwd)| {
@@ -229,6 +256,7 @@ impl SdkWorkerGrant {
                 kind,
                 SdkWorkerKind::Cursor
                     | SdkWorkerKind::Kiro
+                    | SdkWorkerKind::Muse
                     | SdkWorkerKind::OpenCode
                     | SdkWorkerKind::Pi
             ) {

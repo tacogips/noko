@@ -435,3 +435,77 @@ fn pi_worker_requires_verified_host_launcher() {
             .is_none()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn muse_grant_enforces_launcher_credentials_and_model() {
+    use noko_server::builtin_execution::sdk_worker::{SdkWorkerGrant, SdkWorkerKind, config};
+    use noko_workflow::model::WorkflowId;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let launcher = cwd.join("launcher");
+    std::fs::write(&launcher, "fixture").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workflow = WorkflowId::new("fixture").unwrap();
+    let mut grant = SdkWorkerGrant::muse_acp(
+        workflow.clone(),
+        launcher.clone(),
+        cwd,
+        Duration::from_secs(5),
+        1024,
+        1024,
+    );
+    grant.models.insert("model-a".into());
+    grant.default_model = "model-a".into();
+    assert_eq!(
+        SdkWorkerKind::from_id("noko/muse-sdk-worker"),
+        Some(SdkWorkerKind::Muse)
+    );
+    assert_eq!(SdkWorkerKind::Muse.provider(), "muse");
+    assert_eq!(SdkWorkerKind::Muse.backend(), "museAcpAgent");
+    let authorized = grant
+        .authorize(&workflow, SdkWorkerKind::Muse, false)
+        .unwrap();
+    let parse = |value: serde_json::Value| {
+        config::parse(
+            Some("1"),
+            value.as_object().unwrap(),
+            &json!({}),
+            &authorized,
+        )
+    };
+    assert_eq!(
+        parse(json!({"promptTemplate":"hello"})).unwrap().model,
+        "model-a"
+    );
+    assert!(parse(json!({"promptTemplate":"hello", "model":"wrong"})).is_err());
+    assert!(parse(json!({"promptTemplate":"hello", "maxTokens":1})).is_err());
+    assert!(parse(json!({"promptTemplate":"hello", "systemPromptTemplate":"x"})).is_err());
+    grant.credential = SecretString::new("synthetic");
+    assert!(
+        grant
+            .authorize(&workflow, SdkWorkerKind::Muse, false)
+            .is_none()
+    );
+    grant.credential = SecretString::new("");
+    grant.base_url = Some("https://example.com".parse().unwrap());
+    assert!(
+        grant
+            .authorize(&workflow, SdkWorkerKind::Muse, false)
+            .is_none()
+    );
+    grant.base_url = None;
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(
+        grant
+            .authorize(&workflow, SdkWorkerKind::Muse, false)
+            .is_none()
+    );
+    grant.acp_launcher = None;
+    assert!(
+        grant
+            .authorize(&workflow, SdkWorkerKind::Muse, false)
+            .is_none()
+    );
+}

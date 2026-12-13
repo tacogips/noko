@@ -29,6 +29,7 @@ pub struct MultiVendorExecutor {
     cursor_acp: Option<ConfinedAcpExecutor>,
     kiro_acp: Option<ConfinedAcpExecutor>,
     opencode_acp: Option<ConfinedAcpExecutor>,
+    muse_acp: Option<ConfinedAcpExecutor>,
     pi_rpc: Option<ConfinedPiExecutor>,
     claude_code: ClaudeCodeDriver,
     codex: CodexDriver,
@@ -50,6 +51,7 @@ impl MultiVendorExecutor {
             cursor_acp: None,
             kiro_acp: None,
             opencode_acp: None,
+            muse_acp: None,
             pi_rpc: None,
             claude_code: ClaudeCodeDriver,
             codex: CodexDriver::new(clock.clone()),
@@ -90,6 +92,15 @@ impl MultiVendorExecutor {
         self
     }
 
+    /// Installs a trusted host-confined Muse ACP launcher.
+    pub fn with_muse_acp_launcher(mut self, muse: ConfinedAcpExecutor) -> Self {
+        self.muse_acp = Some(match self.acp_session_token_limit {
+            Some(limit) => muse.with_token_limit(limit),
+            None => muse,
+        });
+        self
+    }
+
     /// Restrict this executor to one metered ACP session and its reserved budget.
     /// A second session, an unsupported vendor, or a zero budget is rejected.
     /// Configure this before or after installing confined ACP launchers.
@@ -105,6 +116,10 @@ impl MultiVendorExecutor {
             .map(|driver| driver.with_token_limit(limit));
         self.opencode_acp = self
             .opencode_acp
+            .take()
+            .map(|driver| driver.with_token_limit(limit));
+        self.muse_acp = self
+            .muse_acp
             .take()
             .map(|driver| driver.with_token_limit(limit));
         self
@@ -132,7 +147,7 @@ impl Executor for MultiVendorExecutor {
             if limit == 0
                 || !matches!(
                     config.vendor,
-                    Vendor::CursorAcp | Vendor::KiroAcp | Vendor::OpenCodeAcp
+                    Vendor::CursorAcp | Vendor::KiroAcp | Vendor::OpenCodeAcp | Vendor::MuseAcp
                 )
             {
                 return Box::pin(async {
@@ -182,6 +197,16 @@ impl Executor for MultiVendorExecutor {
                     return Box::pin(async {
                         Err(AgentError::InvalidParams(
                             "OpenCode ACP confinement not configured".into(),
+                        ))
+                    });
+                }
+            },
+            Vendor::MuseAcp => match &self.muse_acp {
+                Some(driver) => driver,
+                None => {
+                    return Box::pin(async {
+                        Err(AgentError::InvalidParams(
+                            "Muse ACP confinement not configured".into(),
                         ))
                     });
                 }

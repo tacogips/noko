@@ -17,6 +17,8 @@ pub enum Backend {
     KiroAcpAgent,
     #[serde(rename = "opencode-acp-agent", alias = "opencodeAcpAgent")]
     OpenCodeAcpAgent,
+    #[serde(alias = "museAcpAgent")]
+    MuseAcpAgent,
     #[serde(alias = "piRpcAgent")]
     PiRpcAgent,
     AntigravityAgent,
@@ -38,6 +40,7 @@ impl Backend {
                 | Self::CursorCliAgent
                 | Self::KiroAcpAgent
                 | Self::OpenCodeAcpAgent
+                | Self::MuseAcpAgent
                 | Self::PiRpcAgent
                 | Self::AntigravityAgent
         )
@@ -193,6 +196,20 @@ mod tests {
     use serde_json::json;
     #[test]
     fn layered_patches_and_admission() {
+        for wire in ["muse-acp-agent", "museAcpAgent"] {
+            let patch = NodePatch::decode(json!({"executionBackend":wire})).unwrap();
+            assert_eq!(patch.execution_backend, Some(Backend::MuseAcpAgent));
+            assert_eq!(
+                serde_json::to_value(&patch).unwrap()["executionBackend"],
+                "muse-acp-agent"
+            );
+            let source = BTreeMap::from([("n".into(), json!({"agentSandbox":"read-only"}))]);
+            let patches = BTreeMap::from([("n".into(), patch)]);
+            assert_eq!(
+                apply_node_patches(&patches, &source).unwrap()["n"]["agentSandbox"],
+                "read-only"
+            );
+        }
         let payloads = BTreeMap::from([(
             "n".into(),
             json!({"model":"old", "agentSandbox":"read-only"}),
