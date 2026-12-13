@@ -20,6 +20,8 @@ pub enum SqlitexError {
     ReadOnly,
     #[error("cannot open database: {0}")]
     CantOpen(String),
+    #[error("schema changed; retry the transaction")]
+    SchemaChanged,
     #[error("operation cancelled")]
     Cancelled,
     #[error("schema version {found} exceeds supported version {max_supported}")]
@@ -51,6 +53,11 @@ impl SqlitexError {
         matches!(self, Self::Constraint(_))
     }
 
+    /// Returns whether the operation must be retried after a schema change.
+    pub fn is_schema_changed(&self) -> bool {
+        matches!(self, Self::SchemaChanged)
+    }
+
     pub fn is_read_only(&self) -> bool {
         matches!(self, Self::ReadOnly)
     }
@@ -79,12 +86,13 @@ impl From<::turso::core::LimboError> for SqlitexError {
             LimboError::Busy | LimboError::BusySnapshot | LimboError::StatementsInProgress(_) => {
                 Self::Busy
             }
-            LimboError::TableLocked => Self::Locked,
+            LimboError::TableLocked | LimboError::LockingError(_) => Self::Locked,
             LimboError::Constraint(message) | LimboError::ForeignKeyConstraint(message) => {
                 Self::Constraint(message)
             }
             LimboError::ReadOnly => Self::ReadOnly,
             LimboError::Interrupt => Self::Cancelled,
+            LimboError::SchemaUpdated => Self::SchemaChanged,
             other => Self::Driver(other.to_string()),
         }
     }
@@ -114,8 +122,16 @@ mod tests {
     fn classifies_driver_errors() {
         assert!(SqlitexError::from(LimboError::Busy).is_busy());
         assert!(SqlitexError::from(LimboError::TableLocked).is_busy());
+        let locking = SqlitexError::from(LimboError::LockingError("contended".into()));
+        assert!(matches!(locking, SqlitexError::Locked));
+        assert!(locking.is_busy());
         assert!(SqlitexError::from(LimboError::Constraint("unique".into())).is_constraint());
         assert!(SqlitexError::from(LimboError::ReadOnly).is_read_only());
+        assert!(matches!(
+            SqlitexError::from(LimboError::SchemaUpdated),
+            SqlitexError::SchemaChanged
+        ));
+        assert!(SqlitexError::from(LimboError::SchemaUpdated).is_schema_changed());
         assert!(matches!(
             SqlitexError::from(LimboError::Interrupt),
             SqlitexError::Cancelled

@@ -3,8 +3,12 @@ mod cancel;
 mod conn;
 mod error;
 #[cfg(unix)]
+mod gate;
+#[cfg(unix)]
 mod io;
 mod migrate;
+#[cfg(unix)]
+mod open;
 mod options;
 mod probe;
 mod row;

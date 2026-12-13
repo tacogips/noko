@@ -30,6 +30,7 @@ pub struct NoFollowIo {
     expected_main_id: Option<FileId>,
     read_only: bool,
     failure: Mutex<Option<super::SqlitexError>>,
+    opened_main_id: Mutex<Option<FileId>>,
 }
 
 impl NoFollowIo {
@@ -48,6 +49,7 @@ impl NoFollowIo {
             expected_main_id,
             read_only: false,
             failure: Mutex::new(None),
+            opened_main_id: Mutex::new(None),
         }
     }
 
@@ -67,11 +69,21 @@ impl NoFollowIo {
         }
         let name = format!(".noko-native-{encoded}");
         let logical_main = main_path
-            .parent()
-            .and_then(Path::to_str)
-            .filter(|parent| !parent.is_empty())
-            .map(|parent| format!("{}/{name}", parent.trim_end_matches('/')))
-            .unwrap_or(name);
+            .to_str()
+            .filter(|path| {
+                !path.is_empty()
+                    && !path.starts_with(":memory:")
+                    && !path.starts_with("file::memory:")
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                main_path
+                    .parent()
+                    .and_then(Path::to_str)
+                    .filter(|parent| !parent.is_empty())
+                    .map(|parent| format!("{}/{name}", parent.trim_end_matches('/')))
+                    .unwrap_or(name)
+            });
         Self {
             main_os: main_path,
             logical_main,
@@ -80,6 +92,7 @@ impl NoFollowIo {
             expected_main_id,
             read_only: false,
             failure: Mutex::new(None),
+            opened_main_id: Mutex::new(None),
         }
     }
 
@@ -112,6 +125,20 @@ impl NoFollowIo {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
+    }
+
+    /// Returns the kernel identity (`fstat`) of the main database file this IO
+    /// opened, or `None` when Turso never opened it (for example a registry hit).
+    pub fn opened_main_id(&self) -> Option<FileId> {
+        *self
+            .opened_main_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn main_id_conflicts(&self, id: FileId) -> bool {
+        self.expected_main_id.is_some_and(|expected| expected != id)
+            || self.opened_main_id().is_some_and(|previous| previous != id)
     }
 
     fn record_failure(&self, error: super::SqlitexError) {
@@ -171,22 +198,27 @@ impl IO for NoFollowIo {
             }
             file
         };
-        if path == self.logical_main
-            && let Some(expected) = self.expected_main_id
-        {
+        if path == self.logical_main {
             let metadata = file
                 .metadata()
                 .map_err(|error| io_error(error, "metadata"))?;
-            if (FileId {
+            let actual = FileId {
                 dev: metadata.dev(),
                 ino: metadata.ino(),
-            }) != expected
-            {
+            };
+            if self.main_id_conflicts(actual) {
                 self.record_failure(super::SqlitexError::FileReplaced(native_path));
+                // The unexpected inode may be live in this process; never let a plain
+                // close release its process-scoped fcntl lock.
+                super::gate::dispose_unexpected_fd(file);
                 return Err(LimboError::InternalError(
                     "database file replaced during open".into(),
                 ));
             }
+            *self
+                .opened_main_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(actual);
         }
         let file = Arc::new(HostFile(file));
         if write && !flags.contains(OpenFlags::NoLock) {
@@ -218,10 +250,17 @@ impl IO for NoFollowIo {
             self.record_failure(super::SqlitexError::SymlinkRejected(native_path));
             return Err(LimboError::InternalError("symlink rejected".into()));
         }
-        Ok(FileId {
+        let id = FileId {
             dev: metadata.dev(),
             ino: metadata.ino(),
-        })
+        };
+        if path == self.logical_main && self.main_id_conflicts(id) {
+            self.record_failure(super::SqlitexError::FileReplaced(native_path));
+            return Err(LimboError::InternalError(
+                "database file replaced during open".into(),
+            ));
+        }
+        Ok(id)
     }
 }
 

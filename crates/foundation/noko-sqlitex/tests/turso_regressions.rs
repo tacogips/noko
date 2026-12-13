@@ -191,3 +191,361 @@ fn migration_and_rollback_preserve_transaction_boundaries() {
         1
     );
 }
+
+#[test]
+fn default_file_options_probe_jsonb_and_readonly_preserves_live_files() {
+    use noko_sqlitex::turso::{OpenMode, probe_features, probe_wal, verify_features};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("default.db");
+    let writable = Database::open(
+        &path,
+        OpenMode::ReadWriteCreate,
+        &SqliteOptions::default(),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let conn = writable.connection();
+    conn.execute_batch("CREATE TABLE sample(v INTEGER); INSERT INTO sample VALUES (42)")
+        .unwrap();
+    probe_features(conn, false).unwrap();
+    probe_features(conn, true).unwrap();
+    verify_features(conn, false).unwrap();
+    verify_features(conn, true).unwrap();
+    probe_wal(conn).unwrap();
+    assert_eq!(writable.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+
+    let files = || {
+        let mut entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), std::fs::read(entry.path()).unwrap())
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+    };
+    let before = files();
+    let readonly = Database::open(
+        &path,
+        OpenMode::ReadOnly,
+        &SqliteOptions::read_only_default(),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let conn = readonly.connection();
+    probe_features(conn, false).unwrap();
+    probe_features(conn, true).unwrap();
+    verify_features(conn, false).unwrap();
+    verify_features(conn, true).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT v FROM sample", (), |row| row.get::<_, i64>(0))
+            .unwrap(),
+        42
+    );
+    drop(readonly);
+    assert_eq!(files(), before);
+}
+
+#[test]
+fn database_list_reports_canonical_utf8_file_path() {
+    use noko_sqlitex::turso::OpenMode;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("database.db");
+    let db = Database::open(
+        &path,
+        OpenMode::ReadWriteCreate,
+        &SqliteOptions::default(),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let actual: String = db
+        .connection()
+        .query_row("PRAGMA database_list", (), |row| row.get(2))
+        .unwrap();
+    assert_eq!(
+        std::path::Path::new(&actual).canonicalize().unwrap(),
+        path.canonicalize().unwrap()
+    );
+}
+
+/// Cross-process `fcntl` lock preservation (D41 architect decision 2026-12-14,
+/// inode open gate): no same-process open may release the whole-file lock a live
+/// writable non-multiprocess database holds. Each assertion re-executes this test
+/// binary as a child process that attempts a competing writable open.
+#[cfg(unix)]
+mod lock_preservation {
+    use noko_sqlitex::turso::{Database, OpenMode, SqliteOptions, SqlitexError};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use tokio_util::sync::CancellationToken;
+
+    const CHILD_DB: &str = "NOKO_TURSO_LOCK_CHILD_DB";
+    const CHILD_EXPECT: &str = "NOKO_TURSO_LOCK_CHILD_EXPECT";
+
+    fn writable(multiprocess_wal: bool) -> SqliteOptions {
+        SqliteOptions {
+            multiprocess_wal,
+            require_jsonb: false,
+            ..SqliteOptions::default()
+        }
+    }
+
+    fn read_only() -> SqliteOptions {
+        SqliteOptions {
+            require_jsonb: false,
+            ..SqliteOptions::read_only_default()
+        }
+    }
+
+    fn open(path: &Path, mode: OpenMode, opts: &SqliteOptions) -> Result<Database, SqlitexError> {
+        Database::open(path, mode, opts, CancellationToken::new())
+    }
+
+    #[test]
+    fn lock_probe_child_helper() {
+        let Some(path) = std::env::var_os(CHILD_DB) else {
+            return;
+        };
+        let expect_locked = std::env::var_os(CHILD_EXPECT).is_some_and(|v| v == "locked");
+        let opts = SqliteOptions {
+            wait_for_locks: false,
+            ..writable(false)
+        };
+        let result = open(Path::new(&path), OpenMode::ReadWriteExisting, &opts);
+        match (expect_locked, result) {
+            (true, Err(error)) => assert!(error.is_busy(), "unexpected error: {error:?}"),
+            (true, Ok(_)) => panic!("competing process acquired the live database lock"),
+            (false, result) => drop(result.expect("lock must be free once all handles drop")),
+        }
+    }
+
+    /// Asserts from a child process whether the database lock is still held.
+    fn assert_child(path: &Path, expect_locked: bool, context: &str) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("lock_preservation::lock_probe_child_helper")
+            .arg("--nocapture")
+            .env(CHILD_DB, path)
+            .env(CHILD_EXPECT, if expect_locked { "locked" } else { "free" })
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "{context}: child expectation locked={expect_locked} failed"
+        );
+    }
+
+    fn seeded(dir: &Path, name: &str) -> std::path::PathBuf {
+        seeded_with_padding(dir, name, 0)
+    }
+
+    /// Seeds `t(v) = 1` plus `pad_rows` 64 KiB blobs, checkpointed into the main file.
+    /// Padding lengthens every snapshot capture so a concurrent writable open lands
+    /// inside one with high probability.
+    fn seeded_with_padding(dir: &Path, name: &str, pad_rows: usize) -> std::path::PathBuf {
+        let path = dir.join(name);
+        let db = open(&path, OpenMode::ReadWriteCreate, &writable(false)).unwrap();
+        db.connection()
+            .execute_batch(
+                "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1); CREATE TABLE pad(b BLOB)",
+            )
+            .unwrap();
+        for _ in 0..pad_rows {
+            db.connection()
+                .execute("INSERT INTO pad VALUES (randomblob(65536))", ())
+                .unwrap();
+        }
+        db.connection()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |_| Ok(()))
+            .unwrap();
+        drop(db);
+        path
+    }
+
+    #[test]
+    fn readonly_open_beside_live_writable_preserves_cross_process_lock() {
+        if std::env::var_os(CHILD_DB).is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = seeded(dir.path(), "live.db");
+        let writer = open(&path, OpenMode::ReadWriteExisting, &writable(false)).unwrap();
+        assert_child(&path, true, "writer held");
+        for mode in [OpenMode::ReadOnly, OpenMode::ImmutableReadOnly] {
+            let reader = open(&path, mode, &read_only()).unwrap();
+            let value: i64 = reader
+                .connection()
+                .query_row("SELECT v FROM t", (), |row| row.get(0))
+                .unwrap();
+            assert_eq!(value, 1);
+            assert!(
+                reader
+                    .connection()
+                    .execute("INSERT INTO t VALUES (2)", ())
+                    .is_err(),
+                "{mode:?} reader must stay read-only"
+            );
+            assert_child(&path, true, "read-only open beside writer");
+            drop(reader);
+            assert_child(&path, true, "read-only handle dropped");
+        }
+        let preflighted = open(
+            &path,
+            OpenMode::ReadWriteExisting,
+            &SqliteOptions {
+                max_supported_version: Some(1),
+                ..writable(false)
+            },
+        )
+        .unwrap();
+        assert_child(&path, true, "same-process writable preflight");
+        drop(preflighted);
+        assert_child(&path, true, "second writable handle dropped");
+        let reader = open(&path, OpenMode::ReadOnly, &read_only()).unwrap();
+        drop(writer);
+        assert_child(&path, true, "reader keeps the live database open");
+        drop(reader);
+        assert_child(&path, false, "all handles dropped");
+    }
+
+    #[test]
+    fn concurrent_capture_and_writable_open_preserve_cross_process_lock() {
+        if std::env::var_os(CHILD_DB).is_some() {
+            return;
+        }
+        const ITERATIONS: usize = 12;
+        const READERS: usize = 2;
+        for iteration in 0..ITERATIONS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = seeded_with_padding(dir.path(), "race.db", 64);
+            let barrier = Arc::new(Barrier::new(READERS + 1));
+            let stop = Arc::new(AtomicBool::new(false));
+            let after_open = Arc::new(AtomicUsize::new(0));
+            let readers: Vec<_> = (0..READERS)
+                .map(|_| {
+                    let (path, barrier, stop, after_open) = (
+                        path.clone(),
+                        Arc::clone(&barrier),
+                        Arc::clone(&stop),
+                        Arc::clone(&after_open),
+                    );
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let mut opens = 0_usize;
+                        while !stop.load(Ordering::Acquire) && opens < 500 {
+                            let reader = open(&path, OpenMode::ReadOnly, &read_only())
+                                .expect("read-only open during race");
+                            let value: i64 = reader
+                                .connection()
+                                .query_row("SELECT v FROM t", (), |row| row.get(0))
+                                .unwrap();
+                            assert_eq!(value, 1);
+                            drop(reader);
+                            opens += 1;
+                            after_open.fetch_add(1, Ordering::AcqRel);
+                        }
+                    })
+                })
+                .collect();
+            barrier.wait();
+            let writer = open(&path, OpenMode::ReadWriteExisting, &writable(false)).unwrap();
+            let seen = after_open.load(Ordering::Acquire);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while after_open.load(Ordering::Acquire) < seen + 2 * READERS
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Release);
+            for reader in readers {
+                reader.join().expect("reader thread");
+            }
+            assert_child(
+                &path,
+                true,
+                &format!("race iteration {iteration}: writer held after concurrent captures"),
+            );
+            drop(writer);
+        }
+    }
+
+    #[test]
+    fn same_process_reopen_shares_registry_and_reports_canonical_path() {
+        if std::env::var_os(CHILD_DB).is_some() {
+            return;
+        }
+        for multiprocess_wal in [true, false] {
+            for max in [None, Some(1)] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().canonicalize().unwrap().join("shared.db");
+                let opts = SqliteOptions {
+                    max_supported_version: max,
+                    ..writable(multiprocess_wal)
+                };
+                let first = open(&path, OpenMode::ReadWriteCreate, &opts).unwrap();
+                first
+                    .connection()
+                    .execute_batch("CREATE TABLE t(v INTEGER)")
+                    .unwrap();
+                if !multiprocess_wal {
+                    assert_child(&path, true, "first handle held");
+                }
+                let second = open(&path, OpenMode::ReadWriteExisting, &opts).unwrap();
+                second
+                    .connection()
+                    .execute("INSERT INTO t VALUES (5)", ())
+                    .unwrap();
+                let value: i64 = first
+                    .connection()
+                    .query_row("SELECT v FROM t", (), |row| row.get(0))
+                    .unwrap();
+                assert_eq!(value, 5);
+                let listed: String = second
+                    .connection()
+                    .query_row("PRAGMA database_list", (), |row| row.get(2))
+                    .unwrap();
+                assert_eq!(Path::new(&listed), path);
+                if !multiprocess_wal {
+                    assert_child(&path, true, "after same-process reopen");
+                }
+                drop(second);
+                if !multiprocess_wal {
+                    assert_child(&path, true, "first handle outlives second");
+                    drop(first);
+                    assert_child(&path, false, "all handles dropped");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_symlink_open_preserves_victim_cross_process_lock() {
+        if std::env::var_os(CHILD_DB).is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let victim = seeded(dir.path(), "victim.db");
+        let link = dir.path().join("link.db");
+        let writer = open(&victim, OpenMode::ReadWriteExisting, &writable(false)).unwrap();
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let before = std::fs::read(&victim).unwrap();
+        for mode in [OpenMode::ReadWriteCreate, OpenMode::ReadOnly] {
+            let opts = if mode == OpenMode::ReadOnly {
+                read_only()
+            } else {
+                writable(false)
+            };
+            assert!(matches!(
+                open(&link, mode, &opts),
+                Err(SqlitexError::SymlinkRejected(path)) if path == link
+            ));
+            assert_child(&victim, true, "rejected symlink open targeting the victim");
+        }
+        assert_eq!(std::fs::read(&victim).unwrap(), before);
+        drop(writer);
+        assert_child(&victim, false, "victim handle dropped");
+    }
+}

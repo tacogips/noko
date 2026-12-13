@@ -283,3 +283,81 @@ fn multiprocess_schema_update_is_visible_to_existing_connection() {
         8
     );
 }
+
+#[test]
+fn wal_uses_synchronous_normal_and_other_modes_keep_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    for (wal, expected) in [(true, 1_i64), (false, 2_i64)] {
+        let opts = SqliteOptions {
+            enable_wal: wal,
+            multiprocess_wal: wal,
+            ..SqliteOptions::default()
+        };
+        let db = Database::open(
+            &dir.path().join(if wal { "wal.db" } else { "plain.db" }),
+            noko_sqlitex::turso::OpenMode::ReadWriteCreate,
+            &opts,
+            CancellationToken::new(),
+        )
+        .unwrap();
+        if wal {
+            assert_eq!(db.journal_mode().unwrap(), "wal");
+        }
+        let level: i64 = db
+            .connection()
+            .query_row("PRAGMA synchronous", (), |row| row.get(0))
+            .unwrap();
+        assert_eq!(level, expected);
+    }
+}
+
+#[test]
+fn subprocess_exclusive_vacuum_open_reports_locked() {
+    let Some(path) = std::env::var_os("NOKO_TURSO_TEST_EXCLUSIVE_DB") else {
+        return;
+    };
+    let opts = SqliteOptions {
+        enable_vacuum: true,
+        wait_for_locks: false,
+        multiprocess_wal: false,
+        ..SqliteOptions::default()
+    };
+    let result = Database::open(
+        std::path::Path::new(&path),
+        noko_sqlitex::turso::OpenMode::ReadWriteExisting,
+        &opts,
+        CancellationToken::new(),
+    );
+    match result {
+        Err(error) => {
+            assert!(
+                matches!(error, SqlitexError::Locked),
+                "unexpected error: {error:?}"
+            );
+            assert!(error.is_busy());
+        }
+        Ok(_) => panic!("exclusive open unexpectedly succeeded"),
+    }
+}
+
+#[test]
+fn multiprocess_exclusive_vacuum_open_reports_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("exclusive.db");
+    let db = Database::open(
+        &path,
+        noko_sqlitex::turso::OpenMode::ReadWriteCreate,
+        &SqliteOptions::default(),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("subprocess_exclusive_vacuum_open_reports_locked")
+        .arg("--nocapture")
+        .env("NOKO_TURSO_TEST_EXCLUSIVE_DB", &path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    drop(db);
+}

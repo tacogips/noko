@@ -260,44 +260,48 @@ pub struct MemoryReadSnapshot {
     source: FileId,
 }
 
+/// Outcome of a gated read admission for one database inode.
+pub(crate) enum Captured {
+    /// No live in-process database held the inode; bytes were captured.
+    Snapshot(MemoryReadSnapshot),
+    /// A live in-process database holds the inode; reads must go through it
+    /// because capturing would open and close descriptors on a locked inode.
+    Live(Arc<Database>),
+}
+
 impl MemoryReadSnapshot {
     /// Capture a stable main file and optional WAL without touching either file.
+    ///
+    /// The capture holds the inode's process-local open gate, so it never races a
+    /// same-process writable open of that inode. When the inode is already open in
+    /// this process through a live `Database`, capturing would open and close a
+    /// descriptor on it and release its process-scoped `fcntl` lock, so this
+    /// returns `SqlitexError::CantOpen`; use `noko_sqlitex::turso::Database::open`
+    /// with a read-only mode, which serves such reads through the live handle.
     pub fn capture(
         path: &Path,
         opts: &SqliteOptions,
         cancel: &CancellationToken,
     ) -> Result<Self, SqlitexError> {
-        let deadline = Instant::now().checked_add(opts.busy_timeout);
-        let mut delay = Duration::from_millis(1);
-        loop {
-            match Self::capture_once(path, cancel) {
-                Err(SqlitexError::Busy)
-                    if opts.wait_for_locks && deadline.is_some_and(|end| Instant::now() < end) =>
-                {
-                    cancelled(cancel)?;
-                    let remaining = deadline.unwrap().saturating_duration_since(Instant::now());
-                    std::thread::sleep(delay.min(remaining));
-                    delay = (delay * 2).min(Duration::from_millis(25));
-                }
-                result => return result,
-            }
+        match read_gated(path, opts, cancel)?.0 {
+            Captured::Snapshot(snapshot) => Ok(snapshot),
+            Captured::Live(_) => Err(SqlitexError::CantOpen(
+                "database is open in this process; capture would release its locks".into(),
+            )),
         }
-    }
-
-    fn capture_once(path: &Path, cancel: &CancellationToken) -> Result<Self, SqlitexError> {
-        Self::capture_once_with(path, cancel, || {})
     }
 
     fn capture_once_with(
         path: &Path,
+        expected: Option<FileId>,
         cancel: &CancellationToken,
         after_first_pass: impl FnOnce(),
     ) -> Result<Self, SqlitexError> {
         let mut wal_name = path.as_os_str().to_os_string();
         wal_name.push("-wal");
         let wal_path = PathBuf::from(wal_name);
-        let (main_id, main) = capture_file(path, cancel)?;
-        let wal = match capture_file(&wal_path, cancel) {
+        let (main_id, main) = capture_file(path, expected, cancel)?;
+        let wal = match capture_file(&wal_path, None, cancel) {
             Ok((id, bytes)) => {
                 if !bytes.is_empty() && !has_valid_wal_header(&bytes) {
                     return Err(SqlitexError::CantOpen("corrupt WAL header".into()));
@@ -345,6 +349,73 @@ impl MemoryReadSnapshot {
     }
 }
 
+/// Serves a read admission for the inode `guard` holds.
+///
+/// Must be called while holding the inode gate. A live in-process database is
+/// returned without opening any descriptor; otherwise the fd-based capture runs
+/// (retrying concurrent mutations up to `busy_timeout`), and the held gate keeps
+/// a same-process writable open of the inode from acquiring locks before the
+/// capture descriptors close. A path that no longer names the gated inode fails
+/// with `SqlitexError::FileReplaced`.
+pub(crate) fn capture_under(
+    guard: &super::gate::InodeGuard,
+    path: &Path,
+    opts: &SqliteOptions,
+    cancel: &CancellationToken,
+) -> Result<Captured, SqlitexError> {
+    if let Some(live) = super::gate::live_database(guard.id()) {
+        return Ok(Captured::Live(live));
+    }
+    let deadline = Instant::now().checked_add(opts.busy_timeout);
+    let mut delay = Duration::from_millis(1);
+    loop {
+        match MemoryReadSnapshot::capture_once_with(path, Some(guard.id()), cancel, || {}) {
+            Err(SqlitexError::Busy)
+                if opts.wait_for_locks && deadline.is_some_and(|end| Instant::now() < end) =>
+            {
+                cancelled(cancel)?;
+                let remaining = deadline.map_or(Duration::ZERO, |end| {
+                    end.saturating_duration_since(Instant::now())
+                });
+                std::thread::sleep(delay.min(remaining));
+                delay = (delay * 2).min(Duration::from_millis(25));
+            }
+            result => return result.map(Captured::Snapshot),
+        }
+    }
+}
+
+/// Gated read admission for a path: `lstat`, take the inode gate, then
+/// [`capture_under`]. A path replaced between `lstat` and capture is retried
+/// against its new inode up to `busy_timeout` (reported as `Busy` otherwise).
+/// The returned guard is still held so the caller can finish using a live
+/// handle under the gate.
+pub(crate) fn read_gated(
+    path: &Path,
+    opts: &SqliteOptions,
+    cancel: &CancellationToken,
+) -> Result<(Captured, super::gate::InodeGuard), SqlitexError> {
+    let deadline = Instant::now().checked_add(opts.busy_timeout);
+    loop {
+        cancelled(cancel)?;
+        let Some(id) = super::gate::path_identity(path)? else {
+            return Err(SqlitexError::Io(io::Error::from(io::ErrorKind::NotFound)));
+        };
+        let guard = super::gate::lock_inode(id);
+        match capture_under(&guard, path, opts, cancel) {
+            Ok(captured) => return Ok((captured, guard)),
+            Err(SqlitexError::FileReplaced(_)) => {
+                drop(guard);
+                if !(opts.wait_for_locks && deadline.is_some_and(|end| Instant::now() < end)) {
+                    return Err(SqlitexError::Busy);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn cancelled(cancel: &CancellationToken) -> Result<(), SqlitexError> {
     if cancel.is_cancelled() {
         Err(SqlitexError::Cancelled)
@@ -365,11 +436,18 @@ fn open_file(path: &Path) -> Result<std::fs::File, SqlitexError> {
 
 fn capture_file(
     path: &Path,
+    expected: Option<FileId>,
     cancel: &CancellationToken,
 ) -> Result<(Identity, Zeroizing<Vec<u8>>), SqlitexError> {
     cancelled(cancel)?;
     let mut file = open_file(path)?;
     let meta = file.metadata()?;
+    if expected.is_some_and(|id| (id.dev, id.ino) != (meta.dev(), meta.ino())) {
+        // The path no longer names the gated inode; the inode we opened may be
+        // live in this process, so never release it with a plain close.
+        super::gate::dispose_unexpected_fd(file);
+        return Err(SqlitexError::FileReplaced(path.to_owned()));
+    }
     let size = usize::try_from(meta.len()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::OutOfMemory,
@@ -418,7 +496,11 @@ fn verify_file(
         other => other?,
     };
     let meta = file.metadata()?;
-    if (meta.dev(), meta.ino(), meta.len()) != id {
+    if (meta.dev(), meta.ino()) != (id.0, id.1) {
+        super::gate::dispose_unexpected_fd(file);
+        return Ok(false);
+    }
+    if meta.len() != id.2 {
         return Ok(false);
     }
     let mut offset = 0usize;
@@ -451,11 +533,11 @@ mod tests {
         let path = dir.path().join("db");
         std::fs::write(&path, b"original").unwrap();
         let token = CancellationToken::new();
-        let result = MemoryReadSnapshot::capture_once_with(&path, &token, || {
+        let result = MemoryReadSnapshot::capture_once_with(&path, None, &token, || {
             std::fs::write(&path, b"modified").unwrap();
         });
         assert!(matches!(result, Err(SqlitexError::Busy)));
-        let result = MemoryReadSnapshot::capture_once_with(&path, &token, || {
+        let result = MemoryReadSnapshot::capture_once_with(&path, None, &token, || {
             std::fs::write(dir.path().join("db-wal"), []).unwrap();
         });
         assert!(matches!(result, Err(SqlitexError::Busy)));
@@ -463,7 +545,7 @@ mod tests {
         let mut bytes = vec![0_u8; 64 * 1024 + 64];
         bytes[..4].copy_from_slice(&[0x37, 0x7f, 0x06, 0x82]);
         std::fs::write(&wal, &bytes).unwrap();
-        let result = MemoryReadSnapshot::capture_once_with(&path, &token, || {
+        let result = MemoryReadSnapshot::capture_once_with(&path, None, &token, || {
             bytes[64 * 1024 + 1] = 1;
             std::fs::write(&wal, &bytes).unwrap();
         });

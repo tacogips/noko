@@ -4,6 +4,11 @@ use super::{Params, Row, SqlitexError, Statement, ToSql};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+thread_local! {
+    static PREPARE_SCHEMA_FAILURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A synchronous connection to a Turso database.
 pub struct Connection {
     pub(crate) inner: Arc<::turso::core::Connection>,
@@ -25,7 +30,23 @@ impl Connection {
     pub fn prepare(&self, sql: &str) -> Result<Statement<'_>, SqlitexError> {
         check_cancel(&self.cancel)?;
         for attempt in 0..4 {
-            match self.inner.prepare(sql) {
+            #[cfg(test)]
+            let prepared = if PREPARE_SCHEMA_FAILURES.with(|count| {
+                let n = count.get();
+                if n > 0 {
+                    count.set(n - 1);
+                    true
+                } else {
+                    false
+                }
+            }) {
+                Err(::turso::core::LimboError::SchemaUpdated)
+            } else {
+                self.inner.prepare(sql)
+            };
+            #[cfg(not(test))]
+            let prepared = self.inner.prepare(sql);
+            match prepared {
                 Ok(stmt) => {
                     return Ok(Statement::new(
                         stmt,
@@ -33,7 +54,9 @@ impl Connection {
                         self.cancel.clone(),
                     ));
                 }
-                Err(::turso::core::LimboError::SchemaUpdated) if attempt < 3 => {
+                Err(::turso::core::LimboError::SchemaUpdated)
+                    if attempt < 3 && self.inner.get_auto_commit() =>
+                {
                     self.inner.maybe_reparse_schema()?
                 }
                 Err(error) => return Err(map_cancelled_driver(error, &self.cancel)),
@@ -233,7 +256,8 @@ impl Database {
         opts: &super::SqliteOptions,
         cancel: CancellationToken,
     ) -> Result<Self, SqlitexError> {
-        use super::{MemoryReadSnapshot, NoFollowIo, OpenMode};
+        use super::OpenMode;
+        use super::snapshot::{Captured, read_gated};
         check_cancel(&cancel)?;
         if opts.enable_vacuum && opts.multiprocess_wal {
             return Err(SqlitexError::InvalidOptions(
@@ -245,62 +269,31 @@ impl Database {
             OpenMode::ReadWriteCreate | OpenMode::ReadWriteExisting
         );
         if !writable {
-            let snapshot = MemoryReadSnapshot::capture(path, opts, &cancel)?;
-            let (database, inner) = snapshot.open_readonly()?;
+            // The inode gate is held for the whole capture (or while attaching to a
+            // live in-process database), so a concurrent same-process writable open
+            // cannot lock the inode before capture descriptors close.
+            let (captured, guard) = read_gated(path, opts, &cancel)?;
+            let (database, inner) = match captured {
+                Captured::Snapshot(snapshot) => {
+                    drop(guard);
+                    snapshot.open_readonly()?
+                }
+                Captured::Live(live) => {
+                    let inner = live.connect()?;
+                    {
+                        let mut pragma = inner.prepare("PRAGMA query_only = 1")?;
+                        pragma.run_with_row_callback(|_| Ok(()))?;
+                    }
+                    if !inner.get_query_only() {
+                        return Err(SqlitexError::Driver("query_only was not applied".into()));
+                    }
+                    drop(guard);
+                    (live, inner)
+                }
+            };
             return Self::finish_open(database, inner, opts, cancel, false);
         }
-        let existing = match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if opts.nofollow && meta.file_type().is_symlink() {
-                    return Err(SqlitexError::SymlinkRejected(path.to_path_buf()));
-                }
-                true
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.into()),
-        };
-        if !existing && mode == OpenMode::ReadWriteExisting {
-            return Err(SqlitexError::CantOpen("database does not exist".into()));
-        }
-        let mut expected = None;
-        if existing && let Some(max) = opts.max_supported_version {
-            let snapshot = MemoryReadSnapshot::capture(path, opts, &cancel)?;
-            expected = Some(snapshot.source_id());
-            let (_db, conn) = snapshot.open_readonly()?;
-            let preflight = Connection::new(conn, cancel.clone());
-            let found: u32 = preflight.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            if found > max {
-                return Err(SqlitexError::FutureSchemaVersion {
-                    found,
-                    max_supported: max,
-                });
-            }
-        }
-        let io = Arc::new(NoFollowIo::from_native_path(
-            path.to_path_buf(),
-            true,
-            mode == OpenMode::ReadWriteExisting,
-            expected,
-        ));
-        let logical = io.logical_main().to_owned();
-        let flags = if mode == OpenMode::ReadWriteCreate {
-            ::turso::core::OpenFlags::Create
-        } else {
-            ::turso::core::OpenFlags::empty()
-        };
-        let dbopts = ::turso::core::DatabaseOpts::new()
-            .with_multiprocess_wal(opts.multiprocess_wal)
-            .with_vacuum(opts.enable_vacuum)
-            .with_attach(opts.enable_attach);
-        let db = ::turso::core::Database::open_file_with_flags(
-            io.clone(),
-            &logical,
-            flags,
-            dbopts,
-            None,
-            Arc::new(::turso::core::SqliteDialect),
-        )
-        .map_err(|e| io.take_open_failure().unwrap_or_else(|| e.into()))?;
+        let db = super::open::open_writable(path, mode, opts, &cancel)?;
         let inner = db.connect()?;
         Self::finish_open(db, inner, opts, cancel, true)
     }
@@ -337,14 +330,30 @@ impl Database {
             .with_multiprocess_wal(opts.multiprocess_wal)
             .with_vacuum(opts.enable_vacuum)
             .with_attach(opts.enable_attach);
+        let is_memory = path.starts_with(":memory:") || path.starts_with("file::memory:");
+        let mut guard = if is_memory {
+            None
+        } else {
+            io.file_id(path).ok().map(super::gate::lock_inode)
+        };
         let database = ::turso::core::Database::open_file_with_flags(
-            io,
+            Arc::clone(&io),
             path,
             flags,
             dbopts,
             None,
             Arc::new(::turso::core::SqliteDialect),
         )?;
+        if !is_memory && let Ok(id) = io.file_id(path) {
+            if guard.as_ref().is_none_or(|held| held.id() != id) {
+                drop(guard.take());
+                guard = Some(super::gate::lock_inode(id));
+            }
+            if super::gate::record_identity(&database, id).is_err() {
+                return Err(SqlitexError::FileReplaced(path.into()));
+            }
+        }
+        drop(guard);
         let connection = database.connect()?;
         Self::finish_open(database, connection, opts, cancel, true)
     }
@@ -440,6 +449,7 @@ impl Database {
             if !mode.eq_ignore_ascii_case("wal") {
                 return Err(SqlitexError::MissingFeature("wal"));
             }
+            database.conn.pragma_update(None, "synchronous", "NORMAL")?;
         }
         super::verify_features(&database.conn, opts.require_jsonb)?;
         if let Some(after_open) = &opts.after_open {
@@ -486,5 +496,40 @@ impl Database {
     }
     pub fn close(self) -> Result<(), SqlitexError> {
         self.conn.inner.close().map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod schema_retry_tests {
+    use super::{Database, PREPARE_SCHEMA_FAILURES};
+    use crate::turso::{SqliteOptions, SqlitexError};
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn prepare_schema_change_fails_closed_in_transaction_and_retries_in_autocommit() {
+        let opts = SqliteOptions {
+            enable_wal: false,
+            multiprocess_wal: false,
+            require_jsonb: false,
+            ..SqliteOptions::default()
+        };
+        let db = Database::open_in_memory(&opts, CancellationToken::new()).unwrap();
+        let conn = db.connection();
+        conn.execute_batch("BEGIN").unwrap();
+        PREPARE_SCHEMA_FAILURES.with(|count| count.set(2));
+        assert!(matches!(
+            conn.prepare("SELECT 1"),
+            Err(SqlitexError::SchemaChanged)
+        ));
+        PREPARE_SCHEMA_FAILURES.with(|count| assert_eq!(count.replace(0), 1));
+        conn.execute_batch("ROLLBACK").unwrap();
+        PREPARE_SCHEMA_FAILURES.with(|count| count.set(3));
+        assert!(conn.prepare("SELECT 1").is_ok());
+        PREPARE_SCHEMA_FAILURES.with(|count| count.set(4));
+        assert!(matches!(
+            conn.prepare("SELECT 1"),
+            Err(SqlitexError::SchemaChanged)
+        ));
+        PREPARE_SCHEMA_FAILURES.with(|count| assert_eq!(count.replace(0), 0));
     }
 }

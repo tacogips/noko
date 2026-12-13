@@ -230,7 +230,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::SCHEMA_FAILURES;
-    use crate::turso::{Database, SqliteOptions, params};
+    use crate::turso::{Database, SqliteOptions, SqlitexError, params};
     use tokio_util::sync::CancellationToken;
 
     #[test]
@@ -260,11 +260,39 @@ mod tests {
             7
         );
         SCHEMA_FAILURES.with(|count| count.set(4));
-        assert!(
+        assert!(matches!(
             db.connection()
-                .query_row("SELECT 1", (), |r| r.get::<_, i64>(0))
-                .is_err()
-        );
+                .query_row("SELECT 1", (), |r| r.get::<_, i64>(0)),
+            Err(SqlitexError::SchemaChanged)
+        ));
         SCHEMA_FAILURES.with(|count| count.set(0));
+    }
+
+    #[test]
+    fn schema_change_fails_closed_in_transaction_and_after_first_row() {
+        let opts = SqliteOptions {
+            enable_wal: false,
+            multiprocess_wal: false,
+            require_jsonb: false,
+            ..SqliteOptions::default()
+        };
+        let db = Database::open_in_memory(&opts, CancellationToken::new()).unwrap();
+        let conn = db.connection();
+        conn.execute_batch("BEGIN").unwrap();
+        let mut stmt = conn.prepare("SELECT 1").unwrap();
+        SCHEMA_FAILURES.with(|count| count.set(2));
+        assert!(matches!(
+            stmt.query_row((), |r| r.get::<_, i64>(0)),
+            Err(SqlitexError::SchemaChanged)
+        ));
+        SCHEMA_FAILURES.with(|count| assert_eq!(count.replace(0), 1));
+        drop(stmt);
+        conn.execute_batch("ROLLBACK").unwrap();
+        let mut stmt = conn.prepare("SELECT 1 UNION ALL SELECT 2").unwrap();
+        let mut rows = stmt.query(()).unwrap();
+        assert_eq!(rows.next().unwrap().unwrap().get::<_, i64>(0).unwrap(), 1);
+        SCHEMA_FAILURES.with(|count| count.set(2));
+        assert!(matches!(rows.next(), Err(SqlitexError::SchemaChanged)));
+        SCHEMA_FAILURES.with(|count| assert_eq!(count.replace(0), 1));
     }
 }
