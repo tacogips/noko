@@ -194,7 +194,6 @@ fn read_only_never_upgrades_to_read_write_when_it_cannot_open() {
     // upgraded connection behind a second error.
     let opts = SqliteOptions {
         require_jsonb: false,
-        require_fts5: false,
         ..SqliteOptions::read_only_default()
     };
     for mode in [OpenMode::ReadOnly, OpenMode::StrictReadOnly] {

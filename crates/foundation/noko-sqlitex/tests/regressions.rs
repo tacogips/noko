@@ -79,7 +79,7 @@ fn supported_schema_migrates_and_enables_wal() {
 fn feature_probe_blob_and_json_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let db = db(&dir.path().canonicalize().unwrap().join("db"));
-    noko_sqlitex::probe_features(db.connection(), true, true).unwrap();
+    noko_sqlitex::probe_features(db.connection(), true).unwrap();
     noko_sqlitex::probe_wal(db.connection()).unwrap();
     let (kind, len): (String, i64) = db
         .connection()
@@ -526,18 +526,14 @@ fn neutral_probe_preserves_existing_temp_table_and_enabled_probes_run() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("CREATE TEMP TABLE _noko_gen_probe(a INTEGER)")
         .unwrap();
-    noko_sqlitex::probe_features(&conn, false, false).unwrap();
-    for (jsonb, fts5) in [(true, false), (false, true), (true, true)] {
-        assert!(matches!(
-            noko_sqlitex::probe_features(&conn, jsonb, fts5),
-            Err(SqlitexError::MissingFeature("generated columns"))
-        ));
-    }
+    noko_sqlitex::probe_features(&conn, false).unwrap();
+    assert!(matches!(
+        noko_sqlitex::probe_features(&conn, true),
+        Err(SqlitexError::MissingFeature("generated columns"))
+    ));
     conn.execute_batch("DROP TABLE temp._noko_gen_probe")
         .unwrap();
-    for (jsonb, fts5) in [(true, false), (false, true), (true, true)] {
-        noko_sqlitex::probe_features(&conn, jsonb, fts5).unwrap();
-    }
+    noko_sqlitex::probe_features(&conn, true).unwrap();
 }
 
 #[test]
@@ -589,7 +585,6 @@ fn neutral_open_preserves_main_and_hot_journal_before_queries() {
     let opts = SqliteOptions {
         enable_wal: false,
         require_jsonb: false,
-        require_fts5: false,
         incremental_auto_vacuum_for_new_file: false,
         max_supported_version: None,
         after_open: None,
@@ -621,7 +616,7 @@ fn neutral_probe_succeeds_on_immutable_read_only_connection() {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     )
     .unwrap();
-    noko_sqlitex::probe_features(&conn, false, false).unwrap();
+    noko_sqlitex::probe_features(&conn, false).unwrap();
     assert_eq!(fs::read(&path).unwrap(), before);
 }
 
@@ -796,14 +791,14 @@ fn txn_prepare_cached_reuses_and_honors_cancel() {
 #[test]
 fn verify_features_caches_success_but_probe_features_does_not() {
     let clean = Connection::open_in_memory().unwrap();
-    noko_sqlitex::verify_features(&clean, true, true).unwrap();
+    noko_sqlitex::verify_features(&clean, true).unwrap();
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("CREATE TEMP TABLE _noko_gen_probe(a INTEGER)")
         .unwrap();
-    noko_sqlitex::verify_features(&conn, true, true).unwrap();
+    noko_sqlitex::verify_features(&conn, true).unwrap();
     assert!(matches!(
-        noko_sqlitex::probe_features(&conn, true, true),
+        noko_sqlitex::probe_features(&conn, true),
         Err(SqlitexError::MissingFeature("generated columns"))
     ));
-    noko_sqlitex::verify_features(&conn, false, false).unwrap();
+    noko_sqlitex::verify_features(&conn, false).unwrap();
 }

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Durable Tantivy indexing. SQLite remains the source of truth.
 use crate::{
     analyzer,
@@ -35,16 +36,61 @@ pub struct TaskChange {
 pub trait TaskChangeFeed {
     fn changes_since(&self, applied_seq: u64) -> Result<Vec<TaskChange>>;
 }
+/// Stores to include in an indexing operation.
+pub struct SearchSources<'a> {
+    pub tasks: &'a dyn TaskChangeFeed,
+    pub knowledge: &'a dyn KnowledgeStore,
+    pub memories: &'a [&'a noko_memory::store::MemoryStore<'a>],
+}
+
+/// Controls the treatment of previously enrolled memory sources.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReindexOptions {
+    pub allow_omitted_memory_sources: bool,
+}
+
+/// How the active index was opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenState {
+    Existing,
+    Initialized,
+    Recovered,
+}
+
+/// Why an indexing operation rebuilt the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebuildReason {
+    Initialized,
+    Recovered,
+    ExplicitReindex,
+}
+
+/// Documents and source cursors committed by an indexing operation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IndexReport {
+    pub documents_indexed: u64,
+    pub documents_deleted: u64,
+    pub applied_sequences: std::collections::BTreeMap<String, u64>,
+    pub rebuilt: bool,
+    pub rebuild_reason: Option<RebuildReason>,
+    pub generation: u64,
+}
 /// Search index under the application root.
 pub struct SearchIndex {
     pub(crate) index: Index,
     pub(crate) fields: SearchSchema,
     pub(crate) reader: tantivy::IndexReader,
-    _lifecycle_lock: std::fs::File,
-    watermark: Watermark,
-    path: PathBuf,
-    rebuilt: bool,
-    analyzer_identity: String,
+    pub(crate) _generation_lock: std::fs::File,
+    pub(crate) watermark: Watermark,
+    pub(crate) path: PathBuf,
+    pub(crate) rebuilt: bool,
+    pub(crate) analyzer_identity: String,
+    pub(crate) active_gen: u64,
+    pub(crate) active_dir: String,
+    pub(crate) open_state: OpenState,
+    pub(crate) text_analyzer: tantivy::tokenizer::TextAnalyzer,
 }
 impl SearchIndex {
     /// Open or rebuild a missing, corrupt, or incompatible index.
@@ -78,110 +124,192 @@ impl SearchIndex {
         let path = app_root.join("search-index");
         noko_fsafe::ensure_private_dir(&path, &noko_fsafe::PrivateDirOptions::default())?;
         let root = noko_fsafe::Root::open(&path, true, None)?;
-        let (lifecycle_lock, _) = root.open_lock_file("lifecycle.lock", 0o600)?;
-        lock_with_deadline(&lifecycle_lock, false, timeout)?;
-        let _ = root.open_lock_file("sync.lock", 0o600)?;
-        let mut watermark = Watermark::open(&path.join("sync.sqlite"))?;
-        let (expected, fields) = SearchSchema::build();
-        let exists = path.join("meta.json").try_exists()?;
-        let mut mismatch = false;
-        for source in ["tasks", "knowledge"] {
-            match watermark.get(source)? {
-                Some((_, version, identity)) => {
-                    mismatch |= version != SCHEMA_VERSION || identity != provider.identity()
-                }
-                None => mismatch |= exists,
-            }
+        if path.join("sync.sqlite").try_exists()?
+            && let Ok(Some(index)) = Self::try_open_existing(&root, &path, provider, timeout)
+        {
+            return Ok(index);
         }
-        let directory = MmapDirectory::open(&path)?;
-        let opened = if exists && !mismatch {
-            match Index::open(directory) {
-                Ok(index) if index.schema() == expected => match index.reader() {
-                    Ok(_) => Some(index),
-                    Err(tantivy::TantivyError::DataCorruption(_))
-                    | Err(tantivy::TantivyError::OpenReadError(
-                        tantivy::directory::error::OpenReadError::FileDoesNotExist(_),
-                    )) => None,
-                    Err(error) => return Err(error.into()),
-                },
-                Ok(_) => None,
-                Err(tantivy::TantivyError::DataCorruption(_)) => None,
-                Err(error) => return Err(error.into()),
+        let (sync_lock, _) = root.open_lock_file("sync.lock", 0o600)?;
+        lock_with_deadline(&sync_lock, true, timeout)?;
+        let (lifecycle_lock, _) = root.open_lock_file("lifecycle.lock", 0o600)?;
+        lock_with_deadline(&lifecycle_lock, true, timeout)?;
+        let database_missing = !path.join("sync.sqlite").try_exists()?;
+        let prior_generation = path.join("meta.json").try_exists()?
+            || root
+                .names_at("")?
+                .iter()
+                .any(|name| name.starts_with("gen-"));
+        let mut metadata_lost = crate::generation::enrollment_loss_marker_exists(&path)?
+            || (database_missing && prior_generation);
+        let mut watermark = match Watermark::open(&path.join("sync.sqlite")) {
+            Ok(watermark) => watermark,
+            Err(SearchError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
+                if matches!(
+                    error.code,
+                    rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+                ) =>
+            {
+                metadata_lost = true;
+                crate::generation::mark_enrollment_loss(&root)?;
+                for name in ["sync.sqlite-wal", "sync.sqlite-shm", "sync.sqlite"] {
+                    if path.join(name).try_exists()? {
+                        root.remove_file(name)?;
+                    }
+                }
+                root.sync_dir(noko_fsafe::SyncMode::StandardFsync)?;
+                Watermark::open(&path.join("sync.sqlite"))?
             }
-        } else {
-            None
+            Err(error) => return Err(error),
         };
-        let upgraded = opened.is_none();
-        let opened = if upgraded {
-            lifecycle_lock.unlock()?;
-            lock_with_deadline(&lifecycle_lock, true, timeout)?;
-            // Another process may have rebuilt while this opener waited.
-            let valid_versions = ["tasks", "knowledge"].into_iter().all(|source|
-                matches!(watermark.get(source), Ok(Some((_, version, identity))) if version == SCHEMA_VERSION && identity == provider.identity()));
-            if valid_versions {
-                let candidate = MmapDirectory::open(&path)
+        let previous = watermark.meta()?;
+        metadata_lost |=
+            prior_generation && previous.is_none() && watermark.all_states()?.is_empty();
+        if metadata_lost && previous.is_some() {
+            watermark.set_enrollment_unverified(true)?;
+        }
+        let (expected, fields) = SearchSchema::build();
+        let compatible = ["tasks", "knowledge"].into_iter().all(|source|
+            matches!(watermark.get(source), Ok(Some((_, version, identity))) if version == SCHEMA_VERSION && identity == provider.identity()));
+        let opened = if compatible {
+            if let Some((_, ref dir, _)) = previous {
+                crate::generation::validate_gen_dir_name(dir)?;
+                MmapDirectory::open(path.join(dir))
                     .ok()
-                    .and_then(|d| Index::open(d).ok());
-                candidate.filter(|i| i.schema() == expected && i.reader().is_ok())
+                    .and_then(|d| Index::open(d).ok())
+                    .filter(|index| index.schema() == expected && index.reader().is_ok())
             } else {
                 None
             }
         } else {
-            opened
+            None
         };
-        let rebuilt = opened.is_none();
-        let index = if let Some(index) = opened {
-            index
+        let text_analyzer = provider.analyzer();
+        let (index, active_gen, active_dir, open_state) = if let Some(index) = opened {
+            let (generation, directory, _) =
+                previous.ok_or(SearchError::Invalid("missing generation"))?;
+            (index, generation, directory, OpenState::Existing)
         } else {
-            // A missing version marker forces another rebuild if interruption occurs.
-            watermark.reset()?;
-            // Keep the sync database open and remove only index files in the private directory.
-            for entry in std::fs::read_dir(&path)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let name = name
-                    .to_str()
-                    .ok_or(SearchError::Invalid("invalid index filename"))?;
-                if name.starts_with("sync.sqlite")
-                    || name == "lifecycle.lock"
-                    || name == "sync.lock"
-                {
-                    continue;
-                }
-                if entry.file_type()?.is_file() {
-                    root.remove_file(name)?;
-                } else {
-                    return Err(SearchError::Invalid("unexpected index entry"));
-                }
-            }
-            let directory = MmapDirectory::open(&path)?;
-            Index::create(directory, expected, Default::default())?
-        };
-        index
-            .tokenizers()
-            .register("noko_text", provider.analyzer());
-        // Initialize a version marker even for an empty index.
-        if rebuilt {
-            watermark.set_many(
-                &[("tasks", 0), ("knowledge", 0)],
+            let was_initialized =
+                metadata_lost || previous.is_some() || path.join("meta.json").try_exists()?;
+            let next_gen = previous.as_ref().map_or(Ok(1), |meta| {
+                meta.0
+                    .checked_add(1)
+                    .ok_or(SearchError::Invalid("generation overflow"))
+            })?;
+            let dir = crate::generation::allocate_generation_dir(&root, next_gen)?;
+            let directory = MmapDirectory::open(path.join(&dir))?;
+            let index = Index::create(directory, expected, Default::default())?;
+            index
+                .tokenizers()
+                .register("noko_text", text_analyzer.clone());
+            index
+                .tokenizers()
+                .register("noko_raw_trigram", analyzer::raw_trigram_analyzer());
+            let mut writer: IndexWriter<TantivyDocument> = index.writer(WRITER_HEAP_BYTES)?;
+            writer.commit()?;
+            drop(writer);
+            let _ = index.reader()?;
+            crate::generation::sync_generation_and_parent(&root, &dir)?;
+            let unverified = metadata_lost || previous.as_ref().is_some_and(|meta| meta.2);
+            watermark.reset_for_recovery(
+                next_gen,
+                &dir,
+                unverified,
                 SCHEMA_VERSION,
                 provider.identity(),
             )?;
-        }
-        if upgraded {
-            lock_with_deadline(&lifecycle_lock, false, timeout)?;
-        }
+            crate::generation::cleanup_retired_generations(&root, &path, &dir, None, true)?;
+            (
+                index,
+                next_gen,
+                dir,
+                if was_initialized {
+                    OpenState::Recovered
+                } else {
+                    OpenState::Initialized
+                },
+            )
+        };
+        index
+            .tokenizers()
+            .register("noko_text", text_analyzer.clone());
+        index
+            .tokenizers()
+            .register("noko_raw_trigram", analyzer::raw_trigram_analyzer());
+        let child = root.open_dir(&active_dir)?;
+        let (generation_lock, _) = child.open_lock_file("reader.lock", 0o600)?;
+        lock_with_deadline(&generation_lock, false, timeout)?;
         let reader = index.reader()?;
+        lifecycle_lock.unlock()?;
+        sync_lock.unlock()?;
         Ok(Self {
             index,
             reader,
-            _lifecycle_lock: lifecycle_lock,
+            _generation_lock: generation_lock,
             fields,
             watermark,
             path,
-            rebuilt,
+            rebuilt: open_state != OpenState::Existing,
             analyzer_identity: provider.identity().to_owned(),
+            active_gen,
+            active_dir,
+            open_state,
+            text_analyzer,
         })
+    }
+    fn try_open_existing(
+        root: &noko_fsafe::Root,
+        path: &Path,
+        provider: &dyn analyzer::AnalyzerProvider,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Self>> {
+        let (lifecycle, _) = root.open_lock_file("lifecycle.lock", 0o600)?;
+        lock_with_deadline(&lifecycle, false, timeout)?;
+        if crate::generation::enrollment_loss_marker_exists(path)? {
+            return Ok(None);
+        }
+        let watermark = Watermark::open(&path.join("sync.sqlite"))?;
+        let Some((active_gen, active_dir, _)) = watermark.meta()? else {
+            return Ok(None);
+        };
+        for source in ["tasks", "knowledge"] {
+            if !matches!(watermark.get(source)?, Some((_, version, identity)) if version == SCHEMA_VERSION && identity == provider.identity())
+            {
+                return Ok(None);
+            }
+        }
+        crate::generation::validate_gen_dir_name(&active_dir)?;
+        let child = root.open_dir(&active_dir)?;
+        let (pin, _) = child.open_lock_file("reader.lock", 0o600)?;
+        lock_with_deadline(&pin, false, timeout)?;
+        let index = Index::open(MmapDirectory::open(path.join(&active_dir))?)?;
+        let (expected, fields) = SearchSchema::build();
+        if index.schema() != expected {
+            return Ok(None);
+        }
+        let text_analyzer = provider.analyzer();
+        index
+            .tokenizers()
+            .register("noko_text", text_analyzer.clone());
+        index
+            .tokenizers()
+            .register("noko_raw_trigram", analyzer::raw_trigram_analyzer());
+        let reader = index.reader()?;
+        lifecycle.unlock()?;
+        Ok(Some(Self {
+            index,
+            fields,
+            reader,
+            _generation_lock: pin,
+            watermark,
+            path: path.to_path_buf(),
+            rebuilt: false,
+            analyzer_identity: provider.identity().to_owned(),
+            active_gen,
+            active_dir,
+            open_state: OpenState::Existing,
+            text_analyzer,
+        }))
     }
     /// Whether opening required a rebuild.
     pub fn was_rebuilt(&self) -> bool {
@@ -190,6 +318,65 @@ impl SearchIndex {
     /// Path containing the index and its watermark.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+    /// State observed when this handle opened.
+    pub fn open_state(&self) -> OpenState {
+        self.open_state
+    }
+    /// Filesystem path of this handle's pinned generation.
+    pub fn active_generation_path(&self) -> PathBuf {
+        self.path.join(&self.active_dir)
+    }
+
+    /// Rebind a stale handle while the caller holds the exclusive sync lock.
+    pub(crate) fn rebind_locked(&mut self, root: &noko_fsafe::Root) -> Result<()> {
+        if !self.path.join("sync.sqlite").try_exists()? {
+            return Err(SearchError::Invalid("missing sync metadata"));
+        }
+        self.watermark = Watermark::open(&self.path.join("sync.sqlite"))?;
+        if crate::generation::enrollment_loss_marker_exists(&self.path)? {
+            self.watermark.set_enrollment_unverified(true)?;
+        }
+        let (generation, directory, _) = self
+            .watermark
+            .meta()?
+            .ok_or(SearchError::Invalid("missing active generation"))?;
+        for source in ["tasks", "knowledge"] {
+            match self.watermark.get(source)? {
+                Some((_, version, identity))
+                    if version == SCHEMA_VERSION && identity == self.analyzer_identity => {}
+                _ => return Err(SearchError::Invalid("incompatible active generation")),
+            }
+        }
+        if generation != self.active_gen || directory != self.active_dir {
+            crate::generation::validate_gen_dir_name(&directory)?;
+            let (lifecycle, _) = root.open_lock_file("lifecycle.lock", 0o600)?;
+            lock_with_deadline(&lifecycle, false, std::time::Duration::from_secs(5))?;
+            let child = root.open_dir(&directory)?;
+            let (pin, _) = child.open_lock_file("reader.lock", 0o600)?;
+            lock_with_deadline(&pin, false, std::time::Duration::from_secs(5))?;
+            let index = Index::open(MmapDirectory::open(self.path.join(&directory))?)?;
+            let (schema, fields) = SearchSchema::build();
+            if index.schema() != schema {
+                return Err(SearchError::Invalid("incompatible active schema"));
+            }
+            index
+                .tokenizers()
+                .register("noko_text", self.text_analyzer.clone());
+            index
+                .tokenizers()
+                .register("noko_raw_trigram", analyzer::raw_trigram_analyzer());
+            let reader = index.reader()?;
+            self.index = index;
+            self.fields = fields;
+            self.reader = reader;
+            self._generation_lock = pin;
+            self.active_gen = generation;
+            self.active_dir = directory;
+            lifecycle.unlock()?;
+        }
+        self.reader.reload()?;
+        Ok(())
     }
     /// Return the last committed source sequence.
     pub fn applied_seq(&self, source: &str) -> Result<u64> {
@@ -216,6 +403,23 @@ impl SearchIndex {
     ) -> Result<()> {
         self.sync_with_commit(tasks, knowledge, || Ok(()))
     }
+    /// Apply all supplied change feeds through their current durable cursors.
+    pub fn index(&mut self, sources: &SearchSources<'_>) -> Result<IndexReport> {
+        self.index_with_commit(sources, || Ok(()))
+    }
+    /// Apply changes directly from the public stores.
+    pub fn index_from_stores<'a>(
+        &mut self,
+        tasks: &'a dyn noko_tasks::TaskStore,
+        knowledge: &'a dyn KnowledgeStore,
+        memories: &'a [&'a noko_memory::store::MemoryStore<'a>],
+    ) -> Result<IndexReport> {
+        self.index(&SearchSources {
+            tasks: &crate::adapters::StoreTaskChangeFeed { store: tasks },
+            knowledge,
+            memories,
+        })
+    }
     /// Synchronize with an injectable pre-commit failure for fault testing.
     pub(crate) fn sync_with_commit(
         &mut self,
@@ -223,16 +427,57 @@ impl SearchIndex {
         knowledge: &dyn KnowledgeStore,
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        self.index_with_commit(
+            &SearchSources {
+                tasks,
+                knowledge,
+                memories: &[],
+            },
+            before_commit,
+        )
+        .map(|_| ())
+    }
+    fn index_with_commit(
+        &mut self,
+        sources: &SearchSources<'_>,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<IndexReport> {
         let root = noko_fsafe::Root::open(&self.path, true, None)?;
         let (sync_lock, _) = root.open_lock_file("sync.lock", 0o600)?;
         lock_with_deadline(&sync_lock, true, std::time::Duration::from_secs(5))?;
+        self.rebind_locked(&root)?;
+        self.index_locked(sources, before_commit)
+    }
+
+    pub(crate) fn index_locked(
+        &mut self,
+        sources: &SearchSources<'_>,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<IndexReport> {
+        self.index_locked_with_pins(sources, before_commit)
+            .map(|(report, _)| report)
+    }
+
+    pub(crate) fn index_locked_with_pins(
+        &mut self,
+        sources: &SearchSources<'_>,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<(IndexReport, Vec<(std::path::PathBuf, noko_fsafe::Root)>)> {
+        use tantivy::{collector::Count, query::TermQuery, schema::IndexRecordOption};
+        let tasks = sources.tasks;
+        let knowledge = sources.knowledge;
+        let pinned = crate::memory::prepare_memory_sources(sources.memories, &mut self.watermark)?;
+        let searcher = self.reader.searcher();
+        let mut batch_live = std::collections::HashMap::<String, bool>::new();
+        let mut documents_indexed = 0_u64;
+        let mut documents_deleted = 0_u64;
         let mut task_seq = self.applied_seq("tasks")?;
         let mut knowledge_seq = self.applied_seq("knowledge")?;
         let task_changes = tasks.changes_since(task_seq)?;
         // Nothing to apply: skip the writer allocation, commit and reload. The
         // watermark write is kept so its state is exactly what a no-op commit left.
         let mut pending_knowledge = None;
-        if task_changes.is_empty() {
+        if task_changes.is_empty() && sources.memories.is_empty() {
             let first = knowledge.changes_since(knowledge_seq, 512)?;
             if first.is_empty() {
                 before_commit()?;
@@ -244,7 +489,7 @@ impl SearchIndex {
                 // Another handle on the same path may have committed since this
                 // reader last loaded; keep the reload the full path always did.
                 self.reader.reload()?;
-                return Ok(());
+                return Ok((self.report(0, 0)?, Vec::new()));
             }
             pending_knowledge = Some(first);
         }
@@ -258,9 +503,24 @@ impl SearchIndex {
             {
                 return Err(SearchError::Invalid("invalid task document key"));
             }
-            writer.delete_term(Term::from_field_text(self.fields.doc_key, &change.doc_key));
+            let term = Term::from_field_text(self.fields.doc_key, &change.doc_key);
+            let live = match batch_live.get(&change.doc_key) {
+                Some(live) => *live,
+                None => {
+                    searcher.search(
+                        &TermQuery::new(term.clone(), IndexRecordOption::Basic),
+                        &Count,
+                    )? > 0
+                }
+            };
+            writer.delete_term(term);
             if let Some(doc) = change.document {
                 self.add(&writer, &doc)?;
+                documents_indexed += 1;
+                batch_live.insert(change.doc_key, true);
+            } else {
+                documents_deleted += u64::from(live);
+                batch_live.insert(change.doc_key, false);
             }
             task_seq = change.seq;
         }
@@ -280,7 +540,17 @@ impl SearchIndex {
                     let id = uuid::Uuid::parse_str(&change.entity_id)
                         .map_err(|_| SearchError::Invalid("invalid note id"))?;
                     let key = format!("note:{id}");
-                    writer.delete_term(Term::from_field_text(self.fields.doc_key, &key));
+                    let term = Term::from_field_text(self.fields.doc_key, &key);
+                    let live = match batch_live.get(&key) {
+                        Some(live) => *live,
+                        None => {
+                            searcher.search(
+                                &TermQuery::new(term.clone(), IndexRecordOption::Basic),
+                                &Count,
+                            )? > 0
+                        }
+                    };
+                    writer.delete_term(term);
                     if let Some(note) = knowledge.get_note(NoteId(id))? {
                         let classes = note
                             .tags
@@ -298,7 +568,7 @@ impl SearchIndex {
                         self.add(
                             &writer,
                             &SearchDocument {
-                                doc_key: key,
+                                doc_key: key.clone(),
                                 kind: "note".into(),
                                 topic: note.topic,
                                 classes,
@@ -308,20 +578,78 @@ impl SearchIndex {
                                 updated_at: change.at,
                             },
                         )?;
+                        documents_indexed += 1;
+                        batch_live.insert(key, true);
+                    } else {
+                        documents_deleted += u64::from(live);
+                        batch_live.insert(key, false);
                     }
                 }
                 knowledge_seq = change.seq;
             }
         }
+        let memory = crate::memory::replay_memory_sources(
+            &self.index,
+            self.fields,
+            &writer,
+            sources.memories,
+            &pinned,
+            false,
+            &mut self.watermark,
+        )?;
+        documents_indexed += memory.documents_indexed;
+        documents_deleted += memory.documents_deleted;
         before_commit()?;
+        crate::memory::verify_memory_roots(sources.memories, &pinned)?;
         writer.commit()?;
         self.reader.reload()?;
-        self.watermark.set_many(
-            &[("tasks", task_seq), ("knowledge", knowledge_seq)],
+        let mut entries = memory.entries;
+        entries.push(("tasks".to_owned(), task_seq, String::new()));
+        entries.push(("knowledge".to_owned(), knowledge_seq, String::new()));
+        self.watermark.update_sync_state(
+            &entries,
+            &memory.deleted_sources,
             SCHEMA_VERSION,
             &self.analyzer_identity,
         )?;
-        Ok(())
+        let mut replay_pins = Vec::with_capacity(pinned.len());
+        for (source, root) in pinned {
+            let store = sources
+                .memories
+                .iter()
+                .find(|store| store.source_id().is_ok_and(|id| id == source))
+                .ok_or(SearchError::Invalid("memory source changed during replay"))?;
+            replay_pins.push((store.root().to_path_buf(), root));
+        }
+        Ok((
+            self.report(documents_indexed, documents_deleted)?,
+            replay_pins,
+        ))
+    }
+    fn report(&mut self, documents_indexed: u64, documents_deleted: u64) -> Result<IndexReport> {
+        let rebuilt = std::mem::replace(&mut self.rebuilt, false);
+        let rebuild_reason = if rebuilt {
+            Some(match self.open_state {
+                OpenState::Initialized => RebuildReason::Initialized,
+                _ => RebuildReason::Recovered,
+            })
+        } else {
+            None
+        };
+        let applied_sequences = self
+            .watermark
+            .all_states()?
+            .into_iter()
+            .map(|(source, seq, _, _, _)| (source, seq))
+            .collect();
+        Ok(IndexReport {
+            documents_indexed,
+            documents_deleted,
+            applied_sequences,
+            rebuilt,
+            rebuild_reason,
+            generation: self.active_gen,
+        })
     }
     fn add(&self, writer: &IndexWriter, input: &SearchDocument) -> Result<()> {
         let f = self.fields;
@@ -344,7 +672,7 @@ impl SearchIndex {
     }
 }
 
-fn lock_with_deadline(
+pub(crate) fn lock_with_deadline(
     file: &std::fs::File,
     exclusive: bool,
     timeout: std::time::Duration,

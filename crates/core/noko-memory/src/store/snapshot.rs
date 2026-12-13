@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Atomic snapshot heads and retained revisions for workflow memory records.
 mod rotate;
 pub use rotate::SnapshotRotateResult;
@@ -305,6 +306,12 @@ impl MemoryStore<'_> {
                     )?;
                     rid
                 };
+                super::changes::append(
+                    &tx,
+                    record_id,
+                    super::MemoryChangeOp::Upsert,
+                    &self.clock.now().to_rfc3339(),
+                )?;
                 result.snapshot = Some(Snapshot {
                     head: head(&tx, record_id, &scope, &data)?,
                     value: value.clone(),

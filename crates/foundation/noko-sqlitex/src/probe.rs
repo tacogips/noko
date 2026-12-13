@@ -4,34 +4,28 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 static VERIFIED: AtomicU8 = AtomicU8::new(0);
 const JSONB: u8 = 1;
-const FTS5: u8 = 2;
 const GENERATED: u8 = 4;
 
 /// Verifies requested features, caching successful checks for the bundled SQLite library.
-pub fn verify_features(conn: &Connection, jsonb: bool, fts5: bool) -> Result<(), SqlitexError> {
-    if !jsonb && !fts5 {
+pub fn verify_features(conn: &Connection, jsonb: bool) -> Result<(), SqlitexError> {
+    if !jsonb {
         return Ok(());
     }
-    let needed = (if jsonb { JSONB } else { 0 }) | (if fts5 { FTS5 } else { 0 }) | GENERATED;
+    let needed = JSONB | GENERATED;
     if VERIFIED.load(Ordering::Acquire) & needed == needed {
         return Ok(());
     }
-    probe_features(conn, jsonb, fts5)?;
+    probe_features(conn, jsonb)?;
     VERIFIED.fetch_or(needed, Ordering::Release);
     Ok(())
 }
 
-pub fn probe_features(conn: &Connection, jsonb: bool, fts5: bool) -> Result<(), SqlitexError> {
-    if !jsonb && !fts5 {
+pub fn probe_features(conn: &Connection, jsonb: bool) -> Result<(), SqlitexError> {
+    if !jsonb {
         return Ok(());
     }
-    if jsonb {
-        conn.query_row("SELECT jsonb('{\"a\":1}')", [], |_| Ok(()))
-            .map_err(|e| probe_error(e, "jsonb"))?;
-    }
-    if fts5 {
-        conn.execute_batch("CREATE VIRTUAL TABLE temp._noko_fts_probe USING fts5(x, tokenize='trigram'); DROP TABLE temp._noko_fts_probe;").map_err(|e| probe_error(e, "fts5 trigram"))?;
-    }
+    conn.query_row("SELECT jsonb('{\"a\":1}')", [], |_| Ok(()))
+        .map_err(|e| probe_error(e, "jsonb"))?;
     conn.execute_batch("CREATE TEMP TABLE _noko_gen_probe(a INT, b INT GENERATED ALWAYS AS (a+1) STORED); DROP TABLE temp._noko_gen_probe;").map_err(|e| probe_error(e, "generated columns"))?;
     Ok(())
 }

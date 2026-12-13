@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Positional operands for catalogued CLI commands whose parsers require them.
 //!
 //! Keep these aligned with the corresponding command parsers.
@@ -111,6 +112,8 @@ pub(super) fn operands(path: &str) -> Option<&'static str> {
             "<note-id> (--file <path> | --stdin) --expected-revision <revision> [options]"
         }
         "noko knowledge search" => "<query> [options]",
+        "noko search index" | "noko search status" => "[--output text|json]",
+        "noko search reindex" => "[--allow-omitted-sources] [--output text|json]",
         "noko knowledge link" => "<source-id> <target-id>",
         "noko graphql execute"
         | "noko graphql document"

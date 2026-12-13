@@ -40,6 +40,11 @@ Large features are split into multiple related plans with cross-references.
 
 | Plan | Status | Design Reference | Last Updated |
 |------|--------|------------------|--------------|
+| [d40-01-sqlitex-fts5-removal.md](active/d40-01-sqlitex-fts5-removal.md) | Ready (Wave 1) | `design-docs/specs/design-search-tantivy.md` (§1, §6, §7), `D40` | 2026-12-13 |
+| [d40-02-memory-changefeed-port.md](active/d40-02-memory-changefeed-port.md) | Ready (Wave 1) | `design-docs/specs/design-search-tantivy.md` (§2, §4.1–§4.4, §7), `D40` | 2026-12-13 |
+| [d40-03-surface-catalog-search.md](active/d40-03-surface-catalog-search.md) | Ready (Wave 1) | `design-docs/specs/design-search-tantivy.md` (§5.1), `command.md` (§4.0), `D40` | 2026-12-13 |
+| [d40-04-search-engine-tantivy.md](active/d40-04-search-engine-tantivy.md) | Ready (Wave 2) | `design-docs/specs/design-search-tantivy.md` (§3, §4.1–§4.4, §7), `D40` | 2026-12-13 |
+| [d40-05-cli-search-commands.md](active/d40-05-cli-search-commands.md) | Ready (Wave 3) | `design-docs/specs/design-search-tantivy.md` (§4.4, §5, §7), `command.md` (§4.0), `D40` | 2026-12-13 |
 | [p6-closeout-ledger.md](active/p6-closeout-ledger.md) | In Progress | `design-docs/specs/design-verification-cutover.md`, D25 | 2026-12-02 |
 | [p6-server-http-graphql.md](active/p6-server-http-graphql.md) | In Progress: recovery integration | Phase 6 closeout ledger | 2026-12-02 |
 | [p6-sandbox-publicweb.md](active/p6-sandbox-publicweb.md) | In Progress: browser lifecycle evidence | Phase 6 closeout ledger | 2026-12-02 |
@@ -211,6 +216,11 @@ This inventory includes historical and dispatch files; their presence in `active
 
 - [.gitkeep](active/.gitkeep)
 - [d22-synthetic-broker-engine.md](active/d22-synthetic-broker-engine.md)
+- [d40-01-sqlitex-fts5-removal.md](active/d40-01-sqlitex-fts5-removal.md)
+- [d40-02-memory-changefeed-port.md](active/d40-02-memory-changefeed-port.md)
+- [d40-03-surface-catalog-search.md](active/d40-03-surface-catalog-search.md)
+- [d40-04-search-engine-tantivy.md](active/d40-04-search-engine-tantivy.md)
+- [d40-05-cli-search-commands.md](active/d40-05-cli-search-commands.md)
 - [external-api-test-policy.md](active/external-api-test-policy.md)
 - [impl-00a-p0-foundation-part-a-dispatch.json](active/impl-00a-p0-foundation-part-a-dispatch.json)
 - [impl-00b-p0-foundation-part-b-dispatch.json](active/impl-00b-p0-foundation-part-b-dispatch.json)

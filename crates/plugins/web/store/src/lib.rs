@@ -27,7 +27,6 @@ impl StrategyStore {
     pub fn open(path: &Path) -> Result<Self, noko_sqlitex::SqlitexError> {
         let options = SqliteOptions {
             require_jsonb: false,
-            require_fts5: false,
             ..SqliteOptions::default()
         };
         let db = Database::open(

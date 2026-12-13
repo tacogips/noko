@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Append-only record snapshots and optimistic history navigation.
 use super::{MemoryError, MemoryId, MemoryStore, records::MemoryRecord};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -91,7 +92,8 @@ fn state(tx: &Transaction<'_>, id: i64, expected: i64) -> Result<i64, MemoryErro
     }
     Ok(version)
 }
-fn apply(tx: &Transaction<'_>, record: &MemoryRecord) -> Result<(), MemoryError> {
+fn apply(tx: &Transaction<'_>, record: &MemoryRecord, at: &str) -> Result<(), MemoryError> {
+    super::changes::append(tx, record.record_id, super::MemoryChangeOp::Upsert, at)?;
     tx.execute(
         "UPDATE memory_entries SET data=?1 WHERE id=?2",
         params![
@@ -206,7 +208,7 @@ impl MemoryStore<'_> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         state(&tx, record_id, expected_head_version)?;
         let record = fetch(&tx, record_id, version)?.record;
-        apply(&tx, &record)?;
+        apply(&tx, &record, &self.clock.now().to_rfc3339())?;
         let result = append(&tx, &record)?;
         tx.commit()?;
         Ok(result)
@@ -281,7 +283,7 @@ impl MemoryStore<'_> {
         };
         let version: Option<i64> = tx.query_row(sql, params![record_id, current], |r| r.get(0))?;
         let mut result = fetch(&tx, record_id, version.ok_or(MemoryError::InvalidId)?)?;
-        apply(&tx, &result.record)?;
+        apply(&tx, &result.record, &self.clock.now().to_rfc3339())?;
         tx.execute("UPDATE memory_record_version_state SET current_version=?1,revision=revision+1 WHERE record_id=?2",params![result.version,record_id])?;
         result.revision += 1;
         tx.commit()?;

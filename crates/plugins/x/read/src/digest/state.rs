@@ -563,7 +563,6 @@ fn open_db(
 ) -> Result<Database, XError> {
     let opts = SqliteOptions {
         enable_wal: false,
-        require_fts5: false,
         wait_for_locks: false,
         ..SqliteOptions::default()
     };

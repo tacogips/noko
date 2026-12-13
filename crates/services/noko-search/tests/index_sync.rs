@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use std::cell::Cell;
 
 mod common;
@@ -78,7 +79,7 @@ fn corrupt_index_triggers_rebuild() {
     let feed = Feed::new();
     let mut index = SearchIndex::open(&root.path().canonicalize().unwrap()).unwrap();
     index.sync(&feed, &EmptyKnowledge).unwrap();
-    let meta = index.path().join("meta.json");
+    let meta = index.active_generation_path().join("meta.json");
     drop(index);
     std::fs::write(meta, b"corrupt").unwrap();
     let mut rebuilt = SearchIndex::open(&root.path().canonicalize().unwrap()).unwrap();
@@ -281,10 +282,18 @@ fn v1_uuid_topic_facets_are_removed_on_v2_rebuild() {
         let entry = entry.unwrap();
         let name = entry.file_name();
         let name = name.to_str().unwrap();
-        if !name.starts_with("sync.sqlite") && name != "lifecycle.lock" {
-            std::fs::remove_file(entry.path()).unwrap();
+        if !name.starts_with("sync.sqlite") && name != "lifecycle.lock" && name != "sync.lock" {
+            if entry.file_type().unwrap().is_dir() {
+                std::fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
         }
     }
+    rusqlite::Connection::open(index_dir.join("sync.sqlite"))
+        .unwrap()
+        .execute("DELETE FROM index_meta", [])
+        .unwrap();
     use tantivy::schema::{
         FacetOptions, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions,
     };

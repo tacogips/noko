@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Search local knowledge and tasks.
 use super::{Invocation, Parsed, UsageError};
 use crate::{
@@ -24,7 +25,50 @@ struct Command {
     mode: RelevanceMode,
     json: bool,
 }
+
+enum ManagementAction {
+    Index,
+    Reindex { allow_omitted_sources: bool },
+    Status,
+}
+
+struct Management {
+    action: ManagementAction,
+    json: bool,
+}
+
+fn parse_management(name: &str, args: &[String]) -> Parsed {
+    let mut json = false;
+    let mut allow_omitted_sources = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--allow-omitted-sources" if name == "reindex" => allow_omitted_sources = true,
+            "--output" => {
+                json = match it.next().map(String::as_str) {
+                    Some("json") => true,
+                    Some("text") => false,
+                    Some(_) => return Err(UsageError("invalid output format".into())),
+                    None => return Err(UsageError("missing value for --output".into())),
+                };
+            }
+            _ => return Err(UsageError(format!("unknown argument: {arg}"))),
+        }
+    }
+    let action = match name {
+        "index" => ManagementAction::Index,
+        "reindex" => ManagementAction::Reindex {
+            allow_omitted_sources,
+        },
+        _ => ManagementAction::Status,
+    };
+    Ok(Box::new(Management { action, json }))
+}
+
 pub(crate) fn parse(_top: TopLevel, argv: &[String]) -> Parsed {
+    if let Some(name @ ("index" | "reindex" | "status")) = argv.first().map(String::as_str) {
+        return parse_management(name, &argv[1..]);
+    }
     let mut c = Command {
         text: String::new(),
         scope: noko_search::retrieve::SearchScope::All,
@@ -112,7 +156,72 @@ pub(crate) fn parse(_top: TopLevel, argv: &[String]) -> Parsed {
     Ok(Box::new(c))
 }
 pub(crate) fn help(_top: TopLevel) -> &'static str {
-    "Usage: noko search <query> [--scope all|knowledge|tasks] [--topic <slug>] [--class <tag-class>]... [--limit 1..=50] [--jev-filter] [--jev-threshold 0..=1] [--jev-mode noul|score] [--output text|json]"
+    "Usage: noko search <query> [--scope all|knowledge|tasks] [--topic <slug>] [--class <tag-class>]... [--limit 1..=50] [--jev-filter] [--jev-threshold 0..=1] [--jev-mode noul|score] [--output text|json]\n       noko search index [--output text|json]\n       noko search reindex [--allow-omitted-sources] [--output text|json]\n       noko search status [--output text|json]"
+}
+
+fn management_value(
+    action: &ManagementAction,
+    ctx: &Composition,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    if matches!(action, ManagementAction::Status) {
+        return Ok(serde_json::to_value(stores::inspect_search_status(ctx)?)?);
+    }
+    let tasks = stores::open_tasks(ctx)?;
+    let notes = stores::open_knowledge(ctx)?;
+    let root = stores::local_memory_root(ctx);
+    let clock = ctx.clock();
+    let memory = noko_memory::store::MemoryStore::new(&root, clock.as_ref());
+    let report = match action {
+        ManagementAction::Index => {
+            let mut index = stores::open_search(ctx)?;
+            stores::index_local_stores(&mut index, &tasks, &notes, &memory)?
+        }
+        ManagementAction::Reindex {
+            allow_omitted_sources,
+        } => stores::reindex_local_stores(
+            ctx,
+            &tasks,
+            &notes,
+            &memory,
+            noko_search::ReindexOptions {
+                allow_omitted_memory_sources: *allow_omitted_sources,
+            },
+        )?,
+        ManagementAction::Status => unreachable!(),
+    };
+    Ok(serde_json::to_value(report)?)
+}
+
+impl Invocation for Management {
+    fn execute<'a>(
+        self: Box<Self>,
+        ctx: &'a Composition,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
+        Box::pin(async move {
+            let mut output = match management_value(&self.action, ctx) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        ctx.redactor()
+                            .redact_str(&error.to_string())
+                            .replace(['\n', '\r'], " ")
+                    );
+                    return ExitStatus::Failure;
+                }
+            };
+            output.sort_all_objects();
+            if self.json {
+                println!("{output}");
+            } else if let Some(fields) = output.as_object() {
+                for (key, value) in fields {
+                    println!("{key}: {value}");
+                }
+            }
+            ExitStatus::Success
+        })
+    }
 }
 struct Row {
     id: String,

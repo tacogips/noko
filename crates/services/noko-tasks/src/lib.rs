@@ -57,7 +57,6 @@ impl SqliteTaskStore {
         let options = SqliteOptions {
             max_supported_version: Some(13),
             require_jsonb: false,
-            require_fts5: false,
             ..Default::default()
         };
         let mut db = Database::open(
@@ -98,7 +97,6 @@ impl SqliteTaskStore {
         let options = SqliteOptions {
             max_supported_version: Some(13),
             require_jsonb: false,
-            require_fts5: false,
             ..Default::default()
         };
         let db = Database::open(path, OpenMode::StrictReadOnly, &options, Default::default())?;

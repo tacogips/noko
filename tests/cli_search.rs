@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use noko_tasks::{CreateWorkItem, KanbanStatus, SqliteTaskStore, TaskStore, WorkItemKind};
 use std::{
     path::Path,
@@ -173,4 +175,189 @@ fn task_search_has_a_bounded_snippet() {
     let snippet = result["results"][0]["snippet"].as_str().unwrap();
     assert!(snippet.contains("quartzneedle task"));
     assert!(snippet.chars().count() <= 200);
+}
+
+fn app_root(home: &Path) -> std::path::PathBuf {
+    home.join(".noko/nokoapp")
+}
+
+#[test]
+fn search_status_read_only_on_fresh_root() {
+    let home = tempfile::tempdir().unwrap();
+    let status = json(home.path(), &["search", "status", "--output", "json"]);
+    assert_eq!(status["initialized"], false);
+    assert_eq!(status["document_count"], 0);
+    assert!(!app_root(home.path()).join("search-index").exists());
+    assert!(!app_root(home.path()).join("memory").exists());
+    assert!(run(home.path(), &["search", "status"]).status.success());
+}
+
+#[test]
+fn search_index_fresh_incremental_and_recovery() {
+    let home = fixture();
+    let args = ["search", "index", "--output", "json"];
+    let first = json(home.path(), &args);
+    assert_eq!(first["rebuilt"], true);
+    assert_eq!(first["rebuild_reason"], "initialized");
+    assert_eq!(first["documents_indexed"], 2);
+    assert!(!app_root(home.path()).join("memory").exists());
+    let second = json(home.path(), &args);
+    assert_eq!(second["rebuilt"], false);
+    assert!(second["rebuild_reason"].is_null());
+    assert_eq!(second["documents_indexed"], 0);
+    let index_dir = app_root(home.path()).join("search-index");
+    let generation_dir = std::fs::read_dir(&index_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("gen-")
+        })
+        .unwrap();
+    std::fs::write(generation_dir.join("meta.json"), b"corrupt").unwrap();
+    let recovered = json(home.path(), &args);
+    assert_eq!(recovered["rebuilt"], true);
+    assert_eq!(recovered["rebuild_reason"], "recovered");
+}
+
+#[test]
+fn search_index_and_reindex_cover_local_memory() {
+    use noko_memory::store::{MemoryEntry, MemoryId, MemoryStore};
+    let home = fixture();
+    let root = app_root(&home.path().canonicalize().unwrap()).join("memory");
+    std::fs::create_dir_all(&root).unwrap();
+    let clock = noko_clock::SystemClock;
+    let store = MemoryStore::new(&root, &clock);
+    store
+        .save(
+            &MemoryId::new("local").unwrap(),
+            &MemoryEntry {
+                workflow_id: "workflow".into(),
+                data: serde_json::json!({"text": "memory phrase"}),
+            },
+        )
+        .unwrap();
+    let first = json(home.path(), &["search", "index", "--output", "json"]);
+    assert!(
+        first["applied_sequences"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|key| key.starts_with("memory:"))
+    );
+    let status = json(home.path(), &["search", "status", "--output", "json"]);
+    assert_eq!(status["documents_by_kind"]["memory"], 1);
+    let rebuilt = json(home.path(), &["search", "reindex", "--output", "json"]);
+    assert_eq!(rebuilt["rebuilt"], true);
+    assert_eq!(rebuilt["rebuild_reason"], "explicit_reindex");
+    assert!(rebuilt["generation"].as_u64().unwrap() > first["generation"].as_u64().unwrap());
+    assert!(
+        rebuilt["applied_sequences"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|key| key.starts_with("memory:"))
+    );
+    let status = json(home.path(), &["search", "status", "--output", "json"]);
+    assert_eq!(status["documents_by_kind"]["memory"], 1);
+}
+
+#[test]
+fn search_reindex_fresh_root_does_not_create_memory() {
+    let home = tempfile::tempdir().unwrap();
+    let result = json(home.path(), &["search", "reindex", "--output", "json"]);
+    assert_eq!(result["rebuild_reason"], "explicit_reindex");
+    assert!(!app_root(home.path()).join("memory").exists());
+}
+
+#[test]
+fn search_reindex_unverified_enrollment_requires_flag() {
+    let home = tempfile::tempdir().unwrap();
+    json(home.path(), &["search", "index", "--output", "json"]);
+    std::fs::write(
+        app_root(home.path()).join("search-index/sync.sqlite"),
+        b"corrupt",
+    )
+    .unwrap();
+    json(home.path(), &["search", "index", "--output", "json"]);
+    let status_args = ["search", "status", "--output", "json"];
+    assert_eq!(
+        json(home.path(), &status_args)["enrollment_unverified"],
+        true
+    );
+    assert_eq!(
+        run(home.path(), &["search", "reindex"]).status.code(),
+        Some(1)
+    );
+    assert_eq!(
+        json(home.path(), &status_args)["enrollment_unverified"],
+        true
+    );
+    success(run(
+        home.path(),
+        &["search", "reindex", "--allow-omitted-sources"],
+    ));
+    assert_eq!(
+        json(home.path(), &status_args)["enrollment_unverified"],
+        false
+    );
+}
+
+#[test]
+fn search_query_independent_of_corrupt_memory() {
+    let home = fixture();
+    let memory = app_root(home.path()).join("memory");
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(memory.join("bad.sqlite"), b"corrupt").unwrap();
+    let result = json(
+        home.path(),
+        &[
+            "search",
+            "quartzneedle",
+            "--scope",
+            "tasks",
+            "--output",
+            "json",
+        ],
+    );
+    assert_eq!(result["results"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn search_double_dash_escapes_subcommand_words() {
+    let home = tempfile::tempdir().unwrap();
+    for word in ["index", "reindex", "status", "-flag"] {
+        let result = json(home.path(), &["search", "--output", "json", "--", word]);
+        assert!(result["results"].is_array(), "{word}: {result}");
+    }
+    assert!(
+        run(home.path(), &["search", "--", "index", "--output", "json"])
+            .status
+            .success()
+    );
+    for args in [
+        &["search", "index", "extra"][..],
+        &["search", "status", "--allow-omitted-sources"][..],
+    ] {
+        assert_eq!(run(home.path(), args).status.code(), Some(2));
+    }
+}
+
+#[test]
+fn search_subcommands_help_and_skill() {
+    let home = tempfile::tempdir().unwrap();
+    for subcommand in ["index", "reindex", "status"] {
+        assert!(
+            run(home.path(), &["search", subcommand, "--help"])
+                .status
+                .success()
+        );
+    }
+    assert!(
+        run(home.path(), &["search", "index", "--skill"])
+            .status
+            .success()
+    );
 }

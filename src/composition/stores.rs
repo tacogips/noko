@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Local task, knowledge, and search store composition.
 use std::path::PathBuf;
 
@@ -14,6 +15,7 @@ pub struct StorePaths {
     pub knowledge: PathBuf,
     pub attachments: PathBuf,
     pub search_index: PathBuf,
+    pub memory: PathBuf,
     app_root: PathBuf,
 }
 
@@ -25,6 +27,7 @@ impl From<&Composition> for StorePaths {
             knowledge: app_root.join("knowledge/knowledge.sqlite"),
             attachments: app_root.join("knowledge/attachments"),
             search_index: app_root.join("search-index"),
+            memory: app_root.join("memory"),
             app_root,
         }
     }
@@ -130,5 +133,45 @@ pub fn sync_index(
     tasks: &dyn TaskStore,
     knowledge: &dyn noko_knowledge::KnowledgeStore,
 ) -> noko_search::Result<()> {
-    index.sync_from_stores(tasks, knowledge)
+    index.index_from_stores(tasks, knowledge, &[]).map(|_| ())
+}
+
+/// Return the local owner's memory root without creating it.
+pub fn local_memory_root(composition: &Composition) -> PathBuf {
+    StorePaths::from(composition).memory
+}
+
+/// Index changes from all local owner stores.
+pub fn index_local_stores(
+    index: &mut noko_search::SearchIndex,
+    tasks: &dyn TaskStore,
+    knowledge: &dyn noko_knowledge::KnowledgeStore,
+    memory: &noko_memory::store::MemoryStore<'_>,
+) -> noko_search::Result<noko_search::IndexReport> {
+    index.index_from_stores(tasks, knowledge, &[memory])
+}
+
+/// Rebuild the local index directly, without opening the old index first.
+pub fn reindex_local_stores(
+    composition: &Composition,
+    tasks: &dyn TaskStore,
+    knowledge: &dyn noko_knowledge::KnowledgeStore,
+    memory: &noko_memory::store::MemoryStore<'_>,
+    options: noko_search::ReindexOptions,
+) -> Result<noko_search::IndexReport, Box<dyn std::error::Error>> {
+    let (_, report) = noko_search::SearchIndex::reindex_stores_at(
+        &composition.app_root,
+        tasks,
+        knowledge,
+        &[memory],
+        options,
+    )?;
+    Ok(report)
+}
+
+/// Inspect search status without creating any store directories.
+pub fn inspect_search_status(
+    composition: &Composition,
+) -> noko_search::Result<noko_search::SearchStatus> {
+    noko_search::SearchIndex::inspect_status(&composition.app_root)
 }

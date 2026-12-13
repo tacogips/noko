@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use noko_clock::SystemClock;
 use noko_memory::store::{
     MemoryEntry, MemoryId, MemoryQuery, MemoryStore, SearchQuery,
@@ -267,7 +268,29 @@ fn search_text_uses_sorted_keys() {
         )
         .unwrap();
     let text = r#"{"a":{"b":3,"y":2},"z":1}"#.to_owned();
-    let found = store.search(&id, &SearchQuery { text }).unwrap();
+    struct Candidate;
+    impl noko_memory::store::MemoryTextSearcher for Candidate {
+        fn search_memory_entries(
+            &mut self,
+            _: &MemoryStore<'_>,
+            _: &MemoryId,
+            _: &SearchQuery,
+        ) -> Result<Vec<i64>, noko_memory::store::MemoryError> {
+            Ok(vec![1])
+        }
+    }
+    let found = store
+        .search(&id, &SearchQuery::new(text), &mut Candidate)
+        .unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].data, data);
+    let db = rusqlite::Connection::open(root.join("ordered.sqlite")).unwrap();
+    let references: i64 = db
+        .query_row(
+            "SELECT count(*) FROM memory_entry_references WHERE entry_id=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(references, 1);
 }
