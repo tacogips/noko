@@ -1,6 +1,7 @@
 use super::release_failed_attempt;
 use chrono::{TimeZone, Utc};
 use noko_session::model::{SessionId, SessionSnapshot, SessionStatus};
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{Tx, session};
 use noko_work::{
     attempt::{Attempt, AttemptEntry, AttemptLaunchMetadata},
@@ -78,9 +79,9 @@ fn failed_attempt_release_is_fenced_and_credential_guarded() {
             [],
         )
         .unwrap();
-    transaction.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,3,'running',?1)", [serde_json::to_string(&task).unwrap()]).unwrap();
-    transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase,payload_json) VALUES ('session','attempt','task','running','nodeStarted',?1)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
-    transaction.execute("INSERT INTO work_leases(session_id,fence,state,expires_at,credential_digest) VALUES ('session',3,'active',?1,?2)", [expires.to_rfc3339(), lease::credential_digest(b"test-credential")]).unwrap();
+    transaction.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,3,'running',?1)", params![serde_json::to_string(&task).unwrap()]).unwrap();
+    transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase,payload_json) VALUES ('session','attempt','task','running','nodeStarted',?1)", params![serde_json::to_string(&attempt).unwrap()]).unwrap();
+    transaction.execute("INSERT INTO work_leases(session_id,fence,state,expires_at,credential_digest) VALUES ('session',3,'active',?1,?2)", params![expires.to_rfc3339(), lease::credential_digest(b"test-credential")]).unwrap();
     transaction.commit().unwrap();
     let store = noko_store_sqlite::SqliteStore::from_database(db);
     assert!(release_failed_attempt(&store, "session", "attempt", 3, b"wrong").is_err());

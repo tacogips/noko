@@ -13,6 +13,7 @@ use noko_graphql::{
     },
     registry::RegistryPrincipal,
 };
+use noko_sqlitex::turso::params;
 use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -330,7 +331,7 @@ async fn task_takeover_build_failure_does_not_reserve_attempt() {
     db.connection()
         .execute(
             "UPDATE workflows SET definition_json=?1, digest=?2 WHERE id='fixture'",
-            [&definition, &digest],
+            params![&definition, &digest],
         )
         .unwrap();
     drop(db);

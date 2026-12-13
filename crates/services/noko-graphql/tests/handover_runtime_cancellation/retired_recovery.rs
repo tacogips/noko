@@ -1,5 +1,6 @@
 use super::*;
 use noko_graphql::handover::HostTaskHandoverProvider;
+use noko_sqlitex::turso::params;
 use noko_work::workstore::{launch, request};
 use std::{
     num::NonZeroUsize,
@@ -147,8 +148,8 @@ async fn retired_case(commit_before_retire: bool) {
     assert!(!signalled.load(Ordering::SeqCst));
     assert!(!running.is_finished());
     let (request_id, pending): (String, (i64, i64, i64)) = store.transaction(|tx| {
-        let id = tx.connection().query_row("SELECT id FROM work_handover_requests WHERE session_id=?1", [&binding.session_id], |r| r.get(0)).unwrap();
-        let state = tx.connection().query_row("SELECT c.pending,c.pending_handover,r.consumed FROM work_cancellations c JOIN work_handover_requests r ON r.session_id=c.session_id WHERE c.session_id=?1", [&binding.session_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        let id = tx.connection().query_row("SELECT id FROM work_handover_requests WHERE session_id=?1", params![&binding.session_id], |r| r.get(0)).unwrap();
+        let state = tx.connection().query_row("SELECT c.pending,c.pending_handover,r.consumed FROM work_cancellations c JOIN work_handover_requests r ON r.session_id=c.session_id WHERE c.session_id=?1", params![&binding.session_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
         Ok((id,state))
     }).unwrap();
     assert_eq!(pending, (1, 1, 0));
@@ -185,7 +186,7 @@ async fn retired_case(commit_before_retire: bool) {
             tx.connection()
                 .execute(
                     "UPDATE work_leases SET expires_at=?1 WHERE session_id=?2",
-                    ["2026-12-01T04:00:01+00:00", &binding.session_id],
+                    params!["2026-12-01T04:00:01+00:00", &binding.session_id],
                 )
                 .unwrap();
             Ok(())
@@ -225,7 +226,7 @@ async fn retired_case(commit_before_retire: bool) {
     let reopened = noko_store_sqlite::SqliteStore::from_database(
         noko_store_sqlite::schema::open(&root).unwrap(),
     );
-    let durable = reopened.transaction(|tx| Ok(tx.connection().query_row("SELECT c.pending,c.pending_handover,r.consumed,l.state,(SELECT count(*) FROM work_evidence WHERE id=?2),(SELECT count(*) FROM work_handovers) FROM work_cancellations c JOIN work_handover_requests r ON r.session_id=c.session_id JOIN work_leases l ON l.session_id=c.session_id WHERE c.session_id=?1", [&binding.session_id, &format!("evidence-{}-owner-loss", binding.attempt_id)], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, String>(3)?,r.get::<_, i64>(4)?,r.get::<_, i64>(5)?))).unwrap())).unwrap();
+    let durable = reopened.transaction(|tx| Ok(tx.connection().query_row("SELECT c.pending,c.pending_handover,r.consumed,l.state,(SELECT count(*) FROM work_evidence WHERE id=?2),(SELECT count(*) FROM work_handovers) FROM work_cancellations c JOIN work_handover_requests r ON r.session_id=c.session_id JOIN work_leases l ON l.session_id=c.session_id WHERE c.session_id=?1", params![&binding.session_id, &format!("evidence-{}-owner-loss", binding.attempt_id)], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, String>(3)?,r.get::<_, i64>(4)?,r.get::<_, i64>(5)?))).unwrap())).unwrap();
     assert_eq!(durable, (0, 0, 1, "fenced".into(), 1, 1));
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
@@ -270,7 +271,7 @@ async fn unavailable_runtime_committed_cancellation_is_fail_closed() {
             tx.connection()
                 .execute(
                     "UPDATE work_leases SET expires_at=?1 WHERE session_id=?2",
-                    ["2026-12-01T04:00:01+00:00", &binding.session_id],
+                    params!["2026-12-01T04:00:01+00:00", &binding.session_id],
                 )
                 .unwrap();
             Ok(())
@@ -287,7 +288,7 @@ async fn unavailable_runtime_committed_cancellation_is_fail_closed() {
                 .connection()
                 .query_row(
                     "SELECT id FROM work_handover_requests WHERE session_id=?1",
-                    [&binding.session_id],
+                    params![&binding.session_id],
                     |r| r.get(0),
                 )
                 .unwrap();
@@ -295,7 +296,7 @@ async fn unavailable_runtime_committed_cancellation_is_fail_closed() {
                 .connection()
                 .query_row(
                     "SELECT pending,pending_handover FROM work_cancellations WHERE session_id=?1",
-                    [&binding.session_id],
+                    params![&binding.session_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap();
@@ -355,7 +356,7 @@ async fn unavailable_runtime_committed_cancellation_is_fail_closed() {
     let reopened = noko_store_sqlite::SqliteStore::from_database(
         noko_store_sqlite::schema::open(&root).unwrap(),
     );
-    let durable = reopened.transaction(|tx| Ok(tx.connection().query_row("SELECT c.pending,c.pending_handover,r.consumed,l.state,(SELECT count(*) FROM work_evidence WHERE id=?2),(SELECT count(*) FROM work_handovers) FROM work_cancellations c JOIN work_handover_requests r ON r.session_id=c.session_id JOIN work_leases l ON l.session_id=c.session_id WHERE c.session_id=?1", [&binding.session_id, &format!("evidence-{}-owner-loss", binding.attempt_id)], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, String>(3)?,r.get::<_, i64>(4)?,r.get::<_, i64>(5)?))).unwrap())).unwrap();
+    let durable = reopened.transaction(|tx| Ok(tx.connection().query_row("SELECT c.pending,c.pending_handover,r.consumed,l.state,(SELECT count(*) FROM work_evidence WHERE id=?2),(SELECT count(*) FROM work_handovers) FROM work_cancellations c JOIN work_handover_requests r ON r.session_id=c.session_id JOIN work_leases l ON l.session_id=c.session_id WHERE c.session_id=?1", params![&binding.session_id, &format!("evidence-{}-owner-loss", binding.attempt_id)], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, String>(3)?,r.get::<_, i64>(4)?,r.get::<_, i64>(5)?))).unwrap())).unwrap();
     assert_eq!(durable, (0, 0, 1, "fenced".into(), 1, 1));
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();

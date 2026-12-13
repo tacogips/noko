@@ -3,6 +3,7 @@
 use chrono::{TimeZone, Utc};
 use noko_routine::{OverlapSettings, RoutineFilter, RoutineRecord, RoutineStatus};
 use noko_session::store::StoreError;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{SqliteStore, routine, schema};
 use std::{os::unix::fs::PermissionsExt, path::Path};
 
@@ -198,7 +199,7 @@ fn legacy_record_and_filters_survive_additive_schema_reopen() {
                 tx.connection()
                     .execute(
                         "INSERT INTO routines (id, record) VALUES (?1, ?2)",
-                        (&candidate.id, legacy.to_string()),
+                        params![&candidate.id, legacy.to_string()],
                     )
                     .unwrap();
                 // These deliberately incomplete records would fail the Rust decoder.
@@ -213,7 +214,7 @@ fn legacy_record_and_filters_survive_additive_schema_reopen() {
                     tx.connection()
                         .execute(
                             "INSERT INTO routines (id, record) VALUES (?1, ?2)",
-                            (id, json),
+                            params![id, json],
                         )
                         .unwrap();
                 }

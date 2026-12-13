@@ -1,4 +1,5 @@
 #![cfg(unix)]
+mod test_db;
 use noko_fsafe::Root;
 use noko_retention::{
     config::CategoryPolicy,
@@ -11,7 +12,8 @@ use noko_retention::{
     executor_policy::{PolicyRetentionRun, run_policy},
     family::{Family, SessionMetadata, SessionStatus},
 };
-use rusqlite::Connection;
+use noko_sqlitex::turso::Connection;
+use test_db::TestDb;
 
 struct Adapter;
 impl TaskStateReader for Adapter {
@@ -73,7 +75,7 @@ fn independent_policy_preview_and_results_retirement_preserve_messages() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let path = root.join("runtime.db");
-    let c = Connection::open(&path).unwrap();
+    let c = TestDb::open(&path).unwrap();
     c.execute_batch("CREATE TABLE cli_workflow_sessions(session_id TEXT); INSERT INTO cli_workflow_sessions VALUES('s'); CREATE TABLE workflow_messages(workflow_execution_id TEXT, payload_json TEXT, artifact_refs_json TEXT, created_at TEXT); INSERT INTO workflow_messages VALUES('s','abc','[]','1970-01-01 00:00:01');").unwrap();
     let registry =
         SessionExecutionLockRegistry::new(Root::open(&root, false, None).unwrap(), &path);
@@ -150,7 +152,7 @@ fn messages_retired_session_can_later_retire_results() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let path = root.join("runtime.db");
-    let c = Connection::open(&path).unwrap();
+    let c = TestDb::open(&path).unwrap();
     c.execute_batch("CREATE TABLE cli_workflow_sessions(session_id TEXT); INSERT INTO cli_workflow_sessions VALUES('s'); CREATE TABLE workflow_messages(workflow_execution_id TEXT, payload_json TEXT, artifact_refs_json TEXT, created_at TEXT); INSERT INTO workflow_messages VALUES('s','abc','[]','1970-01-01 00:00:01');").unwrap();
     let registry =
         SessionExecutionLockRegistry::new(Root::open(&root, false, None).unwrap(), &path);

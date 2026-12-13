@@ -1,6 +1,9 @@
 #![cfg(unix)]
 
+mod test_db;
 use chrono::{DateTime, Utc};
+use noko_sqlitex::turso::TransactionBehavior;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::Tx;
 use noko_work::{
     error::WorkStoreError,
@@ -10,7 +13,7 @@ use noko_work::{
         lease, schema,
     },
 };
-use rusqlite::{Connection, TransactionBehavior};
+use test_db::TestDb;
 
 fn at() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
@@ -38,18 +41,18 @@ fn durable_reserved_takeover_recovers_once_and_preserves_lifecycle() {
     let path = dir.path().join("work.sqlite");
     let old = b"old-token-at-least-thirty-two-bytes";
     let digest = lease::credential_digest(old);
-    let mut conn = Connection::open(&path).unwrap();
+    let mut conn = TestDb::open(&path).unwrap();
     conn.execute_batch("PRAGMA user_version=13; CREATE TABLE work_attempts(session_id TEXT PRIMARY KEY); CREATE TABLE work_cancellations(session_id TEXT PRIMARY KEY,pending INTEGER NOT NULL DEFAULT 0,pending_handover INTEGER NOT NULL DEFAULT 0);").unwrap();
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
     schema::initialize(&Tx::new(&transaction), &path).unwrap();
     transaction.execute_batch("INSERT INTO work_intents VALUES('intent','{}'); INSERT INTO work_tasks VALUES('task','intent',3,2,'running','{}');").unwrap();
-    transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,launch_token_digest,payload_json) VALUES('session','attempt','task','prepared',2,'reserved',?1,'{\"id\":\"stale\",\"taskId\":\"stale\",\"sessionId\":\"stale\",\"generation\":99,\"state\":\"running\",\"entry\":{\"kind\":\"takeover\",\"fromAttemptId\":\"predecessor\",\"handoverId\":\"handover\"},\"launch\":{\"phase\":\"authorized\",\"tokenDigest\":\"stale\",\"reservedAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"authorizedAt\":\"2026-01-01T00:00:00Z\"}}')", [&digest]).unwrap();
+    transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,launch_token_digest,payload_json) VALUES('session','attempt','task','prepared',2,'reserved',?1,'{\"id\":\"stale\",\"taskId\":\"stale\",\"sessionId\":\"stale\",\"generation\":99,\"state\":\"running\",\"entry\":{\"kind\":\"takeover\",\"fromAttemptId\":\"predecessor\",\"handoverId\":\"handover\"},\"launch\":{\"phase\":\"authorized\",\"tokenDigest\":\"stale\",\"reservedAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"authorizedAt\":\"2026-01-01T00:00:00Z\"}}')", params![&digest]).unwrap();
     transaction.execute_batch("INSERT INTO work_leases(session_id,fence,state,expires_at) VALUES('session',2,'active','2026-01-01T00:05:00Z'); INSERT INTO work_evidence VALUES('evidence-placement-attempt','task','session','{\"kind\":\"placement\",\"hostId\":\"host\"}');").unwrap();
     transaction.commit().unwrap();
     drop(conn);
-    let mut conn = Connection::open(&path).unwrap();
+    let mut conn = TestDb::open(&path).unwrap();
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
@@ -125,7 +128,7 @@ fn durable_reserved_takeover_recovers_once_and_preserves_lifecycle() {
     );
     transaction.commit().unwrap();
     drop(conn);
-    let mut conn = Connection::open(&path).unwrap();
+    let mut conn = TestDb::open(&path).unwrap();
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();

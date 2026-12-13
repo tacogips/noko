@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+use noko_sqlitex::turso::params;
 
 mod common;
 mod work_task_support;
@@ -24,7 +25,7 @@ fn task_decide_reject_success() {
     task.state = TaskState::NeedsDecision;
     task.version = 3;
     task.fence = 2;
-    conn.execute("UPDATE work_tasks SET version=3, fence=2, state='needsDecision', payload_json=?1 WHERE id='task-1'", [serde_json::to_string(&task).unwrap()]).unwrap();
+    conn.execute("UPDATE work_tasks SET version=3, fence=2, state='needsDecision', payload_json=?1 WHERE id='task-1'", params![serde_json::to_string(&task).unwrap()]).unwrap();
     let attempt = Attempt {
         id: AttemptId::new("attempt").unwrap(),
         task_id: task.id,
@@ -40,7 +41,7 @@ fn task_decide_reject_success() {
         takeover_lineage: None,
         superseded_by_fence: Some(2),
     };
-    conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,payload_json,superseded_by_fence) VALUES('session','attempt','task-1','reconciled',1,?1,2)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
+    conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,payload_json,superseded_by_fence) VALUES('session','attempt','task-1','reconciled',1,?1,2)", params![serde_json::to_string(&attempt).unwrap()]).unwrap();
     drop(db);
     let output = env
         .command()
@@ -94,7 +95,7 @@ fn task_answer_success() {
     task.state = TaskState::Waiting;
     conn.execute(
         "UPDATE work_tasks SET state='waiting', payload_json=?1 WHERE id='task-1'",
-        [serde_json::to_string(&task).unwrap()],
+        params![serde_json::to_string(&task).unwrap()],
     )
     .unwrap();
     conn.execute(
@@ -120,7 +121,7 @@ fn task_answer_success() {
         .insert("fromSessionId".into(), serde_json::json!("session"));
     packet.properties.insert("questions".into(), serde_json::json!([{"id":"approval","answerSchema":{"type":"object","required":["approved"]}}]));
     let packet = packet.sealed().unwrap();
-    conn.execute("INSERT INTO work_handovers(id,task_id,session_id,payload_json,digest,status) VALUES ('handover','task-1','session',?1,?2,'sealed')", [serde_json::to_string(&packet).unwrap(), packet.digest]).unwrap();
+    conn.execute("INSERT INTO work_handovers(id,task_id,session_id,payload_json,digest,status) VALUES ('handover','task-1','session',?1,?2,'sealed')", params![serde_json::to_string(&packet).unwrap(), packet.digest]).unwrap();
     drop(db);
     let output = env
         .command()

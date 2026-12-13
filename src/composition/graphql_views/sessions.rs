@@ -3,6 +3,7 @@ use noko_graphql::session_views::{
     SessionListSource, SessionViewAction, SessionViewError, SessionViewSource, ViewScope,
 };
 use noko_session::{SessionId, SessionSnapshot, SessionStore, SnapshotLoader, StoreError};
+use noko_sqlitex::turso::params;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -21,7 +22,7 @@ pub(super) fn snapshots(
                 .prepare("SELECT s.session_id FROM workflow_runtime_snapshots s LEFT JOIN workflow_execution_owners o ON o.session_id = s.session_id WHERE (?1 IS NULL OR o.owner = ?1)")
                 .map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
             let rows = statement
-                .query_map([(!scope.allow_all_owners).then_some(scope.owner.as_str())], |row| row.get::<_, String>(0))
+                .query_map(params![(!scope.allow_all_owners).then_some(scope.owner.as_str())], |row| row.get::<_, String>(0))
                 .map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| noko_session::StoreError::Backend(e.to_string()))

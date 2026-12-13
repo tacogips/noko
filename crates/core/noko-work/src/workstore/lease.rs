@@ -35,7 +35,7 @@ pub fn heartbeat(
         i64::try_from(fence).map_err(|_| WorkStoreError::Backend("fence out of range".into()))?;
     let changed = tx.connection().execute(
         "UPDATE work_leases SET expires_at=CASE WHEN julianday(?1)>julianday(expires_at) THEN ?1 ELSE expires_at END WHERE session_id=?2 AND fence=?3 AND state='active' AND julianday(expires_at)>julianday(?4) AND EXISTS (SELECT 1 FROM work_attempts a JOIN work_tasks t ON t.id=a.task_id WHERE a.session_id=work_leases.session_id AND a.state IN ('prepared','running') AND t.fence=work_leases.fence)",
-        rusqlite::params![expires_at.to_rfc3339_opts(SecondsFormat::Millis, true), session_id, fence, now.to_rfc3339_opts(SecondsFormat::Millis, true)],
+        noko_sqlitex::turso::params![expires_at.to_rfc3339_opts(SecondsFormat::Millis, true), session_id, fence, now.to_rfc3339_opts(SecondsFormat::Millis, true)],
     ).map_err(backend)?;
     Ok(changed == 1)
 }
@@ -51,7 +51,7 @@ pub fn claim_lease_for_report(
         i64::try_from(fence).map_err(|_| WorkStoreError::Backend("fence out of range".into()))?;
     let changed = tx.connection().execute(
         "UPDATE work_leases SET credential_digest=NULL WHERE session_id=?1 AND fence=?2 AND state='active' AND credential_digest=?3 AND EXISTS (SELECT 1 FROM work_attempts a JOIN work_tasks t ON t.id=a.task_id WHERE a.session_id=work_leases.session_id AND a.state IN ('prepared','running') AND t.fence=work_leases.fence)",
-        rusqlite::params![session_id, fence, credential_digest(credential)],
+        noko_sqlitex::turso::params![session_id, fence, credential_digest(credential)],
     ).map_err(backend)?;
     Ok(changed == 1)
 }

@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+noko-sqlitex = { path = "../../foundation/noko-sqlitex" }
 noko-redact = { path = "../../foundation/noko-redact" }
 noko-workflow = { path = "../noko-workflow" }
 noko-session = { path = "../noko-session" }

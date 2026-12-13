@@ -10,6 +10,7 @@ use noko_runner::{
         CalleeDefinition, CalleeRequest, CalleeResolutionError, ExternalCalleeResolver,
     },
 };
+use noko_sqlitex::turso::params;
 use noko_workflow::validate::ValidationContext;
 
 pub(super) fn calls(workflow: &ValidatedWorkflow) -> bool {
@@ -141,7 +142,7 @@ async fn a_sandboxed_command_caller_is_admitted_and_runs_claimed() {
                 )
                 .map_err(|error| backend(error.to_string()))?;
             statement
-                .query_map([id.as_str()], |row| row.get(0))
+                .query_map(params![id.as_str()], |row| row.get(0))
                 .and_then(Iterator::collect)
                 .map_err(|error| backend(error.to_string()))
         })

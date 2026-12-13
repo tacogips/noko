@@ -6,6 +6,7 @@ use noko_graphql::{
 };
 use noko_runner::runner::dispatch::MonitoredOutput;
 use noko_session::{NestedInvocationStore, SessionStore};
+use noko_sqlitex::turso::params;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -481,7 +482,7 @@ async fn run_catalog_gather(
         let generation: String = store.immediate_transaction(|tx| {
             Ok(tx.connection().query_row(
                 "SELECT child_generation FROM workflow_local_fanout_child_claims WHERE child_session_id=?1",
-                [child_id.as_str()], |row| row.get(0),
+                params![child_id.as_str()], |row| row.get(0),
             ).unwrap())
         }).unwrap();
         let mut settled = child.clone();

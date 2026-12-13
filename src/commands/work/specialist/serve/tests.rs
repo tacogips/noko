@@ -2,6 +2,7 @@ use super::*;
 use crate::commands::work::specialist::transport::{
     HttpRequest, HttpResponse, MatrixAuth, SpecialistHttpTransport,
 };
+use noko_sqlitex::turso::params;
 use std::{future::Future, pin::Pin, sync::Mutex};
 
 struct Stub {
@@ -203,7 +204,7 @@ async fn cancelled_prepared_and_orphaned_running_dispatches_are_not_run() {
             store.ingest_request_tx(tx, id, "principal", b"{}", chrono::Utc::now())?;
             status_reply::enqueue_continuation_tx(tx, id, id, r#"{"workflow":"sample"}"#)?;
             let child = format!("child-{id}");
-            tx.connection().execute("INSERT INTO specialist_dispatches(dispatch_id,task_id,child_session_id,state,launch_phase) VALUES(?1,?1,?2,?3,0)", [id, child.as_str(), state])?;
+            tx.connection().execute("INSERT INTO specialist_dispatches(dispatch_id,task_id,child_session_id,state,launch_phase) VALUES(?1,?1,?2,?3,0)", params![id, child.as_str(), state])?;
         }
         store.ingest_request_tx(tx, "queued-cancel", "principal", b"{}", chrono::Utc::now())?;
         store.transition_tx(tx, "queued-cancel", 0, noko_specialist::store::TaskState::Queued, noko_specialist::store::TaskState::CancelRequested, chrono::Utc::now())?;

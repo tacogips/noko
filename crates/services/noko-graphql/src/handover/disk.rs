@@ -1,5 +1,6 @@
 //! Host-authorized adapter for the durable task handover store.
 
+use noko_sqlitex::turso::params;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -233,8 +234,8 @@ fn ensure_takeover_admission(
              LEFT JOIN workflow_execution_owners o ON o.session_id=h.session_id
              LEFT JOIN workflow_execution_admissions a ON a.session_id=h.session_id
              WHERE h.id=?1 AND h.task_id=?2 AND h.session_id IS NOT NULL",
-            [handover.as_str(), task.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            params![handover.as_str(), task.as_str()],
+            |row| Ok((row.get::<_, i64>(0).map(|v| v != 0)?, row.get(1)?)),
         )
         .map_err(|_| HandoverErrorCode::Conflict)?;
     match admission {
@@ -271,7 +272,7 @@ fn ensure_takeover_admission(
                    AND json_extract(d.admission_json,'$.fence')=l.fence
                    AND json_extract(e.payload_json,'$.kind')='placement'
                    AND json_extract(d.admission_json,'$.hostId')=json_extract(e.payload_json,'$.hostId'))",
-                [handover.as_str(), task.as_str()], |row| row.get(0),
+                params![handover.as_str(), task.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(|_| HandoverErrorCode::Conflict)?;
             exact.then_some(()).ok_or(HandoverErrorCode::Conflict)
         }
@@ -467,8 +468,8 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
                     let fence = expected.fence.to_string();
                     let matched: bool = tx.connection().query_row(
                         "SELECT EXISTS(SELECT 1 FROM work_attempts a JOIN work_leases l ON l.session_id=a.session_id JOIN work_evidence e ON e.id=('evidence-placement-' || a.attempt_id) AND e.task_id=a.task_id AND e.session_id=a.session_id WHERE a.task_id=?1 AND a.attempt_id=?2 AND a.session_id=?3 AND a.state='running' AND l.fence=?4 AND json_extract(e.payload_json, '$.hostId')=?5)",
-                        [expected.task_id.as_str(), expected.attempt_id.as_str(), expected.session_id.as_str(), fence.as_str(), expected.host_id.as_str()],
-                        |row| row.get(0),
+                        params![expected.task_id.as_str(), expected.attempt_id.as_str(), expected.session_id.as_str(), fence.as_str(), expected.host_id.as_str()],
+                        |row| row.get::<_, i64>(0).map(|v| v != 0),
                     ).map_err(|_| HandoverErrorCode::Internal)?;
                     if !matched { return Err(HandoverErrorCode::Conflict); }
                 }
@@ -492,7 +493,7 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
                 let binding = transaction(&store, |tx| {
                     let (session, fence, evidence): (String, i64, String) = tx.connection().query_row(
                         "SELECT a.session_id,l.fence,e.payload_json FROM work_attempts a JOIN work_leases l ON l.session_id=a.session_id JOIN work_evidence e ON e.id=('evidence-placement-' || a.attempt_id) AND e.task_id=a.task_id AND e.session_id=a.session_id WHERE a.task_id=?1 AND a.attempt_id=?2",
-                        [&result.task_id, &result.attempt_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        params![&result.task_id, &result.attempt_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     ).map_err(|_| HandoverErrorCode::Unauthorized)?;
                     let evidence: Value = serde_json::from_str(&evidence).map_err(|_| HandoverErrorCode::Internal)?;
                     Ok(HandoverRuntimeBinding {
@@ -668,7 +669,7 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
                 tx.connection()
                     .execute(
                         "INSERT INTO handover_no_timeout_admissions VALUES(?1,?2,?3,?4,?5)",
-                        [
+                        params![
                             session_id.as_str(),
                             task_id.as_str(),
                             attempt_id.as_str(),
@@ -751,7 +752,7 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
                     .connection()
                     .query_row(
                         "SELECT expires_at FROM work_leases WHERE session_id=?1",
-                        [&session],
+                        params![&session],
                         |row| row.get(0),
                     )
                     .map_err(|_| HandoverErrorCode::Internal)?;
@@ -821,8 +822,8 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
                             Err(HandoverErrorCode::Unauthorized) => {
                                 let placement_matches: bool = tx.connection().query_row(
                                     "SELECT EXISTS(SELECT 1 FROM work_evidence WHERE id=?1 AND task_id=?2 AND session_id=?3 AND json_extract(payload_json, '$.kind')='placement' AND json_extract(payload_json, '$.hostId')=?4)",
-                                    [&format!("evidence-placement-{}", binding.attempt_id), &binding.task_id, &binding.session_id, &binding.host_id],
-                                    |row| row.get(0),
+                                    params![&format!("evidence-placement-{}", binding.attempt_id), &binding.task_id, &binding.session_id, &binding.host_id],
+                                    |row| row.get::<_, i64>(0).map(|v| v != 0),
                                 ).map_err(|_| HandoverErrorCode::Internal)?;
                                 let candidate = report::read_suspension_candidate(tx, &attempt_id, fence, now)
                                     .map_err(transition)?;
@@ -869,7 +870,7 @@ fn authenticate(
     host_id: &str,
 ) -> Result<(String, u64, Task), HandoverErrorCode> {
     let (session, fence, stored_digest, task_payload, evidence): (String, i64, Option<String>, String, String) = tx.connection().query_row(
-        "SELECT a.session_id,l.fence,l.credential_digest,t.payload_json,e.payload_json FROM work_attempts a JOIN work_leases l ON l.session_id=a.session_id JOIN work_tasks t ON t.id=a.task_id JOIN work_evidence e ON e.id=('evidence-placement-' || a.attempt_id) AND e.task_id=a.task_id AND e.session_id=a.session_id WHERE a.attempt_id=?1", [attempt_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+        "SELECT a.session_id,l.fence,l.credential_digest,t.payload_json,e.payload_json FROM work_attempts a JOIN work_leases l ON l.session_id=a.session_id JOIN work_tasks t ON t.id=a.task_id JOIN work_evidence e ON e.id=('evidence-placement-' || a.attempt_id) AND e.task_id=a.task_id AND e.session_id=a.session_id WHERE a.attempt_id=?1", params![attempt_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
     ).map_err(|_| HandoverErrorCode::Unauthorized)?;
     let evidence: Value =
         serde_json::from_str(&evidence).map_err(|_| HandoverErrorCode::Internal)?;

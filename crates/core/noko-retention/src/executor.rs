@@ -8,8 +8,9 @@ use crate::{
     family::{ByteKind, Family, FamilyPolicy, TerminalRetentionPlan, plan_families},
     report::{OrphanLockReport, ProtectedFamily},
 };
-use noko_sqlitex::{Database, OpenMode, SqliteOptions};
-use rusqlite::TransactionBehavior;
+use noko_sqlitex::turso::TransactionBehavior;
+use noko_sqlitex::turso::params;
+use noko_sqlitex::turso::{Database, OpenMode, SqliteOptions};
 use tokio_util::sync::CancellationToken;
 
 /// Secondary cleanup must be idempotent and use descriptor-pinned roots.
@@ -41,9 +42,7 @@ pub enum RecoveryError {
     #[error(transparent)]
     Lock(#[from] ExecutionLockError),
     #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
-    #[error(transparent)]
-    Sqlitex(#[from] noko_sqlitex::SqlitexError),
+    Sqlite(#[from] noko_sqlitex::turso::SqlitexError),
     #[error("pending tombstone changed before finalization")]
     Changed,
 }
@@ -81,6 +80,9 @@ pub struct RetentionReport {
     pub work_limit_reached: bool,
     /// True when no byte cap is configured or the remaining bytes fit the cap.
     pub cap_achieved: bool,
+    /// Durable `session_retention_scrub_state.pending == 1` remains uncleared:
+    /// deleted payload bytes may still be physically present on disk.
+    pub physical_scrub_pending: bool,
 }
 
 /// Inputs for a retention run.
@@ -101,13 +103,13 @@ pub enum RetentionExecutionError {
     #[error(transparent)]
     Recovery(#[from] RecoveryError),
     #[error(transparent)]
-    Sqlitex(#[from] noko_sqlitex::SqlitexError),
-    #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[from] noko_sqlitex::turso::SqlitexError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Fs(#[from] noko_fsafe::FsafeError),
+    #[error(transparent)]
+    Scrub(#[from] crate::scrub::ScrubError),
     #[error("foreign database")]
     ForeignDatabase,
     #[error("invalid retention policy or metadata")]
@@ -127,11 +129,11 @@ fn read_plan(
         CancellationToken::new(),
     )?;
     let conn = db.connection();
-    let recognized: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('workflow_runtime_snapshots','cli_workflow_sessions'))", [], |r| r.get(0))?;
+    let recognized: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('workflow_runtime_snapshots','cli_workflow_sessions'))", [], |r| r.get::<_, i64>(0).map(|v| v != 0))?;
     if !recognized {
         return Err(RetentionExecutionError::ForeignDatabase);
     }
-    let has_tombstones: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_retention_tombstones')", [], |r| r.get(0))?;
+    let has_tombstones: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_retention_tombstones')", [], |r| r.get::<_, i64>(0).map(|v| v != 0))?;
     let pending: i64 = if has_tombstones {
         conn.query_row(
             "SELECT count(*) FROM session_retention_tombstones WHERE cleanup_pending=1",
@@ -221,6 +223,7 @@ fn run_retention_mode(
             .max_bytes
             .is_none_or(|cap| report.remaining_bytes <= cap)
             && pending == 0;
+        report.physical_scrub_pending = crate::scrub::read_pending(run.registry.database())?;
         return Ok(report);
     }
     let mut budget = run.policy.family_limit;
@@ -286,16 +289,10 @@ fn run_retention_mode(
     run.adapters
         .fault
         .check(RetentionFaultPoint::BeforeFinalCompaction)?;
-    let compact = Database::open(
+    report.physical_scrub_pending = crate::scrub::finalize_physical_scrub(
         run.registry.database(),
-        OpenMode::ReadWriteCreate,
-        &SqliteOptions::writable_default(),
-        CancellationToken::new(),
+        report.deleted_families > 0,
     )?;
-    compact
-        .connection()
-        .execute_batch("PRAGMA incremental_vacuum(64); PRAGMA wal_checkpoint(PASSIVE);")?;
-    drop(compact);
     if let Some((final_plan, final_pending)) = read_plan(run)? {
         report.remaining_bytes = final_plan.before_bytes;
         report.pending_cleanup_count = final_pending;
@@ -333,14 +330,14 @@ fn lock_is_owned(run: &RetentionRun<'_>, id: &str) -> Result<bool, RetentionExec
     ] {
         let exists: bool = db.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-            [table],
-            |r| r.get(0),
+            params![table],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
         )?;
         if exists
             && db.connection().query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE session_id=?1)"),
-                [id],
-                |r| r.get::<_, bool>(0),
+                params![id],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
             )?
         {
             return Ok(true);
@@ -500,18 +497,13 @@ pub fn resume_pending(
             }
             continue;
         }
-        let mut db = Database::open(
-            registry.database(),
-            OpenMode::ReadWriteCreate,
-            &SqliteOptions::writable_default(),
-            CancellationToken::new(),
-        )?;
+        let mut db = noko_store_sqlite::schema::open_live_writable(registry.database())?;
         let tx = db
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE session_retention_tombstones SET cleanup_pending=0, payload_bytes=0 WHERE session_id=?1 AND cleanup_pending=1 AND artifact_root=?2 AND memory_root=?3",
-            (&id, artifact_root, memory_root),
+            noko_sqlitex::turso::params![id, artifact_root, memory_root],
         )?;
         if changed != 1 {
             return Err(RecoveryError::Changed);

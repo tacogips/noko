@@ -3,6 +3,7 @@
 mod common;
 
 use common::config_db::IsolatedNokoEnv;
+use noko_sqlitex::turso::params;
 use std::{path::Path, process::Output};
 
 fn run(env: &IsolatedNokoEnv, args: &[&str]) -> Output {
@@ -368,7 +369,7 @@ fn loop_gates_with_missing_decision_are_pending() {
             tx.connection()
                 .execute(
                     "DELETE FROM workflow_review_receipts WHERE session_id = ?1",
-                    [&id],
+                    params![&id],
                 )
                 .map_err(|error| noko_session::StoreError::Backend(error.to_string()))?;
             Ok(())

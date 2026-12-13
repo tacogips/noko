@@ -3,6 +3,7 @@ use crate::{
     cli::exit::ExitStatus,
     composition::{Composition, session_store::LocalSessionStore},
 };
+use noko_sqlitex::turso::params;
 use noko_work::{
     ids::{DecisionId, HandoverId, TaskId},
     records::{Decision, DecisionKind, DecisionProducer},
@@ -201,14 +202,14 @@ pub(super) fn reconcile(ctx: &Composition, root: &Path, flags: &BTreeSet<String>
             return Ok(Vec::<String>::new());
         };
         let conn = db.connection();
-        let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_leases')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_leases')", [], |r| r.get::<_, i64>(0).map(|v| v != 0)).map_err(|e| e.to_string())?;
         if !exists {
             return Ok(Vec::new());
         }
         let mut stmt = conn.prepare("SELECT session_id FROM work_leases WHERE state='active' AND julianday(expires_at)<julianday(?1) ORDER BY session_id").map_err(|e| e.to_string())?;
         let now = chrono::Utc::now();
         let ids = stmt
-            .query_map([now.to_rfc3339()], |r| r.get::<_, String>(0))
+            .query_map(params![now.to_rfc3339()], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
@@ -250,12 +251,14 @@ pub(super) fn decide(
             .map_err(|_| "invalid expected version")?;
         transaction(ctx, root, |tx| {
             let conn = tx.connection();
-            let (attempt, session): (String, String) = conn.query_row("SELECT attempt_id,session_id FROM work_attempts WHERE task_id=?1 ORDER BY generation DESC LIMIT 1", [id], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| e.to_string())?;
+            let (attempt, session): (String, String) = conn.query_row("SELECT attempt_id,session_id FROM work_attempts WHERE task_id=?1 ORDER BY generation DESC LIMIT 1", params![id], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| e.to_string())?;
             if choices[0] == "cancel" {
                 let version: i64 = conn
-                    .query_row("SELECT version FROM work_tasks WHERE id=?1", [id], |r| {
-                        r.get(0)
-                    })
+                    .query_row(
+                        "SELECT version FROM work_tasks WHERE id=?1",
+                        params![id],
+                        |r| r.get(0),
+                    )
                     .map_err(|e| e.to_string())?;
                 if u64::try_from(version).ok() != Some(expected) {
                     return Err("task version conflict".into());

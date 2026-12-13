@@ -8,7 +8,8 @@ use noko_session::{
     model::{ExecutionStatus, SessionId, SessionSnapshot, SessionStatus},
     store::RuntimeTx,
 };
-use rusqlite::Connection;
+use noko_sqlitex::turso::Connection;
+use noko_sqlitex::turso::params;
 
 const WRITE_LOG: &str = "
 CREATE TEMP TABLE execution_writes (operation TEXT NOT NULL, ordinal INTEGER NOT NULL);
@@ -158,7 +159,7 @@ fn two_sessions_with_work_rows(tx: &Tx<'_>) -> (SessionId, SessionId) {
             "INSERT INTO work_cancellations VALUES(?1,1,0)",
         ] {
             tx.connection()
-                .execute(sql, [snap.session_id.as_str()])
+                .execute(sql, params![snap.session_id.as_str()])
                 .unwrap();
         }
     }
@@ -187,7 +188,7 @@ fn deleting_a_snapshot_removes_only_its_work_rows() {
     tx.connection()
         .execute(
             "DELETE FROM workflow_runtime_snapshots WHERE session_id=?1",
-            [doomed.as_str()],
+            params![doomed.as_str()],
         )
         .unwrap();
     assert_eq!(session_ids(tx.connection(), "work_cancellations"), ["s2"]);

@@ -1,4 +1,5 @@
 use super::*;
+use noko_sqlitex::turso::params;
 
 #[test]
 fn workflow_context_history_requires_immutable_owner_and_origin() {
@@ -223,14 +224,14 @@ fn admission_insert_failure_rolls_back_owned_snapshot_and_delete_retires_admissi
             tx.connection()
                 .execute(
                     "DELETE FROM workflow_runtime_snapshots WHERE session_id=?1",
-                    [source.session_id.as_str()],
+                    params![source.session_id.as_str()],
                 )
                 .unwrap();
             let count: i64 = tx
                 .connection()
                 .query_row(
                     "SELECT count(*) FROM workflow_execution_admissions WHERE session_id=?1",
-                    [source.session_id.as_str()],
+                    params![source.session_id.as_str()],
                     |row| row.get(0),
                 )
                 .unwrap();
@@ -338,7 +339,7 @@ fn corrupt_admission_never_loads_or_copies_to_a_rerun() {
             tx.connection()
                 .execute(
                     "UPDATE workflow_execution_admissions SET admission_json=?1 WHERE session_id=?2",
-                    rusqlite::params![bytes, source.session_id.as_str()],
+                    noko_sqlitex::turso::params![bytes, source.session_id.as_str()],
                 )
                 .unwrap();
             Ok(())

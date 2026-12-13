@@ -9,6 +9,7 @@ mod race;
 #[path = "handover_owner_loss/absent_reservation.rs"]
 mod absent_reservation;
 
+use noko_sqlitex::turso::params;
 use std::{num::NonZeroUsize, sync::Arc};
 
 use async_graphql::Request;
@@ -63,7 +64,7 @@ async fn authenticated_expired_owner_reconciliation_survives_reopen() {
             tx.connection()
                 .execute(
                     "UPDATE work_leases SET expires_at=?1 WHERE session_id=?2",
-                    [fixture::now().to_rfc3339().as_str(), &binding.session_id],
+                    params![fixture::now().to_rfc3339().as_str(), &binding.session_id],
                 )
                 .unwrap();
             Ok(())
@@ -128,7 +129,7 @@ async fn authenticated_expired_owner_reconciliation_survives_reopen() {
     );
     let unchanged = store.transaction(|tx| Ok(tx.connection().query_row(
         "SELECT c.pending,c.pending_handover,r.consumed,l.state,l.fence FROM work_cancellations c JOIN work_handover_requests r ON r.session_id=c.session_id JOIN work_leases l ON l.session_id=c.session_id WHERE c.session_id=?1 AND r.id='request'",
-        [&binding.session_id],
+        params![&binding.session_id],
         |row| Ok((row.get::<_, i64>(0)?,row.get::<_, i64>(1)?,row.get::<_, i64>(2)?,row.get::<_, String>(3)?,row.get::<_, i64>(4)?)),
     ).unwrap())).unwrap();
     assert_eq!(
@@ -185,7 +186,7 @@ async fn authenticated_expired_owner_reconciliation_survives_reopen() {
             .await
             .is_err()
     );
-    let before = store.transaction(|tx| Ok(tx.connection().query_row("SELECT pending,pending_handover,(SELECT consumed FROM work_handover_requests WHERE id='request') FROM work_cancellations WHERE session_id=?1", [&binding.session_id], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?))).unwrap())).unwrap();
+    let before = store.transaction(|tx| Ok(tx.connection().query_row("SELECT pending,pending_handover,(SELECT consumed FROM work_handover_requests WHERE id='request') FROM work_cancellations WHERE session_id=?1", params![&binding.session_id], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?))).unwrap())).unwrap();
     assert_eq!(before, (1, 1, 0));
     let registered_other = HandoverRuntimeBinding {
         attempt_id: "different-registered-attempt".into(),
@@ -200,7 +201,7 @@ async fn authenticated_expired_owner_reconciliation_survives_reopen() {
     );
     let after_mismatch = store.transaction(|tx| Ok(tx.connection().query_row(
         "SELECT t.fence,l.state,l.fence,c.pending,c.pending_handover,r.consumed FROM work_tasks t JOIN work_attempts a ON a.task_id=t.id JOIN work_leases l ON l.session_id=a.session_id JOIN work_cancellations c ON c.session_id=a.session_id JOIN work_handover_requests r ON r.session_id=a.session_id WHERE t.id=?1 AND a.session_id=?2 AND r.id='request'",
-        [&binding.task_id, &binding.session_id],
+        params![&binding.task_id, &binding.session_id],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?, row.get::<_, i64>(4)?, row.get::<_, i64>(5)?)),
     ).unwrap())).unwrap();
     assert_eq!(
@@ -233,7 +234,7 @@ async fn authenticated_expired_owner_reconciliation_survives_reopen() {
     drop(schema);
     drop(store);
     let reopened = SqliteStore::from_database(noko_store_sqlite::schema::open(&root).unwrap());
-    let durable = reopened.transaction(|tx| Ok(tx.connection().query_row("SELECT c.pending,c.pending_handover,r.consumed,l.state,(SELECT count(*) FROM work_evidence WHERE id=?2),(SELECT count(*) FROM work_handovers) FROM work_cancellations c JOIN work_handover_requests r ON r.session_id=c.session_id JOIN work_leases l ON l.session_id=c.session_id WHERE c.session_id=?1", [&binding.session_id, &format!("evidence-{}-owner-loss", binding.attempt_id)], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, String>(3)?,r.get::<_, i64>(4)?,r.get::<_, i64>(5)?))).unwrap())).unwrap();
+    let durable = reopened.transaction(|tx| Ok(tx.connection().query_row("SELECT c.pending,c.pending_handover,r.consumed,l.state,(SELECT count(*) FROM work_evidence WHERE id=?2),(SELECT count(*) FROM work_handovers) FROM work_cancellations c JOIN work_handover_requests r ON r.session_id=c.session_id JOIN work_leases l ON l.session_id=c.session_id WHERE c.session_id=?1", params![&binding.session_id, &format!("evidence-{}-owner-loss", binding.attempt_id)], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, String>(3)?,r.get::<_, i64>(4)?,r.get::<_, i64>(5)?))).unwrap())).unwrap();
     assert_eq!(durable, (0, 0, 1, "fenced".into(), 1, 1));
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();

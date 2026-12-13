@@ -1,14 +1,15 @@
+mod test_db;
 use chrono::{Duration, TimeZone, Utc};
 use noko_specialist::{
     delivery, store,
     transport_store::{self, Recipient},
 };
 use noko_store_sqlite::Tx;
-use rusqlite::Connection;
+use test_db::TestDb;
 
 #[test]
 fn migration_delivery_fencing_and_stable_ids() {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn = TestDb::open_in_memory().unwrap();
     conn.execute_batch("CREATE TABLE specialist_outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, destination TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', generation INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT, stale_after TEXT); INSERT INTO specialist_outbox(task_id,destination,payload,created_at) VALUES('task','matrix','body','2026-01-01T00:00:00Z');").unwrap();
     let transaction = conn.transaction().unwrap();
     let mut tx = Tx::new(&transaction);
@@ -50,7 +51,7 @@ fn migration_delivery_fencing_and_stable_ids() {
 
 #[test]
 fn principal_metadata_and_mapping_are_conflict_checked() {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn = TestDb::open_in_memory().unwrap();
     let transaction = conn.transaction().unwrap();
     let mut tx = Tx::new(&transaction);
     store::init_schema_tx(&mut tx).unwrap();
@@ -106,7 +107,7 @@ fn principal_metadata_and_mapping_are_conflict_checked() {
 
 #[test]
 fn dispatch_reconciliation_is_terminal_and_versioned() {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn = TestDb::open_in_memory().unwrap();
     let transaction = conn.transaction().unwrap();
     let mut tx = Tx::new(&transaction);
     store::init_schema_tx(&mut tx).unwrap();

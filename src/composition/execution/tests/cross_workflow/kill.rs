@@ -1,5 +1,6 @@
 //! Real process kills (SIGKILL) in the middle of a fanout wave.
 use super::*;
+use noko_sqlitex::turso::params;
 use std::{
     process::{Child, Command},
     time::Duration,
@@ -121,7 +122,7 @@ fn children(execution: &LocalExecution, root: &SessionId) -> Vec<SessionSnapshot
                 )
                 .map_err(|error| StoreError::Backend(error.to_string()))?;
             statement
-                .query_map([root.as_str()], |row| row.get(0))
+                .query_map(params![root.as_str()], |row| row.get(0))
                 .and_then(Iterator::collect)
                 .map_err(|error| StoreError::Backend(error.to_string()))
         })

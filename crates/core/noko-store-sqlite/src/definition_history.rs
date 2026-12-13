@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use noko_memory::digest::{canonical_json, sha256_hex};
 use noko_session::store::StoreError;
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use serde_json::Value;
 
 use crate::error::backend as db;
@@ -55,7 +55,7 @@ pub fn source_baseline(tx: &Tx<'_>, name: &str) -> Result<Option<(VersionId, Str
         .connection()
         .query_row(
             "SELECT version_id, digest FROM definition_source_baselines WHERE name=?1",
-            [name],
+            params![name],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()
@@ -100,7 +100,7 @@ pub fn audit_records(
                 reason: row.get(3)?,
                 operation: row.get(4)?,
                 created_at: row.get(5)?,
-                retained: row.get(6)?,
+                retained: row.get::<_, i64>(6).map(|v| v != 0)?,
             })
         })
         .map_err(db)?;
@@ -233,7 +233,7 @@ pub fn pinned_for(tx: &Tx<'_>, name: &str) -> Result<BTreeSet<VersionId>, StoreE
             .connection()
             .query_row(
                 "SELECT name FROM definition_version_owners WHERE version_id=?1",
-                [id],
+                params![id],
                 |row| row.get(0),
             )
             .optional()
@@ -286,7 +286,7 @@ pub fn head(tx: &Tx<'_>, name: &str) -> Result<Option<VersionId>, StoreError> {
     tx.connection()
         .query_row(
             "SELECT version_id FROM definition_heads WHERE name=?1",
-            [name],
+            params![name],
             |r| r.get(0),
         )
         .optional()
@@ -314,7 +314,7 @@ pub fn history(tx: &Tx<'_>, name: &str, limit: usize) -> Result<Vec<VersionId>, 
             .connection()
             .query_row(
                 "SELECT parent_id FROM definition_versions WHERE id=?1",
-                [id],
+                params![id],
                 |row| row.get(0),
             )
             .map_err(db)?;
@@ -337,7 +337,7 @@ fn associate(tx: &Tx<'_>, name: &str, version: VersionId) -> Result<(), StoreErr
         .connection()
         .query_row(
             "SELECT name FROM definition_version_owners WHERE version_id=?1",
-            [version],
+            params![version],
             |row| row.get(0),
         )
         .map_err(db)?;
@@ -355,7 +355,7 @@ fn verified_redo(tx: &Tx<'_>, name: &str) -> Result<Vec<VersionId>, StoreError> 
         )
         .map_err(db)?;
     let ids = stmt
-        .query_map([name], |row| row.get::<_, i64>(0))
+        .query_map(params![name], |row| row.get::<_, i64>(0))
         .map_err(db)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db)?;
@@ -366,7 +366,7 @@ fn verified_redo(tx: &Tx<'_>, name: &str) -> Result<Vec<VersionId>, StoreError> 
             .connection()
             .query_row(
                 "SELECT parent_id FROM definition_versions WHERE id=?1",
-                [id],
+                params![id],
                 |row| row.get(0),
             )
             .map_err(db)?;
@@ -397,7 +397,7 @@ pub fn reconstruct_for(tx: &Tx<'_>, name: &str, version: VersionId) -> Result<Va
         .connection()
         .query_row(
             "SELECT name FROM definition_version_owners WHERE version_id=?1",
-            [version],
+            params![version],
             |row| row.get(0),
         )
         .optional()
@@ -436,7 +436,7 @@ pub fn revision(tx: &Tx<'_>, name: &str) -> Result<i64, StoreError> {
         .connection()
         .query_row(
             "SELECT revision FROM definition_revisions WHERE name=?1",
-            [name],
+            params![name],
             |row| row.get(0),
         )
         .optional()
@@ -454,7 +454,7 @@ pub fn require_revision(tx: &Tx<'_>, name: &str, expected: i64) -> Result<(), St
 
 fn bump_revision(tx: &Tx<'_>, name: &str) -> Result<(), StoreError> {
     ensure_revisions(tx)?;
-    let changed = tx.connection().execute("INSERT INTO definition_revisions(name,revision) VALUES(?1,1) ON CONFLICT(name) DO UPDATE SET revision=revision+1 WHERE revision < 9223372036854775807", [name]).map_err(db)?;
+    let changed = tx.connection().execute("INSERT INTO definition_revisions(name,revision) VALUES(?1,1) ON CONFLICT(name) DO UPDATE SET revision=revision+1 WHERE revision < 9223372036854775807", params![name]).map_err(db)?;
     if changed != 1 {
         return Err(invalid("definition revision exhausted"));
     }
@@ -527,7 +527,7 @@ pub fn reconstruct(tx: &Tx<'_>, version: VersionId) -> Result<Value, StoreError>
             .connection()
             .query_row(
                 "SELECT parent_id, parent_digest, document, digest FROM definition_versions WHERE id=?1",
-                [id],
+                params![id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
@@ -580,7 +580,7 @@ fn commit_inner(tx: &Tx<'_>, name: &str, value: &Value) -> Result<VersionId, Sto
     let id = conn.last_insert_rowid();
     associate(tx, name, id)?;
     conn.execute("INSERT INTO definition_heads(name,version_id) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET version_id=excluded.version_id", params![name,id]).map_err(db)?;
-    conn.execute("DELETE FROM definition_redo WHERE name=?1", [name])
+    conn.execute("DELETE FROM definition_redo WHERE name=?1", params![name])
         .map_err(db)?;
     bump_revision(tx, name)?;
     Ok(id)
@@ -600,7 +600,7 @@ fn undo_inner(tx: &Tx<'_>, name: &str) -> Result<Option<VersionId>, StoreError> 
         .connection()
         .query_row(
             "SELECT parent_id FROM definition_versions WHERE id=?1",
-            [id],
+            params![id],
             |r| r.get(0),
         )
         .map_err(db)?;
@@ -624,7 +624,7 @@ pub fn redo(tx: &Tx<'_>, name: &str) -> Result<Option<VersionId>, StoreError> {
 }
 fn redo_inner(tx: &Tx<'_>, name: &str) -> Result<Option<VersionId>, StoreError> {
     crate::workflows::history_bridge::enforce_catalog_write_guard(tx, name)?;
-    let row: Option<(i64,i64)> = tx.connection().query_row("SELECT position,version_id FROM definition_redo WHERE name=?1 ORDER BY position DESC LIMIT 1", [name], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)?;
+    let row: Option<(i64,i64)> = tx.connection().query_row("SELECT position,version_id FROM definition_redo WHERE name=?1 ORDER BY position DESC LIMIT 1", params![name], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)?;
     let Some((position, id)) = row else {
         return Ok(None);
     };
@@ -633,7 +633,7 @@ fn redo_inner(tx: &Tx<'_>, name: &str) -> Result<Option<VersionId>, StoreError> 
         .connection()
         .query_row(
             "SELECT parent_id FROM definition_versions WHERE id=?1",
-            [id],
+            params![id],
             |r| r.get(0),
         )
         .map_err(db)?;
@@ -824,11 +824,11 @@ fn retain_versions_inner(tx: &Tx<'_>, requested: &[VersionId]) -> Result<usize, 
         if !keep.contains(&id) {
             conn.execute(
                 "DELETE FROM definition_version_owners WHERE version_id=?1",
-                [id],
+                params![id],
             )
             .map_err(db)?;
             deleted += conn
-                .execute("DELETE FROM definition_versions WHERE id=?1", [id])
+                .execute("DELETE FROM definition_versions WHERE id=?1", params![id])
                 .map_err(db)?;
         }
     }
@@ -846,7 +846,7 @@ pub fn apply_retention(tx: &Tx<'_>, count: usize) -> Result<usize, StoreError> {
         .map_err(db)?;
     let limit = i64::try_from(count).map_err(db)?;
     let ids = stmt
-        .query_map([limit], |r| r.get(0))
+        .query_map(params![limit], |r| r.get(0))
         .map_err(db)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db)?;

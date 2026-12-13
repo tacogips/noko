@@ -10,9 +10,13 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+turso.workspace = true
+noko-fsafe = { path = "../noko-fsafe" }
+libc = { workspace = true }
 rusqlite = { workspace = true, features = ["hooks"] }
 thiserror.workspace = true
 tokio-util.workspace = true
+zeroize.workspace = true
 noko-workspace-hack = { version = "0.1", path = "../noko-workspace-hack" }
 
 [dev-dependencies]

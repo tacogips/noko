@@ -1,5 +1,6 @@
 //! A dry run counts only the orphan locks that a live sweep would remove.
 #![cfg(unix)]
+mod test_db;
 use noko_fsafe::Root;
 use noko_retention::{
     exec_lock::SessionExecutionLockRegistry,
@@ -11,8 +12,9 @@ use noko_retention::{
     family::{ByteKind, Family, FamilyPolicy, Scope, SessionMetadata},
     triggers::ensure_session_retention_tables,
 };
-use rusqlite::Connection;
+use noko_sqlitex::turso::Connection;
 use std::collections::BTreeSet;
+use test_db::TestDb;
 
 struct Adapters;
 impl TaskStateReader for Adapters {
@@ -41,7 +43,7 @@ fn preview_counts_only_regular_lock_files() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let database = root.join("runtime.db");
-    ensure_session_retention_tables(&Connection::open(&database).unwrap()).unwrap();
+    ensure_session_retention_tables(&TestDb::open(&database).unwrap()).unwrap();
     let locks = root.join("locks");
     std::fs::create_dir(&locks).unwrap();
     std::fs::write(locks.join("orphan.lock"), "").unwrap();

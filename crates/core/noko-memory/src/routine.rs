@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use noko_routine::{RoutineRecord, record_run_completion, resolve_overlap};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use noko_sqlitex::turso::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -25,7 +25,7 @@ pub enum RoutineError {
     #[error("invalid overlap: {0}")]
     InvalidOverlap(#[from] noko_routine::RoutineError),
     #[error("database error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[from] noko_sqlitex::turso::SqlitexError),
     #[error("invalid routine data: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -74,7 +74,7 @@ impl<'a> RoutineStore<'a> {
     /// List routines in stable identifier order.
     pub fn list(&self) -> Result<Vec<Routine>, RoutineError> {
         let mut statement = self.conn.prepare("SELECT data FROM routines ORDER BY id")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let rows = statement.query_map((), |row| row.get::<_, String>(0))?;
         let mut result = Vec::new();
         for row in rows {
             result.push(serde_json::from_str(&row?)?);
@@ -91,9 +91,11 @@ impl<'a> RoutineStore<'a> {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let data: Option<String> = tx
-            .query_row("SELECT data FROM routines WHERE id=?1", [id], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT data FROM routines WHERE id=?1",
+                params![id],
+                |row| row.get(0),
+            )
             .optional()?;
         let mut routine: Routine = serde_json::from_str(&data.ok_or(RoutineError::NotFound)?)?;
         record_run_completion(&mut routine.record, completed_at);

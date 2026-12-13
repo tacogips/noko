@@ -3,6 +3,7 @@ use crate::commands::work::specialist::transport::{
     HttpRequest, HttpResponse, MatrixAuth, SpecialistHttpTransport,
 };
 use chrono::TimeZone;
+use noko_sqlitex::turso::params;
 use std::{collections::VecDeque, sync::Mutex};
 
 struct Stub {
@@ -130,7 +131,7 @@ fn open(root: &std::path::Path) -> noko_store_sqlite::SqliteStore {
 fn setup(store: &SqliteSpecialistStore<'_>, destination: &str, operation: &str) {
     store.init_schema().unwrap();
     store.immediate(|tx| {
-        tx.connection().execute("INSERT INTO specialist_outbox(task_id,destination,payload,created_at,account_id,room_id,operation) VALUES('task',?1,'body','2026-01-01T00:00:00Z','account','!room:example',?2)", [destination, operation])?;
+        tx.connection().execute("INSERT INTO specialist_outbox(task_id,destination,payload,created_at,account_id,room_id,operation) VALUES('task',?1,'body','2026-01-01T00:00:00Z','account','!room:example',?2)", params![destination, operation])?;
         Ok(())
     }).unwrap();
 }
@@ -320,7 +321,7 @@ async fn control_reply_is_sent_as_plain_text() {
     store
         .ingest_principal_request("request", &recipient, "status", "$event", b"body", now())
         .unwrap();
-    store.immediate(|tx| { tx.connection().execute("UPDATE specialist_outbox SET payload=?1,operation='control' WHERE task_id='request'", [r#"{"message":"No visible tasks."}"#])?; Ok(()) }).unwrap();
+    store.immediate(|tx| { tx.connection().execute("UPDATE specialist_outbox SET payload=?1,operation='control' WHERE task_id='request'", params![r#"{"message":"No visible tasks."}"#])?; Ok(()) }).unwrap();
     let auth = auth();
     let stub = stub(vec![response(200, r#"{"event_id":"$receipt"}"#, None)]);
     let worker = DeliveryWorker {

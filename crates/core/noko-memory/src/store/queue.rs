@@ -1,7 +1,7 @@
 //! Bounded durable FIFO with explicit acknowledgement and scoped receipts.
 use super::{MemoryError, MemoryId, MemoryStore};
+use noko_sqlitex::turso::{OptionalExtension, TransactionBehavior, params};
 use ring::digest::{SHA256, digest};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
 fn invalid() -> MemoryError {
@@ -69,7 +69,7 @@ impl MemoryStore<'_> {
                 } else {
                     let (total, pending): (i64, i64) = tx.query_row(
                         "SELECT count(*),count(data) FROM durable_queue_items WHERE scope=?1",
-                        [&scope],
+                        params![scope],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )?;
                     if total >= 1024 || pending >= 256 {
@@ -88,14 +88,14 @@ impl MemoryStore<'_> {
                         json!({"status":"claimed","value":serde_json::from_str::<Value>(&data.ok_or_else(invalid)?)?})
                     }
                 } else {
-                    let row: Option<(i64,Option<String>,Option<String>)> = tx.query_row("SELECT seq,claim,data FROM durable_queue_items WHERE scope=?1 AND data IS NOT NULL ORDER BY seq LIMIT 1", [&scope], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+                    let row: Option<(i64,Option<String>,Option<String>)> = tx.query_row("SELECT seq,claim,data FROM durable_queue_items WHERE scope=?1 AND data IS NOT NULL ORDER BY seq LIMIT 1", params![scope], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
                     match row {
                         None => json!({"status":"empty"}),
                         Some((_, Some(_), _)) => json!({"status":"busy"}),
                         Some((seq, None, Some(data))) => {
                             let count: i64 = tx.query_row(
                                 "SELECT count(*) FROM durable_queue_claims WHERE scope=?1",
-                                [&scope],
+                                params![scope],
                                 |r| r.get(0),
                             )?;
                             if count >= 1024 {
@@ -161,7 +161,7 @@ mod canonical_tests {
         );
         let conn = store.open(&id, false).unwrap().unwrap();
         let persisted: String = conn
-            .query_row("SELECT data FROM durable_queue_items", [], |row| row.get(0))
+            .query_row("SELECT data FROM durable_queue_items", (), |row| row.get(0))
             .unwrap();
         assert_eq!(persisted, r#"{"a":3,"z":{"a":2,"z":1}}"#);
         drop(conn);

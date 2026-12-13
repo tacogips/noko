@@ -4,7 +4,7 @@ use noko_routine::{
     RoutineFilter, RoutineRecord, RoutineStatus, record_run_completion, resolve_overlap,
 };
 use noko_session::store::StoreError;
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 
 use crate::error::backend;
 use crate::{SqliteStore, tx::Tx};
@@ -46,9 +46,11 @@ fn decode(id: &str, json: &str) -> Result<RoutineRecord, StoreError> {
 pub fn get(tx: &Tx<'_>, id: &str) -> Result<Option<RoutineRecord>, StoreError> {
     let json: Option<String> = tx
         .connection()
-        .query_row("SELECT record FROM routines WHERE id = ?1", [id], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT record FROM routines WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
         .optional()
         .map_err(backend)?;
     json.map(|json| decode(id, &json)).transpose()
@@ -225,7 +227,7 @@ pub fn owner(tx: &Tx<'_>, id: &str) -> Result<Option<String>, StoreError> {
     tx.connection()
         .query_row(
             "SELECT json_extract(record, '$.owner') FROM routines WHERE id = ?1",
-            [id],
+            params![id],
             |row| row.get::<_, Option<String>>(0),
         )
         .optional()
@@ -264,9 +266,11 @@ pub fn create_with_origin(
 pub fn origin(tx: &Tx<'_>, id: &str) -> Result<Option<serde_json::Value>, StoreError> {
     let json: Option<String> = tx
         .connection()
-        .query_row("SELECT record FROM routines WHERE id = ?1", [id], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT record FROM routines WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
         .optional()
         .map_err(backend)?;
     let Some(json) = json else {
@@ -304,7 +308,7 @@ pub fn update(tx: &Tx<'_>, record: &RoutineRecord) -> Result<bool, StoreError> {
 /// Delete a routine, returning whether it existed.
 pub fn delete(tx: &Tx<'_>, id: &str) -> Result<bool, StoreError> {
     tx.connection()
-        .execute("DELETE FROM routines WHERE id = ?1", [id])
+        .execute("DELETE FROM routines WHERE id = ?1", params![id])
         .map(|count| count != 0)
         .map_err(backend)
 }

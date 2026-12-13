@@ -1,7 +1,7 @@
 //! Internal persistence for host-admitted execution data.
 use super::{Tx, backend};
 use noko_session::{model::SessionId, store::StoreError};
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use serde_json::Value;
 
 const FORMAT_VERSION: i64 = 1;
@@ -49,7 +49,7 @@ pub(crate) fn read(tx: &Tx<'_>, id: &SessionId) -> Result<Option<Value>, StoreEr
         .connection()
         .query_row(
             "SELECT version,admission_json FROM workflow_execution_admissions WHERE session_id=?1",
-            [id.as_str()],
+            params![id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()

@@ -10,6 +10,7 @@ use bundle_command_support::{
     CALLEE_SESSIONS, Engine, Host as ContainerHost, bundle, script, scripts, text, write,
 };
 use common::config_db::IsolatedNokoEnv;
+use noko_sqlitex::turso::params;
 use noko_work::{
     enums::TaskState,
     ids::{IntentId, TaskId},
@@ -352,7 +353,7 @@ fn claimed_task(engine: Engine) {
     transaction
         .execute(
             "INSERT INTO work_tasks VALUES('task-1', 'intent-1', 1, 0, 'ready', ?1)",
-            [serde_json::to_string(&task).unwrap()],
+            params![serde_json::to_string(&task).unwrap()],
         )
         .unwrap();
     transaction.commit().unwrap();

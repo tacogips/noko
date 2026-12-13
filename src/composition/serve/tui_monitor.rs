@@ -1,4 +1,5 @@
 //! Projection and guarded controls for the running serve's monitor authority.
+use noko_sqlitex::turso::params;
 use std::sync::Arc;
 
 use noko_app_core::tui_bridge::{ManualAction, ManualControl};
@@ -21,7 +22,7 @@ pub(super) fn snapshot(store: &SqliteStore) -> Result<Value, StoreError> {
                 Ok(json!({
                     "session_id": row.get::<_, String>(0)?,
                     "epoch": row.get::<_, i64>(1)?,
-                    "active": row.get::<_, bool>(2)?,
+                    "active": row.get::<_, i64>(2).map(|v| v != 0)?,
                     "intervention_count": row.get::<_, i64>(3)?,
                     "restart_count": row.get::<_, i64>(4)?,
                 }))
@@ -93,8 +94,8 @@ pub(super) fn manual_control(
                          JOIN workflow_monitor_drains d ON d.session_id=a.session_id \
                          AND d.epoch=a.epoch AND d.snapshot_header=s.header_json \
                          WHERE a.session_id=?1 AND a.epoch=?2 AND a.active=1)",
-                                (session.as_str(), epoch),
-                                |row| row.get::<_, bool>(0),
+                                params![session.as_str(), epoch],
+                                |row| row.get::<_, i64>(0).map(|v| v != 0),
                             )
                             .map_err(|error| StoreError::Backend(error.to_string()))
                     })

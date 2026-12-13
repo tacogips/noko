@@ -213,6 +213,7 @@ pub fn check_graph_with_forbids(
                             | ("noko-retry", "noko-clock")
                             | ("noko-procrun", "noko-clock")
                             | ("noko-routine", "noko-clock")
+                            | ("noko-sqlitex", "noko-fsafe")
                             | (_, "noko-workspace-hack")
                     ))
             {

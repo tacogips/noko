@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+noko-sqlitex = { path = "../../foundation/noko-sqlitex" }
 url = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }

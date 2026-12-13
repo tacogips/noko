@@ -1,4 +1,5 @@
 #![cfg(unix)]
+mod test_db;
 use noko_fsafe::Root;
 use noko_retention::{
     exec_lock::SessionExecutionLockRegistry,
@@ -12,8 +13,9 @@ use noko_retention::{
     family::{ByteKind, Family, FamilyPolicy, Scope, SessionMetadata, SessionStatus},
     triggers::ensure_session_retention_tables,
 };
-use rusqlite::Connection;
+use noko_sqlitex::turso::Connection;
 use std::collections::BTreeSet;
+use test_db::TestDb;
 
 struct Adapters;
 impl TaskStateReader for Adapters {
@@ -21,7 +23,7 @@ impl TaskStateReader for Adapters {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM cli_workflow_sessions WHERE session_id='s')",
             [],
-            |r| r.get(0),
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
         )?;
         Ok(if exists {
             vec![SessionMetadata {
@@ -70,7 +72,7 @@ fn dry_run_is_read_only_and_live_run_skips_mismatched_pending() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let path = root.join("runtime.db");
-    let conn = Connection::open(&path).unwrap();
+    let conn = TestDb::open(&path).unwrap();
     conn.execute_batch("CREATE TABLE cli_workflow_sessions(session_id TEXT); INSERT INTO cli_workflow_sessions VALUES ('s');").unwrap();
     ensure_session_retention_tables(&conn).unwrap();
     conn.execute("INSERT INTO session_retention_tombstones VALUES ('retired','w','retired','t','other','m',3,1)", []).unwrap();
@@ -107,10 +109,13 @@ fn dry_run_is_read_only_and_live_run_skips_mismatched_pending() {
         dry_run: true,
     };
     let before = std::fs::read(&path).unwrap();
+    // Turso leaves its WAL sidecar after close; a preview must not touch it.
+    let wal_before = std::fs::read(root.join("runtime.db-wal")).ok();
     let report = run_retention(&run, &a).unwrap();
     assert_eq!(report.pending_cleanup_count, 1);
+    assert!(!report.physical_scrub_pending);
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert!(!root.join("runtime.db-wal").exists());
+    assert_eq!(std::fs::read(root.join("runtime.db-wal")).ok(), wal_before);
     assert!(!root.join("runtime.db-shm").exists());
     assert!(!root.join("s.lock").exists());
     assert!(root.join("orphan.lock").exists());
@@ -161,7 +166,7 @@ fn missing_and_foreign_databases_do_not_mutate() {
     };
     assert_eq!(run_retention(&run, &a).unwrap().deleted_families, 0);
     assert!(!path.exists());
-    Connection::open(&path)
+    TestDb::open(&path)
         .unwrap()
         .execute_batch("CREATE TABLE foreign_table(x)")
         .unwrap();

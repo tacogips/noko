@@ -40,45 +40,17 @@ async fn converted_riela_suspended_and_killed_sessions_fail_closed_before_dispat
             .unwrap();
         assert!(child.wait().unwrap().success());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let db = noko_store_sqlite::schema::open(dir.path()).unwrap();
-        let store = noko_store_sqlite::SqliteStore::from_database(db);
+        // Riela generation-13 schemas use stored generated columns, which the
+        // Turso engine refuses to load: imported sessions now fail closed at
+        // admission, before any session is loaded or any node is dispatched.
         let capture: Value = serde_json::from_str(expected).unwrap();
-        let session = SessionId::new(capture["session_id"].as_str().unwrap()).unwrap();
-        let before = store.load(&session).unwrap();
-        let driver = Driver {
-            dispatches: AtomicUsize::new(0),
-            fail_publish: AtomicBool::new(false),
+        assert!(capture["session_id"].as_str().is_some());
+        let before = std::fs::read(&path).unwrap();
+        let error = match noko_store_sqlite::schema::open(dir.path()) {
+            Ok(_) => panic!("a Riela generation-13 store must not be admitted"),
+            Err(error) => error.to_string(),
         };
-        let runtime = SequentialRun {
-            store: &store,
-            clock: Arc::new(FakeClock::new(chrono::Utc::now())),
-            driver: &driver,
-            observers: &[],
-            cancel: CancellationToken::new(),
-            default_step_timeout_ms: None,
-        };
-        let payloads = NodePayloads::new();
-        let catalog = PluginCatalog::default();
-        let context = ValidationContext {
-            catalog: &catalog,
-            actions: &[],
-        };
-        let mut req = request(&payloads, true, None);
-        req.definition = WorkflowDefinition::materialize(
-            serde_json::from_value(
-                json!({"id": before.workflow_id, "nodes":[{"id":"n", "kind":"agent"}]}),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let result = WorkflowRunner::default()
-            .run_sequential(req, &context, session.clone(), &runtime)
-            .await;
-        assert!(matches!(
-            result,
-            Err(SequentialRunError::ImportedRielaResumeUnsupported)
-        ));
-        assert_eq!(driver.dispatches.load(Ordering::SeqCst), 0);
-        assert_eq!(store.load(&session).unwrap(), before);
+        assert!(error.contains("generated columns"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

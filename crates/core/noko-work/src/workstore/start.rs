@@ -1,8 +1,8 @@
 //! Transaction-scoped admission of Work Start and authorized full reruns.
 use chrono::{DateTime, TimeDelta, Utc};
 use noko_session::model::{SessionSnapshot, SessionStatus};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use noko_store_sqlite::{Tx, attempt_proof};
-use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 
 use super::{TransitionError, launch, lease, terminal_policy, transition::*};
@@ -60,7 +60,7 @@ pub fn apply_human_full_rerun(
         let attempt = load_attempt(conn, attempt_id.as_str())?;
         let latest: bool = conn.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM work_attempts WHERE task_id=?1 AND ((generation>=?2 AND attempt_id<>?4) OR state IN ('prepared','running'))) AND NOT EXISTS(SELECT 1 FROM work_leases l JOIN work_attempts a ON a.session_id=l.session_id WHERE a.task_id=?1 AND l.state='active') AND NOT EXISTS(SELECT 1 FROM work_pending_reservations WHERE task_id=?1 AND consumed=0) AND NOT EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?3 AND (pending!=0 OR pending_handover!=0))",
-            params![task.id.as_str(), num(attempt.generation)?, attempt.session_id, attempt.id.as_str()], |row| row.get(0),
+            params![task.id.as_str(), num(attempt.generation)?, attempt.session_id, attempt.id.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0),
         ).map_err(backend)?;
         if !latest
             || attempt.task_id != task.id
@@ -73,7 +73,7 @@ pub fn apply_human_full_rerun(
         for evidence in &decision.caused_by {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM work_evidence WHERE id=?1 AND task_id=?2 AND session_id=?3)",
-                params![evidence.as_str(), task.id.as_str(), attempt.session_id], |row| row.get(0),
+                params![evidence.as_str(), task.id.as_str(), attempt.session_id], |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(backend)?;
             if !exists || !seen.insert(evidence.as_str()) {
                 return Err(TransitionError::Conflict);
@@ -139,7 +139,7 @@ pub fn apply_human_terminal_decision(
         )?;
         let latest: bool = conn.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM work_attempts WHERE task_id=?1 AND ((generation>=?2 AND attempt_id<>?3) OR state IN ('prepared','running'))) AND NOT EXISTS(SELECT 1 FROM work_leases l JOIN work_attempts a ON a.session_id=l.session_id WHERE a.task_id=?1 AND l.state='active') AND NOT EXISTS(SELECT 1 FROM work_pending_reservations WHERE task_id=?1 AND consumed=0) AND NOT EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?4 AND (pending!=0 OR pending_handover!=0))",
-            params![task.id.as_str(), num(attempt.generation)?, attempt.id.as_str(), attempt.session_id], |r| r.get(0),
+            params![task.id.as_str(), num(attempt.generation)?, attempt.id.as_str(), attempt.session_id], |r| r.get::<_, i64>(0).map(|v| v != 0),
         ).map_err(backend)?;
         if !latest
             || attempt.task_id != task.id
@@ -152,7 +152,7 @@ pub fn apply_human_terminal_decision(
         for evidence in &decision.caused_by {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM work_evidence WHERE id=?1 AND task_id=?2 AND session_id=?3)",
-                params![evidence.as_str(), task.id.as_str(), attempt.session_id], |row| row.get(0),
+                params![evidence.as_str(), task.id.as_str(), attempt.session_id], |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(backend)?;
             if !exists || !seen.insert(evidence.as_str()) {
                 return Err(TransitionError::Conflict);
@@ -263,13 +263,13 @@ pub fn reserve_and_admit(tx: &Tx<'_>, input: StartInput<'_>) -> Result<Attempt, 
         {
             return Err(TransitionError::Conflict);
         }
-        let clear: bool = conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM work_attempts WHERE task_id=?1 AND state IN ('prepared','running')) AND NOT EXISTS(SELECT 1 FROM work_pending_reservations WHERE task_id=?1 AND consumed=0) AND NOT EXISTS(SELECT 1 FROM work_leases l JOIN work_attempts a ON a.session_id=l.session_id WHERE a.task_id=?1 AND l.state='active')", [task.id.as_str()], |r| r.get(0)).map_err(backend)?;
+        let clear: bool = conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM work_attempts WHERE task_id=?1 AND state IN ('prepared','running')) AND NOT EXISTS(SELECT 1 FROM work_pending_reservations WHERE task_id=?1 AND consumed=0) AND NOT EXISTS(SELECT 1 FROM work_leases l JOIN work_attempts a ON a.session_id=l.session_id WHERE a.task_id=?1 AND l.state='active')", params![task.id.as_str()], |r| r.get::<_, i64>(0).map(|v| v != 0)).map_err(backend)?;
         if !clear {
             return Err(TransitionError::Conflict);
         }
         let prior: Option<(String, i64, String)> = conn.query_row(
             "SELECT payload_json,generation,attempt_id FROM work_attempts WHERE task_id=?1 ORDER BY generation DESC LIMIT 1",
-            [task.id.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            params![task.id.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional().map_err(backend)?;
         let (generation, entry, create_decision) = if let Some((
             payload,
@@ -296,7 +296,7 @@ pub fn reserve_and_admit(tx: &Tx<'_>, input: StartInput<'_>) -> Result<Attempt, 
             }
             let latest: Option<(String, String, String)> = conn.query_row(
                 "SELECT id,session_id,payload_json FROM work_decisions WHERE task_id=?1 ORDER BY rowid DESC LIMIT 1",
-                [task.id.as_str()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+                params![task.id.as_str()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
             ).optional().map_err(backend)?;
             let (id, session, payload) = latest.ok_or(TransitionError::Conflict)?;
             let decision: Decision = serde_json::from_str(&payload).map_err(backend)?;
@@ -311,7 +311,7 @@ pub fn reserve_and_admit(tx: &Tx<'_>, input: StartInput<'_>) -> Result<Attempt, 
             }
             let applied: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM work_decision_applications WHERE decision_id=?1 AND json_extract(payload_json,'$.taskId')=?2 AND json_extract(payload_json,'$.attemptId')=?3 AND json_extract(payload_json,'$.toVersion')=?4)",
-                params![decision.id.as_str(),task.id.as_str(),previous.id.as_str(),num(task.version)?], |row| row.get(0),
+                params![decision.id.as_str(),task.id.as_str(),previous.id.as_str(),num(task.version)?], |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(backend)?;
             if !applied {
                 return Err(TransitionError::Conflict);
@@ -319,7 +319,7 @@ pub fn reserve_and_admit(tx: &Tx<'_>, input: StartInput<'_>) -> Result<Attempt, 
             for evidence in &decision.caused_by {
                 let exists: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_evidence WHERE id=?1 AND task_id=?2 AND session_id=?3)",
-                    params![evidence.as_str(), task.id.as_str(), previous.session_id], |row| row.get(0),
+                    params![evidence.as_str(), task.id.as_str(), previous.session_id], |row| row.get::<_, i64>(0).map(|v| v != 0),
                 ).map_err(backend)?;
                 if !exists {
                     return Err(TransitionError::Conflict);
@@ -328,7 +328,7 @@ pub fn reserve_and_admit(tx: &Tx<'_>, input: StartInput<'_>) -> Result<Attempt, 
             let pinned: Option<Vec<u8>> = conn
                 .query_row(
                     "SELECT admission_json FROM workflow_execution_admissions WHERE session_id=?1",
-                    [&previous.session_id],
+                    params![&previous.session_id],
                     |row| row.get(0),
                 )
                 .optional()
@@ -368,7 +368,7 @@ pub fn reserve_and_admit(tx: &Tx<'_>, input: StartInput<'_>) -> Result<Attempt, 
                 let used: i64 = conn
                     .query_row(
                         "SELECT count(*) FROM work_attempts WHERE task_id=?1",
-                        [task.id.as_str()],
+                        params![task.id.as_str()],
                         |row| row.get(0),
                     )
                     .map_err(backend)?;
@@ -506,7 +506,7 @@ pub fn reserve_and_admit(tx: &Tx<'_>, input: StartInput<'_>) -> Result<Attempt, 
 mod human_terminal_tests {
     use super::*;
     use crate::{enums::AttemptState, ids::IntentId, task::Task, workstore::schema};
-    use rusqlite::TransactionBehavior;
+    use noko_sqlitex::turso::TransactionBehavior;
 
     #[cfg(unix)]
     #[test]
@@ -535,7 +535,7 @@ mod human_terminal_tests {
         task.fence = 2;
         txn.execute(
             "INSERT INTO work_tasks VALUES('task','intent',3,2,'needsDecision',?1)",
-            [serde_json::to_string(&task).unwrap()],
+            params![serde_json::to_string(&task).unwrap()],
         )
         .unwrap();
         let attempt = Attempt {
@@ -553,7 +553,7 @@ mod human_terminal_tests {
             takeover_lineage: None,
             superseded_by_fence: Some(2),
         };
-        txn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,payload_json,superseded_by_fence) VALUES('session','attempt','task','reconciled',1,?1,2)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
+        txn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,payload_json,superseded_by_fence) VALUES('session','attempt','task','reconciled',1,?1,2)", params![serde_json::to_string(&attempt).unwrap()]).unwrap();
         let decision = Decision {
             id: DecisionId::new("decision").unwrap(),
             task_id: task.id.clone(),

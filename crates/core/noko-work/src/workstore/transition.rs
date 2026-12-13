@@ -1,8 +1,9 @@
 //! Shared admission checks for transactional remote attempt transitions.
 
 use crate::{attempt::Attempt, error::WorkStoreError, task::Task};
+use noko_sqlitex::turso::params;
+use noko_sqlitex::turso::{Connection, OptionalExtension};
 use noko_store_sqlite::Tx;
-use rusqlite::{Connection, OptionalExtension};
 
 /// Admission failures for a durable attempt transition.
 #[derive(Debug, thiserror::Error)]
@@ -39,7 +40,7 @@ pub(super) fn load_task(conn: &Connection, id: &str) -> Result<Task, TransitionE
     let row: Option<(String, i64, i64, String, String)> = conn
         .query_row(
             "SELECT intent_id, version, fence, state, payload_json FROM work_tasks WHERE id=?1",
-            [id],
+            params![id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
@@ -69,7 +70,7 @@ pub(super) fn load_attempt(conn: &Connection, id: &str) -> Result<Attempt, Trans
     );
     let row: Option<Row> = conn.query_row(
         "SELECT session_id,task_id,generation,state,launch_phase,superseded_by_fence,payload_json FROM work_attempts WHERE attempt_id=?1",
-        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
     ).optional().map_err(backend)?;
     let (session, task, generation, state, phase, superseded, payload) =
         row.ok_or(TransitionError::NotFound)?;
@@ -100,7 +101,7 @@ pub(super) fn update_task(
 ) -> Result<(), TransitionError> {
     let changed = conn.execute(
         "UPDATE work_tasks SET version=?1,fence=?2,state=?3,payload_json=?4 WHERE id=?5 AND version=?6 AND fence=?7",
-        rusqlite::params![num(task.version)?,num(task.fence)?,state_label(task.state)?,serde_json::to_string(task).map_err(backend)?,task.id.as_str(),num(prior_version)?,num(prior_fence)?],
+        noko_sqlitex::turso::params![num(task.version)?,num(task.fence)?,state_label(task.state)?,serde_json::to_string(task).map_err(backend)?,task.id.as_str(),num(prior_version)?,num(prior_fence)?],
     ).map_err(backend)?;
     require_one(changed)
 }

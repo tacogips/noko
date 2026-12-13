@@ -2,6 +2,7 @@
 //!
 //! The explicit table and column inventory below records SQL data omitted from
 //! the Lean projection. Schema drift is checked against the initialized store.
+use noko_sqlitex::turso::params;
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use serde::{Deserialize, Serialize};
@@ -434,8 +435,8 @@ impl WorkStore {
                  UPDATE work_attempts SET generation=1,payload_json='{\"launch\":{}}' WHERE session_id='2';\
                  INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES ('evidence-placement-2','1','2','{\"kind\":\"placement\",\"hostId\":\"host\"}');"
             ).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
-            tx.connection().execute("UPDATE work_tasks SET payload_json=?1 WHERE id='1'", [&task_json]).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
-            tx.connection().execute("UPDATE work_attempts SET payload_json=?1 WHERE session_id='2'", [&attempt_json]).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
+            tx.connection().execute("UPDATE work_tasks SET payload_json=?1 WHERE id='1'", params![&task_json]).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
+            tx.connection().execute("UPDATE work_attempts SET payload_json=?1 WHERE session_id='2'", params![&attempt_json]).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
             noko_store_sqlite::session::save(tx, &snapshot)?;
             Ok(())
         }).map_err(|e| e.to_string())?;
@@ -482,7 +483,7 @@ impl WorkStore {
         store.store.immediate_transaction(|tx| {
             tx.connection().execute(
                 "UPDATE work_tasks SET payload_json=json_set(payload_json,'$.plan',json(?1)) WHERE id='1'",
-                [r#"{"kind":"workflow","workflow":{"name":"workflow"}}"#],
+                params![r#"{"kind":"workflow","workflow":{"name":"workflow"}}"#],
             ).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
             Ok(())
         }).map_err(|e| e.to_string())?;
@@ -630,7 +631,7 @@ impl super::op::StoreAdapter for WorkStore {
                     let session = super::snapshot::attempt_session(tx, &attempt)?;
                     // The operation has no task argument; use a nonexistent ID
                     // when no association exists and let the workstore classify it.
-                    let task: String = tx.connection().query_row("SELECT COALESCE((SELECT task_id FROM work_attempts WHERE attempt_id=?1),'missing-task')", [&attempt], |row| row.get(0)).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
+                    let task: String = tx.connection().query_row("SELECT COALESCE((SELECT task_id FROM work_attempts WHERE attempt_id=?1),'missing-task')", params![&attempt], |row| row.get(0)).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
                     let digest = noko_work::workstore::lease::credential_digest(b"launch");
                     launch::recover_pre_launch(
                         tx,
@@ -702,7 +703,7 @@ impl super::op::StoreAdapter for WorkStore {
                     // for a missing association and let the workstore classify it.
                     let task_id: String = tx.connection().query_row(
                         "SELECT COALESCE((SELECT task_id FROM work_handovers WHERE id=?1), 'missing-task')",
-                        [ids.handovers.resolve(*id)], |row| row.get(0),
+                        params![ids.handovers.resolve(*id)], |row| row.get(0),
                     ).map_err(|e| input_error(e.to_string()))?;
                     let task = noko_work::ids::TaskId::new(task_id).map_err(|e| input_error(e.to_string()))?;
                     let handover = noko_work::ids::HandoverId::new(ids.handovers.resolve(*id))

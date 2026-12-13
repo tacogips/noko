@@ -14,6 +14,7 @@ use noko_server::builtin_execution::{
     OutboundMessage, OutboundResult, PersonaRouterAuthority, ServerNativeHost,
     catalog_execution_factory,
 };
+use noko_sqlitex::turso::params;
 use noko_workflow::{
     model::{NodeId, PluginId},
     validate::PluginCatalog,
@@ -383,7 +384,7 @@ async fn scenario(outcome: Outcome, concurrent: bool, crash_resume: bool) {
         .transaction(|tx| {
             Ok(tx.connection().query_row(
                 "SELECT session_id, delivered_at, outcome, terminal_at FROM workflow_inbound_receipt_state WHERE origin=?1 AND workflow=?2 AND receipt=?3",
-                [origin.as_str(), id.as_str(), "receipt-a"],
+                params![origin.as_str(), id.as_str(), "receipt-a"],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             ).unwrap())
         })
@@ -448,8 +449,8 @@ async fn scenario(outcome: Outcome, concurrent: bool, crash_resume: bool) {
             })
             .unwrap();
         store.transaction(|tx| {
-            let protocol: i64 = tx.connection().query_row("SELECT count(*) FROM workflow_claim_protocol WHERE session_id=?1", [crash_id.as_str()], |row| row.get(0)).unwrap();
-            let reserved: i64 = tx.connection().query_row("SELECT count(*) FROM workflow_session_claims WHERE session_id=?1 AND generation='crash-generation' AND phase='reserved'", [crash_id.as_str()], |row| row.get(0)).unwrap();
+            let protocol: i64 = tx.connection().query_row("SELECT count(*) FROM workflow_claim_protocol WHERE session_id=?1", params![crash_id.as_str()], |row| row.get(0)).unwrap();
+            let reserved: i64 = tx.connection().query_row("SELECT count(*) FROM workflow_session_claims WHERE session_id=?1 AND generation='crash-generation' AND phase='reserved'", params![crash_id.as_str()], |row| row.get(0)).unwrap();
             assert_eq!((protocol, reserved), (1, 1));
             Ok(())
         }).unwrap();
@@ -483,7 +484,7 @@ async fn scenario(outcome: Outcome, concurrent: bool, crash_resume: bool) {
         assert_eq!(resumed.status.as_deref(), Some("failed"));
         store.transaction(|tx| {
             let (settlement, terminal): (String, Option<i64>) = tx.connection().query_row(
-                "SELECT outcome, terminal_at FROM workflow_inbound_receipt_state WHERE session_id=?1", [crash_id.as_str()],
+                "SELECT outcome, terminal_at FROM workflow_inbound_receipt_state WHERE session_id=?1", params![crash_id.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).unwrap();
             assert_eq!(settlement, "no_effect");

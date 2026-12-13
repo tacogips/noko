@@ -2,6 +2,7 @@
 use super::{Command, Composition};
 use crate::composition::{config::ConfigAdmission, execution::resolve::lockfile_root_for};
 use noko_sandbox::ContainerRegistryStore;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::workflows::PackageScope;
 use std::path::Path;
 
@@ -217,7 +218,7 @@ fn read_synced_lock_digest(
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='package_sync_state')",
             [],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )
         .ok()?;
     if !has_table {
@@ -228,7 +229,7 @@ fn read_synced_lock_digest(
             "SELECT lock_digest FROM package_sync_state WHERE store_scope = ?1 AND store_root = ?2",
         )
         .ok()?;
-    let mut rows = stmt.query([scope_str, store_root]).ok()?;
+    let mut rows = stmt.query(params![scope_str, store_root]).ok()?;
     match rows.next().ok()? {
         Some(row) => row.get::<_, String>(0).ok(),
         None => None,

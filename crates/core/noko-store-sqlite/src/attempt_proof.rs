@@ -2,7 +2,7 @@
 use crate::error::backend;
 use crate::{SqliteStore, Tx};
 use noko_session::{ExecutionId, SessionId, store::StoreError};
-use rusqlite::params;
+use noko_sqlitex::turso::params;
 
 /// Reserve an attempt in the caller's immediate transaction before dispatch.
 /// A session can have only one unsettled attempt and attempt identifiers cannot be reused.
@@ -58,7 +58,7 @@ pub fn settle(
 pub fn require_settled(tx: &Tx<'_>, session: &SessionId, owner: &str) -> Result<(), StoreError> {
     let allowed: bool = tx.connection().query_row(
         "SELECT EXISTS(SELECT 1 FROM workflow_execution_owners WHERE session_id=?1 AND owner=?2) AND NOT EXISTS(SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1 AND settled=0) AND NOT EXISTS(SELECT 1 FROM workflow_monitor_restarts WHERE session_id=?1)",
-        params![session.as_str(), owner], |row| row.get(0),
+        params![session.as_str(), owner], |row| row.get::<_, i64>(0).map(|v| v != 0),
     ).map_err(backend)?;
     if !allowed {
         return Err(StoreError::InvocationConflict);
@@ -128,7 +128,7 @@ pub fn create_claimed_in(
         crate::session::admission::insert(tx, &snapshot.session_id, &bytes)?;
         conn.execute(
             "INSERT INTO workflow_claim_protocol VALUES (?1,1)",
-            [snapshot.session_id.as_str()],
+            params![snapshot.session_id.as_str()],
         )
         .map_err(backend)?;
         insert_claim(tx, &snapshot.session_id, owner, generation)
@@ -169,7 +169,7 @@ pub(crate) fn insert_claim(
 pub fn fence_claims_in(tx: &Tx<'_>, session: &SessionId) -> Result<(), StoreError> {
     tx.connection().execute(
         "UPDATE workflow_session_claims SET phase='released' WHERE session_id=?1 AND phase IN ('reserved','active')",
-        [session.as_str()],
+        params![session.as_str()],
     ).map_err(backend)?;
     Ok(())
 }
@@ -285,7 +285,7 @@ pub(crate) fn check_claim(
         .ok_or(StoreError::InvocationConflict)?;
     let current: bool = tx.connection().query_row(
         "SELECT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND owner=?2 AND generation=?3 AND phase IN ('reserved','active'))",
-        params![expected.session_id.as_str(), owner, generation], |row| row.get(0),
+        params![expected.session_id.as_str(), owner, generation], |row| row.get::<_, i64>(0).map(|v| v != 0),
     ).map_err(backend)?;
     crate::local_fanout_admission::check_parent(tx, &expected.session_id, generation)?;
     if actual != *expected || !current {
@@ -519,7 +519,7 @@ impl noko_session::ClaimedSessionStore for ClaimedStore<'_> {
             tx.connection().query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_local_fanout_child_claims WHERE child_session_id=?1 AND child_generation=?2)",
                 params![self.session.as_str(), self.generation],
-                |row| row.get(0),
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(backend)
         })
     }
@@ -940,7 +940,6 @@ impl noko_session::ClaimedSessionStore for ClaimedStore<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::Connection;
 
     #[test]
     fn owner_attempt_and_reopen_fence() {
@@ -949,11 +948,11 @@ mod tests {
         let session = SessionId::new("session").unwrap();
         let attempt = ExecutionId::new("attempt").unwrap();
         let other = ExecutionId::new("other").unwrap();
-        let mut db = Connection::open(&path).unwrap();
+        let mut db = crate::test_db::TestDb::open(&path).unwrap();
         db.execute_batch(crate::session::SCHEMA).unwrap();
         db.execute(
             "INSERT INTO workflow_execution_owners VALUES (?1, 'owner', 'workflow')",
-            [session.as_str()],
+            params![session.as_str()],
         )
         .unwrap();
         {
@@ -968,7 +967,7 @@ mod tests {
             transaction.commit().unwrap();
         }
         drop(db);
-        let mut db = Connection::open(&path).unwrap();
+        let mut db = crate::test_db::TestDb::open(&path).unwrap();
         let transaction = db.transaction().unwrap();
         let tx = Tx::new(&transaction);
         assert!(require_settled(&tx, &session, "owner").is_err());

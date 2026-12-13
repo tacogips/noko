@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 //! Per-identifier memory records and access references.
+use crate::sql::Db;
 use noko_clock::Clock;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use noko_sqlitex::turso::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -90,7 +91,7 @@ pub enum MemoryError {
     #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
     #[error("database error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[from] noko_sqlitex::turso::SqlitexError),
     #[error("invalid memory JSON: {0}")]
     Json(#[from] serde_json::Error),
     #[error("invalid or excessive memory query: {0}")]
@@ -98,13 +99,30 @@ pub enum MemoryError {
 }
 
 /// True when the database holds no schema objects and no version stamp.
-fn is_empty_database(conn: &Connection) -> rusqlite::Result<bool> {
+fn is_empty_database(conn: &Connection) -> Result<bool, noko_sqlitex::turso::SqlitexError> {
     conn.query_row(
         "SELECT (SELECT user_version FROM pragma_user_version)=0 AND NOT EXISTS(SELECT 1 FROM sqlite_schema)",
-        [],
-        |row| row.get(0),
+        (),
+        |row| row.get::<_, i64>(0),
     )
+    .map(|empty| empty != 0)
 }
+
+impl From<crate::sql::OpenError> for MemoryError {
+    fn from(error: crate::sql::OpenError) -> Self {
+        match error {
+            crate::sql::OpenError::UnsupportedVersion(version) => Self::UnsupportedSchema(version),
+            crate::sql::OpenError::Sqlite(error) => Self::Sqlite(error),
+        }
+    }
+}
+
+/// Schema states `MemoryStore::open` can create or migrate.
+const STORE_VERSIONS: crate::sql::SupportedVersions = crate::sql::SupportedVersions {
+    min: 7,
+    max: 9,
+    empty_zero: true,
+};
 
 /// Memory databases within a caller-supplied root and clock.
 pub struct MemoryStore<'a> {
@@ -123,35 +141,47 @@ impl<'a> MemoryStore<'a> {
     fn path(&self, id: &MemoryId) -> PathBuf {
         self.root.join(format!("{}.sqlite", id.as_str()))
     }
-    fn open(&self, id: &MemoryId, create: bool) -> Result<Option<Connection>, MemoryError> {
+    fn open(&self, id: &MemoryId, create: bool) -> Result<Option<Db>, MemoryError> {
+        // A concurrent creator may publish the schema while this connection waits
+        // for the write lock; Turso then fails the transaction closed, so retry.
+        let mut attempts = 0;
+        loop {
+            match self.open_once(id, create) {
+                Err(MemoryError::Sqlite(error)) if error.is_schema_changed() && attempts < 3 => {
+                    attempts += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+    fn open_once(&self, id: &MemoryId, create: bool) -> Result<Option<Db>, MemoryError> {
         let path = self.path(id);
         if create {
             std::fs::create_dir_all(&self.root)?;
-        } else if let Err(error) = std::fs::symlink_metadata(&path) {
-            return if error.kind() == std::io::ErrorKind::NotFound {
-                Ok(None)
-            } else {
-                Err(error.into())
-            };
+        } else {
+            match std::fs::symlink_metadata(&path) {
+                // A zero-length file was created by a peer that has not yet
+                // initialized the database; it reads as absent.
+                Ok(metadata) if metadata.is_file() && metadata.len() == 0 => return Ok(None),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
         }
         // Never decide "new" from a filesystem probe: concurrent creators would
-        // disagree with the database. SQLite creates the file; the schema state is
-        // decided below under the write lock.
-        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        if create {
-            flags |= OpenFlags::SQLITE_OPEN_CREATE;
-        }
-        let mut conn = Connection::open_with_flags(&path, flags)?;
-        conn.busy_timeout(Duration::from_millis(5_000))?;
-        conn.pragma_update(None, "foreign_keys", true)?;
-        // These settings cannot change inside a transaction. They are applied only
-        // to a database that still looks empty, and are harmless if a peer wins.
-        if create && is_empty_database(&conn)? {
-            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-            conn.pragma_update(None, "journal_mode", "DELETE")?;
-        }
+        // disagree with the database. The facade creates the file; the schema state
+        // is decided below under the write lock.
+        let _first_use = if create {
+            crate::sql::first_use_guard(&path)
+        } else {
+            None
+        };
+        let mut conn =
+            crate::sql::open_writable(&path, create, Duration::from_millis(5_000), STORE_VERSIONS)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let version: i64 = tx
+            .connection()
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             9 => {}
             8 => changes::migrate_v8_to_v9(&tx)?,
@@ -160,7 +190,7 @@ impl<'a> MemoryStore<'a> {
                 history::migrate(&tx, id.as_str())?;
                 changes::migrate_v8_to_v9(&tx)?;
             }
-            0 if is_empty_database(&tx)? => {
+            0 if is_empty_database(tx.connection())? => {
                 if !create {
                     // A peer has created the file but not yet published a schema.
                     return Ok(None);
@@ -194,7 +224,7 @@ impl<'a> MemoryStore<'a> {
             "INSERT INTO memory_entries(workflow_id,data) VALUES(?1,?2)",
             params![entry.workflow_id, serde_json::to_string(&data)?],
         )?;
-        let entry_id = tx.last_insert_rowid();
+        let entry_id = tx.connection().last_insert_rowid();
         changes::append(
             &tx,
             entry_id,
@@ -217,7 +247,7 @@ impl<'a> MemoryStore<'a> {
         {
             let mut statement =
                 tx.prepare("SELECT id,workflow_id,data FROM memory_entries ORDER BY id")?;
-            let mut rows = statement.query([])?;
+            let mut rows = statement.query(())?;
             while let Some(row) = rows.next()? {
                 let entry_id: i64 = row.get(0)?;
                 let workflow_id: String = row.get(1)?;

@@ -6,6 +6,7 @@ use noko_session::{
     AdapterError, AdapterFuture, NodeOutcome, PluginAuthoredContext, PluginDispatchContext,
     PluginExecutionRequest, PluginExecutor,
 };
+use noko_sqlitex::turso::params;
 use noko_workflow::{
     model::{PluginId, StepId, WorkflowId},
     plugin::AuthorizedPluginTarget,
@@ -40,8 +41,8 @@ async fn handover_executor_rejects_stale_scheduler_bindings() {
         noko_work::workstore::schema::initialize(tx, &path.join("runtime-message-log.sqlite")).unwrap();
         let db=tx.connection();
         db.execute_batch("INSERT INTO work_intents VALUES('intent','{}'); INSERT INTO work_tasks VALUES('task','intent',1,1,'running','{}'); INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES('session','attempt','task','running',1,'nodeStarted','{}'); INSERT INTO workflow_execution_owners VALUES('session','owner','workflow'); INSERT INTO workflow_session_claims VALUES('session','generation','owner','active','execution'); INSERT INTO work_evidence VALUES('evidence-placement-attempt','task','session','{\"kind\":\"placement\",\"hostId\":\"host\"}');").unwrap();
-        db.execute("INSERT INTO workflow_execution_admissions VALUES('session',1,?1)", [serde_json::to_vec(&admission).unwrap()]).unwrap();
-        db.execute("INSERT INTO work_leases VALUES('session',1,'active',?1,'2026-12-02T04:00:00Z')", [&credential]).unwrap();
+        db.execute("INSERT INTO workflow_execution_admissions VALUES('session',1,?1)", params![serde_json::to_vec(&admission).unwrap()]).unwrap();
+        db.execute("INSERT INTO work_leases VALUES('session',1,'active',?1,'2026-12-02T04:00:00Z')", params![&credential]).unwrap();
         Ok(())
     }).unwrap();
     let target = AuthorizedPluginTarget::BuiltIn {

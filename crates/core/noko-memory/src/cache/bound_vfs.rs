@@ -1,33 +1,31 @@
-//! Scoped descriptor-backed SQLite bridge for admitted cache databases.
+//! Descriptor-bound safe-Rust Turso IO for admitted cache databases.
 //!
 //! Admission must reserve the main inode before opening it and must validate and
-//! durably create the descriptors before constructing a scope.
+//! durably create the descriptors before constructing a [`BoundIo`]. The IO only
+//! serves those pre-opened descriptors, keeps engine scratch files in memory, and
+//! fails closed on every other path.
+#![forbid(unsafe_code)]
 use super::CacheError;
 use nix::{
     fcntl::{FcntlArg, fcntl},
     libc,
 };
-use rusqlite::{Connection, OpenFlags};
-use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
-use sqlite_plugin::{
-    flags::{AccessFlags, LockLevel, OpenKind, OpenOpts, ShmLockMode},
-    vars::{SQLITE_CANTOPEN, SQLITE_IOERR},
-    vfs::{RegisterOpts, Vfs, VfsHandle, VfsResult, register_static},
+use noko_sqlitex::turso::core::{
+    Buffer, Clock, Completion, File as TursoFile, FileId, FileSyncType, IO, LimboError, MemoryIO,
+    MonotonicInstant, OpenFlags, WallClockInstant,
 };
+use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 use std::{
-    borrow::Cow,
     collections::HashMap,
-    ffi::CString,
     fs::File,
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::fs::FileExt,
     },
     path::PathBuf,
-    ptr::NonNull,
     sync::{
-        Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -47,8 +45,6 @@ struct Reservations {
 }
 
 static RESERVED: OnceLock<Mutex<Reservations>> = OnceLock::new();
-static RUNTIME: OnceLock<Result<CacheVfsRuntime, ()>> = OnceLock::new();
-type Slots = Arc<Mutex<HashMap<String, Weak<Scope>>>>;
 #[cfg(test)]
 thread_local! {
     static BEFORE_CHECKED_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -81,7 +77,7 @@ impl Reservation {
     }
 }
 /// Open a named entry without closing an alias of another active cache inode.
-/// This guard only covers opens performed here, not SQLite's native path opens.
+/// The bound IO never opens paths itself, so every descriptor passes through here.
 pub(super) fn checked_open(
     dir: &OwnedFd,
     name: &str,
@@ -150,165 +146,375 @@ impl Drop for Reservation {
     }
 }
 
+/// One descriptor bound by admission.
 struct BoundFile {
-    file: Option<File>,
+    file: File,
     name: String,
-    identity: Option<(u64, u64)>,
+    identity: FileIdentity,
 }
+
+/// The validated root and descriptors served by one [`BoundIo`].
 struct Scope {
     root: PathBuf,
     dir: OwnedFd,
-    root_identity: (u64, u64),
-    files: [BoundFile; 3], // main, journal, WAL
+    root_identity: FileIdentity,
+    files: [BoundFile; 2], // main, WAL
 }
+
+fn changed() -> LimboError {
+    LimboError::InternalError("bound cache descriptor changed".into())
+}
+
+fn io_failure(operation: &str, error: std::io::Error) -> LimboError {
+    LimboError::InternalError(format!("bound cache {operation} failed: {error}"))
+}
+
 impl Scope {
-    fn verify(&self, index: usize) -> VfsResult<()> {
+    /// Revalidate the owner root and the named entry against the held descriptor.
+    fn verify(&self, index: usize) -> Result<(), LimboError> {
         let root = fs::statat(rustix::fs::CWD, &self.root, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|_| SQLITE_CANTOPEN)?;
-        let held = fs::fstat(&self.dir).map_err(|_| SQLITE_CANTOPEN)?;
+            .map_err(|_| changed())?;
+        let held = fs::fstat(&self.dir).map_err(|_| changed())?;
+        let euid = rustix::process::geteuid().as_raw();
         if FileType::from_raw_mode(root.st_mode) != FileType::Directory
             || file_identity(&root) != self.root_identity
             || file_identity(&held) != self.root_identity
-            || root.st_uid != rustix::process::geteuid().as_raw()
+            || root.st_uid != euid
             || root.st_mode & 0o777 != 0o700
         {
-            return Err(SQLITE_CANTOPEN);
+            return Err(changed());
         }
-        let b = &self.files[index];
-        let entry = match fs::statat(&self.dir, b.name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(entry) => entry,
-            Err(rustix::io::Errno::NOENT) if b.file.is_none() => return Ok(()),
-            Err(_) => return Err(SQLITE_CANTOPEN),
-        };
-        let file = b.file.as_ref().ok_or(SQLITE_CANTOPEN)?;
-        let fd = fs::fstat(file).map_err(|_| SQLITE_CANTOPEN)?;
+        let bound = &self.files[index];
+        let entry = fs::statat(&self.dir, bound.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| changed())?;
+        let fd = fs::fstat(&bound.file).map_err(|_| changed())?;
         if FileType::from_raw_mode(entry.st_mode) != FileType::RegularFile
-            || file_identity(&entry) != b.identity.ok_or(SQLITE_CANTOPEN)?
-            || file_identity(&fd) != b.identity.ok_or(SQLITE_CANTOPEN)?
+            || file_identity(&entry) != bound.identity
+            || file_identity(&fd) != bound.identity
             || entry.st_nlink != 1
-            || entry.st_uid != rustix::process::geteuid().as_raw()
-            || index != 0 && entry.st_mode & 0o777 != 0o600
+            || entry.st_uid != euid
+            || (index != 0 && entry.st_mode & 0o777 != 0o600)
         {
-            return Err(SQLITE_CANTOPEN);
+            return Err(changed());
         }
         Ok(())
     }
 }
-struct Lease {
-    slots: Slots,
-    key: String,
-    _scope: Arc<Scope>,
-}
-impl Drop for Lease {
-    fn drop(&mut self) {
-        if let Ok(mut slots) = self.slots.lock() {
-            slots.remove(&self.key);
-        }
-    }
-}
-/// The connection closes before the lease drops its descriptors and reservation.
-pub(super) struct BoundConnection {
-    pub(super) db: Connection,
-    _lease: Lease,
+
+/// Turso IO serving only admission-validated cache descriptors.
+///
+/// The main path maps to the pre-opened main descriptor and `<main>-wal` to the
+/// pre-opened `0600` WAL descriptor. Engine scratch files (`etilqs_*` vacuum
+/// targets and `tursodb_temp_file` spill files) stay in RAM; any other path fails
+/// closed. The IO never opens or closes a descriptor on the cache inodes, so the
+/// process-scoped `fcntl` lock taken by admission is never released early.
+pub(super) struct BoundIo {
+    scope: Arc<Scope>,
+    logical: String,
+    wal: String,
+    memory: Arc<MemoryIO>,
+    main_opened: AtomicBool,
 }
 
-/// A reusable explicitly owned registrar. SQLite retains only its weak slots.
-#[derive(Clone)]
-pub(super) struct CacheVfsRuntime {
-    name: String,
-    slots: Slots,
-}
-impl CacheVfsRuntime {
-    /// SQLite registers one immutable bridge. Files enter it only through owned leases.
-    pub(super) fn get() -> Result<&'static Self, CacheError> {
-        RUNTIME
-            .get_or_init(|| Self::new().map_err(|_| ()))
-            .as_ref()
-            .map_err(|_| CacheError::ForeignDatabase)
-    }
-
-    fn new() -> Result<Self, CacheError> {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let name = format!("noko-cache-vfs-{id}");
-        let slots = Arc::new(Mutex::new(HashMap::new()));
-        register_static(
-            CString::new(name.clone()).map_err(|_| CacheError::ForeignDatabase)?,
-            Bridge {
-                slots: slots.clone(),
-            },
-            RegisterOpts {
-                make_default: false,
-            },
-        )
-        .map_err(|_| CacheError::ForeignDatabase)?;
-        Ok(Self { name, slots })
-    }
-
-    /// All descriptors must be validated against the admission snapshot before entry.
-    pub(super) fn open(
-        &self,
+impl BoundIo {
+    /// Bind validated main and WAL descriptors. The main identity must match the
+    /// reservation taken before the main inode was first opened.
+    pub(super) fn new(
         root: PathBuf,
         dir: OwnedFd,
-        names: [String; 3],
-        files: [Option<File>; 3],
+        main: (String, File),
+        wal: (String, File),
         reservation: &Reservation,
-    ) -> Result<BoundConnection, CacheError> {
+    ) -> Result<Arc<Self>, CacheError> {
         let root_stat = fs::fstat(&dir).map_err(|e| CacheError::Io(e.into()))?;
-        let mut iter = names.into_iter().zip(files);
-        let mut next = || -> Result<BoundFile, CacheError> {
-            let (name, file) = iter.next().ok_or(CacheError::ForeignDatabase)?;
-            let identity = file
-                .as_ref()
-                .map(|file| fs::fstat(file).map(|stat| file_identity(&stat)))
-                .transpose()
-                .map_err(|e| CacheError::Io(e.into()))?;
+        let bind = |(name, file): (String, File)| -> Result<BoundFile, CacheError> {
+            let identity = file_identity(&fs::fstat(&file).map_err(|e| CacheError::Io(e.into()))?);
             Ok(BoundFile {
                 file,
                 name,
                 identity,
             })
         };
-        let files = [next()?, next()?, next()?];
-        if files[0].identity != Some(reservation.0) {
+        let files = [bind(main)?, bind(wal)?];
+        if files[0].identity != reservation.0 {
             return Err(CacheError::ForeignDatabase);
         }
+        let leaf = files[0].name.clone();
         let scope = Arc::new(Scope {
             root,
             dir,
             root_identity: file_identity(&root_stat),
             files,
         });
-        for i in 0..3 {
-            scope.verify(i).map_err(|_| CacheError::ForeignDatabase)?;
+        for index in 0..2 {
+            scope
+                .verify(index)
+                .map_err(|_| CacheError::ForeignDatabase)?;
         }
-        lock_main(
-            scope.files[0]
-                .file
-                .as_ref()
-                .ok_or(CacheError::ForeignDatabase)?,
-        )?;
-        let key = format!("noko-cache-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
-        self.slots
-            .lock()
-            .map_err(|_| CacheError::Busy)?
-            .insert(key.clone(), Arc::downgrade(&scope));
-        let lease = Lease {
-            slots: self.slots.clone(),
-            key: key.clone(),
-            _scope: scope,
-        };
-        let db = Connection::open_with_flags_and_vfs(
-            &key,
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-            self.name.as_str(),
-        )?;
-        let mode: String = db.query_row("PRAGMA locking_mode=EXCLUSIVE", [], |r| r.get(0))?;
-        if !mode.eq_ignore_ascii_case("exclusive") {
-            return Err(CacheError::ForeignDatabase);
+        let logical = format!(
+            "/noko-bound-cache/{}/{leaf}",
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        Ok(Arc::new(Self {
+            wal: format!("{logical}-wal"),
+            logical,
+            scope,
+            memory: Arc::new(MemoryIO::new()),
+            main_opened: AtomicBool::new(false),
+        }))
+    }
+
+    /// The engine-facing path of the bound main database.
+    pub(super) fn logical_path(&self) -> &str {
+        &self.logical
+    }
+
+    /// Whether the engine opened the main database through this IO (a registry
+    /// hit would instead reuse another instance's descriptors).
+    pub(super) fn main_opened(&self) -> bool {
+        self.main_opened.load(Ordering::SeqCst)
+    }
+
+    /// Current byte length of the bound WAL after revalidating it.
+    pub(super) fn wal_len(&self) -> Result<u64, CacheError> {
+        self.scope
+            .verify(1)
+            .map_err(|_| CacheError::ForeignDatabase)?;
+        Ok(self.scope.files[1].file.metadata()?.len())
+    }
+
+    fn is_scratch(path: &str) -> bool {
+        path.contains("etilqs_") || path.contains("tursodb_temp_file")
+    }
+
+    fn index(&self, path: &str) -> Option<usize> {
+        if path == self.logical {
+            Some(0)
+        } else if path == self.wal {
+            Some(1)
+        } else {
+            None
         }
-        Ok(BoundConnection { db, _lease: lease })
     }
 }
+
+impl Clock for BoundIo {
+    fn current_time_monotonic(&self) -> MonotonicInstant {
+        MonotonicInstant::now()
+    }
+    fn current_time_wall_clock(&self) -> WallClockInstant {
+        WallClockInstant::now()
+    }
+}
+
+impl IO for BoundIo {
+    fn open_file(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        direct: bool,
+    ) -> Result<Arc<dyn TursoFile>, LimboError> {
+        if Self::is_scratch(path) {
+            return self.memory.open_file(path, flags, direct);
+        }
+        let index = self
+            .index(path)
+            .ok_or_else(|| LimboError::InternalError("unbound cache path".into()))?;
+        if flags.contains(OpenFlags::ReadOnly) {
+            return Err(LimboError::InternalError(
+                "bound cache files are writable".into(),
+            ));
+        }
+        self.scope.verify(index)?;
+        if index == 0 {
+            self.main_opened.store(true, Ordering::SeqCst);
+        }
+        Ok(Arc::new(BoundHandle {
+            scope: Arc::clone(&self.scope),
+            index,
+        }))
+    }
+
+    fn remove_file(&self, path: &str) -> Result<(), LimboError> {
+        if Self::is_scratch(path) {
+            return self.memory.remove_file(path);
+        }
+        // The WAL entry stays pinned; emptying it is equivalent to removal.
+        if self.index(path) != Some(1) {
+            return Err(LimboError::InternalError(
+                "refusing to remove a bound cache file".into(),
+            ));
+        }
+        self.scope.verify(1)?;
+        let file = &self.scope.files[1].file;
+        file.set_len(0)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| io_failure("WAL reset", e))
+    }
+
+    fn file_id(&self, path: &str) -> Result<FileId, LimboError> {
+        let index = self
+            .index(path)
+            .ok_or_else(|| LimboError::InternalError("unbound cache path".into()))?;
+        self.scope.verify(index)?;
+        let (dev, ino) = self.scope.files[index].identity;
+        Ok(FileId { dev, ino })
+    }
+
+    fn get_memory_io(&self) -> Arc<MemoryIO> {
+        Arc::clone(&self.memory)
+    }
+}
+
+struct BoundHandle {
+    scope: Arc<Scope>,
+    index: usize,
+}
+
+impl BoundHandle {
+    fn file(&self) -> Result<&File, LimboError> {
+        self.scope.verify(self.index)?;
+        Ok(&self.scope.files[self.index].file)
+    }
+}
+
+impl TursoFile for BoundHandle {
+    // Admission holds the coordination lock and the exclusive main-inode lock for
+    // the whole lifetime of this IO, so engine lock requests are already satisfied.
+    fn lock_file(&self, _exclusive: bool) -> Result<(), LimboError> {
+        Ok(())
+    }
+    fn unlock_file(&self) -> Result<(), LimboError> {
+        Ok(())
+    }
+    fn pread(&self, pos: u64, c: Completion) -> Result<Completion, LimboError> {
+        let file = self.file()?;
+        let read = {
+            let buf = c.as_read().buf().as_mut_slice();
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                let offset = pos
+                    .checked_add(filled as u64)
+                    .ok_or_else(|| LimboError::InternalError("read offset overflow".into()))?;
+                match file.read_at(&mut buf[filled..], offset) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(io_failure("pread", e)),
+                }
+            }
+            filled
+        };
+        c.complete(
+            i32::try_from(read)
+                .map_err(|_| LimboError::InternalError("read size overflow".into()))?,
+        );
+        Ok(c)
+    }
+    fn pwrite(
+        &self,
+        pos: u64,
+        buffer: Arc<Buffer>,
+        c: Completion,
+    ) -> Result<Completion, LimboError> {
+        let file = self.file()?;
+        #[cfg(test)]
+        faults::check_pwrite(self.index)?;
+        let data = buffer.as_slice();
+        file.write_all_at(data, pos)
+            .map_err(|e| io_failure("pwrite", e))?;
+        c.complete(
+            i32::try_from(data.len())
+                .map_err(|_| LimboError::InternalError("write size overflow".into()))?,
+        );
+        Ok(c)
+    }
+    fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion, LimboError> {
+        let file = self.file()?;
+        match sync_type {
+            FileSyncType::Fsync => file.sync_all(),
+            #[cfg(target_os = "macos")]
+            FileSyncType::FullFsync => file
+                .sync_all()
+                .and_then(|()| fs::fcntl_fullfsync(file).map_err(Into::into)),
+            #[cfg(not(target_os = "macos"))]
+            FileSyncType::FullFsync => file.sync_all(),
+        }
+        .map_err(|e| io_failure("sync", e))?;
+        c.complete(0);
+        Ok(c)
+    }
+    fn size(&self) -> Result<u64, LimboError> {
+        Ok(self
+            .file()?
+            .metadata()
+            .map_err(|e| io_failure("metadata", e))?
+            .len())
+    }
+    fn truncate(&self, len: u64, c: Completion) -> Result<Completion, LimboError> {
+        let file = self.file()?;
+        #[cfg(test)]
+        faults::check_truncate(self.index)?;
+        file.set_len(len).map_err(|e| io_failure("truncate", e))?;
+        c.complete(0);
+        Ok(c)
+    }
+}
+
+/// Deterministic test-only I/O fault injection for the current thread.
+#[cfg(test)]
+pub(super) mod faults {
+    use super::LimboError;
+    use std::cell::Cell;
+
+    thread_local! {
+        static MAIN_PWRITE: Cell<Option<u32>> = const { Cell::new(None) };
+        static WAL_TRUNCATE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Fail the `nth` (1-based) subsequent write to the main database.
+    pub(in crate::cache) fn fail_main_pwrite(nth: u32) {
+        MAIN_PWRITE.with(|cell| cell.set(Some(nth)));
+    }
+
+    /// Fail the next truncation of the WAL.
+    pub(in crate::cache) fn fail_next_wal_truncate() {
+        WAL_TRUNCATE.with(|cell| cell.set(true));
+    }
+
+    /// Disarm every pending fault.
+    pub(in crate::cache) fn clear() {
+        MAIN_PWRITE.with(|cell| cell.set(None));
+        WAL_TRUNCATE.with(|cell| cell.set(false));
+    }
+
+    pub(super) fn check_pwrite(index: usize) -> Result<(), LimboError> {
+        if index != 0 {
+            return Ok(());
+        }
+        MAIN_PWRITE.with(|cell| match cell.get() {
+            Some(1) => {
+                cell.set(None);
+                Err(LimboError::InternalError("injected pwrite failure".into()))
+            }
+            Some(n) => {
+                cell.set(Some(n - 1));
+                Ok(())
+            }
+            None => Ok(()),
+        })
+    }
+
+    pub(super) fn check_truncate(index: usize) -> Result<(), LimboError> {
+        if index == 1 && WAL_TRUNCATE.with(|cell| cell.replace(false)) {
+            return Err(LimboError::InternalError(
+                "injected truncate failure".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn lock_main(file: &File) -> Result<(), CacheError> {
     let lock = libc::flock {
         l_start: 0x40000000,
@@ -319,162 +525,6 @@ pub(super) fn lock_main(file: &File) -> Result<(), CacheError> {
     };
     fcntl(file.as_raw_fd(), FcntlArg::F_SETLK(&lock)).map_err(|_| CacheError::Busy)?;
     Ok(())
-}
-
-struct Bridge {
-    slots: Slots,
-}
-struct Handle {
-    scope: Arc<Scope>,
-    index: usize,
-}
-impl VfsHandle for Handle {
-    fn readonly(&self) -> bool {
-        false
-    }
-    fn in_memory(&self) -> bool {
-        false
-    }
-}
-impl Bridge {
-    fn find(&self, path: &str) -> VfsResult<(Arc<Scope>, usize)> {
-        let (key, index) = if let Some(key) = path.strip_suffix("-journal") {
-            (key, 1)
-        } else if let Some(key) = path.strip_suffix("-wal") {
-            (key, 2)
-        } else {
-            (path, 0)
-        };
-        let scope = self
-            .slots
-            .lock()
-            .map_err(|_| SQLITE_IOERR)?
-            .get(key)
-            .and_then(Weak::upgrade)
-            .ok_or(SQLITE_CANTOPEN)?;
-        scope.verify(index)?;
-        Ok((scope, index))
-    }
-}
-impl Vfs for Bridge {
-    type Handle = Handle;
-    fn canonical_path<'a>(&self, path: Cow<'a, str>) -> VfsResult<Cow<'a, str>> {
-        Ok(path)
-    }
-    fn open(&self, path: Option<&str>, opts: OpenOpts) -> VfsResult<Handle> {
-        if opts.delete_on_close() || opts.mode().is_readonly() {
-            return Err(SQLITE_CANTOPEN);
-        }
-        let (scope, index) = self.find(path.ok_or(SQLITE_CANTOPEN)?)?;
-        let expected = match opts.kind() {
-            OpenKind::MainDb => 0,
-            OpenKind::MainJournal => 1,
-            OpenKind::Wal => 2,
-            _ => return Err(SQLITE_CANTOPEN),
-        };
-        if index != expected || scope.files[index].file.is_none() {
-            return Err(SQLITE_CANTOPEN);
-        }
-        Ok(Handle { scope, index })
-    }
-    fn delete(&self, path: &str) -> VfsResult<()> {
-        let (scope, index) = self.find(path)?;
-        if index == 0 {
-            return Err(SQLITE_CANTOPEN);
-        }
-        let file = scope.files[index].file.as_ref().ok_or(SQLITE_CANTOPEN)?;
-        file.set_len(0)
-            .and_then(|()| file.sync_all())
-            .map_err(|_| SQLITE_IOERR)
-    }
-    fn access(&self, path: &str, _: AccessFlags) -> VfsResult<bool> {
-        let (scope, index) = self.find(path)?;
-        match scope.files[index].file.as_ref() {
-            Some(file) => Ok(file.metadata().map_err(|_| SQLITE_IOERR)?.len() > 0),
-            None => Ok(false),
-        }
-    }
-    fn file_size(&self, h: &mut Handle) -> VfsResult<usize> {
-        h.scope.verify(h.index)?;
-        usize::try_from(
-            h.scope.files[h.index]
-                .file
-                .as_ref()
-                .ok_or(SQLITE_CANTOPEN)?
-                .metadata()
-                .map_err(|_| SQLITE_IOERR)?
-                .len(),
-        )
-        .map_err(|_| SQLITE_IOERR)
-    }
-    fn truncate(&self, h: &mut Handle, n: usize) -> VfsResult<()> {
-        h.scope.verify(h.index)?;
-        h.scope.files[h.index]
-            .file
-            .as_ref()
-            .ok_or(SQLITE_CANTOPEN)?
-            .set_len(n as u64)
-            .map_err(|_| SQLITE_IOERR)
-    }
-    fn write(&self, h: &mut Handle, off: usize, data: &[u8]) -> VfsResult<usize> {
-        h.scope.verify(h.index)?;
-        h.scope.files[h.index]
-            .file
-            .as_ref()
-            .ok_or(SQLITE_CANTOPEN)?
-            .write_all_at(data, off as u64)
-            .map_err(|_| SQLITE_IOERR)?;
-        Ok(data.len())
-    }
-    fn read(&self, h: &mut Handle, off: usize, data: &mut [u8]) -> VfsResult<usize> {
-        h.scope.verify(h.index)?;
-        h.scope.files[h.index]
-            .file
-            .as_ref()
-            .ok_or(SQLITE_CANTOPEN)?
-            .read_at(data, off as u64)
-            .map_err(|_| SQLITE_IOERR)
-    }
-    fn lock(&self, _: &mut Handle, _: LockLevel) -> VfsResult<()> {
-        Ok(())
-    }
-    fn unlock(&self, _: &mut Handle, _: LockLevel) -> VfsResult<()> {
-        Ok(())
-    }
-    fn check_reserved_lock(&self, _: &mut Handle) -> VfsResult<bool> {
-        Ok(true)
-    }
-    fn sync(&self, h: &mut Handle) -> VfsResult<()> {
-        h.scope.verify(h.index)?;
-        h.scope.files[h.index]
-            .file
-            .as_ref()
-            .ok_or(SQLITE_CANTOPEN)?
-            .sync_all()
-            .map_err(|_| SQLITE_IOERR)
-    }
-    fn close(&self, _: Handle) -> VfsResult<()> {
-        Ok(())
-    }
-    fn device_characteristics(&self, _: &mut Handle) -> VfsResult<i32> {
-        Ok(0)
-    }
-    fn shm_map(
-        &self,
-        _: &mut Handle,
-        _: usize,
-        _: usize,
-        _: bool,
-    ) -> VfsResult<Option<NonNull<u8>>> {
-        Err(SQLITE_IOERR)
-    }
-    fn shm_lock(&self, _: &mut Handle, _: u32, _: u32, _: ShmLockMode) -> VfsResult<()> {
-        Err(SQLITE_IOERR)
-    }
-    fn shm_unmap(&self, _: &mut Handle, _: bool) -> VfsResult<()> {
-        Err(SQLITE_IOERR)
-    }
-    fn shm_barrier(&self, _: &mut Handle) {}
 }
 
 #[cfg(test)]

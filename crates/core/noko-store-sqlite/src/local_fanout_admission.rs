@@ -5,7 +5,7 @@ use noko_session::{
     InvocationKey, LocalFanoutWave, NestedInvocationPhase, SessionId, SessionSnapshot,
     SessionStatus, StoreError,
 };
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use std::collections::HashSet;
 
 fn invalid() -> StoreError {
@@ -27,7 +27,7 @@ pub(crate) fn check_parent(
         }
         let link: Option<(String, String, String, String, String)> = tx.connection().query_row(
             "SELECT parent_session_id,parent_owner,parent_generation,parent_execution,child_generation FROM workflow_local_fanout_child_claims WHERE child_session_id=?1",
-            [&current], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+            params![&current], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
         ).optional().map_err(backend)?;
         let Some((parent, owner, parent_generation, execution, child_generation)) = link else {
             return Ok(());
@@ -37,7 +37,7 @@ pub(crate) fn check_parent(
         }
         let live: bool = tx.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND owner=?2 AND generation=?3 AND execution_id=?4 AND phase='active')",
-            params![parent, owner, parent_generation, execution], |r| r.get(0),
+            params![parent, owner, parent_generation, execution], |r| r.get::<_, i64>(0).map(|v| v != 0),
         ).map_err(backend)?;
         if !live {
             return Err(invalid());
@@ -50,7 +50,7 @@ pub(crate) fn check_parent(
 pub(crate) fn reject_generic_claim(tx: &Tx<'_>, child: &SessionId) -> Result<(), StoreError> {
     let linked: bool = tx.connection().query_row(
         "SELECT EXISTS(SELECT 1 FROM workflow_local_fanout_child_claims WHERE child_session_id=?1)",
-        [child.as_str()], |r| r.get(0),
+        params![child.as_str()], |r| r.get::<_, i64>(0).map(|v| v != 0),
     ).map_err(backend)?;
     if linked { Err(invalid()) } else { Ok(()) }
 }
@@ -121,7 +121,7 @@ impl SqliteStore {
                 let stored: SessionSnapshot = serde_json::from_str(&stored).map_err(backend)?;
                 if stored != *initial || session::admission::read(tx, &initial.session_id)?.as_ref() != Some(&admission) { return Err(invalid()); }
                 let actual = session::load(tx, &initial.session_id)?;
-                let existing: (String,String,String) = tx.connection().query_row("SELECT parent_owner,parent_generation,child_generation FROM workflow_local_fanout_child_claims WHERE child_session_id=?1", [initial.session_id.as_str()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(backend)?;
+                let existing: (String,String,String) = tx.connection().query_row("SELECT parent_owner,parent_generation,child_generation FROM workflow_local_fanout_child_claims WHERE child_session_id=?1", params![initial.session_id.as_str()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(backend)?;
                 if existing == (owner.to_owned(),generation.to_owned(),child_generation.to_owned()) {
                     if actual.status.is_terminal() { return Ok(actual); }
                     attempt_proof::check_claim(tx, &actual, owner, child_generation)?;

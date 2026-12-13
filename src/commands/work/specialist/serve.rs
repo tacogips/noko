@@ -1,5 +1,6 @@
 use super::execution::{self, SpecialistRunner};
 use noko_specialist::{status_reply, store::SqliteSpecialistStore};
+use noko_sqlitex::turso::params;
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
 
@@ -122,7 +123,7 @@ async fn fixture_pass(
         }
         let eligible = store.immediate(|tx| {
             let mut stmt = tx.connection().prepare("SELECT t.state, COALESCE(d.dispatch_id,t.task_id), COALESCE(d.state,'prepared') FROM specialist_tasks t JOIN specialist_continuations c ON c.task_id=t.task_id LEFT JOIN specialist_dispatches d ON d.task_id=t.task_id WHERE t.task_id=?1 AND t.principal=?2 AND c.id=?3")?;
-            let mut rows = stmt.query([&event.task_id, &event.principal, &event.id])?;
+            let mut rows = stmt.query(params![&event.task_id, &event.principal, &event.id])?;
             Ok(match rows.next()? { Some(row) => Some((row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,String>(2)?)), None => None })
         }).map_err(|e| e.to_string())?;
         if let Some((state, dispatch_id, dispatch_state)) = eligible {
@@ -329,7 +330,7 @@ async fn live_service(
             for (id, payload) in records {
                 let mut value = routing.clone();
                 if let Ok(inbound) = serde_json::from_str::<serde_json::Value>(&payload) { value["body"] = inbound["body"].clone(); }
-                tx.connection().execute("UPDATE specialist_continuations SET payload=?2 WHERE id=?1", [&id, &value.to_string()])?;
+                tx.connection().execute("UPDATE specialist_continuations SET payload=?2 WHERE id=?1", params![&id, &value.to_string()])?;
                 routed.push(id);
             }
             Ok(routed)
@@ -347,13 +348,13 @@ async fn live_service(
             if !created { accepted.push(event.source_event_id.clone()); return Ok(()); }
             let principal = status_reply::deterministic_id(&[&recipient.account_id, &recipient.actor_id, &recipient.room_id, &recipient.thread_id]);
             if event.route == "status" {
-                let tasks: Vec<_> = status_reply::recent_tasks_tx(tx, &principal, None)?.into_iter().filter(|task| task.task_id != event.request_id && tx.connection().query_row("SELECT route='work' FROM specialist_intake_metadata WHERE task_id=?1", [&task.task_id], |row| row.get::<_,bool>(0)).unwrap_or(false)).collect();
+                let tasks: Vec<_> = status_reply::recent_tasks_tx(tx, &principal, None)?.into_iter().filter(|task| task.task_id != event.request_id && tx.connection().query_row("SELECT route='work' FROM specialist_intake_metadata WHERE task_id=?1", params![&task.task_id], |row| row.get::<_, i64>(0).map(|v| v != 0)).unwrap_or(false)).collect();
                 let message = if tasks.is_empty() { "No visible tasks.".to_owned() } else {
                     tasks.iter().map(|task| format!("{}: {}", task.task_id, task.state)).collect::<Vec<_>>().join("\n")
                 };
-                tx.connection().execute("UPDATE specialist_outbox SET payload=?2,operation='control' WHERE task_id=?1", [&event.request_id, &serde_json::json!({"message":message}).to_string()])?;
+                tx.connection().execute("UPDATE specialist_outbox SET payload=?2,operation='control' WHERE task_id=?1", params![&event.request_id, &serde_json::json!({"message":message}).to_string()])?;
                 store.transition_tx(tx, &event.request_id, 0, noko_specialist::store::TaskState::Queued, noko_specialist::store::TaskState::Cancelled, chrono::Utc::now())?;
-                tx.connection().execute("DELETE FROM specialist_outbox WHERE task_id=?1 AND seq != (SELECT min(seq) FROM specialist_outbox WHERE task_id=?1)", [&event.request_id])?;
+                tx.connection().execute("DELETE FROM specialist_outbox WHERE task_id=?1 AND seq != (SELECT min(seq) FROM specialist_outbox WHERE task_id=?1)", params![&event.request_id])?;
             } else if event.route == "cancel" {
                 let target = event.body.split_whitespace().nth(1);
                 let task = target.map(|id| status_reply::recent_tasks_tx(tx, &principal, Some(id))).transpose()?.and_then(|mut tasks| tasks.pop());
@@ -362,9 +363,9 @@ async fn live_service(
                     store.transition_tx(tx, &task.task_id, task.version, state, noko_specialist::store::TaskState::CancelRequested, chrono::Utc::now())?;
                     format!("Cancellation requested for {}.", task.task_id)
                 } else { "No visible task was cancelled. Use /cancel <taskId>.".into() };
-                tx.connection().execute("UPDATE specialist_outbox SET payload=?2,operation='control' WHERE task_id=?1", [&event.request_id, &serde_json::json!({"message":message}).to_string()])?;
+                tx.connection().execute("UPDATE specialist_outbox SET payload=?2,operation='control' WHERE task_id=?1", params![&event.request_id, &serde_json::json!({"message":message}).to_string()])?;
                 store.transition_tx(tx, &event.request_id, 0, noko_specialist::store::TaskState::Queued, noko_specialist::store::TaskState::Cancelled, chrono::Utc::now())?;
-                tx.connection().execute("DELETE FROM specialist_outbox WHERE task_id=?1 AND seq != (SELECT min(seq) FROM specialist_outbox WHERE task_id=?1)", [&event.request_id])?;
+                tx.connection().execute("DELETE FROM specialist_outbox WHERE task_id=?1 AND seq != (SELECT min(seq) FROM specialist_outbox WHERE task_id=?1)", params![&event.request_id])?;
             } else {
                 status_reply::enqueue_continuation_tx(tx, &event.source_event_id, &event.request_id, &payload)?;
 

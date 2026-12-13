@@ -7,6 +7,7 @@ mod data;
 mod kv;
 
 use catalog_fixture::CatalogFixture;
+use noko_sqlitex::turso::params;
 use serde_json::{Value, json};
 
 fn workflow(f: &CatalogFixture, name: &str, id: &str, config: Value) {
@@ -37,7 +38,7 @@ fn failure_count(f: &CatalogFixture, message: &str) -> i64 {
     f.store.transaction(|tx| {
         Ok(tx.connection().query_row(
             "SELECT count(*) FROM workflow_runtime_payloads WHERE instr(CAST(payload AS TEXT), ?1) > 0",
-            [message], |r| r.get(0),
+            params![message], |r| r.get(0),
         ).unwrap())
     }).unwrap()
 }

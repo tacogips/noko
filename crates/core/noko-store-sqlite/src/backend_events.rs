@@ -2,7 +2,7 @@
 use crate::Tx;
 use crate::error::backend;
 use noko_session::{ExecutionId, SessionId, StoreError};
-use rusqlite::params;
+use noko_sqlitex::turso::params;
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS workflow_backend_event_receipts (

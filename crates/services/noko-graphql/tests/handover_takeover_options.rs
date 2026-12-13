@@ -6,6 +6,7 @@ mod fixture;
 use async_graphql::Request;
 use noko_graphql::handover::{decode_lease_token, encode_lease_token};
 use noko_session::model::{SessionId, SessionStatus};
+use noko_sqlitex::turso::params;
 use noko_work::workstore::{launch, request};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -58,7 +59,7 @@ async fn takeover_without_handover_id_uses_latest_sealed() {
         older.properties.insert("id".into(), json!("z-older"));
         older.properties.insert("createdAt".into(), json!("2026-11-30T04:00:00.000Z"));
         let older = older.sealed().unwrap();
-        tx.connection().execute("INSERT INTO work_handovers(id,task_id,session_id,payload_json,digest,status) VALUES('z-older','task','source-session',?1,?2,'sealed')", [serde_json::to_string(&older).unwrap(), older.digest]).unwrap();
+        tx.connection().execute("INSERT INTO work_handovers(id,task_id,session_id,payload_json,digest,status) VALUES('z-older','task','source-session',?1,?2,'sealed')", params![serde_json::to_string(&older).unwrap(), older.digest]).unwrap();
         Ok(())
     }).unwrap();
     let (schema, _) = fixture::mount_runtime_authority(&root, store.clone());
@@ -109,7 +110,7 @@ async fn check_orphan(expired: bool) {
         snapshot.status = SessionStatus::Running;
         noko_store_sqlite::session::save(tx, &snapshot).unwrap();
         request::request(tx, request::RequestInput { request_id: "request", task_id: "task", reason: "handover", immediate: true, target: None, sinks: &[], requested_at: fixture::now() }).unwrap();
-        if expired { tx.connection().execute("UPDATE work_leases SET expires_at='2026-12-01T03:59:59Z' WHERE session_id=?1", [&session]).unwrap(); }
+        if expired { tx.connection().execute("UPDATE work_leases SET expires_at='2026-12-01T03:59:59Z' WHERE session_id=?1", params![&session]).unwrap(); }
         Ok(())
     }).unwrap();
     let response = schema.execute(Request::new("mutation { takeoverTask(input: {taskId: \"task\", forceOrphan: true}) { errors { code } } }").data(fixture::actor())).await;

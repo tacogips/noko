@@ -1,3 +1,4 @@
+use noko_sqlitex::turso::params;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use noko_session::{
@@ -91,7 +92,7 @@ pub(super) fn set_admission(root: &std::path::Path, id: &SessionId, value: &Valu
     db.connection()
         .execute(
             "UPDATE workflow_execution_admissions SET admission_json=?1 WHERE session_id=?2",
-            (serde_json::to_vec(value).unwrap(), id.as_str()),
+            params![serde_json::to_vec(value).unwrap(), id.as_str()],
         )
         .unwrap();
 }

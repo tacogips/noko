@@ -1,9 +1,10 @@
 //! Task-aware handover directory cleanup.
+use noko_sqlitex::turso::params;
 use std::path::PathBuf;
 
 use noko_fsafe::{FileKind, Root};
-use noko_sqlitex::{Database, OpenMode, SqliteOptions};
-use rusqlite::OptionalExtension;
+use noko_sqlitex::turso::OptionalExtension;
+use noko_sqlitex::turso::{Database, OpenMode, SqliteOptions};
 use tokio_util::sync::CancellationToken;
 
 /// Results from a handover scan. Database uncertainty protects all handovers.
@@ -79,11 +80,13 @@ pub(crate) fn open_databases(database_paths: &[PathBuf]) -> Option<Vec<Database>
 }
 
 pub(crate) fn task_is_terminal_or_absent(db: &Database, task: &str) -> bool {
-    let state: rusqlite::Result<Option<String>> = db
+    let state: Result<Option<String>, noko_sqlitex::turso::SqlitexError> = db
         .connection()
-        .query_row("SELECT state FROM work_tasks WHERE id=?1", [task], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT state FROM work_tasks WHERE id=?1",
+            params![task],
+            |row| row.get(0),
+        )
         .optional();
     match state {
         Ok(None) => true,

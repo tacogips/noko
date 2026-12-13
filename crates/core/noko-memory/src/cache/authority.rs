@@ -1,6 +1,6 @@
 //! Durable, non-evictable bindings held in an admitted host-state database.
 use super::{CacheError, admission};
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, Txn, params};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -23,7 +23,7 @@ impl BindingStore {
 
     fn transaction<T>(
         &self,
-        operation: impl Fn(&rusqlite::Transaction<'_>) -> Result<T, CacheError>,
+        operation: impl Fn(&Txn<'_>) -> Result<T, CacheError>,
     ) -> Result<T, CacheError> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

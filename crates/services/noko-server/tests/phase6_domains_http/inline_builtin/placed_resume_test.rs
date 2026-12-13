@@ -9,6 +9,7 @@ use noko_graphql::{
     execution::{ExecutionMutation, ExecutionPrincipal, ExecutionQuery, SqliteExecutionProvider},
 };
 use noko_session::SessionStore;
+use noko_sqlitex::turso::params;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The remote executor: the second placed call never returns once armed.
@@ -239,7 +240,7 @@ async fn a_placed_run_launches_claimed_and_resumes_only_when_acknowledged() {
                 .connection()
                 .query_row(
                     "SELECT COUNT(*) FROM workflow_session_claims WHERE session_id=?1",
-                    [id.as_str()],
+                    params![id.as_str()],
                     |row| row.get(0),
                 )
                 .unwrap())

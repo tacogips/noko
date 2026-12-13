@@ -1,5 +1,6 @@
 //! The session store view bound to one admitted launch and its owner.
 use super::*;
+use noko_sqlitex::turso::params;
 
 pub(super) struct OwnedStore<'a> {
     pub(super) store: &'a SqliteStore,
@@ -199,7 +200,7 @@ impl OwnedStore<'_> {
                 tx.connection()
                     .execute(
                         "INSERT INTO workflow_serve_admissions(session_id) VALUES(?1)",
-                        [snapshot.session_id.as_str()],
+                        params![snapshot.session_id.as_str()],
                     )
                     .map_err(|error| StoreError::Backend(error.to_string()))?;
             }

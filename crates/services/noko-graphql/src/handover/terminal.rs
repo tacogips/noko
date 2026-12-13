@@ -1,6 +1,7 @@
 //! Durable verification of terminal successor reports after registry loss.
 
 use noko_session::SessionSnapshot;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::Tx;
 use noko_work::{ids::AttemptId, workstore::report::read_takeover_continuation};
 use serde_json::Value;
@@ -41,8 +42,8 @@ fn verify_persisted(
     let fence = i64::try_from(binding.fence).map_err(|_| HandoverErrorCode::Unauthorized)?;
     let valid: bool = tx.connection().query_row(
         "SELECT EXISTS(SELECT 1 FROM workflow_execution_owners o JOIN workflow_execution_admissions d ON d.session_id=o.session_id JOIN workflow_session_claims c ON c.session_id=o.session_id AND c.owner=o.owner JOIN workflow_execution_owners so ON so.session_id=?1 JOIN workflow_execution_admissions sd ON sd.session_id=so.session_id WHERE o.session_id=?2 AND o.owner=so.owner AND o.workflow_name=so.workflow_name AND o.workflow_name=?3 AND c.phase='released' AND c.generation=json_extract(d.admission_json,'$.claimGeneration') AND json_extract(d.admission_json,'$.kind')='workTakeover' AND json_extract(d.admission_json,'$.taskId')=?4 AND json_extract(d.admission_json,'$.attemptId')=?5 AND json_extract(d.admission_json,'$.sessionId')=?2 AND json_extract(d.admission_json,'$.hostId')=?6 AND json_extract(d.admission_json,'$.fence')=?7 AND json_extract(d.admission_json,'$.workflowEvidence') IS NOT NULL AND json_extract(d.admission_json,'$.workflowEvidence')=json_extract(sd.admission_json,'$.workflowEvidence'))",
-        (source, &binding.session_id, submitted.workflow_id.as_str(), &binding.task_id, &binding.attempt_id, &binding.host_id, fence),
-        |row| row.get(0),
+        params![source, &binding.session_id, submitted.workflow_id.as_str(), &binding.task_id, &binding.attempt_id, &binding.host_id, fence],
+        |row| row.get::<_, i64>(0).map(|v| v != 0),
     ).map_err(|_| HandoverErrorCode::Internal)?;
     if !valid {
         return Ok(false);

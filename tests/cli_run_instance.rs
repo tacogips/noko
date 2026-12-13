@@ -4,6 +4,7 @@ mod common;
 
 use common::config_db::IsolatedNokoEnv;
 use noko_session::{SessionId, SessionStore};
+use noko_sqlitex::turso::params;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -173,7 +174,7 @@ fn direct_run_does_not_attach_opted_in_monitor() {
         .connection()
         .query_row(
             "SELECT count(*) FROM workflow_monitor_authority WHERE session_id = ?1",
-            [snapshot.session_id.as_str()],
+            params![snapshot.session_id.as_str()],
             |row| row.get(0),
         )
         .unwrap();

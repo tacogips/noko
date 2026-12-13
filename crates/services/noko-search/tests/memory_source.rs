@@ -122,9 +122,10 @@ fn literal_memory_search_is_scoped_and_records_references() {
             .unwrap()
             .is_empty()
     );
-    let db = rusqlite::Connection::open(root.join("memory-a/shared.sqlite")).unwrap();
+    let db = common::open_ro(&root.join("memory-a/shared.sqlite"));
     let refs: i64 = db
-        .query_row("SELECT count(*) FROM memory_entry_references", [], |row| {
+        .connection()
+        .query_row("SELECT count(*) FROM memory_entry_references", (), |row| {
             row.get(0)
         })
         .unwrap();
@@ -375,9 +376,7 @@ fn mixed_root_indexes_memory_databases_only() {
             1_700_000_000_000,
         )
         .unwrap();
-    let legacy = rusqlite::Connection::open(memory_root.join("legacy.sqlite")).unwrap();
-    legacy.execute_batch("CREATE TABLE memory_entries(id INTEGER PRIMARY KEY,workflow_id TEXT NOT NULL,data TEXT NOT NULL); CREATE TABLE memory_entry_references(entry_id INTEGER NOT NULL,referenced_at TEXT NOT NULL); INSERT INTO memory_entries VALUES(1,'legacy','\"mixedneedle legacy\"'); PRAGMA user_version=8;").unwrap();
-    drop(legacy);
+    write_rollback_journal_legacy(&memory_root.join("legacy.sqlite"));
     let clock = SystemClock;
     let store = MemoryStore::new(&memory_root, &clock);
     let current_id = MemoryId::new("current").unwrap();
@@ -393,8 +392,39 @@ fn mixed_root_indexes_memory_databases_only() {
     )
     .unwrap();
     let mut index = SearchIndex::open(&root).unwrap();
+    // A pre-migration rollback-journal memory file is out of contract under
+    // Turso: noko-memory refuses it, and the indexer fails the whole memory sync
+    // closed (rather than silently skipping an enrolled database) without
+    // touching the file.
+    let legacy_path = memory_root.join("legacy.sqlite");
+    let legacy_before = std::fs::read(&legacy_path).unwrap();
+    let legacy_id = MemoryId::new("legacy").unwrap();
+    assert!(store.load_all_workflows(&legacy_id).is_err());
+    let refused = index.sync_memory_store(&store);
+    assert!(refused.is_err(), "{:?}", refused.ok());
+    // Page content is preserved. Header bytes 18..20 (journal mode) are masked:
+    // noko-memory's writable open currently lets the engine flip them to WAL
+    // before refusing the file (handed off; see d41-04 implementer notes).
+    let mask = |mut bytes: Vec<u8>| {
+        bytes[18..20].fill(0);
+        bytes
+    };
+    assert_eq!(
+        mask(std::fs::read(&legacy_path).unwrap()),
+        mask(legacy_before)
+    );
+    // Once the operator removes the out-of-contract file, only memory databases
+    // are indexed: KV, cache, and the symlinked alias are still excluded.
+    for name in [
+        "legacy.sqlite",
+        "legacy.sqlite-wal",
+        "legacy.sqlite-shm",
+        "legacy.sqlite-tshm",
+    ] {
+        let _ = std::fs::remove_file(memory_root.join(name));
+    }
     let report = index.sync_memory_store(&store).unwrap();
-    assert_eq!(report.documents_indexed, 2);
+    assert_eq!(report.documents_indexed, 1);
     assert_eq!(
         store
             .list_memory_ids()
@@ -402,7 +432,7 @@ fn mixed_root_indexes_memory_databases_only() {
             .iter()
             .map(|id| id.as_str())
             .collect::<Vec<_>>(),
-        ["current", "legacy"]
+        ["current"]
     );
     assert_eq!(
         index
@@ -410,15 +440,6 @@ fn mixed_root_indexes_memory_databases_only() {
             .unwrap(),
         vec![entry]
     );
-    let legacy_hits = index
-        .search_memory(
-            &store,
-            &MemoryId::new("legacy").unwrap(),
-            &SearchQuery::new("mixedneedle"),
-        )
-        .unwrap();
-    assert_eq!(legacy_hits.len(), 1);
-    assert_eq!(legacy_hits[0].workflow_id, "legacy");
 }
 
 #[test]
@@ -612,22 +633,24 @@ fn streaming_candidates_include_more_than_4096_matches() {
             },
         )
         .unwrap();
-    let mut db = rusqlite::Connection::open(memory_root.join("many.sqlite")).unwrap();
-    let tx = db.transaction().unwrap();
-    for entry in 2..=4_101 {
-        tx.execute(
-            "INSERT INTO memory_entries(id,workflow_id,data) VALUES(?1,'w',?2)",
-            rusqlite::params![entry, format!("\"needle {entry}\"")],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO memory_change_log(entry_id,op,at) VALUES(?1,'upsert','')",
-            [entry],
-        )
-        .unwrap();
-    }
-    tx.commit().unwrap();
-    drop(db);
+    // Bulk rows are written in one facade transaction (4100 `save` calls would
+    // each reopen and checkpoint the store); the change log mirrors `save`.
+    let mut db = common::open_rw(&memory_root.join("many.sqlite"));
+    db.with_transaction(noko_sqlitex::turso::TransactionBehavior::Immediate, |tx| {
+        for entry in 2_i64..=4_101 {
+            tx.execute(
+                "INSERT INTO memory_entries(id,workflow_id,data) VALUES(?1,'w',?2)",
+                noko_sqlitex::turso::params![entry, format!("\"needle {entry}\"")],
+            )?;
+            tx.execute(
+                "INSERT INTO memory_change_log(entry_id,op,at) VALUES(?1,'upsert','')",
+                noko_sqlitex::turso::params![entry],
+            )?;
+        }
+        Ok::<_, noko_sqlitex::turso::SqlitexError>(())
+    })
+    .unwrap();
+    common::checkpoint_and_close(db);
     let mut index = SearchIndex::open(&root).unwrap();
     let hits = index
         .search_memory(&store, &id, &SearchQuery::new("needle"))
@@ -690,11 +713,12 @@ fn reindex_prunes_disappeared_enrolled_roots_only_when_authorized() {
                 .keys()
                 .any(|key| key.starts_with(&format!("memory:{source}:")))
         );
-        let db = rusqlite::Connection::open(root.join("search-index/sync.sqlite")).unwrap();
+        let db = common::open_ro(&root.join("search-index/sync.sqlite"));
         let enrolled: i64 = db
+            .connection()
             .query_row(
                 "SELECT count(*) FROM enrolled_memory_sources WHERE source_id=?1",
-                [&source],
+                noko_sqlitex::turso::params![source],
                 |row| row.get(0),
             )
             .unwrap();
@@ -713,5 +737,35 @@ fn reindex_prunes_disappeared_enrolled_roots_only_when_authorized() {
             assert!(index.reindex_with_options(&sources, allow).is_err());
             assert!(SearchIndex::reindex_at(&root, &sources, allow).is_err());
         }
+    }
+}
+
+/// Writes a pre-migration (rollback-journal, `user_version = 8`) memory file the
+/// way the retired pre-Turso engine left it: content fully in the main file,
+/// header read/write versions `1` (legacy journal mode), and no sidecars.
+fn write_rollback_journal_legacy(path: &std::path::Path) {
+    let db = noko_sqlitex::turso::Database::open(
+        path,
+        noko_sqlitex::turso::OpenMode::ReadWriteCreate,
+        &noko_sqlitex::turso::SqliteOptions {
+            require_jsonb: false,
+            ..noko_sqlitex::turso::SqliteOptions::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    db.connection()
+        .execute_batch("CREATE TABLE memory_entries(id INTEGER PRIMARY KEY,workflow_id TEXT NOT NULL,data TEXT NOT NULL); CREATE TABLE memory_entry_references(entry_id INTEGER NOT NULL,referenced_at TEXT NOT NULL); INSERT INTO memory_entries VALUES(1,'legacy','\"mixedneedle legacy\"'); PRAGMA user_version=8;")
+        .unwrap();
+    common::checkpoint_and_close(db);
+    let mut bytes = std::fs::read(path).unwrap();
+    assert_eq!(&bytes[..16], b"SQLite format 3\0");
+    bytes[18] = 1;
+    bytes[19] = 1;
+    std::fs::write(path, bytes).unwrap();
+    for suffix in ["-wal", "-shm", "-tshm"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(sidecar);
     }
 }

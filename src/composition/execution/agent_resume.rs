@@ -3,6 +3,7 @@ use super::{host_overrides::AgentResume, owner::local_owner};
 use crate::composition::session_store::LocalSessionStore;
 use noko_runner::dispatch::VENDOR_SESSION_EVENT_KIND;
 use noko_session::SessionId;
+use noko_sqlitex::turso::params;
 use noko_workflow::model::{NodeId, WorkflowDefinition};
 
 pub(super) fn resolve(
@@ -27,7 +28,7 @@ pub(super) fn resolve(
                 .ok_or("missing source execution")?;
             store.store.transaction(|tx| {
                 let mut stmt = tx.connection().prepare("SELECT DISTINCT session_id FROM workflow_backend_event_receipts WHERE execution_id=?1 LIMIT 2").map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
-                let ids = stmt.query_map([execution], |row| row.get::<_, String>(0)).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?.collect::<Result<Vec<_>, _>>().map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
+                let ids = stmt.query_map(params![execution], |row| row.get::<_, String>(0)).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?.collect::<Result<Vec<_>, _>>().map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
                 if ids.len() != 1 { return Err(noko_session::StoreError::NotFound); }
                 Ok(ids[0].clone())
             }).map_err(|_| "source execution not found")?

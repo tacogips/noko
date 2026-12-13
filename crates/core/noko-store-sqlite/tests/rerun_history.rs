@@ -10,6 +10,7 @@ use noko_session::{
     StoreError, WorkflowMessage,
     store::{RerunCommit, RerunStore},
 };
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{SqliteStore, schema};
 use noko_workflow::model::{NodeId, StepId, WorkflowId};
 use serde_json::json;
@@ -191,7 +192,7 @@ fn monitor_rerun_requires_drain_fence_and_records_successor_atomically() {
         .transaction(|tx| {
             tx.connection().query_row(
         "SELECT successor_id FROM workflow_monitor_restarts WHERE session_id=?1 AND epoch=?2",
-        (source.session_id.as_str(), epoch), |row| row.get(0),
+        params![source.session_id.as_str(), epoch], |row| row.get(0),
     ).map_err(|error| StoreError::Backend(error.to_string()))
         })
         .unwrap();
@@ -447,7 +448,7 @@ fn outside_prefix_receipt_change_conflicts_after_reopen() {
     control.destination.session_id = SessionId::new("outside-prefix-control").unwrap();
     store.commit_rerun(&control).unwrap();
     store.transaction(|tx| {
-        tx.connection().execute("UPDATE workflow_review_receipts SET receipt_json=?1 WHERE session_id='ancestor'", ["{\"gateId\":\"changed\",\"workflowDigest\":\"workflow\",\"outputDigest\":\"output\"}"])
+        tx.connection().execute("UPDATE workflow_review_receipts SET receipt_json=?1 WHERE session_id='ancestor'", params!["{\"gateId\":\"changed\",\"workflowDigest\":\"workflow\",\"outputDigest\":\"output\"}"])
             .map_err(|error| StoreError::Backend(error.to_string()))?;
         Ok(())
     }).unwrap();

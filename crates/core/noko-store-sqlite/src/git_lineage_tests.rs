@@ -1,11 +1,12 @@
 use super::*;
 use chrono::Utc;
 use noko_session::{SessionStatus, StepExecution};
+use noko_sqlitex::turso::Connection;
+use noko_sqlitex::turso::params;
 use noko_workflow::model::{
     WorkflowId,
     ids::{NodeId, StepId},
 };
-use rusqlite::Connection;
 
 fn fixture() -> (SessionSnapshot, GitAttemptRequest) {
     let id = SessionId::new("session").unwrap();
@@ -71,7 +72,7 @@ fn exact_binding_reopen_and_settlement_rollback() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let (snap, r) = fixture();
-    let mut db = Connection::open(&path).unwrap();
+    let mut db = crate::test_db::TestDb::open(&path).unwrap();
     schemas(&db);
     db.execute_batch("PRAGMA journal_mode=WAL").unwrap();
     {
@@ -91,7 +92,7 @@ fn exact_binding_reopen_and_settlement_rollback() {
         t.commit().unwrap();
     }
     drop(db);
-    let mut db = Connection::open(&path).unwrap();
+    let mut db = crate::test_db::TestDb::open(&path).unwrap();
     {
         let t = db.transaction().unwrap();
         let tx = Tx::new(&t);
@@ -123,7 +124,7 @@ fn exact_binding_reopen_and_settlement_rollback() {
         )
         .unwrap();
         assert!(reentry(&tx, &r, "owner").is_err());
-        t.rollback().unwrap();
+        drop(t);
     }
     let t = db.transaction().unwrap();
     let tx = Tx::new(&t);
@@ -131,7 +132,7 @@ fn exact_binding_reopen_and_settlement_rollback() {
 }
 #[test]
 fn recovery_adoption_and_settlement_are_fenced_and_atomic() {
-    let mut db = Connection::open_in_memory().unwrap();
+    let mut db = crate::test_db::TestDb::open_in_memory().unwrap();
     schemas(&db);
     let (snap, request) = fixture();
     let t = db.transaction().unwrap();
@@ -219,7 +220,7 @@ fn recovery_adoption_and_settlement_are_fenced_and_atomic() {
 }
 #[test]
 fn rejects_legacy_import_claim_and_nonrunning() {
-    let mut db = Connection::open_in_memory().unwrap();
+    let mut db = crate::test_db::TestDb::open_in_memory().unwrap();
     schemas(&db);
     let (mut snap, r) = fixture();
     let t = db.transaction().unwrap();
@@ -240,7 +241,7 @@ fn rejects_legacy_import_claim_and_nonrunning() {
     tx.connection()
         .execute(
             "INSERT INTO workflow_claim_protocol VALUES (?1,1)",
-            [r.session_id.as_str()],
+            params![r.session_id.as_str()],
         )
         .unwrap();
     assert!(matches!(
@@ -250,7 +251,7 @@ fn rejects_legacy_import_claim_and_nonrunning() {
 }
 #[test]
 fn injected_settlement_failure_rolls_back_record_and_proof() {
-    let mut db = Connection::open_in_memory().unwrap();
+    let mut db = crate::test_db::TestDb::open_in_memory().unwrap();
     schemas(&db);
     let (snap, r) = fixture();
     let t = db.transaction().unwrap();
@@ -280,7 +281,7 @@ fn injected_settlement_failure_rolls_back_record_and_proof() {
 }
 #[test]
 fn retries_require_matching_capability_and_database_predecessor() {
-    let mut db = Connection::open_in_memory().unwrap();
+    let mut db = crate::test_db::TestDb::open_in_memory().unwrap();
     schemas(&db);
     let (snap, r) = fixture();
     let t = db.transaction().unwrap();
@@ -318,7 +319,7 @@ fn retries_require_matching_capability_and_database_predecessor() {
 }
 #[test]
 fn receipt_is_private_owner_bound_and_duplicate_effect_rolls_back() {
-    let mut db = Connection::open_in_memory().unwrap();
+    let mut db = crate::test_db::TestDb::open_in_memory().unwrap();
     schemas(&db);
     let (snap, r) = fixture();
     let t = db.transaction().unwrap();
@@ -387,7 +388,7 @@ fn receipt_is_private_owner_bound_and_duplicate_effect_rolls_back() {
 }
 #[test]
 fn imported_and_ambiguous_attempts_stay_closed() {
-    let mut db = Connection::open_in_memory().unwrap();
+    let mut db = crate::test_db::TestDb::open_in_memory().unwrap();
     schemas(&db);
     let (mut snap, r) = fixture();
     snap.executions[0].set_imported_from(serde_json::json!({"forged": true}));
@@ -421,7 +422,7 @@ fn imported_and_ambiguous_attempts_stay_closed() {
 }
 #[test]
 fn replay_rejects_foreign_journal_and_mismatched_receipt() {
-    let mut db = Connection::open_in_memory().unwrap();
+    let mut db = crate::test_db::TestDb::open_in_memory().unwrap();
     schemas(&db);
     let (snap, r) = fixture();
     let t = db.transaction().unwrap();
@@ -482,7 +483,7 @@ fn replay_rejects_foreign_journal_and_mismatched_receipt() {
 }
 #[test]
 fn snapshot_write_failure_and_public_token_leave_attempt_staged() {
-    let mut db = Connection::open_in_memory().unwrap();
+    let mut db = crate::test_db::TestDb::open_in_memory().unwrap();
     schemas(&db);
     let (snap, r) = fixture();
     let t = db.transaction().unwrap();
@@ -519,7 +520,7 @@ fn snapshot_write_failure_and_public_token_leave_attempt_staged() {
 }
 #[test]
 fn rerun_destination_rejected() {
-    let mut db = Connection::open_in_memory().unwrap();
+    let mut db = crate::test_db::TestDb::open_in_memory().unwrap();
     schemas(&db);
     let (mut snap, r) = fixture();
     snap.recovery_lineage = Some(

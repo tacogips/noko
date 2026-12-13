@@ -1,6 +1,7 @@
 //! Trusted host transfer of an existing, credential-bound takeover into ingress.
 use super::{ClaimedWorkAttempt, QueuedWork, WorkAdmissionError, WorkExecutionError, WorkLauncher};
 use noko_session::{SessionSnapshot, StoreError};
+use noko_sqlitex::turso::params;
 use noko_work::{
     ids::AttemptId,
     workstore::{
@@ -124,7 +125,7 @@ fn predecessor_evidence(
         .connection()
         .query_row(
             "SELECT json_extract(d.admission_json,'$.workflowEvidence') FROM work_attempts a JOIN work_attempts s ON s.attempt_id=json_extract(a.payload_json,'$.entry.fromAttemptId') JOIN workflow_execution_admissions d ON d.session_id=s.session_id WHERE a.attempt_id=?1",
-            [&attempt.binding.attempt_id],
+            params![&attempt.binding.attempt_id],
             |row| row.get(0),
         )
         .map_err(|_| StoreError::InvocationConflict)?;
@@ -155,7 +156,7 @@ pub(super) fn validate_takeover(
         tx.connection()
             .query_row(
                 "SELECT owner FROM workflow_execution_owners WHERE session_id=?1",
-                [source],
+                params![source],
                 |row| row.get::<_, String>(0),
             )
             .map_err(|_| StoreError::InvocationConflict)?
@@ -167,7 +168,7 @@ pub(super) fn validate_takeover(
     }
     let valid: bool = tx.connection().query_row(
         "SELECT EXISTS(SELECT 1 FROM work_attempts a JOIN work_evidence e ON e.id='evidence-placement-' || a.attempt_id AND e.task_id=a.task_id AND e.session_id=a.session_id JOIN workflow_execution_owners o ON o.session_id=?1 JOIN workflow_execution_admissions d ON d.session_id=o.session_id JOIN workflow_session_claims c ON c.session_id=o.session_id AND c.owner=o.owner WHERE a.attempt_id=?2 AND a.task_id=?3 AND a.session_id=?4 AND json_extract(e.payload_json,'$.kind')='placement' AND json_extract(e.payload_json,'$.hostId')=?5 AND o.owner=?6 AND o.workflow_name=?7 AND json_extract(d.admission_json,'$.taskId')=?3 AND json_extract(d.admission_json,'$.sessionId')=?1 AND json_extract(d.admission_json,'$.claimGeneration')=c.generation)",
-        (source, &attempt.binding.attempt_id, &attempt.binding.task_id, &attempt.binding.session_id, &attempt.binding.host_id, &owner, &attempt.workflow_name), |row| row.get(0),
+        params![source, &attempt.binding.attempt_id, &attempt.binding.task_id, &attempt.binding.session_id, &attempt.binding.host_id, &owner, &attempt.workflow_name], |row| row.get::<_, i64>(0).map(|v| v != 0),
     ).map_err(|_| StoreError::InvocationConflict)?;
     if !valid {
         return Err(StoreError::InvocationConflict);
@@ -176,8 +177,8 @@ pub(super) fn validate_takeover(
         .connection()
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM workflow_execution_owners WHERE session_id=?1)",
-            [&attempt.binding.session_id],
-            |row| row.get(0),
+            params![&attempt.binding.session_id],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(|_| StoreError::InvocationConflict)?;
     if already_admitted {

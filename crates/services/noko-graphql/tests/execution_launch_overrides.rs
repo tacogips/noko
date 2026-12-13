@@ -24,6 +24,7 @@ use noko_session::{
     AdapterFuture, Attachment, AttachmentProjector, ProjectedAttachment, ProjectionError,
     SessionId, SessionSnapshot, StepExecution,
 };
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{SqliteStore, schema};
 use noko_workflow::{
     model::{NodeId, StepId, WorkflowDefinition},
@@ -338,8 +339,8 @@ async fn entry_step_launch_starts_at_step() {
             .connection()
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1)",
-                [id.as_str()],
-                |row| row.get(0),
+                params![id.as_str()],
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
             )
             .unwrap()
     };
@@ -423,7 +424,7 @@ async fn rerun_max_steps_rewrites_destination_admission_only() {
             .connection()
             .query_row(
                 "SELECT admission_json FROM workflow_execution_admissions WHERE session_id=?1",
-                [source.as_str()],
+                params![source.as_str()],
                 |row| row.get(0),
             )
             .unwrap()
@@ -585,7 +586,7 @@ async fn instance_recovery_resumes_unchanged_and_rejects_missing_or_drifted_bind
                 admission["instanceBinding"]["sha256"] = json!("wrong");
             }
             let bytes = serde_json::to_vec(&admission).unwrap();
-            fixture.store.transaction(|tx| { tx.connection().execute("UPDATE workflow_execution_admissions SET admission_json=?1 WHERE session_id=?2", (&bytes, id.as_str())).unwrap(); Ok(()) }).unwrap();
+            fixture.store.transaction(|tx| { tx.connection().execute("UPDATE workflow_execution_admissions SET admission_json=?1 WHERE session_id=?2", params![&bytes, id.as_str()]).unwrap(); Ok(()) }).unwrap();
         }
         let before = fixture
             .store
@@ -675,7 +676,7 @@ async fn recovery_rejects_tampered_launch_overrides() {
                 admission["launchOverrides"]["maxConcurrency"] = json!(2);
             }
             let bytes = serde_json::to_vec(&admission).unwrap();
-            fixture.store.transaction(|tx| { tx.connection().execute("UPDATE workflow_execution_admissions SET admission_json=?1 WHERE session_id=?2", (&bytes, id.as_str())).unwrap(); Ok(()) }).unwrap();
+            fixture.store.transaction(|tx| { tx.connection().execute("UPDATE workflow_execution_admissions SET admission_json=?1 WHERE session_id=?2", params![&bytes, id.as_str()]).unwrap(); Ok(()) }).unwrap();
         } else {
             let mut snapshot = fixture.store.load(&id).unwrap();
             if tamper == "witness" {

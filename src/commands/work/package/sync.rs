@@ -1,6 +1,7 @@
 //! Idempotent `noko package sync` reconciliation and DB-sync hook wiring (D39 §5.2–§5.3).
 #![forbid(unsafe_code)]
 
+use noko_sqlitex::turso::params;
 use std::{
     collections::BTreeMap,
     io::ErrorKind,
@@ -272,7 +273,7 @@ pub(super) fn check_store_sync_hint(
             db.connection()
                 .query_row(
                     "SELECT lock_digest FROM package_sync_state WHERE store_scope = ?1 AND store_root = ?2",
-                    [scope.as_str(), root_str.as_str()],
+                    params![scope.as_str(), root_str.as_str()],
                     |row| row.get::<_, String>(0),
                 )
                 .ok()

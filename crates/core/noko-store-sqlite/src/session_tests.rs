@@ -7,11 +7,11 @@ use noko_session::{
     },
     store::{RuntimeTx, StoreError},
 };
+use noko_sqlitex::turso::params;
 use noko_workflow::model::WorkflowId;
-use rusqlite::{Connection, params};
 
-pub(crate) fn setup() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
+pub(crate) fn setup() -> crate::test_db::TestDb {
+    let conn = crate::test_db::TestDb::open_in_memory().unwrap();
     for schema in [
         session::SCHEMA,
         journal::SCHEMA,
@@ -61,7 +61,7 @@ fn snapshot_rollback_terminal_guard_and_identity_projection() {
     view.connection()
         .execute(
             "INSERT INTO work_attempts VALUES (?1)",
-            [snap.session_id.as_str()],
+            params![snap.session_id.as_str()],
         )
         .unwrap();
     snap.status = SessionStatus::Completed;
@@ -71,7 +71,7 @@ fn snapshot_rollback_terminal_guard_and_identity_projection() {
         view.save_snapshot_tx(&snap),
         Err(StoreError::TerminalSnapshotConflict)
     ));
-    tx.rollback().unwrap();
+    drop(tx);
     let count: i64 = conn
         .query_row("SELECT count(*) FROM workflow_runtime_snapshots", [], |r| {
             r.get(0)
@@ -110,7 +110,7 @@ fn journal_and_recursive_payload_release() {
     tx.connection()
         .execute(
             "UPDATE workflow_runtime_payloads SET payload=?1",
-            [b"bad".as_slice()],
+            params![b"bad".as_slice()],
         )
         .unwrap();
     assert!(matches!(
@@ -120,7 +120,7 @@ fn journal_and_recursive_payload_release() {
     journal::require_recovery(&tx, &key).unwrap();
     assert!(journal::ensure_child_allowed(&tx, &key).is_err());
     assert!(journal::advance(&tx, &key, NestedInvocationPhase::Delivered).is_err());
-    tx.connection().execute("INSERT INTO workflow_runtime_payloads VALUES (?1,'orphan1',X'01'),(?1,'orphan2',X'02')",[parent.as_str()]).unwrap();
+    tx.connection().execute("INSERT INTO workflow_runtime_payloads VALUES (?1,'orphan1',X'01'),(?1,'orphan2',X'02')",params![parent.as_str()]).unwrap();
     tx.connection()
         .execute(
             "INSERT INTO workflow_runtime_payload_refs VALUES (?1,'orphan1','orphan2')",
@@ -144,13 +144,13 @@ fn cancellation_requires_explicit_settlement_and_deletion_preserves_external_pay
     tx.connection()
         .execute(
             "INSERT INTO work_attempts VALUES(?1)",
-            [snap.session_id.as_str()],
+            params![snap.session_id.as_str()],
         )
         .unwrap();
     tx.connection()
         .execute(
             "INSERT INTO work_cancellations VALUES(?1,1,0)",
-            [snap.session_id.as_str()],
+            params![snap.session_id.as_str()],
         )
         .unwrap();
     snap.status = SessionStatus::Cancelled;
@@ -311,7 +311,7 @@ fn pinned_family_is_not_deleted() {
     tx.connection()
         .execute(
             "INSERT INTO definition_pins(session_id,version_id) VALUES (?1,1)",
-            [snap.session_id.as_str()],
+            params![snap.session_id.as_str()],
         )
         .unwrap();
     assert!(matches!(

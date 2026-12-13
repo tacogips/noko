@@ -68,9 +68,15 @@ fn store(dir: &Path, sessions: &[(&str, SessionStatus)]) {
 }
 
 fn sessions(dir: &Path) -> i64 {
-    noko_store_sqlite::Connection::open(dir.join("runtime-message-log.sqlite"))
-        .unwrap()
-        .query_row("SELECT count(*) FROM workflow_runtime_snapshots", [], |r| {
+    let db = noko_sqlitex::turso::Database::open(
+        &dir.join("runtime-message-log.sqlite"),
+        noko_sqlitex::turso::OpenMode::StrictReadOnly,
+        &noko_sqlitex::turso::SqliteOptions::read_only_default(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
+    db.connection()
+        .query_row("SELECT count(*) FROM workflow_runtime_snapshots", (), |r| {
             r.get(0)
         })
         .unwrap()
@@ -207,14 +213,20 @@ fn shared_riela_fixture_runs_and_gc_emits_riela_targets() {
             usize::from(!dry)
         );
     }
-    let remaining: i64 = noko_store_sqlite::Connection::open(env.database_path())
-        .unwrap()
-        .query_row(
-            "SELECT count(*) FROM workflow_runtime_snapshots",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let remaining: i64 = noko_sqlitex::turso::Database::open(
+        env.database_path(),
+        noko_sqlitex::turso::OpenMode::StrictReadOnly,
+        &noko_sqlitex::turso::SqliteOptions::read_only_default(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap()
+    .connection()
+    .query_row(
+        "SELECT count(*) FROM workflow_runtime_snapshots",
+        (),
+        |row| row.get(0),
+    )
+    .unwrap();
     assert_eq!(remaining, 0);
 }
 
@@ -369,10 +381,18 @@ fn riela_store(root: &Path, directory_mode: u32, database_mode: u32) -> PathBuf 
         Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/golden/interop/a-session/gen13.sql"),
     )
     .unwrap();
-    noko_store_sqlite::Connection::open(&database)
-        .unwrap()
-        .execute_batch(&sql)
-        .unwrap();
+    // Riela writes with SQLite, which accepts the stored generated columns
+    // Turso refuses; build the capture with the legacy SQLite engine.
+    noko_sqlitex::Database::open(
+        &database,
+        noko_sqlitex::OpenMode::ReadWriteCreate,
+        &noko_sqlitex::SqliteOptions::writable_default(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap()
+    .connection()
+    .execute_batch(&sql)
+    .unwrap();
     set_mode(&database, database_mode);
     records
 }
@@ -423,10 +443,13 @@ fn riela_store_is_refused_with_a_typed_message_and_left_unchanged() {
 }
 
 #[test]
-fn riela_store_with_private_permissions_can_be_migrated() {
+fn riela_store_with_private_permissions_is_refused_without_migration() {
+    // Turso cannot load Riela's stored generated columns, so even a private
+    // Riela store fails closed instead of being migrated (D41-03 note 1).
     let env = common::config_db::IsolatedNokoEnv::new();
     let records = riela_store(&env.root().join("sessions"), 0o700, 0o600);
     let database = records.join("runtime-message-log.sqlite");
+    let before = std::fs::read(&database).unwrap();
     env.set_config(&env.default_config_toml().replace(
         &format!("database = {:?}", env.database_path().to_string_lossy()),
         &format!("database = {:?}", database.to_string_lossy()),
@@ -437,23 +460,18 @@ fn riela_store_with_private_permissions_can_be_migrated() {
         .output()
         .unwrap();
     assert!(
-        listed.status.success(),
+        !listed.status.success(),
         "{}",
-        String::from_utf8_lossy(&listed.stderr)
+        String::from_utf8_lossy(&listed.stdout)
     );
     let output = env
         .command()
         .args(["gc", "--scope", "user", "--dry-run", "--output", "json"])
         .output()
         .unwrap();
-    let value = ok(&output);
-    assert_eq!(target(&value, "user")["status"], "completed");
-    assert!(
-        target(&value, "user")["results"]["beforeBytes"]
-            .as_u64()
-            .unwrap()
-            > 0
-    );
+    let value = report(&output);
+    assert_eq!(target(&value, "user")["status"], "failed", "{value}");
+    assert_eq!(std::fs::read(&database).unwrap(), before);
 }
 
 /// User and project stores, each holding one prunable session.
@@ -555,8 +573,9 @@ fn empty_messages_settings_follow_results() {
     ));
     private_dir(&project.join(".noko"));
     let database = local.join("runtime-message-log.sqlite");
-    noko_store_sqlite::Connection::open(&database)
+    noko_store_sqlite::schema::open_live_writable(&database)
         .unwrap()
+        .connection()
         .execute_batch(
             "CREATE TABLE workflow_messages(workflow_execution_id TEXT, payload_json TEXT, \
              artifact_refs_json TEXT, created_at TEXT); \
@@ -579,10 +598,16 @@ fn empty_messages_settings_follow_results() {
         .unwrap());
     assert_eq!(value["messages"]["state"], "followsResults", "{value}");
     assert_eq!(sessions(&local), 0);
-    let messages: i64 = noko_store_sqlite::Connection::open(&database)
-        .unwrap()
-        .query_row("SELECT count(*) FROM workflow_messages", [], |r| r.get(0))
-        .unwrap();
+    let messages: i64 = noko_sqlitex::turso::Database::open(
+        &database,
+        noko_sqlitex::turso::OpenMode::StrictReadOnly,
+        &noko_sqlitex::turso::SqliteOptions::read_only_default(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap()
+    .connection()
+    .query_row("SELECT count(*) FROM workflow_messages", (), |r| r.get(0))
+    .unwrap();
     assert_eq!(messages, 0);
 }
 

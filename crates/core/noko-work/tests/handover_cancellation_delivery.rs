@@ -1,7 +1,9 @@
 #![cfg(unix)]
 
+mod test_db;
 use chrono::{DateTime, Utc};
 use noko_session::model::{SessionId, SessionSnapshot, SessionStatus};
+use noko_sqlitex::turso::{TransactionBehavior, params};
 use noko_store_sqlite::{Tx, session};
 use noko_work::{
     attempt::{Attempt, AttemptEntry, AttemptLaunchMetadata},
@@ -15,9 +17,9 @@ use noko_work::{
     },
 };
 use noko_workflow::model::WorkflowId;
-use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::json;
 use std::{os::unix::fs::PermissionsExt, path::Path};
+use test_db::TestDb;
 
 fn now() -> DateTime<Utc> {
     "2026-12-01T04:00:00Z".parse().unwrap()
@@ -75,7 +77,7 @@ fn fixture(root: &Path) {
     });
     txn.execute(
         "INSERT INTO work_tasks VALUES('task','intent',1,5,'running',?1)",
-        [serde_json::to_string(&task).unwrap()],
+        params![serde_json::to_string(&task).unwrap()],
     )
     .unwrap();
     let attempt = Attempt {
@@ -100,11 +102,11 @@ fn fixture(root: &Path) {
         takeover_lineage: None,
         superseded_by_fence: None,
     };
-    txn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES('session','attempt','task','running',1,'nodeStarted',?1)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
+    txn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES('session','attempt','task','running',1,'nodeStarted',?1)", params![serde_json::to_string(&attempt).unwrap()]).unwrap();
     txn.execute("INSERT INTO work_leases(session_id,fence,state,expires_at) VALUES('session',5,'active','2026-12-01T04:01:00Z')", []).unwrap();
     txn.execute(
         "INSERT INTO work_evidence VALUES('evidence-placement-attempt','task','session',?1)",
-        [json!({"kind":"placement","hostId":"host"}).to_string()],
+        params![json!({"kind":"placement","hostId":"host"}).to_string()],
     )
     .unwrap();
     let id = SessionId::new("session").unwrap();
@@ -128,8 +130,8 @@ fn fixture(root: &Path) {
     txn.commit().unwrap();
 }
 
-fn connection(root: &Path) -> Connection {
-    Connection::open(root.join("runtime-message-log.sqlite")).unwrap()
+fn connection(root: &Path) -> TestDb {
+    TestDb::open(root.join("runtime-message-log.sqlite")).unwrap()
 }
 
 fn persist(root: &Path, immediate: bool) {
@@ -159,7 +161,7 @@ fn only_committed_request_is_visible_after_reopen() {
             .unwrap()
             .is_none()
     );
-    txn.rollback().unwrap();
+    drop(txn);
     assert!(
         request::committed_immediate_cancellation(&root, admission())
             .unwrap()

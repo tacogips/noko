@@ -1,5 +1,6 @@
 //! Transactional JSON key-value storage.
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use crate::sql::Db;
+use noko_sqlitex::turso::{OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -22,9 +23,18 @@ pub enum KvError {
     #[error("operation cancelled")]
     Cancelled,
     #[error("database error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[from] noko_sqlitex::turso::SqlitexError),
     #[error("invalid stored JSON: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl From<crate::sql::OpenError> for KvError {
+    fn from(error: crate::sql::OpenError) -> Self {
+        match error {
+            crate::sql::OpenError::UnsupportedVersion(_) => Self::UnsupportedSchema,
+            crate::sql::OpenError::Sqlite(error) => Self::Sqlite(error),
+        }
+    }
 }
 
 /// One JSON entry returned by a prefix scan.
@@ -64,27 +74,44 @@ impl KvStore {
             path: root.join(format!("{store_id}.sqlite")),
         })
     }
-    fn open(&self) -> Result<Connection, KvError> {
+    fn open(&self) -> Result<Db, KvError> {
         self.open_with_timeout(Duration::from_millis(5_000))
     }
-    fn open_with_timeout(&self, timeout: Duration) -> Result<Connection, KvError> {
-        let mut conn = Connection::open_with_flags(
+    fn open_with_timeout(&self, timeout: Duration) -> Result<Db, KvError> {
+        // A concurrent creator may publish the table while this connection waits
+        // for the write lock; Turso then fails the transaction closed, so retry.
+        let mut attempts = 0;
+        loop {
+            match self.open_once(timeout) {
+                Err(KvError::Sqlite(error)) if error.is_schema_changed() && attempts < 3 => {
+                    attempts += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+    fn open_once(&self, timeout: Duration) -> Result<Db, KvError> {
+        // Greenfield WAL mode: the facade enables multi-process WAL on open.
+        let _first_use = crate::sql::first_use_guard(&self.path);
+        let mut conn = crate::sql::open_writable(
             &self.path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            true,
+            timeout,
+            crate::sql::SupportedVersions {
+                min: 0,
+                max: 0,
+                empty_zero: false,
+            },
         )?;
-        conn.busy_timeout(timeout)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version != 0 {
             return Err(KvError::UnsupportedSchema);
         }
-        conn.pragma_update(None, "journal_mode", "DELETE")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS kv_entries (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '', PRIMARY KEY(scope, key));")?;
         let columns = {
             let mut statement = tx.prepare("PRAGMA table_info(kv_entries)")?;
-            let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+            let columns = statement.query_map((), |row| row.get::<_, String>(1))?;
             columns.collect::<Result<Vec<_>, _>>()?
         };
         for column in ["created_at", "updated_at"] {
@@ -281,12 +308,7 @@ impl KvStore {
                 return Err(KvError::Cancelled);
             }
             match operation() {
-                Err(KvError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
-                    if matches!(
-                        error.code,
-                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                    ) && Instant::now() < deadline =>
-                {
+                Err(KvError::Sqlite(error)) if error.is_busy() && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 result => return result,

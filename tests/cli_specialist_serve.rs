@@ -1,3 +1,4 @@
+use noko_sqlitex::turso::params;
 use std::{
     path::Path,
     process::{Command, Output},
@@ -136,7 +137,7 @@ fn reconcile_modes_update_fenced_state() {
         String::from_utf8_lossy(&dispatch.stderr)
     );
     let (outbox, receipt, dispatch_state, task_state): (String, String, String, String) = store.immediate(|tx| {
-        Ok(tx.connection().query_row("SELECT o.state,o.remote_receipt_id,d.state,t.state FROM specialist_outbox o JOIN specialist_dispatches d ON d.task_id=o.task_id JOIN specialist_tasks t ON t.task_id=o.task_id WHERE o.event_id=?1", [&head.event_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?)
+        Ok(tx.connection().query_row("SELECT o.state,o.remote_receipt_id,d.state,t.state FROM specialist_outbox o JOIN specialist_dispatches d ON d.task_id=o.task_id JOIN specialist_tasks t ON t.task_id=o.task_id WHERE o.event_id=?1", params![&head.event_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?)
     }).unwrap();
     assert_eq!(
         (
@@ -296,7 +297,7 @@ fn interrupt_stops_service_and_releases_lease() {
         let held = store.immediate(|tx| {
             Ok(tx.connection().query_row(
                 "SELECT holder IS NOT NULL FROM specialist_service_leases WHERE name='noko-specialist'",
-                [], |row| row.get::<_, bool>(0),
+                [], |row| row.get::<_, i64>(0).map(|v| v != 0),
             )?)
         }).unwrap();
         if held {

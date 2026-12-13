@@ -1,6 +1,6 @@
+use noko_sqlitex::turso::{OptionalExtension, params};
 use noko_store_sqlite::Tx;
 use ring::digest::{Context, SHA256};
-use rusqlite::{OptionalExtension, params};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskStatus {
@@ -10,7 +10,7 @@ pub struct TaskStatus {
     pub version: i64,
 }
 
-pub fn init_status_schema_tx(tx: &mut Tx<'_>) -> rusqlite::Result<()> {
+pub fn init_status_schema_tx(tx: &mut Tx<'_>) -> Result<(), noko_sqlitex::turso::SqlitexError> {
     tx.connection().execute_batch(
         "CREATE TABLE IF NOT EXISTS specialist_provider_cursors (
         provider TEXT PRIMARY KEY, cursor TEXT NOT NULL
@@ -24,7 +24,7 @@ pub fn recent_tasks_tx(
     tx: &Tx<'_>,
     principal: &str,
     task_id: Option<&str>,
-) -> rusqlite::Result<Vec<TaskStatus>> {
+) -> Result<Vec<TaskStatus>, noko_sqlitex::turso::SqlitexError> {
     let mut stmt = tx.connection().prepare("SELECT task_id,state,owner,version FROM specialist_tasks
         WHERE principal=?1 AND (?2 IS NULL OR task_id=?2) ORDER BY created_at DESC,task_id DESC LIMIT 20")?;
     stmt.query_map(params![principal, task_id], |r| {
@@ -53,7 +53,11 @@ pub fn deterministic_id(parts: &[&str]) -> String {
         .collect()
 }
 
-pub fn set_cursor_tx(tx: &mut Tx<'_>, provider: &str, cursor: &str) -> rusqlite::Result<()> {
+pub fn set_cursor_tx(
+    tx: &mut Tx<'_>,
+    provider: &str,
+    cursor: &str,
+) -> Result<(), noko_sqlitex::turso::SqlitexError> {
     tx.connection().execute(
         "INSERT INTO specialist_provider_cursors(provider,cursor) VALUES(?1,?2)
         ON CONFLICT(provider) DO UPDATE SET cursor=excluded.cursor",
@@ -62,11 +66,14 @@ pub fn set_cursor_tx(tx: &mut Tx<'_>, provider: &str, cursor: &str) -> rusqlite:
     Ok(())
 }
 
-pub fn get_cursor_tx(tx: &Tx<'_>, provider: &str) -> rusqlite::Result<Option<String>> {
+pub fn get_cursor_tx(
+    tx: &Tx<'_>,
+    provider: &str,
+) -> Result<Option<String>, noko_sqlitex::turso::SqlitexError> {
     tx.connection()
         .query_row(
             "SELECT cursor FROM specialist_provider_cursors WHERE provider=?1",
-            [provider],
+            params![provider],
             |r| r.get(0),
         )
         .optional()
@@ -82,7 +89,7 @@ pub fn enqueue_continuation_tx(
         .connection()
         .query_row(
             "SELECT task_id,payload FROM specialist_continuations WHERE id=?1",
-            [id],
+            params![id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;

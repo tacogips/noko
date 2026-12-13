@@ -78,6 +78,7 @@ unsafe_code = "forbid"
 all = "deny"
 
 [workspace.dependencies]
+turso = { version = "=0.8.4", default-features = false, features = ["pure-rust-crypto"] }
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
 crossterm = { version = "=0.29.0" }
 yamux = { version = "=0.13.10" }
@@ -173,6 +174,9 @@ debug = 0
 
 # The bundled SQLite amalgamation and the hashing/regex cores dominate test runtime when
 # built at opt-level 0. They compile once and are cached, so optimize them in dev builds.
+[profile.dev.package.turso_core]
+opt-level = 3
+
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
 
@@ -206,6 +210,7 @@ name = "noko"
 path = "src/lib.rs"
 
 [dependencies]
+noko-sqlitex = { version = "0.1", path = "crates/foundation/noko-sqlitex" }
 noko-tasks = { version = "0.1", path = "crates/services/noko-tasks" }
 noko-knowledge = { version = "0.1", path = "crates/services/noko-knowledge" }
 noko-search = { version = "0.1", path = "crates/services/noko-search" }

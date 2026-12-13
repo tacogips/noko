@@ -114,7 +114,7 @@ fn recovery_and_legacy_fences_survive_reopen() {
             tx.connection()
                 .execute(
                     "UPDATE workflow_nested_invocations SET entry_json=?1 WHERE invocation_key=?2",
-                    rusqlite::params![legacy.to_string(), req.key.0],
+                    noko_sqlitex::turso::params![legacy.to_string(), req.key.0],
                 )
                 .unwrap();
             Ok(())
@@ -362,9 +362,8 @@ fn strict_read_only_does_not_create_sidecars() {
 fn strict_read_only_reads_live_wal_without_mutating_root() {
     let root = tempfile::tempdir().unwrap();
     drop(open(&root));
-    let path = root.path().join("runtime-message-log.sqlite");
-    let writer = rusqlite::Connection::open(&path).unwrap();
-    writer.execute_batch("PRAGMA wal_autocheckpoint=0; CREATE TABLE wal_probe(v); INSERT INTO wal_probe VALUES(42)").unwrap();
+    let writer = schema::open(&root.path().canonicalize().unwrap()).unwrap();
+    writer.connection().execute_batch("PRAGMA wal_autocheckpoint=0; CREATE TABLE wal_probe(v); INSERT INTO wal_probe VALUES(42)").unwrap();
     let wal = root.path().join("runtime-message-log.sqlite-wal");
     assert!(std::fs::metadata(&wal).unwrap().len() > 0);
     let files = || -> std::collections::BTreeMap<_, _> {
@@ -372,7 +371,10 @@ fn strict_read_only_reads_live_wal_without_mutating_root() {
             .unwrap()
             .map(|entry| {
                 let entry = entry.unwrap();
-                let bytes = if entry.file_type().unwrap().is_dir() {
+                // The shared WAL index is live shared memory; pin it by presence only.
+                let bytes = if entry.file_type().unwrap().is_dir()
+                    || entry.file_name().to_string_lossy().ends_with("-tshm")
+                {
                     None
                 } else {
                     Some(std::fs::read(entry.path()).unwrap())
@@ -393,7 +395,7 @@ fn strict_read_only_reads_live_wal_without_mutating_root() {
     assert!(
         read_only
             .connection()
-            .execute("INSERT INTO wal_probe VALUES(3)", [])
+            .execute("INSERT INTO wal_probe VALUES(3)", ())
             .is_err()
     );
     assert_eq!(files(), before);

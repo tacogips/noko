@@ -8,6 +8,7 @@ use noko_session::{
     model::{SessionId, SessionSnapshot, SessionStatus},
     store::{RuntimeTx, SessionStore},
 };
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::SqliteStore;
 use noko_work::{
     attempt::{Attempt, AttemptEntry, AttemptLaunchMetadata},
@@ -134,7 +135,7 @@ pub(crate) fn fixture(root: &Path) -> SqliteStore {
     conn
         .execute(
             "INSERT INTO work_tasks VALUES('task','intent',1,5,'running',?1)",
-            [serde_json::to_string(&task).unwrap()],
+            params![serde_json::to_string(&task).unwrap()],
         )
         .unwrap();
     let attempt = Attempt {
@@ -159,11 +160,11 @@ pub(crate) fn fixture(root: &Path) -> SqliteStore {
         takeover_lineage: None,
         superseded_by_fence: None,
     };
-    conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES('source-session','source-attempt','task','prepared',4,'authorized',?1)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
+    conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES('source-session','source-attempt','task','prepared',4,'authorized',?1)", params![serde_json::to_string(&attempt).unwrap()]).unwrap();
     conn
         .execute(
             "INSERT INTO work_leases VALUES('source-session',5,'active',?1,'2026-12-01T04:10:00Z')",
-            [lease::credential_digest(SOURCE_TOKEN)],
+            params![lease::credential_digest(SOURCE_TOKEN)],
         )
         .unwrap();
     let mut packet = DurablePacket::new(HandoverContract {
@@ -369,7 +370,7 @@ async fn timeout_admission_rejects_before_takeover_reservation() {
             let admission = serde_json::to_vec(&json!({"version":2,"defaultTimeoutMs":1})).unwrap();
             conn.execute(
                 "INSERT INTO workflow_execution_admissions VALUES('source-session',1,?1)",
-                [admission],
+                params![admission],
             )
             .unwrap();
             Ok(())
@@ -427,7 +428,7 @@ async fn sealed_checkpoint_failure_is_a_conflict_without_lease_or_packet_disclos
         let changed = tx.connection().execute(
             "UPDATE work_handovers SET payload_json=?1,digest=?2
              WHERE id='handover' AND task_id='task' AND session_id='source-session' AND status='sealed'",
-            [serde_json::to_string(&legacy_packet).unwrap(), legacy_packet.digest.clone()],
+            params![serde_json::to_string(&legacy_packet).unwrap(), legacy_packet.digest.clone()],
         ).unwrap();
         assert_eq!(changed, 1);
         Ok(())
@@ -668,13 +669,13 @@ fn successor_state(
                 "SELECT json_array(session_id, attempt_id, task_id, state, generation, launch_phase,
                     launch_token_digest, authorized_at, node_started_at, payload_json, superseded_by_fence)
                  FROM work_attempts WHERE attempt_id=?1 AND session_id=?2",
-                [attempt_id, session_id.as_str()],
+                params![attempt_id, session_id.as_str()],
                 |row| row.get(0),
             ).unwrap();
             let lease = conn.query_row(
                 "SELECT json_array(session_id, fence, state, credential_digest, expires_at)
                  FROM work_leases WHERE session_id=?1",
-                [session_id.as_str()],
+                params![session_id.as_str()],
                 |row| row.get(0),
             ).unwrap();
             Ok(SuccessorState {
@@ -732,8 +733,8 @@ async fn assert_fresh_report_rejects_mismatched_evidence(
                     .connection()
                     .query_row(
                         "SELECT EXISTS (SELECT 1 FROM work_evidence WHERE id=?1)",
-                        [&receipt_id],
-                        |row| row.get::<_, bool>(0),
+                        params![&receipt_id],
+                        |row| row.get::<_, i64>(0).map(|v| v != 0),
                     )
                     .unwrap())
             })

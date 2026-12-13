@@ -96,3 +96,49 @@ pub fn note(text: &str, topic: Option<&str>) -> UpsertNote {
         human_override: false,
     }
 }
+
+/// Opens an existing database file writable through the Turso facade.
+///
+/// Foreign keys are off to match the raw fixture edits these tests perform.
+pub fn open_rw(path: &std::path::Path) -> noko_sqlitex::turso::Database {
+    noko_sqlitex::turso::Database::open(
+        path,
+        noko_sqlitex::turso::OpenMode::ReadWriteExisting,
+        &noko_sqlitex::turso::SqliteOptions {
+            require_jsonb: false,
+            enable_foreign_keys: false,
+            ..noko_sqlitex::turso::SqliteOptions::default()
+        },
+        Default::default(),
+    )
+    .unwrap()
+}
+
+/// Folds the WAL into the main file and closes, so peers (including
+/// non-Turso engines) observe the edits without replaying Turso WAL frames.
+pub fn checkpoint_and_close(db: noko_sqlitex::turso::Database) {
+    let (busy, log, checkpointed): (i64, i64, i64) = db
+        .connection()
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(busy, 0, "checkpoint blocked");
+    assert_eq!(log, checkpointed, "checkpoint incomplete");
+    drop(db);
+}
+
+/// Opens a database file for non-mutating inspection.
+pub fn open_ro(path: &std::path::Path) -> noko_sqlitex::turso::Database {
+    noko_sqlitex::turso::Database::open(
+        path,
+        noko_sqlitex::turso::OpenMode::StrictReadOnly,
+        &noko_sqlitex::turso::SqliteOptions {
+            require_jsonb: false,
+            enable_foreign_keys: false,
+            ..noko_sqlitex::turso::SqliteOptions::read_only_default()
+        },
+        Default::default(),
+    )
+    .unwrap()
+}

@@ -1,4 +1,5 @@
 use super::*;
+use noko_sqlitex::turso::params;
 use std::collections::BTreeSet;
 
 #[test]
@@ -81,7 +82,7 @@ fn operator_move_handover_is_projected() {
     store.store.immediate_transaction(|tx| {
             tx.connection().execute(
                 "INSERT INTO work_handovers(id,task_id,session_id,payload_json,digest,status) VALUES('3','1','2',?1,'digest','sealed')",
-                [r#"{"reason":{"kind":"operatorMove"}}"#],
+                params![r#"{"reason":{"kind":"operatorMove"}}"#],
             ).unwrap();
             Ok(())
         }).unwrap();
@@ -184,10 +185,12 @@ fn nonnumeric_task_round_trips_through_fence_operation() {
     let mut store = WorkStore::new().unwrap();
     store.store.immediate_transaction(|tx| {
         tx.connection().execute_batch(
-            "PRAGMA defer_foreign_keys=ON;\
-             UPDATE work_tasks SET id='task-alpha',payload_json=json_set(payload_json,'$.id','task-alpha') WHERE id='1';\
+            // Turso enforces foreign keys immediately (no `defer_foreign_keys`),
+            // so re-key the task by insert, re-point, then delete.
+            "INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) SELECT 'task-alpha',intent_id,version,fence,state,json_set(payload_json,'$.id','task-alpha') FROM work_tasks WHERE id='1';\
              UPDATE work_attempts SET task_id='task-alpha',attempt_id='attempt-alpha',payload_json=json_set(payload_json,'$.taskId','task-alpha','$.id','attempt-alpha') WHERE task_id='1';\
-             UPDATE work_evidence SET task_id='task-alpha' WHERE task_id='1';"
+             UPDATE work_evidence SET task_id='task-alpha' WHERE task_id='1';\
+             DELETE FROM work_tasks WHERE id='1';"
         ).unwrap();
         Ok(())
     }).unwrap();
@@ -228,7 +231,7 @@ fn seal_then_takeover_succeeds_with_authorized_fixture() {
     store.store.immediate_transaction(|tx| {
         tx.connection().execute(
             "UPDATE work_tasks SET payload_json=json_set(payload_json,'$.plan',json(?1)) WHERE id='1'",
-            [r#"{"kind":"workflow","workflow":{"name":"workflow"}}"#],
+            params![r#"{"kind":"workflow","workflow":{"name":"workflow"}}"#],
         ).unwrap();
         Ok(())
     }).unwrap();

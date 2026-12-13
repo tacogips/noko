@@ -7,7 +7,7 @@ use noko_session::{
     ExecutionId, ExecutionStatus, FailureKind, INTERRUPTION_ACKNOWLEDGEMENT_KEY, InterruptedStep,
     SessionSnapshot, SessionStatus, StoreError,
 };
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 
 /// A Work attempt ends only through its own lease and report lifecycle, never
 /// through run recovery, so recovery refuses it before touching any claim.
@@ -77,7 +77,7 @@ impl SqliteStore {
                 .query_row(
                     "SELECT settled=0 FROM workflow_attempt_proofs WHERE session_id=?1 AND attempt_id=?2",
                     params![snapshot.session_id.as_str(), execution.execution_id.as_str()],
-                    |row| row.get(0),
+                    |row| row.get::<_, i64>(0).map(|v| v != 0),
                 )
                 .optional()
                 .map_err(backend)

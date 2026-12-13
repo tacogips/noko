@@ -1,5 +1,6 @@
 #![cfg(unix)]
 use noko_session::SessionId;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{SqliteStore, schema};
 use std::{
     os::unix::fs::PermissionsExt,
@@ -19,7 +20,7 @@ fn authority_is_exclusive_fenced_and_durable() {
             tx.connection()
                 .execute(
                     "INSERT INTO workflow_runtime_snapshots VALUES (?1,?1,NULL,'{}')",
-                    [id.as_str()],
+                    params![id.as_str()],
                 )
                 .unwrap();
             Ok(())
@@ -63,7 +64,7 @@ fn authority_is_exclusive_fenced_and_durable() {
     assert!(!reopened.reserve_monitor_restart(&id, epoch, 3).unwrap());
     assert!(reopened.release_monitor(&id, next.epoch).unwrap());
     reopened.immediate_transaction(|tx| {
-        tx.connection().execute("UPDATE workflow_runtime_snapshots SET header_json='changed' WHERE session_id=?1", [id.as_str()]).unwrap();
+        tx.connection().execute("UPDATE workflow_runtime_snapshots SET header_json='changed' WHERE session_id=?1", params![id.as_str()]).unwrap();
         Ok(())
     }).unwrap();
     assert!(!reopened.monitor_escalation_unchanged(&id).unwrap());

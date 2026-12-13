@@ -1,6 +1,7 @@
 #![cfg(unix)]
 use chrono::{TimeDelta, Utc};
 use noko_session::model::{SessionId, SessionSnapshot, SessionStatus};
+use noko_sqlitex::turso::{TransactionBehavior::Immediate, params};
 use noko_store_sqlite::{Tx, session};
 use noko_work::{
     enums::TaskState,
@@ -14,7 +15,6 @@ use noko_work::{
     },
 };
 use noko_workflow::model::WorkflowId;
-use rusqlite::{TransactionBehavior::Immediate, params};
 use serde_json::json;
 
 #[test]
@@ -50,7 +50,7 @@ fn start_claim_is_exact_atomic_and_survives_reopen() {
     });
     txn.execute(
         "INSERT INTO work_tasks VALUES('task','intent',1,0,'ready',?1)",
-        [serde_json::to_string(&task).unwrap()],
+        params![serde_json::to_string(&task).unwrap()],
     )
     .unwrap();
     let id = SessionId::new("session").unwrap();
@@ -128,7 +128,7 @@ fn start_claim_is_exact_atomic_and_survives_reopen() {
     assert_eq!(count, 0);
     txn.execute(
         "DELETE FROM workflow_runtime_snapshots WHERE session_id=?1",
-        [id.as_str()],
+        params![id.as_str()],
     )
     .unwrap();
     let attempt = start::reserve_and_admit(&Tx::new(&txn), input()).unwrap();
@@ -137,7 +137,7 @@ fn start_claim_is_exact_atomic_and_survives_reopen() {
     let (phase, owner, generation): (String, String, String) = txn
         .query_row(
             "SELECT phase,owner,generation FROM workflow_session_claims WHERE session_id=?1",
-            [id.as_str()],
+            params![id.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
@@ -148,7 +148,7 @@ fn start_claim_is_exact_atomic_and_survives_reopen() {
     let admission: Vec<u8> = txn
         .query_row(
             "SELECT admission_json FROM workflow_execution_admissions WHERE session_id=?1",
-            [id.as_str()],
+            params![id.as_str()],
             |r| r.get(0),
         )
         .unwrap();
@@ -175,7 +175,7 @@ fn start_claim_is_exact_atomic_and_survives_reopen() {
         .connection()
         .query_row(
             "SELECT count(*) FROM workflow_session_claims WHERE session_id=?1 AND phase='reserved'",
-            [id.as_str()],
+            params![id.as_str()],
             |r| r.get(0),
         )
         .unwrap();
@@ -207,7 +207,7 @@ fn start_claim_is_exact_atomic_and_survives_reopen() {
     let phase: String = txn
         .query_row(
             "SELECT phase FROM workflow_session_claims WHERE session_id=?1",
-            [id.as_str()],
+            params![id.as_str()],
             |r| r.get(0),
         )
         .unwrap();
@@ -248,7 +248,7 @@ fn full_rerun_requires_current_authority_and_budget() {
     });
     txn.execute(
         "INSERT INTO work_tasks VALUES('task','intent',1,0,'ready',?1)",
-        [serde_json::to_string(&task).unwrap()],
+        params![serde_json::to_string(&task).unwrap()],
     )
     .unwrap();
     let id = SessionId::new("session").unwrap();
@@ -304,7 +304,7 @@ fn full_rerun_requires_current_authority_and_budget() {
     let mut first = start::reserve_and_admit(&Tx::new(&txn), input()).unwrap();
     first.state = noko_work::enums::AttemptState::Reconciled;
     first.superseded_by_fence = Some(2);
-    txn.execute("UPDATE work_attempts SET state='reconciled',superseded_by_fence=2,payload_json=?1 WHERE attempt_id='attempt'", [serde_json::to_string(&first).unwrap()]).unwrap();
+    txn.execute("UPDATE work_attempts SET state='reconciled',superseded_by_fence=2,payload_json=?1 WHERE attempt_id='attempt'", params![serde_json::to_string(&first).unwrap()]).unwrap();
     txn.execute(
         "UPDATE work_leases SET state='released' WHERE session_id='session'",
         [],
@@ -315,7 +315,7 @@ fn full_rerun_requires_current_authority_and_budget() {
     task.fence = 2;
     txn.execute(
         "UPDATE work_tasks SET state='needsDecision',version=3,fence=2,payload_json=?1 WHERE id='task'",
-        [serde_json::to_string(&task).unwrap()],
+        params![serde_json::to_string(&task).unwrap()],
     )
     .unwrap();
     let repeat_decision = DecisionId::new("repeat-decision").unwrap();
@@ -377,14 +377,14 @@ fn full_rerun_requires_current_authority_and_budget() {
     });
     txn.execute(
         "UPDATE work_tasks SET payload_json=?1 WHERE id='task'",
-        [serde_json::to_string(&task).unwrap()],
+        params![serde_json::to_string(&task).unwrap()],
     )
     .unwrap();
     assert!(start::reserve_and_admit(&Tx::new(&txn), repeat(3)).is_err());
     task.guard.budget = None;
     txn.execute(
         "UPDATE work_tasks SET payload_json=?1 WHERE id='task'",
-        [serde_json::to_string(&task).unwrap()],
+        params![serde_json::to_string(&task).unwrap()],
     )
     .unwrap();
     session::create_new(&Tx::new(&txn), &next).unwrap();

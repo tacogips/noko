@@ -3,6 +3,7 @@ use crate::{
     pool::OraclePool,
     protocol::{OracleReply, OracleRequest},
 };
+use noko_sqlitex::turso::params;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{path::Path, time::Duration};
@@ -59,21 +60,21 @@ fn release_projected(
             for id in payloads {
                 c.execute(
                     "INSERT INTO workflow_runtime_payloads VALUES('root',?1,X'01')",
-                    [id.to_string()],
+                    params![id.to_string()],
                 )
                 .map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
             }
             for (i, id) in direct.iter().enumerate() {
                 c.execute(
                     "INSERT INTO workflow_runtime_executions VALUES('session',?1,'root',?2)",
-                    [i.to_string(), id.to_string()],
+                    params![i.to_string(), id.to_string()],
                 )
                 .map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
             }
             for (parent, child) in edges {
                 c.execute(
                     "INSERT INTO workflow_runtime_payload_refs VALUES('root',?1,?2)",
-                    [parent.to_string(), child.to_string()],
+                    params![parent.to_string(), child.to_string()],
                 )
                 .map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
             }
@@ -512,13 +513,13 @@ fn family_projected(
                 tx.connection()
                     .execute(
                         "INSERT INTO definition_pins(session_id,version_id) VALUES (?1,1)",
-                        [id.to_string()],
+                        params![id.to_string()],
                     )
                     .map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
             }
             let c = tx.connection();
             let mut stmt = c.prepare("SELECT session_id, parent_session_id, EXISTS(SELECT 1 FROM definition_pins p WHERE p.session_id = s.session_id) FROM workflow_runtime_snapshots s ORDER BY session_id").map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?))).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?.collect::<Result<Vec<_>, _>>().map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2).map(|v| v != 0)?))).map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?.collect::<Result<Vec<_>, _>>().map_err(|e| noko_session::store::StoreError::Backend(e.to_string()))?;
             let mut table = Vec::new();
             for (id, parent, pinned) in rows {
                 let session_id = SessionId::new(id.clone()).map_err(|_| noko_session::store::StoreError::InvalidId)?;

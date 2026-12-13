@@ -6,7 +6,7 @@ use noko_session::{
     NestedInvocation, NestedInvocationKind, NestedReservation, PinnedCallee, SessionSnapshot,
     SessionStatus, StoreError,
 };
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use std::collections::HashSet;
 
 fn invalid() -> StoreError {
@@ -35,7 +35,7 @@ pub(crate) fn guard(
     generation: &str,
 ) -> Result<(), StoreError> {
     attempt_proof::check_claim(tx, expected, owner, generation)?;
-    let active: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND owner=?2 AND generation=?3 AND phase='active' AND execution_id=?4)", params![expected.session_id.as_str(), owner, generation, wave.execution.as_str()], |r| r.get(0)).map_err(backend)?;
+    let active: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND owner=?2 AND generation=?3 AND phase='active' AND execution_id=?4)", params![expected.session_id.as_str(), owner, generation, wave.execution.as_str()], |r| r.get::<_, i64>(0).map(|v| v != 0)).map_err(backend)?;
     if !active
         || !expected
             .executions
@@ -220,7 +220,7 @@ impl SqliteStore {
             attempt_proof::require_settled(tx, &expected.session_id, owner)?;
             let settled: bool = tx.connection().query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_attempt_proofs p JOIN workflow_session_claims c ON c.session_id=p.session_id AND c.owner=p.owner AND c.execution_id=p.attempt_id WHERE p.session_id=?1 AND p.owner=?2 AND p.attempt_id=?3 AND p.settled=1 AND c.phase='active')",
-                params![expected.session_id.as_str(), owner, execution.as_str()], |row| row.get(0),
+                params![expected.session_id.as_str(), owner, execution.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(backend)?;
             if !settled { return Err(invalid()); }
             attempt_proof::fence_claims_in(tx, &expected.session_id)?;
@@ -303,7 +303,7 @@ impl SqliteStore {
                 params![expected.session_id.as_str(), owner, generation, wave.execution.as_str()],
             ).map_err(backend)?;
             guard(tx, expected, wave, owner, generation)?;
-            let exists: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM workflow_local_fanout_waves WHERE parent_session_id=?1 AND execution_id=?2 AND group_id=?3)", params![expected.session_id.as_str(),wave.execution.as_str(),wave.group], |r| r.get(0)).map_err(backend)?;
+            let exists: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM workflow_local_fanout_waves WHERE parent_session_id=?1 AND execution_id=?2 AND group_id=?3)", params![expected.session_id.as_str(),wave.execution.as_str(),wave.group], |r| r.get::<_, i64>(0).map(|v| v != 0)).map_err(backend)?;
             if exists {
                 pinned(tx, expected, wave)?;
                 return verify_prepared_wave(tx, wave, callee.as_ref());
@@ -496,8 +496,8 @@ pub(crate) fn reject_generic(tx: &Tx<'_>, key: &InvocationKey) -> Result<(), Sto
         .connection()
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM workflow_local_fanout_branches WHERE invocation_key=?1)",
-            [&key.0],
-            |r| r.get(0),
+            params![&key.0],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(backend)?;
     if exists { Err(invalid()) } else { Ok(()) }

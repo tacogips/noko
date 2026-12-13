@@ -3,7 +3,7 @@ use super::{SqliteStore, admission, backend, load_owned};
 use noko_session::{
     ExecutionStatus, FailureKind, SessionId, SessionSnapshot, SessionStatus, StoreError,
 };
-use rusqlite::params;
+use noko_sqlitex::turso::params;
 use serde_json::{Value, json};
 
 impl SqliteStore {
@@ -28,7 +28,7 @@ impl SqliteStore {
             crate::attempt_proof::require_settled(tx, id, owner)?;
             let busy: bool = tx.connection().query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND phase != 'released') OR EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?1 AND (pending OR pending_handover))",
-                [id.as_str()], |row| row.get(0),
+                params![id.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(backend)?;
             if busy { return Err(StoreError::InvocationConflict); }
             let mut admitted = admission::read(tx, id)?.ok_or(StoreError::InvocationConflict)?;
@@ -46,7 +46,7 @@ impl SqliteStore {
             let admission_bytes = admission::encode(&admitted)?;
             let header: String = tx.connection().query_row(
                 "SELECT header_json FROM workflow_runtime_snapshots WHERE session_id=?1",
-                [id.as_str()], |row| row.get(0),
+                params![id.as_str()], |row| row.get(0),
             ).map_err(backend)?;
             let mut header: Value = serde_json::from_str(&header).map_err(backend)?;
             let witness = header.pointer_mut("/metadata/_nokoRecoveryWitness/maxSteps").ok_or(StoreError::InvocationConflict)?;

@@ -337,8 +337,16 @@ fn replay_store(v: &Value) -> Result<Value, AdapterError> {
         .map_err(|e| AdapterError::Domain(e.to_string()))?;
     let dir = tempfile::tempdir().map_err(|e| AdapterError::Rust(e.to_string()))?;
     let path = dir.path().join("replay.sqlite");
-    let db = noko_store_sqlite::Connection::open(&path)
-        .map_err(|e| AdapterError::Rust(e.to_string()))?;
+    // The replay store belongs to the webhooky plugin, which stays on the legacy
+    // SQLite engine until its own migration wave; one engine per live file.
+    let handle = noko_sqlitex::Database::open(
+        &path,
+        noko_sqlitex::OpenMode::ReadWriteCreate,
+        &noko_sqlitex::SqliteOptions::writable_default(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .map_err(|e| AdapterError::Rust(e.to_string()))?;
+    let db = handle.connection();
     db.execute("CREATE TABLE replay (source_id TEXT NOT NULL, replay_id TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(source_id, replay_id))", []).map_err(|e| AdapterError::Rust(e.to_string()))?;
     for entry in entries {
         let expiry = crate::canon::decode_i64(field(entry, "expiresAt")?)
@@ -354,7 +362,7 @@ fn replay_store(v: &Value) -> Result<Value, AdapterError> {
         .map_err(|e| AdapterError::Domain(e.to_string()))?;
     }
     if v.get("inp").is_none() {
-        return prune_probe(v, &db, &path, cap, entries.len());
+        return prune_probe(v, &handle, &path, cap, entries.len());
     }
     let input = field(v, "inp")?;
     let p = field(input, "profile")?;
@@ -524,7 +532,7 @@ fn replay_relation(_: &Value, actual: &Value, expected: &Value) -> bool {
 
 fn prune_probe(
     v: &Value,
-    db: &noko_store_sqlite::Connection,
+    handle: &noko_sqlitex::Database,
     path: &std::path::Path,
     cap: usize,
     size: usize,
@@ -538,6 +546,7 @@ fn prune_probe(
     let retention = skew.checked_mul(2).ok_or_else(|| {
         AdapterError::Domain("negative probe timestamp exceeds retention range".into())
     })?;
+    let db = handle.connection();
     let source = "formal_probe_source";
     let exists: bool = db
         .query_row(

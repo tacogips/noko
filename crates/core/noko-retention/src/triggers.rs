@@ -1,5 +1,7 @@
 //! Durable tombstone fences for live and legacy SQLite schemas.
-use rusqlite::{Connection, Result};
+use noko_sqlitex::turso::{Connection, SqlitexError};
+
+type Result<T> = std::result::Result<T, SqlitexError>;
 use std::collections::BTreeSet;
 
 /// Create the tombstones used by retention and execution admission.

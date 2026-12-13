@@ -37,26 +37,21 @@ pub(crate) fn archive(store: &SqliteKnowledgeStore, archive: ChatLogArchive) -> 
         actor: Provenance::System,
         human_override: false,
     };
-    let mut db = store.lock()?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(existing) = notes::get(&tx, id)? {
-        if existing.category != NoteCategory::ChatLog || !existing.read_only {
-            return Err(crate::KnowledgeError::Invalid(
-                "chat log identity collision",
-            ));
-        }
-        return Ok(id);
-    }
-    let result = notes::save(
-        &tx,
-        note,
-        body,
-        None,
-        NoteCategory::ChatLog,
-        true,
-        &store.clock.now().to_rfc3339(),
-        true,
-    )?;
-    tx.commit()?;
-    Ok(result.id)
+    let at = store.clock.now().to_rfc3339();
+    crate::schema::write(
+        &mut *store.lock()?,
+        noko_sqlitex::turso::TransactionBehavior::Immediate,
+        |c| {
+            if let Some(existing) = notes::get(c, id)? {
+                if existing.category != NoteCategory::ChatLog || !existing.read_only {
+                    return Err(crate::KnowledgeError::Invalid(
+                        "chat log identity collision",
+                    ));
+                }
+                return Ok(id);
+            }
+            let result = notes::save(c, note, body, None, NoteCategory::ChatLog, true, &at, true)?;
+            Ok(result.id)
+        },
+    )
 }

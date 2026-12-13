@@ -1,9 +1,9 @@
 use super::*;
-use rusqlite::Connection;
+use noko_sqlitex::turso::params;
 use serde_json::json;
 
-fn database() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
+fn database() -> crate::test_db::TestDb {
+    let conn = crate::test_db::TestDb::open_in_memory().unwrap();
     conn.execute_batch(SCHEMA).unwrap();
     conn
 }
@@ -39,7 +39,7 @@ fn corrupt_digest_missing_link_and_cycle_fail_closed() {
     tx.connection()
         .execute(
             "UPDATE definition_versions SET digest='bad' WHERE id=?1",
-            [a],
+            params![a],
         )
         .unwrap();
     assert!(matches!(
@@ -62,7 +62,7 @@ fn corrupt_digest_missing_link_and_cycle_fail_closed() {
     tx.connection()
         .execute(
             "UPDATE definition_versions SET parent_id=-1 WHERE id=?1",
-            [a],
+            params![a],
         )
         .unwrap();
     assert!(matches!(
@@ -93,7 +93,7 @@ fn caller_rollback_restores_head_versions_and_pins() {
         let b = commit(&tx, "workflow", &json!({"v":"B"})).unwrap();
         pin_version(&tx, "session", b).unwrap();
         retain_versions(&tx, &[b]).unwrap();
-        transaction.rollback().unwrap();
+        drop(transaction);
     }
     let transaction = conn.transaction().unwrap();
     let tx = Tx::new(&transaction);
@@ -196,7 +196,7 @@ fn conditional_history_is_scoped_and_rolls_back_on_conflict() {
         reconstruct_for(&tx, "one", restored).unwrap(),
         json!({"v": 1})
     );
-    transaction.rollback().unwrap();
+    drop(transaction);
     let count: i64 = conn
         .query_row("SELECT count(*) FROM definition_versions", [], |row| {
             row.get(0)
@@ -215,7 +215,7 @@ fn conditional_history_is_scoped_and_rolls_back_on_conflict() {
 fn abandoned_ownership_survives_reopen_and_retention() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("history.sqlite");
-    let mut conn = Connection::open(&path).unwrap();
+    let mut conn = crate::test_db::TestDb::open(&path).unwrap();
     conn.execute_batch(SCHEMA).unwrap();
     let abandoned;
     let current;
@@ -230,7 +230,7 @@ fn abandoned_ownership_survives_reopen_and_retention() {
         transaction.commit().unwrap();
     }
     drop(conn);
-    let mut conn = Connection::open(&path).unwrap();
+    let mut conn = crate::test_db::TestDb::open(&path).unwrap();
     let transaction = conn.transaction().unwrap();
     let tx = Tx::new(&transaction);
     assert_eq!(
@@ -243,7 +243,7 @@ fn abandoned_ownership_survives_reopen_and_retention() {
         .connection()
         .query_row(
             "SELECT count(*) FROM definition_version_owners WHERE version_id=?1",
-            [abandoned],
+            params![abandoned],
             |row| row.get(0),
         )
         .unwrap();
@@ -266,7 +266,7 @@ fn legacy_membership_is_recorded_before_branch_and_rollback_is_atomic() {
     assert_eq!(reconstruct_for(&tx, "one", b).unwrap(), json!({"v": 2}));
     assert!(reconstruct_for(&tx, "one", orphan).is_err());
     assert_eq!(reconstruct_for(&tx, "one", new).unwrap(), json!({"v": 3}));
-    transaction.rollback().unwrap();
+    drop(transaction);
     let count: i64 = conn
         .query_row(
             "SELECT count(*) FROM definition_version_owners",
@@ -290,7 +290,7 @@ fn unrelated_legacy_redo_cannot_be_attributed() {
     tx.connection()
         .execute(
             "INSERT INTO definition_redo(name,position,version_id) VALUES('one',1,?1)",
-            [b],
+            params![b],
         )
         .unwrap();
     assert!(reconstruct_for(&tx, "one", b).is_err());
@@ -323,7 +323,7 @@ fn source_baseline_and_audit_rollback_and_retention() {
         })
         .unwrap();
     assert_eq!(audits, 1);
-    transaction.rollback().unwrap();
+    drop(transaction);
     let count: i64 = conn
         .query_row("SELECT count(*) FROM definition_versions", [], |row| {
             row.get(0)
@@ -368,7 +368,7 @@ fn pinned_reads_check_ownership_and_propagate_corruption() {
     tx.connection()
         .execute(
             "UPDATE definition_versions SET digest='corrupt' WHERE id=?1",
-            [other],
+            params![other],
         )
         .unwrap();
     assert!(pinned_for(&tx, "one").is_err());

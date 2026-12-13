@@ -797,6 +797,7 @@ pub(crate) fn seed_bundle_into_db(store: &LocalSessionStore, dir: &Path) -> Resu
 pub(crate) mod test_support {
     use super::*;
     use noko_sandbox::EnvMap;
+    use noko_sqlitex::turso::params;
 
     /// Write an isolated `0600` `<root>/xdg/noko/config.toml` with `[paths]` under `<root>/data/`
     /// plus optional extra TOML sections, returning an `EnvMap` with `XDG_CONFIG_HOME` set.
@@ -883,7 +884,7 @@ pub(crate) mod test_support {
                           active, revision, created_at, updated_at)
                          VALUES (?1, ?2, ?3, ?4, 'user', NULL, NULL, NULL, NULL, 1, 1,
                                  '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-                        [&id, &def_json, &payloads_json, &digest],
+                        params![&id, &def_json, &payloads_json, &digest],
                     )
                     .map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
                 Ok(())

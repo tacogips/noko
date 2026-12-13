@@ -1,6 +1,7 @@
 use super::*;
 use noko_runner::runner::execution::{StepExecutionDriver, StepFailure};
 use noko_session::ExecutionId;
+use noko_sqlitex::turso::params;
 use std::{future::Future, pin::Pin};
 use tokio_util::sync::CancellationToken;
 
@@ -431,7 +432,7 @@ async fn graphql_claimed_resume(abort_waiter: bool, tamper_route: bool, artifact
             tx.connection()
                 .execute(
                     "UPDATE workflow_execution_routes SET identity = ?1 WHERE session_id = ?2 AND execution_id = ?3",
-                    ("other-driver", id.as_str(), execution_id.as_str()),
+                    params!["other-driver", id.as_str(), execution_id.as_str()],
                 )
                 .unwrap();
             Ok(())

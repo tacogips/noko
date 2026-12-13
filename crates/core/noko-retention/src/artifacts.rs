@@ -8,7 +8,7 @@
 use crate::report::SkippedArtifact;
 use noko_fsafe::{FileKind, FsafeError, Root};
 use noko_session::SessionId;
-use noko_sqlitex::{Database, OpenMode, SqliteOptions};
+use noko_sqlitex::turso::{Database, OpenMode, SqliteOptions};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
@@ -163,9 +163,7 @@ fn read_owner(root: &Root, session_id: &str) -> Owner {
 #[derive(Debug, thiserror::Error)]
 pub enum PendingEntriesError {
     #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
-    #[error(transparent)]
-    Sqlitex(#[from] noko_sqlitex::SqlitexError),
+    Sqlite(#[from] noko_sqlitex::turso::SqlitexError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -185,7 +183,7 @@ fn pending_entries(database: &Path) -> Result<Vec<(String, PathBuf)>, PendingEnt
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_retention_tombstones')",
         [],
-        |row| row.get(0),
+        |row| row.get::<_, i64>(0).map(|v| v != 0),
     )?;
     if !exists {
         return Ok(Vec::new());

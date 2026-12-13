@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+use noko_sqlitex::turso::params;
 use std::{
     fs::{self, DirBuilder},
     future::Future,
@@ -689,8 +690,8 @@ async fn composed_native_routes_preserve_exact_direct_claim_authority() {
             tx.connection()
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1)",
-                    [id.as_str()],
-                    |row| row.get(0),
+                    params![id.as_str()],
+                    |row| row.get::<_, i64>(0).map(|v| v != 0),
                 )
                 .map_err(|error| noko_session::StoreError::Backend(error.to_string()))
         })
@@ -720,7 +721,7 @@ async fn composed_native_routes_preserve_exact_direct_claim_authority() {
         executions.iter().map(|execution| {
             tx.connection().query_row(
                 "SELECT identity FROM workflow_execution_routes WHERE session_id=?1 AND execution_id=?2",
-                [id.as_str(), execution.as_str()], |row| row.get(0),
+                params![id.as_str(), execution.as_str()], |row| row.get(0),
             ).map_err(|error| noko_session::StoreError::Backend(error.to_string()))
         }).collect()
     }).unwrap();
@@ -736,8 +737,8 @@ async fn composed_native_routes_preserve_exact_direct_claim_authority() {
             tx.connection()
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1)",
-                    [id.as_str()],
-                    |row| row.get(0),
+                    params![id.as_str()],
+                    |row| row.get::<_, i64>(0).map(|v| v != 0),
                 )
                 .map_err(|error| noko_session::StoreError::Backend(error.to_string()))
         })

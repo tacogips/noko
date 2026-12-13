@@ -1,15 +1,17 @@
+mod test_db;
 use noko_retention::triggers::ensure_session_retention_triggers;
-use rusqlite::Connection;
+use noko_sqlitex::turso::params;
+use test_db::TestDb;
 
 #[test]
 fn live_lineage_is_fenced_permanently() {
     for pending in [0, 1] {
-        let c = Connection::open_in_memory().unwrap();
+        let c = TestDb::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE workflow_runtime_snapshots (session_id TEXT, root_session_id TEXT, parent_session_id TEXT); CREATE TABLE workflow_nested_invocations (parent_session_id TEXT, child_session_id TEXT);").unwrap();
         ensure_session_retention_triggers(&c).unwrap();
         c.execute(
             "INSERT INTO session_retention_tombstones VALUES ('retired','w','r','t','a','m',0,?1)",
-            [pending],
+            params![pending],
         )
         .unwrap();
         for (id, root, parent) in [
@@ -20,7 +22,7 @@ fn live_lineage_is_fenced_permanently() {
             assert!(
                 c.execute(
                     "INSERT INTO workflow_runtime_snapshots VALUES (?1,?2,?3)",
-                    (id, root, parent)
+                    params![id, root, parent]
                 )
                 .is_err()
             );
@@ -41,7 +43,7 @@ fn live_lineage_is_fenced_permanently() {
             assert!(
                 c.execute(
                     "INSERT INTO workflow_nested_invocations VALUES (?1,?2)",
-                    (parent, child)
+                    params![parent, child]
                 )
                 .is_err()
             );
@@ -63,7 +65,7 @@ fn live_lineage_is_fenced_permanently() {
 
 #[test]
 fn legacy_columns_and_message_fences_work() {
-    let c = Connection::open_in_memory().unwrap();
+    let c = TestDb::open_in_memory().unwrap();
     c.execute_batch("CREATE TABLE workflow_runtime_snapshots (workflow_execution_id TEXT); CREATE TABLE workflow_nested_invocations (reservation_json TEXT); CREATE TABLE workflow_messages (workflow_execution_id TEXT); CREATE TABLE workflow_message_payload_index (workflow_execution_id TEXT);").unwrap();
     ensure_session_retention_triggers(&c).unwrap();
     c.execute(
@@ -111,12 +113,12 @@ fn legacy_columns_and_message_fences_work() {
 #[test]
 fn legacy_update_fences_both_lineage_ids() {
     for pending in [0, 1] {
-        let c = Connection::open_in_memory().unwrap();
+        let c = TestDb::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE workflow_runtime_snapshots (workflow_execution_id TEXT); CREATE TABLE workflow_nested_invocations (reservation_json TEXT);").unwrap();
         ensure_session_retention_triggers(&c).unwrap();
         c.execute(
             "INSERT INTO session_retention_tombstones VALUES ('retired','w','r','t','a','m',0,?1)",
-            [pending],
+            params![pending],
         )
         .unwrap();
         c.execute("INSERT INTO workflow_runtime_snapshots VALUES ('live')", [])
@@ -136,7 +138,7 @@ fn legacy_update_fences_both_lineage_ids() {
             assert!(
                 c.execute(
                     "UPDATE workflow_nested_invocations SET reservation_json=?1",
-                    [json]
+                    params![json]
                 )
                 .is_err()
             );
@@ -163,7 +165,7 @@ fn live_gen13_snapshot_identity_matrix() {
             .unwrap();
         c.execute(
             "INSERT INTO session_retention_tombstones VALUES ('retired','w','r','t','a','m',0,?1)",
-            [pending],
+            params![pending],
         )
         .unwrap();
         for (session, root, parent) in [
@@ -174,7 +176,7 @@ fn live_gen13_snapshot_identity_matrix() {
             assert!(
                 c.execute(
                     "INSERT INTO workflow_runtime_snapshots VALUES (?1,?2,?3,'{}')",
-                    (session, root, parent)
+                    params![session, root, parent]
                 )
                 .is_err()
             );
@@ -221,14 +223,14 @@ fn live_gen13_execution_and_nested_identity_matrix() {
             .unwrap();
         c.execute(
             "INSERT INTO session_retention_tombstones VALUES ('retired','w','r','t','a','m',0,?1)",
-            [pending],
+            params![pending],
         )
         .unwrap();
         for (id, root) in [("retired", "live"), ("live", "retired")] {
             assert!(
                 c.execute(
                     "INSERT INTO workflow_runtime_executions VALUES (?1,0,?2,'hash')",
-                    (id, root)
+                    params![id, root]
                 )
                 .is_err()
             );
@@ -251,7 +253,7 @@ fn live_gen13_execution_and_nested_identity_matrix() {
             assert!(
                 c.execute(
                     "INSERT INTO workflow_nested_invocations VALUES ('key',?1,?2,'{}')",
-                    (parent, child)
+                    params![parent, child]
                 )
                 .is_err()
             );
@@ -290,7 +292,7 @@ fn session_save_without_executions_fences_retired_lineage() {
     for pending in [0, 1] {
         store.transaction(|tx| {
             tx.connection().execute("DELETE FROM session_retention_tombstones", []).unwrap();
-            tx.connection().execute("INSERT INTO session_retention_tombstones VALUES ('retired','w','r','t','a','m',0,?1)", [pending]).unwrap();
+            tx.connection().execute("INSERT INTO session_retention_tombstones VALUES ('retired','w','r','t','a','m',0,?1)", params![pending]).unwrap();
             Ok(())
         }).unwrap();
         let time = Utc.timestamp_opt(1, 0).unwrap();

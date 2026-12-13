@@ -240,11 +240,21 @@ fn direct_reindex_interruption_preserves_populated_v3_flat_index() {
     let old = tantivy::Index::open_in_dir(&index_path).unwrap();
     assert_eq!(old.reader().unwrap().searcher().num_docs(), 1);
     drop(old);
-    let db = rusqlite::Connection::open(index_path.join("sync.sqlite")).unwrap();
+    let db = noko_sqlitex::turso::Database::open(
+        &index_path.join("sync.sqlite"),
+        noko_sqlitex::turso::OpenMode::StrictReadOnly,
+        &noko_sqlitex::turso::SqliteOptions {
+            require_jsonb: false,
+            ..noko_sqlitex::turso::SqliteOptions::read_only_default()
+        },
+        Default::default(),
+    )
+    .unwrap();
     let seq: i64 = db
+        .connection()
         .query_row(
             "SELECT applied_seq FROM sync_state WHERE source='tasks'",
-            [],
+            (),
             |row| row.get(0),
         )
         .unwrap();
@@ -422,8 +432,13 @@ fn healthy_open_proceeds_during_staging_and_index_waits() {
     writer.join().unwrap();
 }
 
+/// Turso keys WAL coordination by sidecar path, so a database recreated at
+/// `sync.sqlite` cannot coexist in-process with a live handle on the renamed
+/// inode (whose `-wal`/`-tshm` keep the same names). Recreation fails closed
+/// while the stale handle lives, the stale handle cannot rebind, and recovery
+/// succeeds (marking enrollment unverified) once the stale handle is closed.
 #[test]
-fn stale_writer_reopens_recreated_sync_database() {
+fn stale_writer_blocks_recreated_sync_database_until_closed() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().canonicalize().unwrap();
     let mut stale = SearchIndex::open(&path).unwrap();
@@ -433,22 +448,62 @@ fn stale_writer_reopens_recreated_sync_database() {
         search_path.join("old.sqlite"),
     )
     .unwrap();
-    let recovered = SearchIndex::open(&path).unwrap();
-    assert!(recovered.status().unwrap().enrollment_unverified);
+    assert!(SearchIndex::open(&path).is_err());
     let feed = Feed;
     let knowledge = common::EmptyKnowledge;
-    stale
-        .index(&SearchSources {
-            tasks: &feed,
-            knowledge: &knowledge,
-            memories: &[],
-        })
-        .unwrap();
+    let sources = SearchSources {
+        tasks: &feed,
+        knowledge: &knowledge,
+        memories: &[],
+    };
+    assert!(stale.index(&sources).is_err());
+    drop(stale);
+    let mut recovered = SearchIndex::open(&path).unwrap();
+    assert!(recovered.status().unwrap().enrollment_unverified);
+    recovered.index(&sources).unwrap();
+    let status = recovered.status().unwrap();
+    assert_eq!(status.applied_sequences.get("tasks"), Some(&1));
+    assert!(status.enrollment_unverified);
+}
+
+#[test]
+fn sync_database_keeps_synchronous_full() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap();
+    let index = SearchIndex::open(&path).unwrap();
+    assert_eq!(index.watermark.synchronous_level().unwrap(), 2);
+    drop(index);
+    let reopened = crate::watermark::Watermark::open(&path.join("search-index/sync.sqlite")).unwrap();
+    assert_eq!(reopened.synchronous_level().unwrap(), 2);
     assert_eq!(
-        stale.status().unwrap().applied_sequences.get("tasks"),
-        Some(&1)
+        crate::watermark::Watermark::in_memory()
+            .unwrap()
+            .synchronous_level()
+            .unwrap(),
+        2
     );
-    assert!(stale.status().unwrap().enrollment_unverified);
+}
+
+#[test]
+fn orphan_sidecars_are_not_replayed_into_a_recreated_sync_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap();
+    let search_path = path.join("search-index");
+    drop(SearchIndex::open(&path).unwrap());
+    std::fs::remove_file(search_path.join("sync.sqlite")).unwrap();
+    for name in crate::watermark::SIDECARS {
+        std::fs::write(search_path.join(name), b"foreign frames").unwrap();
+    }
+    let recovered = SearchIndex::open(&path).unwrap();
+    assert!(recovered.status().unwrap().enrollment_unverified);
+    assert!(!search_path.join("sync.sqlite-shm").exists());
+    for name in ["sync.sqlite-wal", "sync.sqlite-tshm"] {
+        let file = search_path.join(name);
+        assert!(
+            !file.exists() || std::fs::read(&file).unwrap() != b"foreign frames",
+            "{name} was reused"
+        );
+    }
 }
 
 #[test]

@@ -3,8 +3,8 @@ use noko_session::{
     model::{SessionId, SessionSnapshot, SessionStatus},
     store::RuntimeTx,
 };
+use noko_sqlitex::turso::{OptionalExtension, params};
 use noko_store_sqlite::Tx;
-use rusqlite::{OptionalExtension, params};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchState {
@@ -67,12 +67,12 @@ pub fn reserve_dispatch_tx(
     let exists: bool = tx.connection().query_row(
         "SELECT EXISTS(SELECT 1 FROM specialist_dispatches WHERE dispatch_id=?1 OR child_session_id=?2)",
         params![dispatch_id, child.session_id.as_str()],
-        |row| row.get(0),
+        |row| row.get::<_, i64>(0).map(|v| v != 0),
     )?;
     let snapshot_exists: bool = tx.connection().query_row(
         "SELECT EXISTS(SELECT 1 FROM workflow_runtime_snapshots WHERE session_id=?1)",
-        [child.session_id.as_str()],
-        |row| row.get(0),
+        params![child.session_id.as_str()],
+        |row| row.get::<_, i64>(0).map(|v| v != 0),
     )?;
     if exists || snapshot_exists {
         return Err(SpecialistError::Conflict(
@@ -96,7 +96,7 @@ pub fn reserve_dispatch_id_tx(
     let exists: bool = tx.connection().query_row(
         "SELECT EXISTS(SELECT 1 FROM specialist_dispatches WHERE dispatch_id=?1 OR child_session_id=?2) OR EXISTS(SELECT 1 FROM workflow_runtime_snapshots WHERE session_id=?2)",
         params![dispatch_id, child.as_str()],
-        |row| row.get(0),
+        |row| row.get::<_, i64>(0).map(|v| v != 0),
     )?;
     if exists {
         return Err(SpecialistError::Conflict(
@@ -116,7 +116,7 @@ pub fn advance_launch_phase_tx(
         .connection()
         .query_row(
             "SELECT state,launch_phase FROM specialist_dispatches WHERE dispatch_id=?1",
-            [dispatch_id],
+            params![dispatch_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -129,7 +129,7 @@ pub fn advance_launch_phase_tx(
 }
 
 pub fn reopen_unstarted_tx(tx: &mut Tx<'_>, dispatch_id: &str) -> Result<(), SpecialistError> {
-    let row: Option<(String,i64,String)> = tx.connection().query_row("SELECT state,launch_phase,child_session_id FROM specialist_dispatches WHERE dispatch_id=?1",[dispatch_id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let row: Option<(String,i64,String)> = tx.connection().query_row("SELECT state,launch_phase,child_session_id FROM specialist_dispatches WHERE dispatch_id=?1",params![dispatch_id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let (state, phase, id) = row.ok_or(SpecialistError::NotFound)?;
     if state != "prepared" || phase >= LaunchPhase::NodeStarted.rank() {
         return Err(SpecialistError::InvalidTransition);
@@ -145,12 +145,12 @@ pub fn reopen_unstarted_tx(tx: &mut Tx<'_>, dispatch_id: &str) -> Result<(), Spe
     let monitors_exist: bool = tx.connection().query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='specialist_monitors')",
         [],
-        |row| row.get(0),
+        |row| row.get::<_, i64>(0).map(|v| v != 0),
     )?;
     if monitors_exist {
         tx.connection().execute(
             "DELETE FROM specialist_monitors WHERE dispatch_id=?1",
-            [dispatch_id],
+            params![dispatch_id],
         )?;
     }
     Ok(())

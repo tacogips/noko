@@ -63,8 +63,9 @@ fn rebuild_on_schema_version_change() {
     index.sync(&feed, &EmptyKnowledge).unwrap();
     let db_path = index.path().join("sync.sqlite");
     drop(index);
-    let db = rusqlite::Connection::open(db_path).unwrap();
-    db.execute("UPDATE sync_state SET schema_version = 999", [])
+    let db = common::open_rw(&db_path);
+    db.connection()
+        .execute("UPDATE sync_state SET schema_version = 999", ())
         .unwrap();
     drop(db);
     let mut rebuilt = SearchIndex::open(&root.path().canonicalize().unwrap()).unwrap();
@@ -185,8 +186,9 @@ fn concurrent_rebuild_recheck_downgrades_lifecycle_lock() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().canonicalize().unwrap();
     drop(SearchIndex::open(&path).unwrap());
-    let db = rusqlite::Connection::open(path.join("search-index/sync.sqlite")).unwrap();
-    db.execute("UPDATE sync_state SET schema_version = 999", [])
+    let db = common::open_rw(&path.join("search-index/sync.sqlite"));
+    db.connection()
+        .execute("UPDATE sync_state SET schema_version = 999", ())
         .unwrap();
     drop(db);
     let lock = std::fs::OpenOptions::new()
@@ -290,9 +292,9 @@ fn v1_uuid_topic_facets_are_removed_on_v2_rebuild() {
             }
         }
     }
-    rusqlite::Connection::open(index_dir.join("sync.sqlite"))
-        .unwrap()
-        .execute("DELETE FROM index_meta", [])
+    common::open_rw(&index_dir.join("sync.sqlite"))
+        .connection()
+        .execute("DELETE FROM index_meta", ())
         .unwrap();
     use tantivy::schema::{
         FacetOptions, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions,
@@ -350,8 +352,9 @@ fn v1_uuid_topic_facets_are_removed_on_v2_rebuild() {
         expand_graph: false,
         scope: SearchScope::Tasks,
     };
-    let db = rusqlite::Connection::open(path.join("search-index/sync.sqlite")).unwrap();
-    db.execute("UPDATE sync_state SET schema_version=1", [])
+    let db = common::open_rw(&path.join("search-index/sync.sqlite"));
+    db.connection()
+        .execute("UPDATE sync_state SET schema_version=1", ())
         .unwrap();
     drop(db);
     let mut rebuilt = SearchIndex::open(&path).unwrap();

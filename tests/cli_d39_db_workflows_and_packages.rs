@@ -4,6 +4,7 @@
 mod config_db;
 
 use config_db::IsolatedNokoEnv;
+use noko_sqlitex::turso::params;
 use std::fs;
 
 #[test]
@@ -29,7 +30,7 @@ fn d39_compact_json_persisted_and_pretty_shown() {
         .connection()
         .query_row(
             "SELECT definition_json FROM workflows WHERE id = ?1",
-            ["fixture"],
+            params!["fixture"],
             |row| row.get(0),
         )
         .unwrap();
@@ -205,9 +206,11 @@ fn d39_package_scope_isolation_two_projects() {
     for (id, count) in [("wf-a", 1), ("wf-b", 0), ("wf-user", 1)] {
         let actual: i64 = db
             .connection()
-            .query_row("SELECT COUNT(*) FROM workflows WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM workflows WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(actual, count, "{id}");
     }
@@ -373,12 +376,15 @@ fn d39_package_recovery_non_mutating_authority_gate() {
         .unwrap();
     drop(legacy);
     let before = fs::read(db_a).unwrap();
+    // Turso leaves its (truncated) sidecars after close; the refused sync must
+    // neither create nor change any of them.
+    let sidecar = |suffix: &str| fs::read(format!("{}{suffix}", db_a.display())).ok();
+    let sidecars_before: Vec<_> = ["-wal", "-shm", "-tshm"].map(sidecar).into();
     let failed = in_dir(&env, &project, &["package", "sync"]);
     assert!(!failed.status.success());
     assert_eq!(fs::read(db_a).unwrap(), before);
-    for suffix in ["-wal", "-shm"] {
-        assert!(!std::path::PathBuf::from(format!("{}{suffix}", db_a.display())).exists());
-    }
+    let sidecars_after: Vec<_> = ["-wal", "-shm", "-tshm"].map(sidecar).into();
+    assert_eq!(sidecars_after, sidecars_before);
     fs::write(db_a, original).unwrap();
     success(&in_dir(&env, &project, &["package", "sync"]));
     assert!(!journal.exists());
@@ -611,13 +617,15 @@ fn d39_export_round_trips_blocked_payload_directories() {
                 .connection()
                 .query_row(
                     "SELECT definition_json,payloads_json FROM workflows WHERE id=?1",
-                    [id],
+                    params![id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap();
             let mut stmt = db.connection().prepare("SELECT relative_path,asset_kind,is_executable,content FROM workflow_assets WHERE workflow_id=?1 AND revision=(SELECT revision FROM workflows WHERE id=?1) ORDER BY relative_path").unwrap();
             let assets: Vec<(String, String, i64, Option<Vec<u8>>)> = stmt
-                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .query_map(params![id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
                 .unwrap()
                 .map(Result::unwrap)
                 .collect();

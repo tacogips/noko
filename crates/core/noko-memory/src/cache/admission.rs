@@ -1,56 +1,85 @@
 //! Non-mutating admission for existing cache databases.
 #[cfg(unix)]
+#[path = "admission/nfc.rs"]
+mod nfc;
+#[cfg(unix)]
 #[path = "admission/seed.rs"]
 mod seed;
 #[cfg(unix)]
 mod unix {
     use super::super::{
         APPLICATION_ID, CacheError,
-        bound_vfs::{BoundConnection, CacheVfsRuntime, Reservation, checked_open, lock_main},
+        bound_vfs::{BoundIo, Reservation, checked_open, lock_main},
+        scrub,
     };
     use noko_flock::{LockFile, LockMode};
+    use noko_sqlitex::turso::{Connection, Database, OpenMode, SqliteOptions, SqlitexError};
     use ring::digest::{Context, SHA256};
-    use ring::rand::{SecureRandom, SystemRandom};
-    use rusqlite::{Connection, OpenFlags};
     use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::os::fd::OwnedFd;
     use std::os::unix::fs::FileExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
 
+    /// Largest main-plus-WAL image read into memory to probe an unadmitted cache.
     const COPY_LIMIT: u64 = 256 * 1024 * 1024;
+    /// Index of the WAL in [`Inspection::names`].
+    const WAL: usize = 1;
+    /// Sidecars Turso never creates for an exclusive cache; any of them is foreign.
+    const FORBIDDEN: [usize; 3] = [2, 3, 4];
     #[cfg(test)]
     thread_local! {
-        static AFTER_LOCKED_REVALIDATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        pub(super) static AFTER_LOCKED_REVALIDATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             std::cell::RefCell::new(None);
     }
-    fn invalid() -> CacheError {
+    pub(super) fn invalid() -> CacheError {
         CacheError::ForeignDatabase
     }
     fn io_error(e: rustix::io::Errno) -> CacheError {
         CacheError::Io(e.into())
     }
+    /// Schema or format failures mean a foreign database; contention stays busy.
+    fn foreign(error: SqlitexError) -> CacheError {
+        if error.is_busy() {
+            CacheError::Busy
+        } else {
+            invalid()
+        }
+    }
 
     #[derive(Clone, PartialEq, Eq)]
-    struct Fingerprint {
+    pub(super) struct Fingerprint {
         device: u64,
         inode: u64,
         size: u64,
         digest: Vec<u8>,
     }
-    struct Inspection {
-        dir: OwnedFd,
-        names: [String; 4],
-        entries: [Option<Fingerprint>; 4],
-        owner: Option<(u64, u64)>,
+    pub(super) struct Inspection {
+        pub(super) dir: OwnedFd,
+        pub(super) names: [String; 5],
+        pub(super) entries: [Option<Fingerprint>; 5],
+        pub(super) owner: Option<(u64, u64)>,
     }
     impl Inspection {
-        fn inspect(
+        /// Names in inspection order: main, WAL, and the forbidden sidecars.
+        pub(super) fn names(leaf: &str) -> [String; 5] {
+            [
+                leaf.to_owned(),
+                format!("{leaf}-wal"),
+                format!("{leaf}-shm"),
+                format!("{leaf}-journal"),
+                format!("{leaf}-tshm"),
+            ]
+        }
+        pub(super) fn inspect(
             dir: &OwnedFd,
-            names: &[String; 4],
+            names: &[String; 5],
             owner: Option<(u64, u64)>,
-        ) -> Result<[Option<Fingerprint>; 4], CacheError> {
-            let mut entries = [None, None, None, None];
+        ) -> Result<[Option<Fingerprint>; 5], CacheError> {
+            let mut entries = [None, None, None, None, None];
             for (i, name) in names.iter().enumerate() {
                 let stat = match fs::statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(s) => s,
@@ -106,15 +135,15 @@ mod unix {
             }
             Ok(entries)
         }
-        fn verify(&self) -> Result<(), CacheError> {
+        pub(super) fn verify(&self) -> Result<(), CacheError> {
             if self.entries == Self::inspect(&self.dir, &self.names, self.owner)? {
                 Ok(())
             } else {
                 Err(invalid())
             }
         }
-        // Call only before SQLite acquires POSIX locks on the target.
-        fn pin_sidecars(&self) -> Result<Vec<Option<std::fs::File>>, CacheError> {
+        // Call only before the main inode's process-scoped lock is taken.
+        pub(super) fn pin_sidecars(&self) -> Result<Vec<Option<std::fs::File>>, CacheError> {
             self.names
                 .iter()
                 .skip(1)
@@ -134,30 +163,29 @@ mod unix {
                 })
                 .collect()
         }
-        fn bind_wal_sidecar(
+        fn bind_wal(
             &mut self,
-            index: usize,
             sidecars: &mut [Option<std::fs::File>],
         ) -> Result<std::fs::File, CacheError> {
             let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            let create = self.entries[index].is_none();
+            let create = self.entries[WAL].is_none();
             if create {
                 flags |= OFlags::CREATE | OFlags::EXCL;
             }
             let file = std::fs::File::from(checked_open(
                 &self.dir,
-                self.names[index].as_str(),
+                self.names[WAL].as_str(),
                 flags,
                 Mode::RUSR | Mode::WUSR,
                 None,
             )?);
             let stat = fs::fstat(&file).map_err(io_error)?;
-            if let Some(expected) = &self.entries[index] {
+            if let Some(expected) = &self.entries[WAL] {
                 if stat.st_dev as u64 != expected.device || stat.st_ino as u64 != expected.inode {
                     return Err(invalid());
                 }
             } else {
-                self.entries[index] = Some(Fingerprint {
+                self.entries[WAL] = Some(Fingerprint {
                     device: stat.st_dev as u64,
                     inode: stat.st_ino as u64,
                     size: 0,
@@ -165,16 +193,15 @@ mod unix {
                 });
                 file.sync_all()?;
                 fs::fsync(&self.dir).map_err(io_error)?;
-                sidecars[index - 1] = Some(file.try_clone()?);
+                sidecars[WAL - 1] = Some(file.try_clone()?);
             }
             Ok(file)
         }
-        // Never open or close a target descriptor while SQLite holds POSIX locks.
-        fn verify_pinned(
+        // Never open or close a target descriptor after the main inode is locked.
+        pub(super) fn verify_pinned(
             &self,
             main: &std::fs::File,
             sidecars: &[Option<std::fs::File>],
-            journal_may_change: bool,
         ) -> Result<(), CacheError> {
             for (i, (name, expected)) in self.names.iter().zip(&self.entries).enumerate() {
                 let stat = match fs::statat(&self.dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
@@ -202,15 +229,12 @@ mod unix {
                     || stat.st_dev as u64 != expected.device
                     || stat.st_ino as u64 != expected.inode
                     || stat.st_size < 0
-                    || (!(journal_may_change && i == 3) && stat.st_size as u64 != expected.size)
+                    || stat.st_size as u64 != expected.size
                     || opened.st_dev != stat.st_dev
                     || opened.st_ino != stat.st_ino
                     || opened.st_size != stat.st_size
                 {
                     return Err(invalid());
-                }
-                if journal_may_change && i == 3 {
-                    continue;
                 }
                 let mut hash = Context::new(&SHA256);
                 let mut buffer = [0u8; 16384];
@@ -240,102 +264,70 @@ mod unix {
             }
             Ok(())
         }
-    }
-    struct Stage {
-        dir: PathBuf,
-        main: PathBuf,
-    }
-    impl Drop for Stage {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-    impl Stage {
-        fn new(inspection: &Inspection) -> Result<Self, CacheError> {
-            let total = inspection
-                .entries
-                .iter()
-                .flatten()
-                .try_fold(0u64, |sum, e| sum.checked_add(e.size))
-                .ok_or_else(invalid)?;
-            if total > COPY_LIMIT {
+        /// Read a fingerprinted entry into memory, verifying its bytes.
+        fn read_verified(&self, index: usize) -> Result<Vec<u8>, CacheError> {
+            let expected = self.entries[index].as_ref().ok_or_else(invalid)?;
+            if expected.size > COPY_LIMIT {
                 return Err(invalid());
             }
-            let mut random = [0u8; 16];
-            SystemRandom::new()
-                .fill(&mut random)
-                .map_err(|_| invalid())?;
-            let name = random
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            let dir = Path::new("/tmp")
-                .canonicalize()?
-                .join(format!("noko-cache-probe-{name}"));
-            fs::mkdir(&dir, Mode::from_raw_mode(0o700)).map_err(io_error)?;
-            let stage = Self {
-                main: dir.join(&inspection.names[0]),
-                dir,
-            };
-            for (i, name) in inspection.names.iter().enumerate() {
-                if i == 2 {
-                    continue;
-                }
-                let Some(expected) = &inspection.entries[i] else {
-                    continue;
-                };
-                let fd = checked_open(
-                    &inspection.dir,
-                    name.as_str(),
-                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                    if i == 0 { inspection.owner } else { None },
-                )?;
-                let stat = fs::fstat(&fd).map_err(io_error)?;
-                if stat.st_dev as u64 != expected.device
-                    || stat.st_ino as u64 != expected.inode
-                    || stat.st_size as u64 != expected.size
-                {
-                    return Err(invalid());
-                }
-                let output = fs::open(
-                    stage.dir.join(name),
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::NOFOLLOW
-                        | OFlags::CLOEXEC,
-                    Mode::from_raw_mode(0o600),
-                )
-                .map_err(io_error)?;
-                let mut input = std::fs::File::from(fd);
-                let mut output = std::fs::File::from(output);
-                let mut hash = Context::new(&SHA256);
-                let mut buffer = [0u8; 16384];
-                let mut size = 0u64;
-                loop {
-                    let n = input.read(&mut buffer)?;
-                    if n == 0 {
-                        break;
-                    }
-                    output.write_all(&buffer[..n])?;
-                    hash.update(&buffer[..n]);
-                    size += n as u64;
-                    if size > COPY_LIMIT {
-                        return Err(invalid());
-                    }
-                }
-                if size != expected.size || hash.finish().as_ref() != expected.digest {
-                    return Err(invalid());
-                }
+            let fd = checked_open(
+                &self.dir,
+                self.names[index].as_str(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                if index == 0 { self.owner } else { None },
+            )?;
+            let mut bytes = Vec::new();
+            std::fs::File::from(fd)
+                .take(COPY_LIMIT + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != expected.size
+                || ring::digest::digest(&SHA256, &bytes).as_ref() != expected.digest
+            {
+                return Err(invalid());
             }
-            inspection.verify()?;
-            Ok(stage)
+            Ok(bytes)
+        }
+        /// Read `(application_id, user_version)` without mutating any file.
+        ///
+        /// A non-empty WAL is replayed from an in-memory snapshot, never from disk
+        /// staging, so plaintext cache pages never leave the owner root.
+        fn probe_identity(&self) -> Result<(i64, i64), CacheError> {
+            let main = self.read_verified(0)?;
+            if main.len() < 100 || &main[..16] != b"SQLite format 3\0" || main[18..20] != [2, 2] {
+                return Err(invalid());
+            }
+            if self.entries[WAL].as_ref().is_none_or(|wal| wal.size == 0) {
+                let field = |at: usize| -> Result<i64, CacheError> {
+                    Ok(i64::from(u32::from_be_bytes(
+                        main[at..at + 4].try_into().map_err(|_| invalid())?,
+                    )))
+                };
+                return Ok((field(68)?, field(60)?));
+            }
+            let wal = self.read_verified(WAL)?;
+            let opts = SqliteOptions {
+                require_jsonb: false,
+                enable_foreign_keys: false,
+                ..SqliteOptions::read_only_default()
+            };
+            let snapshot = Database::open_memory_readonly_snapshot(
+                main,
+                Some(wal),
+                &opts,
+                CancellationToken::new(),
+            )
+            .map_err(foreign)?;
+            app_version(snapshot.connection()).map_err(|_| invalid())
         }
     }
+
+    /// An exclusively admitted cache database bound to validated descriptors.
     pub(in crate::cache) struct Admitted {
-        db: BoundConnection,
-        pub(super) generation: i64,
+        // Declaration order is drop order: close the engine before its descriptors,
+        // and release the reservation last.
+        db: Database,
+        io: Arc<BoundIo>,
         _coordination: LockFile,
         _main_lock: LockFile,
         _main_file: std::fs::File,
@@ -344,8 +336,12 @@ mod unix {
         _reservation: Reservation,
     }
     impl Admitted {
-        pub(super) fn connection_mut(&mut self) -> &mut Connection {
-            &mut self.db.db
+        pub(in crate::cache) fn connection_mut(&mut self) -> &mut Connection {
+            self.db.connection_mut()
+        }
+        /// Finish an interrupted scrub or WAL finalization before serving callers.
+        pub(in crate::cache) fn recover(&mut self) -> Result<(), CacheError> {
+            scrub::recover(self.db.connection_mut(), &self.io)
         }
     }
     fn verify_root(root: &Path, dir: &OwnedFd) -> Result<(), CacheError> {
@@ -362,11 +358,53 @@ mod unix {
         }
         Ok(())
     }
-    fn app_version(db: &Connection) -> Result<(i64, i64), CacheError> {
+    pub(in crate::cache) fn app_version(db: &Connection) -> Result<(i64, i64), SqlitexError> {
         Ok((
             db.pragma_query_value(None, "application_id", |r| r.get(0))?,
             db.pragma_query_value(None, "user_version", |r| r.get(0))?,
         ))
+    }
+    /// Verify identity, canonical keys, and the scrub and policy tables.
+    fn validate_locked(conn: &Connection, expected: (i64, i64)) -> Result<(), CacheError> {
+        if app_version(conn).map_err(foreign)? != expected {
+            return Err(invalid());
+        }
+        scrub::pending(conn).map_err(|error| match error {
+            CacheError::Sqlite(error) => foreign(error),
+            other => other,
+        })?;
+        conn.query_row(
+            "SELECT ttl_seconds,max_bytes,sequence FROM cache_policy WHERE id=1",
+            (),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .map_err(foreign)?;
+        super::nfc::validate(conn).map_err(|error| match error {
+            CacheError::Sqlite(error) => foreign(error),
+            other => other,
+        })
+    }
+    fn engine_options() -> SqliteOptions {
+        SqliteOptions {
+            enable_wal: true,
+            enable_foreign_keys: false,
+            busy_timeout: Duration::from_secs(5),
+            wait_for_locks: true,
+            require_jsonb: false,
+            nofollow: true,
+            max_supported_version: None,
+            after_open: None,
+            multiprocess_wal: false,
+            enable_vacuum: true,
+            enable_attach: false,
+            ..SqliteOptions::default()
+        }
     }
     pub(in crate::cache) fn open(
         root: &Path,
@@ -438,12 +476,7 @@ mod unix {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(invalid)?;
-        let names = [
-            leaf.to_owned(),
-            format!("{leaf}-wal"),
-            format!("{leaf}-shm"),
-            format!("{leaf}-journal"),
-        ];
+        let names = Inspection::names(leaf);
         let seed = if !existing_only {
             match fs::statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(_) => None,
@@ -492,7 +525,8 @@ mod unix {
         let entries = Inspection::inspect(&dir, &names, Some(reservation.identity()))?;
         if entries[0].as_ref().is_none_or(|e| {
             e.device != stat.st_dev as u64 || e.inode != stat.st_ino as u64 || e.size < 100
-        }) {
+        }) || FORBIDDEN.iter().any(|i| entries[*i].is_some())
+        {
             return Err(invalid());
         }
         let mut inspection = Inspection {
@@ -501,45 +535,8 @@ mod unix {
             entries,
             owner: Some(reservation.identity()),
         };
-        let needs_copy = [1, 3]
-            .iter()
-            .any(|i| inspection.entries[*i].as_ref().is_some_and(|e| e.size > 0));
-        let stage = if needs_copy {
-            Some(Stage::new(&inspection)?)
-        } else {
-            None
-        };
-        let (app, generation) = if let Some(stage) = &stage {
-            let staged_journal = stage.dir.join(&inspection.names[3]);
-            let journal_before = std::fs::read(&staged_journal).ok();
-            let probe = Connection::open_with_flags(
-                &stage.main,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )
-            .map_err(|_| invalid())?;
-            let identity = app_version(&probe).map_err(|_| invalid())?;
-            drop(probe);
-            if journal_before != std::fs::read(&staged_journal).ok() {
-                return Err(invalid());
-            }
-            identity
-        } else {
-            let mut header = [0u8; 100];
-            main_file.read_exact_at(&mut header, 0)?;
-            if &header[..16] != b"SQLite format 3\0" {
-                return Err(invalid());
-            }
-            (
-                i64::from(u32::from_be_bytes(
-                    header[68..72].try_into().map_err(|_| invalid())?,
-                )),
-                i64::from(u32::from_be_bytes(
-                    header[60..64].try_into().map_err(|_| invalid())?,
-                )),
-            )
-        };
-        drop(stage);
-        if app != APPLICATION_ID || !(0..=2).contains(&generation) {
+        let (app, generation) = inspection.probe_identity()?;
+        if app != APPLICATION_ID || generation != 2 {
             return Err(invalid());
         }
         inspection.verify()?;
@@ -548,7 +545,7 @@ mod unix {
         // The root lock and original leaf descriptor remain held across the handoff.
         inspection.verify()?;
         let mut sidecars = inspection.pin_sidecars()?;
-        inspection.verify_pinned(&main_file, &sidecars, false)?;
+        inspection.verify_pinned(&main_file, &sidecars)?;
         verify_root(root, &inspection.dir)?;
         let main = std::fs::File::from(checked_open(
             &inspection.dir,
@@ -558,57 +555,52 @@ mod unix {
             inspection.owner,
         )?);
         lock_main(&main)?;
-        let journal = inspection.bind_wal_sidecar(3, &mut sidecars)?;
-        let mut header_mode = [0u8; 2];
-        main_file.read_exact_at(&mut header_mode, 18)?;
-        let wal = if header_mode == [2, 2] || inspection.entries[1].is_some() {
-            Some(inspection.bind_wal_sidecar(1, &mut sidecars)?)
-        } else {
-            None
-        };
-        inspection.verify_pinned(&main_file, &sidecars, false)?;
-        let mut db = CacheVfsRuntime::get()?.open(
+        let wal = inspection.bind_wal(&mut sidecars)?;
+        inspection.verify_pinned(&main_file, &sidecars)?;
+        let io = BoundIo::new(
             root.to_owned(),
             inspection.dir.try_clone()?,
-            [
-                inspection.names[0].clone(),
-                inspection.names[3].clone(),
-                inspection.names[1].clone(),
-            ],
-            [Some(main), Some(journal), wal],
+            (inspection.names[0].clone(), main),
+            (inspection.names[WAL].clone(), wal),
             &reservation,
         )?;
-        let conn = &mut db.db;
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let check = app_version(conn);
-        let verified = inspection
-            .verify_pinned(&main_file, &sidecars, true)
-            .and_then(|()| verify_root(root, &inspection.dir));
-        if check? != (app, generation) || verified.is_err() {
-            return Err(invalid());
+        let mut db = Database::open_with_io(
+            io.clone(),
+            io.logical_path(),
+            OpenMode::ReadWriteExisting,
+            &engine_options(),
+            CancellationToken::new(),
+        )
+        .map_err(foreign)?;
+        if !io.main_opened() {
+            // The engine reused another live instance instead of these descriptors.
+            return Err(CacheError::Busy);
         }
+        let conn = db.connection_mut();
+        conn.execute_batch("PRAGMA temp_store = MEMORY")?;
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(foreign)?;
+        let validated = validate_locked(conn, (app, generation));
+        let verified = inspection
+            .verify_pinned(&main_file, &sidecars)
+            .and_then(|()| verify_root(root, &inspection.dir));
+        validated?;
+        verified?;
         #[cfg(test)]
         AFTER_LOCKED_REVALIDATION.with(|hook| {
             if let Some(callback) = hook.borrow_mut().take() {
                 callback();
             }
         });
-        inspection.verify_pinned(&main_file, &sidecars, true)?;
+        inspection.verify_pinned(&main_file, &sidecars)?;
         verify_root(root, &inspection.dir)?;
         if stat.st_mode & 0o777 != 0o600 {
             use std::os::unix::fs::PermissionsExt;
             main_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         conn.execute_batch("ROLLBACK")?;
-        let mode: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
-        if !mode.eq_ignore_ascii_case("delete") {
-            return Err(invalid());
-        }
-        conn.pragma_update(None, "secure_delete", "ON")?;
-        conn.pragma_update(None, "auto_vacuum", "FULL")?;
         Ok(Admitted {
             db,
-            generation,
+            io,
             _coordination: coordination,
             _main_lock: main_lock,
             _main_file: main_file,
@@ -617,236 +609,13 @@ mod unix {
             _reservation: reservation,
         })
     }
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn locked_contender_child() {
-            check_contender(false);
-        }
-
-        #[test]
-        fn unlocked_contender_child() {
-            check_contender(true);
-        }
-
-        fn check_contender(expect_available: bool) {
-            let root = std::env::current_dir().unwrap();
-            let path = root.join("locked.cache.sqlite");
-            if !path.is_file() {
-                return;
-            }
-            let lock = LockFile::open(&root.join(".cache-open.lock")).unwrap();
-            let acquired = lock.try_lock(LockMode::Exclusive).unwrap();
-            assert_eq!(acquired, expect_available, "coordination lock");
-            if acquired {
-                lock.unlock().unwrap();
-            }
-            let db = Connection::open(path).unwrap();
-            db.busy_timeout(std::time::Duration::ZERO).unwrap();
-            let result = db.execute_batch("BEGIN IMMEDIATE");
-            if expect_available {
-                result.unwrap();
-                db.execute_batch("ROLLBACK").unwrap();
-            } else {
-                assert!(
-                    matches!(
-                        result,
-                        Err(rusqlite::Error::SqliteFailure(
-                            rusqlite::ffi::Error {
-                                code: rusqlite::ErrorCode::DatabaseBusy
-                                    | rusqlite::ErrorCode::DatabaseLocked,
-                                ..
-                            },
-                            _
-                        ))
-                    ),
-                    "writer result: {result:?}"
-                );
-            }
-            println!("checked cache lock state");
-        }
-
-        fn run_contender(root: &Path, available: bool) {
-            let fixture = if available {
-                "cache::admission::unix::tests::unlocked_contender_child"
-            } else {
-                "cache::admission::unix::tests::locked_contender_child"
-            };
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", fixture, "--nocapture"])
-                .current_dir(root)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "child: {} {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("checked cache lock state"));
-        }
-
-        #[test]
-        fn production_locked_revalidation_excludes_both_contenders() {
-            use std::os::unix::fs::PermissionsExt;
-            let tmp = tempfile::tempdir().unwrap();
-            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            let store = crate::cache::CacheStore::new(tmp.path());
-            let entry = crate::cache::CachePut {
-                key: "a".into(),
-                fetched_at: "2023-11-14T22:13:20.000Z".into(),
-                payload: serde_json::json!({"v": 1}),
-                protect_from_eviction: false,
-            };
-            store
-                .put(
-                    "locked",
-                    "scope",
-                    std::slice::from_ref(&entry),
-                    1_700_000_000_000,
-                )
-                .unwrap();
-            let called = std::rc::Rc::new(std::cell::Cell::new(false));
-            AFTER_LOCKED_REVALIDATION.with(|hook| {
-                let root = tmp.path().to_owned();
-                let called = called.clone();
-                *hook.borrow_mut() = Some(Box::new(move || {
-                    called.set(true);
-                    run_contender(&root, false);
-                }));
-            });
-            store
-                .put("locked", "scope", &[entry], 1_700_000_000_000)
-                .unwrap();
-            assert!(called.get(), "locked revalidation hook must run");
-            run_contender(tmp.path(), true);
-        }
-
-        #[test]
-        fn wal_transition_refuses_a_sidecar_replaced_after_locked_revalidation() {
-            use crate::cache::{CachePut, CacheStore};
-            use std::os::unix::fs::PermissionsExt;
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().canonicalize().unwrap();
-            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let store = CacheStore::new(&root);
-            let entry = CachePut {
-                key: "before".into(),
-                fetched_at: "2023-11-14T22:13:20.000Z".into(),
-                payload: serde_json::json!({"value": 1}),
-                protect_from_eviction: false,
-            };
-            store
-                .put("bound", "scope", &[entry], 1_700_000_000_000)
-                .unwrap();
-            let main = root.join("bound.cache.sqlite");
-            let db = Connection::open(&main).unwrap();
-            let mode: String = db
-                .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(mode, "wal");
-            drop(db);
-
-            let wal = root.join("bound.cache.sqlite-wal");
-            let saved = root.join("original-wal");
-            std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o644)).unwrap();
-            let before = std::fs::read(&main).unwrap();
-            let marker = b"synthetic replacement";
-            AFTER_LOCKED_REVALIDATION.with(|hook| {
-                let wal = wal.clone();
-                let saved = saved.clone();
-                *hook.borrow_mut() = Some(Box::new(move || {
-                    std::fs::rename(&wal, &saved).unwrap();
-                    std::fs::write(wal, marker).unwrap();
-                }));
-            });
-            let replacement = CachePut {
-                key: "after".into(),
-                fetched_at: "2023-11-14T22:13:20.000Z".into(),
-                payload: serde_json::json!({"value": 2}),
-                protect_from_eviction: false,
-            };
-            let result = store.put("bound", "scope", &[replacement], 1_700_000_000_000);
-            assert!(result.is_err());
-            AFTER_LOCKED_REVALIDATION.with(|hook| assert!(hook.borrow_mut().take().is_none()));
-            assert_eq!(std::fs::read(&wal).unwrap(), marker);
-            assert_eq!(std::fs::read(&main).unwrap(), before);
-            assert_eq!(
-                std::fs::metadata(&main).unwrap().permissions().mode() & 0o777,
-                0o644
-            );
-        }
-
-        #[test]
-        fn locked_revalidation_rejects_path_and_sidecar_drift() {
-            for replace_main in [true, false] {
-                let tmp = tempfile::tempdir().unwrap();
-                let path = tmp.path().join("cache.sqlite");
-                let replacement = tmp.path().join("replacement");
-                let saved = tmp.path().join("saved");
-                let conn = Connection::open(&path).unwrap();
-                conn.execute_batch("CREATE TABLE entries (id INTEGER)")
-                    .unwrap();
-                drop(conn);
-                std::fs::write(&replacement, b"foreign replacement").unwrap();
-                let original = std::fs::read(&path).unwrap();
-                let dir = fs::open(
-                    tmp.path(),
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .unwrap();
-                let names = [
-                    "cache.sqlite".into(),
-                    "cache.sqlite-wal".into(),
-                    "cache.sqlite-shm".into(),
-                    "cache.sqlite-journal".into(),
-                ];
-                let entries = Inspection::inspect(&dir, &names, None).unwrap();
-                let inspection = Inspection {
-                    dir,
-                    names,
-                    entries,
-                    owner: None,
-                };
-                let main = std::fs::File::open(&path).unwrap();
-                let sidecars = inspection.pin_sidecars().unwrap();
-                let conn = Connection::open(&path).unwrap();
-                conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-                inspection.verify_pinned(&main, &sidecars, false).unwrap();
-                if replace_main {
-                    std::fs::rename(&path, &saved).unwrap();
-                    std::fs::rename(&replacement, &path).unwrap();
-                } else {
-                    std::fs::rename(&replacement, tmp.path().join("cache.sqlite-journal")).unwrap();
-                }
-                assert!(inspection.verify_pinned(&main, &sidecars, false).is_err());
-                conn.execute_batch("ROLLBACK").unwrap();
-                drop(conn);
-                drop(sidecars);
-                drop(main);
-                assert_eq!(
-                    std::fs::read(if replace_main { &saved } else { &path }).unwrap(),
-                    original
-                );
-                assert_eq!(
-                    std::fs::read(if replace_main {
-                        path
-                    } else {
-                        tmp.path().join("cache.sqlite-journal")
-                    })
-                    .unwrap(),
-                    b"foreign replacement"
-                );
-            }
-        }
-    }
 }
-#[cfg(unix)]
-use unix::open;
+#[cfg(all(test, unix))]
+#[path = "admission/tests.rs"]
+mod tests;
 
+/// Admit the cache, finish interrupted scrubbing, run one immediate transaction,
+/// then physically erase any payloads it deleted and leave the WAL empty.
 #[cfg(unix)]
 pub(super) fn execute<T>(
     root: &std::path::Path,
@@ -854,49 +623,31 @@ pub(super) fn execute<T>(
     expected: Option<(u64, u64)>,
     existing_only: bool,
     expected_root: Option<noko_fsafe::Identity>,
-    operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, super::CacheError>,
+    operation: impl FnOnce(&noko_sqlitex::turso::Txn<'_>) -> Result<T, super::CacheError>,
 ) -> Result<T, super::CacheError> {
-    use rusqlite::{TransactionBehavior, functions::FunctionFlags};
+    use noko_sqlitex::turso::TransactionBehavior;
     let root = if path.is_absolute() {
         path.parent().ok_or(super::CacheError::ForeignDatabase)?
     } else {
         root
     };
-    let mut admitted = open(root, path, expected, existing_only, expected_root)?;
-    let generation = admitted.generation;
-    let conn = admitted.connection_mut();
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    conn.create_scalar_function("cache_nfc", 1, FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
-        Ok(super::nfc(ctx.get::<String>(0)?.as_str()))
-    })?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let app: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
-    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if !((app == super::APPLICATION_ID) || (app == 0 && generation == 0 && !existing_only))
-        || version != generation
-    {
-        return Err(super::CacheError::ForeignDatabase);
-    }
-    tx.execute_batch("PRAGMA application_id=1380533064; PRAGMA user_version=2; CREATE TABLE IF NOT EXISTS cache_policy(id INTEGER PRIMARY KEY CHECK(id=1), ttl_seconds INTEGER NOT NULL, max_bytes INTEGER NOT NULL, sequence INTEGER NOT NULL); INSERT OR IGNORE INTO cache_policy VALUES(1,86400,268435456,0); CREATE TABLE IF NOT EXISTS cache_entries(scope TEXT NOT NULL,key TEXT NOT NULL,payload_json TEXT NOT NULL,fetched_ms INTEGER NOT NULL,revision TEXT NOT NULL,byte_count INTEGER NOT NULL,access_seq INTEGER NOT NULL,protected INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,key));")?;
-    let has_protected = {
-        let mut stmt = tx.prepare("PRAGMA table_info(cache_entries)")?;
-        let cols = stmt
-            .query_map([], |r| r.get::<_, String>(1))?
-            .collect::<Result<Vec<_>, _>>()?;
-        cols.iter().any(|c| c == "protected")
+    let mut admitted = unix::open(root, path, expected, existing_only, expected_root)?;
+    admitted.recover()?;
+    let result = {
+        let tx = admitted
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if unix::app_version(tx.connection())? != (super::APPLICATION_ID, 2) {
+            return Err(super::CacheError::ForeignDatabase);
+        }
+        let result = operation(&tx)?;
+        tx.commit()?;
+        result
     };
-    if !has_protected {
-        tx.execute_batch(
-            "ALTER TABLE cache_entries ADD COLUMN protected INTEGER NOT NULL DEFAULT 0",
-        )?;
-    }
-    tx.execute_batch("CREATE INDEX IF NOT EXISTS cache_lru ON cache_entries(access_seq,scope,key); CREATE INDEX IF NOT EXISTS cache_expiry ON cache_entries(fetched_ms);")?;
-    let ambiguous: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM cache_entries GROUP BY cache_nfc(scope),cache_nfc(key) HAVING count(*) > 1)", [], |row| row.get(0))?;
-    if ambiguous {
-        return Err(super::CacheError::Invalid("ambiguous canonical cache keys"));
-    }
-    let result = operation(&tx)?;
-    tx.commit()?;
+    super::scrub::reach(super::scrub::Point::AfterCommit);
+    // Scrub deleted payloads, or fold the committed frames into the main file so
+    // every successful operation leaves an empty WAL behind.
+    admitted.recover()?;
     Ok(result)
 }
 
@@ -907,7 +658,7 @@ pub(super) fn execute<T>(
     _expected: Option<(u64, u64)>,
     _existing_only: bool,
     _expected_root: Option<noko_fsafe::Identity>,
-    _operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, super::CacheError>,
+    _operation: impl FnOnce(&noko_sqlitex::turso::Txn<'_>) -> Result<T, super::CacheError>,
 ) -> Result<T, super::CacheError> {
     Err(super::CacheError::Invalid("cache admission unsupported"))
 }

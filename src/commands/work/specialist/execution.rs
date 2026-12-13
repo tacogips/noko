@@ -1,4 +1,5 @@
 use crate::composition::Composition;
+use noko_sqlitex::turso::params;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::{future::Future, path::Path, pin::Pin};
@@ -17,7 +18,7 @@ pub(super) fn task_by_id(
     let mut stmt = tx
         .connection()
         .prepare("SELECT task_id,state,owner,version FROM specialist_tasks WHERE task_id=?1")?;
-    let mut rows = stmt.query([id])?;
+    let mut rows = stmt.query(params![id])?;
     let row = rows.next()?.ok_or(SpecialistError::NotFound)?;
     Ok(TaskStatus {
         task_id: row.get(0)?,
@@ -177,7 +178,7 @@ pub(super) async fn run_dispatch(
     let (task_id, child_session, version, payload) = store.immediate(|tx| {
         let existing: Option<(String, String, i64, String)> = {
             let mut stmt = tx.connection().prepare("SELECT task_id,state,launch_phase,child_session_id FROM specialist_dispatches WHERE dispatch_id=?1")?;
-            let mut rows = stmt.query([id])?;
+            let mut rows = stmt.query(params![id])?;
             match rows.next()? { Some(r) => Some((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)), None => None }
         };
         let (task_id, phase, session) = match existing {
@@ -190,11 +191,11 @@ pub(super) async fn run_dispatch(
         let task = task_by_id(tx, &task_id)?;
         if task.state != "queued" { return Err(SpecialistError::Conflict(format!("task is not dispatchable: {}", task.state))); }
         if phase == 0 && session == new_session {
-            let exists: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM specialist_dispatches WHERE dispatch_id=?1)", [id], |r| r.get(0))?;
+            let exists: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM specialist_dispatches WHERE dispatch_id=?1)", params![id], |r| r.get::<_, i64>(0).map(|v| v != 0))?;
             if !exists { dispatch::reserve_dispatch_id_tx(tx, id, &task_id, &new_session)?; }
         }
         if task.owner.as_deref().is_some_and(|owner| owner != "specialist-runner") { return Err(SpecialistError::Conflict("task owned by another worker".into())); }
-        let payload: String = tx.connection().query_row("SELECT payload FROM specialist_continuations WHERE task_id=?1 ORDER BY id LIMIT 1", [&task_id], |r| r.get(0))?;
+        let payload: String = tx.connection().query_row("SELECT payload FROM specialist_continuations WHERE task_id=?1 ORDER BY id LIMIT 1", params![&task_id], |r| r.get(0))?;
         let mut version = task.version;
         if task.owner.is_none() {
             store.claim_tx(tx, &task_id, version, "specialist-runner", i64::MAX, now)?;
@@ -248,10 +249,14 @@ pub(super) fn smoke(store: &SqliteSpecialistStore<'_>) -> Result<serde_json::Val
         if task.state != "running" || task.version != 2 {
             return Err(SpecialistError::InvalidTransition);
         }
-        tx.connection()
-            .execute("DELETE FROM specialist_outbox WHERE task_id=?1", [&id])?;
-        tx.connection()
-            .execute("DELETE FROM specialist_tasks WHERE task_id=?1", [&id])?;
+        tx.connection().execute(
+            "DELETE FROM specialist_outbox WHERE task_id=?1",
+            params![&id],
+        )?;
+        tx.connection().execute(
+            "DELETE FROM specialist_tasks WHERE task_id=?1",
+            params![&id],
+        )?;
         Ok(())
     });
     result.map_err(|e| e.to_string())?;

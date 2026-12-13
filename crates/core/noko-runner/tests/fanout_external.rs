@@ -5,6 +5,7 @@ use noko_session::{
     InvocationKey, NestedInvocationKind, NestedInvocationPhase, NestedInvocationStore,
     SessionStatus, SessionStore,
 };
+use noko_sqlitex::turso::params;
 use noko_workflow::fanout::FanoutFailurePolicy;
 use serde_json::json;
 use std::sync::atomic::Ordering;
@@ -137,7 +138,7 @@ async fn external_unknown_callee_rejected_before_effects() {
             other => panic!("unexpected: {other:?}"),
         }
         let (children, waves): (i64, i64) = store.immediate_transaction(|tx| {
-            Ok((tx.connection().query_row("SELECT count(*) FROM workflow_runtime_snapshots WHERE session_id LIKE 'fanout-%'", [], |r| r.get(0)).unwrap(), tx.connection().query_row("SELECT count(*) FROM workflow_local_fanout_waves WHERE parent_session_id = ?1", [h.initial.session_id.as_str()], |r| r.get(0)).unwrap()))
+            Ok((tx.connection().query_row("SELECT count(*) FROM workflow_runtime_snapshots WHERE session_id LIKE 'fanout-%'", [], |r| r.get(0)).unwrap(), tx.connection().query_row("SELECT count(*) FROM workflow_local_fanout_waves WHERE parent_session_id = ?1", params![h.initial.session_id.as_str()], |r| r.get(0)).unwrap()))
         }).unwrap();
         assert_eq!((children, waves), (0, 0));
         assert_eq!(h.driver.inner.calls.load(Ordering::SeqCst), 0);

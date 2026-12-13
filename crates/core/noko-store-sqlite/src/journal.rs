@@ -6,7 +6,7 @@ use noko_session::{
     model::{InvocationKey, NestedInvocation, NestedInvocationPhase, NestedReservation, SessionId},
     store::{NestedJournalUpdate, NestedPublicationCommit, StoreError},
 };
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS workflow_local_fanout_waves (
@@ -59,7 +59,7 @@ pub fn load(tx: &Tx<'_>, key: &InvocationKey) -> Result<Option<NestedInvocation>
         .connection()
         .query_row(
             "SELECT entry_json FROM workflow_nested_invocations WHERE invocation_key=?1",
-            [&key.0],
+            params![&key.0],
             |row| row.get(0),
         )
         .optional()
@@ -252,7 +252,7 @@ pub fn list_by_parent(
 ) -> Result<Vec<NestedInvocation>, StoreError> {
     let mut stmt = tx.connection().prepare_cached("SELECT entry_json FROM workflow_nested_invocations WHERE parent_session_id=?1 ORDER BY invocation_key").map_err(backend)?;
     let rows = stmt
-        .query_map([parent.as_str()], |row| row.get::<_, String>(0))
+        .query_map(params![parent.as_str()], |row| row.get::<_, String>(0))
         .map_err(backend)?;
     rows.map(|row| serde_json::from_str(&row.map_err(backend)?).map_err(backend))
         .collect()
@@ -265,7 +265,7 @@ pub fn list_child_session_ids(
 ) -> Result<Vec<SessionId>, StoreError> {
     let mut stmt = tx.connection().prepare_cached("SELECT DISTINCT child_session_id FROM workflow_nested_invocations WHERE parent_session_id=?1 ORDER BY child_session_id").map_err(backend)?;
     let rows = stmt
-        .query_map([parent.as_str()], |row| row.get::<_, String>(0))
+        .query_map(params![parent.as_str()], |row| row.get::<_, String>(0))
         .map_err(backend)?;
     rows.map(|row| SessionId::new(&row.map_err(backend)?).map_err(|_| StoreError::InvalidId))
         .collect()
@@ -335,7 +335,7 @@ pub fn record_child_terminal(
     {
         return Err(StoreError::InvocationConflict);
     }
-    let old: Option<(String, String)> = tx.connection().query_row("SELECT root_session_id,payload_sha256 FROM workflow_nested_invocation_refs WHERE invocation_key=?1 AND role='terminal'", [&key.0], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(backend)?;
+    let old: Option<(String, String)> = tx.connection().query_row("SELECT root_session_id,payload_sha256 FROM workflow_nested_invocation_refs WHERE invocation_key=?1 AND role='terminal'", params![&key.0], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(backend)?;
     if let Some((old_root, old_digest)) = old {
         if old_root != root.as_str() || old_digest != digest {
             return Err(StoreError::InvocationConflict);

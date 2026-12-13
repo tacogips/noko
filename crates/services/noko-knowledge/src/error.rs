@@ -1,9 +1,7 @@
 #[derive(Debug, thiserror::Error)]
 pub enum KnowledgeError {
-    #[error("sqlite helper error: {0}")]
-    Sqlitex(#[from] noko_sqlitex::SqlitexError),
     #[error("database error: {0}")]
-    Database(#[from] rusqlite::Error),
+    Database(#[from] noko_sqlitex::turso::SqlitexError),
     #[error("filesystem error: {0}")]
     Filesystem(#[from] noko_fsafe::FsafeError),
     #[error("serialization error: {0}")]

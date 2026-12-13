@@ -11,7 +11,7 @@ use noko_session::{
     LocalFanoutWave, MAX_CROSS_WORKFLOW_DEPTH, NestedInvocationPhase, SessionId, SessionSnapshot,
     SessionStatus, StoreError,
 };
-use rusqlite::{OptionalExtension, params};
+use noko_sqlitex::turso::{OptionalExtension, params};
 use std::collections::BTreeSet;
 
 const CALLER_CANCELLED: &str = "caller_cancelled";
@@ -67,8 +67,8 @@ impl SqliteStore {
                 .connection()
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1)",
-                    [id.as_str()],
-                    |row| row.get(0),
+                    params![id.as_str()],
+                    |row| row.get::<_, i64>(0).map(|v| v != 0),
                 )
                 .map_err(backend)?;
             // A Work attempt ends through its own lease and report lifecycle.
@@ -167,7 +167,7 @@ fn waves(tx: &Tx<'_>, parent: &SessionId) -> Result<Vec<LocalFanoutWave>, StoreE
         .prepare("SELECT wave_json FROM workflow_local_fanout_waves WHERE parent_session_id=?1 ORDER BY rowid")
         .map_err(backend)?;
     let rows = statement
-        .query_map([parent.as_str()], |row| row.get::<_, String>(0))
+        .query_map(params![parent.as_str()], |row| row.get::<_, String>(0))
         .map_err(backend)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(backend)?;
@@ -227,7 +227,7 @@ fn interrupted(
                     .query_row(
                         "SELECT settled=0 FROM workflow_attempt_proofs WHERE session_id=?1 AND attempt_id=?2",
                         params![id.as_str(), execution.execution_id.as_str()],
-                        |row| row.get(0),
+                        |row| row.get::<_, i64>(0).map(|v| v != 0),
                     )
                     .optional()
                     .map_err(backend)?;

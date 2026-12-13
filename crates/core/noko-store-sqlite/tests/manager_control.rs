@@ -5,6 +5,7 @@ use noko_session::{
     CommunicationId, ExecutionId, MessageDeliveryKind, MessageLifecycleStatus, SessionId,
     SessionSnapshot, SessionStatus, SnapshotLoader, StoreError, WorkflowMessage,
 };
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{SqliteStore, manager_control::ManagerPublication, schema};
 use noko_workflow::model::{StepId, WorkflowId};
 use serde_json::json;
@@ -278,7 +279,7 @@ fn manager_publication_reopens_and_deduplicates_with_owner_isolation() {
     let db = schema::open(&path).unwrap();
     let failure_count: i64 = db.connection().query_row(
         "SELECT count(*) FROM manager_delivery_failures WHERE session_id=?1 AND communication_id='message-1'",
-        [terminal_with_source.session_id.as_str()], |row| row.get(0),
+        params![terminal_with_source.session_id.as_str()], |row| row.get(0),
     ).unwrap();
     assert_eq!(failure_count, 1);
 }

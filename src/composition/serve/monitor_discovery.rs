@@ -1,4 +1,5 @@
 //! Discover persisted serve sessions and manage their ephemeral monitors.
+use noko_sqlitex::turso::params;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use noko_orchestrator::monitor::instance::MonitorConfig;
@@ -330,7 +331,7 @@ pub(in crate::composition::serve) fn config_for(
                 )
                 .map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
             let mut rows = stmt
-                .query([session.as_str()])
+                .query(params![session.as_str()])
                 .map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
             match rows
                 .next()
@@ -415,11 +416,11 @@ mod tests {
         store.transaction(|tx| {
             tx.connection().execute(
                 "INSERT INTO workflow_execution_owners(session_id,owner,workflow_name) VALUES(?1,'test','fixture')",
-                [id.as_str()],
+                params![id.as_str()],
             ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
             tx.connection().execute(
                 "INSERT INTO workflow_execution_admissions(session_id, version, admission_json) VALUES(?1, 1, ?2)",
-                (id.as_str(), br#"{"monitorPolicy":{"enabled":true,"intervalSeconds":17,"maxInstanceRestarts":2}}"#.as_slice()),
+                params![id.as_str(), br#"{"monitorPolicy":{"enabled":true,"intervalSeconds":17,"maxInstanceRestarts":2}}"#.as_slice()],
             ).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
             Ok(())
         }).unwrap();
@@ -432,7 +433,7 @@ mod tests {
             "steps":[{"id":"s","nodeId":"n","monitorInstance":{"maxInstanceRestarts":1}}]
         }});
         store.transaction(|tx| {
-            tx.connection().execute("UPDATE workflow_execution_admissions SET admission_json=?2 WHERE session_id=?1", (id.as_str(), serde_json::to_vec(&admission).unwrap()))
+            tx.connection().execute("UPDATE workflow_execution_admissions SET admission_json=?2 WHERE session_id=?1", params![id.as_str(), serde_json::to_vec(&admission).unwrap()])
                 .map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
             Ok(())
         }).unwrap();

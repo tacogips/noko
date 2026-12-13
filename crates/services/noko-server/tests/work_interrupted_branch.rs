@@ -8,6 +8,7 @@ use noko_session::{
     LocalFanoutWave, NestedInvocationKind, NestedReservation, SessionId, SessionSnapshot,
     SessionStatus, SessionStore, StepExecution,
 };
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{SqliteStore, attempt_proof, schema};
 use noko_work::{
     attempt::{Attempt, AttemptEntry, AttemptLaunchMetadata},
@@ -172,7 +173,7 @@ fn live_claims(store: &SqliteStore, session: &SessionId) -> i64 {
                 .connection()
                 .query_row(
                     "SELECT COUNT(*) FROM workflow_session_claims WHERE session_id=?1 AND phase!='released'",
-                    [session.as_str()],
+                    params![session.as_str()],
                     |row| row.get(0),
                 )
                 .unwrap())
@@ -229,15 +230,15 @@ fn an_interrupted_branch_in_a_work_run_ends_through_the_lease_lifecycle() {
             conn.execute("INSERT INTO work_intents(id,payload_json) VALUES ('intent','{}')", []).unwrap();
             conn.execute(
                 "INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,3,'running',?1)",
-                [task_json.as_str()],
+                params![task_json.as_str()],
             ).unwrap();
             conn.execute(
                 "INSERT INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase,payload_json) VALUES (?1,'attempt','task','running','nodeStarted',?2)",
-                [root.as_str(), attempt_json.as_str()],
+                params![root.as_str(), attempt_json.as_str()],
             ).unwrap();
             conn.execute(
                 "INSERT INTO work_leases(session_id,fence,state,expires_at) VALUES (?1,4,'active',?2)",
-                [root.as_str(), expires.to_rfc3339().as_str()],
+                params![root.as_str(), expires.to_rfc3339().as_str()],
             ).unwrap();
             Ok(())
         })
@@ -285,14 +286,14 @@ fn an_interrupted_branch_in_a_work_run_ends_through_the_lease_lifecycle() {
             let attempt: String = conn
                 .query_row(
                     "SELECT state FROM work_attempts WHERE session_id=?1",
-                    [root.as_str()],
+                    params![root.as_str()],
                     |row| row.get(0),
                 )
                 .unwrap();
             let lease: String = conn
                 .query_row(
                     "SELECT state FROM work_leases WHERE session_id=?1",
-                    [root.as_str()],
+                    params![root.as_str()],
                     |row| row.get(0),
                 )
                 .unwrap();

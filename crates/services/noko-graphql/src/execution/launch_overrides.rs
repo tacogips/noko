@@ -1,5 +1,6 @@
 //! Durable, validated operator launch overrides.
 use super::*;
+use noko_sqlitex::turso::params;
 use noko_workflow::instance::{AgentSandbox, NodePatch};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -455,13 +456,13 @@ pub(super) fn route_history_matches(
     store.immediate_transaction(|tx| {
         let owned: bool = tx.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM workflow_execution_owners WHERE session_id=?1 AND owner=?2)",
-            (expected.session_id.as_str(), owner), |row| row.get(0),
+            params![expected.session_id.as_str(), owner], |row| row.get::<_, i64>(0).map(|v| v != 0),
         ).map_err(|error| StoreError::Backend(error.to_string()))?;
         if !owned || tx.load_snapshot_tx(&expected.session_id)? != *expected { return Ok(false); }
         for (execution, identity) in routes {
             let matches: bool = tx.connection().query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_execution_routes WHERE session_id=?1 AND execution_id=?2 AND identity=?3)",
-                (expected.session_id.as_str(), execution.as_str(), *identity), |row| row.get(0),
+                params![expected.session_id.as_str(), execution.as_str(), *identity], |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(|error| StoreError::Backend(error.to_string()))?;
             if !matches { return Ok(false); }
         }

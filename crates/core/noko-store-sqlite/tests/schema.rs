@@ -1,8 +1,10 @@
 #![cfg(unix)]
 use noko_session::store::StoreError;
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::schema;
-use rusqlite::Connection;
+mod support;
 use std::os::unix::fs::PermissionsExt;
+use support::TestDb;
 use tempfile::TempDir;
 
 fn temp_root() -> TempDir {
@@ -13,7 +15,7 @@ fn temp_root() -> TempDir {
 }
 fn fixture(root: &TempDir, generation: u32) -> std::path::PathBuf {
     let path = root.path().join("runtime-message-log.sqlite");
-    let connection = Connection::open(&path).expect("fixture");
+    let connection = TestDb::open(&path).expect("fixture");
     connection
         .execute_batch(&format!(
             "PRAGMA journal_mode=DELETE; PRAGMA user_version={generation};"
@@ -64,7 +66,7 @@ fn newer_store_and_orphan_journal_remain_untouched() {
 fn populated_unknown_legacy_layout_is_not_stamped() {
     let root = temp_root();
     let path = fixture(&root, 9);
-    let connection = Connection::open(&path).expect("open fixture");
+    let connection = TestDb::open(&path).expect("open fixture");
     connection
         .execute_batch(
             "CREATE TABLE old_data (value TEXT); INSERT INTO old_data VALUES ('preserve');",
@@ -80,7 +82,7 @@ fn populated_generation_thirteen_migrates_and_reopens() {
     let root = temp_root();
     let path = root.path().canonicalize().expect("resolved root");
     drop(schema::open(&path).expect("create"));
-    let conn = Connection::open(path.join("runtime-message-log.sqlite")).expect("open");
+    let conn = TestDb::open(path.join("runtime-message-log.sqlite")).expect("open");
     conn.execute_batch("CREATE TABLE preserved_data(value TEXT); INSERT INTO preserved_data VALUES('retained'); DROP TABLE workflow_git_attempts; PRAGMA user_version=13;").expect("older fixture");
     drop(conn);
     let db = schema::open(&path).expect("migrate");
@@ -92,7 +94,7 @@ fn populated_generation_thirteen_migrates_and_reopens() {
         .query_row("SELECT value FROM preserved_data", [], |row| row.get(0))
         .expect("preserved");
     assert_eq!(value, "retained");
-    let present: bool = db.connection().query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_git_attempts')", [], |row| row.get(0)).expect("lineage schema");
+    let present: bool = db.connection().query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_git_attempts')", [], |row| row.get::<_, i64>(0).map(|v| v != 0)).expect("lineage schema");
     assert!(present);
 }
 
@@ -118,8 +120,8 @@ fn secondary_indexes_exist_and_are_used() {
         let exists: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?1)",
-                [name],
-                |row| row.get(0),
+                params![name],
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
             )
             .expect("index lookup");
         assert!(exists, "missing index {name}");
@@ -138,7 +140,7 @@ fn secondary_indexes_exist_and_are_used() {
     ] {
         let mut statement = conn.prepare(sql).expect("prepare query plan");
         let details = statement
-            .query_map(rusqlite::params_from_iter(parameters), |row| {
+            .query_map(noko_sqlitex::turso::params_from_iter(parameters), |row| {
                 row.get::<_, String>(3)
             })
             .expect("query plan")

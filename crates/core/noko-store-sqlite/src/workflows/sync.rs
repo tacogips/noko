@@ -7,8 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use noko_sqlitex::turso::{Connection, OptionalExtension, params};
 use ring::digest::{Context, SHA256};
-use rusqlite::{Connection, OptionalExtension, params};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
 use crate::{SqliteStore, policy::CURRENT_GENERATION};
@@ -501,7 +501,7 @@ pub fn verify_recovery_authority_non_mutating(
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'catalog_authority')",
             [],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(|e| {
             authority_mismatch(
@@ -558,16 +558,14 @@ fn load_staged_assets_in_conn(
              ORDER BY workflow_id ASC, relative_path ASC",
         )
         .map_err(db_err)?;
-    stmt.query_map([sync_tx_id], |row| {
+    stmt.query_map(params![sync_tx_id], |row| {
         let wf_id: String = row.get(0)?;
         let kind_raw: String = row.get(2)?;
         let is_exec_raw: i64 = row.get(3)?;
         let kind = super::types::AssetKind::parse(&kind_raw).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
-                2,
-                rusqlite::types::Type::Text,
-                format!("invalid asset_kind '{kind_raw}'").into(),
-            )
+            noko_sqlitex::turso::SqlitexError::FromSqlConversionFailure(format!(
+                "invalid asset_kind '{kind_raw}'"
+            ))
         })?;
         Ok((
             wf_id,
@@ -717,18 +715,18 @@ pub fn replay_staged_sync_batch(
                     WHERE last_sync_tx_id = ?1 AND last_intent_digest = ?2
                  )",
                 params![sync_tx_id, expected_intent_digest],
-                |row| row.get(0),
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
             )
             .map_err(db_err)?;
         if already_committed {
             conn.execute(
                 "DELETE FROM workflow_id_claims WHERE claim_tx_id = ?1",
-                [sync_tx_id],
+                params![sync_tx_id],
             )
             .map_err(db_err)?;
             conn.execute(
                 "DELETE FROM staged_sync_batches WHERE sync_tx_id = ?1",
-                [sync_tx_id],
+                params![sync_tx_id],
             )
             .map_err(db_err)?;
             return Ok(false);
@@ -738,7 +736,7 @@ pub fn replay_staged_sync_batch(
             .query_row(
                 "SELECT store_scope, store_root, intent_digest, batch_json
                  FROM staged_sync_batches WHERE sync_tx_id = ?1",
-                [sync_tx_id],
+                params![sync_tx_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
@@ -811,12 +809,12 @@ pub fn replay_staged_sync_batch(
 
         conn.execute(
             "DELETE FROM workflow_id_claims WHERE claim_tx_id = ?1",
-            [sync_tx_id],
+            params![sync_tx_id],
         )
         .map_err(db_err)?;
         conn.execute(
             "DELETE FROM staged_sync_batches WHERE sync_tx_id = ?1",
-            [sync_tx_id],
+            params![sync_tx_id],
         )
         .map_err(db_err)?;
         Ok(true)
@@ -852,12 +850,12 @@ pub fn rollback_staged_sync_batch(
         }
         conn.execute(
             "DELETE FROM workflow_id_claims WHERE claim_tx_id = ?1",
-            [sync_tx_id],
+            params![sync_tx_id],
         )
         .map_err(db_err)?;
         conn.execute(
             "DELETE FROM staged_sync_batches WHERE sync_tx_id = ?1",
-            [sync_tx_id],
+            params![sync_tx_id],
         )
         .map_err(db_err)?;
         Ok(())

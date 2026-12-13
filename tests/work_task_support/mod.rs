@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 use crate::common::config_db::IsolatedNokoEnv;
+use noko_sqlitex::turso::params;
 use noko_work::{
     enums::TaskState,
     ids::{IntentId, TaskId},
@@ -72,7 +73,7 @@ pub fn seed_store(env: &IsolatedNokoEnv, ready: bool, handovers: usize) -> PathB
         .unwrap();
     txn.execute(
         "INSERT INTO work_tasks VALUES('task-1', 'intent-1', 1, 0, ?1, ?2)",
-        [
+        params![
             if ready { "ready" } else { "draft" },
             &serde_json::to_string(&task).unwrap(),
         ],

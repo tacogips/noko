@@ -27,6 +27,7 @@ use noko_session::{
     Attachment, AttachmentProjector, ExecutionId, FailureKind, ProjectedAttachment,
     ProjectionError, SessionId, SessionSnapshot, SessionStore, StepExecution,
 };
+use noko_sqlitex::turso::params;
 use noko_workflow::{
     model::{PluginId, StepId},
     validate::{PluginCatalog, ValidatedStep},
@@ -292,7 +293,7 @@ wait "$child"
             tx.connection()
                 .query_row(
                     "SELECT session_id FROM workflow_execution_owners WHERE owner = ?1",
-                    ["owner"],
+                    params!["owner"],
                     |row| row.get(0),
                 )
                 .map_err(|error| noko_session::StoreError::Backend(error.to_string()))

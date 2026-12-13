@@ -557,7 +557,7 @@ fn review_stage_legacy_order_survives_reopen_and_retry() {
     assert!(!store.check_review_stage(&stage, &id).unwrap());
     store.save_review_stage(&stage, &id).unwrap();
     let canonical = store.transaction(|tx| {
-        tx.connection().query_row("SELECT execution_json FROM workflow_review_stages WHERE session_id=?1 AND execution_id=?2", rusqlite::params![base.session_id.as_str(), id.as_str()], |row| row.get::<_, String>(0)).map_err(|e| noko_session::StoreError::Backend(e.to_string()))
+        tx.connection().query_row("SELECT execution_json FROM workflow_review_stages WHERE session_id=?1 AND execution_id=?2", noko_sqlitex::turso::params![base.session_id.as_str(), id.as_str()], |row| row.get::<_, String>(0)).map_err(|e| noko_session::StoreError::Backend(e.to_string()))
     }).unwrap();
     assert!(canonical.contains(r#""inputSnapshot":{"a":1,"b":2,"label":"alpha"}"#));
     let expected = r#"{"executionId":"legacy-review","stepId":"step","nodeId":"node","attempt":1,"status":"running","failureKind":null,"failureReason":null,"inputSnapshot":{"a":1,"b":2,"label":"alpha"},"acceptedOutput":{"ok":true},"outputDigest":null,"startedAt":"2020-01-01T00:00:00Z","completedAt":null,"tokens":0,"cost":0,"durationMs":0,"backend":null,"metadata":{"pendingRoutePublication":{"route":"next"}}}"#;
@@ -565,7 +565,7 @@ fn review_stage_legacy_order_survives_reopen_and_retry() {
     assert_eq!(canonical, expected);
     let replace_row = |store: &SqliteStore, text: &str| {
         store.transaction(|tx| {
-            tx.connection().execute("UPDATE workflow_review_stages SET execution_json=?3 WHERE session_id=?1 AND execution_id=?2", rusqlite::params![base.session_id.as_str(), id.as_str(), text]).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
+            tx.connection().execute("UPDATE workflow_review_stages SET execution_json=?3 WHERE session_id=?1 AND execution_id=?2", noko_sqlitex::turso::params![base.session_id.as_str(), id.as_str(), text]).map_err(|e| noko_session::StoreError::Backend(e.to_string()))?;
             Ok(())
         }).unwrap();
     };
@@ -575,7 +575,7 @@ fn review_stage_legacy_order_survives_reopen_and_retry() {
     assert!(reopened.check_review_stage(&stage, &id).unwrap());
     reopened.save_review_stage(&stage, &id).unwrap();
     let actual = reopened.transaction(|tx| {
-        tx.connection().query_row("SELECT execution_json FROM workflow_review_stages WHERE session_id=?1 AND execution_id=?2", rusqlite::params![base.session_id.as_str(), id.as_str()], |row| row.get::<_, String>(0)).map_err(|e| noko_session::StoreError::Backend(e.to_string()))
+        tx.connection().query_row("SELECT execution_json FROM workflow_review_stages WHERE session_id=?1 AND execution_id=?2", noko_sqlitex::turso::params![base.session_id.as_str(), id.as_str()], |row| row.get::<_, String>(0)).map_err(|e| noko_session::StoreError::Backend(e.to_string()))
     }).unwrap();
     assert_eq!(actual, legacy);
     for bad in [

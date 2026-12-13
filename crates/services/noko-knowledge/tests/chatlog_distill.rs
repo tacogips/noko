@@ -102,26 +102,32 @@ fn chat_log_is_immutable_via_raw_sql() {
     let (dir, store) = setup();
     let id = archive(&store);
     let before = store.get_note(id).unwrap();
-    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite")).unwrap();
-    assert!(db.execute("INSERT OR REPLACE INTO notes SELECT id,library,notebook,title,slug,'changed',provenance,0,category,revision,topic FROM notes WHERE id=?1", [id.0.to_string()]).is_err());
+    let db = raw_db(&dir.path().join("knowledge.sqlite"));
+    assert!(db.connection().execute("INSERT OR REPLACE INTO notes SELECT id,library,notebook,title,slug,'changed',provenance,0,category,revision,topic FROM notes WHERE id=?1", noko_sqlitex::turso::params![id.0.to_string()]).is_err());
     assert_eq!(store.get_note(id).unwrap(), before);
     assert!(
-        db.execute(
-            "UPDATE notes SET body_markdown='changed' WHERE id=?1",
-            [id.0.to_string()]
-        )
-        .is_err()
-    );
-    assert!(
-        db.execute("DELETE FROM notes WHERE id=?1", [id.0.to_string()])
+        db.connection()
+            .execute(
+                "UPDATE notes SET body_markdown='changed' WHERE id=?1",
+                noko_sqlitex::turso::params![id.0.to_string()]
+            )
             .is_err()
     );
     assert!(
-        db.execute(
-            "INSERT INTO note_tags(note_id,class,value) VALUES(?1,'x','x')",
-            [id.0.to_string()]
-        )
-        .is_err()
+        db.connection()
+            .execute(
+                "DELETE FROM notes WHERE id=?1",
+                noko_sqlitex::turso::params![id.0.to_string()]
+            )
+            .is_err()
+    );
+    assert!(
+        db.connection()
+            .execute(
+                "INSERT INTO note_tags(note_id,class,value) VALUES(?1,'x','x')",
+                noko_sqlitex::turso::params![id.0.to_string()]
+            )
+            .is_err()
     );
 }
 #[test]
@@ -166,11 +172,12 @@ fn distill_creates_with_derived_from_link() {
     let DistillOutcome::Created(id) = store.distill_into_category(request(source)).unwrap() else {
         panic!("expected creation")
     };
-    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite")).unwrap();
+    let db = raw_db(&dir.path().join("knowledge.sqlite"));
     let count: u32 = db
+        .connection()
         .query_row(
             "SELECT count(*) FROM note_links WHERE src=?1 AND dst=?2 AND kind='derived-from'",
-            [id.0.to_string(), source.0.to_string()],
+            noko_sqlitex::turso::params![id.0.to_string(), source.0.to_string()],
             |r| r.get(0),
         )
         .unwrap();
@@ -178,11 +185,12 @@ fn distill_creates_with_derived_from_link() {
 }
 
 fn assert_link(dir: &TempDir, id: NoteId, source: NoteId) {
-    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite")).unwrap();
+    let db = raw_db(&dir.path().join("knowledge.sqlite"));
     let count: u32 = db
+        .connection()
         .query_row(
             "SELECT count(*) FROM note_links WHERE src=?1 AND dst=?2 AND kind='derived-from'",
-            [id.0.to_string(), source.0.to_string()],
+            noko_sqlitex::turso::params![id.0.to_string(), source.0.to_string()],
             |r| r.get(0),
         )
         .unwrap();
@@ -194,12 +202,13 @@ fn distill_skips_system_and_read_only_notes() {
         let (dir, store) = setup();
         let source = archive(&store);
         let original = store.upsert_note(note(Provenance::Ai)).unwrap();
-        let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite")).unwrap();
-        db.execute(
-            "UPDATE notes SET provenance=?1, read_only=?2 WHERE id=?3",
-            rusqlite::params!["\"System\"", read_only, original.id.0.to_string()],
-        )
-        .unwrap();
+        let db = raw_db(&dir.path().join("knowledge.sqlite"));
+        db.connection()
+            .execute(
+                "UPDATE notes SET provenance=?1, read_only=?2 WHERE id=?3",
+                noko_sqlitex::turso::params!["\"System\"", read_only, original.id.0.to_string()],
+            )
+            .unwrap();
         assert_eq!(
             store.distill_into_category(request(source)).unwrap(),
             DistillOutcome::SkippedProtected(original.id)
@@ -278,4 +287,18 @@ fn concurrent_store_handles_persist_upserts_and_distillations() {
         .map(|thread| thread.join().unwrap())
         .collect();
     assert_eq!(stores[0].list_notes().unwrap().len(), 81);
+}
+
+/// Opens the store file through the Turso facade (shares the live in-process database).
+fn raw_db(path: &std::path::Path) -> noko_sqlitex::turso::Database {
+    noko_sqlitex::turso::Database::open(
+        path,
+        noko_sqlitex::turso::OpenMode::ReadWriteExisting,
+        &noko_sqlitex::turso::SqliteOptions {
+            require_jsonb: false,
+            ..noko_sqlitex::turso::SqliteOptions::default()
+        },
+        Default::default(),
+    )
+    .unwrap()
 }

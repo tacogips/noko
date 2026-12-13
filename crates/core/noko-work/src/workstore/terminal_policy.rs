@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use noko_session::model::{
     ExecutionStatus, FailureKind, SessionId, SessionSnapshot, SessionStatus,
 };
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::{Tx, session};
 use noko_workflow::loop_evidence::{GateDecision, GateResult, SeverityCounts};
-use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -98,7 +98,7 @@ pub(super) fn recorded(
         .prepare("SELECT id,payload_json FROM work_findings WHERE task_id=?1")
         .map_err(backend)?;
     let rows = findings
-        .query_map([task.id.as_str()], |row| {
+        .query_map(params![task.id.as_str()], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .map_err(backend)?;
@@ -502,7 +502,7 @@ fn proposal_count(
         .prepare("SELECT id,payload_json FROM work_decisions WHERE task_id=?1")
         .map_err(backend)?;
     let rows = stmt
-        .query_map([task.id.as_str()], |row| {
+        .query_map(params![task.id.as_str()], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .map_err(backend)?;

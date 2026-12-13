@@ -92,6 +92,13 @@ pub struct CategoryReport {
     pub pending_cleanup_count: u64,
     pub work_limit_reached: bool,
     pub orphan_session_count: u64,
+    /// Durable physical erasure of deleted payloads is still pending.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub physical_scrub_pending: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl CategoryReport {
@@ -113,6 +120,7 @@ impl CategoryReport {
             pending_cleanup_count: 0,
             work_limit_reached: false,
             orphan_session_count: 0,
+            physical_scrub_pending: false,
         }
     }
 
@@ -175,10 +183,24 @@ fn file_bytes(path: &Path) -> u64 {
     std::fs::symlink_metadata(path).map_or(0, |metadata| metadata.len())
 }
 
+/// Operator guidance when deleted payloads still await physical erasure.
+pub const PHYSICAL_SCRUB_PENDING_WARNING: &str = "physical scrub pending: close live peers and run quiescent retention or `noko storage compact --apply`";
+
 impl ReclamationReport {
+    /// Observe a database after retention without a pending physical scrub.
+    pub fn observe(database: &Path, file_bytes_before: u64, vacuum_ran: bool) -> Self {
+        Self::observe_with_scrub_pending(database, file_bytes_before, vacuum_ran, false)
+    }
+
     /// Observe a database after retention. `vacuum_ran` states whether the run
     /// issued an incremental vacuum; it is effective only in incremental mode.
-    pub fn observe(database: &Path, file_bytes_before: u64, vacuum_ran: bool) -> Self {
+    /// A pending physical scrub (durable `pending == 1`) sets the warning.
+    pub fn observe_with_scrub_pending(
+        database: &Path,
+        file_bytes_before: u64,
+        vacuum_ran: bool,
+        physical_scrub_pending: bool,
+    ) -> Self {
         let mut report = Self {
             database: database.display().to_string(),
             auto_vacuum: "unknown".into(),
@@ -209,20 +231,31 @@ impl ReclamationReport {
             }
             Err(error) => report.warning = Some(error.to_string()),
         }
+        if physical_scrub_pending {
+            report.warning = Some(PHYSICAL_SCRUB_PENDING_WARNING.into());
+        }
         report
     }
 }
 
-fn space(database: &Path) -> Result<(i64, u64), noko_sqlitex::SqlitexError> {
-    let db = noko_sqlitex::Database::open(
+fn space(database: &Path) -> Result<(i64, u64), noko_sqlitex::turso::SqlitexError> {
+    let options = noko_sqlitex::turso::SqliteOptions {
+        enable_wal: false,
+        multiprocess_wal: false,
+        enable_foreign_keys: false,
+        require_jsonb: false,
+        wait_for_locks: false,
+        ..noko_sqlitex::turso::SqliteOptions::read_only_default()
+    };
+    let db = noko_sqlitex::turso::Database::open(
         database,
-        noko_sqlitex::OpenMode::StrictReadOnly,
-        &noko_sqlitex::SqliteOptions::read_only_default(),
+        noko_sqlitex::turso::OpenMode::StrictReadOnly,
+        &options,
         tokio_util::sync::CancellationToken::new(),
     )?;
     let pragma = |name: &str| {
         db.connection()
-            .query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0))
+            .query_row(&format!("PRAGMA {name}"), (), |row| row.get::<_, i64>(0))
     };
     let mode = pragma("auto_vacuum")?;
     let free = pragma("freelist_count")?.saturating_mul(pragma("page_size")?);

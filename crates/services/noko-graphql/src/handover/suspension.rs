@@ -3,6 +3,7 @@
 use noko_clock::Clock;
 use noko_runner::runner::execution::SuspensionBoundary;
 use noko_session::{SessionSnapshot, StoreError};
+use noko_sqlitex::turso::params;
 use noko_store_sqlite::SqliteStore;
 use noko_work::{
     ids::AttemptId,
@@ -35,8 +36,8 @@ impl SuspensionBoundary for WorkBoundary<'_> {
                 .ok_or_else(|| StoreError::Backend("missing continuation".into()))?;
             let bound: bool = tx.connection().query_row(
                 "SELECT EXISTS(SELECT 1 FROM work_evidence WHERE id=?1 AND task_id=?2 AND session_id=?3 AND json_extract(payload_json, '$.kind')='placement' AND json_extract(payload_json, '$.hostId')=?4)",
-                [&format!("evidence-placement-{}", self.binding.attempt_id), &self.binding.task_id, &self.binding.session_id, &self.binding.host_id],
-                |row| row.get(0),
+                params![&format!("evidence-placement-{}", self.binding.attempt_id), &self.binding.task_id, &self.binding.session_id, &self.binding.host_id],
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(|_| StoreError::Backend("runtime placement unavailable".into()))?;
             let (variables, metadata) = noko_work::handover::continuation::verify(&packet.contract)
                 .map_err(|_| StoreError::InvocationConflict)?;
@@ -79,8 +80,8 @@ impl SuspensionBoundary for WorkBoundary<'_> {
                 if staged.is_some() {
                     let bound: bool = tx.connection().query_row(
                         "SELECT EXISTS(SELECT 1 FROM work_attempts a JOIN work_evidence e ON e.id='evidence-placement-' || a.attempt_id AND e.task_id=a.task_id AND e.session_id=a.session_id WHERE a.attempt_id=?1 AND a.task_id=?2 AND a.session_id=?3 AND json_extract(e.payload_json, '$.kind')='placement' AND json_extract(e.payload_json, '$.hostId')=?4)",
-                        [&self.binding.attempt_id, &self.binding.task_id, &self.binding.session_id, &self.binding.host_id],
-                        |row| row.get(0),
+                        params![&self.binding.attempt_id, &self.binding.task_id, &self.binding.session_id, &self.binding.host_id],
+                        |row| row.get::<_, i64>(0).map(|v| v != 0),
                     ).map_err(|_| StoreError::Backend("runtime placement unavailable".into()))?;
                     if !bound {
                         return Err(StoreError::Backend("runtime placement mismatch".into()));
@@ -107,12 +108,12 @@ impl WorkBoundary<'_> {
             let Some(packet) = packet else { return Ok(None) };
             let bound: bool = tx.connection().query_row(
                 "SELECT EXISTS(SELECT 1 FROM work_attempts a JOIN work_evidence e ON e.id='evidence-placement-' || a.attempt_id AND e.task_id=a.task_id AND e.session_id=a.session_id WHERE a.attempt_id=?1 AND a.task_id=?2 AND a.session_id=?3 AND json_extract(e.payload_json, '$.kind')='placement' AND json_extract(e.payload_json, '$.hostId')=?4)",
-                [&self.binding.attempt_id, &self.binding.task_id, &self.binding.session_id, &self.binding.host_id], |row| row.get(0),
+                params![&self.binding.attempt_id, &self.binding.task_id, &self.binding.session_id, &self.binding.host_id], |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(|_| StoreError::Backend("runtime placement unavailable".into()))?;
             if !bound { return Err(StoreError::Backend("runtime placement mismatch".into())); }
             if let Some(expected) = self.workflow_evidence {
                 let source = packet.properties.get("fromSessionId").and_then(serde_json::Value::as_str).ok_or(StoreError::InvocationConflict)?;
-                let admission: Vec<u8> = tx.connection().query_row("SELECT admission_json FROM workflow_execution_admissions WHERE session_id=?1", [source], |row| row.get(0)).map_err(|_| StoreError::InvocationConflict)?;
+                let admission: Vec<u8> = tx.connection().query_row("SELECT admission_json FROM workflow_execution_admissions WHERE session_id=?1", params![source], |row| row.get(0)).map_err(|_| StoreError::InvocationConflict)?;
                 let admission: serde_json::Value = serde_json::from_slice(&admission).map_err(|_| StoreError::InvocationConflict)?;
                 if admission.get("workflowEvidence") != Some(expected) { return Err(StoreError::InvocationConflict); }
             }

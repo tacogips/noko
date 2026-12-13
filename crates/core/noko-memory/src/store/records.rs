@@ -2,7 +2,7 @@
 //! Workflow-scoped memory records, stored alongside legacy entries.
 use super::{MemoryError, MemoryId, MemoryStore};
 use noko_regexpx::{RegexOptions, Regexpx};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use noko_sqlitex::turso::{OptionalExtension, TransactionBehavior, Txn, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -89,13 +89,13 @@ const WORKFLOW_QUERY: &str = "
     WHERE l.workflow_id=?1 AND (?4 IS NULL OR l.entry_id=?4)
     ORDER BY l.registered_at DESC,l.entry_id DESC LIMIT ?3";
 
-pub(super) fn schema(tx: &Transaction<'_>) -> Result<(), MemoryError> {
+pub(super) fn schema(tx: &Txn<'_>) -> Result<(), MemoryError> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS memory_record_details (entry_id INTEGER PRIMARY KEY REFERENCES memory_entries(id), node_id TEXT, registered_at TEXT NOT NULL, tags TEXT NOT NULL, related_ids TEXT NOT NULL, files TEXT NOT NULL)")?;
-    let lookup_exists: bool = tx.query_row(
+    let lookup_exists = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_record_lookup')",
-        [],
-        |row| row.get(0),
-    )?;
+        (),
+        |row| row.get::<_, i64>(0),
+    )? != 0;
     if !lookup_exists {
         // The transaction makes table creation and the one-time legacy backfill atomic.
         tx.execute_batch(
@@ -108,14 +108,14 @@ pub(super) fn schema(tx: &Transaction<'_>) -> Result<(), MemoryError> {
     Ok(())
 }
 
-fn validate_links(tx: &Transaction<'_>, workflow: &str, ids: &[i64]) -> Result<(), MemoryError> {
+fn validate_links(tx: &Txn<'_>, workflow: &str, ids: &[i64]) -> Result<(), MemoryError> {
     for id in ids {
         if *id <= 0
-            || !tx.query_row(
+            || tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM memory_entries WHERE id=?1 AND workflow_id=?2)",
                 params![id, workflow],
-                |row| row.get::<_, bool>(0),
-            )?
+                |row| row.get::<_, i64>(0),
+            )? == 0
         {
             return Err(MemoryError::InvalidId);
         }
@@ -140,7 +140,7 @@ impl MemoryStore<'_> {
             "INSERT INTO memory_entries(workflow_id,data) VALUES(?1,?2)",
             params![workflow, canonical_payload(&input.payload)?],
         )?;
-        let record_id = tx.last_insert_rowid();
+        let record_id = tx.connection().last_insert_rowid();
         let files = input.files.clone().unwrap_or_default();
         tx.execute(
             "INSERT INTO memory_record_details VALUES(?1,?2,?3,?4,?5,?6)",
@@ -334,13 +334,15 @@ impl MemoryStore<'_> {
                 WORKFLOW_QUERY
             };
             let mut stmt = tx.prepare(sql)?;
-            stmt.raw_bind_parameter(1, query.workflow_id)?;
-            if let Some(node_id) = query.node_id {
-                stmt.raw_bind_parameter(2, node_id)?;
-            }
-            stmt.raw_bind_parameter(3, limits.max_scan_rows as i64 + 1)?;
-            stmt.raw_bind_parameter(4, record_id)?;
-            let mut rows = stmt.raw_query();
+            let scan_limit = i64::try_from(limits.max_scan_rows)
+                .unwrap_or(i64::MAX - 1)
+                .saturating_add(1);
+            let mut rows = stmt.query(params![
+                query.workflow_id,
+                query.node_id,
+                scan_limit,
+                record_id
+            ])?;
             // Keep oversized values out of the result rows by fetching contents separately
             // after the length-only query admits them. Both statements share the snapshot.
             let mut load = tx.prepare(
@@ -371,7 +373,7 @@ impl MemoryStore<'_> {
                     return Err(MemoryError::Query("scan limit exceeded".into()));
                 }
                 scan_remaining -= row_size;
-                let mut content_rows = load.query([id_value])?;
+                let mut content_rows = load.query(params![id_value])?;
                 let content = content_rows
                     .next()?
                     .ok_or_else(|| MemoryError::Query("record lookup is inconsistent".into()))?;
@@ -433,11 +435,19 @@ impl MemoryStore<'_> {
 #[cfg(test)]
 mod tests {
     use super::{NODE_QUERY, WORKFLOW_QUERY, schema};
-    use rusqlite::{Connection, params};
+    use noko_sqlitex::turso::{Database, Null, SqliteOptions, params};
 
     #[test]
     fn record_queries_use_ordered_indexes_without_scans_or_sorting() {
-        let mut conn = Connection::open_in_memory().unwrap();
+        let opts = SqliteOptions {
+            enable_wal: false,
+            multiprocess_wal: false,
+            require_jsonb: false,
+            ..SqliteOptions::default()
+        };
+        let mut db =
+            Database::open_in_memory(&opts, tokio_util::sync::CancellationToken::new()).unwrap();
+        let conn = db.connection_mut();
         conn.execute_batch("CREATE TABLE memory_entries (id INTEGER PRIMARY KEY, workflow_id TEXT NOT NULL, data TEXT NOT NULL);").unwrap();
         let tx = conn.transaction().unwrap();
         schema(&tx).unwrap();
@@ -448,16 +458,9 @@ mod tests {
             let explain = format!("EXPLAIN QUERY PLAN {sql}");
             let mut stmt = tx.prepare(&explain).unwrap();
             let mut rows = if sql == NODE_QUERY {
-                stmt.query(params!["workflow", "node", 1001, rusqlite::types::Null])
-                    .unwrap()
+                stmt.query(params!["workflow", "node", 1001, Null]).unwrap()
             } else {
-                stmt.query(params![
-                    "workflow",
-                    rusqlite::types::Null,
-                    1001,
-                    rusqlite::types::Null
-                ])
-                .unwrap()
+                stmt.query(params!["workflow", Null, 1001, Null]).unwrap()
             };
             let mut details = Vec::new();
             while let Some(row) = rows.next().unwrap() {

@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use noko_sqlitex::turso::params;
 use std::{future::Future, num::NonZeroUsize, os::unix::fs::PermissionsExt, pin::Pin, sync::Arc};
 
 use noko_clock::{FakeClock, InstantUtc, SystemClock};
@@ -325,7 +326,7 @@ fn suspension_fixture(root: &std::path::Path) -> SqliteStore {
     conn
         .execute(
             "INSERT INTO work_tasks VALUES('task','intent',1,5,'running',?1)",
-            [serde_json::to_string(&task).unwrap()],
+            params![serde_json::to_string(&task).unwrap()],
         )
         .unwrap();
     let attempt = Attempt {
@@ -350,11 +351,11 @@ fn suspension_fixture(root: &std::path::Path) -> SqliteStore {
         takeover_lineage: None,
         superseded_by_fence: None,
     };
-    conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES('source-session','source-attempt','task','prepared',4,'authorized',?1)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
+    conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES('source-session','source-attempt','task','prepared',4,'authorized',?1)", params![serde_json::to_string(&attempt).unwrap()]).unwrap();
     conn
         .execute(
             "INSERT INTO work_leases VALUES('source-session',5,'active',?1,'2026-12-01T04:10:00Z')",
-            [lease::credential_digest(SOURCE_TOKEN)],
+            params![lease::credential_digest(SOURCE_TOKEN)],
         )
         .unwrap();
     let mut packet = DurablePacket::new(HandoverContract {
@@ -589,10 +590,10 @@ async fn graphql_request_during_step(immediate: bool) {
         task.plan = Some(TaskPlan::Workflow { workflow: WorkflowReference { name: "workflow".into(), scope: None, workflow_definition_dir: None } });
         let attempt = Attempt { id: AttemptId::new("attempt").unwrap(), task_id: task.id.clone(), generation: 1, session_id: "session".into(), entry: AttemptEntry::Start, lineage: None, isolation: None, state: AttemptState::Running, outcome: None, launch: Some(AttemptLaunchMetadata { phase: LaunchPhase::NodeStarted, token_digest: String::new(), reserved_at: now(), authorized_at: Some(now()), node_started_at: Some(now()), updated_at: now() }), judged_attempt_id: None, takeover_lineage: None, superseded_by_fence: None };
         conn.execute("INSERT INTO work_intents VALUES('intent','{}')", []).unwrap();
-        conn.execute("INSERT INTO work_tasks VALUES('task','intent',1,1,'running',?1)", [serde_json::to_string(&task).unwrap()]).unwrap();
-        conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES('session','attempt','task','running',1,'nodeStarted',?1)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
-        conn.execute("INSERT INTO work_leases VALUES('session',1,'active',?1,'2026-12-01T04:10:00Z')", [lease::credential_digest(b"01234567890123456789012345678901")]).unwrap();
-        conn.execute("INSERT INTO work_evidence VALUES('evidence-placement-attempt','task','session',?1)", [json!({"kind":"placement","hostId":"host"}).to_string()]).unwrap();
+        conn.execute("INSERT INTO work_tasks VALUES('task','intent',1,1,'running',?1)", params![serde_json::to_string(&task).unwrap()]).unwrap();
+        conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES('session','attempt','task','running',1,'nodeStarted',?1)", params![serde_json::to_string(&attempt).unwrap()]).unwrap();
+        conn.execute("INSERT INTO work_leases VALUES('session',1,'active',?1,'2026-12-01T04:10:00Z')", params![lease::credential_digest(b"01234567890123456789012345678901")]).unwrap();
+        conn.execute("INSERT INTO work_evidence VALUES('evidence-placement-attempt','task','session',?1)", params![json!({"kind":"placement","hostId":"host"}).to_string()]).unwrap();
         Ok(())
     }).unwrap();
     let definition = WorkflowDefinition::materialize(serde_json::from_value(json!({"id":"workflow","nodes":[{"id":"start","kind":"agent"},{"id":"next","kind":"agent"}],"steps":[{"id":"start","nodeId":"start","transitions":[{"toStepId":"next"}]},{"id":"next","nodeId":"next"}]})).unwrap()).unwrap();

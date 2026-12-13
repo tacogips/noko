@@ -141,17 +141,16 @@ impl SearchIndex {
                 .any(|name| name.starts_with("gen-"));
         let mut metadata_lost = crate::generation::enrollment_loss_marker_exists(&path)?
             || (database_missing && prior_generation);
+        crate::watermark::remove_orphan_sidecars(&root, &path)?;
         let mut watermark = match Watermark::open(&path.join("sync.sqlite")) {
             Ok(watermark) => watermark,
-            Err(SearchError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
-                if matches!(
-                    error.code,
-                    rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
-                ) =>
-            {
+            Err(error) if crate::watermark::is_corrupt(&error) => {
                 metadata_lost = true;
                 crate::generation::mark_enrollment_loss(&root)?;
-                for name in ["sync.sqlite-wal", "sync.sqlite-shm", "sync.sqlite"] {
+                for name in crate::watermark::SIDECARS
+                    .into_iter()
+                    .chain(["sync.sqlite"])
+                {
                     if path.join(name).try_exists()? {
                         root.remove_file(name)?;
                     }

@@ -6,8 +6,8 @@ use noko_session::{
     InvocationKey, LocalFanoutDispatch, LocalFanoutReceipt, LocalFanoutStatus, LocalFanoutWave,
     NestedInvocation, NestedInvocationPhase, SessionSnapshot, SessionStatus, StoreError,
 };
+use noko_sqlitex::turso::params;
 use noko_workflow::fanout::FanoutFailurePolicy;
-use rusqlite::params;
 
 const HOLD_CLAIM_SQL: &str = "UPDATE workflow_session_claims SET phase='reserved', execution_id=NULL \
     WHERE session_id=?1 AND owner=?2 AND generation=?3 AND phase='active' AND execution_id=?4 \
@@ -55,8 +55,8 @@ pub(crate) fn child_absent(
         .connection()
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM workflow_local_fanout_children WHERE invocation_key=?1)",
-            [&key.0],
-            |r| r.get(0),
+            params![&key.0],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(backend)?;
     if exists {

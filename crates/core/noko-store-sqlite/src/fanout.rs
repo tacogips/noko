@@ -7,8 +7,8 @@ use noko_session::{
     MessageLifecycleStatus, NestedInvocationKind, NestedInvocationPhase, SessionId,
     SessionSnapshot, SessionStatus, StoreError, WorkflowMessage,
 };
+use noko_sqlitex::turso::{OptionalExtension, params};
 use noko_workflow::model::{StepId, WorkflowId};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -215,7 +215,7 @@ impl SqliteStore {
             }
             let active: bool = tx.connection().query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND owner=?2 AND generation=?3 AND phase='active' AND execution_id=?4)",
-                params![expected.session_id.as_str(), owner, generation, wave.key.source_execution_id.as_str()], |row| row.get(0),
+                params![expected.session_id.as_str(), owner, generation, wave.key.source_execution_id.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(backend)?;
             if !active { return Err(invalid()); }
             let json = String::from_utf8(bytes(&serde_json::to_value(wave).map_err(backend)?)?).map_err(backend)?;
@@ -246,7 +246,7 @@ impl SqliteStore {
             { return Err(invalid()); }
             let cancelled: bool = tx.connection().query_row(
                 "SELECT EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?1 AND (pending=1 OR pending_handover=1))",
-                params![expected.session_id.as_str()], |row| row.get(0),
+                params![expected.session_id.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(backend)?;
             if cancelled { return Err(StoreError::CancellationPending); }
             let (wave_json, _) = query(tx, key)?.ok_or(StoreError::NotFound)?;
@@ -285,7 +285,7 @@ impl SqliteStore {
             if normalized != *expected { return Err(invalid()); }
             let proven: bool = tx.connection().query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_attempt_proofs p JOIN workflow_session_claims c ON c.session_id=p.session_id AND c.owner=p.owner AND c.execution_id=p.attempt_id WHERE p.session_id=?1 AND p.owner=?2 AND p.attempt_id=?4 AND p.settled=1 AND c.generation=?3 AND c.phase='active')",
-                params![expected.session_id.as_str(), owner, generation, key.source_execution_id.as_str()], |row| row.get(0),
+                params![expected.session_id.as_str(), owner, generation, key.source_execution_id.as_str()], |row| row.get::<_, i64>(0).map(|v| v != 0),
             ).map_err(backend)?;
             if !proven { return Err(invalid()); }
             session::save_claimed_authorized_with_stored(tx, next, Some(expected), false, None)?;
