@@ -29,8 +29,9 @@ pub use ephemeral::{
 };
 pub use sync::{
     cleanup_orphaned_claims_for_store, cleanup_single_orphaned_claim, compute_intent_digest,
-    preflight_claim_and_stage_batch, read_package_sync_state, reconcile_verified_store_sync,
-    replay_staged_sync_batch, rollback_staged_sync_batch, verify_recovery_authority_non_mutating,
+    preflight_claim_and_stage_batch, preflight_claim_and_stage_multi_package_batch,
+    read_package_sync_state, reconcile_verified_store_sync, replay_staged_sync_batch,
+    rollback_staged_sync_batch, verify_recovery_authority_non_mutating,
 };
 pub use types::{
     AdmittedWorkflow, AssetKind, AuthorityMismatchDetails, CallerVisibility, PackageOwner,

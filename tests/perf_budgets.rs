@@ -142,6 +142,17 @@ fn exclusion(name: &str) -> Result<Option<String>, String> {
         ))
     }
 }
+fn workflow_id(bundle: &Path) -> Result<String, String> {
+    let bytes = fs::read(bundle.join("workflow.json")).map_err(|e| e.to_string())?;
+    let definition: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    definition
+        .get("id")
+        .or_else(|| definition.get("workflowId"))
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| "missing workflow id".into())
+}
 fn example(home: &Path, name: &str) -> Result<f64, String> {
     let bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("examples")
@@ -156,18 +167,10 @@ fn example(home: &Path, name: &str) -> Result<f64, String> {
             config["reason"].as_str().unwrap_or("no reason")
         ));
     }
+    let id = workflow_id(&bundle)?;
     for mock in config["mocks"].as_array().ok_or("missing mocks")? {
         match mock.as_str().ok_or("invalid mock")? {
-            "scenario.json" => {}
-            "event-source" => {
-                let events =
-                    fs::read_to_string(bundle.join("events.json")).map_err(|e| e.to_string())?;
-                fs::write(
-                    home.join("events.json"),
-                    events.replace("{bundle}", &bundle.display().to_string()),
-                )
-                .map_err(|e| e.to_string())?;
-            }
+            "scenario.json" | "event-source" => {}
             "local-plugin" => {
                 run(
                     command(home)
@@ -186,7 +189,40 @@ fn example(home: &Path, name: &str) -> Result<f64, String> {
             other => return Err(format!("unknown mock {other}")),
         }
     }
-    let args: Vec<_> = config["argv"]
+    if bundle.join("workflow.json").is_file() {
+        run(
+            command(home)
+                .args(["workflow", "register", "--overwrite"])
+                .arg(&bundle),
+            0,
+        )?;
+    }
+    for mock in config["mocks"].as_array().ok_or("missing mocks")? {
+        if mock.as_str() == Some("event-source") {
+            let events =
+                fs::read_to_string(bundle.join("events.json")).map_err(|e| e.to_string())?;
+            let event_dir = home.join(".noko/nokoapp/events");
+            fs::create_dir_all(&event_dir).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for dir in [
+                    home.join(".noko"),
+                    home.join(".noko/nokoapp"),
+                    event_dir.clone(),
+                ] {
+                    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+                }
+            }
+            fs::write(
+                event_dir.join("events.json"),
+                events.replace("{bundle}", &id),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    let bundle_str = bundle.display().to_string();
+    let mut args: Vec<_> = config["argv"]
         .as_array()
         .ok_or("missing argv")?
         .iter()
@@ -194,11 +230,16 @@ fn example(home: &Path, name: &str) -> Result<f64, String> {
             Ok(arg
                 .as_str()
                 .ok_or("non-string example argv")?
-                .replace("{bundle}", &bundle.display().to_string())
+                .replace("{bundle}", &bundle_str)
                 .replace("{home}", &home.display().to_string())
                 .replace("{state}", &home.join("state").display().to_string()))
         })
         .collect::<Result<_, &str>>()?;
+    if args.first().map(String::as_str) == Some("run")
+        && args.get(1).map(String::as_str) == Some(bundle_str.as_str())
+    {
+        args[1] = id;
+    }
     let expected = config["expected_exit"]
         .as_integer()
         .ok_or("missing expected exit")? as i32;
@@ -397,7 +438,7 @@ fn sample(scenario: &str, metric: &str) -> Result<f64, String> {
                 .ok_or("no examples")?;
             run(
                 command_with_rss(&home, rss)
-                    .args(["workflow", "validate"])
+                    .args(["workflow", "validate", "--file"])
                     .arg(largest),
                 0,
             )?

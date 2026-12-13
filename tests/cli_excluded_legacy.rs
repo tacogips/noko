@@ -65,6 +65,7 @@ fn design_inventory_contains_exactly_the_eleven_exclusions() {
             "Apple built-in workflow plugins (`noko/apple-*`)",
             "`package registry sync`, `workflow run --workflow-json`, `workflow run --workflow-json-file`",
             "Deprecated alias binaries (`google-documents`, `google-marketing` reader alias)",
+            "Per-command path override flags (`--session-store`, `--artifact-root`, `--workflow-definition-dir`, `--event-root`, `--runtime-environment-file`), `--from-registry`, `workflow register --mutable`",
         ]
     );
 }

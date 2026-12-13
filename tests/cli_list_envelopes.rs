@@ -557,7 +557,7 @@ fn specialist_catalog_refresh_envelopes_populated_cards() {
     let env = IsolatedNokoEnv::new();
     let home = env.home_dir();
     let root = home.canonicalize().unwrap();
-    let workflow = root.join(".noko/workflows/flow");
+    let workflow = root.join("src-flow");
     std::fs::create_dir_all(&workflow).unwrap();
     std::fs::write(
         workflow.join("workflow.json"),

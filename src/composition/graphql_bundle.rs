@@ -480,6 +480,22 @@ mod tests {
         )
         .unwrap();
         let store = LocalSessionStore::open(&ctx).unwrap();
+        {
+            let catalog = noko_workflow::validate::PluginCatalog::default();
+            let vctx = noko_workflow::validate::ValidationContext {
+                catalog: &catalog,
+                actions: &[],
+            };
+            let admitted = noko_store_sqlite::workflows::admit_workflow(
+                r#"{"id":"flow","nodes":[{"id":"run","kind":"agent"}],"steps":[{"id":"run","nodeId":"run"}]}"#,
+                "{}",
+                &[],
+                &vctx,
+            )
+            .unwrap();
+            noko_store_sqlite::workflows::register_user_workflow(&store.store, &admitted, true)
+                .unwrap();
+        }
         let registry = noko_registry::mutable::MutableRegistry::new(
             app_root.join("workflows"),
             app_root.join("tmp"),
@@ -566,19 +582,14 @@ mod tests {
                 .to_string()
                 .contains("deactivated")
         );
-        let mutable = noko_registry::mutable::MutableRegistry::new(workflows, app_root.join("tmp"));
-        let catalog = noko_registry::catalog::Catalog::new(
-            path.join("project"),
-            app_root.join("workflows"),
-            mutable,
-        );
-        let query = noko_registry::catalog::WorkflowQuery {
-            scope: noko_registry::catalog::WorkflowScope::User,
-            name: "flow".into(),
-            origin_id: None,
-            include_deactivated: true,
-        };
-        assert!(!catalog.resolve(&query).unwrap().candidate.active);
+        let record = noko_store_sqlite::workflows::lookup_visible_workflow(
+            &store.store,
+            "flow",
+            &noko_store_sqlite::workflows::CallerVisibility::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!record.active);
     }
 }
 

@@ -113,6 +113,33 @@ pub fn preflight_claim_and_stage_batch(
     admitted_workflows: &[AdmittedWorkflow],
     sync_tx_id: Option<&str>,
 ) -> Result<PreparedSyncBatch, WorkflowCatalogError> {
+    let owned: Vec<(PackageOwner, AdmittedWorkflow)> = admitted_workflows
+        .iter()
+        .cloned()
+        .map(|wf| (owner.clone(), wf))
+        .collect();
+    preflight_claim_and_stage_multi_package_batch(
+        store,
+        operation,
+        owner,
+        after_lock_digest,
+        &owned,
+        sync_tx_id,
+    )
+}
+
+/// Phase `Preparing` preflight for multi-package transactions (e.g., installing or updating a
+/// package together with its transitive dependencies), preserving each workflow's true owning
+/// [`PackageOwner`] while keeping `primary_owner` as the batch envelope key.
+pub fn preflight_claim_and_stage_multi_package_batch(
+    store: &SqliteStore,
+    operation: PackageSyncOperation,
+    primary_owner: &PackageOwner,
+    after_lock_digest: &str,
+    admitted_workflows: &[(PackageOwner, AdmittedWorkflow)],
+    sync_tx_id: Option<&str>,
+) -> Result<PreparedSyncBatch, WorkflowCatalogError> {
+    let owner = primary_owner;
     validate_package_owner(owner)?;
     if !is_hex64(after_lock_digest) {
         return Err(WorkflowCatalogError::InvalidJson(
@@ -132,7 +159,8 @@ pub fn preflight_claim_and_stage_batch(
     let mut incoming_ids = BTreeSet::new();
     let mut normalized_workflows = Vec::with_capacity(admitted_workflows.len());
     if operation != PackageSyncOperation::Remove {
-        for wf in admitted_workflows {
+        for (wf_owner, wf) in admitted_workflows {
+            validate_package_owner(wf_owner)?;
             if !valid_workflow_id(&wf.id) {
                 return Err(WorkflowCatalogError::InvalidWorkflowId(wf.id.clone()));
             }
@@ -155,7 +183,7 @@ pub fn preflight_claim_and_stage_batch(
                 ));
             }
             let sorted_assets = validate_and_sort_assets(&wf.assets)?;
-            normalized_workflows.push((wf, sorted_assets));
+            normalized_workflows.push((wf_owner, wf, sorted_assets));
         }
     }
 
@@ -169,7 +197,7 @@ pub fn preflight_claim_and_stage_batch(
 
         match operation {
             PackageSyncOperation::Install { overwrite } => {
-                for (wf, assets) in &normalized_workflows {
+                for (wf_owner, wf, assets) in &normalized_workflows {
                     check_not_claimed_in_tx(tx, &wf.id)?;
                     if let Some(existing) = read_workflow_row_in_conn(conn, &wf.id)? {
                         match existing.package_owner() {
@@ -179,7 +207,7 @@ pub fn preflight_claim_and_stage_batch(
                                     reason: "workflow is user-owned".into(),
                                 });
                             }
-                            Some(existing_owner) if !existing_owner.same_identity(owner) => {
+                            Some(existing_owner) if !existing_owner.same_identity(wf_owner) => {
                                 return Err(WorkflowCatalogError::PackageWorkflowConflict {
                                     id: wf.id.clone(),
                                     existing_owner: Box::new(existing_owner),
@@ -199,7 +227,7 @@ pub fn preflight_claim_and_stage_batch(
                         definition_json: wf.definition_json.clone(),
                         payloads_json: wf.payloads_json.clone(),
                         digest: wf.digest.clone(),
-                        owner: owner.clone(),
+                        owner: (*wf_owner).clone(),
                     });
                     for asset in assets {
                         staged_assets.push((wf.id.clone(), asset.clone()));
@@ -207,7 +235,7 @@ pub fn preflight_claim_and_stage_batch(
                 }
             }
             PackageSyncOperation::Update => {
-                for (wf, assets) in &normalized_workflows {
+                for (wf_owner, wf, assets) in &normalized_workflows {
                     check_not_claimed_in_tx(tx, &wf.id)?;
                     if let Some(existing) = read_workflow_row_in_conn(conn, &wf.id)? {
                         match existing.package_owner() {
@@ -217,7 +245,7 @@ pub fn preflight_claim_and_stage_batch(
                                     reason: "workflow is user-owned".into(),
                                 });
                             }
-                            Some(existing_owner) if !existing_owner.same_identity(owner) => {
+                            Some(existing_owner) if !existing_owner.same_identity(wf_owner) => {
                                 return Err(WorkflowCatalogError::PackageWorkflowConflict {
                                     id: wf.id.clone(),
                                     existing_owner: Box::new(existing_owner),
@@ -232,7 +260,7 @@ pub fn preflight_claim_and_stage_batch(
                         definition_json: wf.definition_json.clone(),
                         payloads_json: wf.payloads_json.clone(),
                         digest: wf.digest.clone(),
-                        owner: owner.clone(),
+                        owner: (*wf_owner).clone(),
                     });
                     for asset in assets {
                         staged_assets.push((wf.id.clone(), asset.clone()));
