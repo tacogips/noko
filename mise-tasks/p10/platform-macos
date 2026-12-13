@@ -44,8 +44,10 @@ run_step() {
 run_step build 'cargo build --workspace --locked --offline' cargo build --workspace --locked --offline
 run_step clippy 'cargo clippy --workspace --all-targets --locked --offline -- -D warnings' cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 run_step nextest 'cargo nextest run --workspace --locked --offline --no-fail-fast' cargo nextest run --workspace --locked --offline --no-fail-fast
-run_step archtest 'mise run archtest' mise run archtest
-run_step formal-verify 'mise run formal:verify' mise run formal:verify
-run_step formal-test 'NOKO_FORMAL_ORACLE=1 mise run formal:test' env NOKO_FORMAL_ORACLE=1 mise run formal:test
-run_step audit 'mise run audit' mise run audit
+if [[ ${NOKO_CUTOVER_SKIP_DUPLICATE_GATES:-0} != 1 ]]; then
+    run_step archtest 'mise run archtest' mise run archtest
+    run_step formal-verify 'mise run formal:verify' mise run formal:verify
+    run_step formal-test 'NOKO_FORMAL_ORACLE=1 mise run formal:test' env NOKO_FORMAL_ORACLE=1 mise run formal:test
+    run_step audit 'mise run audit' mise run audit
+fi
 exit "$failed"

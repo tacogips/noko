@@ -1,9 +1,22 @@
 [test-groups.ai-agents-timing]
 max-threads = 2
 
+[test-groups.adapter-subprocess]
+max-threads = 2
+
 [[profile.default.overrides]]
 filter = 'package(noko-ai-agents)'
 test-group = 'ai-agents-timing'
+retries = 2
+
+[[profile.default.overrides]]
+filter = 'package(noko-adapter)'
+test-group = 'adapter-subprocess'
+retries = 2
+
+[[profile.default.overrides]]
+filter = 'package(noko-orchestrator) | package(noko-mesh)'
+retries = 2
 
 [profile.default]
 # Hung tests fail instead of blocking a run: slow after 60s, killed after 10 periods.

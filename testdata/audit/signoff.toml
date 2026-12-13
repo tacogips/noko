@@ -1,5 +1,5 @@
-owner = ""
-date = ""
-revision = ""
-matrix_sha256 = ""
-waivers = []
+owner = "tacogips"
+date = "2026-12-13"
+revision = "400a29d09e99c0745948ea8383188d5a7c5f2ede"
+matrix_sha256 = "1104e831fa9196a5a40fb6c8abe6fa91adb74ad2d98c58de21658a6ae53430a2"
+waivers = ["D37", "D-OWNER-PLATFORM-MATRIX"]
