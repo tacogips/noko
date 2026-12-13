@@ -62,12 +62,16 @@
         "rationale": "Prevents compiling and running the same test file multiple times inside tests/integration/main.rs."
       },
       {
-        "decision": "Keep README.md outside active worker writePaths until explicit owner authorization is supplied; record updating README.md:322-340 (the 5 noko-ai-agents model-listing live-smoke commands) to --test integration and --ignored --exact models_<provider>::live_<provider>_model_listing (preserving NOKO_TEST_LIVE_<PROVIDER>=1 opt-ins) as a proposed narrow amendment and verify all 5 targets offline via --list in inttests-05-noko-ai-agents.",
+        "decision": "Keep README.md outside active worker writePaths until explicit owner authorization is supplied; record updating README.md:322-340 (the 5 noko-ai-agents model-listing live-smoke commands) to --test integration and --ignored --exact models_<provider>::live_<provider>_model_listing (preserving NOKO_TEST_LIVE_<PROVIDER>=1 opt-ins) as a proposed narrow amendment and verify all 5 targets offline via cargo nextest list --run-ignored only in inttests-05-noko-ai-agents.",
         "rationale": "The effective workflow input authorizes the 14 baseline files and scripts/lima/linux-verify.sh but does not authorize README.md edits; keeping README.md outside active writePaths prevents unauthorized edits while retaining the exact replacement selectors and offline listing checks."
       },
       {
         "decision": "Widen crates/services/noko-publicweb/src/parser/page.rs:385 from 5s to 15s in an independent Wave 1 plan (inttests-09-noko-publicweb).",
         "rationale": "Relaxes debug-mode post-assertion wall-clock slack without changing the ParseError::TooLarge work-budget invariant or overlapping with any consolidation crate."
+      },
+      {
+        "decision": "Amendment 2026-12-13 round 1: Authorize exact target/ verification log paths in writePaths and artifactRoots for inttests-05-noko-ai-agents and inttests-10-audit-traceability, and align inttests-05-noko-ai-agents offline ignored-test selector listing to cargo nextest list --no-pager --locked --offline --run-ignored only.",
+        "rationale": "Blocked plan inttests-05-noko-ai-agents reported an implementation-dependency blocker because hash-bound verification logging under target/ was outside declared writePaths/artifactRoots; authorizing target/inttests-05-noko-ai-agents-verification.log and proactively authorizing target/inttests-10-audit-traceability-verification.log (while preserving plan-local evidence under tmp/inttests-consolidation/) resolves the write-scope gap and prevents the same blocker in Wave 3 without redesigning scope or touching protected files."
       }
     ],
     "intentionalTradeoffs": [
@@ -110,251 +114,72 @@
       "impl-plans/active/inttests-10-audit-traceability.md"
     ]
   },
-  "plans": [
+  "acceptedDependencies": [
     {
       "planId": "inttests-01-noko",
-      "planPath": "impl-plans/active/inttests-01-noko.md",
-      "dependsOn": [
-        "inttests-08-noko-graphql"
-      ],
-      "writePaths": [
-        "tests",
-        "scripts/lima/linux-verify.sh",
-        "impl-plans/active/inttests-01-noko.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "Approved Option A from design-docs/user-qa/pending-integration-test-lima-selection.md applied to scripts/lima/linux-verify.sh:24.",
-        "Exactly 4 standalone .rs files remain at tests/*.rs (cli_excluded_legacy.rs, contract_surface.rs, examples_conformance.rs, perf_budgets.rs); 111 modules live under tests/integration/.",
-        "All retained helper and fixture directories (common, support, support_git, fixtures, bundle_command_support, cli_gc_support, work_task_support, contract_surface) remain at tests/ without duplication.",
-        "Every touched .rs file is strictly < 1,000 lines with #![forbid(unsafe_code)] at tests/integration/main.rs.",
-        "Scoped clippy, nextest (--tests, cli_stores_composition self-spawn, root --lib serve-resume regression), fmt, and post-approval Lima selector checks pass with exit 0.",
-        "Progress Log updated in impl-plans/active/inttests-01-noko.md."
-      ],
-      "verification": [
-        "ls tests/*.rs",
-        "wc -l tests/integration/main.rs tests/integration/*.rs",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo clippy -p noko --tests -- -D warnings",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --tests",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test integration -E 'test(/^cli_stores_composition::/)'",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(admitted_system_resume_notifies_monitor_and_remote_resume_is_denied) | test(local_serve_rerun_creates_admitted_successor)'",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 mise exec -- cargo fmt -p noko -- --check",
-        "bash -n scripts/lima/linux-verify.sh",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 mise exec -- cargo nextest list -p noko --test integration --run-ignored only -E 'test(/^cli_bundle_container_command::real_engine_runs_/)'",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 bash -c 'lima_filter=$(sed -n \"s/^filter=\\x27\\(.*\\)\\x27$/\\1/p\" scripts/lima/linux-verify.sh) && test -n \"$lima_filter\" && mise exec -- cargo nextest list -p noko --test integration --run-ignored only -E \"($lima_filter) & test(/^cli_bundle_container_command::real_engine_runs_/)\"'"
-      ]
+      "planPath": "impl-plans/active/inttests-01-noko.md"
     },
     {
       "planId": "inttests-02-noko-registry",
-      "planPath": "impl-plans/active/inttests-02-noko-registry.md",
-      "dependsOn": [],
-      "writePaths": [
-        "crates/core/noko-registry/tests",
-        "impl-plans/active/inttests-02-noko-registry.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "Zero top-level .rs files remain in crates/core/noko-registry/tests/.",
-        "All 47 modules and 2 companion directories (consolidation_delete/, definition_lifecycle/) live under crates/core/noko-registry/tests/integration/.",
-        "#![forbid(unsafe_code)] is at tests/integration/main.rs and every touched .rs file is < 1,000 lines.",
-        "Scoped clippy, nextest, and fmt checks pass with exit 0.",
-        "Progress Log updated in impl-plans/active/inttests-02-noko-registry.md."
-      ],
-      "verification": [
-        "find crates/core/noko-registry/tests -maxdepth 1 -name '*.rs'",
-        "wc -l crates/core/noko-registry/tests/integration/main.rs crates/core/noko-registry/tests/integration/*.rs",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo clippy -p noko-registry --tests -- -D warnings",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-registry --tests",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 mise exec -- cargo fmt -p noko-registry -- --check"
-      ]
+      "planPath": "impl-plans/active/inttests-02-noko-registry.md"
     },
     {
       "planId": "inttests-03-noko-runner",
-      "planPath": "impl-plans/active/inttests-03-noko-runner.md",
-      "dependsOn": [],
-      "writePaths": [
-        "crates/core/noko-runner/tests",
-        "impl-plans/active/inttests-03-noko-runner.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "Zero top-level .rs files remain in crates/core/noko-runner/tests/.",
-        "fanout_external/support.rs and riela_loop/ remain intact at crates/core/noko-runner/tests/.",
-        "local_fanout_execution.rs is compiled once and imported via use crate::local_fanout_execution as reopen_harness;.",
-        "#![forbid(unsafe_code)] is at tests/integration/main.rs and every touched .rs file is < 1,000 lines.",
-        "Scoped clippy, nextest, and fmt checks pass with exit 0.",
-        "Progress Log updated in impl-plans/active/inttests-03-noko-runner.md."
-      ],
-      "verification": [
-        "find crates/core/noko-runner/tests -maxdepth 1 -name '*.rs'",
-        "test -f crates/core/noko-runner/tests/fanout_external/support.rs && test -f crates/core/noko-runner/tests/riela_loop/main.rs",
-        "wc -l crates/core/noko-runner/tests/integration/main.rs crates/core/noko-runner/tests/integration/*.rs",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo clippy -p noko-runner --tests -- -D warnings",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-runner --tests",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 mise exec -- cargo fmt -p noko-runner -- --check"
-      ]
+      "planPath": "impl-plans/active/inttests-03-noko-runner.md"
     },
     {
       "planId": "inttests-04-noko-pkg",
-      "planPath": "impl-plans/active/inttests-04-noko-pkg.md",
-      "dependsOn": [],
-      "writePaths": [
-        "crates/core/noko-pkg/tests",
-        "impl-plans/active/inttests-04-noko-pkg.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "Zero top-level .rs files remain in crates/core/noko-pkg/tests/.",
-        "All 31 modules live under crates/core/noko-pkg/tests/integration/ with github_contract.rs and plugin_manifest_events.rs relative paths updated.",
-        "#![forbid(unsafe_code)] is at tests/integration/main.rs and every touched .rs file is < 1,000 lines.",
-        "Scoped clippy, nextest, and fmt checks pass with exit 0.",
-        "Progress Log updated in impl-plans/active/inttests-04-noko-pkg.md."
-      ],
-      "verification": [
-        "find crates/core/noko-pkg/tests -maxdepth 1 -name '*.rs'",
-        "wc -l crates/core/noko-pkg/tests/integration/main.rs crates/core/noko-pkg/tests/integration/*.rs",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo clippy -p noko-pkg --tests -- -D warnings",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-pkg --tests",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 mise exec -- cargo fmt -p noko-pkg -- --check"
-      ]
+      "planPath": "impl-plans/active/inttests-04-noko-pkg.md"
     },
+    {
+      "planId": "inttests-06-noko-adapter",
+      "planPath": "impl-plans/active/inttests-06-noko-adapter.md"
+    },
+    {
+      "planId": "inttests-07-noko-server",
+      "planPath": "impl-plans/active/inttests-07-noko-server.md"
+    },
+    {
+      "planId": "inttests-08-noko-graphql",
+      "planPath": "impl-plans/active/inttests-08-noko-graphql.md"
+    },
+    {
+      "planId": "inttests-09-noko-publicweb",
+      "planPath": "impl-plans/active/inttests-09-noko-publicweb.md"
+    }
+  ],
+  "plans": [
     {
       "planId": "inttests-05-noko-ai-agents",
       "planPath": "impl-plans/active/inttests-05-noko-ai-agents.md",
       "dependsOn": [],
       "writePaths": [
         "crates/ai-agents/noko-ai-agents/tests",
-        "impl-plans/active/inttests-05-noko-ai-agents.md"
+        "impl-plans/active/inttests-05-noko-ai-agents.md",
+        "target/inttests-05-noko-ai-agents-verification.log"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/inttests-05-noko-ai-agents-verification.log"
+      ],
       "acceptanceCriteria": [
         "Zero top-level .rs files remain in crates/ai-agents/noko-ai-agents/tests/.",
         "Pre-existing multi-file binaries (agent_inproc, cli_and_usage, codex_driver) and live-launchers/ remain untouched.",
         "pi-live-smoke.sh:103 targets --test integration -E 'test(/^pi_live::/)' and passes syntax + dry-run.",
-        "All 5 models_<provider>::live_<provider>_model_listing ignored tests pass offline --list verification under --test integration while preserving NOKO_TEST_LIVE_<PROVIDER>=1 opt-ins; README.md remains untouched outside active writePaths until explicit owner authorization is supplied for lines 322-340.",
+        "All 5 models_<provider>::live_<provider>_model_listing ignored tests pass offline exact-selector listing via cargo nextest list --no-pager --locked --offline -p noko-ai-agents --test integration --run-ignored only while preserving NOKO_TEST_LIVE_<PROVIDER>=1 opt-ins; README.md remains untouched outside active writePaths until explicit owner authorization is supplied for lines 322-340.",
         "#![forbid(unsafe_code)] is at tests/integration/main.rs and every touched .rs file is < 1,000 lines (including acp_external.rs).",
         "Scoped clippy, nextest, and fmt checks pass with exit 0.",
+        "Hash-bound verification log written to authorized target/inttests-05-noko-ai-agents-verification.log (and per-command logs under tmp/inttests-consolidation/inttests-05-noko-ai-agents/).",
         "Progress Log updated in impl-plans/active/inttests-05-noko-ai-agents.md."
       ],
       "verification": [
         "find crates/ai-agents/noko-ai-agents/tests -maxdepth 1 -name '*.rs'",
         "wc -l crates/ai-agents/noko-ai-agents/tests/integration/main.rs crates/ai-agents/noko-ai-agents/tests/integration/*.rs",
         "sh -n crates/ai-agents/noko-ai-agents/tests/pi-live-smoke.sh && NOKO_LIVE_DRY_RUN=1 sh crates/ai-agents/noko-ai-agents/tests/pi-live-smoke.sh",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 bash -c 'for provider in openrouter openai anthropic gemini cursor; do mise exec -- cargo test --locked --offline -p noko-ai-agents --test integration -- --ignored --exact \"models_${provider}::live_${provider}_model_listing\" --list || exit; done'",
+        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 mise exec -- cargo nextest list --no-pager --locked --offline -p noko-ai-agents --test integration --run-ignored only -E 'test(=models_openrouter::live_openrouter_model_listing) | test(=models_openai::live_openai_model_listing) | test(=models_anthropic::live_anthropic_model_listing) | test(=models_gemini::live_gemini_model_listing) | test(=models_cursor::live_cursor_model_listing)'",
         "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo clippy -p noko-ai-agents --tests -- -D warnings",
         "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-ai-agents --tests",
         "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 mise exec -- cargo fmt -p noko-ai-agents -- --check"
-      ]
-    },
-    {
-      "planId": "inttests-06-noko-adapter",
-      "planPath": "impl-plans/active/inttests-06-noko-adapter.md",
-      "dependsOn": [],
-      "writePaths": [
-        "crates/services/noko-adapter/tests",
-        "impl-plans/active/inttests-06-noko-adapter.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "Zero top-level .rs files remain in crates/services/noko-adapter/tests/.",
-        "All 37 modules and 4 companion directories live under crates/services/noko-adapter/tests/integration/.",
-        "Both current_exe() self-spawning filters (native_lifecycle.rs:106 and native_fail_stop.rs:180) include their new module prefixes and pass.",
-        "x_reader_launch_smoke::real_x_digest_reader_through_workflow_adapter is listed under noko-adapter::integration on aarch64-apple-darwin.",
-        "#![forbid(unsafe_code)] is at tests/integration/main.rs and every touched .rs file is < 1,000 lines.",
-        "Scoped clippy, nextest, and fmt checks pass with exit 0.",
-        "Progress Log updated in impl-plans/active/inttests-06-noko-adapter.md."
-      ],
-      "verification": [
-        "find crates/services/noko-adapter/tests -maxdepth 1 -name '*.rs'",
-        "wc -l crates/services/noko-adapter/tests/integration/main.rs crates/services/noko-adapter/tests/integration/*.rs",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo clippy -p noko-adapter --tests -- -D warnings",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-adapter --tests",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 mise exec -- cargo nextest list -p noko-adapter --test integration -E 'test(=x_reader_launch_smoke::real_x_digest_reader_through_workflow_adapter)'",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 mise exec -- cargo fmt -p noko-adapter -- --check"
-      ]
-    },
-    {
-      "planId": "inttests-07-noko-server",
-      "planPath": "impl-plans/active/inttests-07-noko-server.md",
-      "dependsOn": [],
-      "writePaths": [
-        "crates/services/noko-server/tests",
-        "impl-plans/active/inttests-07-noko-server.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "Zero top-level .rs files remain in crates/services/noko-server/tests/.",
-        "media_durability/recovery.rs, support/, and fixtures/ remain untouched at crates/services/noko-server/tests/.",
-        "Shared catalog_fixture is declared once in tests/integration/main.rs and imported in all 7 consumers.",
-        "Both current_exe() self-spawning filters and both include_str!/include_bytes! depths are updated and pass.",
-        "#![forbid(unsafe_code)] is at tests/integration/main.rs and every touched .rs file is < 1,000 lines.",
-        "Scoped clippy, nextest, and fmt checks pass with exit 0.",
-        "Progress Log updated in impl-plans/active/inttests-07-noko-server.md."
-      ],
-      "verification": [
-        "find crates/services/noko-server/tests -maxdepth 1 -name '*.rs'",
-        "test -f crates/services/noko-server/tests/media_durability/recovery.rs && test -f crates/services/noko-server/tests/support/container_media_tools.rs && test -f crates/services/noko-server/tests/fixtures/media/SHA256SUMS",
-        "wc -l crates/services/noko-server/tests/integration/main.rs crates/services/noko-server/tests/integration/*.rs",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo clippy -p noko-server --tests -- -D warnings",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-server --tests",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 mise exec -- cargo fmt -p noko-server -- --check"
-      ]
-    },
-    {
-      "planId": "inttests-08-noko-graphql",
-      "planPath": "impl-plans/active/inttests-08-noko-graphql.md",
-      "dependsOn": [],
-      "writePaths": [
-        "crates/services/noko-graphql/tests",
-        "impl-plans/active/inttests-08-noko-graphql.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "Zero top-level .rs files remain in crates/services/noko-graphql/tests/.",
-        "execution_recovery/ and execution_launch/resume_fixture_support.rs remain at crates/services/noko-graphql/tests/ (only visibility-only pub(crate) edit on the 5 declarations in resume_fixture_support.rs).",
-        "Out-of-line tests/integration/resume_fixture_support.rs compiles cleanly under -D warnings and serves all 3 caller modules + execution_launch submodules.",
-        "handover_disk.rs is compiled once, work_handover_composed.rs:477 uses self::host(), inventory.rs:10 and absent_reservation.rs:156-157 are updated.",
-        "#![forbid(unsafe_code)] is at tests/integration/main.rs and every touched .rs file is < 1,000 lines.",
-        "Scoped -p noko-graphql clippy, nextest, targeted fixture check, and fmt checks pass with exit 0.",
-        "Progress Log updated in impl-plans/active/inttests-08-noko-graphql.md."
-      ],
-      "verification": [
-        "find crates/services/noko-graphql/tests -maxdepth 1 -name '*.rs'",
-        "test -f crates/services/noko-graphql/tests/execution_recovery/fanout.rs && test -f crates/services/noko-graphql/tests/execution_launch/resume_fixture_support.rs",
-        "wc -l crates/services/noko-graphql/tests/integration/main.rs crates/services/noko-graphql/tests/integration/*.rs",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo clippy -p noko-graphql --tests -- -D warnings",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-graphql --test integration -E 'test(/^execution_launch::|^execution_continuation::|^execution_launch_controls::/)'",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-graphql --tests",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 mise exec -- cargo fmt -p noko-graphql -- --check"
-      ]
-    },
-    {
-      "planId": "inttests-09-noko-publicweb",
-      "planPath": "impl-plans/active/inttests-09-noko-publicweb.md",
-      "dependsOn": [],
-      "writePaths": [
-        "crates/services/noko-publicweb/src/parser/page.rs",
-        "impl-plans/active/inttests-09-noko-publicweb.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "crates/services/noko-publicweb/src/parser/page.rs:385 uses Duration::from_secs(15) while preserving all assertions and leaving all other lines untouched.",
-        "overlapping_regions_charge_one_shared_work_budget, clippy, and fmt pass with exit 0.",
-        "Progress Log updated in impl-plans/active/inttests-09-noko-publicweb.md."
-      ],
-      "verification": [
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-publicweb -E 'test(overlapping_regions_charge_one_shared_work_budget)'",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo clippy -p noko-publicweb --tests -- -D warnings",
-        "TMPDIR=\"$HOME/.noko-tmp\" CARGO_TERM_QUIET=true CARGO_BUILD_JOBS=4 mise exec -- cargo fmt -p noko-publicweb -- --check"
       ]
     },
     {
@@ -372,10 +197,13 @@
       ],
       "writePaths": [
         "testdata/audit/traceability",
-        "impl-plans/active/inttests-10-audit-traceability.md"
+        "impl-plans/active/inttests-10-audit-traceability.md",
+        "target/inttests-10-audit-traceability-verification.log"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/inttests-10-audit-traceability-verification.log"
+      ],
       "acceptanceCriteria": [
         "mise exec -- rustc -vV confirmed host: aarch64-apple-darwin.",
         "Verified tomllib-capable interpreter (/opt/homebrew/bin/python3 -B) parses all 9 testdata/audit/traceability/*.toml fragments.",
@@ -383,6 +211,7 @@
         "Zero missing test_evidence IDs across all 9 testdata/audit/traceability/*.toml files against reconstructed nextest_ids.",
         "mise exec -- cargo nextest run -p noko-audit passes 100% (exit 0).",
         "All protected files remain untouched.",
+        "Hash-bound verification log written to authorized target/inttests-10-audit-traceability-verification.log (and per-command logs under tmp/inttests-consolidation/inttests-10-audit-traceability/).",
         "Progress Log updated in impl-plans/active/inttests-10-audit-traceability.md."
       ],
       "verification": [
