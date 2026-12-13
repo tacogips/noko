@@ -69,6 +69,10 @@
       {
         "decision": "Amendment 2026-12-13 round 1: Authorize additive pinned-root memory discovery in noko-memory for d40-04-search-engine-tantivy",
         "rationale": "Resolved blocked Wave 2 plan d40-04-search-engine-tantivy without redesign by authorizing crates/core/noko-memory/src/store/changes.rs and crates/core/noko-memory/tests/memory_search_feed.rs in d40-04-search-engine-tantivy writePaths (disjoint from pending Wave 3 plan d40-05-cli-search-commands), adding MemoryStore::list_memory_ids_pinned and list_memory_ids_in_pinned_root backed by noko_fsafe::Root to close the replace-and-restore discovery race while preserving list_memory_ids compatibility and requiring zero edits to store.rs or noko-memory/Cargo.toml, adding noko-memory verification commands, and recording accepted Wave 1 plans d40-01-sqlitex-fts5-removal, d40-02-memory-changefeed-port, and d40-03-surface-catalog-search in acceptedDependencies."
+      },
+      {
+        "decision": "Amendment 2026-12-13 round 2: Approve pinned single-connection SQLite feed replay and publication-bound replay pin retention for d40-04-search-engine-tantivy",
+        "rationale": "Resolved both Wave 3 blockers in d40-04-search-engine-tantivy with zero new writePaths: (1) explicitly forbade custom SQLite VFS, hooks, and unsafe code per D40 Turso-readiness constraints, documented the same-UID 0700 rename-swap boundary during Connection::open_with_flags as out of scope, and specified additive MemoryStore::read_changes_in_pinned_root in crates/core/noko-memory/src/store/changes.rs (child-FD pin via open_readonly_descriptor_at_identity with max_bytes on Unix + single Connection on pinned.stable_path() + single IMMEDIATE transaction + post-read identity verification) wired into crates/services/noko-search/src/memory.rs; (2) specified pub(crate) index_locked_with_pins in crates/services/noko-search/src/indexer.rs and retaining plus re-verifying exact replay pins immediately before publish_generation in both reindex_internal and reindex_at_internal in crates/services/noko-search/src/reindex.rs, with focused regressions in memory_search_feed.rs and indexer_tests.rs."
       }
     ],
     "intentionalTradeoffs": [
@@ -155,8 +159,8 @@
       "artifactRoots": [],
       "acceptanceCriteria": [
         "Schema v4, CharTrigramTokenizer, generation-directory lifecycle, full durability barrier, and sync.lock -> lifecycle.lock -> reader.lock hierarchy are implemented.",
-        "index, reindex, reindex_at, status, inspect_status, MemoryTextSearcher, and additive pinned-root discovery (MemoryStore::list_memory_ids_pinned and list_memory_ids_in_pinned_root) are implemented and exported.",
-        "All crash/fault-injection, concurrency, enrollment, reporting, determinism, memory-source, and pinned-root replace-and-restore regression tests pass.",
+        "index, reindex, reindex_at, status, inspect_status, MemoryTextSearcher, additive pinned-root discovery and replay (MemoryStore::list_memory_ids_pinned, list_memory_ids_in_pinned_root, read_changes_in_pinned_root), and publication-bound replay pin retention (index_locked_with_pins verified immediately before publish_generation in reindex_internal and reindex_at_internal) are implemented.",
+        "All crash/fault-injection, concurrency, enrollment, reporting, determinism, memory-source, pinned-root replace-and-restore, pinned feed replay, and pre-cutover reindex/reindex_at root-swap regression tests pass.",
         "Whole-crate noko-search nextest, noko-memory memory_search_feed nextest, noko-archtest live_workspace, dependent checks, clippy, and fmt pass for noko-search and noko-memory."
       ],
       "verification": [

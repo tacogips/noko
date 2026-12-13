@@ -254,6 +254,36 @@ Run in the foreground with `CARGO_TERM_QUIET=true` and `mise exec --` (whole-cra
   - `crates/core/noko-memory/tests/memory_search_feed.rs`: pin root `D1` containing `a.sqlite`, rename `D1 -> D1.bak`, place empty `D2` at `memory_root`, assert `list_memory_ids_in_pinned_root(&pinned)` still returns `["a"]` (never empty `D2`), then restore `D1.bak -> memory_root` and assert `list_memory_ids_pinned()` returns `["a"]`.
   - `crates/services/noko-search/src/memory.rs` / `tests/memory_source.rs`: prove (a) pinned discovery during a simulated swap-to-empty-and-restore retains indexed docs with zero false deletions, and (b) an un-restored root swap fails closed without deleting documents or advancing watermarks.
 
+## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 2)
+
+### Blocker Decisions (Zero New Write Paths Required)
+All four files cited by Round 2 blockers (`crates/core/noko-memory/src/store/changes.rs`, `crates/services/noko-search/src/memory.rs`, `crates/services/noko-search/src/indexer.rs`, `crates/services/noko-search/src/reindex.rs`) are already authorized in `d40-04-search-engine-tantivy` `Write Paths`.
+
+1. **Blocker 1 — Approved Pinned SQLite Feed Replay Strategy & Threat-Model Boundary**:
+   - **Forbidden**: Do NOT add a custom SQLite VFS, C-FFI `sqlite-plugin`, SQLite hooks, or `unsafe` code (prohibited by D40's Turso-readiness constraint and `#![forbid(unsafe_code)]`).
+   - **Threat-model boundary (explicitly out of scope)**: Memory roots are private `0700` owner directories; a same-UID attacker able to rename-swap-and-restore the owner's `0700` directory during the window of `rusqlite::Connection::open_with_flags` already has direct write access to the database files. Do NOT re-block on transient same-UID rename-swap-and-restore inside `Connection::open_with_flags`.
+   - **Required additive contract in `crates/core/noko-memory/src/store/changes.rs`** on `impl MemoryStore<'_>`:
+     ```rust
+     pub fn read_changes_in_pinned_root(
+         &self,
+         pinned: &noko_fsafe::Root,
+         id: &MemoryId,
+         after_seq: u64,
+         limit: usize,
+     ) -> Result<Option<(String, Vec<(MemoryChange, Option<MemoryEntryRecord>)>)>, MemoryError>;
+     ```
+     - Verify `pinned.require_identity()`. Stat `filename = format!("{}.sqlite", id.as_str())` via `pinned.stat_at(&filename)` (`NotFound` -> `Ok(None)`; non-`FileKind::Regular` -> `Err`).
+     - Pin the child file inode on Unix via `pinned.open_readonly_descriptor_at_identity(&filename, stat.info.identity)` for the duration of the read, resolve `db_path = pinned.stable_path()?.join(&filename)` (never re-resolving `&self.root`), verify child `(dev, ino)` matches `stat.info.identity`, open ONE `rusqlite::Connection` with `SQLITE_OPEN_READ_WRITE | SQLITE_OPEN_NOFOLLOW` and `busy_timeout(5_000ms)`, apply v7/v8->v9 migration if needed inside `TransactionBehavior::Immediate` (`super::records::schema`, `super::history::migrate`, `migrate_v8_to_v9` are all accessible from `store::changes`), and in that single transaction read `memory_store_meta.instance_id`, up to `limit` rows from `memory_change_log WHERE seq > ?1 ORDER BY seq LIMIT ?2`, and each `Upsert`'s live `(workflow_id, data)` from `memory_entries WHERE id = ?1`.
+     - Re-verify `pinned.stat_at(&filename)?.info.identity == stat.info.identity` and `pinned.require_identity()` before returning `Ok(Some((instance_id, batch)))`.
+   - In `crates/services/noko-search/src/memory.rs`: replace the per-entry pathname calls (`db_instance_id`, `changes_since`, `get_entry`) during replay with `store.read_changes_in_pinned_root(&pinned, &id, seq, 512)?`.
+
+2. **Blocker 2 — Retain Exact Replay Pins Through Both Reindex Publication Paths**:
+   - In `crates/services/noko-search/src/indexer.rs`: expose `pub(crate) fn index_locked_with_pins(...)` returning the exact `(PathBuf, noko_fsafe::Root)` pins acquired during memory preparation/replay alongside `IndexReport` (existing `index_locked` delegates and discards pins after watermark update).
+   - In `crates/services/noko-search/src/reindex.rs`: in BOTH `reindex_at_internal` AND `reindex_internal`, retain those exact replay pins across Tantivy commit, `reader()`, `sync_generation_and_parent`, and exclusive `lifecycle.lock` acquisition; **immediately before** `publish_generation(...)`, verify every retained pin (`pinned.require_identity()?` AND `noko_fsafe::Root::open(&root_path, true, None)?.identity() == pinned.identity()`), failing closed without publishing if any root was removed or replaced.
+   - **Required Regressions**:
+     - `crates/core/noko-memory/tests/memory_search_feed.rs`: verify `read_changes_in_pinned_root` reads `(instance_id, changes, entries)` through a pinned `Root` even after renaming `D1 -> D1.bak` and placing an empty `D2` at the original path.
+     - `crates/services/noko-search/src/indexer_tests.rs`: inject a memory-root replacement immediately before cutover in BOTH `reindex` and `reindex_at` and assert both fail closed without publishing the new generation or advancing watermarks.
+
 ## 7. Completion Criteria
 
 - [ ] Schema v4, `CharTrigramTokenizer`, generation-directory lifecycle, full durability barrier, and `sync.lock -> lifecycle.lock -> reader.lock` implemented.
@@ -263,6 +293,8 @@ Run in the foreground with `CARGO_TERM_QUIET=true` and `mise exec --` (whole-cra
 
 ## Progress Log
 
+- 2026-12-13: Amendment round 2 (`blocked-wave-scope-or-contract`): resolved both Wave 3 blockers with zero new writePaths by specifying `MemoryStore::read_changes_in_pinned_root` (single-connection, pinned-`stable_path()`, child-FD-pinned replay without custom SQLite VFS per D40 Turso constraint), documenting the same-UID `0700` rename-swap boundary during `Connection::open_with_flags`, and requiring `indexer.rs`/`reindex.rs` to retain and re-verify exact replay pins immediately before `publish_generation` in both `reindex` and `reindex_at`.
+- 2026-12-13: Added pinned-root discovery and focused replacement regressions. Focused tests passed, but replay still opens SQLite feeds by pathname and can read a transient replacement; reindex also releases replay pins before generation publication. A safe pinned SQLite/WAL strategy and publication-bound pin retention remain necessary. Completion criteria and final verification remain open.
 - 2026-12-13: Amendment round 1 (`blocked-wave-scope-or-contract`): authorized `crates/core/noko-memory/src/store/changes.rs` and `crates/core/noko-memory/tests/memory_search_feed.rs` in `d40-04-search-engine-tantivy` with additive pinned-root discovery contract (`list_memory_ids_pinned`, `list_memory_ids_in_pinned_root`) and `noko-memory` verification commands.
 - 2026-12-13: Added healthy fast-open, stale-handle rebinding, durable corrupt-metadata recovery marker, streaming memory candidates, root identity checks, and concurrency, recovery, mixed-root, replacement, deletion, and memory mutation regressions. Path-based root discovery still has a replace-and-restore race; final verification and review remain pending.
 - 2026-12-13: Continued with schema v4, generation recovery and staged reindex, index and status APIs, memory integration, and initial crash, enrollment, reporting and determinism tests. Concurrent indexing during staging and memory replacement/deletion and mixed-root coverage remain outstanding; direct reindex on corrupt metadata also remains incomplete. Completion criteria remain open pending those changes and final verification.
