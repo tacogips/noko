@@ -61,6 +61,10 @@
       {
         "decision": "Amendment 2026-12-13 round 1: authorize plan-disjoint target/d41-* Cargo artifact roots and set CARGO_TARGET_DIR on Cargo verification commands across all 13 pending plans",
         "rationale": "Blocked plan d41-01-foundation-sqlitex-turso stopped before generating Cargo verification outputs in repo-root target/ because artifactRoots was empty. Authorizing target/d41-<id> in each plan writePaths and artifactRoots and passing CARGO_TARGET_DIR=target/d41-<id> on every Cargo verification command resolves the blocker across all 13 plans while retaining the configured shared build_directory (/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8) and CARGO_HOME and preserving 100% intra-wave disjointness."
+      },
+      {
+        "decision": "Amendment 2026-12-13 round 2: mandate verbatim env RUSTC_WRAPPER= (sccache disabled) across all 13 pending plans",
+        "rationale": "Blocked plan d41-01-foundation-sqlitex-turso stopped on a conflict between section 6 (env RUSTC_WRAPPER=) and the generic Step 6 Fast Verification sccache default. Explicitly confirming across all 13 pending plans that every committed Cargo verification command runs verbatim with env RUSTC_WRAPPER= (sccache disabled) and per-plan CARGO_TARGET_DIR=target/d41-<id> resolves the ambiguity, aligns with authoritative workflowInput.constraints and mise.toml, and avoids sccache resolving a cache outside this linked worktree."
       }
     ],
     "intentionalTradeoffs": [

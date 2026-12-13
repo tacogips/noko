@@ -63,6 +63,8 @@ Patterns to imitate: `crates/services/noko-tasks/src/{lib.rs,board.rs,tree.rs,sc
 
 ## 6. Verification Commands
 
+**Authoritative wrapper policy (Round 2)**: Execute every Cargo command below verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled); this explicit `workflowInput` and repository (`mise.toml:31-33`) requirement supersedes any generic Step 6 Fast Verification `sccache` default.
+
 Run in the foreground with symlink-free `REAL_TMP`:
 
 1. `rg -ni 'rusqlite' crates/services/noko-tasks/src crates/services/noko-tasks/tests src/composition/instances/tui_snapshot.rs tests/serve_autonomy_e2e.rs` -> exit `1` (zero matches).
@@ -84,8 +86,15 @@ Run in the foreground with symlink-free `REAL_TMP`:
 - **Decision**: Authorize the plan-disjoint directory `target/d41-06` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-06"]`), and pass `CARGO_TARGET_DIR=target/d41-06` on every Cargo verification command in §6.
 - **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
 
+## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 2)
+
+- **Blocker**: Wave 1 attempt 2 (`d41-01-foundation-sqlitex-turso`) stopped on a conflict between §6 (`env RUSTC_WRAPPER=`) and the generic Step 6 Fast Verification `sccache` default.
+- **Decision**: Run all committed Cargo verification commands verbatim with **`env RUSTC_WRAPPER=`** (`sccache` disabled) and **`CARGO_TARGET_DIR=target/d41-06`** (do NOT enable `sccache`).
+- **Rationale & Precedence**: Authoritative `workflowInput.constraints` and `workflowInput.verificationHint` explicitly require `mise exec -- env RUSTC_WRAPPER= cargo ...`, and `mise exec -- sccache --show-stats` resolves `Cache location` to `/Users/taco/gits/tacogips/noko/.mise/cache/sccache` outside this linked worktree. Per `mise.toml:31-33`, empty `RUSTC_WRAPPER=` is the sanctioned mechanism for sandboxed builds and explicitly supersedes the generic Fast Verification `sccache` default.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
 - 2026-12-13: Revised per `D41-PLAN-01` and `D41-PLAN-03` to include atomic cutover of `tests/serve_autonomy_e2e.rs` alongside `noko-tasks` and `tui_snapshot.rs`, plus `-p noko` `nextest`/`clippy`/`fmt` gates.
 - 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-06` and pass `CARGO_TARGET_DIR=target/d41-06` in §6 while preserving shared `build_directory` and `CARGO_HOME`.
+- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 2) to confirm all §6 Cargo commands run verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled) and `CARGO_TARGET_DIR=target/d41-06`, superseding the generic Fast Verification `sccache` default.

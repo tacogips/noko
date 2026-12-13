@@ -133,6 +133,8 @@ pub fn byte_unlock(fd: BorrowedFd<'_>, offset: u64, ofd: bool) -> std::io::Resul
 
 ## 6. Verification Commands
 
+**Authoritative wrapper policy (Round 2)**: Execute every Cargo command below verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled); this explicit `workflowInput` and repository (`mise.toml:31-33`) requirement supersedes any generic Step 6 Fast Verification `sccache` default.
+
 Run in the foreground with symlink-free `REAL_TMP="$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')"`:
 
 1. `TMPDIR="$REAL_TMP" CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= CARGO_TARGET_DIR=target/d41-01 cargo check -p noko-fsafe -p noko-sqlitex -p noko-tasks -p noko-store-sqlite -p noko-formal-harness --all-targets` -> exit `0`.
@@ -156,9 +158,16 @@ Run in the foreground with symlink-free `REAL_TMP="$(python3 -c 'import os,tempf
 - **Decision**: Authorize the plan-disjoint directory `target/d41-01` in both `writePaths` and `artifactRoots` (`artifactRoots: ["target/d41-01"]`), and pass `CARGO_TARGET_DIR=target/d41-01` on every Cargo verification command in §6.
 - **Invariants Preserved**: Verified via `mise exec -- env CARGO_TARGET_DIR=target/test-probe cargo metadata --no-deps --format-version 1` that setting `CARGO_TARGET_DIR` to a plan-local subdirectory under gitignored `target/` retains the configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`) and `CARGO_HOME` untouched, avoids Riela's live `target/TURSO/` logs, and preserves 100% disjoint `writePaths`/`artifactRoots` across parallel waves.
 
+## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 2)
+
+- **Blocker**: Wave 1 attempt 2 (`d41-01-foundation-sqlitex-turso`) stopped on a conflict between §6 (`env RUSTC_WRAPPER=`) and the generic Step 6 Fast Verification `sccache` default.
+- **Decision**: Run all committed Cargo verification commands verbatim with **`env RUSTC_WRAPPER=`** (`sccache` disabled) and **`CARGO_TARGET_DIR=target/d41-01`** (do NOT enable `sccache`).
+- **Rationale & Precedence**: Authoritative `workflowInput.constraints` and `workflowInput.verificationHint` explicitly require `mise exec -- env RUSTC_WRAPPER= cargo ...`, and `mise exec -- sccache --show-stats` resolves `Cache location` to `/Users/taco/gits/tacogips/noko/.mise/cache/sccache` outside this linked worktree. Per `mise.toml:31-33`, empty `RUSTC_WRAPPER=` is the sanctioned mechanism for sandboxed builds and explicitly supersedes the generic Fast Verification `sccache` default.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored from accepted `design-docs/specs/design-turso-storage.md` (`D41`).
 - 2026-12-13: Revised §3.4 and §5 per `D41-PLAN-02` to include complete `Migrator`, `probe_wal`/`probe_features`, `SqliteOptions` presets/hooks, `Database`/`Connection`/`Statement` methods, `params_from_iter`, and conversion/query error variants.
 - 2026-12-13: Corrected `Migration`, `MigrationReport`, and `Migrator` fields and signatures in §3.4 per `D41-PLAN-06` to match `crates/foundation/noko-sqlitex/src/migrate.rs:6–36` verbatim.
 - 2026-12-13: Amended (blocked-wave-scope-or-contract, round 1) to authorize plan-disjoint Cargo target artifact root `target/d41-01` and pass `CARGO_TARGET_DIR=target/d41-01` in §6 while preserving shared `build_directory` and `CARGO_HOME`.
+- 2026-12-13: Amended (blocked-wave-scope-or-contract, round 2) to confirm all §6 Cargo commands run verbatim with `env RUSTC_WRAPPER=` (`sccache` disabled) and `CARGO_TARGET_DIR=target/d41-01`, superseding the generic Fast Verification `sccache` default.
