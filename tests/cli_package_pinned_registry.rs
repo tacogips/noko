@@ -78,7 +78,13 @@ impl Fixture {
 fn package(work: &Path, name: &str, dependencies: Value) {
     let root = work.join("registry/packages").join(name);
     fs::create_dir_all(&root).unwrap();
-    fs::write(root.join("workflow.json"), r#"{"id":"example","nodes":[]}"#).unwrap();
+    fs::write(
+        root.join("workflow.json"),
+        format!(
+            r#"{{"id":"{name}","nodes":[{{"id":"n1","kind":"agent"}}],"steps":[{{"id":"s1","nodeId":"n1"}}]}}"#
+        ),
+    )
+    .unwrap();
     let manifest = |digest: &str| {
         serde_json::to_vec(&json!({
             "name": name, "version": "1.0.0", "kind": "workflow", "registry": URL,

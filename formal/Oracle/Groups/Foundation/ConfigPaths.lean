@@ -30,27 +30,27 @@ private def emptyConfig : Json := obj [("database", .null), ("artifactRoot", .nu
   ("webAuthRoot", .null), ("pluginCatalogUrl", .null), ("gitExecutable", .null),
   ("voiceHelperPath", .null), ("defaultContainer", emptyContainer)]
 private def defaultPaths : Json := obj [("ok", obj [
-  ("database", s "/home/user/.noko/nokoapp/sessions/runtime-message-log.sqlite"),
-  ("artifactRoot", s "/home/user/.noko/nokoapp/artifacts"),
-  ("eventRoot", s "/home/user/.noko/nokoapp/events"),
-  ("webAuthRoot", s "/home/user/.noko/web-auth"), ("pluginCatalogUrl", .null),
+  ("database", s "/opt/user/.noko/nokoapp/sessions/runtime-message-log.sqlite"),
+  ("artifactRoot", s "/opt/user/.noko/nokoapp/artifacts"),
+  ("eventRoot", s "/opt/user/.noko/nokoapp/events"),
+  ("webAuthRoot", s "/opt/user/.noko/web-auth"), ("pluginCatalogUrl", .null),
   ("gitExecutable", .null), ("voiceHelperPath", .null), ("defaultContainer", emptyContainer)])]
 
 def entries : List OracleEntry := [
   ⟨"Foundation.ConfigPaths", "isValidAbsPath", ``NokoSpec.Foundation.ConfigPaths.isValidAbsPath,
     isValidAbsPathHandler,
-    [(obj [("path", s "/tmp/app..data")], toJson true),
-     (obj [("path", s "/tmp/../bad")], toJson false)]⟩,
+    [(obj [("path", s "/opt/noko/app..data")], toJson true),
+     (obj [("path", s "/opt/noko/../bad")], toJson false)]⟩,
   ⟨"Foundation.ConfigPaths", "resolveConfigPath", ``NokoSpec.Foundation.ConfigPaths.resolveConfigPath,
     resolveConfigPathHandler,
-    [(locationArgs (s "/xdg") (s "/home/user"), loc "/xdg/noko/config.toml" "xdg"),
-     (locationArgs (s "") (s "/home/user"), loc "/home/user/.config/noko/config.toml" "home"),
-     (locationArgs (s "relative") (s "/home/user"), error "invalidXdg"),
+    [(locationArgs (s "/xdg") (s "/opt/user"), loc "/xdg/noko/config.toml" "xdg"),
+     (locationArgs (s "") (s "/opt/user"), loc "/opt/user/.config/noko/config.toml" "home"),
+     (locationArgs (s "relative") (s "/opt/user"), error "invalidXdg"),
      (locationArgs .null .null, error "missingHome")]⟩,
   ⟨"Foundation.ConfigPaths", "resolveRuntimePaths", ``NokoSpec.Foundation.ConfigPaths.resolveRuntimePaths,
     resolveRuntimePathsHandler,
-    [(obj [("home", s "/home/user"), ("config", .null)], defaultPaths),
-     (obj [("home", s "/home/user"), ("config", emptyConfig)], defaultPaths),
+    [(obj [("home", s "/opt/user"), ("config", .null)], defaultPaths),
+     (obj [("home", s "/opt/user"), ("config", emptyConfig)], defaultPaths),
      (obj [("home", s "relative"), ("config", .null)], error "missingHome")]⟩]
 
 end Oracle.Groups.Foundation.ConfigPaths

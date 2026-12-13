@@ -8431,3 +8431,147 @@ entry = "No upstream binding established; exercise the Noko help contract"
 [row.noko]
 surface_op_id = "tui.open"
 entry = "surface:tui.open"
+
+[[row]]
+id = "surface:config.init"
+kind = "feature"
+platforms = ["darwin-arm64", "linux-arm64", "linux-x64"]
+scenarios = ["feat-surface-workflow-validate-e6beb0ba"]
+comparison = "noko-contract"
+wave = "now"
+
+[row.upstream]
+audit_id = "cli:config init"
+entry = "cli:config init"
+
+[row.noko]
+surface_op_id = "config.init"
+entry = "surface:config.init"
+
+[[row]]
+id = "surface:config.path"
+kind = "feature"
+platforms = ["darwin-arm64", "linux-arm64", "linux-x64"]
+scenarios = ["feat-surface-workflow-validate-e6beb0ba"]
+comparison = "noko-contract"
+wave = "now"
+
+[row.upstream]
+audit_id = "cli:config path"
+entry = "cli:config path"
+
+[row.noko]
+surface_op_id = "config.path"
+entry = "surface:config.path"
+
+[[row]]
+id = "surface:config.set"
+kind = "feature"
+platforms = ["darwin-arm64", "linux-arm64", "linux-x64"]
+scenarios = ["feat-surface-workflow-validate-e6beb0ba"]
+comparison = "noko-contract"
+wave = "now"
+
+[row.upstream]
+audit_id = "cli:config set"
+entry = "cli:config set"
+
+[row.noko]
+surface_op_id = "config.set"
+entry = "surface:config.set"
+
+[[row]]
+id = "surface:config.show"
+kind = "feature"
+platforms = ["darwin-arm64", "linux-arm64", "linux-x64"]
+scenarios = ["feat-surface-workflow-validate-e6beb0ba"]
+comparison = "noko-contract"
+wave = "now"
+
+[row.upstream]
+audit_id = "cli:config show"
+entry = "cli:config show"
+
+[row.noko]
+surface_op_id = "config.show"
+entry = "surface:config.show"
+
+[[row]]
+id = "surface:config.validate"
+kind = "feature"
+platforms = ["darwin-arm64", "linux-arm64", "linux-x64"]
+scenarios = ["feat-surface-workflow-validate-e6beb0ba"]
+comparison = "noko-contract"
+wave = "now"
+
+[row.upstream]
+audit_id = "cli:config validate"
+entry = "cli:config validate"
+
+[row.noko]
+surface_op_id = "config.validate"
+entry = "surface:config.validate"
+
+[[row]]
+id = "surface:package.sync"
+kind = "feature"
+platforms = ["darwin-arm64", "linux-arm64", "linux-x64"]
+scenarios = ["feat-surface-workflow-validate-e6beb0ba"]
+comparison = "noko-contract"
+wave = "now"
+
+[row.upstream]
+audit_id = "cli:package sync"
+entry = "cli:package sync"
+
+[row.noko]
+surface_op_id = "package.sync"
+entry = "surface:package.sync"
+
+[[row]]
+id = "surface:workflow.export"
+kind = "feature"
+platforms = ["darwin-arm64", "linux-arm64", "linux-x64"]
+scenarios = ["feat-surface-workflow-validate-e6beb0ba"]
+comparison = "noko-contract"
+wave = "now"
+
+[row.upstream]
+audit_id = "cli:workflow export"
+entry = "cli:workflow export"
+
+[row.noko]
+surface_op_id = "workflow.export"
+entry = "surface:workflow.export"
+
+[[row]]
+id = "surface:workflow.import"
+kind = "feature"
+platforms = ["darwin-arm64", "linux-arm64", "linux-x64"]
+scenarios = ["feat-surface-workflow-validate-e6beb0ba"]
+comparison = "noko-contract"
+wave = "now"
+
+[row.upstream]
+audit_id = "cli:workflow import"
+entry = "cli:workflow import"
+
+[row.noko]
+surface_op_id = "workflow.import"
+entry = "surface:workflow.import"
+
+[[row]]
+id = "surface:workflow.show"
+kind = "feature"
+platforms = ["darwin-arm64", "linux-arm64", "linux-x64"]
+scenarios = ["feat-surface-workflow-validate-e6beb0ba"]
+comparison = "noko-contract"
+wave = "now"
+
+[row.upstream]
+audit_id = "cli:workflow show"
+entry = "cli:workflow show"
+
+[row.noko]
+surface_op_id = "workflow.show"
+entry = "surface:workflow.show"

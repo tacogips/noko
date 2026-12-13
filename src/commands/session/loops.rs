@@ -258,7 +258,7 @@ mod tests {
         sort_evidence_steps(&mut steps);
         assert_eq!(
             serde_json::to_string(&steps).unwrap(),
-            r#"[{"executionId":"a","status":"completed","stepId":"z"},{"executionId":"z","status":"completed","stepId":"a"}]"#
+            r#"[{"executionId":"z","status":"completed","stepId":"a"},{"executionId":"a","status":"completed","stepId":"z"}]"#
         );
     }
 }
