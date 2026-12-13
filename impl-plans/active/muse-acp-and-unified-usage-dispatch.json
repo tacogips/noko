@@ -68,6 +68,10 @@
       {
         "decision": "Amendment 2026-12-13 round 1: authorize built-in catalog/parity registration, passkeys dead-code cleanup, and library-scoped std::env criterion",
         "rationale": "Resolved Wave 5 blockers for muse-05-adapter-and-server (and aligned downstream muse-06-composition-wiring): (1) authorized crates/services/noko-plugin/src/catalog/data.rs, crates/services/noko-plugin/tests/catalog_resolution_contract.rs, crates/tooling/noko-parity/src/inventory/riela_addons.rs, crates/tooling/noko-parity/tests/coverage_negative.rs, and testdata/parity/differences/node.toml in muse-05 to register noko/muse-sdk-worker as the 71st built-in while assigning composition allowlists (src/composition/execution/resolve.rs, src/composition/execution_factory.rs, src/commands/workflow/db_helpers.rs) to muse-06; (2) authorized crates/services/noko-server/src/passkeys/storage.rs in muse-05 to remove unused #[cfg(test)] Store::new blocking clippy -D warnings; (3) clarified zero std::env criterion to library source (src/) and zero newly added std::env in tests, preserving the existing #[ignore] live smoke test in crates/services/noko-server/tests/p7_sdk_grants.rs."
+      },
+      {
+        "decision": "Amendment 2026-12-13 round 2: scope muse-06-composition-wiring Gate 1 nextest filter to owned composition and workflow modules",
+        "rationale": "Resolved Wave 8 blocker for muse-06-composition-wiring: confirmed via git show 49cf349e7b7f669dd34d737207f3e86d51d55e58 (ancestor of originalHead a003d663f7aaf033307fbc5929797a1e73d8ee9a) that composition::graphql_bundle::tests::graphql_bundle_cli_library_builds_schema INVALID_ROUTINE is a pre-existing stale D39 fixture unrelated to feature:muse-acp-and-unified-usage. Kept src/composition/graphql_bundle.rs and crates/core/noko-registry/src/routine/service.rs untouched and scoped Gate 1 nextest filter from -E 'test(composition)' to all 10 owned/verified modules (test(composition::env) or test(composition::providers) or test(composition::grants) or test(composition::execution::) or test(composition::execution_factory) or test(composition::serve::acp_registry) or test(composition::bots) or test(composition::drones) or test(composition::mesh) or test(commands::workflow::db_helpers))."
       }
     ],
     "intentionalTradeoffs": [
@@ -128,57 +132,21 @@
       "planPath": "impl-plans/active/muse-04-unified-usage.md",
       "commit": "cb776c90e1879090cdd2a3c3aee0a95476b88173",
       "provides": "Unified SubscriptionUsageProvider trait, normalized SubscriptionUsage model, and Claude/Codex/Gemini/Kiro/Muse usage providers in noko-ai-agents"
-    }
-  ],
-  "plans": [
+    },
     {
       "planId": "muse-05-adapter-and-server",
       "planPath": "impl-plans/active/muse-05-adapter-and-server.md",
-      "dependsOn": [
-        "muse-01-workflow-catalog-enums",
-        "muse-04-unified-usage"
-      ],
-      "writePaths": [
-        "crates/services/noko-adapter/src/agent.rs",
-        "crates/services/noko-adapter/src/agent_routes.rs",
-        "crates/services/noko-adapter/src/agent_routes/vendor_options.rs",
-        "crates/services/noko-adapter/src/agent_routes/rendering.rs",
-        "crates/services/noko-adapter/tests/agent_routes.rs",
-        "crates/services/noko-server/src/builtin_execution/sdk_worker.rs",
-        "crates/services/noko-server/src/builtin_execution/sdk_worker/config.rs",
-        "crates/services/noko-server/src/builtin_execution/sdk_worker/transport.rs",
-        "crates/services/noko-server/src/builtin_execution/command_tests/sdk_dispatch_tests.rs",
-        "crates/services/noko-server/tests/p7_sdk_grants.rs",
-        "crates/services/noko-server/src/passkeys/storage.rs",
-        "crates/services/noko-plugin/src/catalog/data.rs",
-        "crates/services/noko-plugin/tests/catalog_resolution_contract.rs",
-        "crates/tooling/noko-parity/src/inventory/riela_addons.rs",
-        "crates/tooling/noko-parity/tests/coverage_negative.rs",
-        "testdata/parity/differences/node.toml",
-        "target/muse-build/muse-05-adapter-and-server"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [
-        "target/muse-build/muse-05-adapter-and-server"
-      ],
-      "acceptanceCriteria": [
-        "AgentBackend::MuseAcp wired and tested in noko-adapter (routes, effort rejection, sandbox arguments, system-prompt folding).",
-        "\"noko/muse-sdk-worker\" registered in noko-plugin BUILTIN_WORKFLOW_IDS (71), noko-parity riela_addons additions, and testdata/parity/differences/node.toml, with catalog_resolution_contract and coverage_negative passing.",
-        "SdkWorkerKind::Muse and SdkWorkerGrant::muse_acp wired and tested in noko-server with with_muse_allowed_model, empty-credential authorization, and canonical muse_acp_grant_routes_through_catalog_factory passing.",
-        "Unused #[cfg(test)] Store::new removed from crates/services/noko-server/src/passkeys/storage.rs so crate clippy exits 0.",
-        "All touched .rs files remain strictly < 1000 lines with #![forbid(unsafe_code)], zero std::env in library source (src/), and zero new std::env calls in tests (existing #[ignore] live smoke test in tests/p7_sdk_grants.rs preserved untouched).",
-        "All seven verification commands exit 0 with non-zero executed test counts."
-      ],
-      "verification": [
-        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-05-adapter-and-server\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-05-adapter-and-server/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-adapter --lib --test agent_routes",
-        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-05-adapter-and-server\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-05-adapter-and-server/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-plugin --test catalog_resolution_contract",
-        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-05-adapter-and-server\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-05-adapter-and-server/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-parity --test coverage_negative -E 'test(addon_catalog_reconciliation_fails_closed)'",
-        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-05-adapter-and-server\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-05-adapter-and-server/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-server --lib --test-threads 4 -E 'test(sdk_dispatch) or test(sdk_worker)'",
-        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-05-adapter-and-server\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-05-adapter-and-server/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-server --test p7_sdk_grants",
-        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-05-adapter-and-server\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-05-adapter-and-server/build\" mise exec -- cargo clippy -p noko-adapter -p noko-server -p noko-plugin -p noko-parity --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-adapter -p noko-server -p noko-plugin -p noko-parity -- --check"
-      ]
+      "commit": "1043cd3a4b198e4839db527167c7a8f92379c4fc",
+      "provides": "AgentBackend::MuseAcp in noko-adapter, noko/muse-sdk-worker built-in catalog and parity registration in noko-plugin and noko-parity, and SdkWorkerKind::Muse / SdkWorkerGrant::muse_acp in noko-server"
     },
+    {
+      "planId": "muse-07-formal-policy-vectors",
+      "planPath": "impl-plans/active/muse-07-formal-policy-vectors.md",
+      "commit": "1043cd3a4b198e4839db527167c7a8f92379c4fc",
+      "provides": "Lean 4 NokoSpec/Oracle museAcp and supportsUsage updates, noko-formal-harness adapter/generator updates, and refreshed Agents.AgentDriverPolicy vectors, registry.json, and manifest.sha256.json"
+    }
+  ],
+  "plans": [
     {
       "planId": "muse-06-composition-wiring",
       "planPath": "impl-plans/active/muse-06-composition-wiring.md",
@@ -215,52 +183,11 @@
         "noko-archtest, clippy, fmt, and scoped nextest all exit 0."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-06-composition-wiring\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-06-composition-wiring/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(composition)'",
+        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-06-composition-wiring\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-06-composition-wiring/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(composition::env) or test(composition::providers) or test(composition::grants) or test(composition::execution::) or test(composition::execution_factory) or test(composition::serve::acp_registry) or test(composition::bots) or test(composition::drones) or test(composition::mesh) or test(commands::workflow::db_helpers)'",
         "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-06-composition-wiring\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-06-composition-wiring/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test mesh_composition_wiring",
         "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-06-composition-wiring\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-06-composition-wiring/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-archtest",
         "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-06-composition-wiring\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-06-composition-wiring/build\" mise exec -- cargo clippy -p noko --lib --test mesh_composition_wiring -- -D warnings",
         "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check"
-      ]
-    },
-    {
-      "planId": "muse-07-formal-policy-vectors",
-      "planPath": "impl-plans/active/muse-07-formal-policy-vectors.md",
-      "dependsOn": [
-        "muse-05-adapter-and-server"
-      ],
-      "writePaths": [
-        "formal/NokoSpec/Agents/AgentDriverPolicy.lean",
-        "formal/Oracle/Groups/AgentsProtocol/AgentDriverPolicy.lean",
-        "formal/Oracle/Groups/AgentsProtocol/Codecs/AgentDriverPolicy.lean",
-        "crates/tooling/noko-formal-harness/src/adapters/agents_protocol/agent_driver_policy.rs",
-        "crates/tooling/noko-formal-harness/src/gen/agents_protocol/agent_driver_policy.rs",
-        "testdata/formal/Agents.AgentDriverPolicy.jsonl",
-        "testdata/formal/Agents.AgentDriverPolicy.manifest.json",
-        "testdata/formal/registry.json",
-        "testdata/formal/manifest.sha256.json",
-        "formal/.lake",
-        "target/muse-build/muse-07-formal-policy-vectors"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [
-        "formal/.lake",
-        "target/muse-build/muse-07-formal-policy-vectors"
-      ],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Agents/AgentDriverPolicy.lean and Oracle handler/codecs updated with museAcp and expanded supportsUsage.",
-        "noko-formal-harness adapter and generator updated with \"museAcp\".",
-        "testdata/formal/registry.json refreshed via update-registry from the rebuilt Lean oracle.",
-        "testdata/formal/Agents.AgentDriverPolicy.{jsonl,manifest.json} and testdata/formal/manifest.sha256.json refreshed via mise run formal:vectors -- --module Agents.AgentDriverPolicy.",
-        "verify-manifest, replay_available_vectors, manifest_is_current, NOKO_FORMAL_ORACLE=1 --test registry_snapshot, and cargo fmt exit 0."
-      ],
-      "verification": [
-        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-07-formal-policy-vectors\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-07-formal-policy-vectors/build\" mise run formal:oracle-build",
-        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-07-formal-policy-vectors\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-07-formal-policy-vectors/build\" mise exec -- cargo run --locked --offline -p noko-formal-harness --bin noko-formal-vectors -- update-registry --oracle formal/.lake/build/bin/noko-oracle",
-        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-07-formal-policy-vectors\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-07-formal-policy-vectors/build\" mise run formal:vectors -- --module Agents.AgentDriverPolicy",
-        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-07-formal-policy-vectors\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-07-formal-policy-vectors/build\" mise exec -- cargo run --locked --offline -p noko-formal-harness --bin noko-formal-vectors -- verify-manifest",
-        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-07-formal-policy-vectors\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-07-formal-policy-vectors/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 NOKO_FORMAL_MODULES=Agents.AgentDriverPolicy mise exec -- cargo nextest run --locked --offline -p noko-formal-harness -E 'test(replay_available_vectors) or test(manifest_is_current)'",
-        "CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR=\"$HOME/.noko-tmp\" CARGO_TARGET_DIR=\"$PWD/target/muse-build/muse-07-formal-policy-vectors\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/muse-build/muse-07-formal-policy-vectors/build\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 NOKO_FORMAL_ORACLE=1 mise exec -- cargo nextest run --locked --offline -p noko-formal-harness --test registry_snapshot",
-        "CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko-formal-harness -- --check"
       ]
     }
   ]

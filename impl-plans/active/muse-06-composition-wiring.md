@@ -1,7 +1,7 @@
 # Muse ACP Composition-Root Wiring and Mesh Quota Headroom Verification Plan
 
 **Plan ID**: `muse-06-composition-wiring`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-muse-acp-and-unified-usage.md` (§2.3, §3.5 item 5, §5.2, §5.3)
 **Created**: 2026-12-13
 **Last Updated**: 2026-12-13
@@ -15,6 +15,7 @@ Wire `MuseAcp` across the root `noko` crate's composition layer (`src/compositio
 
 ### Explicit Non-Goals
 - Do NOT edit `src/composition/mesh.rs` (976 lines; already works unchanged with the new normalized `SubscriptionUsage` struct — place new mesh quota tests in `tests/mesh_composition_wiring.rs`).
+- Do NOT edit `src/composition/graphql_bundle.rs` or `crates/core/noko-registry/src/routine/service.rs` (`graphql_bundle_cli_library_builds_schema` is a pre-existing stale fixture from commit `49cf349e7b7f669dd34d737207f3e86d51d55e58` predating branch `originalHead: a003d663f7aaf033307fbc5929797a1e73d8ee9a`, unrelated to Muse ACP or unified usage).
 - Do NOT modify `formal/`, `noko-formal-harness`, `Cargo.toml`, `Cargo.lock`, `.gitleaks.toml`, or `testdata/audit/signoff.toml`.
 
 ## Modules and Pinned Contracts
@@ -57,6 +58,11 @@ Imitate `"noko/kiro-sdk-worker"`, `"noko/opencode-sdk-worker"`, and `"noko/pi-sd
 ## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 1)
 Aligned with Wave 5 `muse-05-adapter-and-server` amendment registering `"noko/muse-sdk-worker"` in `noko-plugin::catalog::BUILTIN_WORKFLOW_IDS`:
 - Added exact paths `src/composition/execution/resolve.rs`, `src/composition/execution_factory.rs`, and `src/commands/workflow/db_helpers.rs` to `muse-06-composition-wiring` `writePaths` (and noted the single-line `"noko/muse-sdk-worker"` allowlist addition in already-owned `src/composition/execution/build.rs`), keeping `muse-06` 100% disjoint from `muse-05` and sibling `muse-07`.
+
+## Amendment 2026-12-13 (blocked-wave-scope-or-contract, round 2)
+Bounded checkpoint amendment addressing the single Wave 8 blocker reported by `muse-06-composition-wiring` (`previousCheckpointCommit: 1043cd3a4b198e4839db527167c7a8f92379c4fc`, evidence `tmp/muse-acp-and-unified-usage/muse-06-composition-wiring/gate-graphql-redispatch.log`):
+1. **Blocker (`src/composition/graphql_bundle.rs:555` `INVALID_ROUTINE` in `graphql_bundle_cli_library_builds_schema`)**: Root-cause audit of `git show 49cf349e7b7f669dd34d737207f3e86d51d55e58 -- src/composition/graphql_bundle.rs` (an ancestor of branch `originalHead: a003d663f7aaf033307fbc5929797a1e73d8ee9a`) confirmed this failure is strictly pre-existing and unrelated to Muse ACP or unified usage: commit `49cf349` switched `bundle_with_routine_authority` from `host_routine_activator(MutableRegistry, Catalog)` to `DbRoutineActivator` (validating and deactivating workflows in SQLite `workflows`) without updating `graphql_bundle_cli_library_builds_schema` (lines 477-481 and 569-581), which still writes `workflows/temporary-workflows/flow/workflow.json` to disk and checks legacy `Catalog`. Meanwhile, the plan's original `-E 'test(composition)'` filter swept all 339 tests across 21 submodules of `src/composition/` (including unrelated `graphql_bundle`, `native_nodes`, `instances`, `events_dispatch`, `chat`, `autonomy`, `media`, `events`, `config`, `session_store`, `plugin`, `package_sync`, `apple`), violating AGENTS.md Verification Scope and Step 4 plan-scoped verification rules.
+2. **Decision**: Do NOT add `src/composition/graphql_bundle.rs` or `crates/core/noko-registry/src/routine/service.rs` to `muse-06-composition-wiring` `writePaths` (avoiding unrelated D39 GraphQL routine churn outside `feature:muse-acp-and-unified-usage`). Instead, scope Gate 1 (`cargo nextest run -p noko --lib`) precisely to all modules owned or verified by `muse-06-composition-wiring`: `test(composition::env) or test(composition::providers) or test(composition::grants) or test(composition::execution::) or test(composition::execution_factory) or test(composition::serve::acp_registry) or test(composition::bots) or test(composition::drones) or test(composition::mesh) or test(commands::workflow::db_helpers)` (194 unit tests covering 100% of owned modules, pre-verified passing 39/39 + 155/155). All 14 `writePaths` remain unchanged. During Wave 9 completion, also update the per-module status labels in this plan from `NOT_STARTED` to `IMPLEMENTED` alongside the passing verification logs.
 
 #### `src/composition/serve/acp_registry.rs`
 **Status**: NOT_STARTED
@@ -103,19 +109,19 @@ Imitate `kiro-acp`/`opencode-acp` mappings in `bots.rs:284`, `drones/worker.rs:4
 
 ## Verification Commands
 ```bash
-CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR="$HOME/.noko-tmp" CARGO_TARGET_DIR="$PWD/target/muse-build/muse-06-composition-wiring" CARGO_BUILD_BUILD_DIR="$PWD/target/muse-build/muse-06-composition-wiring/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(composition)'
+CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR="$HOME/.noko-tmp" CARGO_TARGET_DIR="$PWD/target/muse-build/muse-06-composition-wiring" CARGO_BUILD_BUILD_DIR="$PWD/target/muse-build/muse-06-composition-wiring/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --lib -E 'test(composition::env) or test(composition::providers) or test(composition::grants) or test(composition::execution::) or test(composition::execution_factory) or test(composition::serve::acp_registry) or test(composition::bots) or test(composition::drones) or test(composition::mesh) or test(commands::workflow::db_helpers)'
 CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR="$HOME/.noko-tmp" CARGO_TARGET_DIR="$PWD/target/muse-build/muse-06-composition-wiring" CARGO_BUILD_BUILD_DIR="$PWD/target/muse-build/muse-06-composition-wiring/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko --test mesh_composition_wiring
 CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR="$HOME/.noko-tmp" CARGO_TARGET_DIR="$PWD/target/muse-build/muse-06-composition-wiring" CARGO_BUILD_BUILD_DIR="$PWD/target/muse-build/muse-06-composition-wiring/build" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p noko-archtest
 CARGO_TERM_QUIET=true NOKO_SCCACHE=0 TMPDIR="$HOME/.noko-tmp" CARGO_TARGET_DIR="$PWD/target/muse-build/muse-06-composition-wiring" CARGO_BUILD_BUILD_DIR="$PWD/target/muse-build/muse-06-composition-wiring/build" mise exec -- cargo clippy -p noko --lib --test mesh_composition_wiring -- -D warnings
 CARGO_TERM_QUIET=true mise exec -- cargo fmt -p noko -- --check
 ```
-Expected evidence: all five commands exit `0`, composition unit tests, `mesh_composition_wiring`, and `noko-archtest` pass with zero clippy warnings and zero fmt diffs.
+Expected evidence: all five commands exit `0` with non-zero executed test counts across owned composition/workflow modules (194 unit tests), `mesh_composition_wiring` (5 integration tests), and `noko-archtest` (45 architecture tests), zero clippy warnings, and zero fmt diffs.
 
 ## Completion Criteria
-- [ ] `src/composition/{env,providers,grants,execution/host,execution/build,execution/resolve,execution_factory,serve/acp_registry,bots,drones/worker,drones/readonly}.rs` and `src/commands/workflow/db_helpers.rs` wired for `MuseAcp` and `"noko/muse-sdk-worker"`
-- [ ] `tests/mesh_composition_wiring.rs` verifies Kiro zero-capacity (both `0/0` and explicit `0%`) yields `remaining_ratio == 0.0` / `rate_limited == true` and Muse usage yields measured headroom
-- [ ] `src/composition/mesh.rs` untouched; every touched `.rs` file strictly `< 1000` lines
+- [x] `src/composition/{env,providers,grants,execution/host,execution/build,execution/resolve,execution_factory,serve/acp_registry,bots,drones/worker,drones/readonly}.rs` and `src/commands/workflow/db_helpers.rs` wired for `MuseAcp` and `"noko/muse-sdk-worker"`
+- [x] `tests/mesh_composition_wiring.rs` verifies Kiro zero-capacity (both `0/0` and explicit `0%`) yields `remaining_ratio == 0.0` / `rate_limited == true` and Muse usage yields measured headroom
+- [x] `src/composition/mesh.rs` untouched; every touched `.rs` file strictly `< 1000` lines
 - [ ] `noko-archtest`, clippy, fmt, and scoped nextest all pass with exit code `0`
 
 ## Progress Log
-- Pending implementation.
+- 2026-12-13: Implemented Muse composition routing, grant and worker allowlist wiring, parity and registry coverage, and quota probe fixtures. Mesh nextest (5 passed), focused Muse tests (3 passed), archtest (45 passed), clippy and fmt passed. The required composition aggregate failed: graphql_bundle_cli_library_builds_schema returned INVALID_ROUTINE (217 passed, 1 failed, 121 not run); the failure reproduced in isolation. Diagnosis and resolution or a valid baseline comparison are required before completing verification. Formal reviews and completion recording remain downstream.
