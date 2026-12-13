@@ -16,8 +16,8 @@ use noko_store_sqlite::{
         AdmittedWorkflow, CallerVisibility, PackageOwner, PackageScope, PackageSyncOperation,
         RecoveryAuthorityBinding, WorkflowCatalogError, WorkflowClaim, WorkflowSourceKind,
         cleanup_orphaned_claims_for_store, cleanup_single_orphaned_claim, lookup_visible_workflow,
-        preflight_claim_and_stage_batch, read_package_sync_state, read_workflow_assets,
-        replay_staged_sync_batch, rollback_staged_sync_batch,
+        preflight_claim_and_stage_multi_package_batch, read_package_sync_state,
+        read_workflow_assets, replay_staged_sync_batch, rollback_staged_sync_batch,
         verify_recovery_authority_non_mutating,
     },
 };
@@ -109,89 +109,98 @@ impl PackageDbSyncHook for SqlitePackageDbSyncHook {
 
         let store_root_str = context.canonical_store_root.to_string_lossy().into_owned();
 
-        let (owner, admitted_workflows): (PackageOwner, Vec<AdmittedWorkflow>) = match op {
-            PackageSyncOperation::Remove => {
-                let package_name = context
-                    .removed_packages
-                    .first()
-                    .ok_or_else(|| "remove sync missing package name".to_owned())?
-                    .clone();
-                (
-                    PackageOwner {
-                        scope: self.scope,
-                        store_root: store_root_str.clone(),
-                        package_name,
-                        package_version: None,
-                    },
-                    Vec::new(),
-                )
-            }
-            PackageSyncOperation::Install { .. } | PackageSyncOperation::Update => {
-                let primary = context
-                    .staged_packages
-                    .first()
-                    .ok_or_else(|| "upsert sync missing staged package".to_owned())?;
-                let validation_ctx = ValidationContext {
-                    catalog: &self.plugin_catalog,
-                    actions: &[],
-                };
-                let visibility = CallerVisibility {
-                    project_store_root: (self.scope == PackageScope::Project)
-                        .then(|| store_root_str.clone()),
-                    requested_scope: None,
-                };
-
-                let mut admitted = Vec::new();
-                for pkg in &context.staged_packages {
-                    let pkg_root = Root::open(&pkg.staged_root_path, true, None)
-                        .map_err(|e| format!("open staged package '{}': {e}", pkg.name))?;
-                    let inspected = inspect_pinned_package(&pkg_root)
-                        .map_err(|e| format!("inspect staged package '{}': {e}", pkg.name))?;
-                    let view = inspected
-                        .registry_view(Some(&pkg.after_digest))
-                        .map_err(|e| format!("build registry view for '{}': {e}", pkg.name))?;
-                    for entry in &view.workflows {
-                        let wf_path = if entry.path.as_os_str().is_empty() {
-                            pkg.staged_root_path.clone()
-                        } else {
-                            pkg.staged_root_path.join(&entry.path)
-                        };
-                        let wf = materialize_bundle_for_db(
-                            &wf_path,
-                            |parent_id| {
-                                resolve_parent_under_held_guard(
-                                    &store,
-                                    &visibility,
-                                    parent_id,
-                                    guard,
-                                    &context.canonical_store_root,
-                                    before_lock_digest,
-                                )
-                            },
-                            &validation_ctx,
-                        )
-                        .map_err(|e| {
-                            format!(
-                                "admit workflow '{}' in package '{}': {e}",
-                                entry.id, pkg.name
-                            )
-                        })?;
-                        admitted.push(wf);
-                    }
+        let (owner, admitted_workflows): (PackageOwner, Vec<(PackageOwner, AdmittedWorkflow)>) =
+            match op {
+                PackageSyncOperation::Remove => {
+                    let package_name = context
+                        .removed_packages
+                        .first()
+                        .ok_or_else(|| "remove sync missing package name".to_owned())?
+                        .clone();
+                    (
+                        PackageOwner {
+                            scope: self.scope,
+                            store_root: store_root_str.clone(),
+                            package_name,
+                            package_version: None,
+                        },
+                        Vec::new(),
+                    )
                 }
-                (
-                    PackageOwner {
-                        scope: self.scope,
-                        store_root: store_root_str.clone(),
-                        package_name: primary.name.clone(),
-                        package_version: primary.version.clone(),
-                    },
-                    admitted,
-                )
-            }
-        };
+                PackageSyncOperation::Install { .. } | PackageSyncOperation::Update => {
+                    let primary = context
+                        .staged_packages
+                        .first()
+                        .ok_or_else(|| "upsert sync missing staged package".to_owned())?;
+                    let validation_ctx = ValidationContext {
+                        catalog: &self.plugin_catalog,
+                        actions: &[],
+                    };
+                    let visibility = CallerVisibility {
+                        project_store_root: (self.scope == PackageScope::Project)
+                            .then(|| store_root_str.clone()),
+                        requested_scope: None,
+                    };
 
-        let prepared = match preflight_claim_and_stage_batch(
+                    let mut admitted = Vec::new();
+                    for pkg in &context.staged_packages {
+                        let pkg_root = Root::open(&pkg.staged_root_path, true, None)
+                            .map_err(|e| format!("open staged package '{}': {e}", pkg.name))?;
+                        let inspected = inspect_pinned_package(&pkg_root)
+                            .map_err(|e| format!("inspect staged package '{}': {e}", pkg.name))?;
+                        let view = inspected
+                            .registry_view(Some(&pkg.after_digest))
+                            .map_err(|e| format!("build registry view for '{}': {e}", pkg.name))?;
+                        for entry in &view.workflows {
+                            let wf_path = if entry.path.as_os_str().is_empty() {
+                                pkg.staged_root_path.clone()
+                            } else {
+                                pkg.staged_root_path.join(&entry.path)
+                            };
+                            let wf = materialize_bundle_for_db(
+                                &wf_path,
+                                |parent_id| {
+                                    resolve_parent_under_held_guard(
+                                        &store,
+                                        &visibility,
+                                        parent_id,
+                                        guard,
+                                        &context.canonical_store_root,
+                                        before_lock_digest,
+                                    )
+                                },
+                                &validation_ctx,
+                            )
+                            .map_err(|e| {
+                                format!(
+                                    "admit workflow '{}' in package '{}': {e}",
+                                    entry.id, pkg.name
+                                )
+                            })?;
+                            admitted.push((
+                                PackageOwner {
+                                    scope: self.scope,
+                                    store_root: store_root_str.clone(),
+                                    package_name: pkg.name.clone(),
+                                    package_version: pkg.version.clone(),
+                                },
+                                wf,
+                            ));
+                        }
+                    }
+                    (
+                        PackageOwner {
+                            scope: self.scope,
+                            store_root: store_root_str.clone(),
+                            package_name: primary.name.clone(),
+                            package_version: primary.version.clone(),
+                        },
+                        admitted,
+                    )
+                }
+            };
+
+        let prepared = match preflight_claim_and_stage_multi_package_batch(
             &store,
             op,
             &owner,
@@ -209,7 +218,7 @@ impl PackageDbSyncHook for SqlitePackageDbSyncHook {
                 if !cleaned {
                     return Err(WorkflowCatalogError::WorkflowIdClaimed { claim }.to_string());
                 }
-                preflight_claim_and_stage_batch(
+                preflight_claim_and_stage_multi_package_batch(
                     &store,
                     op,
                     &owner,
@@ -520,7 +529,7 @@ mod tests {
             package_name: "pkg-b".into(),
             package_version: Some("1.0.0".into()),
         };
-        let batch_a = preflight_claim_and_stage_batch(
+        let batch_a = noko_store_sqlite::workflows::preflight_claim_and_stage_batch(
             &store,
             PackageSyncOperation::Install { overwrite: false },
             &owner_a,
@@ -535,7 +544,7 @@ mod tests {
         };
         replay_staged_sync_batch(&db_path, &binding, "tx-a", &batch_a.intent_digest).unwrap();
 
-        let batch_b = preflight_claim_and_stage_batch(
+        let batch_b = noko_store_sqlite::workflows::preflight_claim_and_stage_batch(
             &store,
             PackageSyncOperation::Install { overwrite: false },
             &owner_b,

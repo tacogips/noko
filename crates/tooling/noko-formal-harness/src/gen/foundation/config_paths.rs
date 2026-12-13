@@ -4,16 +4,16 @@ use serde_json::{Value, json};
 
 fn abs_or_bad_path() -> BoxedStrategy<String> {
     prop_oneof![
-        Just("/home/user".into()),
-        Just("/tmp/xdg".into()),
-        Just("/tmp/xdg/".into()),
-        Just("/tmp/app..data".into()),
-        Just("/tmp/app..data/noko.sqlite".into()),
-        Just("/tmp/../escape".into()),
+        Just("/opt/user".into()),
+        Just("/opt/noko/xdg".into()),
+        Just("/opt/noko/xdg/".into()),
+        Just("/opt/noko/app..data".into()),
+        Just("/opt/noko/app..data/noko.sqlite".into()),
+        Just("/opt/noko/../escape".into()),
         Just("relative/path".into()),
         Just("".into()),
-        Just("/tmp/\\escape".into()),
-        Just("/tmp/\0bad".into()),
+        Just("/opt/noko/\\escape".into()),
+        Just("/opt/noko/\0bad".into()),
         "/[a-z]{1,8}/[a-z0-9._-]{1,12}",
         "[a-z]{1,6}/[a-z0-9]{1,8}",
     ]
@@ -103,28 +103,28 @@ fn config_strategy() -> BoxedStrategy<Option<Value>> {
 pub fn boundaries(f: &str) -> Vec<Value> {
     match f {
         "isValidAbsPath" => [
-            "/home/user",
-            "/tmp/app..data",
-            "/tmp/../bad",
+            "/opt/user",
+            "/opt/noko/app..data",
+            "/opt/noko/../bad",
             "relative",
             "",
-            "/tmp/\\bad",
-            "/tmp/\0bad",
+            "/opt/noko/\\bad",
+            "/opt/noko/\0bad",
         ]
         .iter()
         .map(|p| json!({"path": p}))
         .collect(),
         "resolveConfigPath" => vec![
             // XDG precedence over HOME
-            json!({"xdgConfigHome": "/xdg", "home": "/home/user"}),
-            json!({"xdgConfigHome": "/xdg/", "home": "/home/user"}),
+            json!({"xdgConfigHome": "/xdg", "home": "/opt/user"}),
+            json!({"xdgConfigHome": "/xdg/", "home": "/opt/user"}),
             // Empty or absent XDG falls back to HOME
-            json!({"xdgConfigHome": null, "home": "/home/user"}),
-            json!({"xdgConfigHome": "", "home": "/home/user"}),
+            json!({"xdgConfigHome": null, "home": "/opt/user"}),
+            json!({"xdgConfigHome": "", "home": "/opt/user"}),
             // Invalid relative/traversal XDG fails closed without falling back to HOME
-            json!({"xdgConfigHome": "relative/xdg", "home": "/home/user"}),
-            json!({"xdgConfigHome": "/tmp/../escape", "home": "/home/user"}),
-            json!({"xdgConfigHome": "/tmp/\0bad", "home": "/home/user"}),
+            json!({"xdgConfigHome": "relative/xdg", "home": "/opt/user"}),
+            json!({"xdgConfigHome": "/opt/noko/../escape", "home": "/opt/user"}),
+            json!({"xdgConfigHome": "/opt/noko/\0bad", "home": "/opt/user"}),
             // Missing or invalid HOME fails closed
             json!({"xdgConfigHome": null, "home": null}),
             json!({"xdgConfigHome": "", "home": null}),
@@ -132,21 +132,21 @@ pub fn boundaries(f: &str) -> Vec<Value> {
         ],
         "resolveRuntimePaths" => vec![
             // Default paths (absent or empty config)
-            json!({"home": "/home/user", "config": null}),
-            json!({"home": "/home/user", "config": empty_config()}),
+            json!({"home": "/opt/user", "config": null}),
+            json!({"home": "/opt/user", "config": empty_config()}),
             // Valid overrides including app..data
-            json!({"home": "/home/user", "config": {
-                "database": "/tmp/app..data/noko.sqlite",
-                "artifactRoot": "/tmp/app..data/artifacts",
-                "eventRoot": "/tmp/app..data/events",
-                "webAuthRoot": "/tmp/app..data/web-auth",
+            json!({"home": "/opt/user", "config": {
+                "database": "/opt/noko/app..data/noko.sqlite",
+                "artifactRoot": "/opt/noko/app..data/artifacts",
+                "eventRoot": "/opt/noko/app..data/events",
+                "webAuthRoot": "/opt/noko/app..data/web-auth",
                 "pluginCatalogUrl": "https://example.com/catalog",
                 "gitExecutable": "/usr/bin/git",
                 "voiceHelperPath": "/usr/local/bin/voice",
                 "defaultContainer": {"profile": "p", "runtime": "docker", "image": "alpine:3"},
             }}),
             // Relative/traversal config overrides rejected
-            json!({"home": "/home/user", "config": {
+            json!({"home": "/opt/user", "config": {
                 "database": "relative.sqlite",
                 "artifactRoot": null,
                 "eventRoot": null,
@@ -156,8 +156,8 @@ pub fn boundaries(f: &str) -> Vec<Value> {
                 "voiceHelperPath": null,
                 "defaultContainer": empty_container(),
             }}),
-            json!({"home": "/home/user", "config": {
-                "database": "/tmp/../escape.sqlite",
+            json!({"home": "/opt/user", "config": {
+                "database": "/opt/noko/../escape.sqlite",
                 "artifactRoot": null,
                 "eventRoot": null,
                 "webAuthRoot": null,
@@ -167,7 +167,7 @@ pub fn boundaries(f: &str) -> Vec<Value> {
                 "defaultContainer": empty_container(),
             }}),
             // Invalid catalog URL and invalid runtime
-            json!({"home": "/home/user", "config": {
+            json!({"home": "/opt/user", "config": {
                 "database": null,
                 "artifactRoot": null,
                 "eventRoot": null,
@@ -177,7 +177,7 @@ pub fn boundaries(f: &str) -> Vec<Value> {
                 "voiceHelperPath": null,
                 "defaultContainer": empty_container(),
             }}),
-            json!({"home": "/home/user", "config": {
+            json!({"home": "/opt/user", "config": {
                 "database": null,
                 "artifactRoot": null,
                 "eventRoot": null,

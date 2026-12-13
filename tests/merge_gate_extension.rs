@@ -49,7 +49,7 @@ fn extension_inventory_bijection_41() {
             words.next().expect("catalog command")
         })
         .collect();
-    assert_eq!(tops.len(), 41);
+    assert_eq!(tops.len(), 42);
     assert_eq!(listed, tops);
     assert_eq!(paths, tops);
 }

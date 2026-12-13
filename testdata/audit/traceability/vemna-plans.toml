@@ -901,7 +901,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-store-sqlite/"]
 plan_ref = "impl-plans/active/p4-session-store.md"
-test_evidence = ["noko-store-sqlite::schema new_store_initializes_generation_fourteen"]
+test_evidence = ["noko-store-sqlite::schema new_store_initializes_generation_fifteen"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -2682,7 +2682,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-store-sqlite/"]
 plan_ref = "impl-plans/active/p4-session-store.md"
-test_evidence = ["noko-store-sqlite::schema new_store_initializes_generation_fourteen"]
+test_evidence = ["noko-store-sqlite::schema new_store_initializes_generation_fifteen"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
@@ -3122,7 +3122,7 @@ category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/core/noko-store-sqlite/"]
 plan_ref = "impl-plans/active/p4-session-store.md"
-test_evidence = ["noko-store-sqlite::schema new_store_initializes_generation_fourteen"]
+test_evidence = ["noko-store-sqlite::schema new_store_initializes_generation_fifteen"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
 # Family mapping: W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md

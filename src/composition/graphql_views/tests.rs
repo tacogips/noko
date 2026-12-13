@@ -388,6 +388,18 @@ fn mixed_owner_pinned_loops_resolve_each_admission() {
         })
         .unwrap();
     let pin = bundle.source_pin.unwrap();
+    {
+        let plugin_catalog = noko_workflow::validate::PluginCatalog::default();
+        let vctx = noko_workflow::validate::ValidationContext {
+            catalog: &plugin_catalog,
+            actions: &[],
+        };
+        let raw_def = std::fs::read_to_string(source.join("workflow.json")).unwrap();
+        let admitted =
+            noko_store_sqlite::workflows::admit_workflow(&raw_def, "{}", &[], &vctx).unwrap();
+        noko_store_sqlite::workflows::register_user_workflow(&store.store, &admitted, true)
+            .unwrap();
+    }
     let admission = json!({"workflowSource": {"originId":pin.origin_id,"mutableRegistryDigest":pin.mutable_registry_digest,"definitionRevision":pin.definition_revision}});
     for (name, owner) in [("local", "local-owner"), ("remote", "principal-a")] {
         let id = SessionId::new(name).unwrap();

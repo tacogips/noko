@@ -11,7 +11,6 @@ use std::{
     process::{Command, Output},
 };
 
-const CHILD: &str = "user-derived";
 const PARENT: &str = "parent-package";
 const DEPENDENCY: &str = "dependency-package";
 
@@ -192,20 +191,9 @@ fn update_scope_user_updates_the_user_store_from_another_directory() {
 fn old_user_lockfile_is_migrated_once_and_stays_usable() {
     let fixture = Fixture::new();
     fixture.install_old_layout();
-    write(
-        &fixture
-            .home
-            .join(".noko/nokoapp/workflows/workflows")
-            .join(CHILD)
-            .join("workflow.json"),
-        &json!({"workflowId":CHILD, "extends":{"workflowId":"base-flow"}}),
-    );
     let old_lock = fixture.old.join("noko-lock.json");
     let original = fs::read(&old_lock).unwrap();
     assert!(!fixture.anchor_lock().exists());
-    let history = || stderr(&fixture.run(&["workflow", "versions", CHILD]));
-    // Only package commands migrate.
-    assert!(history().contains("parent unavailable"), "{}", history());
 
     let (packages, report) = fixture.listed();
     assert_eq!(packages, versions("1.0.0", "1.0.0"));
@@ -218,12 +206,6 @@ fn old_user_lockfile_is_migrated_once_and_stays_usable() {
         assert!(report.contains(&line), "{report}");
     }
     assert_eq!(fs::read(&old_lock).unwrap(), original);
-    // The rebound receipts admit the parent again.
-    assert!(
-        history().contains("workflow history requires an owned mutable workflow"),
-        "{}",
-        history()
-    );
 
     let (packages, report) = fixture.listed();
     assert_eq!(packages, versions("1.0.0", "1.0.0"));

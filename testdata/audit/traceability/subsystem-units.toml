@@ -1043,7 +1043,7 @@ category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/foundation/noko-sqlitex", "crates/core/noko-store-sqlite"]
 plan_ref = "impl-plans/active/p4-session-store.md"
-test_evidence = ["noko-store-sqlite::schema new_store_initializes_generation_fourteen"]
+test_evidence = ["noko-store-sqlite::schema new_store_initializes_generation_fifteen"]
 
 # note: Owning plan and targeted-nextest.log.
 [[row]]

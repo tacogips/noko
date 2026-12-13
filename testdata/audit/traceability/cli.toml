@@ -2929,3 +2929,93 @@ disposition = "ported"
 rust_targets = ["src/commands/voice.rs"]
 plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
 test_evidence = ["noko::cli_voice voice_help_stdout"]
+
+# note: D39 config-only paths and DB-only compact-JSON workflow registry.
+[[row]]
+id = "cli:config init"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/config.rs"]
+plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
+test_evidence = ["noko::cli_d39_config_and_flags d39_config_cli_crud_and_permissions"]
+
+# note: D39 config-only paths and DB-only compact-JSON workflow registry.
+[[row]]
+id = "cli:config path"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/config.rs"]
+plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
+test_evidence = ["noko::cli_d39_config_and_flags d39_config_cli_crud_and_permissions"]
+
+# note: D39 config-only paths and DB-only compact-JSON workflow registry.
+[[row]]
+id = "cli:config set"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/config.rs"]
+plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
+test_evidence = ["noko::cli_d39_config_and_flags d39_config_cli_crud_and_permissions"]
+
+# note: D39 config-only paths and DB-only compact-JSON workflow registry.
+[[row]]
+id = "cli:config show"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/config.rs"]
+plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
+test_evidence = ["noko::cli_d39_config_and_flags d39_config_cli_crud_and_permissions"]
+
+# note: D39 config-only paths and DB-only compact-JSON workflow registry.
+[[row]]
+id = "cli:config validate"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/config.rs"]
+plan_ref = "impl-plans/active/d39-07-composition-config-cli-router.md"
+test_evidence = ["noko::cli_d39_config_and_flags d39_config_cli_crud_and_permissions"]
+
+# note: D39 config-only paths and DB-only compact-JSON workflow registry.
+[[row]]
+id = "cli:package sync"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package/sync.rs"]
+plan_ref = "impl-plans/active/d39-09-cli-package-sync-commands.md"
+test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_package_install_sync_uninstall_and_drift_fence"]
+
+# note: D39 config-only paths and DB-only compact-JSON workflow registry.
+[[row]]
+id = "cli:workflow export"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow/export.rs"]
+plan_ref = "impl-plans/active/d39-08-cli-workflow-commands.md"
+test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_export_round_trips_blocked_payload_directories"]
+
+# note: D39 config-only paths and DB-only compact-JSON workflow registry.
+[[row]]
+id = "cli:workflow import"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow/import.rs"]
+plan_ref = "impl-plans/active/d39-08-cli-workflow-commands.md"
+test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_workflow_import_atomic_rollback_and_conflict"]
+
+# note: D39 config-only paths and DB-only compact-JSON workflow registry.
+[[row]]
+id = "cli:workflow show"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow/show.rs"]
+plan_ref = "impl-plans/active/d39-08-cli-workflow-commands.md"
+test_evidence = ["noko::cli_d39_db_workflows_and_packages d39_workflow_crud_compact_pretty_validate_export"]
