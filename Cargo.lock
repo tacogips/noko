@@ -12448,6 +12448,7 @@ dependencies = [
  "noko-clock",
  "noko-fsafe",
  "noko-knowledge",
+ "noko-memory",
  "noko-redact",
  "noko-sqlitex",
  "noko-tasks",

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Per-identifier memory records and access references.
 use noko_clock::Clock;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
@@ -46,9 +47,35 @@ pub struct MemoryQuery {
     pub workflow_id: Option<String>,
 }
 /// Literal substring query for memory data.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SearchQuery {
     pub text: String,
+    pub workflow_id: Option<String>,
+}
+impl SearchQuery {
+    /// Construct a literal search query.
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            workflow_id: None,
+        }
+    }
+    /// Limit candidates to one workflow.
+    #[must_use]
+    pub fn with_workflow(mut self, workflow_id: impl Into<String>) -> Self {
+        self.workflow_id = Some(workflow_id.into());
+        self
+    }
+}
+/// Port for retrieving indexed memory candidates.
+pub trait MemoryTextSearcher {
+    fn search_memory_entries(
+        &mut self,
+        store: &MemoryStore<'_>,
+        id: &MemoryId,
+        query: &SearchQuery,
+    ) -> Result<Vec<EntryId>, MemoryError>;
 }
 /// Identifier of a saved entry.
 pub type EntryId = i64;
@@ -126,10 +153,12 @@ impl<'a> MemoryStore<'a> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            8 => {}
+            9 => {}
+            8 => changes::migrate_v8_to_v9(&tx)?,
             7 => {
                 records::schema(&tx)?;
                 history::migrate(&tx, id.as_str())?;
+                changes::migrate_v8_to_v9(&tx)?;
             }
             0 if is_empty_database(&tx)? => {
                 if !create {
@@ -137,6 +166,7 @@ impl<'a> MemoryStore<'a> {
                     return Ok(None);
                 }
                 crate::schema::create(&tx)?;
+                changes::migrate_v8_to_v9(&tx)?;
             }
             other => return Err(MemoryError::UnsupportedSchema(other)),
         }
@@ -155,21 +185,29 @@ impl<'a> MemoryStore<'a> {
     }
     /// Append an entry and return its identifier.
     pub fn save(&self, id: &MemoryId, entry: &MemoryEntry) -> Result<EntryId, MemoryError> {
-        let conn = self.open(id, true)?.ok_or(MemoryError::InvalidId)?;
+        let mut conn = self.open(id, true)?.ok_or(MemoryError::InvalidId)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // `search` matches this text literally, so its key order is observable.
         let mut data = entry.data.clone();
         data.sort_all_objects();
-        conn.execute(
+        tx.execute(
             "INSERT INTO memory_entries(workflow_id,data) VALUES(?1,?2)",
             params![entry.workflow_id, serde_json::to_string(&data)?],
         )?;
-        Ok(conn.last_insert_rowid())
+        let entry_id = tx.last_insert_rowid();
+        changes::append(
+            &tx,
+            entry_id,
+            MemoryChangeOp::Upsert,
+            &self.clock.now().to_rfc3339(),
+        )?;
+        tx.commit()?;
+        Ok(entry_id)
     }
     fn read_matching(
         &self,
         id: &MemoryId,
         workflow: Option<&str>,
-        text: Option<&str>,
     ) -> Result<Vec<MemoryEntry>, MemoryError> {
         let Some(mut conn) = self.open(id, false)? else {
             return Ok(Vec::new());
@@ -184,9 +222,7 @@ impl<'a> MemoryStore<'a> {
                 let entry_id: i64 = row.get(0)?;
                 let workflow_id: String = row.get(1)?;
                 let data: String = row.get(2)?;
-                if workflow.is_some_and(|filter| filter != workflow_id)
-                    || text.is_some_and(|filter| !data.contains(filter))
-                {
+                if workflow.is_some_and(|filter| filter != workflow_id) {
                     continue;
                 }
                 selected.push((
@@ -216,21 +252,31 @@ impl<'a> MemoryStore<'a> {
         id: &MemoryId,
         query: &MemoryQuery,
     ) -> Result<Vec<MemoryEntry>, MemoryError> {
-        self.read_matching(id, query.workflow_id.as_deref(), None)
+        self.read_matching(id, query.workflow_id.as_deref())
     }
     /// Load entries from all workflows and record references.
     pub fn load_all_workflows(&self, id: &MemoryId) -> Result<Vec<MemoryEntry>, MemoryError> {
-        self.read_matching(id, None, None)
+        self.read_matching(id, None)
     }
     /// Search entries by literal serialized-data substring and record references.
     pub fn search(
         &self,
         id: &MemoryId,
         query: &SearchQuery,
+        searcher: &mut dyn MemoryTextSearcher,
     ) -> Result<Vec<MemoryEntry>, MemoryError> {
-        self.read_matching(id, None, Some(&query.text))
+        let candidates = searcher.search_memory_entries(self, id, query)?;
+        self.load_entries_and_record_references(
+            id,
+            &candidates,
+            query.workflow_id.as_deref(),
+            &query.text,
+        )
     }
 }
+
+mod changes;
+pub use changes::{MemoryChange, MemoryChangeOp, MemoryEntryRecord};
 
 /// Workflow-scoped durable record APIs.
 pub mod records;

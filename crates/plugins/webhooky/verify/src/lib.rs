@@ -142,7 +142,6 @@ pub fn verify_and_record(
     };
     let opts = SqliteOptions {
         require_jsonb: false,
-        require_fts5: false,
         ..SqliteOptions::writable_default()
     };
     let parent = store_path

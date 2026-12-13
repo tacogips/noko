@@ -1,7 +1,7 @@
 # Implementation Plan: D40-05 CLI Search Management Commands (`noko search index|reindex|status`)
 
 - **Plan ID**: `d40-05-cli-search-commands`
-- **Status**: `Ready`
+- **Status**: `In Progress`
 - **Wave**: `3`
 - **Depends On**: `["d40-03-surface-catalog-search", "d40-04-search-engine-tantivy"]`
 - **Created**: `2026-12-13`
@@ -120,10 +120,13 @@ Run in the foreground with `CARGO_TERM_QUIET=true` and `mise exec --`:
 
 ## 7. Completion Criteria
 
-- [ ] `noko search index`, `noko search reindex [--allow-omitted-sources]`, and `noko search status` implemented in `src/commands/search.rs` and `src/composition/stores.rs`.
-- [ ] `src/cli/positional_help.rs` and `skills/noko-search/SKILL.md` updated cleanly.
-- [ ] `tests/cli_search.rs`, `tests/cli_inventory.rs`, `tests/cli_skill_option.rs`, positional help unit test, clippy, and fmt pass.
+- [x] `noko search index`, `noko search reindex [--allow-omitted-sources]`, and `noko search status` implemented in `src/commands/search.rs` and `src/composition/stores.rs`.
+- [x] `src/cli/positional_help.rs` and `skills/noko-search/SKILL.md` updated cleanly.
+- [x] `tests/cli_search.rs`, `tests/cli_inventory.rs`, `tests/cli_skill_option.rs`, positional help unit test, clippy, and fmt pass.
 
 ## Progress Log
 
 - 2026-12-13: Plan authored from accepted design `design-docs/specs/design-search-tantivy.md` (D40).
+- 2026-12-13: Implemented lifecycle CLI dispatch, local store composition, help, skill guidance, and focused CLI regressions. Verification is in progress; formal review and finalization follow in later workflow steps. The existing parser treats all words after `--` as literal query text, so output options precede `--`.
+- 2026-12-13: Final-source verification passed: CLI search 15/15, inventory and skill 12/12, positional help 1/1, clippy and fmt. Logs are in `tmp/d40-tantivy-only-search/d40-05-cli-search-commands/`; review and finalization remain downstream.
+- 2026-12-13: Integration review finding INT-D40-05-01 resolved by the architect after the workflow ended blocked (checkpoint amendment budget exhausted): regenerated `testdata/contracts/cli-help-tree.txt` with `NOKO_BLESS_CONTRACTS=1`; `cli_help_tree_contract` now passes. Final integration review of the combined D40 tree by the workflow did not complete; plans stay in `impl-plans/active` until the owner accepts the branch.

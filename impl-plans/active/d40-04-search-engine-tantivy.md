@@ -286,12 +286,16 @@ All four files cited by Round 2 blockers (`crates/core/noko-memory/src/store/cha
 
 ## 7. Completion Criteria
 
-- [ ] Schema v4, `CharTrigramTokenizer`, generation-directory lifecycle, full durability barrier, and `sync.lock -> lifecycle.lock -> reader.lock` implemented.
-- [ ] `index`, `reindex`, `reindex_at`, `status`, `inspect_status`, and `MemoryTextSearcher` implemented and exported.
-- [ ] All crash, concurrency, enrollment, reporting, determinism, and memory-source tests pass.
-- [ ] `noko-archtest`, dependent checks, clippy, and fmt pass.
+- [x] Schema v4, `CharTrigramTokenizer`, generation-directory lifecycle, full durability barrier, and `sync.lock -> lifecycle.lock -> reader.lock` implemented.
+- [x] `index`, `reindex`, `reindex_at`, `status`, `inspect_status`, and `MemoryTextSearcher` implemented and exported.
+- [x] All crash, concurrency, enrollment, reporting, determinism, and memory-source tests pass.
+- [x] `noko-archtest`, dependent checks, clippy, and fmt pass.
 
 ## Progress Log
+
+- 2026-12-13: Addressed ADV-D40-04-01 and ADV-D40-04-02: authorized reindex prunes missing enrolled roots while invalid roots fail closed; read-only status detects missing generation metadata and reports enrollment markers. Regression tests and all eight required gates passed (search 77, memory feed 7, architecture 3). Independent review remains pending.
+
+- 2026-12-13: Implemented pinned single-connection memory feed replay and retained exact replay roots through both reindex publication checks. Root replacement regressions pass for pinned feeds and both cutover paths. Final verification: noko-search 75 tests, memory feed 7 tests, architecture 3 tests, dependent checks, and both crates' clippy and fmt passed. Formal reviews and workflow finalization remain downstream.
 
 - 2026-12-13: Amendment round 2 (`blocked-wave-scope-or-contract`): resolved both Wave 3 blockers with zero new writePaths by specifying `MemoryStore::read_changes_in_pinned_root` (single-connection, pinned-`stable_path()`, child-FD-pinned replay without custom SQLite VFS per D40 Turso constraint), documenting the same-UID `0700` rename-swap boundary during `Connection::open_with_flags`, and requiring `indexer.rs`/`reindex.rs` to retain and re-verify exact replay pins immediately before `publish_generation` in both `reindex` and `reindex_at`.
 - 2026-12-13: Added pinned-root discovery and focused replacement regressions. Focused tests passed, but replay still opens SQLite feeds by pathname and can read a transient replacement; reindex also releases replay pins before generation publication. A safe pinned SQLite/WAL strategy and publication-bound pin retention remain necessary. Completion criteria and final verification remain open.

@@ -280,6 +280,9 @@ fn extension_rows_present() {
                 "--output",
             ],
         ),
+        ("search index", &["--output"]),
+        ("search reindex", &["--allow-omitted-sources", "--output"]),
+        ("search status", &["--output"]),
     ];
     for (suffix, options) in expected {
         let path = format!("noko {suffix}");

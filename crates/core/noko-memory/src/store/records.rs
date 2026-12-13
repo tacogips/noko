@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Workflow-scoped memory records, stored alongside legacy entries.
 use super::{MemoryError, MemoryId, MemoryStore};
 use noko_regexpx::{RegexOptions, Regexpx};
@@ -168,6 +169,12 @@ impl MemoryStore<'_> {
             payload: input.payload.clone(),
         };
         super::history::append(&tx, &record)?;
+        super::changes::append(
+            &tx,
+            record_id,
+            super::MemoryChangeOp::Upsert,
+            &self.clock.now().to_rfc3339(),
+        )?;
         tx.commit()?;
         Ok(record)
     }
@@ -226,6 +233,12 @@ impl MemoryStore<'_> {
             payload: input.payload.clone(),
         };
         super::history::append(&tx, &record)?;
+        super::changes::append(
+            &tx,
+            record_id,
+            super::MemoryChangeOp::Upsert,
+            &self.clock.now().to_rfc3339(),
+        )?;
         tx.commit()?;
         Ok(record)
     }

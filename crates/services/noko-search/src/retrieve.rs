@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Authorized text retrieval and reciprocal-rank fusion.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,20 +125,26 @@ impl SearchIndex {
             );
             clauses.push((Occur::Must, Box::new(class)));
         }
-        let kind = match query.scope {
-            SearchScope::All => None,
-            SearchScope::Knowledge => Some("note"),
-            SearchScope::Tasks => Some("item"),
+        let kinds: &[&str] = match query.scope {
+            SearchScope::All => &["item", "note"],
+            SearchScope::Knowledge => &["note"],
+            SearchScope::Tasks => &["item"],
         };
-        if let Some(kind) = kind {
-            clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(self.fields.kind, kind),
-                    IndexRecordOption::Basic,
-                )),
-            ));
-        }
+        let kind_query = BooleanQuery::new(
+            kinds
+                .iter()
+                .map(|kind| {
+                    (
+                        Occur::Should,
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(self.fields.kind, kind),
+                            IndexRecordOption::Basic,
+                        )) as Box<dyn Query>,
+                    )
+                })
+                .collect(),
+        );
+        clauses.push((Occur::Must, Box::new(kind_query)));
         let searcher = self.reader.searcher();
         let authorized_query = BooleanQuery::new(clauses);
         let text_query: Box<dyn Query> = if query.text.trim().is_empty() {

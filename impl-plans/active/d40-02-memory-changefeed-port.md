@@ -1,7 +1,7 @@
 # Implementation Plan: D40-02 Memory Change Feed, Admission, and Search Port (`noko-memory`)
 
 - **Plan ID**: `d40-02-memory-changefeed-port`
-- **Status**: `Ready`
+- **Status**: `In Progress`
 - **Wave**: `1`
 - **Depends On**: `[]`
 - **Created**: `2026-12-13`
@@ -175,12 +175,16 @@ Run in the foreground with `CARGO_TERM_QUIET=true` and `mise exec --`:
 
 ## 7. Completion Criteria
 
-- [ ] Schema v9 (`memory_change_log` + `memory_store_meta`) created and migrated atomically from v7 and v8.
-- [ ] All five `memory_entries` mutation paths append to `memory_change_log` in the same `IMMEDIATE` transaction.
-- [ ] `MemoryTextSearcher`, updated `SearchQuery`, `root_exists`, `source_id`, `list_memory_ids` (mixed-root admission), `db_instance_id`, `changes_since`, `get_entry`, and hydration-bound `load_entries_and_record_references` implemented; legacy SQL substring scan removed.
-- [ ] Targeted `noko-memory` tests, clippy, and fmt pass.
+- [x] Schema v9 (`memory_change_log` + `memory_store_meta`) created and migrated atomically from v7 and v8.
+- [x] All five `memory_entries` mutation paths append to `memory_change_log` in the same `IMMEDIATE` transaction.
+- [x] `MemoryTextSearcher`, updated `SearchQuery`, `root_exists`, `source_id`, `list_memory_ids` (mixed-root admission), `db_instance_id`, `changes_since`, `get_entry`, and hydration-bound `load_entries_and_record_references` implemented; legacy SQL substring scan removed.
+- [x] Targeted `noko-memory` tests, clippy, and fmt pass.
 
 ## Progress Log
 
 - 2026-12-13: Plan authored from accepted design `design-docs/specs/design-search-tantivy.md` (D40).
 - 2026-12-13: Addressed Step 5 review `PLAN-D40-03`: updated verification command to run `--test history --test memory_records --test memory_search_feed --test snapshot` explicitly so modified v7->v9 migration and snapshot commit tests execute.
+
+- 2026-12-13: Implemented schema v9 creation/migration, transactional memory mutation feed, mixed-root discovery, search port, and live hydration/reference verification. Targeted nextest passed 14/14; crate clippy and fmt checks passed. Evidence is under `tmp/d40-tantivy-only-search/d40-02-memory-changefeed-port/`. Formal review and workflow finalization remain downstream.
+
+- 2026-12-13: Addressed adversarial findings ADV-D40-02-01 and ADV-D40-02-02: reject non-directory/symlink roots, validate discovery filenames before database admission, and set a read-only busy timeout. Regression tests and all four targeted test binaries passed (15/15); clippy and fmt passed using the sccache error fallback. Independent re-review remains downstream.

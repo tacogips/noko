@@ -1,7 +1,7 @@
 # Implementation Plan: D40-03 Surface Catalog Registration for Search Management Commands (`noko-surface`)
 
 - **Plan ID**: `d40-03-surface-catalog-search`
-- **Status**: `Ready`
+- **Status**: `In Progress`
 - **Wave**: `1`
 - **Depends On**: `[]`
 - **Created**: `2026-12-13`
@@ -63,10 +63,12 @@ Run in the foreground with `CARGO_TERM_QUIET=true` and `mise exec --`:
 
 ## 7. Completion Criteria
 
-- [ ] `search.index`, `search.reindex`, and `search.status` registered in `catalog_rows.rs`.
-- [ ] `d25_inventory.rs` verifies the new rows and exact option sets.
-- [ ] `noko-surface` nextest, clippy, and fmt pass.
+- [x] `search.index`, `search.reindex`, and `search.status` registered in `catalog_rows.rs`.
+- [x] `d25_inventory.rs` verifies the new rows and exact option sets.
+- [x] `noko-surface` nextest, clippy, and fmt pass.
 
 ## Progress Log
 
 - 2026-12-13: Plan authored from accepted design `design-docs/specs/design-search-tantivy.md` (D40).
+
+- 2026-12-13: Registered the three search management catalog rows and exact-option inventory checks. All 24 noko-surface tests, crate Clippy, and crate formatting checks passed. Formal review and workflow finalization remain pending.

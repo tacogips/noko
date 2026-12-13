@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use noko_clock::SystemClock;
 use noko_memory::store::{MemoryId, MemoryStore, RetirementScope, records::RecordInput};
 use serde_json::json;
@@ -123,8 +124,24 @@ fn version_seven_migrates_existing_records() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
+    let rows: i64 = db
+        .query_row(
+            "SELECT count(*) FROM memory_change_log WHERE entry_id=1 AND op='upsert'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1);
+    let instance: String = db
+        .query_row(
+            "SELECT instance_id FROM memory_store_meta WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(instance.len(), 32);
 }
 
 #[test]

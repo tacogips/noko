@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 /// Errors from the search index and its source stores.
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
@@ -15,6 +16,8 @@ pub enum SearchError {
     Filesystem(#[from] noko_fsafe::FsafeError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("memory store error: {0}")]
+    Memory(#[from] noko_memory::store::MemoryError),
     #[error("knowledge store error: {0}")]
     Knowledge(#[from] noko_knowledge::KnowledgeError),
     #[error("timed out waiting for search index lifecycle lock")]

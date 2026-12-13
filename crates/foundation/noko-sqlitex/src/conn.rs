@@ -181,7 +181,7 @@ impl Database {
         }
         install_busy_handler(&mut self.conn, opts, &self.cancel)?;
         check_cancel(&self.cancel)?;
-        verify_features(&self.conn, opts.require_jsonb, opts.require_fts5)?;
+        verify_features(&self.conn, opts.require_jsonb)?;
         if let Some(hook) = &opts.after_open {
             hook(&self.conn)?;
         }

@@ -26,7 +26,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 /// Virtual machine instructions between token checks. This only sets how often
 /// the token is consulted. It does not protect `COMMIT` or `ROLLBACK`, whose
-/// commit-time work (such as an FTS5 flush) can run longer; the gate does that.
+/// commit-time work (such as deferred page flushes) can run longer; the gate does that.
 const PROGRESS_OPS: i32 = 1_000;
 
 struct InterruptTarget {

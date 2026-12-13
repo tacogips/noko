@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Text analysis. The generic tokenizer seam permits a future dictionary adapter.
 use tantivy::tokenizer::{
     LowerCaser, SimpleTokenizer, TextAnalyzer, Token, TokenFilter, TokenStream, Tokenizer,
@@ -96,6 +97,63 @@ pub fn analyzer() -> TextAnalyzer {
         .build()
 }
 
+/// Tokenizes contiguous Unicode scalar trigrams without normalization.
+#[derive(Clone, Default)]
+pub struct CharTrigramTokenizer;
+
+/// A stream of overlapping character trigrams.
+pub struct CharTrigramStream<'a> {
+    text: &'a str,
+    boundaries: Vec<usize>,
+    next: usize,
+    token: Token,
+}
+
+impl Tokenizer for CharTrigramTokenizer {
+    type TokenStream<'a> = CharTrigramStream<'a>;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        let mut boundaries: Vec<usize> = text.char_indices().map(|(offset, _)| offset).collect();
+        boundaries.push(text.len());
+        CharTrigramStream {
+            text,
+            boundaries,
+            next: 0,
+            token: Token::default(),
+        }
+    }
+}
+
+impl TokenStream for CharTrigramStream<'_> {
+    fn advance(&mut self) -> bool {
+        let Some(&end) = self.boundaries.get(self.next + 3) else {
+            return false;
+        };
+        let start = self.boundaries[self.next];
+        self.token.offset_from = start;
+        self.token.offset_to = end;
+        self.token.position = self.next;
+        self.token.position_length = 1;
+        self.token.text.clear();
+        self.token.text.push_str(&self.text[start..end]);
+        self.next += 1;
+        true
+    }
+
+    fn token(&self) -> &Token {
+        &self.token
+    }
+
+    fn token_mut(&mut self) -> &mut Token {
+        &mut self.token
+    }
+}
+
+/// Build the literal substring analyzer for memory documents.
+pub fn raw_trigram_analyzer() -> TextAnalyzer {
+    TextAnalyzer::builder(CharTrigramTokenizer).build()
+}
+
 /// Supplies the analyzer used by both indexing and querying.
 pub trait AnalyzerProvider {
     /// Stable identity of the tokenization behavior. Change it when behavior changes.
@@ -111,5 +169,47 @@ impl AnalyzerProvider for DefaultAnalyzerProvider {
     }
     fn analyzer(&self) -> TextAnalyzer {
         analyzer()
+    }
+}
+
+#[cfg(test)]
+mod trigram_tests {
+    use super::*;
+
+    #[test]
+    fn raw_trigrams_preserve_unicode_punctuation_and_case() {
+        let mut tokenizer = CharTrigramTokenizer;
+        let mut stream = tokenizer.token_stream("A界!b");
+        let mut tokens = Vec::new();
+        while stream.advance() {
+            tokens.push(stream.token().clone());
+        }
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(
+            (
+                &*tokens[0].text,
+                tokens[0].position,
+                tokens[0].offset_from,
+                tokens[0].offset_to
+            ),
+            ("A界!", 0, 0, 5)
+        );
+        assert_eq!(
+            (
+                &*tokens[1].text,
+                tokens[1].position,
+                tokens[1].offset_from,
+                tokens[1].offset_to
+            ),
+            ("界!b", 1, 1, 6)
+        );
+    }
+
+    #[test]
+    fn raw_trigrams_skip_short_inputs() {
+        let mut tokenizer = CharTrigramTokenizer;
+        for input in ["", "界", "A界"] {
+            assert!(!tokenizer.token_stream(input).advance());
+        }
     }
 }

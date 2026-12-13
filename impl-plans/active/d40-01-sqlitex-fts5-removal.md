@@ -1,7 +1,7 @@
 # Implementation Plan: D40-01 SQLite FTS5 Removal (`noko-sqlitex` and Call Sites)
 
 - **Plan ID**: `d40-01-sqlitex-fts5-removal`
-- **Status**: `Ready`
+- **Status**: `In Progress`
 - **Wave**: `1`
 - **Depends On**: `[]`
 - **Created**: `2026-12-13`
@@ -100,11 +100,13 @@ Run in the foreground with `CARGO_TERM_QUIET=true` and `mise exec --` (do not ov
 
 ## 7. Completion Criteria
 
-- [ ] `SqliteOptions::require_fts5`, `probe.rs` FTS5 trigram probe, and `cancel.rs` FTS5 comment removed.
-- [ ] All five workspace call sites updated and compiling cleanly.
-- [ ] `grep -ri fts5 crates/` returns zero matches.
-- [ ] All `noko-sqlitex` tests, dependent `cargo check`, crate-level clippy, and fmt pass.
+- [x] `SqliteOptions::require_fts5`, `probe.rs` FTS5 trigram probe, and `cancel.rs` FTS5 comment removed.
+- [x] All five workspace call sites updated and compiling cleanly.
+- [x] `grep -ri fts5 crates/` returns zero matches.
+- [x] All `noko-sqlitex` tests, dependent `cargo check`, crate-level clippy, and fmt pass.
 
 ## Progress Log
 
 - 2026-12-13: Plan authored from accepted design `design-docs/specs/design-search-tantivy.md` (D40).
+
+- 2026-12-13: Removed the SQLite full-text option and probe, updated dependent call sites, and retained JSONB, neutral-open, and cache regressions. The grep check found no matches; 44 SQLite tests passed with a canonical macOS temporary directory; dependent check, clippy, and fmt passed. Formal reviews and workflow finalization remain pending.

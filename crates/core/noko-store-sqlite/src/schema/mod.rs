@@ -108,7 +108,6 @@ pub fn open_existing_gen15_db_file(
         incremental_auto_vacuum_for_new_file: false,
         nofollow: true,
         require_jsonb: false,
-        require_fts5: false,
         ..SqliteOptions::default()
     };
     let db = Database::open(
@@ -170,7 +169,6 @@ fn open_strict_read_only_once(root: &Path, name: &str) -> Result<ReadOnlyDatabas
         nofollow: true,
         wait_for_locks: false,
         require_jsonb: false,
-        require_fts5: false,
         ..SqliteOptions::read_only_default()
     };
     let db = Database::open(
@@ -420,7 +418,6 @@ fn open_file_with_authority(
         max_supported_version: None,
         incremental_auto_vacuum_for_new_file: generation == 0,
         require_jsonb: false,
-        require_fts5: false,
         nofollow: true,
         after_open: None,
         ..SqliteOptions::default()
@@ -459,7 +456,7 @@ fn open_file_with_authority(
             return Err(StoreError::Backend("Riela WAL checkpoint is busy".into()));
         }
     }
-    noko_sqlitex::verify_features(connection, true, false).map_err(backend)?;
+    noko_sqlitex::verify_features(connection, true).map_err(backend)?;
     let tx = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(backend)?;
