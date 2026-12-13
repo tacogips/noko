@@ -98,19 +98,27 @@ fn real_store_tasks_follow_primary_topic_and_paging_and_graph() {
     query.topic = Some(config_b.to_string());
     assert_eq!(index.retrieve(&query, &[]).unwrap().len(), 1);
     drop(store);
-    let db = rusqlite::Connection::open(&task_path).unwrap();
-    db.execute(
+    // The task store is still owned by the legacy engine (auto-vacuum files,
+    // which Turso opens read-only) until d41-06 migrates noko-tasks; edit it
+    // through that same engine so one engine owns the live file.
+    let db = noko_sqlitex::Database::open(
+        &task_path,
+        noko_sqlitex::OpenMode::ReadWriteExisting,
+        &noko_sqlitex::SqliteOptions {
+            require_jsonb: false,
+            enable_foreign_keys: false,
+            ..noko_sqlitex::SqliteOptions::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    for sql in [
         "DELETE FROM item_links WHERE item_id=?1",
-        [task.0.to_string()],
-    )
-    .unwrap();
-    db.execute(
         "DELETE FROM work_item_edges WHERE child_id=?1",
-        [task.0.to_string()],
-    )
-    .unwrap();
-    db.execute("DELETE FROM work_items WHERE id=?1", [task.0.to_string()])
-        .unwrap();
+        "DELETE FROM work_items WHERE id=?1",
+    ] {
+        db.connection().execute(sql, [task.0.to_string()]).unwrap();
+    }
     drop(db);
     let store = SqliteTaskStore::open(&task_path, Arc::new(noko_clock::SystemClock)).unwrap();
     index.sync_from_stores(&store, &knowledge).unwrap();

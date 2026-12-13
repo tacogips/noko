@@ -48,9 +48,10 @@ fn attachment_dedup_by_sha256() {
             0o600
         );
     }
-    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite")).unwrap();
+    let db = raw_db(&dir.path().join("knowledge.sqlite"));
     let count: u32 = db
-        .query_row("SELECT count(*) FROM attachments", [], |r| r.get(0))
+        .connection()
+        .query_row("SELECT count(*) FROM attachments", (), |r| r.get(0))
         .unwrap();
     assert_eq!(count, 1);
     assert_eq!(store.changes_since(0, 100).unwrap().len(), 1);
@@ -125,9 +126,10 @@ fn note_attachment_is_idempotent_and_protected() {
         hash
     );
     assert_eq!(store.changes_since(0, 100).unwrap().len(), changes);
-    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite")).unwrap();
+    let db = raw_db(&dir.path().join("knowledge.sqlite"));
     let count: u32 = db
-        .query_row("SELECT count(*) FROM note_attachments", [], |r| r.get(0))
+        .connection()
+        .query_row("SELECT count(*) FROM note_attachments", (), |r| r.get(0))
         .unwrap();
     assert_eq!(count, 1);
     let chat = store
@@ -150,4 +152,18 @@ fn note_attachment_is_idempotent_and_protected() {
             .count(),
         1
     );
+}
+
+/// Opens the store file through the Turso facade (shares the live in-process database).
+fn raw_db(path: &std::path::Path) -> noko_sqlitex::turso::Database {
+    noko_sqlitex::turso::Database::open(
+        path,
+        noko_sqlitex::turso::OpenMode::ReadWriteExisting,
+        &noko_sqlitex::turso::SqliteOptions {
+            require_jsonb: false,
+            ..noko_sqlitex::turso::SqliteOptions::default()
+        },
+        Default::default(),
+    )
+    .unwrap()
 }

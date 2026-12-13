@@ -105,14 +105,10 @@ impl SearchIndex {
         let (sync_lock, _) = root.open_lock_file("sync.lock", 0o600)?;
         lock_with_deadline(&sync_lock, true, std::time::Duration::from_secs(5))?;
         let mut marker = generation::enrollment_loss_marker_exists(&path)?;
+        crate::watermark::remove_orphan_sidecars(&root, &path)?;
         let mut durable = match Watermark::open(&path.join("sync.sqlite")) {
             Ok(watermark) => watermark,
-            Err(SearchError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
-                if matches!(
-                    error.code,
-                    rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
-                ) =>
-            {
+            Err(error) if crate::watermark::is_corrupt(&error) => {
                 if !options.allow_omitted_memory_sources {
                     return Err(SearchError::Invalid("omitted or unverified memory sources"));
                 }
@@ -120,7 +116,10 @@ impl SearchIndex {
                 lock_with_deadline(&lifecycle, true, std::time::Duration::from_secs(5))?;
                 generation::mark_enrollment_loss(&root)?;
                 marker = true;
-                for name in ["sync.sqlite-wal", "sync.sqlite-shm", "sync.sqlite"] {
+                for name in crate::watermark::SIDECARS
+                    .into_iter()
+                    .chain(["sync.sqlite"])
+                {
                     if path.join(name).try_exists()? {
                         root.remove_file(name)?;
                     }

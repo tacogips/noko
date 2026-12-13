@@ -6,7 +6,7 @@ use crate::{
     generation::validate_gen_dir_name,
     indexer::SearchIndex,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use noko_sqlitex::turso::{Database, OpenMode, OptionalExtension, SqliteOptions};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -84,23 +84,40 @@ impl SearchIndex {
             return Ok(SearchStatus::empty(path));
         }
 
+        // A zero-length file is an unpublished database (Turso cannot open it
+        // read-only); it carries no generation metadata.
+        if std::fs::symlink_metadata(&db_path)?.len() == 0 {
+            if has_prior_index_artifacts(&path)? {
+                return Err(SearchError::Invalid("index metadata missing"));
+            }
+            return Ok(SearchStatus::empty(path));
+        }
+
         // Pin the published directory while holding the lifecycle lock, so a
         // concurrent cutover cannot reclaim it before the reader is opened.
         let lifecycle = File::open(path.join("lifecycle.lock"))?;
         lifecycle.lock_shared()?;
-        let conn = Connection::open_with_flags(
+        // Pure-RAM snapshot (or the live in-process database through `query_only`):
+        // zero mutation of `sync.sqlite`, no `-tshm` creation, no staging files.
+        let db = Database::open(
             &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            OpenMode::StrictReadOnly,
+            &SqliteOptions {
+                enable_foreign_keys: false,
+                require_jsonb: false,
+                ..SqliteOptions::read_only_default()
+            },
+            Default::default(),
         )?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let conn = db.connection();
         conn.execute_batch("BEGIN")?;
-        let meta_exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'index_meta')", [], |row| row.get(0))?;
-        let meta: Option<(i64, String, bool)> = if meta_exists {
+        let meta_exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'index_meta')", (), |row| row.get(0))?;
+        let meta: Option<(i64, String, bool)> = if meta_exists != 0 {
             conn.query_row(
                 "SELECT active_gen, active_dir, enrollment_unverified FROM index_meta WHERE id = 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                (),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? != 0)),
             )
             .optional()?
         } else {
@@ -137,7 +154,7 @@ impl SearchIndex {
         let mut schema_version = 0;
         let mut analyzer_identity = String::new();
         let mut statement = conn.prepare("SELECT source, applied_seq, schema_version, analyzer_identity FROM sync_state ORDER BY source")?;
-        let mut rows = statement.query([])?;
+        let mut rows = statement.query(())?;
         while let Some(row) = rows.next()? {
             let source: String = row.get(0)?;
             let sequence: i64 = row.get(1)?;
@@ -168,6 +185,10 @@ impl SearchIndex {
             }
         }
         let document_count = searcher.num_docs();
+        drop(rows);
+        drop(statement);
+        conn.execute_batch("COMMIT")?;
+        drop(db);
         drop(searcher);
         drop(reader);
         drop(index);
@@ -224,14 +245,25 @@ mod tests {
                 matches!(result, Err(SearchError::Invalid("index metadata missing"))),
                 "{result:?}"
             );
-            for suffix in ["sync.sqlite-wal", "sync.sqlite-shm"] {
+            for suffix in ["sync.sqlite-wal", "sync.sqlite-shm", "sync.sqlite-tshm"] {
                 let file = path.join(suffix);
                 if file.exists() {
                     std::fs::remove_file(file).unwrap();
                 }
             }
-            let db = rusqlite::Connection::open(path.join("sync.sqlite")).unwrap();
-            db.execute_batch("PRAGMA user_version=1").unwrap();
+            let db = noko_sqlitex::turso::Database::open(
+                &path.join("sync.sqlite"),
+                noko_sqlitex::turso::OpenMode::ReadWriteCreate,
+                &noko_sqlitex::turso::SqliteOptions {
+                    require_jsonb: false,
+                    ..noko_sqlitex::turso::SqliteOptions::default()
+                },
+                Default::default(),
+            )
+            .unwrap();
+            db.connection()
+                .pragma_update(None, "user_version", 1_u32)
+                .unwrap();
             drop(db);
             let result = SearchIndex::inspect_status(&canonical);
             assert!(
@@ -249,7 +281,8 @@ mod tests {
             Err(SearchError::Invalid("index metadata missing"))
         ));
         std::fs::write(path.join("lifecycle.lock"), b"").unwrap();
-        rusqlite::Connection::open(path.join("sync.sqlite")).unwrap();
+        // An empty (never initialized) database file carries no metadata.
+        std::fs::write(path.join("sync.sqlite"), b"").unwrap();
         assert!(matches!(
             SearchIndex::inspect_status(&canonical),
             Err(SearchError::Invalid("index metadata missing"))

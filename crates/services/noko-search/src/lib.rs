@@ -21,7 +21,6 @@ pub use indexer::{
 };
 pub use status::SearchStatus;
 
-use noko_sqlitex as _;
 use serde as _;
 use serde_json as _;
 

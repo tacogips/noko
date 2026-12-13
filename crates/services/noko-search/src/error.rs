@@ -11,7 +11,7 @@ pub enum SearchError {
     #[error("query error: {0}")]
     Query(#[from] tantivy::query::QueryParserError),
     #[error("database error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[from] noko_sqlitex::turso::SqlitexError),
     #[error("filesystem error: {0}")]
     Filesystem(#[from] noko_fsafe::FsafeError),
     #[error("I/O error: {0}")]

@@ -81,11 +81,12 @@ fn body_is_redacted_before_write() {
         .upsert_note(note("# Title\nsynthetic-secret", Provenance::Human))
         .unwrap();
     assert_eq!(record.body_markdown, "# Title\n[REDACTED]");
-    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite")).unwrap();
+    let db = raw_db(&dir.path().join("knowledge.sqlite"));
     let body: String = db
+        .connection()
         .query_row(
             "SELECT body_markdown FROM notes WHERE id=?1",
-            [record.id.0.to_string()],
+            noko_sqlitex::turso::params![record.id.0.to_string()],
             |r| r.get(0),
         )
         .unwrap();
@@ -272,4 +273,102 @@ fn reads_outgoing_note_links() {
         (a.id, b.id, "derived-from")
     );
     assert!(store.list_note_links(b.id).unwrap().is_empty());
+}
+
+/// Opens the store file through the Turso facade (shares the live in-process database).
+fn raw_db(path: &std::path::Path) -> noko_sqlitex::turso::Database {
+    noko_sqlitex::turso::Database::open(
+        path,
+        noko_sqlitex::turso::OpenMode::ReadWriteExisting,
+        &noko_sqlitex::turso::SqliteOptions {
+            require_jsonb: false,
+            ..noko_sqlitex::turso::SqliteOptions::default()
+        },
+        Default::default(),
+    )
+    .unwrap()
+}
+
+/// Snapshot of every file in `dir` (name -> bytes), excluding Turso's `-tshm`
+/// shared-memory sidecar whose bytes are coordination state, not content.
+fn dir_bytes(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_file())
+        .map(|entry| entry.file_name().into_string().unwrap())
+        .map(|name| {
+            let bytes = if name.ends_with("-tshm") {
+                Vec::new()
+            } else {
+                std::fs::read(dir.join(&name)).unwrap()
+            };
+            (name, bytes)
+        })
+        .collect()
+}
+
+#[test]
+fn strict_read_only_inspection_does_not_mutate_store_files() {
+    use noko_sqlitex::turso::{Database, OpenMode, SqliteOptions};
+    let (dir, store) = setup();
+    store
+        .upsert_note(note("# Inspect\nbody", Provenance::Human))
+        .unwrap();
+    drop(store);
+    let before = dir_bytes(dir.path());
+    let db = Database::open(
+        &dir.path().join("knowledge.sqlite"),
+        OpenMode::StrictReadOnly,
+        &SqliteOptions {
+            require_jsonb: false,
+            ..SqliteOptions::read_only_default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let count: i64 = db
+        .connection()
+        .query_row("SELECT count(*) FROM notes", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    assert!(
+        db.connection().execute("DELETE FROM notes", ()).is_err(),
+        "read-only inspection must reject writes"
+    );
+    drop(db);
+    assert_eq!(dir_bytes(dir.path()), before);
+}
+
+#[test]
+fn future_schema_version_is_refused_without_mutation() {
+    let (dir, store) = setup();
+    drop(store);
+    let path = dir.path().join("knowledge.sqlite");
+    {
+        let db = raw_db(&path);
+        db.connection()
+            .pragma_update(None, "user_version", 2_u32)
+            .unwrap();
+        db.connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+    }
+    let before = dir_bytes(dir.path());
+    let canonical = dir.path().canonicalize().unwrap();
+    let result = SqliteKnowledgeStore::open(
+        canonical.join("knowledge.sqlite"),
+        Root::open(&canonical, true, None).unwrap(),
+        Redactor::new(),
+        Arc::new(SystemClock),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(KnowledgeError::Invalid("unsupported schema version"))
+        ),
+        "{:?}",
+        result.err()
+    );
+    assert_eq!(dir_bytes(dir.path()), before);
 }

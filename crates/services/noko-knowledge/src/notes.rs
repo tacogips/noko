@@ -1,7 +1,7 @@
 use crate::{
     KnowledgeError, NoteCategory, NoteId, NoteRecord, Provenance, Result, UpsertNote, tags,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use noko_sqlitex::turso::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 pub(crate) fn title(body: &str) -> String {
@@ -50,7 +50,7 @@ pub(crate) fn change(c: &Connection, kind: &str, id: &str, op: &str, at: &str) -
     Ok(())
 }
 pub(crate) fn get(c: &Connection, id: NoteId) -> Result<Option<NoteRecord>> {
-    let row = c.query_row("SELECT library,notebook,title,body_markdown,provenance,read_only,category,revision,topic FROM notes WHERE id=?1", [id.0.to_string()], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?,r.get::<_,String>(6)?,r.get::<_,i64>(7)?,r.get::<_,Option<String>>(8)?))).optional()?;
+    let row = c.query_row("SELECT library,notebook,title,body_markdown,provenance,read_only,category,revision,topic FROM notes WHERE id=?1", params![id.0.to_string()], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)? != 0,r.get::<_,String>(6)?,r.get::<_,i64>(7)?,r.get::<_,Option<String>>(8)?))).optional()?;
     let Some((library, notebook, title, body_markdown, prov, read_only, cat, revision, topic)) =
         row
     else {
@@ -61,7 +61,7 @@ pub(crate) fn get(c: &Connection, id: NoteId) -> Result<Option<NoteRecord>> {
     let mut statement =
         c.prepare("SELECT class,value FROM note_tags WHERE note_id=?1 ORDER BY class,value")?;
     let pairs = statement
-        .query_map([id.0.to_string()], |r| {
+        .query_map(params![id.0.to_string()], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -144,7 +144,7 @@ pub(crate) fn save(
     let title = title_override.map_or_else(|| title(&body), str::to_owned);
     if c.execute(
         "INSERT OR IGNORE INTO libraries(name) VALUES(?1)",
-        [&note.library],
+        params![note.library],
     )? > 0
     {
         change(c, "library", &note.library, "create", at)?;
@@ -173,7 +173,10 @@ pub(crate) fn save(
     let cat = serde_json::to_string(&category)?;
     c.execute("INSERT INTO notes(id,library,notebook,title,slug,body_markdown,provenance,read_only,category,revision,topic) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO UPDATE SET library=excluded.library,notebook=excluded.notebook,title=excluded.title,slug=excluded.slug,body_markdown=excluded.body_markdown,provenance=excluded.provenance,read_only=excluded.read_only,category=excluded.category,revision=excluded.revision,topic=excluded.topic", params![id.0.to_string(),note.library,note.notebook,title,slug(&title),body,prov,read_only,cat,i64::try_from(revision).map_err(|_| KnowledgeError::Invalid("revision overflow"))?,note.topic])?;
     if existing.is_some() {
-        c.execute("DELETE FROM note_tags WHERE note_id=?1", [id.0.to_string()])?;
+        c.execute(
+            "DELETE FROM note_tags WHERE note_id=?1",
+            params![id.0.to_string()],
+        )?;
     }
     for (class, value) in &note.tags {
         c.execute(
