@@ -1,9 +1,84 @@
 //! Publish a durable identity-only cache before admitting its final name.
 use super::super::CacheError;
 use super::super::bound_vfs::Reservation;
+use noko_sqlitex::turso::core::{Buffer, Completion, IO, MemoryIO, OpenFlags};
+use noko_sqlitex::turso::{Database, OpenMode, SqliteOptions, SqlitexError};
 #[cfg(test)]
 use rustix::fs::{self, Mode, OFlags};
-use std::{os::fd::OwnedFd, path::Path};
+use std::{os::fd::OwnedFd, path::Path, sync::Arc};
+use tokio_util::sync::CancellationToken;
+
+/// Greenfield cache schema written into every published seed.
+pub(in crate::cache) const SEED_SCHEMA: &str = "PRAGMA application_id=1380533064;
+PRAGMA user_version=2;
+CREATE TABLE cache_policy(id INTEGER PRIMARY KEY CHECK(id=1), ttl_seconds INTEGER NOT NULL, max_bytes INTEGER NOT NULL, sequence INTEGER NOT NULL);
+INSERT INTO cache_policy VALUES(1,86400,268435456,0);
+CREATE TABLE cache_entries(scope TEXT NOT NULL,key TEXT NOT NULL,scope_nfc TEXT NOT NULL,key_nfc TEXT NOT NULL,payload_json TEXT NOT NULL,fetched_ms INTEGER NOT NULL,revision TEXT NOT NULL,byte_count INTEGER NOT NULL,access_seq INTEGER NOT NULL,protected INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,key),UNIQUE(scope_nfc,key_nfc));
+CREATE INDEX cache_canonical ON cache_entries(scope_nfc,key_nfc);
+CREATE INDEX cache_lru ON cache_entries(access_seq,scope,key);
+CREATE INDEX cache_expiry ON cache_entries(fetched_ms);
+CREATE TABLE cache_scrub_state(id INTEGER PRIMARY KEY CHECK (id = 1), pending INTEGER NOT NULL CHECK (pending IN (0, 1)));
+INSERT INTO cache_scrub_state VALUES(1,0);";
+
+/// Build the seed image in an isolated in-memory Turso IO and return its bytes.
+///
+/// The WAL is checkpointed with a verified `TRUNCATE` first, so the main image
+/// alone is the complete database; nothing touches the filesystem.
+fn materialize() -> Result<Vec<u8>, CacheError> {
+    // MemoryIO identifies files by a path hash and the engine keeps a process-wide
+    // registry keyed by that identity, so every seed needs a distinct path.
+    static NEXT_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seed = NEXT_SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seed_path = format!(
+        "/noko-cache-seed/{}/{seed}/seed.cache.sqlite",
+        std::process::id()
+    );
+    let seed_path = seed_path.as_str();
+    let io = Arc::new(MemoryIO::new());
+    let opts = SqliteOptions {
+        enable_wal: true,
+        enable_foreign_keys: false,
+        require_jsonb: false,
+        multiprocess_wal: false,
+        enable_vacuum: false,
+        enable_attach: false,
+        max_supported_version: None,
+        ..SqliteOptions::default()
+    };
+    let db = Database::open_with_io(
+        io.clone(),
+        seed_path,
+        OpenMode::ReadWriteCreate,
+        &opts,
+        CancellationToken::new(),
+    )?;
+    db.connection().execute_batch(SEED_SCHEMA)?;
+    let (busy, log, checkpointed) = super::super::scrub::checkpoint_truncate(db.connection())?;
+    let engine = SqlitexError::from;
+    let wal = io
+        .open_file(&format!("{seed_path}-wal"), OpenFlags::Create, false)
+        .map_err(engine)?;
+    if busy != 0 || log != checkpointed || wal.size().map_err(engine)? != 0 {
+        return Err(CacheError::ForeignDatabase);
+    }
+    db.close()?;
+    let main = io
+        .open_file(seed_path, OpenFlags::empty(), false)
+        .map_err(engine)?;
+    let size = usize::try_from(main.size().map_err(engine)?).map_err(|_| CacheError::Oversized)?;
+    let buffer = Arc::new(Buffer::new(vec![0; size]));
+    let completion = main
+        .pread(0, Completion::new_read(buffer.clone(), |_| None))
+        .map_err(engine)?;
+    if !completion.succeeded() || buffer.as_slice().len() != size {
+        return Err(CacheError::ForeignDatabase);
+    }
+    let data = buffer.as_slice().to_vec();
+    if size < 100 || &data[..16] != b"SQLite format 3\0" || data[18..20] != [2, 2] {
+        return Err(CacheError::ForeignDatabase);
+    }
+    Ok(data)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -37,10 +112,8 @@ pub(super) fn publish(
     dir: &OwnedFd,
     leaf: &str,
 ) -> Result<Option<SeedGuard>, CacheError> {
-    let mut db = rusqlite::Connection::open_in_memory()?;
-    db.execute_batch("PRAGMA application_id=1380533064; PRAGMA user_version=2;")?;
     crash_point(1);
-    let data = db.serialize(rusqlite::MAIN_DB)?;
+    let data = materialize()?;
     crash_point(2);
     match pinned.publish_seed(leaf, &data) {
         Ok(()) => {
@@ -358,7 +431,7 @@ mod tests {
                 None,
                 |tx| {
                     let count: i64 =
-                        tx.query_row("SELECT count(*) FROM cache_entries", [], |r| r.get(0))?;
+                        tx.query_row("SELECT count(*) FROM cache_entries", (), |r| r.get(0))?;
                     assert_eq!(count, 0);
                     Ok(())
                 },

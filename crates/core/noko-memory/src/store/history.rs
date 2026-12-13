@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Append-only record snapshots and optimistic history navigation.
 use super::{MemoryError, MemoryId, MemoryStore, records::MemoryRecord};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use noko_sqlitex::turso::{OptionalExtension, TransactionBehavior, Txn, params};
 use serde::{Deserialize, Serialize};
 
 /// A record snapshot and its current optimistic revision.
@@ -22,10 +22,10 @@ pub struct RetirementScope<'a> {
     pub expected_head_version: i64,
 }
 
-pub(super) fn migrate(tx: &Transaction<'_>, memory_id: &str) -> Result<(), MemoryError> {
+pub(super) fn migrate(tx: &Txn<'_>, memory_id: &str) -> Result<(), MemoryError> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS memory_record_versions (record_id INTEGER NOT NULL, version INTEGER NOT NULL, parent_version INTEGER, record_json TEXT NOT NULL, PRIMARY KEY(record_id,version)); CREATE TABLE IF NOT EXISTS memory_record_version_state (record_id INTEGER PRIMARY KEY, current_version INTEGER NOT NULL, revision INTEGER NOT NULL, last_version INTEGER NOT NULL);")?;
     let mut statement = tx.prepare("SELECT e.id,e.workflow_id,d.node_id,d.registered_at,d.tags,d.related_ids,d.files,e.data FROM memory_entries e JOIN memory_record_details d ON d.entry_id=e.id")?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query(())?;
     while let Some(row) = rows.next()? {
         let record = MemoryRecord {
             record_id: row.get(0)?,
@@ -44,13 +44,10 @@ pub(super) fn migrate(tx: &Transaction<'_>, memory_id: &str) -> Result<(), Memor
     Ok(())
 }
 
-pub(super) fn append(
-    tx: &Transaction<'_>,
-    record: &MemoryRecord,
-) -> Result<RecordVersion, MemoryError> {
+pub(super) fn append(tx: &Txn<'_>, record: &MemoryRecord) -> Result<RecordVersion, MemoryError> {
     let version: i64 = tx.query_row(
         "SELECT coalesce((SELECT last_version FROM memory_record_version_state WHERE record_id=?1),0)+1",
-        [record.record_id],
+        params![record.record_id],
         |r| r.get(0),
     )?;
     tx.execute(
@@ -60,7 +57,7 @@ pub(super) fn append(
     tx.execute("INSERT INTO memory_record_version_state VALUES(?1,?2,1,?2) ON CONFLICT(record_id) DO UPDATE SET current_version=excluded.current_version, revision=revision+1, last_version=excluded.last_version", params![record.record_id, version])?;
     let revision = tx.query_row(
         "SELECT revision FROM memory_record_version_state WHERE record_id=?1",
-        [record.record_id],
+        params![record.record_id],
         |r| r.get(0),
     )?;
     Ok(RecordVersion {
@@ -70,7 +67,7 @@ pub(super) fn append(
     })
 }
 
-fn fetch(tx: &Transaction<'_>, record_id: i64, version: i64) -> Result<RecordVersion, MemoryError> {
+fn fetch(tx: &Txn<'_>, record_id: i64, version: i64) -> Result<RecordVersion, MemoryError> {
     let (revision, json): (i64, String) = tx.query_row("SELECT s.revision,v.record_json FROM memory_record_versions v JOIN memory_record_version_state s ON s.record_id=v.record_id WHERE v.record_id=?1 AND v.version=?2", params![record_id,version], |r| Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(MemoryError::InvalidId)?;
     Ok(RecordVersion {
         version,
@@ -78,11 +75,11 @@ fn fetch(tx: &Transaction<'_>, record_id: i64, version: i64) -> Result<RecordVer
         record: serde_json::from_str(&json)?,
     })
 }
-fn state(tx: &Transaction<'_>, id: i64, expected: i64) -> Result<i64, MemoryError> {
+fn state(tx: &Txn<'_>, id: i64, expected: i64) -> Result<i64, MemoryError> {
     let version: i64 = tx
         .query_row(
             "SELECT current_version FROM memory_record_version_state WHERE record_id=?1",
-            [id],
+            params![id],
             |r| r.get(0),
         )
         .optional()?
@@ -92,7 +89,7 @@ fn state(tx: &Transaction<'_>, id: i64, expected: i64) -> Result<i64, MemoryErro
     }
     Ok(version)
 }
-fn apply(tx: &Transaction<'_>, record: &MemoryRecord, at: &str) -> Result<(), MemoryError> {
+fn apply(tx: &Txn<'_>, record: &MemoryRecord, at: &str) -> Result<(), MemoryError> {
     super::changes::append(tx, record.record_id, super::MemoryChangeOp::Upsert, at)?;
     tx.execute(
         "UPDATE memory_entries SET data=?1 WHERE id=?2",
@@ -243,7 +240,7 @@ impl MemoryStore<'_> {
         let current: i64 = tx
             .query_row(
                 "SELECT current_version FROM memory_record_version_state WHERE record_id=?1",
-                [record_id],
+                params![record_id],
                 |r| r.get(0),
             )
             .optional()?
@@ -350,7 +347,7 @@ mod canonical_tests {
         let data: String = conn
             .query_row(
                 "SELECT data FROM memory_entries WHERE id=?1",
-                [record.record_id],
+                params![record.record_id],
                 |row| row.get(0),
             )
             .unwrap();
@@ -358,7 +355,7 @@ mod canonical_tests {
         let snapshot_data: String = conn
             .query_row(
                 "SELECT data FROM snapshot_versions WHERE record_id=?1 ORDER BY version DESC LIMIT 1",
-                [record.record_id],
+                params![record.record_id],
                 |row| row.get(0),
             )
             .unwrap();

@@ -4,8 +4,8 @@ mod rotate;
 pub use rotate::SnapshotRotateResult;
 
 use super::{MemoryError, MemoryId, MemoryStore, records::schema};
+use noko_sqlitex::turso::{OptionalExtension, TransactionBehavior, Txn, params};
 use ring::digest::{SHA256, digest};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -57,21 +57,21 @@ fn conflict() -> MemoryError {
 fn valid_label(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= 512 && !s.contains('\0')
 }
-fn setup(tx: &Transaction<'_>) -> Result<(), MemoryError> {
+fn setup(tx: &Txn<'_>) -> Result<(), MemoryError> {
     schema(tx)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS snapshot_versions (record_id INTEGER NOT NULL REFERENCES memory_entries(id), version INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(record_id,version));
     CREATE TABLE IF NOT EXISTS snapshot_retention (scope TEXT NOT NULL, label TEXT NOT NULL, record_id INTEGER NOT NULL, version INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(scope,label), FOREIGN KEY(record_id,version) REFERENCES snapshot_versions(record_id,version));")?;
     Ok(())
 }
 fn head(
-    tx: &Transaction<'_>,
+    tx: &Txn<'_>,
     record_id: i64,
     scope: &str,
     data: &str,
 ) -> Result<SnapshotHead, MemoryError> {
     let version: Option<i64> = tx.query_row(
         "SELECT max(version) FROM snapshot_versions WHERE record_id=?1",
-        [record_id],
+        params![record_id],
         |r| r.get(0),
     )?;
     let version = match version {
@@ -91,7 +91,7 @@ fn head(
     })
 }
 fn select(
-    tx: &Transaction<'_>,
+    tx: &Txn<'_>,
     workflow: &str,
     node: Option<&str>,
     tag: &str,
@@ -112,14 +112,14 @@ fn select(
 }
 /// Keep ordinary record updates visible to an already initialized snapshot history.
 pub(super) fn record_updated(
-    tx: &Transaction<'_>,
+    tx: &Txn<'_>,
     id: i64,
     data: &str,
     force: bool,
 ) -> Result<(), MemoryError> {
-    let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='snapshot_versions')", [], |r| r.get(0))?;
+    let exists = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='snapshot_versions')", (), |r| r.get::<_, i64>(0))? != 0;
     if exists {
-        let previous: Option<(i64,String)> = tx.query_row("SELECT version,data FROM snapshot_versions WHERE record_id=?1 ORDER BY version DESC LIMIT 1", [id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let previous: Option<(i64,String)> = tx.query_row("SELECT version,data FROM snapshot_versions WHERE record_id=?1 ORDER BY version DESC LIMIT 1", params![id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((version, old)) = previous
             && (force || old != data)
         {
@@ -294,7 +294,7 @@ impl MemoryStore<'_> {
                         "INSERT INTO memory_entries(workflow_id,data) VALUES(?1,?2)",
                         params![workflow, data],
                     )?;
-                    let rid = tx.last_insert_rowid();
+                    let rid = tx.connection().last_insert_rowid();
                     let timestamp = self.clock.now().to_rfc3339();
                     tx.execute(
                         "INSERT INTO memory_record_details VALUES(?1,?2,?3,?4,'[]','[]')",
@@ -355,12 +355,15 @@ impl MemoryStore<'_> {
                     }
                     current
                 };
-                tx.execute("DELETE FROM snapshot_retention WHERE expires_at<=?1", [now])?;
+                tx.execute(
+                    "DELETE FROM snapshot_retention WHERE expires_at<=?1",
+                    params![now],
+                )?;
                 if let Some(labels) = labels {
                     let mut stmt =
                         tx.prepare("SELECT label FROM snapshot_retention WHERE scope=?1")?;
                     let existing = stmt
-                        .query_map([&scope], |r| r.get::<_, String>(0))?
+                        .query_map(params![scope], |r| r.get::<_, String>(0))?
                         .collect::<Result<Vec<_>, _>>()?;
                     drop(stmt);
                     for old in existing {
@@ -373,7 +376,7 @@ impl MemoryStore<'_> {
                     }
                 }
                 let count: i64 =
-                    tx.query_row("SELECT count(*) FROM snapshot_retention", [], |r| r.get(0))?;
+                    tx.query_row("SELECT count(*) FROM snapshot_retention", (), |r| r.get(0))?;
                 if !prior.is_some_and(|(_, _, expires)| expires > now) && count >= 256 {
                     return Err(invalid());
                 }
@@ -542,7 +545,7 @@ mod canonical_tests {
         let data: String = conn
             .query_row(
                 "SELECT data FROM memory_entries WHERE id=?1",
-                [snapshot.head.record_id],
+                params![snapshot.head.record_id],
                 |row| row.get(0),
             )
             .unwrap();

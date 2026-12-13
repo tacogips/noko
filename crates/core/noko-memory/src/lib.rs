@@ -8,6 +8,7 @@ pub mod kvstore;
 pub mod retention;
 pub mod routine;
 pub mod schema;
+mod sql;
 pub mod store;
 
 pub mod write_intent;

@@ -1,7 +1,7 @@
 # Implementation Plan: D41-02 `noko-memory` Turso Migration (`MemoryStore`, `KvStore`, Safe-Rust `BoundIo` `CacheStore`)
 
 - **Plan ID**: `d41-02-memory-turso`
-- **Status**: `Ready`
+- **Status**: `Completed`
 - **Wave**: `2`
 - **Depends On**: `["d41-01-foundation-sqlitex-turso"]`
 - **Created**: `2026-12-13`
@@ -104,10 +104,10 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 
 ## 7. Completion Criteria
 
-- [ ] `BoundIo` implemented in pure safe Rust (`unsafe_code = "forbid"`, zero `sqlite_plugin` code in `src/` and `tests/`); `crates/core/noko-memory/build.rs` preserved untouched for atomic removal with `sqlite-plugin`/`bindgen` in `d41-09`.
-- [ ] `MemoryStore`, `KvStore`, and `CacheStore` migrated completely to `noko_sqlitex::turso::*` with zero `rusqlite` references in `src/` and `tests/`.
-- [ ] `cache_nfc_admission` and all 5 `cache_scrub_recovery` + crash/contention/read-only tests pass.
-- [ ] Every touched file is `< 1000` lines; clippy, fmt, and nextest pass with `--offline --locked`; progress log updated.
+- [x] `BoundIo` implemented in pure safe Rust (`unsafe_code = "forbid"`, zero `sqlite_plugin` code in `src/` and `tests/`); `crates/core/noko-memory/build.rs` preserved untouched for atomic removal with `sqlite-plugin`/`bindgen` in `d41-09`.
+- [x] `MemoryStore`, `KvStore`, and `CacheStore` migrated completely to `noko_sqlitex::turso::*` with zero `rusqlite` references in `src/` and `tests/`.
+- [x] `cache_nfc_admission` and all 5 `cache_scrub_recovery` + crash/contention/read-only tests pass.
+- [x] Every touched file is `< 1000` lines; clippy, fmt, and nextest pass with `--offline --locked`; progress log updated.
 
 ## Amendment 2026-12-14 (blocked-wave-scope-or-contract, round 1)
 
@@ -129,6 +129,70 @@ The host is macOS (APFS rejects non-UTF-8 file names), so Linux-only regressions
 
 Both wrapper scripts live in the regenerable `target/zig-cross/` directory and are not committed. The architect verified this path on 2026-12-14 with `run-linux-tests.sh -p noko-fsafe --test shared_wal_lock` (1 passed).
 
+## Implementer notes 2026-12-14
+
+Each item below is a place where the plan or design text met actual facade or engine
+behaviour; the fail-closed option consistent with the design was chosen.
+
+1. **Incremental auto-vacuum dropped.** Turso rejects `auto_vacuum` INCREMENTAL/FULL, so
+   `MemoryStore`/`KvStore` no longer set it and stores run natively in WAL mode
+   (`multiprocess_wal = true`, `nofollow = true`). The old `auto_vacuum == 2` assertion in
+   `tests/store_concurrent_create.rs` now asserts `journal_mode == "wal"`.
+2. **Zero-length store files read as absent.** Turso cannot open a 0-byte file read-only
+   ("entity not found"); a zero-length `MemoryStore` file is treated as an unpublished
+   database (reads return empty, the first write initializes it), matching the pre-migration
+   contract of `unpublished_file_reads_as_absent_and_can_be_initialized`.
+3. **First-use mutex for the Turso page-1 race.** Two in-process connections initializing a
+   fresh file hit `turso_assert!(!self.db_initialized())` in `allocate_page1` (panic).
+   `src/sql.rs::first_use_guard` serializes opens only while the file is missing or empty.
+4. **Schema-changed retry.** Facade `SchemaChanged` inside a transaction fails closed;
+   `MemoryStore::open` and `KvStore::open_with_timeout` retry the whole open (bounded, 3x)
+   instead of continuing on a stale schema.
+5. **Seed materialized in `MemoryIO`, not a temp file.** §3.3 says "temp-file seed"; the seed
+   is built through `Database::open_with_io(MemoryIO, ...)`, checkpointed with a verified
+   `TRUNCATE` (busy==0, log==checkpointed, wal size 0) and read back from RAM, then published
+   with `publish_seed`. This is strictly stronger for the "no plaintext scratch files" goal.
+6. **Greenfield caches only.** Version-1 (`user_version = 1`) caches and every
+   `-journal`/`-shm`/`-tshm` sidecar are rejected as `ForeignDatabase` with zero mutation
+   (design §1.3: pre-migration files and rollback journals are out of contract). Legacy
+   migration and "empty rollback journal reopens" tests were rewritten as refusal tests.
+   Header bytes 18..20 must be `[2, 2]` (WAL).
+7. **In-memory identity probe replaces `/tmp` staging.** Before the engine opens an existing
+   cache, `application_id`/`user_version` are read from the verified main header when the
+   WAL is empty, or from `Database::open_memory_readonly_snapshot(main, wal)` built from
+   digest-verified bytes (<= 256 MiB) otherwise. No cache bytes ever leave the owner root.
+8. **WAL always bound.** Admission binds (creating `0600` + fsync when absent) the `-wal`
+   sidecar before the engine opens, so `BoundIo` never has to create a file; `remove_file`
+   on the WAL truncates the pinned descriptor instead of unlinking. `BoundIo` makes engine
+   `lock_file` calls no-ops because admission already holds `.cache-open.lock`, the
+   exclusive main-inode lock, and the `0x40000000` `fcntl` lock for the whole lifetime;
+   a registry hit (engine reusing another instance) is detected via `main_opened()` and
+   fails closed as `Busy`.
+9. **NFC validated inside the locked revalidation transaction, before recovery.** The
+   canonical-key scan runs under `BEGIN IMMEDIATE ... ROLLBACK` together with the identity,
+   scrub-state, and policy checks, so a mismatched or ambiguous cache is rejected with zero
+   mutation (no scrub/checkpoint runs on it). Non-busy schema errors map to
+   `ForeignDatabase`.
+10. **Every successful operation leaves an empty WAL.** After the operation commits, the same
+    recovery routine runs (Stage A + Stage B when pending, else a verified `TRUNCATE`
+    checkpoint when the WAL is non-empty). Without this, external observers saw committed
+    frames in the WAL and external writable opens could fold them back unexpectedly. A failed
+    post-commit checkpoint returns `Err` (fail closed) and is finalized by the next admission.
+11. **Upsert split into UPDATE-then-INSERT.** Replacing an existing row must mark
+    `cache_scrub_state.pending = 1` in the same transaction; the `ON CONFLICT DO UPDATE`
+    form could not tell replacement from insertion, so replacement is an explicit `UPDATE`
+    keyed by `(scope_nfc, key_nfc)` that marks pending, and new rows are inserted with all
+    four key columns.
+12. **Non-unix `CacheStore`.** The rusqlite fallback was removed; non-unix builds return
+    `CacheError::Invalid("cache admission unsupported")` (the bound IO is unix-only).
+13. **Cargo `unused_dependencies` warning.** `sqlite-plugin` is now unused by noko-memory code;
+    Cargo warns, but the dependency stays because Cargo.toml/build.rs are owned by `d41-09`.
+
+14. **Unique in-memory seed paths.** `MemoryIO` identifies files by path hash and the
+    engine keeps a process-wide database registry, so a fixed seed path made a later seed
+    reuse an earlier in-process database ("table cache_policy already exists", seen on
+    Linux). Each seed now uses `/noko-cache-seed/<pid>/<n>/seed.cache.sqlite`.
+
 ## Progress Log
 
 - 2026-12-13: Plan authored and amended (round 1 `target/d41-02`, round 2 `env RUSTC_WRAPPER=`) during Run 1.
@@ -137,3 +201,25 @@ Both wrapper scripts live in the regenerable `target/zig-cross/` directory and a
 - 2026-12-14 (blocked-wave-scope-or-contract, round 1): Removed `CARGO_TARGET_DIR=target/d41-02`, authorized default Cargo output artifactRoots (`target/debug`, `target/nextest`, `target/CACHEDIR.TAG`), and serialized `dependsOn` (`["d41-01-foundation-sqlitex-turso"]`) to resolve Step 6 build-output conflict.
 
 - 2026-12-14 (architect, outside the workflow amendment budget): Every wave blocked because Cargo and nextest write outside the narrow artifact roots (for example `target/tmp` for integration tests). Replaced the `target/debug`, `target/nextest`, `target/CACHEDIR.TAG` artifact roots and write paths with the whole `target` directory for all D41 plans. Build output under `target/` is regenerable and is never committed. The 30-test compatibility probe suite (`cargo nextest run --offline -p noko-sqlitex --test turso_compat`) passed when the architect ran it.
+
+- 2026-12-14 (implementation): Migrated `MemoryStore`, `KvStore`, `RoutineStore`, and `CacheStore` to `noko_sqlitex::turso`; replaced the `sqlite-plugin` VFS with safe-Rust `BoundIo` (`src/cache/bound_vfs.rs`); added `src/sql.rs`, `src/cache/scrub.rs` (+ `scrub/tests.rs`), `src/cache/admission/nfc.rs`, `src/cache/admission/tests.rs`, `tests/support/mod.rs`, `tests/cache_turso_guarantees.rs`, and `tests/memory_turso_guarantees.rs`; rewrote the rusqlite fixtures in `tests/*.rs`. See "Implementer notes 2026-12-14" for the decisions where the plan met real facade behaviour.
+  - `rg -ni rusqlite crates/core/noko-memory/src crates/core/noko-memory/tests` -> no matches (rc 1).
+  - `cargo nextest run --offline --locked -p noko-memory` -> 110 passed, 0 failed.
+  - `cargo nextest run --offline --locked -p noko-memory -E 'test(cache_nfc_admission)'` -> 3 passed.
+  - `cargo clippy --offline --locked -p noko-memory --all-targets -- -D warnings` -> clean (Cargo prints the `unused_dependencies` warning for `sqlite-plugin`; not a rustc lint).
+  - `cargo fmt -p noko-memory -- --check` -> clean; `cargo check --offline -p noko` -> clean; `cargo check --all-targets` for noko-formal-harness, noko-store-sqlite, noko-runner, noko-adapter, noko-server, noko-search, noko-graphql -> clean.
+  - Linux: aarch64 cross-clippy `-D warnings` clean. `run-linux-tests.sh` fails the cache tests with EOPNOTSUPP because the container's overlayfs `/tmp` lacks `O_TMPFILE`, which `noko_fsafe::publish_seed` needs (this predates the migration). With the same binaries run under `docker run --tmpfs /tmp`: lib 35 passed, `cache` 27 passed, `cache_turso_guarantees` 5 passed, `memory_turso_guarantees` 4 passed.
+  - Dependents: 72 of 75 targeted store tests passed. Three fail because their fixtures still write with rusqlite into Turso stores, and those test files are outside this plan's write paths:
+    - `noko-search::memory_source::{mixed_root_indexes_memory_databases_only, streaming_candidates_include_more_than_4096_matches}`: a rollback-journal legacy file is out of contract, and rusqlite writes are not visible through the Turso multiprocess WAL.
+    - `noko-adapter::builtin_kv::adapter_cancels_set_while_sqlite_write_lock_is_held`: a rusqlite `BEGIN IMMEDIATE` does not block a Turso writer.
+    - These belong to the owning crate plans (d41-03/d41-04) or d41-10.
+
+
+**Architect ruling 2026-12-14**:
+- Accepted implementer deviations 1-14.
+- Deviation 8: a successful commit can return `Err` from the post-commit checkpoint. I accept this because cache and KV writes are idempotent and the next open completes recovery. Callers must not treat the `Err` as proof that nothing was written.
+- Refusing version-1, `-journal`, `-shm` and `-tshm` cache files is accepted, because the cache is regenerable.
+- Handoff of three dependent tests whose fixtures still write with rusqlite:
+  - `noko-search` `memory_source::mixed_root_indexes_memory_databases_only` and `memory_source::streaming_candidates_include_more_than_4096_matches`, owned by d41-04.
+  - `noko-adapter` `builtin_kv::adapter_cancels_set_while_sqlite_write_lock_is_held`, owned by d41-03.
+  - Each must be ported to the Turso facade, not deleted.

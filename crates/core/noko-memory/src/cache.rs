@@ -1,9 +1,7 @@
 //! Owner-rooted disposable retrieval cache.
 //!
 //! The host supplies an owner-specific root; operation payloads must never choose it.
-#[cfg(not(unix))]
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
-use rusqlite::{Transaction, params};
+use noko_sqlitex::turso::{OptionalExtension, Txn, params};
 
 use std::time::Duration;
 
@@ -14,6 +12,8 @@ mod bound_vfs;
 mod canonical;
 mod exchange;
 mod model;
+#[cfg(unix)]
+mod scrub;
 pub use authority::BindingStore;
 use canonical::{nfc, swift_json};
 pub use model::{
@@ -46,7 +46,7 @@ pub enum CacheError {
     #[error("cache frame exceeds its budget")]
     Oversized,
     #[error("database error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[from] noko_sqlitex::turso::SqlitexError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -103,10 +103,6 @@ impl CacheStore {
             root: owner_root.as_ref().to_owned(),
         }
     }
-    #[cfg(not(unix))]
-    fn path(&self, id: &str) -> Result<PathBuf, CacheError> {
-        self.path_for(id, false)
-    }
     fn path_for(&self, id: &str, maintenance: bool) -> Result<PathBuf, CacheError> {
         let valid = !id.is_empty()
             && id.len() <= 128
@@ -125,7 +121,7 @@ impl CacheStore {
     fn transaction<T>(
         &self,
         id: &str,
-        operation: impl FnOnce(&Transaction<'_>) -> Result<T, CacheError>,
+        operation: impl FnOnce(&Txn<'_>) -> Result<T, CacheError>,
     ) -> Result<T, CacheError> {
         self.transaction_inner(id, false, None, operation)
     }
@@ -134,159 +130,22 @@ impl CacheStore {
         id: &str,
         existing_only: bool,
         expected: Option<(u64, u64)>,
-        operation: impl FnOnce(&Transaction<'_>) -> Result<T, CacheError>,
+        operation: impl FnOnce(&Txn<'_>) -> Result<T, CacheError>,
     ) -> Result<T, CacheError> {
-        #[cfg(unix)]
-        {
-            if !existing_only {
+        if !existing_only {
+            #[cfg(unix)]
+            {
                 use std::os::unix::fs::DirBuilderExt;
                 std::fs::DirBuilder::new()
                     .recursive(true)
                     .mode(0o700)
                     .create(&self.root)?;
             }
-            let path = self.path_for(id, existing_only)?;
-            admission::execute(&self.root, &path, expected, existing_only, None, operation)
+            #[cfg(not(unix))]
+            std::fs::create_dir_all(&self.root)?;
         }
-        #[cfg(not(unix))]
-        {
-            let path = self.path_for(id, existing_only)?;
-            if existing_only || std::fs::symlink_metadata(&path).is_ok() {
-                return admission::execute(
-                    &self.root,
-                    &path,
-                    expected,
-                    existing_only,
-                    None,
-                    operation,
-                );
-            }
-            if !existing_only {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-                    std::fs::DirBuilder::new()
-                        .recursive(true)
-                        .mode(0o700)
-                        .create(&self.root)?;
-                    let path = self.path(id)?;
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(&path)
-                    {
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            return admission::execute(
-                                &self.root,
-                                &path,
-                                expected,
-                                existing_only,
-                                None,
-                                operation,
-                            );
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                #[cfg(not(unix))]
-                std::fs::create_dir_all(&self.root)?;
-            }
-            let path = self.path(id)?;
-            #[cfg(unix)]
-            let file = {
-                use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-                    .open(&path)?;
-                let metadata = file.metadata()?;
-                if !metadata.is_file() || metadata.nlink() != 1 {
-                    return Err(CacheError::ForeignDatabase);
-                }
-                file
-            };
-            let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-            if !existing_only {
-                flags |= OpenFlags::SQLITE_OPEN_CREATE;
-            }
-            let mut db = Connection::open_with_flags(&path, flags)?;
-            db.busy_timeout(Duration::from_secs(5))?;
-            db.create_scalar_function(
-                "cache_nfc",
-                1,
-                rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-                |ctx| Ok(nfc(ctx.get::<String>(0)?.as_str())),
-            )?;
-            let app: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
-            let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            let tables: i64 = db.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type='table'",
-                [],
-                |r| r.get(0),
-            )?;
-            if !(app == APPLICATION_ID || (!existing_only && app == 0 && tables == 0))
-                || !(0..=2).contains(&version)
-            {
-                return Err(CacheError::ForeignDatabase);
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                let held = file.metadata()?;
-                let current = std::fs::symlink_metadata(&path)?;
-                if !current.is_file()
-                    || held.dev() != current.dev()
-                    || held.ino() != current.ino()
-                    || held.nlink() != 1
-                {
-                    return Err(CacheError::ForeignDatabase);
-                }
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
-            db.pragma_update(None, "auto_vacuum", "FULL")?;
-            db.pragma_update(None, "journal_mode", "DELETE")?;
-            db.pragma_update(None, "secure_delete", "ON")?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let locked_app: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
-            let locked_version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            let locked_tables: i64 = tx.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type='table'",
-                [],
-                |r| r.get(0),
-            )?;
-            if !(locked_app == APPLICATION_ID
-                || (!existing_only && locked_app == 0 && locked_tables == 0))
-                || !(0..=2).contains(&locked_version)
-            {
-                return Err(CacheError::ForeignDatabase);
-            }
-            tx.execute_batch("PRAGMA application_id=1380533064; PRAGMA user_version=2; CREATE TABLE IF NOT EXISTS cache_policy(id INTEGER PRIMARY KEY CHECK(id=1), ttl_seconds INTEGER NOT NULL, max_bytes INTEGER NOT NULL, sequence INTEGER NOT NULL); INSERT OR IGNORE INTO cache_policy VALUES(1,86400,268435456,0); CREATE TABLE IF NOT EXISTS cache_entries(scope TEXT NOT NULL,key TEXT NOT NULL,payload_json TEXT NOT NULL,fetched_ms INTEGER NOT NULL,revision TEXT NOT NULL,byte_count INTEGER NOT NULL,access_seq INTEGER NOT NULL,protected INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,key));")?;
-            let has_protected = {
-                let mut stmt = tx.prepare("PRAGMA table_info(cache_entries)")?;
-                let cols = stmt
-                    .query_map([], |r| r.get::<_, String>(1))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                cols.iter().any(|c| c == "protected")
-            };
-            if !has_protected {
-                tx.execute_batch(
-                    "ALTER TABLE cache_entries ADD COLUMN protected INTEGER NOT NULL DEFAULT 0",
-                )?;
-            }
-            tx.execute_batch("CREATE INDEX IF NOT EXISTS cache_lru ON cache_entries(access_seq,scope,key); CREATE INDEX IF NOT EXISTS cache_expiry ON cache_entries(fetched_ms);")?;
-            let ambiguous: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM cache_entries GROUP BY cache_nfc(scope),cache_nfc(key) HAVING count(*) > 1)",
-            [], |row| row.get(0),
-        )?;
-            if ambiguous {
-                return Err(CacheError::Invalid("ambiguous canonical cache keys"));
-            }
-            let result = operation(&tx)?;
-            tx.commit()?;
-            Ok(result)
-        }
+        let path = self.path_for(id, existing_only)?;
+        admission::execute(&self.root, &path, expected, existing_only, None, operation)
     }
     /// Change policy atomically, expiring under both old and new policies.
     pub fn configure(
@@ -318,10 +177,10 @@ impl CacheStore {
         })
     }
 }
-fn read_policy(tx: &Transaction<'_>) -> Result<CachePolicy, CacheError> {
+fn read_policy(tx: &Txn<'_>) -> Result<CachePolicy, CacheError> {
     Ok(tx.query_row(
         "SELECT ttl_seconds,max_bytes FROM cache_policy WHERE id=1",
-        [],
+        (),
         |r| {
             Ok(CachePolicy {
                 ttl_seconds: r.get(0)?,
@@ -330,37 +189,50 @@ fn read_policy(tx: &Transaction<'_>) -> Result<CachePolicy, CacheError> {
         },
     )?)
 }
-fn expire(tx: &Transaction<'_>, policy: CachePolicy, now_ms: i64) -> Result<usize, CacheError> {
-    Ok(tx.execute(
-        "DELETE FROM cache_entries WHERE fetched_ms<=?1",
-        [now_ms.saturating_sub(policy.ttl_seconds * 1000)],
-    )?)
+/// Durably record that payload rows were deleted or replaced in this transaction,
+/// so the committed bytes are physically scrubbed before the operation returns.
+fn mark_scrub_pending(tx: &Txn<'_>) -> Result<(), CacheError> {
+    if tx.execute("UPDATE cache_scrub_state SET pending=1 WHERE id=1", ())? != 1 {
+        return Err(CacheError::ForeignDatabase);
+    }
+    Ok(())
 }
-fn evict(tx: &Transaction<'_>, policy: CachePolicy) -> Result<usize, CacheError> {
+fn expire(tx: &Txn<'_>, policy: CachePolicy, now_ms: i64) -> Result<usize, CacheError> {
+    let expired = tx.execute(
+        "DELETE FROM cache_entries WHERE fetched_ms<=?1",
+        params![now_ms.saturating_sub(policy.ttl_seconds * 1000)],
+    )?;
+    if expired > 0 {
+        mark_scrub_pending(tx)?;
+    }
+    Ok(expired)
+}
+fn evict(tx: &Txn<'_>, policy: CachePolicy) -> Result<usize, CacheError> {
     let mut count = 0;
     loop {
         let bytes: i64 = tx.query_row(
             "SELECT coalesce(sum(byte_count),0) FROM cache_entries",
-            [],
+            (),
             |r| r.get(0),
         )?;
         if bytes <= policy.max_bytes {
             return Ok(count);
         }
-        let removed = tx.execute("DELETE FROM cache_entries WHERE (scope,key)=(SELECT scope,key FROM cache_entries WHERE protected=0 ORDER BY access_seq,scope,key LIMIT 1)", [])?;
+        let removed = tx.execute("DELETE FROM cache_entries WHERE (scope,key)=(SELECT scope,key FROM cache_entries WHERE protected=0 ORDER BY access_seq,scope,key LIMIT 1)", ())?;
         if removed == 0 {
             return Err(CacheError::ProtectedCapacity);
         }
+        mark_scrub_pending(tx)?;
         count += removed;
     }
 }
 fn stats(
-    tx: &Transaction<'_>,
+    tx: &Txn<'_>,
     policy: CachePolicy,
     expired_count: usize,
     evicted_count: usize,
 ) -> Result<CacheStats, CacheError> {
-    let (entry_count, byte_count, protected_byte_count) = tx.query_row("SELECT count(*),coalesce(sum(byte_count),0),coalesce(sum(CASE WHEN protected=1 THEN byte_count ELSE 0 END),0) FROM cache_entries", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let (entry_count, byte_count, protected_byte_count) = tx.query_row("SELECT count(*),coalesce(sum(byte_count),0),coalesce(sum(CASE WHEN protected=1 THEN byte_count ELSE 0 END),0) FROM cache_entries", (), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     Ok(CacheStats {
         entry_count,
         byte_count,
@@ -407,15 +279,46 @@ fn timestamp(ms: i64) -> Result<String, CacheError> {
         .ok_or(CacheError::Invalid("timestamp"))?
         .to_rfc3339_opts(SecondsFormat::Millis, true))
 }
-fn next_sequence(tx: &Transaction<'_>) -> Result<i64, CacheError> {
-    let n: i64 = tx.query_row("SELECT sequence FROM cache_policy WHERE id=1", [], |r| {
+fn next_sequence(tx: &Txn<'_>) -> Result<i64, CacheError> {
+    let n: i64 = tx.query_row("SELECT sequence FROM cache_policy WHERE id=1", (), |r| {
         r.get(0)
     })?;
     let n = n
         .checked_add(1)
         .ok_or(CacheError::Invalid("sequence exhausted"))?;
-    tx.execute("UPDATE cache_policy SET sequence=?1 WHERE id=1", [n])?;
+    tx.execute("UPDATE cache_policy SET sequence=?1 WHERE id=1", params![n])?;
     Ok(n)
+}
+/// Column values written for one stored cache entry.
+struct StoredPayload<'a> {
+    payload: &'a str,
+    fetched: i64,
+    revision: &'a str,
+    bytes: i64,
+    seq: i64,
+    protect: bool,
+}
+/// Replace the entry matching the canonical key, or insert it with both the
+/// caller's spelling and its NFC canonical columns written together.
+fn upsert_entry(
+    tx: &Txn<'_>,
+    scope: &str,
+    key: &str,
+    stored: StoredPayload<'_>,
+) -> Result<(), CacheError> {
+    let (scope_nfc, key_nfc) = (nfc(scope), nfc(key));
+    let replaced = tx.execute(
+        "UPDATE cache_entries SET payload_json=?3,fetched_ms=?4,revision=?5,byte_count=?6,access_seq=?7,protected=max(protected,?8) WHERE scope_nfc=?1 AND key_nfc=?2",
+        params![scope_nfc, key_nfc, stored.payload, stored.fetched, stored.revision, stored.bytes, stored.seq, stored.protect],
+    )?;
+    if replaced > 0 {
+        return mark_scrub_pending(tx);
+    }
+    tx.execute(
+        "INSERT INTO cache_entries(scope,key,scope_nfc,key_nfc,payload_json,fetched_ms,revision,byte_count,access_seq,protected) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![scope, key, scope_nfc, key_nfc, stored.payload, stored.fetched, stored.revision, stored.bytes, stored.seq, stored.protect],
+    )?;
+    Ok(())
 }
 fn lookup(key: &str, status: &str, reason: Option<&str>, entry: Option<CacheEntry>) -> CacheLookup {
     CacheLookup {
@@ -426,14 +329,13 @@ fn lookup(key: &str, status: &str, reason: Option<&str>, entry: Option<CacheEntr
     }
 }
 fn read_entry(
-    tx: &Transaction<'_>,
+    tx: &Txn<'_>,
     scope: &str,
     key: &str,
     policy: CachePolicy,
     with_payload: bool,
 ) -> Result<Option<CacheEntry>, CacheError> {
-    use rusqlite::OptionalExtension;
-    let row: Option<(Option<String>, i64, String, i64, bool)> = tx.query_row("SELECT CASE WHEN ?3 THEN payload_json END,fetched_ms,revision,byte_count,protected FROM cache_entries WHERE cache_nfc(scope)=cache_nfc(?1) AND cache_nfc(key)=cache_nfc(?2)", params![scope,key,with_payload], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+    let row: Option<(Option<String>, i64, String, i64, i64)> = tx.query_row("SELECT CASE WHEN ?3 THEN payload_json END,fetched_ms,revision,byte_count,protected FROM cache_entries WHERE scope_nfc=?1 AND key_nfc=?2", params![nfc(scope),nfc(key),with_payload], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
     row.map(|(payload, fetched, revision, bytes, protected)| {
         Ok(CacheEntry {
             key: key.to_owned(),
@@ -453,7 +355,7 @@ fn read_entry(
                 None
             },
             byte_count: bytes,
-            protect_from_eviction: protected,
+            protect_from_eviction: protected != 0,
         })
     })
     .transpose()
@@ -479,7 +381,6 @@ impl CacheStore {
         references: Option<&serde_json::Value>,
         skip_newer: bool,
     ) -> Result<CacheResult, CacheError> {
-        use rusqlite::OptionalExtension;
         validate(scope, entries.iter().map(|e| e.key.as_str()), false)?;
         let retained = references
             .map(|r| collect_references(r, scope))
@@ -492,7 +393,7 @@ impl CacheStore {
             for entry in entries {
                 let fetched = chrono::DateTime::parse_from_rfc3339(&entry.fetched_at).map_err(|_| CacheError::Invalid("fetchedAt"))?.timestamp_millis();
                 if fetched < 0 || fetched > now_ms || fetched.saturating_add(policy.ttl_seconds * 1000) <= now_ms { return Err(CacheError::Invalid("fetchedAt")); }
-                let previous: Option<i64> = tx.query_row("SELECT fetched_ms FROM cache_entries WHERE cache_nfc(scope)=cache_nfc(?1) AND cache_nfc(key)=cache_nfc(?2)", params![scope,entry.key], |r| r.get(0)).optional()?;
+                let previous: Option<i64> = tx.query_row("SELECT fetched_ms FROM cache_entries WHERE scope_nfc=?1 AND key_nfc=?2", params![nfc(scope),nfc(&entry.key)], |r| r.get(0)).optional()?;
                 if previous.is_some_and(|p| p > fetched) {
                     if skip_newer { skipped.push(lookup(&entry.key,"skipped",Some("newerEntry"),None)); continue; }
                     return Err(CacheError::Invalid("newer entry exists"));
@@ -513,15 +414,10 @@ impl CacheStore {
             let mut results = skipped;
             for (entry, fetched, payload, bytes, revision) in prepared {
                 let seq = next_sequence(tx)?;
-                let existing: Option<(String, String)> = tx.query_row(
-                    "SELECT scope,key FROM cache_entries WHERE cache_nfc(scope)=cache_nfc(?1) AND cache_nfc(key)=cache_nfc(?2)",
-                    params![scope, entry.key], |row| Ok((row.get(0)?, row.get(1)?)),
-                ).optional()?;
-                let (stored_scope, stored_key) = existing.unwrap_or_else(|| (scope.to_owned(), entry.key.clone()));
-                tx.execute("INSERT INTO cache_entries(scope,key,payload_json,fetched_ms,revision,byte_count,access_seq,protected) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(scope,key) DO UPDATE SET payload_json=excluded.payload_json,fetched_ms=excluded.fetched_ms,revision=excluded.revision,byte_count=excluded.byte_count,access_seq=excluded.access_seq,protected=max(cache_entries.protected,excluded.protected)", params![stored_scope,stored_key,payload,fetched,revision,bytes,seq,entry.protect_from_eviction])?;
+                upsert_entry(tx, scope, &entry.key, StoredPayload { payload: &payload, fetched, revision: &revision, bytes, seq, protect: entry.protect_from_eviction })?;
                 results.push(lookup(&entry.key,"stored",None,read_entry(tx,scope,&entry.key,policy,false)?));
             }
-            let protected: i64 = tx.query_row("SELECT coalesce(sum(byte_count),0) FROM cache_entries WHERE protected=1", [], |r| r.get(0))?;
+            let protected: i64 = tx.query_row("SELECT coalesce(sum(byte_count),0) FROM cache_entries WHERE protected=1", (), |r| r.get(0))?;
             let protected_batch = results.iter().filter_map(|r| r.entry.as_ref()).filter(|e| e.protect_from_eviction).map(|e| e.byte_count).sum::<i64>();
             if protected - protected_batch + total > policy.max_bytes { return Err(CacheError::ProtectedCapacity); }
             let evicted = evict(tx,policy)?;
@@ -536,8 +432,12 @@ impl CacheStore {
         }
         let existing_only = id.starts_with("x-gateway-") || id.starts_with("x-plugin-");
         self.transaction_inner(id, existing_only, None, |tx| {
-            let mut statement = tx.prepare("SELECT key FROM cache_entries WHERE cache_nfc(scope)=cache_nfc(?1) ORDER BY key LIMIT ?2")?;
-            let keys = statement.query_map(params![scope, limit as i64], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            let mut statement = tx.prepare(
+                "SELECT key FROM cache_entries WHERE scope_nfc=?1 ORDER BY key LIMIT ?2",
+            )?;
+            let keys = statement
+                .query_map(params![nfc(scope), limit as i64], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
             Ok(keys)
         })
     }
@@ -571,8 +471,8 @@ impl CacheStore {
                             continue;
                         }
                         let payload_bytes: i64 = tx.query_row(
-                            "SELECT length(CAST(payload_json AS BLOB)) FROM cache_entries WHERE cache_nfc(scope)=cache_nfc(?1) AND cache_nfc(key)=cache_nfc(?2)",
-                            params![scope, key],
+                            "SELECT length(CAST(payload_json AS BLOB)) FROM cache_entries WHERE scope_nfc=?1 AND key_nfc=?2",
+                            params![nfc(scope), nfc(key)],
                             |row| row.get(0),
                         )?;
                         bytes = bytes
@@ -586,8 +486,8 @@ impl CacheStore {
                         if touch {
                             let seq = next_sequence(tx)?;
                             tx.execute(
-                                "UPDATE cache_entries SET access_seq=?1 WHERE cache_nfc(scope)=cache_nfc(?2) AND cache_nfc(key)=cache_nfc(?3)",
-                                params![seq, scope, key],
+                                "UPDATE cache_entries SET access_seq=?1 WHERE scope_nfc=?2 AND key_nfc=?3",
+                                params![seq, nfc(scope), nfc(key)],
                             )?;
                         }
                         results.push(lookup(key, "hit", None, Some(entry)));
@@ -631,10 +531,13 @@ impl CacheStore {
                         return Err(CacheError::RevisionConflict(entry.key.clone()));
                     }
                     deleted += tx.execute(
-                        "DELETE FROM cache_entries WHERE cache_nfc(scope)=cache_nfc(?1) AND cache_nfc(key)=cache_nfc(?2)",
-                        params![scope, entry.key],
+                        "DELETE FROM cache_entries WHERE scope_nfc=?1 AND key_nfc=?2",
+                        params![nfc(scope), nfc(&entry.key)],
                     )?;
                 }
+            }
+            if deleted > 0 {
+                mark_scrub_pending(tx)?;
             }
             Ok(CacheResult {
                 results: vec![],
@@ -666,8 +569,8 @@ impl CacheStore {
                     return Err(CacheError::RevisionConflict(entry.key.clone()));
                 }
                 tx.execute(
-                    "UPDATE cache_entries SET protected=?1 WHERE cache_nfc(scope)=cache_nfc(?2) AND cache_nfc(key)=cache_nfc(?3)",
-                    params![entry.protect_from_eviction, scope, entry.key],
+                    "UPDATE cache_entries SET protected=?1 WHERE scope_nfc=?2 AND key_nfc=?3",
+                    params![entry.protect_from_eviction, nfc(scope), nfc(&entry.key)],
                 )?;
                 results.push(lookup(
                     &entry.key,
@@ -765,7 +668,7 @@ impl CacheStore {
 }
 
 fn reconcile_rows(
-    tx: &Transaction<'_>,
+    tx: &Txn<'_>,
     scope: &str,
     retained: &std::collections::BTreeMap<String, String>,
     policy: CachePolicy,
@@ -777,12 +680,11 @@ fn reconcile_rows(
             return Err(CacheError::RevisionConflict(key.clone()));
         }
     }
-    let mut stmt = tx.prepare(
-        "SELECT key,protected FROM cache_entries WHERE cache_nfc(scope)=cache_nfc(?1) ORDER BY key",
-    )?;
+    let mut stmt =
+        tx.prepare("SELECT key,protected FROM cache_entries WHERE scope_nfc=?1 ORDER BY key")?;
     let rows = stmt
-        .query_map([scope], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+        .query_map(params![nfc(scope)], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut results = Vec::new();
@@ -790,8 +692,8 @@ fn reconcile_rows(
         let desired = retained.contains_key(&nfc(&key));
         if desired != protected {
             tx.execute(
-                "UPDATE cache_entries SET protected=?1 WHERE cache_nfc(scope)=cache_nfc(?2) AND cache_nfc(key)=cache_nfc(?3)",
-                params![desired, scope, key],
+                "UPDATE cache_entries SET protected=?1 WHERE scope_nfc=?2 AND key_nfc=?3",
+                params![desired, nfc(scope), nfc(&key)],
             )?;
             results.push(lookup(
                 &key,
@@ -894,14 +796,7 @@ impl CacheStore {
                 }
                 Err(CacheError::ForeignDatabase) => result.skipped_cache_count += 1,
                 Err(CacheError::Busy) => result.deferred_cache_count += 1,
-                Err(CacheError::Sqlite(rusqlite::Error::SqliteFailure(ref e, _)))
-                    if matches!(
-                        e.code,
-                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                    ) =>
-                {
-                    result.deferred_cache_count += 1
-                }
+                Err(CacheError::Sqlite(ref e)) if e.is_busy() => result.deferred_cache_count += 1,
                 Err(_) => {
                     result.failed_cache_count += 1;
                     if result.failed_cache_ids.len() < 32 {

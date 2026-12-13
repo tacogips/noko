@@ -1,4 +1,5 @@
 //! Concurrent first-use of one memory database.
+mod support;
 use noko_clock::SystemClock;
 use noko_memory::store::{MemoryEntry, MemoryError, MemoryId, MemoryQuery, MemoryStore};
 use serde_json::json;
@@ -31,11 +32,13 @@ fn concurrent_creators_all_succeed() {
         let store = MemoryStore::new(&root, &SystemClock);
         let id = MemoryId::new("shared").unwrap();
         assert_eq!(store.load_all_workflows(&id).unwrap().len(), 8);
-        let db = rusqlite::Connection::open(root.join("shared.sqlite")).unwrap();
-        let auto_vacuum: i64 = db
-            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+        let db = support::raw(&root.join("shared.sqlite"));
+        // Turso stores are greenfield WAL databases; incremental auto-vacuum is
+        // unsupported by the engine.
+        let journal_mode: String = db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
-        assert_eq!(auto_vacuum, 2);
+        assert_eq!(journal_mode, "wal");
     }
 }
 
@@ -56,7 +59,7 @@ fn unpublished_file_reads_as_absent_and_can_be_initialized() {
 fn unversioned_foreign_database_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let db = rusqlite::Connection::open(root.join("foreign.sqlite")).unwrap();
+    let db = support::raw(&root.join("foreign.sqlite"));
     db.execute_batch("CREATE TABLE other(value TEXT);").unwrap();
     drop(db);
     let store = MemoryStore::new(&root, &SystemClock);

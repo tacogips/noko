@@ -1,12 +1,12 @@
+mod support;
 use noko_memory::kvstore::{KvError, KvStore};
-use rusqlite::Connection;
 use serde_json::json;
 
 #[test]
 fn migrates_legacy_rows_and_preserves_timestamps() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let db = Connection::open(root.join("test.sqlite")).unwrap();
+    let db = support::raw(&root.join("test.sqlite"));
     db.execute_batch("CREATE TABLE kv_entries (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,key)); INSERT INTO kv_entries VALUES ('scope','old','null');").unwrap();
     drop(db);
     let store = KvStore::new(&root, "test").unwrap();
@@ -123,7 +123,7 @@ fn cancellation_while_waiting_for_write_lock_preserves_existing_value() {
     let root = dir.path().canonicalize().unwrap();
     let store = KvStore::new(&root, "test").unwrap();
     store.set("scope", "key", &json!(1), "first").unwrap();
-    let lock = Connection::open(root.join("test.sqlite")).unwrap();
+    let lock = support::raw(&root.join("test.sqlite"));
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     for delete in [false, true] {
         let cancel = CancellationToken::new();

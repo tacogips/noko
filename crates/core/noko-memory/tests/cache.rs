@@ -1,3 +1,5 @@
+mod support;
+
 use noko_memory::cache::{CacheError, CachePolicy, CachePut, CacheReference, CacheStore};
 use serde_json::json;
 
@@ -20,6 +22,8 @@ fn orphan_sidecars_block_fresh_creation_without_mutation() {
     for (suffix, kind) in [
         ("-wal", "file"),
         ("-shm", "file"),
+        ("-tshm", "file"),
+        ("-journal", "file"),
         ("-journal", "directory"),
         ("-journal", "symlink"),
     ] {
@@ -213,9 +217,7 @@ fn reserved_and_foreign_stores_are_refused() {
         Err(CacheError::Invalid(_))
     ));
     let path = tmp.path().join("foreign.cache.sqlite");
-    let db = rusqlite::Connection::open(path).unwrap();
-    db.execute("CREATE TABLE valuable(id INTEGER)", []).unwrap();
-    drop(db);
+    support::cache_fixture(&path, true, "CREATE TABLE valuable(id INTEGER)");
     assert!(matches!(
         store.keys("foreign", "scope", 1000),
         Err(CacheError::ForeignDatabase)
@@ -382,27 +384,24 @@ fn oversized_read_rolls_back_access_updates() {
     );
 }
 
+/// Pre-migration (version 1) caches are outside the greenfield Turso contract and
+/// must be refused without any mutation.
 #[test]
-fn migrates_legacy_version_one_database() {
+fn legacy_version_one_database_is_refused_without_mutation() {
     let tmp = private_tempdir();
-    let db = rusqlite::Connection::open(tmp.path().join("legacy.cache.sqlite")).unwrap();
-    db.execute_batch("PRAGMA application_id=1380533064; PRAGMA user_version=1; CREATE TABLE cache_policy(id INTEGER PRIMARY KEY,ttl_seconds INTEGER NOT NULL,max_bytes INTEGER NOT NULL,sequence INTEGER NOT NULL); INSERT INTO cache_policy VALUES(1,86400,10000,1); CREATE TABLE cache_entries(scope TEXT NOT NULL,key TEXT NOT NULL,payload_json TEXT NOT NULL,fetched_ms INTEGER NOT NULL,revision TEXT NOT NULL,byte_count INTEGER NOT NULL,access_seq INTEGER NOT NULL,PRIMARY KEY(scope,key));").unwrap();
-    db.execute(
-        "INSERT INTO cache_entries VALUES('s','a','42',?1,?2,514,1)",
-        rusqlite::params![NOW, "a".repeat(64)],
-    )
-    .unwrap();
-    drop(db);
-    let store = CacheStore::new(tmp.path());
-    let got = store
-        .get("legacy", "s", &["a".into()], NOW, 65536, false)
-        .unwrap();
-    assert_eq!(
-        got.results[0].entry.as_ref().unwrap().payload,
-        Some(json!(42))
+    let path = tmp.path().join("legacy.cache.sqlite");
+    support::cache_fixture(
+        &path,
+        true,
+        "PRAGMA application_id=1380533064; PRAGMA user_version=1; CREATE TABLE cache_policy(id INTEGER PRIMARY KEY,ttl_seconds INTEGER NOT NULL,max_bytes INTEGER NOT NULL,sequence INTEGER NOT NULL); INSERT INTO cache_policy VALUES(1,86400,10000,1); CREATE TABLE cache_entries(scope TEXT NOT NULL,key TEXT NOT NULL,payload_json TEXT NOT NULL,fetched_ms INTEGER NOT NULL,revision TEXT NOT NULL,byte_count INTEGER NOT NULL,access_seq INTEGER NOT NULL,PRIMARY KEY(scope,key));",
     );
-    assert_eq!(got.stats.policy.max_bytes, 10000);
-    assert!(!got.results[0].entry.as_ref().unwrap().protect_from_eviction);
+    let before = std::fs::read(&path).unwrap();
+    let store = CacheStore::new(tmp.path());
+    assert!(matches!(
+        store.get("legacy", "s", &["a".into()], NOW, 65536, false),
+        Err(CacheError::ForeignDatabase)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
 #[test]
@@ -431,14 +430,14 @@ fn corrupt_byte_count_cannot_bypass_read_budget() {
     let tmp = private_tempdir();
     let store = CacheStore::new(tmp.path());
     store.put("cache", "s", &[put("a", 1)], NOW).unwrap();
-    let db = rusqlite::Connection::open(tmp.path().join("cache.cache.sqlite")).unwrap();
     let payload = serde_json::to_string(&"x".repeat(4096)).unwrap();
-    db.execute(
-        "UPDATE cache_entries SET payload_json=?1,byte_count=1 WHERE scope='s' AND key='a'",
-        [&payload],
-    )
-    .unwrap();
-    drop(db);
+    support::cache_fixture(
+        &tmp.path().join("cache.cache.sqlite"),
+        false,
+        &format!(
+            "UPDATE cache_entries SET payload_json='{payload}',byte_count=1 WHERE scope='s' AND key='a'"
+        ),
+    );
     assert!(matches!(
         store.get("cache", "s", &["a".into()], NOW, 1024, false),
         Err(CacheError::Oversized)
@@ -461,9 +460,7 @@ fn owned_existing_file_permissions_are_restricted_without_changing_foreign_file(
     );
 
     let foreign = tmp.path().join("foreign.cache.sqlite");
-    let db = rusqlite::Connection::open(&foreign).unwrap();
-    db.execute("CREATE TABLE valuable(id INTEGER)", []).unwrap();
-    drop(db);
+    support::cache_fixture(&foreign, true, "CREATE TABLE valuable(id INTEGER)");
     std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(matches!(
         store.prune("foreign", NOW),
@@ -548,11 +545,7 @@ fn maintenance_rejects_foreign_replacement_after_initial_inspection() {
     let path = tmp.path().join("cache.cache.sqlite");
     let original = tmp.path().join("original.sqlite");
     let replacement = tmp.path().join("replacement.sqlite");
-    let foreign = rusqlite::Connection::open(&replacement).unwrap();
-    foreign
-        .execute("CREATE TABLE valuable(id INTEGER)", [])
-        .unwrap();
-    drop(foreign);
+    support::cache_fixture(&replacement, true, "CREATE TABLE valuable(id INTEGER)");
     let original_bytes = std::fs::read(&path).unwrap();
     let foreign_bytes = std::fs::read(&replacement).unwrap();
     let mut calls = 0;
@@ -582,8 +575,8 @@ fn maintenance_rejects_sidecar_replacement_after_initial_inspection() {
     let store = CacheStore::new(tmp.path());
     store.put("cache", "s", &[put("a", 1)], NOW).unwrap();
     let path = tmp.path().join("cache.cache.sqlite");
-    let journal = tmp.path().join("cache.cache.sqlite-journal");
-    let displaced_journal = tmp.path().join("displaced-journal");
+    let journal = tmp.path().join("cache.cache.sqlite-wal");
+    let displaced_journal = tmp.path().join("displaced-wal");
     let target = tmp.path().join("foreign-sidecar");
     std::fs::write(&target, b"foreign sidecar").unwrap();
     let original_bytes = std::fs::read(&path).unwrap();
@@ -627,18 +620,8 @@ fn cache_writer_contention_child() {
     {
         "coordinator" => assert!(matches!(error, CacheError::Busy), "{error:?}"),
         "sqlite" => assert!(
-            matches!(
-                error,
-                CacheError::Busy
-                    | CacheError::Sqlite(rusqlite::Error::SqliteFailure(
-                        rusqlite::ffi::Error {
-                            code: rusqlite::ErrorCode::DatabaseBusy
-                                | rusqlite::ErrorCode::DatabaseLocked,
-                            ..
-                        },
-                        _
-                    ))
-            ),
+            matches!(error, CacheError::Busy)
+                || matches!(&error, CacheError::Sqlite(e) if e.is_busy()),
             "{error:?}"
         ),
         _ => panic!("unexpected contention kind"),
@@ -671,11 +654,12 @@ fn cache_reopen_respects_coordinator_and_sqlite_writer_contention() {
     assert!(coordinator.try_lock(LockMode::Exclusive).unwrap());
     run_child("coordinator");
     coordinator.unlock().unwrap();
-    let writer = rusqlite::Connection::open(&path).unwrap();
+    let writer = support::cache_raw(&path, false);
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
     run_child("sqlite");
     writer.execute_batch("ROLLBACK").unwrap();
-    drop(writer);
+    writer.0.close().unwrap();
+    support::restrict_wal(&path);
     assert_eq!(std::fs::read(&path).unwrap(), before);
     store
         .put("locked", "scope", &[put("second", 2)], NOW)
@@ -684,40 +668,37 @@ fn cache_reopen_respects_coordinator_and_sqlite_writer_contention() {
 
 #[cfg(unix)]
 #[test]
-fn clean_wal_cache_reopens_for_write_and_returns_to_delete() {
+fn cache_stays_in_wal_mode_with_an_empty_owner_only_wal() {
+    use std::os::unix::fs::PermissionsExt;
     let tmp = private_tempdir();
     let store = CacheStore::new(tmp.path());
     store.put("wal", "scope", &[put("old", 1)], NOW).unwrap();
-    let path = tmp.path().join("wal.cache.sqlite");
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(mode.to_lowercase(), "wal");
-    drop(conn);
-    assert!(!tmp.path().join("wal.cache.sqlite-wal").exists());
-    assert!(!tmp.path().join("wal.cache.sqlite-shm").exists());
     store.put("wal", "scope", &[put("new", 2)], NOW).unwrap();
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(mode.to_lowercase(), "delete");
-    let count: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM cache_entries WHERE key IN ('old','new')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 2);
+    let path = tmp.path().join("wal.cache.sqlite");
+    let wal = tmp.path().join("wal.cache.sqlite-wal");
+    assert_eq!(&std::fs::read(&path).unwrap()[18..20], &[2, 2]);
+    let wal_meta = std::fs::metadata(&wal).unwrap();
+    assert_eq!(wal_meta.len(), 0);
+    assert_eq!(wal_meta.permissions().mode() & 0o777, 0o600);
+    for sidecar in ["-shm", "-tshm", "-journal"] {
+        assert!(
+            !tmp.path()
+                .join(format!("wal.cache.sqlite{sidecar}"))
+                .exists()
+        );
+    }
+    assert_eq!(
+        support::cache_count(
+            &path,
+            "SELECT count(*) FROM cache_entries WHERE key IN ('old','new')"
+        ),
+        2
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn committed_nonempty_wal_cache_reopens_without_losing_rows() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = private_tempdir();
     let store = CacheStore::new(tmp.path());
     store
@@ -725,39 +706,32 @@ fn committed_nonempty_wal_cache_reopens_without_losing_rows() {
         .unwrap();
     let path = tmp.path().join("walframes.cache.sqlite");
     let wal = tmp.path().join("walframes.cache.sqlite-wal");
-    let shm = tmp.path().join("walframes.cache.sqlite-shm");
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
-        .unwrap();
     let main_before_frames = std::fs::read(&path).unwrap();
-    conn.execute("INSERT INTO cache_entries SELECT scope, 'wal-row', payload_json, fetched_ms, revision, byte_count, access_seq, protected FROM cache_entries WHERE key='old'", []).unwrap();
+    let conn = support::cache_raw(&path, false);
+    conn.execute("INSERT INTO cache_entries SELECT scope, 'wal-row', scope_nfc, 'wal-row', payload_json, fetched_ms, revision, byte_count, access_seq, protected FROM cache_entries WHERE key='old'", ()).unwrap();
     let wal_bytes = std::fs::read(&wal).unwrap();
     assert!(!wal_bytes.is_empty());
-    let shm_bytes = std::fs::read(&shm).unwrap();
-    drop(conn);
+    conn.0.close().unwrap();
     std::fs::write(&path, main_before_frames).unwrap();
     std::fs::write(&wal, wal_bytes).unwrap();
-    std::fs::write(&shm, shm_bytes).unwrap();
-    for sidecar in [&wal, &shm] {
-        std::fs::set_permissions(sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    support::restrict_wal(&path);
     store
         .put("walframes", "scope", &[put("new", 2)], NOW)
         .unwrap();
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    let count: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM cache_entries WHERE key IN ('old','wal-row','new')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 3);
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    assert_eq!(
+        support::cache_count(
+            &path,
+            "SELECT count(*) FROM cache_entries WHERE key IN ('old','wal-row','new')"
+        ),
+        3
+    );
 }
 
+/// Turso never writes rollback journals, so any `-journal` sidecar is foreign.
 #[cfg(unix)]
 #[test]
-fn empty_rollback_journal_cache_reopens_for_write() {
+fn rollback_journal_sidecar_is_refused_without_mutation() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = private_tempdir();
@@ -769,19 +743,13 @@ fn empty_rollback_journal_cache_reopens_for_write() {
     let journal = tmp.path().join("emptyjournal.cache.sqlite-journal");
     std::fs::write(&journal, []).unwrap();
     std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        store.put("emptyjournal", "scope", &[put("new", 2)], NOW),
+        Err(CacheError::ForeignDatabase)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0);
-    store
-        .put("emptyjournal", "scope", &[put("new", 2)], NOW)
-        .unwrap();
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    let count: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM cache_entries WHERE key IN ('old','new')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 2);
 }
 
 #[cfg(unix)]
@@ -814,16 +782,6 @@ fn hot_journal_is_refused_without_mutating_live_files() {
     bytes.extend_from_slice(&checksum.to_be_bytes());
     std::fs::write(&journal, &bytes).unwrap();
     std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let control = tmp.path().join("control");
-    let control_journal = tmp.path().join("control-journal");
-    std::fs::write(&control, &main).unwrap();
-    std::fs::write(&control_journal, &bytes).unwrap();
-    let control_db = rusqlite::Connection::open(&control).unwrap();
-    control_db
-        .execute_batch("CREATE TEMP TABLE probe(a INT)")
-        .unwrap();
-    assert!(!control_journal.exists(), "control must recover journal");
-    drop(control_db);
     let main_meta = std::fs::metadata(&path).unwrap();
     let journal_meta = std::fs::metadata(&journal).unwrap();
     assert!(store.put("hot", "scope", &[put("new", 2)], NOW).is_err());

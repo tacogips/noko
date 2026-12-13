@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod support;
 use noko_clock::SystemClock;
 use noko_memory::store::{
     MemoryEntry, MemoryId, MemoryQuery, MemoryStore, SearchQuery,
@@ -136,18 +137,18 @@ fn pre_index_records_are_backfilled_and_scoped_in_timestamp_id_order() {
     drop(store);
 
     // Construct the previously deployed rich-record schema without a lookup table.
-    let conn = rusqlite::Connection::open(root.join("pre-index.sqlite")).unwrap();
+    let conn = support::raw(&root.join("pre-index.sqlite"));
     conn.execute_batch("CREATE TABLE memory_record_details (entry_id INTEGER PRIMARY KEY REFERENCES memory_entries(id), node_id TEXT, registered_at TEXT NOT NULL, tags TEXT NOT NULL, related_ids TEXT NOT NULL, files TEXT NOT NULL)").unwrap();
     let insert = |workflow: &str, node: &str, timestamp: &str| {
         conn.execute(
             "INSERT INTO memory_entries(workflow_id,data) VALUES(?1,'{}')",
-            [workflow],
+            noko_sqlitex::turso::params![workflow],
         )
         .unwrap();
         let entry_id = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO memory_record_details VALUES(?1,?2,?3,'[]','[]','[]')",
-            rusqlite::params![entry_id, node, timestamp],
+            noko_sqlitex::turso::params![entry_id, node, timestamp],
         )
         .unwrap();
         entry_id
@@ -212,16 +213,16 @@ fn pre_index_records_are_backfilled_and_scoped_in_timestamp_id_order() {
 
     let reopened = MemoryStore::new(&root, &clock);
     assert_eq!(reopened.query_records(&id, &query).unwrap().len(), 4);
-    let conn = rusqlite::Connection::open(root.join("pre-index.sqlite")).unwrap();
+    let conn = support::raw(&root.join("pre-index.sqlite"));
     let count: i64 = conn
-        .query_row("SELECT count(*) FROM memory_record_lookup", [], |row| {
+        .query_row("SELECT count(*) FROM memory_record_lookup", (), |row| {
             row.get(0)
         })
         .unwrap();
     assert_eq!(count, 404);
     conn.execute(
         "UPDATE memory_entries SET data=zeroblob(1000001) WHERE id=?1",
-        [same_time_last],
+        noko_sqlitex::turso::params![same_time_last],
     )
     .unwrap();
     let error = reopened.query_records(&id, &query).unwrap_err();
@@ -229,12 +230,12 @@ fn pre_index_records_are_backfilled_and_scoped_in_timestamp_id_order() {
 
     conn.execute(
         "UPDATE memory_entries SET data='{}' WHERE id=?1",
-        [same_time_last],
+        noko_sqlitex::turso::params![same_time_last],
     )
     .unwrap();
     conn.execute(
         "UPDATE memory_record_lookup SET workflow_id='other-owner' WHERE entry_id=?1",
-        [same_time_last],
+        noko_sqlitex::turso::params![same_time_last],
     )
     .unwrap();
     let error = reopened
@@ -284,11 +285,11 @@ fn search_text_uses_sorted_keys() {
         .unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].data, data);
-    let db = rusqlite::Connection::open(root.join("ordered.sqlite")).unwrap();
+    let db = support::raw(&root.join("ordered.sqlite"));
     let references: i64 = db
         .query_row(
             "SELECT count(*) FROM memory_entry_references WHERE entry_id=1",
-            [],
+            (),
             |r| r.get(0),
         )
         .unwrap();

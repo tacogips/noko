@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod support;
 use noko_clock::SystemClock;
 use noko_memory::store::{
     MemoryChangeOp, MemoryEntry, MemoryError, MemoryId, MemoryStore, MemoryTextSearcher,
@@ -10,7 +11,7 @@ use serde_json::json;
 fn v8_migration_backfills_once_and_preserves_instance() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let db = rusqlite::Connection::open(root.join("old.sqlite")).unwrap();
+    let db = support::raw(&root.join("old.sqlite"));
     db.execute_batch("CREATE TABLE memory_entries(id INTEGER PRIMARY KEY,workflow_id TEXT NOT NULL,data TEXT NOT NULL); CREATE TABLE memory_entry_references(entry_id INTEGER NOT NULL,referenced_at TEXT NOT NULL); INSERT INTO memory_entries VALUES(4,'w','{}'),(1,'w','{}'); PRAGMA user_version=8;").unwrap();
     drop(db);
     let clock = SystemClock;
@@ -96,7 +97,7 @@ fn mutations_append_and_failed_transaction_rolls_back() {
     assert!(feed.iter().all(|c| c.op == MemoryChangeOp::Upsert));
     assert!(feed.windows(2).all(|w| w[0].seq < w[1].seq));
     assert_eq!(store.changes_since(&id, feed[3].seq, 2).unwrap().len(), 2);
-    let db = rusqlite::Connection::open(root.join("feed.sqlite")).unwrap();
+    let db = support::raw(&root.join("feed.sqlite"));
     db.execute_batch("DROP TABLE memory_change_log").unwrap();
     assert!(
         store
@@ -112,7 +113,7 @@ fn mutations_append_and_failed_transaction_rolls_back() {
     let count: i64 = db
         .query_row(
             "SELECT count(*) FROM memory_entries WHERE data='\"failure\"'",
-            [],
+            (),
             |r| r.get(0),
         )
         .unwrap();
@@ -140,15 +141,15 @@ fn discovery_and_source_identity_are_non_creating_and_fail_closed() {
             },
         )
         .unwrap();
-    let kv = rusqlite::Connection::open(root.join("state.sqlite")).unwrap();
+    let kv = support::raw(&root.join("state.sqlite"));
     kv.execute_batch("CREATE TABLE kv_entries(k TEXT)").unwrap();
     drop(kv);
-    let cache = rusqlite::Connection::open(root.join("cache.sqlite")).unwrap();
+    let cache = support::raw(&root.join("cache.sqlite"));
     cache
         .execute_batch("PRAGMA application_id=1380533064")
         .unwrap();
     drop(cache);
-    let legacy = rusqlite::Connection::open(root.join("legacy.sqlite")).unwrap();
+    let legacy = support::raw(&root.join("legacy.sqlite"));
     legacy
         .execute_batch("CREATE TABLE memory_entries(id INTEGER); PRAGMA user_version=8")
         .unwrap();
@@ -169,7 +170,7 @@ fn discovery_and_source_identity_are_non_creating_and_fail_closed() {
     std::fs::write(root.join("bad.sqlite"), b"not a database").unwrap();
     assert!(store.list_memory_ids().is_err());
     std::fs::remove_file(root.join("bad.sqlite")).unwrap();
-    let future = rusqlite::Connection::open(root.join("future.sqlite")).unwrap();
+    let future = support::raw(&root.join("future.sqlite"));
     future
         .execute_batch("CREATE TABLE memory_entries(id INTEGER); PRAGMA user_version=10")
         .unwrap();
@@ -190,8 +191,8 @@ impl MemoryTextSearcher for MutatingSearcher {
         _: &MemoryId,
         _: &SearchQuery,
     ) -> Result<Vec<i64>, MemoryError> {
-        let db = rusqlite::Connection::open(self.root.join("search.sqlite"))?;
-        db.execute("UPDATE memory_entries SET data='\"Beta\"' WHERE id=1", [])?;
+        let db = support::try_raw(&self.root.join("search.sqlite"))?;
+        db.execute("UPDATE memory_entries SET data='\"Beta\"' WHERE id=1", ())?;
         Ok(vec![3, 2, 1, 2])
     }
 }
@@ -223,11 +224,11 @@ fn hydration_rechecks_current_text_and_workflow_before_references() {
         .unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].workflow_id, "wf1");
-    let db = rusqlite::Connection::open(root.join("search.sqlite")).unwrap();
+    let db = support::raw(&root.join("search.sqlite"));
     let refs: Vec<i64> = db
         .prepare("SELECT entry_id FROM memory_entry_references ORDER BY entry_id")
         .unwrap()
-        .query_map([], |r| r.get(0))
+        .query_map((), |r| r.get(0))
         .unwrap()
         .map(Result::unwrap)
         .collect();

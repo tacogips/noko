@@ -52,7 +52,7 @@ impl MemoryStore<'_> {
         let now = self.clock.now().timestamp();
         let mut stmt = tx.prepare("SELECT label,record_id,version,expires_at FROM snapshot_retention WHERE scope=?1 ORDER BY version DESC,record_id DESC,label COLLATE BINARY LIMIT 257")?;
         let rows = stmt
-            .query_map([&scope], |r| {
+            .query_map(params![scope], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,

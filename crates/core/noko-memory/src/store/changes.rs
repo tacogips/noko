@@ -1,10 +1,8 @@
 #![forbid(unsafe_code)]
 //! Memory indexing change feed and hydration helpers.
 use super::{EntryId, MemoryEntry, MemoryError, MemoryId, MemoryStore};
+use noko_sqlitex::turso::{OptionalExtension, TransactionBehavior, Txn, params};
 use ring::rand::{SecureRandom, SystemRandom};
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
@@ -50,17 +48,17 @@ pub(super) fn generate_instance_id() -> Result<String, MemoryError> {
     }
     Ok(result)
 }
-pub(super) fn migrate_v8_to_v9(tx: &Transaction<'_>) -> Result<(), MemoryError> {
+pub(super) fn migrate_v8_to_v9(tx: &Txn<'_>) -> Result<(), MemoryError> {
     tx.execute_batch("CREATE TABLE memory_change_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, entry_id INTEGER NOT NULL, op TEXT NOT NULL, at TEXT NOT NULL); CREATE TABLE memory_store_meta (id INTEGER PRIMARY KEY CHECK(id=1), instance_id TEXT NOT NULL);")?;
     tx.execute(
         "INSERT INTO memory_store_meta(id,instance_id) VALUES(1,?1)",
-        [generate_instance_id()?],
+        params![generate_instance_id()?],
     )?;
     tx.execute_batch("INSERT INTO memory_change_log(entry_id,op,at) SELECT id,'upsert','' FROM memory_entries ORDER BY id; PRAGMA user_version=9;")?;
     Ok(())
 }
 pub(super) fn append(
-    tx: &Transaction<'_>,
+    tx: &Txn<'_>,
     id: EntryId,
     op: MemoryChangeOp,
     at: &str,
@@ -76,18 +74,14 @@ pub(super) fn append(
     Ok(())
 }
 pub(super) fn admit_memory_db(path: &Path) -> Result<bool, MemoryError> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+    let conn = crate::sql::open_read_only(path)?;
     let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    let has_entries: bool = conn.query_row(
+    let has_entries = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='memory_entries')",
-        [],
-        |r| r.get(0),
-    )?;
+        (),
+        |r| r.get::<_, i64>(0),
+    )? != 0;
     if app != 0 {
         return Ok(false);
     }
@@ -322,14 +316,12 @@ impl MemoryStore<'_> {
             .map_err(std::io::Error::other)?
             .join(&filename);
         verify_child_identity(&path, stat.info.identity)?;
-        let mut conn = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
-        conn.pragma_update(None, "foreign_keys", true)?;
+        let mut conn =
+            crate::sql::open_writable(&path, false, std::time::Duration::from_millis(5_000))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let version: i64 = tx
+            .connection()
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             9 => {}
             8 => migrate_v8_to_v9(&tx)?,
@@ -342,7 +334,7 @@ impl MemoryStore<'_> {
         }
         let instance = tx.query_row(
             "SELECT instance_id FROM memory_store_meta WHERE id=1",
-            [],
+            (),
             |row| row.get(0),
         )?;
         let seq = i64::try_from(after_seq)
@@ -373,7 +365,7 @@ impl MemoryStore<'_> {
                     let found: Option<(String, String)> = tx
                         .query_row(
                             "SELECT workflow_id,data FROM memory_entries WHERE id=?1",
-                            [entry_id],
+                            params![entry_id],
                             |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .optional()?;
@@ -414,7 +406,7 @@ impl MemoryStore<'_> {
         };
         Ok(Some(conn.query_row(
             "SELECT instance_id FROM memory_store_meta WHERE id=1",
-            [],
+            (),
             |r| r.get(0),
         )?))
     }
@@ -470,7 +462,7 @@ impl MemoryStore<'_> {
         let row: Option<(String, String)> = conn
             .query_row(
                 "SELECT workflow_id,data FROM memory_entries WHERE id=?1",
-                [entry_id],
+                params![entry_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -508,7 +500,7 @@ impl MemoryStore<'_> {
             let row: Option<(String, String)> = tx
                 .query_row(
                     "SELECT workflow_id,data FROM memory_entries WHERE id=?1",
-                    [entry_id],
+                    params![entry_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;

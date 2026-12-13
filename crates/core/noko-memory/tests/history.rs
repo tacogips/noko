@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod support;
 use noko_clock::SystemClock;
 use noko_memory::store::{MemoryId, MemoryStore, RetirementScope, records::RecordInput};
 use serde_json::json;
@@ -109,7 +110,7 @@ fn history_restores_moves_and_checks_revision() {
 #[test]
 fn version_seven_migrates_existing_records() {
     let dir = tempfile::tempdir().unwrap();
-    let db = rusqlite::Connection::open(dir.path().join("old.sqlite")).unwrap();
+    let db = support::raw(&dir.path().join("old.sqlite"));
     db.execute_batch("CREATE TABLE memory_metadata(id TEXT PRIMARY KEY NOT NULL,data TEXT NOT NULL); CREATE TABLE memory_entries(id INTEGER PRIMARY KEY,workflow_id TEXT NOT NULL,data TEXT NOT NULL); CREATE TABLE memory_entry_references(entry_id INTEGER NOT NULL,referenced_at TEXT NOT NULL); CREATE TABLE memory_record_details(entry_id INTEGER PRIMARY KEY,node_id TEXT,registered_at TEXT NOT NULL,tags TEXT NOT NULL,related_ids TEXT NOT NULL,files TEXT NOT NULL); INSERT INTO memory_entries VALUES(1,'workflow','{\"x\":1}'); INSERT INTO memory_record_details VALUES(1,NULL,'2020-01-01','[]','[]','[]'); PRAGMA user_version=7;").unwrap();
     drop(db);
     let clock = SystemClock;
@@ -120,7 +121,7 @@ fn version_seven_migrates_existing_records() {
         store.show_version(&id, 1, 1).unwrap().record.payload,
         json!({"x":1})
     );
-    let db = rusqlite::Connection::open(dir.path().join("old.sqlite")).unwrap();
+    let db = support::raw(&dir.path().join("old.sqlite"));
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
@@ -129,7 +130,7 @@ fn version_seven_migrates_existing_records() {
     let rows: i64 = db
         .query_row(
             "SELECT count(*) FROM memory_change_log WHERE entry_id=1 AND op='upsert'",
-            [],
+            (),
             |r| r.get(0),
         )
         .unwrap();
@@ -137,7 +138,7 @@ fn version_seven_migrates_existing_records() {
     let instance: String = db
         .query_row(
             "SELECT instance_id FROM memory_store_meta WHERE id=1",
-            [],
+            (),
             |r| r.get(0),
         )
         .unwrap();
@@ -147,7 +148,7 @@ fn version_seven_migrates_existing_records() {
 #[test]
 fn concurrent_version_seven_opens_migrate_only_once() {
     let dir = tempfile::tempdir().unwrap();
-    let db = rusqlite::Connection::open(dir.path().join("old.sqlite")).unwrap();
+    let db = support::raw(&dir.path().join("old.sqlite"));
     db.execute_batch("CREATE TABLE memory_metadata(id TEXT PRIMARY KEY NOT NULL,data TEXT NOT NULL); CREATE TABLE memory_entries(id INTEGER PRIMARY KEY,workflow_id TEXT NOT NULL,data TEXT NOT NULL); CREATE TABLE memory_entry_references(entry_id INTEGER NOT NULL,referenced_at TEXT NOT NULL); CREATE TABLE memory_record_details(entry_id INTEGER PRIMARY KEY,node_id TEXT,registered_at TEXT NOT NULL,tags TEXT NOT NULL,related_ids TEXT NOT NULL,files TEXT NOT NULL); INSERT INTO memory_entries VALUES(1,'workflow','{\"x\":1}'); INSERT INTO memory_record_details VALUES(1,NULL,'2020-01-01','[]','[]','[]'); PRAGMA user_version=7;").unwrap();
     drop(db);
     let root = dir.path().canonicalize().unwrap();
@@ -188,7 +189,7 @@ fn history_applies_before_bound_before_limit() {
         payload: json!(1),
     };
     let record = store.save_record(&id, "workflow", &input).unwrap();
-    let db = rusqlite::Connection::open(root.join("bounded.sqlite")).unwrap();
+    let db = support::raw(&root.join("bounded.sqlite"));
     db.execute_batch("WITH RECURSIVE versions(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM versions WHERE n<1100) INSERT INTO memory_record_versions SELECT 1,n,n-1,(SELECT record_json FROM memory_record_versions WHERE record_id=1 AND version=1) FROM versions;").unwrap();
     let versions = store
         .list_history_before(&id, record.record_id, 2, Some(4))
