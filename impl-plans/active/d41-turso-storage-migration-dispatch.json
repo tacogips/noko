@@ -64,7 +64,7 @@
       },
       {
         "decision": "Amendment 2026-12-14 (blocked-wave-scope-or-contract, round 1): default Cargo target layout (no CARGO_TARGET_DIR override) with authorized target/debug, target/nextest, target/CACHEDIR.TAG artifactRoots and serialized dependsOn across all 13 pending plans",
-        "rationale": "Wave 1 (d41-01-foundation-sqlitex-turso) blocked because Step 6 fanout instructions prohibit overriding CARGO_TARGET_DIR and defer unowned/shared build-output mutations to serial verification. Removing CARGO_TARGET_DIR=target/d41-* from all 13 plans, authorizing exact Cargo default output paths (target/debug, target/nextest, target/CACHEDIR.TAG \u2014 excluding live target/TURSO logs) in writePaths and artifactRoots, and ordering all 13 plans serially via dependsOn guarantees a single-owner serial verification lifecycle with zero CARGO_TARGET_DIR override, zero shared build_directory/CARGO_HOME override, and zero same-level write clashes."
+        "rationale": "Wave 1 (d41-01-foundation-sqlitex-turso) blocked because Step 6 fanout instructions prohibit overriding CARGO_TARGET_DIR and defer unowned/shared build-output mutations to serial verification. Removing CARGO_TARGET_DIR=target/d41-* from all 13 plans, authorizing exact Cargo default output paths (target/debug, target/nextest, target/CACHEDIR.TAG — excluding live target/TURSO logs) in writePaths and artifactRoots, and ordering all 13 plans serially via dependsOn guarantees a single-owner serial verification lifecycle with zero CARGO_TARGET_DIR override, zero shared build_directory/CARGO_HOME override, and zero same-level write clashes."
       },
       {
         "decision": "Amendment 2026-12-14 round 1: checkpoint default Cargo target layout and serial 13-wave dispatch after Wave 1 build-output blocker",
@@ -136,16 +136,12 @@
         "crates/services/noko-graphql/Cargo.toml",
         "crates/services/noko-server/Cargo.toml",
         "crates/tooling/noko-formal-harness/Cargo.toml",
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG",
-        "impl-plans/active/d41-01-foundation-sqlitex-turso.md"
+        "impl-plans/active/d41-01-foundation-sqlitex-turso.md",
+        "target"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG"
+        "target"
       ],
       "acceptanceCriteria": [
         "turso = \"=0.8.4\" (default-features = false, features = [\"pure-rust-crypto\"]) is pinned in root Cargo.toml, zeroize.workspace = true is added to noko-sqlitex and pre-added to noko-store-sqlite, noko-sqlitex = { path = \"../../foundation/noko-sqlitex\" } is promoted from [dev-dependencies] to [dependencies] in crates/core/noko-specialist/Cargo.toml, Cargo.lock is updated, and cargo audit --no-fetch and cargo deny --offline check exit 0.",
@@ -172,16 +168,12 @@
       "writePaths": [
         "crates/core/noko-memory/src",
         "crates/core/noko-memory/tests",
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG",
-        "impl-plans/active/d41-02-memory-turso.md"
+        "impl-plans/active/d41-02-memory-turso.md",
+        "target"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG"
+        "target"
       ],
       "acceptanceCriteria": [
         "BoundIo is implemented in pure safe Rust (unsafe_code = \"forbid\", zero sqlite_plugin code in src/ and tests/) routing etilqs_* temp files to MemoryIO; crates/core/noko-memory/build.rs is preserved untouched until d41-09 removes sqlite-plugin, bindgen, and build.rs atomically.",
@@ -409,16 +401,12 @@
         "tests/run_hidden_worker.rs",
         "tests/serve_autonomy_e2e.rs",
         "tests/work_task_support/mod.rs",
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG",
-        "impl-plans/active/d41-03-session-core-cluster.md"
+        "impl-plans/active/d41-03-session-core-cluster.md",
+        "target"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG"
+        "target"
       ],
       "acceptanceCriteria": [
         "noko-store-sqlite, noko-work, noko-specialist, noko-retention, noko-adapter, noko-graphql, noko-server, noko-formal-harness (storediff/session), noko-runner tests, and session/work/specialist src/ and root tests/ callers are migrated atomically onto noko_sqlitex::turso::*.",
@@ -450,16 +438,12 @@
         "crates/services/noko-knowledge/tests",
         "crates/services/noko-search/src",
         "crates/services/noko-search/tests",
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG",
-        "impl-plans/active/d41-04-knowledge-search-stores.md"
+        "impl-plans/active/d41-04-knowledge-search-stores.md",
+        "target"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG"
+        "target"
       ],
       "acceptanceCriteria": [
         "noko-knowledge and noko-search are migrated completely onto noko_sqlitex::turso::* with zero rusqlite references in src/ and tests/.",
@@ -494,16 +478,12 @@
         "bins/noko-apple/src",
         "bins/noko-apple-reader/src",
         "bins/noko-instagram-reader/src",
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG",
-        "impl-plans/active/d41-05-web-x-apple-plugins.md"
+        "impl-plans/active/d41-05-web-x-apple-plugins.md",
+        "target"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG"
+        "target"
       ],
       "acceptanceCriteria": [
         "noko-plugin-web-{store,cli}, noko-plugin-x-read, and noko-plugin-apple-{mail,notifications} are migrated onto noko_sqlitex::turso::* with zero rusqlite references in src/ and tests/.",
@@ -530,16 +510,12 @@
         "crates/services/noko-tasks/tests",
         "src/composition/instances/tui_snapshot.rs",
         "tests/serve_autonomy_e2e.rs",
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG",
-        "impl-plans/active/d41-06-tasks-store-and-snapshot.md"
+        "impl-plans/active/d41-06-tasks-store-and-snapshot.md",
+        "target"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG"
+        "target"
       ],
       "acceptanceCriteria": [
         "crates/services/noko-tasks, src/composition/instances/tui_snapshot.rs, and tests/serve_autonomy_e2e.rs are migrated atomically onto noko_sqlitex::turso::*.",
@@ -587,16 +563,12 @@
         "tests/mesh_composition_wiring.rs",
         "tests/mesh_e2e.rs",
         "tests/send_escalation.rs",
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG",
-        "impl-plans/active/d41-07-bot-orchestrator-mesh.md"
+        "impl-plans/active/d41-07-bot-orchestrator-mesh.md",
+        "target"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG"
+        "target"
       ],
       "acceptanceCriteria": [
         "noko-bot, noko-orchestrator, noko-mesh, all 11 owned src/ callers, and all 7 owned root tests/ integration suites are migrated onto noko_sqlitex::turso::*.",
@@ -625,16 +597,12 @@
         "crates/plugins/webhooky/cli/src",
         "bins/noko-webhooky/src",
         "crates/tooling/noko-formal-harness/src/adapters/plugins_swa/webhooky_security.rs",
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG",
-        "impl-plans/active/d41-08-webhooky-plugin-and-harness.md"
+        "impl-plans/active/d41-08-webhooky-plugin-and-harness.md",
+        "target"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG"
+        "target"
       ],
       "acceptanceCriteria": [
         "noko-plugin-webhooky-{verify,cli}, bins/noko-webhooky, and crates/tooling/noko-formal-harness/src/adapters/plugins_swa/webhooky_security.rs are migrated atomically onto noko_sqlitex::turso::* with multiprocess_wal: true.",
@@ -681,16 +649,12 @@
         "crates/services/noko-orchestrator/Cargo.toml",
         "crates/services/noko-search/Cargo.toml",
         "crates/services/noko-tasks/Cargo.toml",
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG",
-        "impl-plans/active/d41-09-promote-facade-and-remove-sqlite.md"
+        "impl-plans/active/d41-09-promote-facade-and-remove-sqlite.md",
+        "target"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG"
+        "target"
       ],
       "acceptanceCriteria": [
         "noko-sqlitex is promoted to top-level Turso API (including snapshot.rs, updating $crate::turso::ToSql -> $crate::ToSql inside macro_rules! __noko_turso_params, with temporary 1-line pub use crate as turso; alias), all legacy SQLite code is deleted, and crates/foundation/noko-sqlitex/tests/ (including tests/turso_compat/) is cleaned of noko_sqlitex::turso::.",
@@ -729,16 +693,12 @@
         "crates/core/noko-specialist/tests",
         "crates/core/noko-retention/src",
         "crates/core/noko-retention/tests",
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG",
-        "impl-plans/active/d41-10a-clean-imports-core.md"
+        "impl-plans/active/d41-10a-clean-imports-core.md",
+        "target"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG"
+        "target"
       ],
       "acceptanceCriteria": [
         "Zero noko_sqlitex::turso:: references remain across noko-memory, noko-store-sqlite, noko-work, noko-specialist, and noko-retention.",
@@ -877,16 +837,12 @@
         "bins/noko-apple/src",
         "bins/noko-apple-reader/src",
         "bins/noko-instagram-reader/src",
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG",
-        "impl-plans/active/d41-10b-clean-imports-services-plugins.md"
+        "impl-plans/active/d41-10b-clean-imports-services-plugins.md",
+        "target"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG"
+        "target"
       ],
       "acceptanceCriteria": [
         "Zero noko_sqlitex::turso:: references remain across crates/services/, crates/plugins/, and bins/.",
@@ -1031,16 +987,12 @@
         "tests/send_escalation.rs",
         "tests/serve_autonomy_e2e.rs",
         "tests/work_task_support/mod.rs",
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG",
-        "impl-plans/active/d41-10c-clean-imports-root-and-harness.md"
+        "impl-plans/active/d41-10c-clean-imports-root-and-harness.md",
+        "target"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG"
+        "target"
       ],
       "acceptanceCriteria": [
         "Zero noko_sqlitex::turso:: references remain across src/, tests/, crates/tooling/, and crates/core/noko-runner/.",
@@ -1063,16 +1015,12 @@
         "crates/foundation/noko-sqlitex/src/lib.rs",
         "design-docs/specs/dependencies.md",
         "impl-plans/README.md",
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG",
-        "impl-plans/active/d41-11-final-integration-gate.md"
+        "impl-plans/active/d41-11-final-integration-gate.md",
+        "target"
       ],
       "sharedPaths": [],
       "artifactRoots": [
-        "target/debug",
-        "target/nextest",
-        "target/CACHEDIR.TAG"
+        "target"
       ],
       "acceptanceCriteria": [
         "Temporary pub use crate as turso; alias is removed from crates/foundation/noko-sqlitex/src/lib.rs.",

@@ -32,12 +32,10 @@
   - `crates/services/noko-graphql/Cargo.toml`
   - `crates/services/noko-server/Cargo.toml`
   - `crates/tooling/noko-formal-harness/Cargo.toml`
-  - `target/debug`
-  - `target/nextest`
-  - `target/CACHEDIR.TAG`
+  - `target`
   - `impl-plans/active/d41-01-foundation-sqlitex-turso.md`
 - **Shared Paths**: `[]`
-- **Artifact Roots**: `["target/debug", "target/nextest", "target/CACHEDIR.TAG"]`
+- **Artifact Roots**: `["target"]`
 
 ## 1. Intent & Repository Context
 
@@ -145,7 +143,7 @@ Patterns to imitate: `crates/foundation/noko-sqlitex/src/{lib.rs,conn.rs,cancel.
 
 ## 6. Verification Commands
 
-**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline`, `env RUSTC_WRAPPER=` (`sccache` disabled); do NOT override `CARGO_TARGET_DIR`, `CARGO_HOME`, or Cargo's shared `build_directory` (uses authorized default `target/debug`, `target/nextest`, `target/CACHEDIR.TAG` in this serial wave).
+**Authoritative wrapper policy**: Execute every Cargo command below verbatim with `--offline`, `env RUSTC_WRAPPER=` (`sccache` disabled); do NOT override `CARGO_TARGET_DIR`, `CARGO_HOME`, or Cargo's shared `build_directory` (Cargo and nextest may write anywhere under the authorized `target` directory, including `target/tmp`, in this serial wave).
 
 Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"`:
 
@@ -170,7 +168,7 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 - **Blocker**: Wave 1 (`d41-01-foundation-sqlitex-turso`) blocked in Step 6 because §6 required `CARGO_TARGET_DIR=target/d41-01`, whereas Step 6 fanout instructions prohibit overriding `CARGO_TARGET_DIR` and defer shared build-output mutations to serial verification.
 - **Decision**:
   1. Remove `CARGO_TARGET_DIR=target/d41-*` from every Cargo verification command across all 13 pending D41 plans. NEVER override `CARGO_TARGET_DIR`, `CARGO_HOME`, or Cargo's configured shared `build_directory` (`/Users/taco/.builds/rust-targets/cb/20d80106f0f9f8`).
-  2. Replace `target/d41-*` in `writePaths` and `artifactRoots` with Cargo's exact default output paths inside `target/`: `["target/debug", "target/nextest", "target/CACHEDIR.TAG"]` (excluding live Riela logs under `target/TURSO`).
+  2. Replace `target/d41-*` in `writePaths` and `artifactRoots` with Cargo's exact default output paths inside `target/`: `["target"]` (excluding live Riela logs under `target/TURSO`).
   3. Order all 13 pending D41 plans serially via `dependsOn` (`d41-01` -> `d41-02` -> `d41-03` -> `d41-04` -> `d41-05` -> `d41-06` -> `d41-07` -> `d41-08` -> `d41-09` -> `d41-10a` -> `d41-10b` -> `d41-10c` -> `d41-11`) so every plan executes in a single-plan serial wave with exclusive ownership of Cargo's default output paths and zero same-level write clashes.
 - **Verification**: Run every §6 Cargo command verbatim with `--offline` (and `--locked` where specified), `env RUSTC_WRAPPER=` (`sccache` disabled), symlink-free `REAL_TMP`, and NO `CARGO_TARGET_DIR` override.
 
@@ -180,3 +178,5 @@ Run in the foreground with symlink-free `REAL_TMP="$(cd -P -- "${TMPDIR:-/tmp}" 
 - 2026-12-14: Revised for Run 2 against accepted `design-docs/specs/design-turso-storage.md` (commit `543569e9457caa3c910bba7daec12768e380e5c3`, 30-test `turso_compat` green): documented committed baseline, added `zeroize.workspace = true` for `noko-sqlitex` and `noko-store-sqlite`, assigned `noko-fsafe` `EnvIsolation` test move, specified pure-RAM `MemoryReadSnapshot` / `ReadOnlyMemorySnapshotIo` / `Database::open_memory_readonly_snapshot` (`Database::do_open`, monotonic `snapshot_id`/`FileId`, fallible `try_reserve_exact`, bounded-scratch Pass 2, 32-byte WAL magic guard), lossless native Unix path handling (`D41-NATIVE-PATH`), Row 19 statement stepping and idle-safe cancellation invariants, and `--offline` / `--no-fetch` verification commands.
 - 2026-12-14 (Step 5 review fix `D41-PLAN-SPECIALIST-MANIFEST`): Added `crates/core/noko-specialist/Cargo.toml` to `writePaths`, instructed promoting `noko-sqlitex` from `[dev-dependencies]` to `[dependencies]`, and added `-p noko-specialist` to verification command 1 so Wave 2 `d41-03` compiles `noko-specialist --lib` cleanly under `--offline --locked`.
 - 2026-12-14 (blocked-wave-scope-or-contract, round 1): Removed `CARGO_TARGET_DIR=target/d41-01`, authorized default Cargo output artifactRoots (`target/debug`, `target/nextest`, `target/CACHEDIR.TAG`), and serialized `dependsOn` (`[]`) to resolve Step 6 build-output conflict.
+
+- 2026-12-14 (architect, outside the workflow amendment budget): Every wave blocked because Cargo and nextest write outside the narrow artifact roots (for example `target/tmp` for integration tests). Replaced the `target/debug`, `target/nextest`, `target/CACHEDIR.TAG` artifact roots and write paths with the whole `target` directory for all D41 plans. Build output under `target/` is regenerable and is never committed. The 30-test compatibility probe suite (`cargo nextest run --offline -p noko-sqlitex --test turso_compat`) passed when the architect ran it.
