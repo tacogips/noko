@@ -323,6 +323,24 @@ fn json_jsonb_functions_and_digest_byte_length_boundaries() {
         .unwrap(),
         "text"
     );
+    let p15_rows = query_rows(
+        &conn,
+        r#"SELECT json_array(d), json_array(json(d)) FROM (SELECT json('{"k":1}') AS d)"#,
+    )
+    .unwrap();
+    assert_eq!(p15_rows.len(), 1);
+    let (p15_unwrapped, p15_retagged) = match (p15_rows[0].first(), p15_rows[0].get(1)) {
+        (Some(Value::Text(a)), Some(Value::Text(b))) => (a.as_str(), b.as_str()),
+        other => panic!("expected two text JSON values for P15 probe, got {other:?}"),
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(p15_unwrapped).unwrap(),
+        serde_json::json!(["{\"k\":1}"])
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(p15_retagged).unwrap(),
+        serde_json::json!([{"k":1}])
+    );
 
     // Digest kv_entries(value_json BLOB) exact byte-length boundary checks (ASCII + multibyte "あ").
     exec(

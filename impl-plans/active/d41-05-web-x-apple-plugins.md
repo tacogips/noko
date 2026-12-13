@@ -59,7 +59,7 @@ Patterns to imitate: `crates/plugins/web/store/src/lib.rs`, `crates/plugins/x/re
 
 ### 3.2 `crates/plugins/x/read/src/digest/state.rs` (`D41-DIGEST-JSONB`)
 - Migrate `open_db` and `StateStorage::Kv::{read,write}` onto `noko_sqlitex::turso::*` (`require_jsonb = true`, `nofollow = true`, `multiprocess_wal = false` for private scratch DB).
-- Retain `INSERT ... VALUES (?1,?2,jsonb(?3),?4,?4) ...` and `SELECT (SELECT CASE WHEN length(value_json) <= ?3 THEN json(value_json) END ...)` and Rust `payload.len() <= STATE_BYTES` unchanged (proven byte-for-byte identical binary JSONB BLOBs on Turso `0.8.4`).
+- Retain `INSERT ... VALUES (?1,?2,jsonb(?3),?4,?4) ...` and `SELECT (SELECT CASE WHEN length(value_json) <= ?3 THEN json(value_json) END ...)` and Rust `payload.len() <= STATE_BYTES` unchanged (verified binary JSONB `BLOB` storage class, exact byte lengths, and `STATE_BYTES` selection outcomes on Turso `0.8.4`).
 - In `StateStorage::Kv::write`: replace `db.connection().pragma_update(None, "journal_mode", "DELETE")` with a verified `PRAGMA wal_checkpoint(TRUNCATE)` query asserting `busy == 0 && log == checkpointed` and scratch WAL size `== 0` before dropping `db`, reading `state.sqlite` bytes, and calling `directory.write_atomic(&leaf, &data, 0o600)`.
 
 ### 3.3 `crates/plugins/apple/{mail,notifications}`

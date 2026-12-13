@@ -4,7 +4,7 @@
   "implementationBranch": "feat/turso-storage-migration",
   "baseBranch": "main",
   "remote": "origin",
-  "originalHead": "4bfcf11f97832b10a97223d29255cc595c7b9082",
+  "originalHead": "644d1559b7a58b2e015c251f6e9d5409014ee5c7",
   "designDocPaths": [
     "design-docs/specs/design-turso-storage.md",
     "design-docs/specs/architecture.md",
@@ -14,7 +14,7 @@
   ],
   "evidenceRoot": "tmp/d41-turso-storage-migration",
   "reviewContext": {
-    "issueReference": "D41 / Owner decision 2026-12-13 (turso-storage-migration, run 2)",
+    "issueReference": "D41-turso-storage-migration",
     "userProblem": "Migrate noko's embedded storage engine from SQLite (rusqlite =0.43.0, bundled, plus sqlite-plugin and noko-memory's direct bindgen build script) to Turso (turso = \"=0.8.4\", pure-rust-crypto) behind a single synchronous noko-sqlitex facade so that Turso is the sole embedded storage engine across the workspace with zero silently weakened durability, isolation, authorization, or physical data-scrubbing guarantees.",
     "requiredOutcomes": [
       "Accepted design document design-docs/specs/design-turso-storage.md (commit 543569e9457caa3c910bba7daec12768e380e5c3) records the probe-verified compatibility matrix for turso = \"=0.8.4\" backed by 30 committed cargo-nextest probes in crates/foundation/noko-sqlitex/tests/turso_compat/, chosen gap mitigations, experimental feature register, and 0 blocked stores.",
@@ -73,6 +73,10 @@
       {
         "decision": "Amendment 2026-12-14 round 2: authorize whole target directory as artifactRoots across all 13 D41 plans",
         "rationale": "Blocked plan d41-01-foundation-sqlitex-turso (and subsequent waves under wave-005) failed fanout output bounds when Cargo and nextest wrote target/tmp (CARGO_TARGET_TMPDIR) outside the narrow target/debug, target/nextest, and target/CACHEDIR.TAG subpaths. Architect commit 5d4bd5c9f99b5622c686595ceed097c277a89cda expanded writePaths and artifactRoots to [\"target\"] across all 13 serial D41 plans while preserving originalHead (4bfcf11f97832b10a97223d29255cc595c7b9082), taskId, evidenceRoot, and stable plan IDs; Step 5 review (comm-000074) accepted 5d4bd5c9f99b5622c686595ceed097c277a89cda."
+      },
+      {
+        "decision": "Run 3 checkpoint baseline at HEAD 644d1559b7a58b2e015c251f6e9d5409014ee5c7 with committed P15 JSON subtype probe assertions and aligned design/plan wording",
+        "rationale": "Run 3 resumes from HEAD 644d1559b7a58b2e015c251f6e9d5409014ee5c7 (which already landed zeroize.workspace in noko-sqlitex and noko-store-sqlite, noko-sqlitex promotion in noko-specialist, whole_file_lock_conflicts_across_processes relocation to noko-fsafe/tests/shared_wal_lock.rs, partial unwired src/turso/* drafts, and Linux-only verification via target/zig-cross/run-linux-tests.sh), adds exact parsed-value P15 JSON subtype assertions to crates/foundation/noko-sqlitex/tests/turso_compat/features_and_gaps.rs, narrows Row 14 / JSONB parity wording in design-docs/specs/design-turso-storage.md and d41-05, and updates d41-01/d41-03/d41-10b/d41-10c to match Run 3 state and artifactRoots=[\"target\"]."
       }
     ],
     "intentionalTradeoffs": [
@@ -96,6 +100,7 @@
       "Online in-place VACUUM concurrently with experimental_multiprocess_wal peers."
     ],
     "sourcePaths": [
+      "crates/foundation/noko-sqlitex/tests/turso_compat/features_and_gaps.rs",
       "design-docs/specs/design-turso-storage.md",
       "design-docs/specs/architecture.md",
       "design-docs/specs/decisions.md",

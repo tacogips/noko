@@ -12,7 +12,7 @@
   - **Depends On**: `d41-09-promote-facade-and-remove-sqlite.md`
   - **Parallel Siblings (Wave 5)**: `d41-10a-clean-imports-core.md`, `d41-10c-clean-imports-root-and-harness.md`
   - **Next (Wave 6)**: `d41-11-final-integration-gate.md`
-- **Write Paths**: See manifest `plans[d41-10b-clean-imports-services-plugins].writePaths` (exact validated set covering `crates/services/noko-{tasks,knowledge,search,bot,orchestrator,mesh}/{src,tests}`, ALL `d41-03`-owned files in `crates/services/{noko-adapter,noko-graphql,noko-server}` including `crates/services/noko-graphql/tests/handover_disk/helpers.rs`, `crates/plugins/{web,webhooky,x/read,apple}` source/test dirs, and `bins/noko-{web,webhooky,x-reader,apple,apple-reader,instagram-reader}`, artifact roots `target/debug`, `target/nextest`, `target/CACHEDIR.TAG`, plus `impl-plans/active/d41-10b-clean-imports-services-plugins.md`).
+- **Write Paths**: See manifest `plans[d41-10b-clean-imports-services-plugins].writePaths` (exact validated set covering `crates/services/noko-{tasks,knowledge,search,bot,orchestrator,mesh}/{src,tests}`, ALL `d41-03`-owned files in `crates/services/{noko-adapter,noko-graphql,noko-server}` including `crates/services/noko-graphql/tests/handover_disk/helpers.rs`, `crates/plugins/{web,webhooky,x/read,apple}` source/test dirs, and `bins/noko-{web,webhooky,x-reader,apple,apple-reader,instagram-reader}`, artifact root `target`, plus `impl-plans/active/d41-10b-clean-imports-services-plugins.md`).
 - **Shared Paths**: `[]`
 - **Artifact Roots**: `["target"]`
 
