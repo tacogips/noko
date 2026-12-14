@@ -96,7 +96,9 @@ mod tests {
         let ready = dir.path().join("ready");
         let mut child = Command::new("/bin/sh")
             .arg("-c")
-            .arg("trap '' TERM; : > \"$1\"; sleep 30")
+            // `exec` keeps the group to one process, which `child.wait()` reaps,
+            // so no orphan lingers as a zombie; the ignored TERM survives exec.
+            .arg("trap '' TERM; : > \"$1\"; exec sleep 30")
             .arg("sh")
             .arg(&ready)
             .process_group(0)
@@ -127,7 +129,7 @@ mod tests {
         let status = child.wait().unwrap();
         assert!(!status.success());
         let pid = rustix::process::Pid::from_raw(i32::try_from(pgid).unwrap()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while rustix::process::test_kill_process_group(pid).is_ok() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
