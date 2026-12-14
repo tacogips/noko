@@ -11,7 +11,7 @@ Implement a coherent change, including relevant regression coverage. Follow the 
 Use native diagnostics from an existing rust-analyzer session if available. When syntax is uncertain, this optional stable parser check reads only the changed file and discards formatted output. Run it from the project root with `changed_file` set to the changed path and the package edition selected.
 
 ```sh
-mise exec -- rustfmt --edition 2021 --emit stdout < "$changed_file" > /dev/null
+mise exec -- rustfmt --edition 2024 --emit stdout < "$changed_file" > /dev/null
 ```
 
 Success only establishes that rustfmt accepted the input. Macro bodies, module resolution, types and borrows still need compiler verification. Avoid starting a new language server or running Cargo on each edit. If a compiler question blocks progress, run the narrowest check that resolves it.

@@ -14,7 +14,7 @@
   "codexAgentReferences": [],
   "repositoryAgentReferences": {
     "rustImplementation": ".claude/agents/rust-coding.md",
-    "independentVerification": ".claude/agents/check-and-test-after-modify.md",
+    "independentVerification": ".claude/agents/rust-coding.md",
     "rustStandards": ".codex/skills/rust-coding-standards/SKILL.md"
   },
   "evidenceRoot": "tmp/impl-05-cont-pkg-registry",
