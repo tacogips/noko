@@ -105,8 +105,11 @@ async fn scenario(name: &str) {
         Arc::new(noko_clock::SystemClock),
     )
     .unwrap();
+    // Liveness bound only. Initialization starts two interpreter processes and,
+    // in the failing scenario, also waits out the termination grace period of a
+    // descendant that ignores SIGTERM; under full-suite load 10 s was exceeded.
     let opened = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(30),
         executor.open_session(config(Vendor::CursorAcp), Arc::new(Client)),
     )
     .await
