@@ -296,10 +296,10 @@ lock = open('descendant.lock', 'w')
 fcntl.flock(lock, fcntl.LOCK_EX)
 open('descendant-ready', 'w').close()
 time.sleep(300)
-'''])
+'''], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 lock = open('parent.lock', 'w')
 fcntl.flock(lock, fcntl.LOCK_EX)
-deadline = time.monotonic() + 5
+deadline = time.monotonic() + 20
 while not os.path.exists('descendant-ready'):
     if time.monotonic() >= deadline: raise RuntimeError('descendant did not start')
     time.sleep(0.01)

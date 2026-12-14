@@ -45,10 +45,10 @@ lock = open('descendant.lock', 'w')
 fcntl.flock(lock, fcntl.LOCK_EX)
 open('descendant-ready', 'w').close()
 time.sleep(300)
-'''])
+'''], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 lock = open('parent.lock', 'w')
 fcntl.flock(lock, fcntl.LOCK_EX)
-deadline = time.monotonic() + 5
+deadline = time.monotonic() + 20
 while not os.path.exists('descendant-ready'):
     if time.monotonic() > deadline: raise RuntimeError('descendant did not start')
     time.sleep(0.01)
@@ -95,6 +95,12 @@ while True: time.sleep(1)
     path
 }
 
+// A liveness guard against hangs, not a behavioural assertion. Initialization
+// starts two interpreter processes and can wait out the termination grace of a
+// descendant that ignores SIGTERM; a prompt can also spend that grace in close.
+// The bound must stay far above that under full-suite load.
+const LIVENESS_BOUND: Duration = Duration::from_secs(30);
+
 async fn scenario(name: &str) {
     let dir = tempfile::tempdir().unwrap();
     let path = launcher(dir.path(), name);
@@ -105,11 +111,8 @@ async fn scenario(name: &str) {
         Arc::new(noko_clock::SystemClock),
     )
     .unwrap();
-    // Liveness bound only. Initialization starts two interpreter processes and,
-    // in the failing scenario, also waits out the termination grace period of a
-    // descendant that ignores SIGTERM; under full-suite load 10 s was exceeded.
     let opened = tokio::time::timeout(
-        Duration::from_secs(30),
+        LIVENESS_BOUND,
         executor.open_session(config(Vendor::CursorAcp), Arc::new(Client)),
     )
     .await
@@ -137,7 +140,7 @@ async fn scenario(name: &str) {
             events: Mutex::new(vec![]),
         };
         let result = tokio::time::timeout(
-            Duration::from_secs(10),
+            LIVENESS_BOUND,
             session.prompt(CancellationToken::new(), input(), &sink),
         )
         .await
