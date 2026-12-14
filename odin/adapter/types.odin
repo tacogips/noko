@@ -1,0 +1,297 @@
+package adapter
+
+// Public contract of the Noko worker-step adapter (design.md section 4).
+//
+// Ownership. The caller owns the allocator `a`, the step, launch, limits,
+// authorization, driver context, sink and cancel contexts through every call.
+// The adapter allocates nothing itself. The only memory a Step_Outcome owns is
+// `result_text`, moved out of the Miko outcome. Pair every run_step with
+// free_step_outcome using the same allocator.
+
+import "core:mem"
+import agent "../../vendor/miko/agent"
+
+Route :: enum u8 {
+	Unspecified,
+	Claude_Code,
+}
+
+Permission :: enum u8 {
+	Unspecified,
+	Deny_All,
+}
+
+Feature :: enum u8 {
+	Mcp,
+	Web_Search,
+	Session_Resume,
+	Session_Reuse,
+	Output_Schema,
+	Images,
+	Effort,
+	Extra_Arguments,
+	Provider_Override,
+	Authored_Environment,
+}
+
+Auth_State :: enum u8 {
+	Fresh,
+	In_Flight,
+	Spent,
+}
+
+Step_Identity :: struct {
+	workflow_execution_id, step_id, node_id: string,
+	execution_index:                         u32,
+}
+
+// Issued by the host for exactly one dispatch. The adapter alone changes `state`.
+// Pass it only by pointer. A copy of a Fresh value is a second capability, and
+// the adapter cannot detect it (design.md section 5, review R8).
+Authorization :: struct {
+	identity:   Step_Identity,
+	route:      Route,
+	permission: Permission, // ceiling granted by the host
+	state:      Auth_State,
+}
+
+authorize :: proc(identity: Step_Identity, route: Route, permission: Permission) -> Authorization {
+	return Authorization{identity = identity, route = route, permission = permission, state = .Fresh}
+}
+
+// Authored, untrusted. Borrowed through return.
+Step :: struct {
+	identity:      Step_Identity,
+	route:         Route,
+	permission:    Permission, // must be stated; the zero value is rejected
+	model:         string, // optional
+	prompt:        string,
+	system_prompt: string, // optional
+	tools:         agent.Tool_Policy, // only the zero value .NoTools is accepted
+	requested:     bit_set[Feature;u16], // set by the host decoder; must be empty
+}
+
+// Host-owned, trusted. Borrowed through return.
+Launch :: struct {
+	executable:  string, // absolute path, never a bare name
+	working_dir: string, // absolute path
+	env:         []agent.Env_Entry, // explicit, nonempty
+}
+
+Limits :: struct {
+	deadline_ms:      u64, // 0 selects 1 800 000; valid 1 ..= 86 399 000
+	max_result_bytes: u64, // 0 selects 8 388 608; valid 1 ..= 33 554 432
+	max_stream_bytes: u64, // 0 selects 33 554 432; valid 1 ..= 67 108 864 and >= 2 * max_result_bytes
+	max_events:       u32, // 0 selects 262 144; valid 1 ..= 16 777 216
+}
+
+// Monotonic milliseconds. A nil `now_ms` selects the core:time tick clock.
+Clock :: struct {
+	ctx:    rawptr,
+	now_ms: proc(ctx: rawptr) -> u64,
+}
+
+DEFAULT_DEADLINE_MS :: 1_800_000
+MAX_DEADLINE_MS :: 86_399_000
+DEFAULT_RESULT_BYTES :: 8_388_608
+MAX_RESULT_BYTES :: 33_554_432
+DEFAULT_STREAM_BYTES :: 33_554_432
+MAX_STREAM_BYTES :: 67_108_864
+DEFAULT_EVENTS :: 262_144
+MAX_EVENTS :: 16_777_216
+
+MAX_PROMPT_BYTES :: 1_048_576
+MAX_IDENTITY_BYTES :: 256
+MAX_MODEL_BYTES :: 128
+MAX_EXECUTABLE_BYTES :: 4096
+MAX_WORKING_DIR_BYTES :: 1023
+MAX_ENV_VALUE_BYTES :: 4096
+
+// Reasons, in the order of design.md section 6. None means completed.
+Reason :: enum u8 {
+	None,
+	Duplicate_Dispatch,
+	Authorization_Mismatch,
+	Unsupported_Route,
+	Permission_Required,
+	Permission_Escalation,
+	Tools_Unavailable,
+	Unsupported_Feature,
+	Environment_Not_Allowed,
+	Invalid_Driver,
+	Invalid_Identity,
+	Invalid_Prompt,
+	Invalid_Model,
+	Invalid_Executable,
+	Invalid_Working_Dir,
+	Invalid_Environment,
+	Invalid_Limits,
+	Cancelled,
+	Sink_Closed,
+	Timed_Out,
+	Output_Exceeded,
+	Permission_Denied,
+	Driver_Rejected,
+	Capability_Blocked,
+	Process_Failed,
+	Transport_Failed,
+	Driver_Cancelled,
+	Driver_Internal,
+	Protocol_Failed,
+	Empty_Response,
+	Out_Of_Memory,
+	Cleanup_Failed,
+	Truncated,
+	Refused,
+	Tool_Stop,
+	Unverified,
+	Invalid_Result,
+	Contract_Violation,
+}
+
+Category :: enum u8 {
+	None,
+	Invalid_Input,
+	Policy_Blocked,
+	Cancelled,
+	Timeout,
+	Provider_Error,
+	Invalid_Output,
+	Internal,
+}
+
+Stop_Class :: enum u8 {
+	Absent,
+	Completed,
+	Truncated,
+	Refused,
+	Tool,
+	Unrecognized,
+}
+
+Evidence :: enum u8 {
+	Admitted,
+	Opened,
+	Prompt_Ok,
+	Closed_Ok,
+	Core_Ok,
+	Stop_Ok,
+	Result_Ok,
+	No_Violation,
+	No_Cause,
+}
+
+ALL_EVIDENCE :: bit_set[Evidence;u16]{
+	.Admitted, .Opened, .Prompt_Ok, .Closed_Ok, .Core_Ok, .Stop_Ok, .Result_Ok, .No_Violation, .No_Cause,
+}
+
+// late_events and delivered saturate at max(u32) and never wrap (review R7).
+Counts :: struct {
+	opens, prompts, closes, events: u32,
+	late_events, delivered:         u32,
+	stream_bytes:                   u64,
+}
+
+Step_Outcome :: struct {
+	reason:          Reason, // .None means completed
+	category:        Category,
+	miko_kind:       agent.Error_Kind, // first Miko error observed, else .None
+	code:            i64, // that error's numeric code, else 0
+	stop:            Stop_Class,
+	unknown_outcome: bool,
+	retry_safe:      bool,
+	cleanup_failed:  bool,
+	turn_completed:  bool,
+	result_text:     string, // owned by `a`; empty unless reason == .None
+	usage:           agent.Usage, // zero unless reason == .None
+	evidence:        bit_set[Evidence;u16],
+	counts:          Counts,
+}
+
+// Releases result_text with the allocator that was given to run_step and zeroes
+// the value. A zero value is a no-op.
+free_step_outcome :: proc(outcome: ^Step_Outcome, a: mem.Allocator) {
+	if len(outcome.result_text) > 0 {
+		delete(outcome.result_text, a)
+	}
+	outcome^ = {}
+}
+
+// Exactly "claude-code-agent" selects the Claude Code route.
+parse_route :: proc(id: string) -> (Route, bool) {
+	if id == "claude-code-agent" {
+		return .Claude_Code, true
+	}
+	return .Unspecified, false
+}
+
+reason_category :: proc(r: Reason) -> Category {
+	switch r {
+	case .None:
+		return .None
+	case .Duplicate_Dispatch, .Authorization_Mismatch, .Unsupported_Route, .Permission_Required,
+	     .Permission_Escalation, .Tools_Unavailable, .Unsupported_Feature, .Environment_Not_Allowed,
+	     .Permission_Denied, .Capability_Blocked, .Tool_Stop:
+		return .Policy_Blocked
+	case .Invalid_Driver, .Invalid_Identity, .Invalid_Prompt, .Invalid_Model, .Invalid_Executable,
+	     .Invalid_Working_Dir, .Invalid_Environment, .Invalid_Limits, .Driver_Rejected:
+		return .Invalid_Input
+	case .Cancelled, .Sink_Closed:
+		return .Cancelled
+	case .Timed_Out:
+		return .Timeout
+	case .Output_Exceeded, .Protocol_Failed, .Empty_Response, .Truncated, .Unverified, .Invalid_Result:
+		return .Invalid_Output
+	case .Process_Failed, .Transport_Failed, .Driver_Cancelled, .Driver_Internal, .Cleanup_Failed, .Refused:
+		return .Provider_Error
+	case .Out_Of_Memory, .Contract_Violation:
+		return .Internal
+	}
+	return .Internal
+}
+
+// Static literal per reason. No driver message, prompt, environment value, path,
+// model name or session id is ever copied into an outcome or a diagnostic.
+reason_message :: proc(r: Reason) -> string {
+	switch r {
+	case .None:                    return "completed"
+	case .Duplicate_Dispatch:      return "authorization already used"
+	case .Authorization_Mismatch:  return "step does not match its authorization"
+	case .Unsupported_Route:       return "route is not supported"
+	case .Permission_Required:     return "permission must be stated"
+	case .Permission_Escalation:   return "permission exceeds the grant"
+	case .Tools_Unavailable:       return "tools are not available"
+	case .Unsupported_Feature:     return "requested feature is not supported"
+	case .Environment_Not_Allowed: return "environment name is not allowed"
+	case .Invalid_Driver:          return "driver callbacks are missing"
+	case .Invalid_Identity:        return "step identity is invalid"
+	case .Invalid_Prompt:          return "prompt is invalid"
+	case .Invalid_Model:           return "model is invalid"
+	case .Invalid_Executable:      return "executable is invalid"
+	case .Invalid_Working_Dir:     return "working directory is invalid"
+	case .Invalid_Environment:     return "environment is invalid"
+	case .Invalid_Limits:          return "limits are invalid"
+	case .Cancelled:               return "cancelled by the host"
+	case .Sink_Closed:             return "event sink closed"
+	case .Timed_Out:               return "deadline expired"
+	case .Output_Exceeded:         return "output limit exceeded"
+	case .Permission_Denied:       return "driver requested a permission"
+	case .Driver_Rejected:         return "driver rejected the request"
+	case .Capability_Blocked:      return "driver capability blocked"
+	case .Process_Failed:          return "agent process failed"
+	case .Transport_Failed:        return "agent transport failed"
+	case .Driver_Cancelled:        return "driver reported cancellation"
+	case .Driver_Internal:         return "driver internal error"
+	case .Protocol_Failed:         return "agent protocol failure"
+	case .Empty_Response:          return "agent returned no text"
+	case .Out_Of_Memory:           return "out of memory"
+	case .Cleanup_Failed:          return "session cleanup failed"
+	case .Truncated:               return "answer was truncated"
+	case .Refused:                 return "agent refused the request"
+	case .Tool_Stop:               return "agent stopped for a tool"
+	case .Unverified:              return "stop reason is missing or unknown"
+	case .Invalid_Result:          return "result text is not valid UTF-8"
+	case .Contract_Violation:      return "call order contract violated"
+	}
+	return "unknown reason"
+}

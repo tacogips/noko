@@ -1,0 +1,371 @@
+package adapter
+
+// Effect shell (design.md section 7). The only place that calls the driver, the
+// sink, the cancel poll, the clock and agent.run_turn. Every decision it acts on
+// is the return value of a machine procedure.
+//
+// One Run lives on the stack of run_step. It is lent to Miko as the handle of a
+// wrapper driver. The adapter never calls an allocator: Miko allocates from `a`.
+
+import "core:mem"
+import "core:time"
+import "core:unicode/utf8"
+import agent "../../vendor/miko/agent"
+
+WARNING_TEXT :: "agent warning"
+DENIED_TEXT :: "permission request denied"
+
+// What the shell keeps of one driver error. The message is never retained.
+@(private)
+Diag :: struct {
+	kind:      agent.Error_Kind,
+	code:      i64,
+	unknown:   bool,
+	retryable: bool,
+}
+
+@(private)
+Run :: struct {
+	m:            Machine,
+	inner:        agent.Driver,
+	inner_handle: rawptr,
+	core_sink:    agent.Event_Sink, // Miko's sink, valid during the wrapped prompt
+	host_sink:    agent.Event_Sink,
+	host_cancel:  agent.Cancel,
+	clock:        Clock,
+	origin:       time.Tick,
+	deadline_ms:  u64,
+	open_diag:    Diag,
+	prompt_diag:  Diag,
+	close_diag:   Diag,
+}
+
+// agent.run_turn, or a stand-in in tests.
+@(private)
+Core_Proc :: #type proc(
+	driver: agent.Driver,
+	config: agent.Session_Config,
+	input: agent.Turn_Input,
+	sink: agent.Event_Sink,
+	cancel: agent.Cancel,
+	a: mem.Allocator,
+) -> agent.Outcome
+
+@(private)
+diag_of :: proc(e: agent.Agent_Error) -> Diag {
+	return Diag{kind = e.kind, code = e.code, unknown = e.unknown_outcome, retryable = e.retryable}
+}
+
+// The error handed back to Miko carries no message, so nothing from the driver
+// is copied into the outcome.
+@(private)
+plain_error :: proc(e: agent.Agent_Error) -> agent.Agent_Error {
+	return agent.Agent_Error{kind = e.kind, code = e.code, unknown_outcome = e.unknown_outcome, retryable = e.retryable}
+}
+
+@(private)
+read_clock :: proc(r: ^Run) -> u64 {
+	if r.clock.now_ms != nil {
+		return r.clock.now_ms(r.clock.ctx)
+	}
+	return u64(time.duration_milliseconds(time.tick_since(r.origin)))
+}
+
+// --- wrapper driver ----------------------------------------------------------------
+
+@(private = "file")
+wrap_open :: proc(
+	ctx: rawptr,
+	config: agent.Session_Config,
+	cancel: agent.Cancel,
+	scratch: mem.Allocator,
+) -> (
+	handle: rawptr,
+	err: agent.Agent_Error,
+) {
+	r := (^Run)(ctx)
+	if !machine_open_start(&r.m) {
+		return nil, agent.Agent_Error{kind = .Internal}
+	}
+	inner_handle, inner_err := r.inner.open(r.inner.ctx, config, cancel, scratch)
+	if inner_err.kind == .None && inner_handle == nil {
+		// A success without a handle cannot be closed or prompted.
+		inner_err = agent.Agent_Error{kind = .Protocol}
+	}
+	r.open_diag = diag_of(inner_err)
+	machine_open_done(&r.m, inner_err.kind)
+	if inner_err.kind != .None {
+		return nil, plain_error(inner_err)
+	}
+	r.inner_handle = inner_handle
+	return rawptr(r), {}
+}
+
+@(private = "file")
+wrap_prompt :: proc(
+	handle: rawptr,
+	input: agent.Turn_Input,
+	attempt: u32,
+	sink: agent.Event_Sink,
+	cancel: agent.Cancel,
+	scratch: mem.Allocator,
+) -> (
+	result: agent.Turn_Result,
+	err: agent.Agent_Error,
+) {
+	r := (^Run)(handle)
+	if !machine_prompt_start(&r.m) {
+		return {}, agent.Agent_Error{kind = .Internal}
+	}
+	r.core_sink = sink
+	inner_sink := agent.Event_Sink{ctx = r, emit = wrap_inner_emit}
+	inner_result, inner_err := r.inner.prompt(r.inner_handle, input, attempt, inner_sink, cancel, scratch)
+	// A prompt that succeeded is never failed by a deadline that passed later.
+	expired := false
+	if inner_err.kind != .None && !machine_stopping(&r.m) {
+		expired = deadline_expired(r.deadline_ms, read_clock(r))
+	}
+	r.prompt_diag = diag_of(inner_err)
+	machine_prompt_done(&r.m, inner_err.kind, expired)
+	if inner_err.kind != .None {
+		return {}, plain_error(inner_err)
+	}
+	return inner_result, {}
+}
+
+@(private = "file")
+inner_close :: proc(r: ^Run, scratch: mem.Allocator) -> agent.Agent_Error {
+	e := r.inner.close(r.inner_handle, scratch)
+	r.inner_handle = nil
+	r.close_diag = diag_of(e)
+	machine_close_done(&r.m, e.kind)
+	return plain_error(e)
+}
+
+@(private = "file")
+wrap_close :: proc(handle: rawptr, scratch: mem.Allocator) -> agent.Agent_Error {
+	r := (^Run)(handle)
+	if !machine_close_start(&r.m) {
+		return agent.Agent_Error{kind = .Internal}
+	}
+	return inner_close(r, scratch)
+}
+
+// --- wrapper sinks and cancel ----------------------------------------------------------
+
+// Between the inner driver and Miko's core. A refused event is not forwarded.
+@(private = "file")
+wrap_inner_emit :: proc(ctx: rawptr, event: agent.Event) -> bool {
+	r := (^Run)(ctx)
+	if !machine_event(&r.m, event.kind, u64(len(event.text))) {
+		return false
+	}
+	if r.core_sink.emit == nil {
+		return true
+	}
+	return r.core_sink.emit(r.core_sink.ctx, event)
+}
+
+// Between Miko's core and the caller's sink. Free text from the driver is
+// replaced by a fixed literal.
+@(private = "file")
+wrap_host_emit :: proc(ctx: rawptr, event: agent.Event) -> bool {
+	r := (^Run)(ctx)
+	out := event
+	#partial switch out.kind {
+	case .Warning:
+		out.text = WARNING_TEXT
+	case .PermissionDenied:
+		out.text = DENIED_TEXT
+	}
+	accepted := true
+	if r.host_sink.emit != nil {
+		accepted = r.host_sink.emit(r.host_sink.ctx, out)
+	}
+	machine_delivered(&r.m, accepted)
+	return accepted
+}
+
+// Polled by Miko and, through it, by the inner driver. True once any cause is
+// recorded. The clock is read only while the deadline is live.
+@(private = "file")
+wrap_cancel :: proc(ctx: rawptr) -> bool {
+	r := (^Run)(ctx)
+	if machine_stopping(&r.m) {
+		return true
+	}
+	if r.host_cancel.requested != nil && r.host_cancel.requested(r.host_cancel.ctx) {
+		machine_cancel(&r.m, .Host_Cancel)
+		return true
+	}
+	if machine_deadline_live(&r.m) {
+		machine_clock(&r.m, deadline_expired(r.deadline_ms, read_clock(r)))
+	}
+	return machine_stopping(&r.m)
+}
+
+// Cleanup does not depend on Miko being correct. Scratch memory for the inner
+// close comes from the stack, so the adapter still allocates nothing.
+@(private = "file")
+leak_close :: proc(r: ^Run) {
+	machine_leak(&r.m)
+	buf: [4096]byte
+	arena: mem.Arena
+	mem.arena_init(&arena, buf[:])
+	scratch := mem.arena_allocator(&arena)
+	if machine_close_start(&r.m) {
+		inner_close(r, scratch)
+		return
+	}
+	if r.inner_handle != nil {
+		e := r.inner.close(r.inner_handle, scratch)
+		r.inner_handle = nil
+		r.close_diag = diag_of(e)
+	}
+}
+
+// --- entry points -----------------------------------------------------------------
+
+// Runs one authorized worker step through `driver`. The caller releases the
+// result with free_step_outcome(outcome, a). See design.md sections 5 to 7.
+run_step :: proc(
+	driver: agent.Driver,
+	step: Step,
+	auth: ^Authorization,
+	launch: Launch,
+	limits: Limits,
+	clock: Clock,
+	sink: agent.Event_Sink,
+	cancel: agent.Cancel,
+	a: mem.Allocator,
+) -> Step_Outcome {
+	return run_step_core(agent.run_turn, driver, step, auth, launch, limits, clock, sink, cancel, a)
+}
+
+@(private)
+run_step_core :: proc(
+	core: Core_Proc,
+	driver: agent.Driver,
+	step: Step,
+	auth: ^Authorization,
+	launch: Launch,
+	limits: Limits,
+	clock: Clock,
+	sink: agent.Event_Sink,
+	cancel: agent.Cancel,
+	a: mem.Allocator,
+) -> Step_Outcome {
+	r: Run
+	r.inner = driver
+	r.host_sink = sink
+	r.host_cancel = cancel
+	r.clock = clock
+	if clock.now_ms == nil {
+		r.origin = time.tick_now()
+	}
+	resolved, _ := resolve_limits(limits)
+	r.m = machine_init(resolved.max_stream_bytes, resolved.max_events)
+
+	// Reserve before any callback (design.md section 5, checks 1 and 2). The clock
+	// and the cancel poll belong to the caller and may re-enter this procedure with
+	// the same Authorization. The caller's value therefore leaves .Fresh before
+	// either runs, and the machine works on a private copy of the pre-admission
+	// state. A value that was not fresh is only read, never written, and a
+	// duplicate invokes neither callback.
+	machine_auth := auth.state
+	was_fresh := machine_auth == .Fresh
+	if was_fresh {
+		auth.state = .In_Flight
+	}
+
+	preflight := Reason.None
+	if was_fresh {
+		// The clock is read once, after the reservation; the deadline never moves.
+		r.deadline_ms = deadline_at(read_clock(&r), resolved.deadline_ms)
+		preflight = admission_reason(driver, step, auth, launch, limits, cancel)
+	}
+
+	out: agent.Outcome
+	if machine_admit(&r.m, &machine_auth, preflight) {
+		wrapped := agent.Driver{ctx = &r, open = wrap_open, prompt = wrap_prompt, close = wrap_close}
+		out = core(
+			wrapped,
+			make_session_config(step, launch),
+			make_turn_input(step),
+			agent.Event_Sink{ctx = &r, emit = wrap_host_emit},
+			agent.Cancel{ctx = &r, requested = wrap_cancel},
+			a,
+		)
+		if r.m.held {
+			leak_close(&r)
+		}
+		// Cancellation seen before return wins over a finished turn (as in Riela).
+		if !machine_stopping(&r.m) && cancel.requested != nil && cancel.requested(cancel.ctx) {
+			machine_cancel(&r.m, .Host_Cancel)
+		}
+	}
+
+	report := Core_Report {
+		err_kind     = out.err.kind,
+		attempts     = out.attempts,
+		stop         = classify_stop(out.result.stop_reason),
+		result_bytes = u64(len(out.result.result_text)),
+		result_cap   = resolved.max_result_bytes,
+		result_utf8  = utf8.valid_string(out.result.result_text),
+	}
+	reason := r.m.reason
+	if r.m.phase != .Done {
+		reason = machine_finish(&r.m, &machine_auth, report)
+	}
+	if was_fresh {
+		// A refused finish must not leave the value reusable. A duplicate wrote nothing.
+		auth.state = .Spent
+	}
+
+	o := build_outcome(&r, reason, report, out)
+	if reason == .None {
+		o.result_text = out.result.result_text
+		o.usage = out.result.usage
+		out.result.result_text = ""
+	}
+	agent.free_outcome(&out, a)
+	return o
+}
+
+@(private = "file")
+build_outcome :: proc(r: ^Run, reason: Reason, report: Core_Report, out: agent.Outcome) -> Step_Outcome {
+	o := Step_Outcome {
+		reason         = reason,
+		category       = reason_category(reason),
+		stop           = report.stop,
+		turn_completed = machine_turn_completed(&r.m),
+		cleanup_failed = machine_cleanup_failed(&r.m),
+		evidence       = machine_evidence(&r.m),
+		counts         = r.m.counts,
+	}
+	first := r.open_diag
+	if first.kind == .None {
+		first = r.prompt_diag
+	}
+	switch {
+	case first.kind != .None:
+		o.miko_kind, o.code = first.kind, first.code
+	case out.err.kind != .None:
+		o.miko_kind, o.code = out.err.kind, out.err.code
+	case r.close_diag.kind != .None:
+		o.miko_kind, o.code = r.close_diag.kind, r.close_diag.code
+	}
+	if reason == .None {
+		return o
+	}
+	if r.m.counts.prompts > 0 {
+		driver_unknown := out.err.unknown_outcome
+		if r.prompt_diag.kind != .None {
+			driver_unknown = r.prompt_diag.unknown
+		}
+		o.unknown_outcome = reason == .Unverified || reason == .Contract_Violation || driver_unknown
+	}
+	// Advice to the host only. The adapter never retries.
+	o.retry_safe = reason == .Transport_Failed && first.retryable && !first.unknown && r.m.counts.events == 0
+	return o
+}

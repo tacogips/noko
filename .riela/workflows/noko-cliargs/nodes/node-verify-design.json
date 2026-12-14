@@ -1,0 +1,12 @@
+{
+  "id": "verify-design",
+  "nodeType": "command",
+  "variables": {},
+  "command": {
+    "executable": "/bin/sh",
+    "arguments": [
+      "-ec",
+      "mise exec -- sh scripts/verify-design.sh cliargs record >&2\nprintf '%s\\n' '{\"verified\":true}'"
+    ]
+  }
+}

@@ -1,0 +1,106 @@
+{
+  "workflowId": "noko-cliargs",
+  "description": "Noko remote targeting and argument boundaries with Lean proofs and Quint replay in Odin",
+  "defaults": {
+    "nodeTimeoutMs": 3600000,
+    "maxLoopIterations": 3
+  },
+  "entryStepId": "design",
+  "nodes": [
+    {
+      "id": "design",
+      "nodeFile": "nodes/node-design.json"
+    },
+    {
+      "id": "design-review",
+      "nodeFile": "nodes/node-design-review.json"
+    },
+    {
+      "id": "verify-design",
+      "nodeFile": "nodes/node-verify-design.json"
+    },
+    {
+      "id": "implement",
+      "nodeFile": "nodes/node-implement.json"
+    },
+    {
+      "id": "test",
+      "nodeFile": "nodes/node-test.json"
+    },
+    {
+      "id": "verify-proof",
+      "nodeFile": "nodes/node-verify-proof.json"
+    },
+    {
+      "id": "review",
+      "nodeFile": "nodes/node-review.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "design",
+      "nodeId": "design",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "design-review"
+        }
+      ]
+    },
+    {
+      "id": "design-review",
+      "nodeId": "design-review",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "verify-design"
+        }
+      ]
+    },
+    {
+      "id": "verify-design",
+      "nodeId": "verify-design",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "implement"
+        }
+      ]
+    },
+    {
+      "id": "implement",
+      "nodeId": "implement",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "test"
+        }
+      ]
+    },
+    {
+      "id": "test",
+      "nodeId": "test",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "verify-proof"
+        }
+      ]
+    },
+    {
+      "id": "verify-proof",
+      "nodeId": "verify-proof",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "review"
+        }
+      ]
+    },
+    {
+      "id": "review",
+      "nodeId": "review",
+      "role": "worker"
+    }
+  ]
+}

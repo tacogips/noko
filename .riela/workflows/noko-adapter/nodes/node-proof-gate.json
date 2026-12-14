@@ -1,0 +1,12 @@
+{
+  "id": "proof-gate",
+  "nodeType": "command",
+  "command": {
+    "executable": "/bin/sh",
+    "arguments": [
+      "-c",
+      "mise exec -- sh scripts/verify-design.sh adapter record >&2 && printf '%s\\n' '{\"approved\":true}'"
+    ]
+  },
+  "variables": {}
+}

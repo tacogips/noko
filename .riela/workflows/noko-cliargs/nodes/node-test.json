@@ -1,0 +1,8 @@
+{
+  "id": "test",
+  "executionBackend": "claude-code-agent",
+  "model": "sonnet",
+  "agentSandbox": "workspace-write",
+  "promptTemplateFile": "prompts/test.md",
+  "variables": {}
+}

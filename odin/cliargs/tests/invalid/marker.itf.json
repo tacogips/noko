@@ -1,0 +1,73 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "source": "odin/cliargs/cliargs.qnt"
+  },
+  "vars": [
+    "op",
+    "target",
+    "items",
+    "arg",
+    "remote",
+    "hasTerminator",
+    "caps",
+    "code",
+    "rest",
+    "argIndex",
+    "argv",
+    "option",
+    "outcome"
+  ],
+  "states": [
+    {
+      "#meta": {
+        "index": 0
+      },
+      "arg": "",
+      "argIndex": {
+        "#bigint": "0"
+      },
+      "argv": [],
+      "caps": {
+        "#bigint": "3"
+      },
+      "code": "None",
+      "hasTerminator": false,
+      "items": [],
+      "op": "init",
+      "option": {
+        "#bigint": "0"
+      },
+      "outcome": "dispatch",
+      "remote": "",
+      "rest": [],
+      "target": "local"
+    },
+    {
+      "#meta": {
+        "index": 1
+      },
+      "arg": "SYNTHETIC-CLI-MARKER",
+      "argIndex": {
+        "#bigint": "0"
+      },
+      "argv": [
+        "--all-remotes"
+      ],
+      "caps": {
+        "#bigint": "3"
+      },
+      "code": "None",
+      "hasTerminator": false,
+      "items": [],
+      "op": "push",
+      "option": {
+        "#bigint": "0"
+      },
+      "outcome": "dispatch",
+      "remote": "",
+      "rest": [],
+      "target": "all"
+    }
+  ]
+}

@@ -1,75 +1,12 @@
-min_version = "2026.8.3"
-
-[vars]
-# Template authors use the repository's .mise directory. Generated projects use their own.
-project_tool_cache = '''
-{%- if [config_root, "ign-template.json"] | join_path is exists -%}
-{{ config_root | dirname }}/.mise/templates/{{ config_root | basename }}/cache
-{%- else -%}
-{{ config_root }}/.mise/cache
-{%- endif -%}
-'''
-
-# Linked Git worktrees share the sccache cache with the primary checkout.
-rust_cache = '''
-{%- if [config_root, ".git"] | join_path is file and not ([config_root, "ign-template.json"] | join_path is exists) -%}
-{%- set primary = exec(command="git -C " ~ (config_root | quote) ~ " worktree list --porcelain") | split(pat="\n") | first | regex_replace(pattern="^worktree ", rep="") | trim -%}
-{{ [primary, ".mise", "cache"] | join_path }}
-{%- else -%}
-{{ vars.project_tool_cache }}
-{%- endif -%}
-'''
-
-[env]
-# CARGO_HOME is intentionally not overridden: mise records each installed Rust
-# toolchain as one machine-wide symlink to $CARGO_HOME/bin, so per-project
-# CARGO_HOME values make projects repoint it at each other and break concurrent
-# builds. The default ~/.cargo registry is shared by every project and worktree.
-# It is pinned explicitly so a stale per-project CARGO_HOME inherited from an
-# older shell or agent process cannot repoint the shared toolchain symlink.
-CARGO_HOME = "{{ env.HOME }}/.cargo"
-PRE_COMMIT_HOME = "{{ vars.project_tool_cache }}/pre-commit"
-# Resolve relative overrides from the project root and preserve absolute overrides.
-SCCACHE_DIR = '{{ [config_root, env.SCCACHE_DIR | default(value=vars.rust_cache ~ "/sccache", boolean=true)] | join_path }}'
-# NOKO_SCCACHE=0 runs rustc without the wrapper (empty RUSTC_WRAPPER means none to
-# cargo); used when a sandboxed sccache server cannot materialise cached outputs.
-RUSTC_WRAPPER = '{% if env.NOKO_SCCACHE is defined and env.NOKO_SCCACHE == "0" %}{% else %}sccache{% endif %}'
-CARGO_TERM_QUIET = "true"
-
-[[hooks.enter]]
-shell = "bash"
-script = '''
-if command -v kinko >/dev/null 2>&1 && kinko hook --help >/dev/null 2>&1; then
-  eval "$(kinko --path "$MISE_PROJECT_ROOT" hook enter bash)"
-fi
-'''
-
-[[hooks.leave]]
-shell = "bash"
-script = '''
-if command -v kinko >/dev/null 2>&1 && kinko hook --help >/dev/null 2>&1; then
-  eval "$(kinko hook leave bash)"
-fi
-'''
-
 [tools]
-rust = "1.100.1"
-rust-analyzer = "latest"
-sccache = "latest"
-taplo = "latest"
-"cargo:cargo-nextest" = "latest"
-"cargo:cargo-audit" = "latest"
-"cargo:cargo-deny" = "0.19.0"
-gitleaks = "latest"
-pre-commit = "latest"
-# Agent CLIs driven by Noko's ACP/RPC agent backends (owner request 2026-12-03, D-P11-OPENROUTER).
-# Exact pins: these are third-party agents executed by tests and live opt-in verification.
-# aqua backends install checksum-verified GitHub release binaries (the npm backend's sigstore
-# provenance fetch fails with mise 2026.11.12: TUF "bad protocol version"; see D-P11-AGENTS-MISE).
-node = "26.12.1"
-"aqua:sst/opencode" = "2.4.3"
-"aqua:earendil-works/pi" = "1.7.0"
+python = "3.13.18"
+odin = "dev-2026-12"
+node = "24.22.1"
+java = "temurin-21.0.13.1+2.0.LTS"
+"npm:@informalsystems/quint" = "0.35.0"
 
+[settings]
+npm.package_manager = "npm"
 [tools."github:leanprover/lean4"]
 version = "4.36.0"
 strip_components = 1
@@ -83,441 +20,161 @@ linux-x64 = { asset_pattern = "lean-*-linux.tar.zst" }
 linux-arm64 = { asset_pattern = "lean-*-linux_aarch64.tar.zst" }
 windows-x64 = { asset_pattern = "lean-*-windows.tar.zst" }
 
-[tasks."riela:status"]
-description = "Report one status line per Riela run directory"
-run = "python3 scripts/riela-status.py"
+[env]
+_.path = ["./bin"]
 
-[tasks."verify:lean"]
-description = "Check a Lean 4 proof (defaults to verification/Smoke.lean)"
-usage = 'arg "[file]" help="Lean proof file" default="verification/Smoke.lean"'
-run = 'lean -DwarningAsError=true -- "$usage_file"'
-
-[tasks."formal:build"]
-description = "Build all Lean 4 specifications and proofs under formal/"
-dir = "{{ config_root }}/formal"
-run = "lake build"
-
-[tasks."formal:aeneas"]
-description = "Run the optional Aeneas bridge"
-run = "bash formal/scripts/aeneas.sh"
-
-[tasks."formal:verify"]
-description = "Run strict Lean integrity checks"
-dir = "{{ config_root }}/formal"
-run = "bash scripts/verify.sh"
-
-[tasks.default]
-description = "Show available tasks"
-run = "mise tasks ls"
+[tasks.odin]
+description = "Build, run, or test an Odin package with output outside the checkout"
+raw_args = true
+run = "python scripts/odin-build.py"
 
 [tasks.build]
-description = "Build the binary"
-run = "cargo build"
-
-[tasks.build-release]
-description = "Build the release binary"
-run = "cargo build --release"
+depends = ["build:cli"]
+run = "bin/raven-lean build"
 
 [tasks.run]
-description = "Run the application"
-run = "cargo run"
+depends = ["build:cli"]
+run = "bin/raven-lean run"
+
+[tasks.verify]
+depends = ["build:cli"]
+run = "bin/raven verify"
 
 [tasks.test]
-description = "Run tests with nextest"
-run = "cargo nextest run --features voice-test-support"
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer"]
+run = [
+  "bin/raven verify",
+  "python tests/build_paths.py",
+  "python tests/negative.py",
+  "bin/raven-ir extract-quint examples/gate_controller -o .raven/gate.qnt",
+  "bin/raven-quint check .raven/gate.qnt",
+  "bin/raven-ir extract-lean examples/gate_controller -o .raven/Gate.lean",
+  "bin/raven-lean olean .raven/Gate.lean",
+  "bin/raven-ir extract-quint --fragment=advanced examples/fixed_arrays -o .raven/grid.qnt",
+  "bin/raven-quint check .raven/grid.qnt",
+  "bin/raven-ir extract-lean --fragment=advanced examples/fixed_arrays -o .raven/Grid.lean",
+  "bin/raven-lean olean .raven/Grid.lean",
+]
 
-[tasks."live:opencode-acp"]
-description = "Opt in: kinko exec --env OPENROUTER_API_KEY -- env NOKO_LIVE_OPENCODE=1 mise run --quiet live:opencode-acp"
-run = "sh crates/ai-agents/noko-ai-agents/tests/opencode-live-smoke.sh"
+[tasks."test:itf"]
+depends = ["build:cli"]
+description = "Stage 2: strict ITF decoder, unit tests and real Quint traces"
+run = "python tests/stage2_itf.py"
 
-[tasks."live:pi-rpc"]
-description = "Opt in: kinko exec --env OPENROUTER_API_KEY -- env NOKO_LIVE_PI=1 mise run --quiet live:pi-rpc"
-run = "sh crates/ai-agents/noko-ai-agents/tests/pi-live-smoke.sh"
+[tasks."test:quint"]
+depends = ["build:cli"]
+description = "Stage 3: codegen, typed drivers, mutants and shrinking"
+run = "python tests/stage3_quint_connect.py"
 
-[tasks."live:openrouter-decisions"]
-description = "Opt in: kinko exec -- env NOKO_TEST_LIVE_OPENROUTER=1 mise run --quiet live:openrouter-decisions"
-run = "sh crates/ai-agents/noko-ai-agents/tests/openrouter-decisions-live-smoke.sh"
+[tasks.prove]
+depends = ["build:cli"]
+run = "bin/raven-lean prove"
 
-[tasks."test:api"]
-description = "Run external API tests with loopback networking only"
+[tasks.replay]
+depends = ["build:cli"]
+run = "bin/raven-quint test"
+
+[tasks.model]
+depends = ["build:cli"]
+run = "bin/raven-quint verify specs/counter.qnt --backend tlc --invariant safe"
+
+[tasks."verify:lean"]
+depends = ["build:cli"]
+description = "Check the verified core or a standalone Lean proof"
+usage = 'arg "[file]" help="Lean proof file" default="proofs/Verified.lean"'
+run = 'bin/raven-lean prove "$usage_file"'
+
+# Native CLI (cli/): one binary plus raven-ir / raven-lean / raven-quint aliases in ignored bin/.
+[tasks."builds:prepare"]
+description = "Link Raven and Apalache scratch directories to per-checkout storage"
+run = "python cli/build_paths.py"
+
+[tasks."builds:migrate"]
+description = "Move existing local scratch directories to per-checkout storage while idle"
+run = "python cli/build_paths.py --migrate"
+
+[tasks."build:cli"]
+depends = ["builds:prepare"]
+description = "Build bin/raven and its alias links from cli/ (clean-checkout bootstrap)"
+sources = ["cli/*.odin"]
+outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint"]
+run = [
+  "odin build cli -out:cli/raven-boot",
+  "cli/raven-boot install bin",
+]
+
+[tasks."build:ir"]
+description = "Build the IR worker .raven/raven-ir when ir/ changed (content fingerprint)"
+depends = ["build:cli"]
+run = "bin/raven ir build-worker"
+
+# Noko native gates. Build the verifier in scratch storage before using it.
+# Select ../raven with NOKO_RAVEN_DIR for local Raven development.
+[tasks."noko:raven"]
 run = '''
-set -e
-sh scripts/test-external-api-offline.sh \
-  -p 'noko-plugin-x-*' \
-  -p noko-x-reader -p noko-x-writer \
-  -p 'noko-plugin-instagram-*' \
-  -p noko-instagram-reader \
-  -p 'noko-plugin-notion-*' \
-  -p noko-notion-reader -p noko-notion-writer \
-  -p 'noko-plugin-resend-*' \
-  -p 'noko-plugin-gcal-*' \
-  -p 'noko-plugin-gmail-*' \
-  -p 'noko-plugin-youtube-*' \
-  -p 'noko-plugin-wrike-*' \
-  -p 'noko-plugin-ganalytics-*' \
-  -p 'noko-plugin-gdocs-*' \
-  -p 'noko-plugin-gmarketing-*' \
-  -p 'noko-plugin-thread-*' \
-  -p 'noko-plugin-meta-*' \
-  -p 'noko-plugin-gservice-*' \
-  -p noko-google-service-writer \
-  -p 'noko-plugin-tiktok-*' \
-  -p 'noko-plugin-gocr-*' \
-  -p noko-plugin-s3-backend-upstream \
-  -p noko-plugin-web-collect -p noko-plugin-web-scrape -p noko-plugin-web-llm \
-  -p noko-oauth -p noko-google-auth \
-  -p 'noko-plugin-webhooky-*' -p noko-webhooky \
-  -p noko-ai-agents -p noko-ai-agents-cli
-sh scripts/test-external-api-offline.sh -p noko-gmail-reader --test gmail_workflow --test gmail_command_subprocess
-# The authored Gmail fixture launches its own plugin sandbox and uses only a synthetic loopback transport.
-cargo nextest run --offline --locked -p noko-gmail-reader --test gmail_authored
-# Keep the PublicWeb feature graph separate from the provider test build.
-sh scripts/test-external-api-offline.sh -p noko-publicweb
-# Keep the server feature graph separate and select only the external catalog fixtures.
-sh scripts/test-external-api-offline.sh -p noko-server --lib -E 'test(catalog_home_assistant_read_write_and_denial) | test(catalog_dispatch_synthesizes_and_publishes_audio)'
+set -eu
+mkdir -p .raven
+work=$(mktemp -d .raven/noko-bootstrap.XXXXXXXX)
+odin build "${NOKO_RAVEN_DIR:-vendor/raven}/cli" -out:"$work/raven"
+mv -f "$work/raven" .raven/raven
+.raven/raven self-link .raven
 '''
 
-[tasks.test-verbose]
-description = "Run tests with verbose output"
-run = "cargo nextest run --features voice-test-support --no-capture"
-
-[tasks.test-cargo]
-description = "Run tests with cargo test"
-run = "cargo test --features voice-test-support"
-
-[tasks.check]
-description = "Check the workspace and Phase 10 cutover gates"
-run = ["python3 scripts/p10/test-data-path-hygiene.py", "python3 scripts/p10/testdata-path-hygiene.py", "cargo check --workspace --locked --offline", "mise run p10:cutover"]
-
-[tasks.check-pkg]
-description = "Fast type-check for a single workspace package (skips codegen and linking)"
-usage = 'arg "<pkg>" help="Workspace package name"'
-run = 'cargo check -p "$usage_pkg"'
-
-[tasks.timings]
-description = "Build with Cargo HTML timing report to diagnose rebuild bottlenecks"
-run = "cargo build --timings"
-
-[tasks.sccache-stats]
-description = "Show sccache build cache statistics"
-run = "sccache --show-stats"
-
-[tasks.nightly-setup]
-description = "Install nightly Rust toolchain with Cranelift codegen backend for fast dev builds"
-run = "rustup toolchain install nightly --component rustc-codegen-cranelift-preview"
-
-[tasks.check-nightly]
-description = "Run cargo check with nightly parallel rustc frontend (--jobs-frontend, default 4)"
-run = 'RUSTFLAGS="-Zunstable-options --jobs-frontend=${RUST_FRONTEND_JOBS:-4}" cargo +nightly check'
-
-[tasks.build-cranelift]
-description = "Fast dev build using nightly Cranelift codegen backend"
-run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly build -Zcodegen-backend"
-
-[tasks.test-cranelift]
-description = "Fast dev test run using nightly Cranelift codegen backend"
-run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly nextest run -Zcodegen-backend --features voice-test-support"
-
-[tasks.clippy]
-description = "Run clippy"
-run = "cargo clippy --all-targets --features voice-test-support -- -D warnings"
-
-[tasks.fmt]
-description = "Format code"
-run = "cargo fmt"
-
-[tasks.fmt-check]
-description = "Check code formatting"
-run = "cargo fmt -- --check"
-
-[tasks.lint]
-description = "Run all lints"
-run = "mise run fmt-check && mise run clippy"
-
-[tasks.clean]
-description = "Clean build artifacts"
-run = "cargo clean"
-
-[tasks.doc]
-description = "Generate documentation"
-run = "cargo doc --no-deps"
-
-[tasks.doc-open]
-description = "Generate and open documentation"
-run = "cargo doc --no-deps --open"
-
-[tasks.audit]
-description = "Run security audit"
-run = "cargo audit && cargo deny check advisories bans licenses sources"
-
-[tasks.ci]
-description = "Run all CI checks"
-run = "mise run lint && mise run test && mise run build"
-
-[tasks.install-git-hooks]
-description = "Install mise tools and the repository pre-commit hook"
+[tasks."test:miko"]
+depends = ["verify:packages"]
+description = "Verify the pinned Miko process boundary offline without provider credentials"
 run = '''
-mise install
-
-hooks_path=$(git config --local --get core.hooksPath || true)
-if [ "$hooks_path" = ".git/hooks" ]; then
-  git config --local --unset-all core.hooksPath
-  hooks_path=""
-fi
-
-if [ -z "$hooks_path" ]; then
-  mise exec -- pre-commit install
-else
-  mise exec -- pre-commit validate-config .pre-commit-config.yaml
-  echo "Using existing custom Git hooks path: $hooks_path"
-fi
-'''
-
-[tasks.archtest]
-description = "Run architecture tests"
-run = "cargo nextest run --locked --offline -p noko-archtest"
-
-[tasks."media:check-pins"]
-hide = true
-run = """
-python3 - <<'PYCODE'
-import pathlib, tomllib
-from urllib.parse import urlparse
-p = pathlib.Path('containers/noko-media-ffmpeg')
-d = tomllib.loads((p / 'SOURCES.toml').read_text())
-c = (p / 'Containerfile').read_text()
-pins = [d['base']['image'], d['base']['snapshot_url'], d['base']['snapshot_date']]
-for name in ('ffmpeg', 'lame'):
-    entry = d[name]
-    pins.extend(entry[k] for k in ('version', 'url'))
-    pins.append(entry['sha256'] + '  ' + pathlib.PurePosixPath(urlparse(entry['url']).path).name)
-pins.extend(d['ffmpeg'][k] for k in ('signature_url', 'key_url', 'signing_key_fingerprint'))
-missing = [pin for pin in pins if pin not in c]
-if missing:
-    raise SystemExit('Containerfile missing SOURCES.toml pins: ' + repr(missing))
-PYCODE
-"""
-
-[tasks."media:build"]
-description = "Build the local Noko FFmpeg image (requires network)"
-usage = 'flag "--engine <engine>" { choices "podman" "docker" }'
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-engine=${usage_engine:?--engine is required}
-mise run --quiet media:check-pins
-args=(build --build-arg "REVISION=$(git rev-parse HEAD)" --target media --tag localhost/noko-media-ffmpeg:local --file containers/noko-media-ffmpeg/Containerfile)
-if [[ "$engine" == podman ]]; then
-  export SOURCE_DATE_EPOCH=0
-  args+=(--timestamp 0)
-fi
-"$engine" "${args[@]}" containers/noko-media-ffmpeg
-'''
-
-[tasks."media:id"]
-description = "Print the local Noko FFmpeg image ID"
-usage = 'flag "--engine <engine>" { choices "podman" "docker" }'
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-engine=${usage_engine:?--engine is required}
-# The image manifest Config is the platform image identity, not an index digest.
-id=$("$engine" save localhost/noko-media-ffmpeg:local | python3 -c 'import json,sys,tarfile; t=tarfile.open(fileobj=sys.stdin.buffer, mode="r|*"); m=next(x for x in t if x.name.lstrip("./")=="manifest.json"); entries=json.load(t.extractfile(m)); assert len(entries)==1; print(entries[0]["Config"].split("/")[-1].removesuffix(".json"))')
-id=${id#sha256:}
-[[ "$id" =~ ^[[:xdigit:]]{64}$ ]] || { echo "Invalid image ID" >&2; exit 1; }
-printf 'sha256:%s\n' "$id"
-'''
-
-[tasks."media:fixtures"]
-description = "Build the fixture generator and write synthetic media to stdout"
-usage = 'flag "--engine <engine>" { choices "podman" "docker" }; flag "--cover-mp3"'
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ ${usage_cover_mp3:-false} == true ]]; then
-  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-  ffmpeg -hide_banner -loglevel error -f lavfi -i 'color=c=blue:s=32x32' -frames:v 1 "$tmp/cover.jpg"
-  ffmpeg -hide_banner -loglevel error -f lavfi -i 'sine=frequency=440:sample_rate=8000:duration=1' -f lavfi -i 'anullsrc=r=8000:cl=mono:d=1' -f lavfi -i 'sine=frequency=440:sample_rate=8000:duration=1' -i "$tmp/cover.jpg" -filter_complex '[0:a][1:a][2:a]concat=n=3:v=0:a=1[a]' -map '[a]' -map 3:v -c:a libmp3lame -b:a 32k -c:v copy -disposition:v attached_pic "$tmp/cover-gap.mp3"
-  cat "$tmp/cover-gap.mp3"
-  exit
-fi
-engine=${usage_engine:?--engine is required}
-mise run --quiet media:check-pins
-args=(build --build-arg "REVISION=$(git rev-parse HEAD)" --target fixturegen --tag localhost/noko-media-fixturegen:local --file containers/noko-media-ffmpeg/Containerfile)
-if [[ "$engine" == podman ]]; then
-  export SOURCE_DATE_EPOCH=0
-  args+=(--timestamp 0)
-fi
-"$engine" "${args[@]}" containers/noko-media-ffmpeg >&2
-"$engine" run --rm --pull=never --network=none --read-only --cap-drop=ALL --user=65534:65534 --entrypoint=/usr/bin/ffmpeg localhost/noko-media-fixturegen:local -hide_banner -loglevel error -f lavfi -i 'testsrc2=size=96x64:rate=5:duration=2' -f lavfi -i 'sine=frequency=440:sample_rate=8000:duration=2' -c:v mjpeg -q:v 8 -c:a pcm_s16le -f matroska pipe:1
-'''
-
-[tasks."media:smoke-lima"]
-description = "Cross-build and run the opt-in synthetic media matrix on Lima"
-run = '''
-#!/usr/bin/env bash
-set -o pipefail
-: "${LIMA_HOME:?Set LIMA_HOME to the Lima instance directory}"
-: "${NOKO_MEDIA_SMOKE_IMAGE:?Set NOKO_MEDIA_SMOKE_IMAGE to the host image ID}"
-instance=${NOKO_MEDIA_SMOKE_INSTANCE:-noko-verify}
-evidence=target/IMPL-07/evidence/MEDIA-7f
-mkdir -p "$evidence"
-logcmd() {
-  local log=$1; shift
-  { printf '%q ' "$@"; printf '\n'; "$@"; local status=$?; printf 'EXIT_STATUS=%s\n' "$status"; return "$status"; } > "$log" 2>&1
-}
-# Cross compiler variables must be supplied by the caller for the local toolchain.
-logcmd "$evidence/cross-build.log" env CARGO_TERM_QUIET=true mise exec -- cargo test --locked --offline -p noko-server --lib --target aarch64-unknown-linux-gnu --no-run --message-format=json || exit 1
-binary=$(python3 -c 'import json,sys; rows=[json.loads(x) for x in open(sys.argv[1]) if x.startswith("{")]; print(next(x["executable"] for x in rows if x.get("reason")=="compiler-artifact" and x.get("target",{}).get("name")=="noko_server" and x.get("profile",{}).get("test") and x.get("executable")))' "$evidence/cross-build.log") || exit 1
-logcmd "$evidence/fixture.log" bash -c 'set -e; ffmpeg -version | head -1; mise run --quiet media:fixtures -- --cover-mp3 > "$1/cover-gap.mp3"; ffprobe -v error -show_entries stream=codec_type:stream_disposition=attached_pic -of json "$1/cover-gap.mp3"' _ "$evidence" || exit 1
-guest=/tmp/noko-media-7e-$$
-cleanup() {
-  local cleanup_id=${loaded:-$NOKO_MEDIA_SMOKE_IMAGE}
-  logcmd "$evidence/cleanup.log" limactl shell "$instance" -- bash -c 'sudo podman rmi -f "$1" localhost/noko-media-ffmpeg:local localhost/noko-media-7b-other 2>/dev/null || :; podman rmi -f "$1" localhost/noko-media-ffmpeg:local localhost/noko-media-7b-other 2>/dev/null || :; sudo env DOCKER_HOST=unix:///var/run/docker.sock docker rmi -f "$1" localhost/noko-media-ffmpeg:local localhost/noko-media-7b-other 2>/dev/null || :; env DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock docker rmi -f "$1" localhost/noko-media-ffmpeg:local localhost/noko-media-7b-other 2>/dev/null || :; sudo rm -rf "$2"' _ "${cleanup_id:-none}" "$guest" || true
-}
-trap cleanup EXIT
-logcmd "$evidence/transfer.log" bash -c '
-set -euo pipefail
-image=$1; instance=$2; binary=$3; cover=$4; guest=$5
-host_id=$(mise run --quiet media:id -- --engine docker)
-printf "host config ID=%s expected=%s\n" "$host_id" "$image"
-test "$host_id" = "$image"
-host_hash=$(shasum -a 256 "$binary" | awk "{print \$1}")
-printf "host sha256=%s\n" "$host_hash"
-limactl shell "$instance" -- mkdir -p "$guest"
-limactl copy "$binary" "$instance:$guest/test"
-limactl copy "$cover" "$instance:$guest/cover.mp3"
-guest_hash=$(limactl shell "$instance" -- sha256sum "$guest/test" | awk "{print \$1}")
-printf "guest sha256=%s\n" "$guest_hash"
-test "$host_hash" = "$guest_hash"
-docker save localhost/noko-media-ffmpeg:local | limactl shell "$instance" -- sudo podman load
-docker save localhost/noko-media-ffmpeg:local | limactl shell "$instance" -- podman load
-for prefix in rootful rootless; do
-  if [[ $prefix == rootful ]]; then cmd=(sudo podman); else cmd=(podman); fi
-  actual=$(limactl shell "$instance" -- "${cmd[@]}" image inspect "$image" | python3 -c '"'"'import json,sys; print(json.load(sys.stdin)[0]["Id"])'"'"')
-  actual="sha256:${actual#sha256:}"
-  printf "%s config ID=%s expected=%s\n" "$prefix" "$actual" "$image"
-  test "$actual" = "$image"
+set -eu
+mkdir -p .raven
+work=$(mktemp -d "$PWD/.raven/noko-miko.XXXXXXXX")
+mkdir "$work/ok" "$work/ignore_term"
+odin build vendor/miko/claude/tests/fixture -vet -out:"$work/fake claude"
+for mode in none speed; do
+  odin build vendor/miko/tests/process -vet -o:"$mode" -out:"$work/process"
+  python -c 'import subprocess,sys;subprocess.run(sys.argv[1:],timeout=15,check=True)' "$work/process" "$work/fake claude" "$work/ok" "$work/ignore_term"
+  odin build vendor/miko/tests/stream -vet -o:"$mode" -out:"$work/stream"
+  "$work/stream"
 done
-' _ "$NOKO_MEDIA_SMOKE_IMAGE" "$instance" "$binary" "$evidence/cover-gap.mp3" "$guest" || exit 1
-# Both engines have verified the loaded config ID against the pin in transfer.log.
-loaded=$NOKO_MEDIA_SMOKE_IMAGE
-[[ $loaded =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
-result=0
-limactl shell "$instance" -- bash -c 'mkdir -p "$1/build"; printf "FROM scratch\nLABEL purpose=media-smoke-mismatch\n" > "$1/build/Containerfile"; podman build --network=none -t localhost/noko-media-7b-other "$1/build"; sudo podman build --network=none -t localhost/noko-media-7b-other "$1/build"' _ "$guest" || exit 1
-for mode in rootful-podman rootless-podman rootful-docker rootless-docker; do
-  engine=${mode#*-}; prefix=(); [[ $mode == rootful-* ]] && prefix=(sudo)
-  socket=unix:///var/run/docker.sock
-  [[ $mode == rootless-docker ]] && socket=unix:///run/user/$(limactl shell "$instance" -- id -u)/docker.sock
-  if [[ $engine == docker ]] && ! limactl shell "$instance" -- "${prefix[@]}" env DOCKER_HOST="$socket" docker info >/dev/null 2>&1; then
-    { printf 'limactl shell %q -- ' "$instance"; printf '%q ' "${prefix[@]}" env DOCKER_HOST="$socket" docker info; printf '\n'; limactl shell "$instance" -- "${prefix[@]}" env DOCKER_HOST="$socket" docker info; status=$?; printf 'WAIVER: Docker daemon unavailable at %s\nEXIT_STATUS=%s\n' "$socket" "$status"; } > "$evidence/smoke-$mode.log" 2>&1
-    continue
-  fi
-  if [[ $engine == docker ]]; then
-    logcmd "$evidence/load-$mode.log" bash -c 'set -euo pipefail; docker save localhost/noko-media-ffmpeg:local | limactl shell "$2" -- "${@:4}" env DOCKER_HOST="$3" docker load; actual=$(limactl shell "$2" -- "${@:4}" env DOCKER_HOST="$3" docker image inspect "$1" --format "$(printf "\173\173.Id\175\175")"); printf "docker config ID=%s expected=%s\n" "$actual" "$1"; test "$actual" = "$1"' _ "$NOKO_MEDIA_SMOKE_IMAGE" "$instance" "$socket" "${prefix[@]}" || { result=1; continue; }
-    limactl shell "$instance" -- "${prefix[@]}" env DOCKER_HOST="$socket" docker build --network=none -f "$guest/build/Containerfile" -t localhost/noko-media-7b-other "$guest/build" || { result=1; continue; }
-  fi
-  engine_env=()
-  [[ $engine == docker ]] && engine_env=(DOCKER_HOST="$socket")
-  [[ $mode == rootless-podman ]] && engine_env=(DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(limactl shell "$instance" -- id -u)/bus")
-  other=$(limactl shell "$instance" -- "${prefix[@]}" env "${engine_env[@]}" "$engine" image inspect localhost/noko-media-7b-other --format "$(printf '\173\173.Id\175\175')" | tail -1)
-  other="sha256:${other#sha256:}"
-  [[ $other =~ ^sha256:[0-9a-f]{64}$ && $other != "$loaded" ]] || { echo "Invalid scratch image ID: $other" >&2; result=1; continue; }
-  if [[ $mode == rootless-podman ]]; then
-    prefix=(systemd-run --user --scope --property=Delegate=yes --quiet)
-  fi
-  logcmd "$evidence/smoke-$mode.log" limactl shell "$instance" -- "${prefix[@]}" env "${engine_env[@]}" NOKO_MEDIA_SMOKE_RUNTIME="$engine" NOKO_MEDIA_SMOKE_RUNNER="/usr/bin/$engine" NOKO_MEDIA_SMOKE_IMAGE="$loaded" NOKO_MEDIA_SMOKE_OTHER_IMAGE="$other" NOKO_MEDIA_SMOKE_COVER_MP3="$guest/cover.mp3" "$guest/test" --ignored container_media_tools --test-threads=1 --nocapture || result=1
+'''
+
+[tasks."test:adapter"]
+depends = ["noko:raven", "verify:packages"]
+run = "sh scripts/check-noko.sh adapter"
+
+[tasks."test:cliargs"]
+depends = ["noko:raven", "verify:packages"]
+run = "sh scripts/check-noko.sh cliargs"
+
+[tasks."test:design-gate"]
+depends = ["noko:raven"]
+description = "Reject unapproved designs, vacuous proof files and unsound Lean declarations"
+run = "sh scripts/test-design-gate.sh"
+
+[tasks."noko:references"]
+description = "Prepare read-only examples for local Riela migration work"
+run = '''
+set -eu
+mkdir -p .raven/reference/riela
+git archive --format=tar --output=.raven/reference/adapter.tar 3c7ee3803cbf1a57c79f0bdfd16bedb5c5fa20e7 crates/services/noko-adapter/src
+tar -xf .raven/reference/adapter.tar -C .raven/reference
+cp ../riela/Sources/RielaAdapters/AgentGatewayACPV2Turn.swift .raven/reference/riela/
+'''
+
+[tasks."test:adapter-consumer"]
+description = "Check CLI parsing, authorization and Miko process effects together"
+run = '''
+set -eu
+mkdir -p .raven
+work=$(mktemp -d "$PWD/.raven/noko-host.XXXXXXXX")
+for mode in none speed; do
+  odin build tests/adapter_consumer -vet -vet-packages:main -o:"$mode" -out:"$work/host"
+  python tests/adapter_consumer/check.py "$work/host"
 done
-exit "$result"
 '''
 
-[tasks."formal:oracle-build"]
-description = "Build the formal oracle"
-dir = "{{ config_root }}/formal"
-run = '"$(mise which lake)" build noko-oracle'
-
-[tasks."formal:vectors"]
-description = "Generate formal replay vectors and update the manifest"
-depends = ["formal:oracle-build"]
-run = '''#!/usr/bin/env bash
-set -e
-cargo run --locked --offline -p noko-formal-harness --bin noko-formal-vectors -- generate "$@" --oracle formal/.lake/build/bin/noko-oracle
-cargo run --locked --offline -p noko-formal-harness --bin noko-formal-vectors -- update-manifest
-'''
-
-[tasks."formal:test"]
-description = "Run formal harness tests against the oracle"
-depends = ["formal:oracle-build"]
-run = 'NOKO_FORMAL_ORACLE=1 NOKO_FORMAL_CASES="${NOKO_FORMAL_CASES:-256}" cargo nextest run --locked --offline -p noko-formal-harness'
-
-[tasks."formal:test-ci"]
-description = "Run the live formal harness with 1000 cases"
-run = 'NOKO_FORMAL_CASES=1000 mise run formal:test'
-
-[tasks."interop:capture"]
-description = "Manual live interop capture (requires riela and its checkout)"
-run = 'bash scripts/interop/capture.sh "$@"'
-
-[tasks."ci:formal"]
-description = "Run offline formal verification, integrity self-tests and optional Aeneas"
-run = '''#!/usr/bin/env bash
-set -euo pipefail
-mise run formal:verify
-bash formal/scripts/integrity-selftest.sh
-mise run formal:test-ci
-mise run formal:aeneas
-'''
-
-[tasks."parity:baseline"]
-description = "Run parity baseline"
-run = '''#!/usr/bin/env bash
-set -o pipefail
-mkdir -p target/parity
-CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- baseline "$@" 2>&1 | tee target/parity/baseline.log
-'''
-
-[tasks."parity:coverage"]
-description = "Run parity coverage (supports --run, --rows, and --area)"
-run = '''#!/usr/bin/env bash
-set -o pipefail
-mkdir -p target/parity
-CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- coverage "$@" 2>&1 | tee target/parity/coverage.log
-'''
-
-[tasks."parity:record"]
-description = "Run parity record"
-run = '''#!/usr/bin/env bash
-set -o pipefail
-mkdir -p target/parity
-CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- record "$@" 2>&1 | tee target/parity/record.log
-'''
-
-[tasks."parity:build-noko"]
-description = "Build the Noko binary for live parity evidence"
-run = "CARGO_TERM_QUIET=true cargo build --release --locked --offline --bin noko"
-
-[tasks."parity:run"]
-description = "Run parity run"
-run = '''#!/usr/bin/env bash
-set -o pipefail
-mkdir -p target/parity
-if [ "${NOKO_PARITY_PREBUILT:-0}" = "1" ]; then
-  test -x target/release/noko || { echo "NOKO_PARITY_PREBUILT=1 but target/release/noko is missing" >&2; exit 1; }
-  shasum -a 256 target/release/noko | tee target/parity/prebuilt-noko.sha256 >&2
-else
-  mise run --quiet parity:build-noko || { echo "Noko build failed; parity requires a freshly built binary" >&2; exit 1; }
-fi
-CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- run "$@" 2>&1 | tee target/parity/run.log
-'''
-
-[tasks."parity:report"]
-description = "Run parity report"
-run = '''#!/usr/bin/env bash
-set -o pipefail
-mkdir -p target/parity
-CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- report "$@" 2>&1 | tee target/parity/report.log
-'''
-
-[tasks."apple:voice-helper"]
-description = "Build and sign the macOS voice capture helper"
-run = "tools/apple/voice-capture/build.sh"
+[tasks."verify:packages"]
+run = [
+  "python .agents/skills/odin-package-design/scripts/deps.py vendor/miko/agent --forbid vendor/miko/claude",
+  "python .agents/skills/odin-package-design/scripts/deps.py odin/cliargs --forbid vendor/miko --forbid odin/adapter",
+  "python .agents/skills/odin-package-design/scripts/deps.py odin/adapter --require vendor/miko/agent --forbid odin/cliargs",
+]

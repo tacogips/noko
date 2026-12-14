@@ -1,63 +1,23 @@
-# This .gitignore file is expanded to the directory where `ign checkout` is executed.
-# It is NOT for the ign-template repository itself.
-
-# Rust build artifacts
-/target/
-**/*.rs.bk
-*.pdb
-
-# Cargo lock (optional - uncomment if you want to ignore)
-# Cargo.lock
-
-**/.env
-**/*.private*
-
-## large files
-**/*.zip
-
-## ide's /meta infos
-**/.vscode
-**/.idea
-**/.~lock*
-**/.DS_Store
-
-## ts/js
-**/node_modules
-
-## zig
-**/zig-out
-**/.zig-cache
-
-## pythons
-**/.venv/
-**/venv/
-**/*.pkl
-**/*.pyc
-**/*.pyo
-**/*.ipynb
-**/__pycache__/
-**/.pytest_cache/
-**/.ipynb_checkpoints/
-**/.python-version
-**/.mypy_cache/
-**/notebook/
-**/.tox/
-
-## tmps
-**/tmp
-
-## Coverage
-*.profraw
-*.profdata
-tarpaulin-report.html
-
+.raven
+_apalache-out
 /.mise/
 mise.local.toml
+/bin/
+/.claude/settings.local.json
 
-# Lean 4 Lake build cache & Charon LLBC intermediates
-formal/.lake/
-*.llbc
-.mise/cache/
+# Local build artifacts
+*.o
+*.obj
+*.dSYM/
+*.pdb
+*.exe
+*.olean
+*.ilean
 
-# Local Noko runtime state created by tests run from the repository root
-/.noko/
+# Local caches
+.DS_Store
+__pycache__/
+*.pyc
+
+# Local Riela runtime state
+/.riela/sessions/

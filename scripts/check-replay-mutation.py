@@ -1,0 +1,43 @@
+"""An expected output must never be used as the actual answer by the ITF replay."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+package, directory = sys.argv[1:]
+work = Path(directory)
+case, field = {
+    "odin/adapter": ("success_run", "opens"),
+    "odin/cliargs": ("terminator_run", "hasTerminator"),
+}[package]
+trace = json.loads((work / f"{case}.itf.json").read_text())
+# Keep the operation and inputs intact. Substitute another well-typed value
+# for a single observed output in a row from an already successful run.
+state = trace["states"][-1]
+if field == "opens":
+    if state[field] != {"#bigint": "1"}:
+        sys.exit("The positive adapter fixture must open exactly once")
+    state[field] = {"#bigint": "0"}
+else:
+    if state[field] is not True:
+        sys.exit("The terminator fixture must retain the argument boundary")
+    state[field] = False
+path = work / f"mutated-{field}.itf.json"
+path.write_text(json.dumps(trace))
+
+
+def reject(file, *expected):
+    result = subprocess.run([work / "replay", file], text=True, capture_output=True, timeout=20)
+    output = result.stdout + result.stderr
+    if "SYNTHETIC-CLI-MARKER" in output:
+        sys.exit(f"Replay exposed an argument in diagnostics from {file.name}")
+    if result.returncode != 1 or any(text not in output for text in expected):
+        sys.exit(f"Expected rejection of {file.name} with {expected} (exit {result.returncode})")
+    print(f"Replay rejected {file.name}")
+
+
+reject(path, "STATE_MISMATCH", f"field {field}: expected")
+if package == "odin/cliargs":
+    invalid = Path(package) / "tests/invalid"
+    reject(invalid / "argv.itf.json", "field argv_equal")
+    reject(invalid / "marker.itf.json", "DECODE")
