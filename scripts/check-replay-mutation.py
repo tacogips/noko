@@ -7,6 +7,7 @@ import sys
 package, directory = sys.argv[1:]
 work = Path(directory)
 case, field = {
+    "odin/aicli": ("success_run", "launches"),
     "odin/adapter": ("success_run", "opens"),
     "odin/cliargs": ("terminator_run", "hasTerminator"),
 }[package]
@@ -14,9 +15,9 @@ trace = json.loads((work / f"{case}.itf.json").read_text())
 # Keep the operation and inputs intact. Substitute another well-typed value
 # for a single observed output in a row from an already successful run.
 state = trace["states"][-1]
-if field == "opens":
+if field in ("opens", "launches"):
     if state[field] != {"#bigint": "1"}:
-        sys.exit("The positive adapter fixture must open exactly once")
+        sys.exit("The positive fixture must dispatch exactly once")
     state[field] = {"#bigint": "0"}
 else:
     if state[field] is not True:
@@ -41,3 +42,19 @@ if package == "odin/cliargs":
     invalid = Path(package) / "tests/invalid"
     reject(invalid / "argv.itf.json", "field argv_equal")
     reject(invalid / "marker.itf.json", "DECODE")
+if package == "odin/aicli":
+    reject(Path(package) / "tests/invalid/marker.itf.json", "DECODE")
+    # Bad expected values must not be echoed in a mismatch report. Exercise
+    # the other enum fields and unsigned operands in an otherwise valid row.
+    trace["states"] = trace["states"][:1]
+    row = trace["states"][0]
+    for name in ("stop", "stdout", "consent", "source", "reason", "code",
+                 "bytes", "budget", "elapsed"):
+        numeric = name in ("bytes", "budget", "elapsed")
+        record = row["inp"] if numeric else row
+        saved = record[name]
+        record[name] = {"#bigint": "-1"} if numeric else "SYNTHETIC-CLI-MARKER"
+        path = work / f"invalid-{name}.itf.json"
+        path.write_text(json.dumps(trace))
+        reject(path, "DECODE")
+        record[name] = saved

@@ -41,7 +41,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -155,7 +155,7 @@ description = "Prepare read-only examples for local Riela migration work"
 run = '''
 set -eu
 mkdir -p .raven/reference/riela
-git archive --format=tar --output=.raven/reference/adapter.tar 3c7ee3803cbf1a57c79f0bdfd16bedb5c5fa20e7 crates/services/noko-adapter/src
+git archive --format=tar --output=.raven/reference/adapter.tar 3c7ee3803cbf1a57c79f0bdfd16bedb5c5fa20e7 crates/services/noko-adapter/src bins/noko-ai-agents crates/ai-agents/noko-ai-agents/src/cli
 tar -xf .raven/reference/adapter.tar -C .raven/reference
 cp ../riela/Sources/RielaAdapters/AgentGatewayACPV2Turn.swift .raven/reference/riela/
 '''
@@ -178,3 +178,22 @@ run = [
   "python .agents/skills/odin-package-design/scripts/deps.py odin/cliargs --forbid vendor/miko --forbid odin/adapter",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/adapter --require vendor/miko/agent --forbid odin/cliargs",
 ]
+
+[tasks."build:noko"]
+description = "Build the macOS Noko command"
+run = '''
+set -eu
+mkdir -p .raven/bin
+work=$(mktemp -d .raven/noko-build.XXXXXXXX)
+odin build odin/aicli/cmd -vet -vet-packages:main,aicli -o:speed -out:"$work/noko"
+mv -f "$work/noko" .raven/bin/noko
+'''
+
+[tasks."test:aicli"]
+depends = ["noko:raven", "verify:packages"]
+run = '''
+set -eu
+mkdir -p .raven/noko-aicli
+python .agents/skills/odin-package-design/scripts/deps.py odin/aicli/cmd --require odin/aicli --require odin/cliargs --require odin/adapter
+sh scripts/check-noko.sh aicli
+'''

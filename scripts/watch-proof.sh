@@ -5,7 +5,8 @@ set -eu
 case "${1-}" in
   adapter) name=Adapter ;;
   cliargs) name=Cliargs ;;
-  *) echo "Usage: sh scripts/watch-proof.sh adapter|cliargs [--once]" >&2; exit 2 ;;
+  aicli) name=Aicli ;;
+  *) echo "Usage: sh scripts/watch-proof.sh adapter|cliargs|aicli [--once]" >&2; exit 2 ;;
 esac
 case "${2-}" in
   --once) once=true ;;

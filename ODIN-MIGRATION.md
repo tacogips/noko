@@ -5,9 +5,50 @@ under bins are workloads to assess, not a required number of binaries.
 Change command names, wire formats, layouts and ownership wherever useful.
 Record dropped behavior and its replacement in each design.
 
+## Running the first Noko command
+
+Use a macOS checkout with access to the pinned Miko submodule. To inspect
+the command without running a provider, run these commands.
+
+```sh
+git submodule update --init vendor/miko vendor/raven
+mise install
+mise run build:noko
+.raven/bin/noko --version
+.raven/bin/noko ai run --help
+```
+
+The command executes one local Claude Code turn. The host must explicitly
+supply an absolute executable path, working directory and HOME. The child
+gets HOME and a fixed PATH of `/usr/bin:/bin`. It can read the login and
+configuration under the selected HOME. Launching it may send the prompt
+to the provider. Choose a trusted executable and directories. The
+`--authorize-launch` flag authorizes one attempt and enables no tools.
+
+The input can be a single literal argument following `--` or a UTF-8 pipe
+of up to 1 MiB with `--prompt-stdin`. Prefer a pipe for private text so
+the prompt is absent from process arguments. For example, after setting
+`CLAUDE_BIN`, `WORK_DIR` and `CLAUDE_HOME` to your own absolute paths, the
+following command starts a **real provider turn**.
+
+```sh
+printf '%s' 'Summarize this paragraph.' |
+  .raven/bin/noko ai run --authorize-launch --claude "$CLAUDE_BIN" \
+    --workdir "$WORK_DIR" --home "$CLAUDE_HOME" --prompt-stdin
+```
+
+Only a verified completed turn writes an answer, followed by one newline.
+Diagnostics use stderr. The default deadline is 300,000 milliseconds and
+includes stdin. Exit codes are 0 for success, 1 for execution or output
+failure, 2 for usage or rejected input, 3 for blocked actions, 124 for
+timeout and 130 for cancellation. There is no remote dispatch or automatic
+retry. The offline tests exercise a local script in place of Claude Code.
+Compatibility with a live version of Claude Code remains unverified.
+
 ## Parallel work
 
-Riela runs noko-adapter and noko-cliargs independently. Claude Fable 5.2
+Riela runs noko-adapter and noko-cliargs independently. The noko-aicli
+workflow consumes their verified APIs. Claude Fable 5.2
 designs the contract. Claude Opus 5.5 reviews the design, writes Lean
 proofs and checks them with Raven. The implementation gate requires
 a written approval and a fresh theorem audit via scripts/verify-design.sh.
@@ -23,6 +64,10 @@ the implementation and checks its correspondence with the proofs. The coordinato
   immutable argv slices, report errors without logging sensitive values,
   and keep the tail after a terminator opaque. Validate conflicting
   selectors before any process or network effect.
+
+* odin/aicli composes the parser and adapter for local CLI execution.
+  odin/aicli/cmd is the thin process entry point. No provider protocol is
+  implemented in the CLI.
 
 ## CLI library decision
 
@@ -68,8 +113,8 @@ Run `mise run test` before delivery.
 
 To author or rerun the adapter workflow, make the Rust baseline available
 in Git and place the Riela checkout at `../riela`. The reference task
-copies the adapter examples into `.raven/reference`. Both workflows write
-only to their own packages. Run each in a separate terminal if desired.
+copies the adapter examples into `.raven/reference`. Each workflow writes only
+to its package. Complete the two dependency workflows before aicli.
 
 ```sh
 mise run noko:references
@@ -77,10 +122,12 @@ riela workflow validate noko-adapter --workflow-definition-dir .riela/workflows
 riela workflow run noko-adapter --workflow-definition-dir .riela/workflows --output jsonl
 riela workflow validate noko-cliargs --workflow-definition-dir .riela/workflows
 riela workflow run noko-cliargs --workflow-definition-dir .riela/workflows --output jsonl
+riela workflow validate noko-aicli --workflow-definition-dir .riela/workflows
+riela workflow run noko-aicli --workflow-definition-dir .riela/workflows --output jsonl
 ```
 
-After implementation, run `mise run test:adapter` and
-`mise run test:cliargs`. Each checks the approved design and Lean theorems,
+After implementation, run `mise run test:adapter`, `mise run test:cliargs`
+and `mise run test:aicli`. Each checks the approved design and Lean theorems,
 replays named Quint runs and 100 generated traces in a separate Odin
 binary, samples another 1,000 executions, and runs native tests in debug
 and optimized builds. Use `NOKO_RAVEN_DIR=../raven` to test a sibling Raven
@@ -113,6 +160,7 @@ coordinator before the design review.
 ```sh
 sh scripts/watch-proof.sh adapter
 sh scripts/watch-proof.sh cliargs
+sh scripts/watch-proof.sh aicli
 ```
 
 Each process checks stable revisions of its own Lean file, then publishes

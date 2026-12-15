@@ -2,8 +2,8 @@
 # Run from the Noko checkout with mise. Keep per-run outputs for diagnosis.
 set -eu
 case "${1-}" in
-  adapter|cliargs) ;;
-  *) echo "expected adapter or cliargs" >&2; exit 2 ;;
+  adapter|cliargs|aicli) ;;
+  *) echo "expected adapter, cliargs or aicli" >&2; exit 2 ;;
 esac
 pkg=odin/$1
 sh scripts/verify-design.sh "$1"
@@ -58,4 +58,8 @@ fi
 for mode in -debug -o:speed; do
   odin test "$pkg" -vet "$mode" "$@" -define:ODIN_TEST_THREADS=1 \
     -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$work/tests"
+  if test "$pkg" = odin/aicli; then
+    odin build "$pkg/cmd" -vet -vet-packages:main,aicli "$mode" -out:"$work/noko"
+    python "$pkg/tests/check.py" "$work/noko"
+  fi
 done
