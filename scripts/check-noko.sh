@@ -2,8 +2,8 @@
 # Run from the Noko checkout with mise. Keep per-run outputs for diagnosis.
 set -eu
 case "${1-}" in
-  adapter|cliargs|aicli) ;;
-  *) echo "expected adapter, cliargs or aicli" >&2; exit 2 ;;
+  adapter|cliargs|aicli|pdfcli) ;;
+  *) echo "expected adapter, cliargs, aicli or pdfcli" >&2; exit 2 ;;
 esac
 pkg=odin/$1
 sh scripts/verify-design.sh "$1"
@@ -61,5 +61,9 @@ for mode in -debug -o:speed; do
   if test "$pkg" = odin/aicli; then
     odin build "$pkg/cmd" -vet -vet-packages:main,aicli "$mode" -out:"$work/noko"
     python "$pkg/tests/check.py" "$work/noko"
+  elif test "$pkg" = odin/pdfcli; then
+    odin build odin/cmd/noko -vet -vet-packages:main,pdfcli,aicli "$mode" -out:"$work/noko"
+    python "$pkg/tests/check.py" "$work/noko"
+    python odin/aicli/tests/check.py "$work/noko"
   fi
 done

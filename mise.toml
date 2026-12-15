@@ -41,7 +41,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -155,9 +155,17 @@ description = "Prepare read-only examples for local Riela migration work"
 run = '''
 set -eu
 mkdir -p .raven/reference/riela
-git archive --format=tar --output=.raven/reference/adapter.tar 3c7ee3803cbf1a57c79f0bdfd16bedb5c5fa20e7 crates/services/noko-adapter/src bins/noko-ai-agents crates/ai-agents/noko-ai-agents/src/cli
+git archive --format=tar --output=.raven/reference/adapter.tar 3c7ee3803cbf1a57c79f0bdfd16bedb5c5fa20e7 crates/services/noko-adapter/src bins/noko-ai-agents crates/ai-agents/noko-ai-agents/src/cli bins/noko-pdf-reader bins/noko-pdf crates/plugins/pdf/cli/src crates/plugins/pdf/cli-full/src crates/plugins/pdf/core/src crates/plugins/pdf/read/src
 tar -xf .raven/reference/adapter.tar -C .raven/reference
 cp ../riela/Sources/RielaAdapters/AgentGatewayACPV2Turn.swift .raven/reference/riela/
+cp ../riela/Sources/RielaKaibaAddons/KaibaDocumentImport.swift .raven/reference/riela/
+if test -d ../bukko/odin/pdf_source; then
+  mkdir -p .raven/reference/bukko
+  for name in native text source geometry utf; do
+    cp "../bukko/odin/pdf_source/$name.odin" .raven/reference/bukko/
+  done
+  cp ../bukko/tests/pdf_oracle/fixture.swift .raven/reference/bukko/
+fi
 '''
 
 [tasks."test:adapter-consumer"]
@@ -185,7 +193,7 @@ run = '''
 set -eu
 mkdir -p .raven/bin
 work=$(mktemp -d .raven/noko-build.XXXXXXXX)
-odin build odin/aicli/cmd -vet -vet-packages:main,aicli -o:speed -out:"$work/noko"
+odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli -o:speed -out:"$work/noko"
 mv -f "$work/noko" .raven/bin/noko
 '''
 
@@ -196,4 +204,15 @@ set -eu
 mkdir -p .raven/noko-aicli
 python .agents/skills/odin-package-design/scripts/deps.py odin/aicli/cmd --require odin/aicli --require odin/cliargs --require odin/adapter
 sh scripts/check-noko.sh aicli
+'''
+
+[tasks."test:pdfcli"]
+depends = ["noko:raven", "verify:packages"]
+run = '''
+set -eu
+mkdir -p .raven/noko-pdfcli
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python "$deps" odin/pdfcli --require odin/cliargs --forbid odin/aicli --forbid odin/adapter --forbid vendor/miko
+python "$deps" odin/cmd/noko --require odin/pdfcli --require odin/aicli
+sh scripts/check-noko.sh pdfcli
 '''

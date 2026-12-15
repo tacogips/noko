@@ -5,7 +5,7 @@ under bins are workloads to assess, not a required number of binaries.
 Change command names, wire formats, layouts and ownership wherever useful.
 Record dropped behavior and its replacement in each design.
 
-## Running the first Noko command
+## Building Noko on macOS
 
 Use a macOS checkout with access to the pinned Miko submodule. To inspect
 the command without running a provider, run these commands.
@@ -16,9 +16,12 @@ mise install
 mise run build:noko
 .raven/bin/noko --version
 .raven/bin/noko ai run --help
+.raven/bin/noko pdf --help
 ```
 
-The command executes one local Claude Code turn. The host must explicitly
+## AI command
+
+`noko ai run` executes one local Claude Code turn. The host must explicitly
 supply an absolute executable path, working directory and HOME. The child
 gets HOME and a fixed PATH of `/usr/bin:/bin`. It can read the login and
 configuration under the selected HOME. Launching it may send the prompt
@@ -45,10 +48,54 @@ timeout and 130 for cancellation. There is no remote dispatch or automatic
 retry. The offline tests exercise a local script in place of Claude Code.
 Compatibility with a live version of Claude Code remains unverified.
 
+## Local PDF reader
+
+The Rust binaries at `3c7ee38` shared `crates/plugins/pdf/cli`. The
+`noko-pdf-reader` process used its reader role. The `noko-pdf` process
+also exposed write operations from `cli-full`.
+
+| Rust operations | Current Odin scope |
+| --- | --- |
+| `info`, `pages`, `text` | Read a single local document and write JSON to stdout. |
+| `outline`, `attachments`, `images`, `validate` | Deferred. A successful read does not certify PDF conformance. |
+| `extract-attachments`, `extract-images` | Excluded because they create files. |
+| `workflow-read`, `workflow-write` | The old plugin envelopes are outside this command. |
+| Merge, split, page edits, metadata changes, optimization, encryption and decryption | Outside the read-only command. |
+
+The original code supported password inputs, repair policies and a worker
+supervisor. The native reader processes a bounded snapshot of a local file.
+There is no worker deadline or memory sandbox around macOS framework code.
+Use trusted documents. Text extraction reads the text layer only. Image-only
+pages require separate OCR.
+
+The PDF command uses Core Graphics and PDFKit. It never launches Miko.
+For a local example with at least three pages, run these commands.
+
+```sh
+.raven/bin/noko pdf info book.pdf
+.raven/bin/noko pdf pages --pages 3,1 book.pdf
+.raven/bin/noko pdf text --pages 2- --max-text-bytes 4096 book.pdf
+```
+
+Page numbers start at one. Ranges are inclusive. Selection order is
+preserved and overlapping ranges are rejected. Omit `--pages` to read
+all pages. Each successful command produces one JSON document. The
+schemas are `noko.pdf.info/1`, `noko.pdf.pages/1` and `noko.pdf.text/1`.
+Text output reports `truncated` if the budget cuts extraction short.
+The budget counts UTF-8 bytes before JSON escaping and defaults to 1 MiB.
+The reader stops at a Unicode scalar boundary. The maximum is 16 MiB.
+
+Use a regular, unencrypted file of up to 64 MiB and 100,000 pages.
+A request can select at most 10,000 pages in 32 ranges. Exit code 2
+indicates invalid arguments or a page outside the document, 3 a refused
+file type, 4 invalid content, 5 a limit violation, 6 encryption and
+7 an input failure. Execution and output errors return 1.
+
 ## Parallel work
 
 Riela runs noko-adapter and noko-cliargs independently. The noko-aicli
-workflow consumes their verified APIs. Claude Fable 5.2
+workflow consumes their verified APIs. The noko-pdfcli workflow then adds
+the PDF commands to the shared executable. Claude Fable 5.2
 designs the contract. Claude Opus 5.5 reviews the design, writes Lean
 proofs and checks them with Raven. The implementation gate requires
 a written approval and a fresh theorem audit via scripts/verify-design.sh.
@@ -66,8 +113,9 @@ the implementation and checks its correspondence with the proofs. The coordinato
   selectors before any process or network effect.
 
 * odin/aicli composes the parser and adapter for local CLI execution.
-  odin/aicli/cmd is the thin process entry point. No provider protocol is
-  implemented in the CLI.
+  The original odin/aicli/cmd remains available for focused tests.
+* odin/pdfcli owns local PDF input, native document lifetime and output.
+  odin/cmd/noko routes between the AI and PDF commands.
 
 ## CLI library decision
 
@@ -111,10 +159,11 @@ credentials. Run `mise run test:miko` for process termination and stream
 redaction, and `mise run test:design-gate` for proof admission checks.
 Run `mise run test` before delivery.
 
-To author or rerun the adapter workflow, make the Rust baseline available
+To author or rerun the migration workflows, make the Rust baseline available
 in Git and place the Riela checkout at `../riela`. The reference task
-copies the adapter examples into `.raven/reference`. Each workflow writes only
-to its package. Complete the two dependency workflows before aicli.
+copies the source examples into `.raven/reference`. The optional sibling
+Bukko checkout supplies native PDF binding examples for design work.
+Complete the two dependency workflows before aicli and pdfcli.
 
 ```sh
 mise run noko:references
@@ -124,10 +173,14 @@ riela workflow validate noko-cliargs --workflow-definition-dir .riela/workflows
 riela workflow run noko-cliargs --workflow-definition-dir .riela/workflows --output jsonl
 riela workflow validate noko-aicli --workflow-definition-dir .riela/workflows
 riela workflow run noko-aicli --workflow-definition-dir .riela/workflows --output jsonl
+riela workflow validate noko-pdfcli --workflow-definition-dir .riela/workflows
+riela workflow run noko-pdfcli --workflow-definition-dir .riela/workflows --output jsonl
 ```
 
-After implementation, run `mise run test:adapter`, `mise run test:cliargs`
-and `mise run test:aicli`. Each checks the approved design and Lean theorems,
+Run `mise run test:adapter`, `mise run test:cliargs`, `mise run test:aicli`
+and `mise run test:pdfcli` for individual packages. The full suite includes
+all four. The executable tests isolate temporary child homes under
+`~/.builds/odin/noko/tmp`. Each package checks its approved design and Lean theorems,
 replays named Quint runs and 100 generated traces in a separate Odin
 binary, samples another 1,000 executions, and runs native tests in debug
 and optimized builds. Use `NOKO_RAVEN_DIR=../raven` to test a sibling Raven
@@ -161,6 +214,7 @@ coordinator before the design review.
 sh scripts/watch-proof.sh adapter
 sh scripts/watch-proof.sh cliargs
 sh scripts/watch-proof.sh aicli
+sh scripts/watch-proof.sh pdfcli
 ```
 
 Each process checks stable revisions of its own Lean file, then publishes

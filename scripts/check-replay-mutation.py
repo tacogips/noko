@@ -7,6 +7,7 @@ import sys
 package, directory = sys.argv[1:]
 work = Path(directory)
 case, field = {
+    "odin/pdfcli": ("success_run", "publications"),
     "odin/aicli": ("success_run", "launches"),
     "odin/adapter": ("success_run", "opens"),
     "odin/cliargs": ("terminator_run", "hasTerminator"),
@@ -15,9 +16,9 @@ trace = json.loads((work / f"{case}.itf.json").read_text())
 # Keep the operation and inputs intact. Substitute another well-typed value
 # for a single observed output in a row from an already successful run.
 state = trace["states"][-1]
-if field in ("opens", "launches"):
+if field in ("opens", "launches", "publications"):
     if state[field] != {"#bigint": "1"}:
-        sys.exit("The positive fixture must dispatch exactly once")
+        sys.exit("The positive fixture must perform the effect exactly once")
     state[field] = {"#bigint": "0"}
 else:
     if state[field] is not True:
@@ -30,7 +31,7 @@ path.write_text(json.dumps(trace))
 def reject(file, *expected):
     result = subprocess.run([work / "replay", file], text=True, capture_output=True, timeout=20)
     output = result.stdout + result.stderr
-    if "SYNTHETIC-CLI-MARKER" in output:
+    if "SYNTHETIC-CLI-MARKER" in output or "SYNTHETIC-PDF-MARKER" in output:
         sys.exit(f"Replay exposed an argument in diagnostics from {file.name}")
     if result.returncode != 1 or any(text not in output for text in expected):
         sys.exit(f"Expected rejection of {file.name} with {expected} (exit {result.returncode})")
@@ -42,6 +43,8 @@ if package == "odin/cliargs":
     invalid = Path(package) / "tests/invalid"
     reject(invalid / "argv.itf.json", "field argv_equal")
     reject(invalid / "marker.itf.json", "DECODE")
+if package == "odin/pdfcli":
+    reject(Path(package) / "tests/invalid/marker.itf.json", "DECODE")
 if package == "odin/aicli":
     reject(Path(package) / "tests/invalid/marker.itf.json", "DECODE")
     # Bad expected values must not be echoed in a mismatch report. Exercise
