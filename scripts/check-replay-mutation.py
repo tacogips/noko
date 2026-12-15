@@ -7,6 +7,7 @@ import sys
 package, directory = sys.argv[1:]
 work = Path(directory)
 case, field = {
+    "odin/flowgraph": ("success_run", "k"),
     "odin/pdfcli": ("success_run", "publications"),
     "odin/aicli": ("success_run", "launches"),
     "odin/adapter": ("success_run", "opens"),
@@ -16,7 +17,11 @@ trace = json.loads((work / f"{case}.itf.json").read_text())
 # Keep the operation and inputs intact. Substitute another well-typed value
 # for a single observed output in a row from an already successful run.
 state = trace["states"][-1]
-if field in ("opens", "launches", "publications"):
+if package == "odin/flowgraph":
+    if int(state[field]["#bigint"]) <= 0:
+        sys.exit("The successful trace must include a pivot")
+    state[field] = {"#bigint": "0"}
+elif field in ("opens", "launches", "publications"):
     if state[field] != {"#bigint": "1"}:
         sys.exit("The positive fixture must perform the effect exactly once")
     state[field] = {"#bigint": "0"}
@@ -31,7 +36,9 @@ path.write_text(json.dumps(trace))
 def reject(file, *expected):
     result = subprocess.run([work / "replay", file], text=True, capture_output=True, timeout=20)
     output = result.stdout + result.stderr
-    if "SYNTHETIC-CLI-MARKER" in output or "SYNTHETIC-PDF-MARKER" in output:
+    if any(marker in output for marker in (
+        "SYNTHETIC-CLI-MARKER", "SYNTHETIC-PDF-MARKER", "SYNTHETIC-FLOWGRAPH-MARKER",
+    )):
         sys.exit(f"Replay exposed an argument in diagnostics from {file.name}")
     if result.returncode != 1 or any(text not in output for text in expected):
         sys.exit(f"Expected rejection of {file.name} with {expected} (exit {result.returncode})")
@@ -39,6 +46,25 @@ def reject(file, *expected):
 
 
 reject(path, "STATE_MISMATCH", f"field {field}: expected")
+if package == "odin/flowgraph":
+    original = json.loads((work / f"{case}.itf.json").read_text())
+    row = original["states"][-1]
+    if not row["cells"]:
+        sys.exit("The successful trace must include an observed matrix")
+    row["cells"][0] = not row["cells"][0]
+    cells = work / "mutated-cells.itf.json"
+    cells.write_text(json.dumps(original))
+    reject(cells, "STATE_MISMATCH", "field cells")
+    invalid = Path(package) / "tests/invalid"
+    reject(invalid / "marker.itf.json", "DECODE")
+    reject(invalid / "edges.itf.json", "STATE_MISMATCH", "field edges")
+    row["cells"][0] = not row["cells"][0]
+    if row["edges"] == row["edges"][::-1]:
+        sys.exit("The successful trace must exercise ordered edges")
+    row["edges"].reverse()
+    reordered = work / "reordered-edges.itf.json"
+    reordered.write_text(json.dumps(original))
+    reject(reordered, "STATE_MISMATCH", "field edges")
 if package == "odin/cliargs":
     invalid = Path(package) / "tests/invalid"
     reject(invalid / "argv.itf.json", "field argv_equal")

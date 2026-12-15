@@ -41,7 +41,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -155,7 +155,7 @@ description = "Prepare read-only examples for local Riela migration work"
 run = '''
 set -eu
 mkdir -p .raven/reference/riela
-git archive --format=tar --output=.raven/reference/adapter.tar 3c7ee3803cbf1a57c79f0bdfd16bedb5c5fa20e7 crates/services/noko-adapter/src bins/noko-ai-agents crates/ai-agents/noko-ai-agents/src/cli bins/noko-pdf-reader bins/noko-pdf crates/plugins/pdf/cli/src crates/plugins/pdf/cli-full/src crates/plugins/pdf/core/src crates/plugins/pdf/read/src
+git archive --format=tar --output=.raven/reference/adapter.tar 3c7ee3803cbf1a57c79f0bdfd16bedb5c5fa20e7 crates/services/noko-adapter/src bins/noko-ai-agents crates/ai-agents/noko-ai-agents/src/cli bins/noko-pdf-reader bins/noko-pdf crates/plugins/pdf/cli/src crates/plugins/pdf/cli-full/src crates/plugins/pdf/core/src crates/plugins/pdf/read/src src/commands/workflow/inspect.rs src/commands/workflow/validate.rs crates/core/noko-workflow/src crates/tooling/noko-formal-harness/src/adapters/core/workflow_graph.rs examples/linear/workflow.json examples/branch/workflow.json examples/convergence/workflow.json
 tar -xf .raven/reference/adapter.tar -C .raven/reference
 cp ../riela/Sources/RielaAdapters/AgentGatewayACPV2Turn.swift .raven/reference/riela/
 cp ../riela/Sources/RielaKaibaAddons/KaibaDocumentImport.swift .raven/reference/riela/
@@ -193,7 +193,7 @@ run = '''
 set -eu
 mkdir -p .raven/bin
 work=$(mktemp -d .raven/noko-build.XXXXXXXX)
-odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli -o:speed -out:"$work/noko"
+odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph -o:speed -out:"$work/noko"
 mv -f "$work/noko" .raven/bin/noko
 '''
 
@@ -215,4 +215,15 @@ deps=.agents/skills/odin-package-design/scripts/deps.py
 python "$deps" odin/pdfcli --require odin/cliargs --forbid odin/aicli --forbid odin/adapter --forbid vendor/miko
 python "$deps" odin/cmd/noko --require odin/pdfcli --require odin/aicli
 sh scripts/check-noko.sh pdfcli
+'''
+
+[tasks."test:flowgraph"]
+depends = ["noko:raven", "verify:packages"]
+run = '''
+set -eu
+mkdir -p .raven/noko-flowgraph
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python "$deps" odin/flowgraph --forbid odin/pdfcli --forbid odin/aicli --forbid odin/adapter --forbid vendor/miko
+python "$deps" odin/cmd/noko --require odin/flowgraph --require odin/pdfcli --require odin/aicli
+sh scripts/check-noko.sh flowgraph
 '''

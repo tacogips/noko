@@ -17,6 +17,7 @@ mise run build:noko
 .raven/bin/noko --version
 .raven/bin/noko ai run --help
 .raven/bin/noko pdf --help
+.raven/bin/noko workflow --help
 ```
 
 ## AI command
@@ -91,13 +92,46 @@ indicates invalid arguments or a page outside the document, 3 a refused
 file type, 4 invalid content, 5 a limit violation, 6 encryption and
 7 an input failure. Execution and output errors return 1.
 
+## Inspecting a local workflow
+
+Run `.raven/bin/noko workflow inspect workflow.json` to check a local JSON
+file without resolving credentials, reading a database or running nodes.
+The command combines the graph portion of the Rust `workflow inspect`
+and file-based `workflow validate` commands. It accepts a workflow ID and
+nodes, with optional steps, local transitions and an entry step. Omitting
+steps gives each node one step with the same ID. The default entry is
+the first step. Only local links are supported.
+
+To try a conditional loop with a way out, run the original example.
+
+```sh
+mise run noko:references
+.raven/bin/noko workflow inspect .raven/reference/examples/convergence/workflow.json
+```
+
+```json
+{"entry":"work","steps":3,"transitions":3,"unreachable":[],"cyclic":["work","review"]}
+```
+
+The analyzer follows every possible local edge. It never evaluates a
+condition. A step belongs to a cycle if some nonempty path returns to it.
+Both output lists use declaration order and can include the same step.
+A successful inspection does not establish executability or termination.
+
+Input limits are 1 MiB, 64 levels of nesting, 128 nodes, 128 steps and
+1,024 transitions. Invalid requests exit 2. File, syntax, graph and output
+errors exit 1. Prefix a dash-leading path with `./`.
+
 ## Parallel work
 
 Riela runs noko-adapter and noko-cliargs independently. The noko-aicli
 workflow consumes their verified APIs. The noko-pdfcli workflow then adds
-the PDF commands to the shared executable. Claude Fable 5.2
-designs the contract. Claude Opus 5.5 reviews the design, writes Lean
-proofs and checks them with Raven. The implementation gate requires
+the PDF commands to the shared executable. Those four workflows retain
+their original Fable 5.2 design and Opus 5.5 proof steps.
+
+In noko-flowgraph, Astra 6.3 designs the contract. Gemini 4 Neon reviews
+the design, authors Lean proofs and checks them with Raven.
+The implementation gate requires
 a written approval and a fresh theorem audit via scripts/verify-design.sh.
 Sonnet implements and tests the approved design. Gemini 4 Neon reviews
 the implementation and checks its correspondence with the proofs. The coordinator owns integration, failure triage and the test gate.
@@ -115,7 +149,8 @@ the implementation and checks its correspondence with the proofs. The coordinato
 * odin/aicli composes the parser and adapter for local CLI execution.
   The original odin/aicli/cmd remains available for focused tests.
 * odin/pdfcli owns local PDF input, native document lifetime and output.
-  odin/cmd/noko routes between the AI and PDF commands.
+* odin/flowgraph owns bounded JSON projection and graph analysis.
+  odin/cmd/noko routes between the workflow, AI and PDF commands.
 
 ## CLI library decision
 
@@ -175,12 +210,16 @@ riela workflow validate noko-aicli --workflow-definition-dir .riela/workflows
 riela workflow run noko-aicli --workflow-definition-dir .riela/workflows --output jsonl
 riela workflow validate noko-pdfcli --workflow-definition-dir .riela/workflows
 riela workflow run noko-pdfcli --workflow-definition-dir .riela/workflows --output jsonl
+riela workflow validate noko-flowgraph --workflow-definition-dir .riela/workflows
+riela workflow run noko-flowgraph --workflow-definition-dir .riela/workflows --output jsonl
 ```
 
 Run `mise run test:adapter`, `mise run test:cliargs`, `mise run test:aicli`
-and `mise run test:pdfcli` for individual packages. The full suite includes
-all four. The executable tests isolate temporary child homes under
-`~/.builds/odin/noko/tmp`. Each package checks its approved design and Lean theorems,
+`mise run test:pdfcli` and `mise run test:flowgraph` for individual packages.
+The full suite includes all five. Create temporary child homes in private
+run directories directly under the path from `python3 -B scripts/odin_paths.py`.
+Resolve the path before changing HOME. Each package checks its approved
+design and Lean theorems,
 replays named Quint runs and 100 generated traces in a separate Odin
 binary, samples another 1,000 executions, and runs native tests in debug
 and optimized builds. Use `NOKO_RAVEN_DIR=../raven` to test a sibling Raven
@@ -195,7 +234,7 @@ the review and the Lean source under `.raven` for that package and Riela
 session. The second command compares those inputs and re-runs the audit
 before Neon reviews the implementation. A missing snapshot or a changed
 input stops the workflow. After a contract change, start a new run at
-`design-review` so Opus can update the proof and review. Standalone
+`design-review` so the reviewer can update the proof and review. Standalone
 package tests verify the files without overwriting workflow snapshots.
 
 Run `mise run test:adapter-consumer` to exercise the CLI parser and Miko
@@ -204,9 +243,9 @@ The test covers callback reentry, rejected routes, truncated replies,
 late completion and literal arguments after `--`. It makes no provider
 requests.
 
-### Verifying drafts when Opus cannot launch the compiler
+### Verifying drafts when the reviewer cannot launch the compiler
 
-If the Opus shell cannot execute Raven, run `mise run noko:raven` first.
+If the review shell cannot execute Raven, run `mise run noko:raven` first.
 In a separate terminal for each active package, start the corresponding
 coordinator before the design review.
 
@@ -215,11 +254,12 @@ sh scripts/watch-proof.sh adapter
 sh scripts/watch-proof.sh cliargs
 sh scripts/watch-proof.sh aicli
 sh scripts/watch-proof.sh pdfcli
+sh scripts/watch-proof.sh flowgraph
 ```
 
 Each process checks stable revisions of its own Lean file, then publishes
 the SHA-256 digest, command, diagnostics and exit status in
-`.raven/noko-<package>/co-proof.log`. Stop it with Ctrl-C after Opus has
+`.raven/noko-<package>/co-proof.log`. Stop it with Ctrl-C after the reviewer has
 checked the final result. Add `--once` to verify one revision and exit.
-Only Opus can author a workflow proof and approve the design. The watcher
+Only the design reviewer can author a workflow proof and approve the design. The watcher
 does neither. Both workflow commands still verify the proof independently.

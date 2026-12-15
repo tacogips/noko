@@ -2,8 +2,8 @@
 # Run from the Noko checkout with mise. Keep per-run outputs for diagnosis.
 set -eu
 case "${1-}" in
-  adapter|cliargs|aicli|pdfcli) ;;
-  *) echo "expected adapter, cliargs, aicli or pdfcli" >&2; exit 2 ;;
+  adapter|cliargs|aicli|pdfcli|flowgraph) ;;
+  *) echo "expected adapter, cliargs, aicli, pdfcli or flowgraph" >&2; exit 2 ;;
 esac
 pkg=odin/$1
 sh scripts/verify-design.sh "$1"
@@ -46,7 +46,7 @@ esac
 set -- "$traces"/*.itf.json
 test "$#" -eq 100
 "$work/replay" "$@"
-quint run "$spec" --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --backend typescript --verbosity=1
+quint run "$spec" --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --backend rust --verbosity=1
 
 # Exercise the real Miko driver with an offline executable, never a live account.
 set --
@@ -65,5 +65,8 @@ for mode in -debug -o:speed; do
     odin build odin/cmd/noko -vet -vet-packages:main,pdfcli,aicli "$mode" -out:"$work/noko"
     python "$pkg/tests/check.py" "$work/noko"
     python odin/aicli/tests/check.py "$work/noko"
+  elif test "$pkg" = odin/flowgraph; then
+    odin build odin/cmd/noko -vet -vet-packages:main,flowgraph "$mode" -out:"$work/noko"
+    python "$pkg/tests/check.py" "$work/noko"
   fi
 done

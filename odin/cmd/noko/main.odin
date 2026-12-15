@@ -9,12 +9,16 @@ package main
 import "core:os"
 import aicli "../../aicli"
 import cliargs "../../cliargs"
+import flowgraph "../../flowgraph"
 import pdfcli "../../pdfcli"
 
 DISCOVERY :: "\nmore commands:\n  noko pdf --help    read-only local PDF inspection (info, pages, text)\n"
 
 main :: proc() {
 	args := os.args
+	if len(args) >= 2 && args[1] == "workflow" {
+		os.exit(flowgraph.process_main(args[2:]))
+	}
 	if len(args) >= 2 && args[1] == "pdf" {
 		os.exit(pdfcli.process_main(args[2:]))
 	}
