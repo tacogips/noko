@@ -15,12 +15,13 @@ reject() {
   fi
   grep -F "$2" "$work/out" >/dev/null || { cat "$work/out" >&2; exit 1; }
 }
-for pkg in adapter cliargs aicli pdfcli; do
+for pkg in adapter cliargs aicli pdfcli flowgraph; do
   case "$pkg" in
     adapter) name=Adapter ;;
     cliargs) name=Cliargs ;;
     aicli) name=Aicli ;;
     pdfcli) name=Pdfcli ;;
+    flowgraph) name=Flowgraph ;;
   esac
   dir=odin/$pkg
   proof=$dir/proofs/$name.lean

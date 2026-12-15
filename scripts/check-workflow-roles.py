@@ -21,6 +21,11 @@ def check(pkg):
         ("test", "claude-code-agent", "sonnet"),
         ("review", "antigravity-agent", "gemini-4-neon"),
     ]
+    if pkg == "flowgraph":
+        agents[:2] = [
+            ("design", "codex-agent", "gpt-6.3-astra"),
+            ("design-review", "antigravity-agent", "gemini-4-neon"),
+        ]
     seen = set()
     path = []
     current = graph["entryStepId"]
@@ -49,5 +54,5 @@ def check(pkg):
     print(f"{pkg} workflow roles and audit order verified")
 
 
-for package in ("adapter", "cliargs", "aicli", "pdfcli"):
+for package in ("adapter", "cliargs", "aicli", "pdfcli", "flowgraph"):
     check(package)

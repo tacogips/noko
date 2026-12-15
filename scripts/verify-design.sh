@@ -7,6 +7,7 @@ case "${1-}" in
   cliargs) name=Cliargs ;;
   aicli) name=Aicli ;;
   pdfcli) name=Pdfcli ;;
+  flowgraph) name=Flowgraph ;;
   *) echo "expected adapter, cliargs, aicli or pdfcli" >&2; exit 2 ;;
 esac
 pkg=odin/$1
