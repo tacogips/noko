@@ -174,7 +174,7 @@ done
 
 [tasks."verify:packages"]
 run = [
-  "python .agents/skills/odin-package-design/scripts/deps.py vendor/miko/agent --forbid vendor/miko/claude",
+  "python .agents/skills/odin-package-design/scripts/deps.py vendor/miko/agent --forbid vendor/miko/claude --forbid vendor/miko/codex",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/cliargs --forbid vendor/miko --forbid odin/adapter",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/adapter --require vendor/miko/agent --forbid odin/cliargs",
 ]

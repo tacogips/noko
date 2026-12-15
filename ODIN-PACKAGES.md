@@ -15,3 +15,17 @@ per binary if several commands exercise one API and lifetime.
 Run `mise run verify:packages` for Miko and CLI isolation and to verify the
 adapter imports Miko without importing the parser. Exercise dispatch with
 offline fixtures.
+
+## Miko integration at 889a3f2
+
+The adapter's round 3 review used Miko `421561a`. Its `agent` package
+is unchanged at `889a3f2`. The shared process package now handles launch,
+shutdown and reaping. The wire package provides bounded JSON processing
+and memory wiping. The Claude driver still latches cancellation on a
+refused event. A local allocation failure in Miko's core still takes
+precedence over that latch under D4a when no earlier cause exists.
+
+The new Miko pin also supplies a Codex driver. Neither driver belongs
+in the shared agent contract. Noko still exposes the concrete Claude
+launcher and accepts injected Miko drivers. Updating the pin does not
+select a new provider.
