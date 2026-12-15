@@ -9,6 +9,7 @@ package main
 import "core:os"
 import aicli "../../aicli"
 import cliargs "../../cliargs"
+import flowapi "../../flowapi"
 import flowgraph "../../flowgraph"
 import pdfcli "../../pdfcli"
 
@@ -16,6 +17,11 @@ DISCOVERY :: "\nmore commands:\n  noko pdf --help    read-only local PDF inspect
 
 main :: proc() {
 	args := os.args
+	// Exactly `noko workflow serve ...` branches; every other workflow tail
+	// stays with flowgraph. Cleanup runs inside process_main before os.exit.
+	if len(args) >= 3 && args[1] == "workflow" && args[2] == "serve" {
+		os.exit(flowapi.process_main(args[3:]))
+	}
 	if len(args) >= 2 && args[1] == "workflow" {
 		os.exit(flowgraph.process_main(args[2:]))
 	}
