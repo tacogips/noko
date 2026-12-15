@@ -1,0 +1,539 @@
+package flowrun
+
+// Reusable runner (design.md "Ownership and execution"). One coordinator calls
+// the scheduler in machine.odin; workers (started through Host) never touch
+// it. They only fill a Job record and publish it with a release store.
+//
+// Ownership:
+//   * The caller owns the plan, grant, host context and allocator through
+//     `run` and until every worker has been joined, which `run` guarantees
+//     before it returns.
+//   * `run` allocates one non-moving Runner and one final output buffer from
+//     `a`, both before any effect. A failed allocation is out_of_memory with no
+//     effect and nothing leaked. The Runner is zeroed and freed before return.
+//   * The Run_Result owns its output (when code is None). Release it with
+//     run_result_release, which is idempotent.
+//   * An Effect borrows its input (the Runner's text buffers or the plan pool).
+//     The input stays valid until the job is joined, even after revocation.
+//   * A completion carries its ticket and borrowed bytes that are valid only
+//     through settlement; accepted data is copied before the job is released.
+
+import "base:intrinsics"
+import "core:mem"
+
+Status :: enum u8 {
+	Ok,
+	Failed,
+	Cancelled,
+	Timed_Out,
+	Out_Of_Memory,
+	Internal,
+}
+
+// Immutable descriptor of one dispatch. Strings point into the plan pool and
+// the Runner buffers and are borrowed until the job is joined.
+Effect :: struct {
+	ticket:  Ticket,
+	kind:    Node_Kind,
+	step_id: string,
+	node_id: string,
+	input:   string,
+}
+
+// Trusted caller authority. Never read from workflow data.
+Grant :: struct {
+	executable:  string,
+	working_dir: string,
+	home:        string,
+	model:       string,
+}
+
+Completion :: struct {
+	ticket: Ticket,
+	status: Status,
+	data:   []u8, // borrowed; valid through settlement only
+}
+
+// A stable per-dispatch record owned by the Runner. The worker may write
+// `out`, `n` and `status` and then publish them with job_complete; nothing else.
+Job :: struct {
+	owner:  ^Runner,
+	used:   bool, // coordinator only
+	eff:    Effect,
+	done:   u32, // atomic: 0 running, 1 published
+	status: Status,
+	n:      int,
+	out:    [MAX_TEXT_BYTES]u8,
+	handle: rawptr, // host owned (thread record)
+}
+
+Host :: struct {
+	ctx:       rawptr,
+	// Begin one agent effect asynchronously. False means it never started.
+	// The host must publish with job_complete exactly once when it did start.
+	start:     proc(ctx: rawptr, job: ^Job) -> bool,
+	// Block until the worker behind this job has fully returned. Called once
+	// per started job, from the coordinator only.
+	join:      proc(ctx: rawptr, job: ^Job),
+	// Sleep at most ms. May be nil.
+	wait:      proc(ctx: rawptr, ms: u64),
+	now_ms:    proc(ctx: rawptr) -> u64, // monotonic
+	cancelled: proc(ctx: rawptr) -> bool, // external cancellation
+}
+
+Run_Config :: struct {
+	run_id:      u64, // nonzero, fresh across runs sharing a completion channel
+	max_steps:   u32, // 1..256
+	deadline_ms: u64, // 1..86_399_000
+	grant:       ^Grant, // required when the plan has an agent step
+}
+
+Run_Result :: struct {
+	code:   Code,
+	term:   Term,
+	used:   u32,
+	output: []u8, // owned, full capacity; valid prefix is `len`
+	len:    int,
+	a:      mem.Allocator,
+}
+
+result_bytes :: proc(r: ^Run_Result) -> []u8 {
+	if r.output == nil {
+		return nil
+	}
+	return r.output[:r.len]
+}
+
+// Idempotent. Zeroes and frees the output with the allocator that made it.
+run_result_release :: proc(r: ^Run_Result) {
+	if r.output != nil {
+		mem.zero_explicit(raw_data(r.output), len(r.output))
+		delete(r.output, r.a)
+	}
+	r^ = {}
+}
+
+Runner :: struct {
+	plan:      ^Plan,
+	sched:     Sched,
+	host:      Host,
+	grant:     ^Grant,
+	run_id:    u64,
+	start_ms:  u64,
+	budget_ms: u64,
+	stop:      u32, // atomic: workers must abandon their effect
+	jobs:      [MAX_CONCURRENCY]Job,
+	slots:     [MAX_ITEMS][MAX_TEXT_BYTES]u8,
+	slot_len:  [MAX_ITEMS]int,
+	cur:       [2][MAX_JOINED_BYTES]u8, // alternating text buffers
+	cur_idx:   int,
+	cur_len:   int,
+	wave_src:  u32, // step whose fanout declares the live wave
+	final:     []u8, // owned by the caller on success
+	final_len: int,
+}
+
+// Worker side: copy the outcome into the job and publish it. A result larger
+// than one text is never published.
+job_complete :: proc(job: ^Job, status: Status, data: []u8) {
+	st := status
+	n := len(data)
+	if n > MAX_TEXT_BYTES {
+		st, n = .Failed, 0
+	}
+	if n > 0 {
+		copy(job.out[:n], data[:n])
+	}
+	job.n = n
+	job.status = st
+	intrinsics.atomic_store_explicit(&job.done, 1, .Release)
+}
+
+job_stop_requested :: proc(job: ^Job) -> bool {
+	return intrinsics.atomic_load_explicit(&job.owner.stop, .Acquire) != 0
+}
+
+@(private)
+signal_stop :: proc(rn: ^Runner) {
+	intrinsics.atomic_store_explicit(&rn.stop, 1, .Release)
+}
+
+@(private)
+terminal :: proc(rn: ^Runner) -> bool {
+	return rn.sched.phase == .Terminal
+}
+
+// One linearizing sample: cancellation first, then expiry. A clock that moved
+// backwards counts as expiry.
+@(private)
+boundary :: proc(rn: ^Runner) {
+	if terminal(rn) {
+		return
+	}
+	if rn.host.cancelled != nil && rn.host.cancelled(rn.host.ctx) {
+		sched_stop(&rn.sched, .Cancelled)
+		signal_stop(rn)
+		return
+	}
+	_, ok := remaining_ms(rn.start_ms, rn.host.now_ms(rn.host.ctx), rn.budget_ms)
+	if !ok {
+		sched_stop(&rn.sched, .Timeout)
+		signal_stop(rn)
+	}
+}
+
+// Remaining time for a worker at dispatch. No renewal for a later node.
+runner_remaining :: proc(rn: ^Runner) -> (u64, bool) {
+	return remaining_ms(rn.start_ms, rn.host.now_ms(rn.host.ctx), rn.budget_ms)
+}
+
+@(private)
+emit :: proc(dst: []u8, pos: ^int, b: u8) -> bool {
+	if pos^ >= len(dst) {
+		return false
+	}
+	dst[pos^] = b
+	pos^ += 1
+	return true
+}
+
+// Compact JSON array of n child texts. The capacity is checked before every
+// append, so the worst case of 196 633 bytes either fits or fails cleanly.
+join_array :: proc(slots: ^[MAX_ITEMS][MAX_TEXT_BYTES]u8, lens: ^[MAX_ITEMS]int, n: int, dst: []u8) -> (size: int, ok: bool) {
+	hex := "0123456789abcdef"
+	pos := 0
+	emit(dst, &pos, '[') or_return
+	for i in 0 ..< n {
+		if i > 0 {
+			emit(dst, &pos, ',') or_return
+		}
+		emit(dst, &pos, '"') or_return
+		for k in 0 ..< lens[i] {
+			b := slots[i][k]
+			switch {
+			case b == '"' || b == '\\':
+				emit(dst, &pos, '\\') or_return
+				emit(dst, &pos, b) or_return
+			case b < 0x20:
+				emit(dst, &pos, '\\') or_return
+				emit(dst, &pos, 'u') or_return
+				emit(dst, &pos, '0') or_return
+				emit(dst, &pos, '0') or_return
+				emit(dst, &pos, hex[b >> 4]) or_return
+				emit(dst, &pos, hex[b & 15]) or_return
+			case:
+				emit(dst, &pos, b) or_return
+			}
+		}
+		emit(dst, &pos, '"') or_return
+	}
+	emit(dst, &pos, ']') or_return
+	return pos, true
+}
+
+// Settle one completion. Rejects everything that is not exactly one live
+// ticket before touching its payload: wrong run, fabricated index, duplicate,
+// late (after terminal) and out-of-order all leave the Runner unchanged.
+@(private)
+settle :: proc(rn: ^Runner, c: Completion) -> bool {
+	t := c.ticket
+	if terminal(rn) || !sched_is_live(&rn.sched, t) {
+		return false
+	}
+	status := c.status
+	kind := plan_node_kind(rn.plan, t.step)
+	if status == .Ok && kind == .Agent && !text_valid(c.data) {
+		status = .Failed
+	}
+	limit := MAX_JOINED_BYTES
+	if t.wave != 0 {
+		limit = MAX_TEXT_BYTES
+	}
+	if status == .Ok && len(c.data) > limit {
+		status = .Failed
+	}
+	if status != .Ok {
+		cause: Term
+		switch status {
+		case .Ok, .Failed:   cause = .Failed
+		case .Cancelled:     cause = .Cancelled
+		case .Timed_Out:     cause = .Timeout
+		case .Out_Of_Memory: cause = .Out_Of_Memory
+		case .Internal:      cause = .Internal
+		}
+		accepted := sched_settle_fail(&rn.sched, t, cause)
+		if accepted {
+			signal_stop(rn) // reach every sibling
+		}
+		return accepted
+	}
+
+	if t.wave != 0 {
+		wn := int(rn.sched.wave.n)
+		before := rn.sched.joins
+		if !sched_settle_success(&rn.sched, t, Route{}) {
+			return false
+		}
+		copy(rn.slots[t.item][:len(c.data)], c.data)
+		rn.slot_len[t.item] = len(c.data)
+		if rn.sched.joins != before {
+			next := 1 - rn.cur_idx
+			n, ok := join_array(&rn.slots, &rn.slot_len, wn, rn.cur[next][:])
+			if !ok {
+				sched_stop(&rn.sched, .Internal)
+				signal_stop(rn)
+				return true
+			}
+			rn.cur_idx, rn.cur_len = next, n
+		}
+		return true
+	}
+
+	route := plan_route(rn.plan, t.step, c.data)
+	if !sched_settle_success(&rn.sched, t, route) {
+		return false
+	}
+	switch route.kind {
+	case .Sink:
+		copy(rn.final[:len(c.data)], c.data)
+		rn.final_len = len(c.data)
+	case .Local:
+		next := 1 - rn.cur_idx
+		copy(rn.cur[next][:len(c.data)], c.data)
+		rn.cur_idx, rn.cur_len = next, len(c.data)
+	case .Fanout:
+		rn.wave_src = t.step
+		rn.slot_len = {}
+	}
+	if terminal(rn) {
+		signal_stop(rn)
+	}
+	return true
+}
+
+@(private)
+free_job :: proc(rn: ^Runner) -> ^Job {
+	for k in 0 ..< len(rn.jobs) {
+		if !rn.jobs[k].used {
+			return &rn.jobs[k]
+		}
+	}
+	return nil
+}
+
+@(private)
+bytes_of :: proc(s: string) -> []u8 {
+	return transmute([]u8)s
+}
+
+// Carry out one issued ticket. Literal, pass and fail are local to the
+// coordinator; only an agent crosses the Host boundary, once.
+@(private)
+dispatch :: proc(rn: ^Runner, t: Ticket) {
+	p := rn.plan
+	kind := plan_node_kind(p, t.step)
+	input: string
+	if t.wave == 0 {
+		input = string(rn.cur[rn.cur_idx][:rn.cur_len])
+	} else {
+		input = plan_item(p, rn.wave_src, t.item)
+	}
+	switch kind {
+	case .Literal:
+		_ = settle(rn, Completion{ticket = t, status = .Ok, data = bytes_of(plan_literal(p, t.step))})
+	case .Pass:
+		_ = settle(rn, Completion{ticket = t, status = .Ok, data = bytes_of(input)})
+	case .Fail:
+		_ = settle(rn, Completion{ticket = t, status = .Failed})
+	case .Agent:
+		job := free_job(rn)
+		if job == nil {
+			_ = sched_settle_fail(&rn.sched, t, .Internal)
+			signal_stop(rn)
+			return
+		}
+		job.owner = rn
+		job.used = true
+		job.done = 0
+		job.n = 0
+		job.status = .Internal
+		job.eff = Effect {
+			ticket  = t,
+			kind    = kind,
+			step_id = plan_step_id(p, t.step),
+			node_id = plan_node_id(p, t.step),
+			input   = input,
+		}
+		if rn.host.start == nil || !rn.host.start(rn.host.ctx, job) {
+			// The ticket is consumed and never retried.
+			job.used = false
+			_ = sched_settle_fail(&rn.sched, t, .Internal)
+			signal_stop(rn)
+		}
+	}
+}
+
+@(private)
+issue_ready :: proc(rn: ^Runner) -> bool {
+	progressed := false
+	for {
+		boundary(rn)
+		if terminal(rn) {
+			return progressed
+		}
+		t, ok := sched_issue(&rn.sched)
+		if !ok {
+			if terminal(rn) {
+				signal_stop(rn)
+			}
+			return progressed
+		}
+		progressed = true
+		dispatch(rn, t)
+		if terminal(rn) {
+			return progressed
+		}
+	}
+}
+
+// Observe finished jobs without blocking on the first launched. When several
+// are ready, the lower input index goes first.
+@(private)
+reap :: proc(rn: ^Runner) -> bool {
+	any := false
+	for {
+		best := -1
+		for k in 0 ..< len(rn.jobs) {
+			j := &rn.jobs[k]
+			if j.used && intrinsics.atomic_load_explicit(&j.done, .Acquire) == 1 {
+				if best < 0 || j.eff.ticket.item < rn.jobs[best].eff.ticket.item {
+					best = k
+				}
+			}
+		}
+		if best < 0 {
+			return any
+		}
+		boundary(rn)
+		if terminal(rn) {
+			return any
+		}
+		j := &rn.jobs[best]
+		if rn.host.join != nil {
+			rn.host.join(rn.host.ctx, j)
+		}
+		j.used = false
+		any = true
+		_ = settle(rn, Completion{ticket = j.eff.ticket, status = j.status, data = j.out[:j.n]})
+		if terminal(rn) {
+			return any
+		}
+	}
+}
+
+@(private)
+jobs_in_flight :: proc(rn: ^Runner) -> bool {
+	for k in 0 ..< len(rn.jobs) {
+		if rn.jobs[k].used {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+runner_loop :: proc(rn: ^Runner) {
+	for !terminal(rn) {
+		boundary(rn)
+		if terminal(rn) {
+			break
+		}
+		progressed := issue_ready(rn)
+		if terminal(rn) {
+			break
+		}
+		if reap(rn) {
+			progressed = true
+		}
+		if terminal(rn) || progressed {
+			continue
+		}
+		if !jobs_in_flight(rn) {
+			// Nothing can ever complete: a scheduler or host defect.
+			sched_stop(&rn.sched, .Internal)
+			break
+		}
+		if rn.host.wait != nil {
+			rn.host.wait(rn.host.ctx, 2)
+		}
+	}
+}
+
+// Revoked jobs are still physically owned: join every one before release.
+@(private)
+drain :: proc(rn: ^Runner) {
+	signal_stop(rn)
+	for k in 0 ..< len(rn.jobs) {
+		j := &rn.jobs[k]
+		if j.used {
+			if rn.host.join != nil {
+				rn.host.join(rn.host.ctx, j)
+			}
+			j.used = false
+		}
+	}
+}
+
+// Run an admitted plan to a terminal state. Never retries, never launches
+// after the first terminal decision, and joins every worker before returning.
+run :: proc(plan: ^Plan, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res: Run_Result) {
+	res.a = a
+	if plan == nil || !plan.admitted || cfg.run_id == 0 || host.now_ms == nil {
+		res.code = .Internal
+		return
+	}
+	if cfg.deadline_ms < 1 || cfg.deadline_ms > MAX_DEADLINE_MS {
+		res.code = .Usage
+		return
+	}
+	sched, admitted := sched_init(plan, cfg.run_id, cfg.max_steps)
+	if !admitted {
+		res.code = .Usage
+		return
+	}
+	// Authority is checked for the whole plan before the first effect.
+	if plan.agents > 0 && cfg.grant == nil {
+		res.code = .Denied
+		return
+	}
+	rn, err := new(Runner, a)
+	if err != nil {
+		res.code = .Out_Of_Memory
+		return
+	}
+	final, ferr := make([]u8, MAX_JOINED_BYTES, a)
+	if ferr != nil {
+		free(rn, a)
+		res.code = .Out_Of_Memory
+		return
+	}
+	rn.plan, rn.sched, rn.host, rn.grant = plan, sched, host, cfg.grant
+	rn.run_id, rn.budget_ms, rn.final = cfg.run_id, cfg.deadline_ms, final
+	rn.start_ms = host.now_ms(host.ctx)
+
+	runner_loop(rn)
+	drain(rn)
+
+	res.term = rn.sched.cause
+	res.code = term_code(rn.sched.cause)
+	res.used = rn.sched.used
+	if rn.sched.cause == .Succeeded {
+		res.output, res.len = rn.final, rn.final_len
+	} else {
+		mem.zero_explicit(raw_data(final), len(final))
+		delete(final, a)
+	}
+	mem.zero_explicit(rn, size_of(Runner))
+	free(rn, a)
+	return
+}
