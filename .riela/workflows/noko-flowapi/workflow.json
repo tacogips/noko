@@ -1,0 +1,168 @@
+{
+  "workflowId": "noko-flowapi",
+  "description": "Serve inspected Noko workflow topology with the embedded Odin GraphQL library",
+  "defaults": {
+    "maxLoopIterations": 15,
+    "nodeTimeoutMs": 3600000
+  },
+  "entryStepId": "design",
+  "nodes": [
+    {
+      "id": "design",
+      "nodeFile": "nodes/node-design.json"
+    },
+    {
+      "id": "design-review",
+      "nodeFile": "nodes/node-design-review.json"
+    },
+    {
+      "id": "implement",
+      "nodeFile": "nodes/node-implement.json"
+    },
+    {
+      "id": "test",
+      "nodeFile": "nodes/node-test.json"
+    },
+    {
+      "id": "verify",
+      "nodeFile": "nodes/node-verify.json"
+    },
+    {
+      "id": "review",
+      "nodeFile": "nodes/node-review.json"
+    },
+    {
+      "id": "accepted",
+      "nodeFile": "nodes/node-accepted.json"
+    },
+    {
+      "id": "proof-gate",
+      "nodeFile": "nodes/node-proof-gate.json"
+    },
+    {
+      "id": "proof-recheck",
+      "nodeFile": "nodes/node-proof-recheck.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "design",
+      "nodeId": "design",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "design-review"
+        }
+      ]
+    },
+    {
+      "id": "design-review",
+      "nodeId": "design-review",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "proof-gate",
+          "label": "approved"
+        },
+        {
+          "toStepId": "design",
+          "label": "!(approved)"
+        }
+      ]
+    },
+    {
+      "id": "implement",
+      "nodeId": "implement",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "test"
+        }
+      ]
+    },
+    {
+      "id": "test",
+      "nodeId": "test",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "proof-recheck"
+        }
+      ]
+    },
+    {
+      "id": "verify",
+      "nodeId": "verify",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "review",
+          "label": "passed"
+        },
+        {
+          "toStepId": "implement",
+          "label": "!(passed)"
+        }
+      ]
+    },
+    {
+      "id": "review",
+      "nodeId": "review",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "accepted",
+          "label": "approved"
+        },
+        {
+          "toStepId": "implement",
+          "label": "!(approved)"
+        }
+      ]
+    },
+    {
+      "id": "accepted",
+      "nodeId": "accepted",
+      "role": "worker"
+    },
+    {
+      "id": "proof-gate",
+      "nodeId": "proof-gate",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "implement",
+          "label": "passed"
+        },
+        {
+          "toStepId": "design-review",
+          "label": "!(passed)"
+        }
+      ]
+    },
+    {
+      "id": "proof-recheck",
+      "nodeId": "proof-recheck",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "verify",
+          "label": "passed"
+        },
+        {
+          "toStepId": "implement",
+          "label": "!(passed)"
+        }
+      ]
+    }
+  ],
+  "loop": {
+    "kind": "design-implement-review",
+    "required": false,
+    "description": "Only an affirmative Neon review may terminate successfully.",
+    "budget": {
+      "maxWallClockMs": 28800000,
+      "onExceeded": "fail"
+    }
+  }
+}

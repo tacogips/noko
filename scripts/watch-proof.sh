@@ -8,7 +8,8 @@ case "${1-}" in
   aicli) name=Aicli ;;
   pdfcli) name=Pdfcli ;;
   flowgraph) name=Flowgraph ;;
-  *) echo "Usage: sh scripts/watch-proof.sh adapter|cliargs|aicli|pdfcli|flowgraph [--once]" >&2; exit 2 ;;
+  flowapi) name=Flowapi ;;
+  *) echo "Usage: sh scripts/watch-proof.sh adapter|cliargs|aicli|pdfcli|flowgraph|flowapi [--once]" >&2; exit 2 ;;
 esac
 case "${2-}" in
   --once) once=true ;;

@@ -1,0 +1,11 @@
+{
+  "id": "proof-recheck",
+  "nodeType": "command",
+  "command": {
+    "executable": "/bin/sh",
+    "arguments": [
+      "-c",
+      "log=.raven/noko-flowapi-recheck.log; if mise exec -- sh scripts/verify-design.sh flowapi recheck >\"$log\" 2>&1; then echo '{\"passed\":true}'; else echo '{\"passed\":false}'; fi"
+    ]
+  }
+}

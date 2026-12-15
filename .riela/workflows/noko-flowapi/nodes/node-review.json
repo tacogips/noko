@@ -1,0 +1,14 @@
+{
+  "agentSandbox": "workspace-write",
+  "id": "review",
+  "executionBackend": "antigravity-agent",
+  "model": "gemini-4-neon",
+  "promptTemplateFile": "prompts/review.md",
+  "variables": {},
+  "output": {
+    "description": "Return adapter JSON with when.approved true only for explicit approval and payload.findings containing the evidence and required fixes.",
+    "jsonSchema": {
+      "type": "object"
+    }
+  }
+}
