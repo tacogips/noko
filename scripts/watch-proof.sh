@@ -9,7 +9,8 @@ case "${1-}" in
   pdfcli) name=Pdfcli ;;
   flowgraph) name=Flowgraph ;;
   flowapi) name=Flowapi ;;
-  *) echo "Usage: sh scripts/watch-proof.sh adapter|cliargs|aicli|pdfcli|flowgraph|flowapi [--once]" >&2; exit 2 ;;
+  flowrun) name=Flowrun ;;
+  *) echo "Usage: sh scripts/watch-proof.sh adapter|cliargs|aicli|pdfcli|flowgraph|flowapi|flowrun [--once]" >&2; exit 2 ;;
 esac
 case "${2-}" in
   --once) once=true ;;

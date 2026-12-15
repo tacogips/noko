@@ -9,7 +9,8 @@ case "${1-}" in
   pdfcli) name=Pdfcli ;;
   flowgraph) name=Flowgraph ;;
   flowapi) name=Flowapi ;;
-  *) echo "expected adapter, cliargs, aicli, pdfcli, flowgraph or flowapi" >&2; exit 2 ;;
+  flowrun) name=Flowrun ;;
+  *) echo "expected adapter, cliargs, aicli, pdfcli, flowgraph, flowapi or flowrun" >&2; exit 2 ;;
 esac
 pkg=odin/$1
 # WorkflowStdioNodeExecutor exposes the workflow session in this variable.

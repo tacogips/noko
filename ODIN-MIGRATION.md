@@ -11,13 +11,14 @@ Use a macOS checkout with access to the pinned Miko submodule. To inspect
 the command without running a provider, run these commands.
 
 ```sh
-git submodule update --init vendor/miko vendor/raven
+git submodule update --init --recursive
 mise install
 mise run build:noko
 .raven/bin/noko --version
 .raven/bin/noko ai run --help
 .raven/bin/noko pdf --help
 .raven/bin/noko workflow --help
+.raven/bin/noko workflow serve --help
 ```
 
 ## AI command
@@ -122,6 +123,26 @@ Input limits are 1 MiB, 64 levels of nesting, 128 nodes, 128 steps and
 1,024 transitions. Invalid requests exit 2. File, syntax, graph and output
 errors exit 1. Prefix a dash-leading path with `./`.
 
+## Querying one local workflow over GraphQL
+
+Run `mise run test:flowapi` for a self-contained client and server test.
+The launcher starts `noko workflow serve [--once] FILE`, writes a fresh
+32-byte random secret as 64 lowercase hex characters followed by LF to
+standard input, then closes the pipe. Read the loopback URL from standard
+output. Send a JSON POST with the secret as a bearer token. Keep the
+secret out of command arguments and logs.
+
+The read-only snapshot exposes topology and diagnostics using counts and
+indices. The server handles at most 64 requests within 60 seconds. Use
+`--once` for one request. It cannot start a node or change a workflow.
+
+## Local workflow execution in development
+
+The [runner workflow](.riela/workflows/noko-flowrun/README.md) covers
+branching, bounded fanout, joins and cancellation through the Miko adapter.
+The execution command is pending implementation and review. Verification
+uses disposable offline providers.
+
 ## Parallel work
 
 Riela runs noko-adapter and noko-cliargs independently. The noko-aicli
@@ -129,7 +150,7 @@ workflow consumes their verified APIs. The noko-pdfcli workflow then adds
 the PDF commands to the shared executable. Those four workflows retain
 their original Fable 5.2 design and Opus 5.5 proof steps.
 
-In noko-flowgraph, Astra 6.3 designs the contract. Gemini 4 Neon reviews
+In noko-flowgraph, noko-flowapi and noko-flowrun, Astra 6.3 designs the contract. Gemini 4 Neon reviews
 the design, authors Lean proofs and checks them with Raven.
 The implementation gate requires
 a written approval and a fresh theorem audit via scripts/verify-design.sh.
@@ -184,7 +205,7 @@ Use a checkout with access to the private Miko repository. Initialize
 the two direct dependencies and install the pinned toolchain.
 
 ```sh
-git submodule update --init vendor/miko vendor/raven
+git submodule update --init --recursive
 mise install
 mise run noko:raven
 ```
@@ -214,9 +235,9 @@ riela workflow validate noko-flowgraph --workflow-definition-dir .riela/workflow
 riela workflow run noko-flowgraph --workflow-definition-dir .riela/workflows --output jsonl
 ```
 
-Run `mise run test:adapter`, `mise run test:cliargs`, `mise run test:aicli`
-`mise run test:pdfcli` and `mise run test:flowgraph` for individual packages.
-The full suite includes all five. Create temporary child homes in private
+Run `mise run test:adapter`, `mise run test:cliargs`, `mise run test:aicli`,
+`mise run test:pdfcli`, `mise run test:flowgraph` and `mise run test:flowapi` for individual packages.
+The full suite includes all six. Create temporary child homes in private
 run directories directly under the path from `python3 -B scripts/odin_paths.py`.
 Resolve the path before changing HOME. Each package checks its approved
 design and Lean theorems,

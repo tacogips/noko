@@ -1,0 +1,11 @@
+{
+  "nodeType": "command",
+  "command": {
+    "executable": "/usr/bin/env",
+    "arguments": [
+      "python3",
+      ".riela/workflows/noko-flowrun/verify.py"
+    ]
+  },
+  "id": "verify"
+}
