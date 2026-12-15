@@ -249,25 +249,4 @@ python -B odin/flowapi/check.py
 [tasks."test:flowrun"]
 description = "Check local execution, authorization, ticket settlement and ordered joins"
 depends = ["noko:raven", "verify:packages"]
-run = '''
-set -eu
-sh scripts/verify-design.sh flowrun
-work=$(mktemp -d .raven/noko-flowrun.XXXXXXXX)
-q=odin/flowrun/flowrun.qnt
-mkdir "$work/directed" "$work/random"
-.raven/raven quint check "$q"
-quint test "$q" --backend rust --match '_run$' --seed=12345 --out-itf "$work/directed/{test}.itf.json"
-for name in green fanout_two fanout_one budget_before_batch bad_ticket terminal child_failure; do
-  test -s "$work/directed/${name}_run.itf.json"
-done
-quint run "$q" --backend rust --seed=12345 --max-samples=100 --n-traces=100 --max-steps=40 --invariant=safe --out-itf "$work/random/{seq}.itf.json"
-set -- "$work/random/"*.itf.json
-test "$#" -eq 100
-for mode in none speed; do
-  odin test odin/flowrun -vet -vet-packages:flowrun -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$work/tests-$mode"
-  odin build odin/flowrun/replay -vet -vet-packages:main,flowrun -o:"$mode" -out:"$work/replay-$mode"
-  "$work/replay-$mode" "$work/directed/"*.itf.json "$work/random/"*.itf.json
-  odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun -o:"$mode" -out:"$work/noko-$mode"
-  python -B tests/workflow_run.py "$work/noko-$mode"
-done
-'''
+run = "python -B odin/flowrun/check.py"
