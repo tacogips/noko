@@ -17,15 +17,8 @@ def exercise(binary, path, name, plan, code, out="", err="", opts=()):
 
 
 def main():
-    base = {
-        "format": "noko-local-v1", "id": "demo", "entryStepId": "start",
-        "nodes": [{"id": "seed", "kind": "literal", "text": "go"}, {"id": "copy", "kind": "pass"}],
-        "steps": [{"id": "start", "nodeId": "seed"}, {"id": "each", "nodeId": "copy"},
-                  {"id": "end", "nodeId": "copy"}],
-        "transitions": [{"fromStepId": "start", "target": {
-            "kind": "fanout", "targetStepId": "each", "joinStepId": "end",
-            "fanoutDecl": {"items": ["left", "right"], "concurrency": 2}}}],
-    }
+    example = Path(__file__).resolve().parents[1] / "examples/workflows/fanout.json"
+    base = json.loads(example.read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory(dir=".raven") as work:
         binary = Path(sys.argv[1]).resolve(strict=True)
         path = Path(work) / "local plan.json"

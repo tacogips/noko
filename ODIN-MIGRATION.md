@@ -19,6 +19,7 @@ mise run build:noko
 .raven/bin/noko pdf --help
 .raven/bin/noko workflow --help
 .raven/bin/noko workflow serve --help
+.raven/bin/noko workflow run --help
 ```
 
 ## AI command
@@ -136,12 +137,25 @@ The read-only snapshot exposes topology and diagnostics using counts and
 indices. The server handles at most 64 requests within 60 seconds. Use
 `--once` for one request. It cannot start a node or change a workflow.
 
-## Local workflow execution in development
+## Run a local workflow
 
-The [runner workflow](.riela/workflows/noko-flowrun/README.md) covers
-branching, bounded fanout, joins and cancellation through the Miko adapter.
-The execution command is pending implementation and review. Verification
-uses disposable offline providers.
+After building Noko, run the [fanout example](examples/workflows/fanout.json)
+offline. Its two branches pass through their input without starting an agent.
+
+```sh
+.raven/bin/noko workflow run --max-steps 4 examples/workflows/fanout.json
+```
+
+The result is `["left","right"]`. The join preserves input order even if the
+right branch finishes first. The initial step, two branches and join consume
+four steps. Set `--max-steps 3` to exercise the `step_limit` failure.
+
+Use the [local execution format](odin/flowrun/design.md) for runnable plans.
+The inspection graph has a different schema. Put options before the file.
+The defaults are 256 steps and a 300,000 ms deadline. Agent plans require
+`--authorize-launch` together with absolute `--claude`, `--workdir` and
+`--home` paths. A live agent may send data to a provider. The verification
+suite uses a local fixture with Miko.
 
 ## Parallel work
 
@@ -154,7 +168,7 @@ In noko-flowgraph, noko-flowapi and noko-flowrun, Astra 6.3 designs the contract
 the design, authors Lean proofs and checks them with Raven.
 The implementation gate requires
 a written approval and a fresh theorem audit via scripts/verify-design.sh.
-Sonnet implements and tests the approved design. Gemini 4 Neon reviews
+Sonnet implements and tests the approved design. GPT Terra takes over on Sonnet quota exhaustion. Gemini 4 Neon reviews
 the implementation and checks its correspondence with the proofs. The coordinator owns integration, failure triage and the test gate.
 
 * odin/adapter owns authorization, single dispatch, cancellation, completion
@@ -201,8 +215,8 @@ in Noko. No dependency on reflags.
 
 ## Running the migration locally
 
-Use a checkout with access to the private Miko repository. Initialize
-the two direct dependencies and install the pinned toolchain.
+Initialize the Miko, Raven, odin-graphql and odin-http-client submodules
+and install the pinned toolchain.
 
 ```sh
 git submodule update --init --recursive
@@ -236,12 +250,12 @@ riela workflow run noko-flowgraph --workflow-definition-dir .riela/workflows --o
 ```
 
 Run `mise run test:adapter`, `mise run test:cliargs`, `mise run test:aicli`,
-`mise run test:pdfcli`, `mise run test:flowgraph` and `mise run test:flowapi` for individual packages.
-The full suite includes all six. Create temporary child homes in private
+`mise run test:pdfcli`, `mise run test:flowgraph`, `mise run test:flowapi` and
+`mise run test:flowrun` for individual packages. The full suite includes all seven. Create temporary child homes in private
 run directories directly under the path from `python3 -B scripts/odin_paths.py`.
 Resolve the path before changing HOME. Each package checks its approved
 design and Lean theorems,
-replays named Quint runs and 100 generated traces in a separate Odin
+replays named Quint runs and 100 generated traces (120 for flowrun) in a separate Odin
 binary, samples another 1,000 executions, and runs native tests in debug
 and optimized builds. Use `NOKO_RAVEN_DIR=../raven` to test a sibling Raven
 change. The default uses the pinned Raven submodule. A passing model
