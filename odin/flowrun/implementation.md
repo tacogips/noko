@@ -48,16 +48,14 @@ are in `design.md` ("Capability map and decisions").
 
 ## Status
 
-No command could be executed in the session that wrote these changes (the shell required
-approval that was not available), so **nothing below has been compiled or run**:
+Verification is produced by `python3 -B odin/flowrun/check.py` (foreground, from the
+repository root). A complete green run (exit 0, no skipped stages) writes
+`odin/flowrun/tests.md` with exact commands, seeds, coverage counts and complete log
+paths (`--no-write-tests-md` suppresses it). Riela captures the latest run in
+`.raven/noko-flowrun-check.log`. A failed or partial run leaves the previous report
+untouched. Check the run directory and exit status before using a report as evidence.
+The empty-run and trailing-junk controls require `BAD_TRACE` and `PARSE` respectively.
 
-* `odin check`, native tests (debug and optimized), the production build,
-  `tests/check.py`, `check.py` and `tests.md` are all still to be produced by the
-  coordinator or the next attempt with `python3 -B odin/flowrun/check.py --write-tests-md`.
-* Known unverified assumptions: whether the adapter accepts a result of exactly 4096
-  bytes (`tests/check.py` "maximum 4096-byte agent result"), `lsof` output used for the
-  descriptor count, and that `noko --version`, `ai --help` and `pdf --help` exit 0 with no
-  stderr (`check.py` preserve stage).
 * A cleanup failure cannot be provoked by a scripted fixture; it is covered natively by
   `test_outcome_mapping_requires_full_evidence_and_clean_teardown`.
 

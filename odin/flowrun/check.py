@@ -396,8 +396,8 @@ class Check:
             ("surplus-variable", {"doc": extra}, "DECODE"),
             ("unknown-operation", {"doc": unknown}, "DECODE"),
             ("out-of-alphabet", {"doc": outside}, "DECODE"),
-            ("empty-run", {"doc": empty}, None),
-            ("trailing-junk", {"raw": junk}, None),
+            ("empty-run", {"doc": empty}, "BAD_TRACE"),
+            ("trailing-junk", {"raw": junk}, "PARSE"),
         ):
             # The exact clean green_run must replay in full before each control.
             status, out = self.replay_once(f"green.{name}.clean.itf.json", doc=base)
@@ -539,8 +539,8 @@ class Check:
         lines = [
             "# odin/flowrun verification record",
             "",
-            "Written by `python3 -B odin/flowrun/check.py --write-tests-md` only after every stage",
-            "ran to a zero exit. Foreground, from the repository root. Scratch and logs live under",
+            "Written by `python3 -B odin/flowrun/check.py` only after every stage",
+            "ran to a zero exit (no skipped stages). Foreground, from the repository root. Scratch and logs live under",
             f"`{self.work.relative_to(ROOT)}`; every command's complete log path is listed below.",
             "",
             f"* Seed `{SEED}`; `{RANDOM_TRACES}` random traces of up to `{RANDOM_STEPS}` steps (`raven quint simulate`).",
@@ -564,10 +564,11 @@ class Check:
         lines += [f"* `{p}`" for p in self.state.get("replay_logs", [])]
         lines += ["", "CLI oracle controls (clean case, then one mutation) print `CLEAN` and `MUTANT` lines",
                   "in the `cli-debug`/`cli-speed` `workflow-run` logs above.", ""]
-        # Keep machine-specific roots out of published verification records.
-        report = "\n".join(lines).replace(str(ROOT) + "/", "")
+        # Record portable commands even when mise lives on an external volume.
+        report = "\n".join(lines).replace(str(self.quint), "quint")
+        report = report.replace(str(ROOT) + "/", "")
         report = report.replace(str(Path.home()) + "/", "~/")
-        Path(path).write_text(report + "\n")
+        Path(path).write_text(report)
         print(f"tests record: {path}")
 
 
@@ -575,13 +576,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--stage", action="append", default=[], choices=STAGES, help="run only these stages (the gate then exits 3)")
     parser.add_argument("--write-tests-md", action="store_true",
-                        help="after a complete green run, write odin/flowrun/tests.md")
+                        help="accepted for compatibility; tests.md is written by default after a complete green run")
+    parser.add_argument("--no-write-tests-md", action="store_true", help="do not write odin/flowrun/tests.md")
     args = parser.parse_args()
     check = Check(args.stage)
     try:
         skipped = check.go()
         code = check.summary(skipped)
-        if code == 0 and args.write_tests_md:
+        if code == 0 and not args.no_write_tests_md:
             check.write_tests_md(PKG / "tests.md")
         return code
     finally:
