@@ -82,13 +82,11 @@ decide :: proc(args: []string) -> (req: Request, code: Code) {
 	i := 0
 	for i < len(args) {
 		a := args[i]
-		if len(a) == 0 || !no_nul(a) {
+		// Options precede exactly one file: nothing may follow it.
+		if have_file || len(a) == 0 || !no_nul(a) {
 			return {}, .Usage
 		}
 		if a[0] != '-' {
-			if have_file {
-				return {}, .Usage
-			}
 			have_file = true
 			req.path = a
 			i += 1

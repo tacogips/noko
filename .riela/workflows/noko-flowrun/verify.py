@@ -8,7 +8,7 @@ root = Path(__file__).resolve().parents[3]
 os.chdir(root)
 Path(".raven").mkdir(exist_ok=True)
 log = Path(".raven/noko-flowrun-check.log")
-commands = [['exec', '--', 'odin', 'test', 'odin/flowrun', '-vet', '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true', '-custom-attribute:raven_checked,raven_wrap', '-out:.raven/noko-flowrun-native'], ['exec', '--', 'python', '-B', 'odin/flowrun/check.py']]
+commands = [['exec', '--', 'odin', 'test', 'odin/flowrun', '-vet', '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true', '-custom-attribute:raven_checked,raven_wrap', '-out:.raven/noko-flowrun-native'], ['exec', '--', 'python', '-B', 'odin/flowrun/check.py', '--write-tests-md']]
 # A direct verify entry cannot bypass the session approval. Check again
 # after running package code so a rewrite during tests fails this attempt.
 commands.append(["exec", "--", "sh", "scripts/verify-design.sh", "flowrun", "recheck"])

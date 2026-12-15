@@ -150,10 +150,12 @@ text_valid :: proc(t: []u8) -> bool {
 // Creation and release
 // ---------------------------------------------------------------------------
 
+@(private)
 Raw_Step :: struct {
 	node_ref: Span,
 }
 
+@(private)
 Raw_Trans :: struct {
 	from:    Span,
 	local:   bool,
@@ -882,12 +884,14 @@ build :: proc(ps: ^Parser) -> bool {
 	for s in 0 ..< p.n_steps {
 		st := &p.steps[s]
 		kind := p.nodes[st.node].kind
+		// Every local or branch target must be ordinary whatever the source
+		// role: a join may not jump into another wave's worker or join.
+		if st.succ == .Local || st.succ == .Branch {
+			if p.steps[st.a].role != .Ordinary { return false }
+			if st.succ == .Branch && p.steps[st.b].role != .Ordinary { return false }
+		}
 		switch st.role {
 		case .Ordinary:
-			if st.succ == .Local || st.succ == .Branch {
-				if p.steps[st.a].role != .Ordinary { return false }
-				if st.succ == .Branch && p.steps[st.b].role != .Ordinary { return false }
-			}
 		case .Worker:
 			if st.succ != .Finish || u32(s) == p.entry { return false }
 		case .Join:

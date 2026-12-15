@@ -191,29 +191,52 @@ def run(args, *, env=None, timeout=60, stdout=subprocess.PIPE):
     return proc
 
 
+def alive(target):
+    try:
+        os.kill(target, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def gone(pid, seconds=8.0):
+    """The process and its whole process group (`-pid`) no longer exist."""
     end = time.monotonic() + seconds
     while time.monotonic() < end:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if not alive(pid) and not alive(-pid):
             return True
         time.sleep(0.05)
     return False
 
 
+def grandchildren(case):
+    """Pids recorded by fixture grandchildren that hold the parent's pipes."""
+    out = []
+    for path in sorted(case.home.glob("grandchild-*")):
+        try:
+            out.append(int(path.read_text()))
+        except ValueError:
+            pass
+    return out
+
+
 def all_gone(case, what):
     for launch in case.launches():
-        check(gone(launch["pid"]), f"{what}: fixture pid {launch['pid']} survived")
+        check(gone(launch["pid"]), f"{what}: fixture pid {launch['pid']} or its process group survived")
+    for pid in grandchildren(case):
+        check(gone(pid), f"{what}: grandchild pid {pid} holding the pipes survived")
 
 
 def reap(case):
     """Kill anything a failed check left behind, so no run leaks a fixture."""
-    for launch in case.launches():
-        try:
-            os.kill(launch["pid"], signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    for target in [launch["pid"] for launch in case.launches()] + grandchildren(case):
+        for victim in (-target, target):
+            try:
+                os.kill(victim, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +273,11 @@ def oracle_launch(case, record, prompt, model=None):
         if got != want:
             bad.append(f"{name}: expected {want!r}, actual {got!r}")
     return bad
+
+
+def oracle_prompts(records, want=("ask", "green")):
+    got = [r["prompt"] for r in records]
+    return [] if got == list(want) else [f"launches: expected {list(want)}, actual {got}"]
 
 
 def expect_run(proc, case, code, out, what, forbidden=()):
@@ -363,28 +391,71 @@ for record, prompt in zip(case.launches(), ("ask", "green")):
 # 3. Negative controls for the oracles (pristine first, then one mutation)
 # ---------------------------------------------------------------------------
 
-case = Case(chain_script("green")).write(chain())
-proc = run(case.argv())
-pristine = (proc.returncode, proc.stdout, proc.stderr)
-check(oracle_cli(pristine, 0, b"done\n", b"") == [], "negative control: pristine CLI result passes its oracle")
-records = case.launches()
-check(len(records) == 2 and oracle_launch(case, records[1], "green") == [],
-      "negative control: pristine launch record passes its oracle")
+def pristine_run(name):
+    """Run the exact clean case to completion and check its whole oracle."""
+    case = Case(chain_script("green")).write(chain())
+    proc = run(case.argv())
+    result = (proc.returncode, proc.stdout, proc.stderr)
+    records = case.launches()
+    bad = oracle_cli(result, 0, b"done\n", b"")
+    ok = not bad and len(records) == 2
+    if ok:
+        for record, prompt in zip(records, ("ask", "green")):
+            bad += oracle_launch(case, record, prompt)
+        ok = not bad
+    print(f"CLEAN {name}: exit {result[0]} stdout {result[1]!r} stderr {result[2]!r} launches {len(records)} oracle {bad or 'ok'}")
+    check(ok, f"negative control {name}: the pristine case passes its full oracle first: {bad}")
+    return case, result, records, ok
+
+
+def report(name, bad):
+    print(f"MUTANT {name}: oracle reported {bad}")
+
+
 # Same-size wrong stdout: exactly one mismatch, naming the field and both values.
-mutant = (pristine[0], b"dune\n", pristine[2])
-check(oracle_cli(mutant, 0, b"done\n", b"") == ["stdout: expected b'done\\n', actual b'dune\\n'"],
-      "negative control: a same-size wrong result is rejected with the exact expected and actual")
-mutant = (1, pristine[1], pristine[2])
-check(oracle_cli(mutant, 0, b"done\n", b"") == ["exit: expected 0, actual 1"],
-      "negative control: a wrong exit status is rejected")
-# Wrong launch records: one field each.
+case, pristine, records, ok = pristine_run("stdout")
+if ok:
+    bad = oracle_cli((pristine[0], b"dune\n", pristine[2]), 0, b"done\n", b"")
+    report("stdout", bad)
+    check(bad == ["stdout: expected b'done\\n', actual b'dune\\n'"],
+          "negative control: a same-size wrong result is rejected with the exact expected and actual")
+reap(case)
+
+case, pristine, records, ok = pristine_run("exit")
+if ok:
+    bad = oracle_cli((1, pristine[1], pristine[2]), 0, b"done\n", b"")
+    report("exit", bad)
+    check(bad == ["exit: expected 0, actual 1"], "negative control: a wrong exit status is rejected")
+reap(case)
+
+case, pristine, records, ok = pristine_run("stderr")
+if ok:
+    bad = oracle_cli((pristine[0], pristine[1], b"x"), 0, b"done\n", b"")
+    report("stderr", bad)
+    check(bad == ["stderr: expected b'', actual b'x'"], "negative control: unexpected stderr is rejected")
+reap(case)
+
+# Wrong launch records, one field each, each from its own pristine case.
 for field, mutate in (("argv", lambda r: r["argv"].__setitem__(-1, "--other")),
                       ("env", lambda r: r["env"].__setitem__("HOME", "/elsewhere")),
+                      ("cwd", lambda r: r.__setitem__("cwd", "/")),
                       ("stdin", lambda r: r.__setitem__("stdin", r["stdin"].replace("green", "greeN")))):
-    fresh = json.loads(json.dumps(records[1]))
-    mutate(fresh)
-    bad = oracle_launch(case, fresh, "green")
-    check(len(bad) == 1 and bad[0].startswith(f"{field}: expected "), f"negative control: wrong {field} rejected alone: {bad}")
+    case, pristine, records, ok = pristine_run(field)
+    if ok:
+        fresh = json.loads(json.dumps(records[1]))
+        mutate(fresh)
+        bad = oracle_launch(case, fresh, "green")
+        report(field, bad)
+        check(len(bad) == 1 and bad[0].startswith(f"{field}: expected "), f"negative control: wrong {field} rejected alone: {bad}")
+    reap(case)
+
+# A wrong launch count: the oracle sees a missing launch of agent B.
+case, pristine, records, ok = pristine_run("launch-count")
+if ok:
+    check(oracle_prompts(records) == [], "negative control: the pristine launch sequence passes")
+    bad = oracle_prompts(records[:1])
+    report("launch-count", bad)
+    check(bad == ["launches: expected ['ask', 'green'], actual ['ask']"], f"negative control: a missing launch is rejected: {bad}")
 reap(case)
 
 # ---------------------------------------------------------------------------
@@ -420,11 +491,36 @@ for name, args in (
     ("deadline zero", ["--deadline-ms", "0"]),
     ("value with leading dash", ["--deadline-ms", "-5"]),
     ("terminator", ["--"]),
+    ("relative workdir", ["--authorize-launch", "--claude", str(CLAUDE), "--workdir", "wd", "--home", str(case.home)]),
+    ("relative home", ["--authorize-launch", "--claude", str(CLAUDE), "--workdir", str(case.wd), "--home", "home"]),
+    ("workdir over 1023 bytes", ["--authorize-launch", "--claude", str(CLAUDE), "--workdir", "/" + "w" * 1023, "--home", str(case.home)]),
+    ("home over 4096 bytes", ["--authorize-launch", "--claude", str(CLAUDE), "--workdir", str(case.wd), "--home", "/" + "h" * 4096]),
+    ("claude over 4096 bytes", ["--authorize-launch", "--claude", "/" + "c" * 4096, "--workdir", str(case.wd), "--home", str(case.home)]),
+    ("claude relative", ["--authorize-launch", "--claude", "./claude", "--workdir", str(case.wd), "--home", str(case.home)]),
 ):
     proc = run(["workflow", "run", *args, str(case.file)])
     expect_run(proc, case, "usage", b"", f"usage: {name}")
 proc = run(["workflow", "run", str(case.file), str(case.file)])
 expect_run(proc, case, "usage", b"", "usage: extra operand")
+# Options precede exactly one file: any argument after FILE is a usage error.
+group = ["--authorize-launch", "--claude", str(CLAUDE), "--workdir", str(case.wd), "--home", str(case.home)]
+for name, args in (
+    ("max-steps after file", [str(case.file), "--max-steps", "1"]),
+    ("deadline after file", [str(case.file), "--deadline-ms", "1000"]),
+    ("consent after file", [str(case.file), "--authorize-launch"]),
+    ("group after file", [str(case.file), *group]),
+    ("option between file and operand", [str(case.file), "--max-steps", "1", str(case.file)]),
+    ("trailing option after a leading one", ["--max-steps", "9", str(case.file), "--deadline-ms", "5"]),
+):
+    proc = run(["workflow", "run", *args])
+    expect_run(proc, case, "usage", b"", f"usage: {name}")
+    check(not case.launches(), f"usage: {name}: nothing was launched")
+# Control: the same options before the file run normally.
+ctl = Case().write(EXAMPLE)
+proc = run(["workflow", "run", "--max-steps", "1", "--deadline-ms", "1000", str(ctl.file)])
+expect_run(proc, ctl, "step_limit", b"", "options before the file are accepted (budget 1 stops before the wave)")
+proc = run(["workflow", "run", "--max-steps", "4", "--deadline-ms", "1000", str(ctl.file)])
+expect_run(proc, ctl, None, b'["left","right"]\n', "options before the file run the plan")
 proc = run(["workflow", "run"])
 expect_run(proc, case, "usage", b"", "usage: no file")
 proc = run(["workflow", "run", "-"])
@@ -450,6 +546,27 @@ doc = json.loads(json.dumps(EXAMPLE)); doc["transitions"][0]["target"]["fanoutDe
 doc = json.loads(json.dumps(EXAMPLE)); doc["transitions"][0]["target"]["fanoutDecl"]["concurrency"] = 3; bad_docs["concurrency three"] = ("invalid_plan", doc)
 doc = json.loads(json.dumps(EXAMPLE)); doc["steps"].append(step("w2", "copy")); doc["transitions"].append(fanout("end", "each", "w2", ["a"], 1)); bad_docs["shared worker"] = ("invalid_plan", doc)
 doc = json.loads(json.dumps(EXAMPLE)); doc["nodes"].append(lit("txt", "t")); doc["steps"][2]["nodeId"] = "txt"; bad_docs["literal join"] = ("invalid_plan", doc)
+def join_doc(tail):
+    """start -> branch(s1, s2); s1 -> wave 1 (w1, j1); s2 -> wave 2 (w2, j2); then `tail` leaves j1."""
+    names = ("s", "s1", "s2", "w1", "j1", "w2", "j2")
+    return wf([lit("n", "x"), node("p", "pass")],
+              [step(i, "n" if i == "s" else "p") for i in names],
+              [local("s", "s1", equals="x"), local("s", "s2", otherwise=True),
+               fanout("s1", "w1", "j1", ["x"], 1), fanout("s2", "w2", "j2", ["x"], 1), *tail], entry="s")
+
+
+for name, tail in (
+    ("join to a worker of another wave", [local("j1", "w2")]),
+    ("join to the join of another wave", [local("j1", "j2")]),
+    ("join branch into a worker", [local("j1", "w2", equals="x"), local("j1", "s2", otherwise=True)]),
+    ("join branch into a join", [local("j1", "s2", equals="x"), local("j1", "j2", otherwise=True)]),
+    ("join branch into a worker and a join", [local("j1", "w2", equals="x"), local("j1", "j2", otherwise=True)]),
+):
+    bad_docs[name] = ("invalid_plan", join_doc(tail))
+bad_docs["literal text of 4097 bytes"] = ("invalid_plan", wf([lit("a", "x" * 4097)], [step("start", "a")], []))
+doc = json.loads(json.dumps(EXAMPLE)); doc["transitions"][0]["target"]["fanoutDecl"]["items"] = ["i" * 4097]; doc["transitions"][0]["target"]["fanoutDecl"]["concurrency"] = 1
+bad_docs["fanout item of 4097 bytes"] = ("invalid_plan", doc)
+bad_docs["escaped nul in literal"] = ("invalid_plan", wf([lit("a", "x\u0000y")], [step("start", "a")], []))
 raw = json.dumps(good)
 bad_docs["escaped duplicate key"] = ("invalid_plan", raw.replace('"format"', '"format":"noko-local-v1","for\\u006dat"', 1).encode())
 bad_docs["null where text belongs"] = ("invalid_plan", raw.replace('"text": "ask"', '"text": null').encode())
@@ -470,6 +587,20 @@ expect_run(proc, case, None, b'["left","right"]\n', "exactly 1 MiB is accepted")
 for name, path in (("missing file", CHILD_ROOT / "does-not-exist.json"), ("a directory", CHILD_ROOT)):
     denied(name, chain(), "io", path=path)
 
+# Control for the join roles: a join may continue into an ordinary step.
+case = Case().write(join_doc([local("j1", "s2")]))
+proc = run(case.argv(group=False))
+expect_run(proc, case, None, b'["x"]\n', "a join continuing into an ordinary step is a valid plan")
+
+# Exact text limits: 4096 bytes are accepted, in a literal and in a fanout item.
+case = Case().write(wf([lit("a", "x" * 4096)], [step("start", "a")], []))
+proc = run(case.argv(group=False))
+expect_run(proc, case, None, ("x" * 4096 + "\n").encode(), "a 4096-byte literal is accepted")
+doc = json.loads(json.dumps(EXAMPLE)); doc["transitions"][0]["target"]["fanoutDecl"]["items"] = ["i" * 4096]; doc["transitions"][0]["target"]["fanoutDecl"]["concurrency"] = 1
+case = Case().write(doc)
+proc = run(case.argv(group=False))
+expect_run(proc, case, None, ('["' + "i" * 4096 + '"]\n').encode(), "a 4096-byte fanout item is accepted")
+
 # ---------------------------------------------------------------------------
 # 5. Failures without leaks
 # ---------------------------------------------------------------------------
@@ -485,6 +616,10 @@ for name, action in (
     ("malformed protocol", {"action": "garbage"}),
     ("missing stop evidence", {"action": "reply", "text": "green", "stop": None}),
     ("blank result", {"action": "reply", "text": "   "}),
+    ("empty result", {"action": "reply", "text": ""}),
+    ("nul in result", {"action": "reply", "text": "a\u0000b"}),
+    ("non-UTF-8 result", {"action": "raw_reply", "hex": "ff fe 41"}),
+    ("oversize result of 4097 bytes", {"action": "reply", "text": "g" * 4097}),
 ):
     case = Case({"rules": [{"prompt": "ask", **action}], "default": {"action": "exit", "code": 93}}).write(single_agent())
     proc = run(case.argv("--deadline-ms", "20000"), timeout=60)
@@ -492,6 +627,18 @@ for name, action in (
     check(len(case.launches()) == 1, f"{name}: exactly one launch, never retried")
     all_gone(case, name)
     reap(case)
+
+# The largest result, 4096 bytes, is published verbatim.
+case = Case({"rules": [{"prompt": "ask", "action": "reply", "text": "g" * 4096}]}).write(single_agent())
+proc = run(case.argv("--deadline-ms", "20000"), timeout=60)
+expect_run(proc, case, None, ("g" * 4096 + "\n").encode(), "maximum 4096-byte agent result")
+check(len(case.launches()) == 1, "maximum result: exactly one launch")
+all_gone(case, "maximum result")
+reap(case)
+
+# A cleanup failure (adapter cleanup_failed) is covered natively by
+# test_outcome_mapping_requires_full_evidence_and_clean_teardown, because a
+# scripted fixture cannot make the adapter's own teardown fail.
 
 # ---------------------------------------------------------------------------
 # 6. Concurrency: rendezvous, order independence, fail-fast, interruption
@@ -581,9 +728,64 @@ for sig, name in ((signal.SIGINT, "SIGINT"), (signal.SIGTERM, "SIGTERM"), (signa
         all_gone(case, f"{name}/{action}")
         reap(case)
 
+# Held pipes: a grandchild inherits stdout and stderr and outlives a TERM to the
+# fixture. The whole process group must be gone afterwards, grandchild included.
+for how in ("timeout", "SIGINT"):
+    case = Case({"rules": [{"prompt": "ask", "action": "hold_pipes", "key": "ask"}]}).write(single_agent())
+    if how == "timeout":
+        proc = run(case.argv("--deadline-ms", "1500"), timeout=60)
+        expect_run(proc, case, "timeout", b"", "held pipes: timeout")
+        check(proc.elapsed < 40, "held pipes: timeout is bounded")
+    else:
+        started = start(case, case.argv("--deadline-ms", "60000"))
+        check(wait_for(case.home / "launch-ask"), "held pipes: fixture launched")
+        started.send_signal(signal.SIGINT)
+        done = finish(started, case, "held pipes: SIGINT")
+        expect_run(done, case, "cancelled", b"", "held pipes: SIGINT")
+    check(len(grandchildren(case)) == 1, f"held pipes ({how}): the fixture recorded its grandchild")
+    all_gone(case, f"held pipes ({how})")
+    reap(case)
+
+
+# Descriptor count of a live run, from lsof, at the launch marker. The same
+# scenario repeated must show the same count: nothing accumulates between runs.
+def open_descriptors(pid):
+    out = subprocess.run(["/usr/sbin/lsof", "-n", "-w", "-F", "f", "-p", str(pid)], capture_output=True,
+                         text=True, timeout=30, env={"PATH": "/usr/bin:/bin"}).stdout
+    return sum(1 for line in out.splitlines() if line.startswith("f"))
+
+
+counts = []
+for n in range(3):
+    case = Case({"rules": [{"prompt": "ask", "action": "stall", "key": "ask"}]}).write(single_agent())
+    started = start(case, case.argv("--deadline-ms", "60000"))
+    check(wait_for(case.home / "launch-ask"), f"descriptor count run {n}: fixture launched")
+    counts.append(open_descriptors(started.pid))
+    started.send_signal(signal.SIGTERM)
+    done = finish(started, case, f"descriptor count run {n}")
+    expect_run(done, case, "cancelled", b"", f"descriptor count run {n}")
+    all_gone(case, f"descriptor count run {n}")
+    reap(case)
+check(len(set(counts)) == 1 and counts[0] >= 3, f"descriptor counts are stable across runs: {counts}")
+
 # ---------------------------------------------------------------------------
-# 7. Output failure and descriptor hygiene
+# 7. Output failure, short writes and help bytes
 # ---------------------------------------------------------------------------
+
+# A reader that stays away until the pipe is full forces partial writes of a
+# 196 633-byte result. The bytes are computed here, not by the code under test.
+heavy = ["\u0001" * 4096] * 8
+doc = wf([lit("seed", "go"), node("copy", "pass")],
+         [step("start", "seed"), step("each", "copy"), step("end", "copy")],
+         [fanout("start", "each", "end", heavy, 2)])
+want = ("[" + ",".join('"' + "\\u0001" * 4096 + '"' for _ in heavy) + "]\n").encode()
+check(len(want) == 196_634, f"heavy fixture is the documented worst case: {len(want)}")
+case = Case().write(doc)
+started = subprocess.Popen([BIN, *case.argv(group=False)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, env=PARENT_ENV)
+time.sleep(1.0)  # the pipe holds at most 64 KiB; the writer must block and resume
+out, err = started.communicate(timeout=60)
+check((started.returncode, out, err) == (0, want, b""), f"short writes: all {len(want)} bytes arrive: exit {started.returncode} got {len(out)} bytes")
 
 read_end, write_end = os.pipe()
 os.close(read_end)
@@ -599,6 +801,17 @@ check(proc.returncode == 1 and proc.stderr == diag("write_failed"), "EPIPE on he
 
 proc = run(["workflow", "run", "--help"])
 check((proc.returncode, proc.stdout, proc.stderr) == (0, HELP.encode(), b""), "help bytes")
+
+# Neighbouring commands keep their exact bytes: an independent golden copy of
+# the serve help (tests/serve_help.golden, taken from flowapi/route.odin).
+golden = (HERE / "serve_help.golden").read_bytes()
+for args in (["workflow", "serve", "--help"],):
+    proc = run(args)
+    check((proc.returncode, proc.stdout, proc.stderr) == (0, golden, b""), f"{' '.join(args)}: exact golden bytes")
+proc = run(["workflow", "--help"])
+check((proc.returncode, proc.stdout, proc.stderr) == (
+    0, b"usage: noko workflow inspect FILE\nInspect local JSON topology only. Does not validate executability.\n", b""),
+    "workflow --help: exact golden bytes")
 
 # ---------------------------------------------------------------------------
 print(f"{checked} checks, {len(failures)} failures")

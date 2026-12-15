@@ -73,6 +73,7 @@ class Check:
         self.env = dict(os.environ, TMPDIR=str(self.run_dir), TMP=str(self.run_dir), TEMP=str(self.run_dir))
         self.quint = None
         self.state = {}
+        self.notes = 0
 
     @staticmethod
     def _scratch():
@@ -105,13 +106,16 @@ class Check:
         return status, out
 
     def fail(self, stage, what):
-        log = self.work / f"{stage}.failure.log"
+        self.notes += 1
+        log = self.work / f"{stage}.failure-{self.notes:03d}.log"
         log.write_text(what + "\n")
         self.records.append((stage, what, 1, log, False))
         print(f"  [FAIL] {what} ({log})")
 
     def ok(self, stage, what):
-        log = self.work / f"{stage}.note.log"
+        # One log per call: earlier notes are never overwritten.
+        self.notes += 1
+        log = self.work / f"{stage}.note-{self.notes:03d}.log"
         log.write_text(what + "\n")
         self.records.append((stage, what, 0, log, True))
         print(f"  [ok] {what}")
@@ -288,6 +292,7 @@ class Check:
         ]
         missing = [name for name in required if counts.get(name, 0) < 1]
         (self.work / "coverage.json").write_text(json.dumps(counts, indent=1, sort_keys=True))
+        self.state["coverage"] = counts
         if missing:
             self.fail("replay", f"coverage has zero hits for {missing}")
         else:
@@ -299,7 +304,14 @@ class Check:
         path.parent.mkdir(exist_ok=True)
         path.write_bytes(raw if raw is not None else json.dumps(doc).encode())
         proc = subprocess.run([str(binary), str(path)], capture_output=True, text=True, timeout=120, env=self.env)
-        return proc.returncode, proc.stdout + proc.stderr
+        output = proc.stdout + proc.stderr
+        # Every replay, clean or mutated, keeps its command, status and full output.
+        logs = self.work / "replay-logs"
+        logs.mkdir(exist_ok=True)
+        log = logs / f"{name}.log"
+        log.write_text(f"$ {binary} {path}\n{output}\nexit {proc.returncode}\n")
+        self.state.setdefault("replay_logs", []).append(str(log))
+        return proc.returncode, output
 
     def stage_replay_negative(self):
         directed = {p.name[: -len(".itf.json")]: p for p in self.state.get("directed", [])}
@@ -350,27 +362,24 @@ class Check:
 
         for field, name, mutated, step, key, want, got in cases:
             # The exact pristine case must pass its whole oracle first.
-            status, out = self.replay_once(f"{name}.pristine.itf.json", doc=load(name))
+            status, out = self.replay_once(f"{name}.{field}.clean.itf.json", doc=load(name))
             pristine_ok = status == 0 and re.search(r"Replayed 1 traces \(flowrun\) leaks=0 bad_frees=0", out)
             if not pristine_ok:
                 self.fail("replay-negative", f"pristine {name} did not replay cleanly (exit {status}); no control run")
                 continue
-            status, out = self.replay_once(f"{name}.{field}.itf.json", doc=mutated)
+            self.ok("replay-negative", f"clean {name} (before the {field} control) replayed: {self.work / 'replay-logs' / f'{name}.{field}.clean.itf.json.log'}")
+            status, out = self.replay_once(f"{name}.{field}.mutant.itf.json", doc=mutated)
             first = out.splitlines()[0] if out.splitlines() else ""
             wanted_field = f"field {key}: expected {want} actual {got}"
             good = (status == 1 and re.search(rf" step {step} action \w+ kind STATE_MISMATCH", first)
                     and any(line.strip() == wanted_field for line in out.splitlines()))
             if good:
-                self.ok("replay-negative", f"{name}: mutating {field} at step {step} is rejected with '{wanted_field}'")
+                self.ok("replay-negative", f"{name}: mutating {field} at step {step} is rejected with '{wanted_field}' (mutant log {self.work / 'replay-logs' / f'{name}.{field}.mutant.itf.json.log'})")
             else:
                 self.fail("replay-negative", f"{name}/{field}: expected exit 1 at step {step} with '{wanted_field}', got {status}: {out[:400]}")
 
         # Malformed traces are rejected; each is a one-edit copy of a clean trace.
         base = load("green_run")
-        status, out = self.replay_once("green.pristine.itf.json", doc=base)
-        if status != 0:
-            self.fail("replay-negative", "pristine green_run did not replay; malformed controls skipped")
-            return
         missing = copy.deepcopy(base)
         del missing["states"][2]["acc"]
         extra = copy.deepcopy(base)
@@ -390,10 +399,16 @@ class Check:
             ("empty-run", {"doc": empty}, None),
             ("trailing-junk", {"raw": junk}, None),
         ):
-            status, out = self.replay_once(f"green.{name}.itf.json", **kwargs)
+            # The exact clean green_run must replay in full before each control.
+            status, out = self.replay_once(f"green.{name}.clean.itf.json", doc=base)
+            if status != 0 or not re.search(r"Replayed 1 traces \(flowrun\) leaks=0 bad_frees=0", out):
+                self.fail("replay-negative", f"clean green_run before '{name}' did not replay (exit {status}); control skipped")
+                continue
+            self.ok("replay-negative", f"clean green_run before '{name}' replayed: {self.work / 'replay-logs' / f'green.{name}.clean.itf.json.log'}")
+            status, out = self.replay_once(f"green.{name}.mutant.itf.json", **kwargs)
             good = status == 1 and (kind is None or f"kind {kind}" in out)
             if good:
-                self.ok("replay-negative", f"malformed trace '{name}' rejected (exit 1{', ' + kind if kind else ''})")
+                self.ok("replay-negative", f"malformed trace '{name}' rejected (exit 1{', ' + kind if kind else ''}; mutant log {self.work / 'replay-logs' / f'green.{name}.mutant.itf.json.log'})")
             else:
                 self.fail("replay-negative", f"malformed trace '{name}': exit {status}, output {out[:300]!r}")
 
@@ -417,8 +432,10 @@ class Check:
             "-custom-attribute:raven_checked,raven_wrap", f"-out:{out}"])
 
         count = re.search(r"Finished (\d+) tests in .*?All tests were successful", output)
-        if status == 0 and (not count or int(count[1]) < 24):
-            self.fail(f"native-{mode}", "missing completed native test suite (minimum 24)")
+        if count:
+            self.state[f"native-{mode}-tests"] = int(count[1])
+        if status == 0 and (not count or int(count[1]) < 39):
+            self.fail(f"native-{mode}", "missing completed native test suite (minimum 39)")
 
     def build(self, mode):
         binary = self.work / f"noko-{mode}"
@@ -436,6 +453,8 @@ class Check:
         status, output = self.cmd(f"cli-{mode}", "workflow-run", [sys.executable, "-B", PKG / "tests" / "check.py", binary], timeout=3600)
 
         count = re.search(r"^(\d+) checks, 0 failures$", output, re.M)
+        if count:
+            self.state[f"cli-{mode}-checks"] = int(count[1])
         if status == 0 and (not count or int(count[1]) < 830):
             self.fail(f"cli-{mode}", "missing completed fixture suite (minimum 830)")
         self.cmd(f"cli-{mode}", "local", [sys.executable, "-B", ROOT / "tests" / "workflow_run.py", binary])
@@ -456,10 +475,23 @@ class Check:
         else:
             self.fail("preserve", f"noko workflow --help changed: {proc.returncode} {proc.stdout!r} {proc.stderr!r}")
         proc = subprocess.run([str(binary), "workflow", "serve", "--help"], capture_output=True, timeout=60)
-        if proc.returncode == 0 and proc.stdout and proc.stderr == b"":
-            self.ok("preserve", "noko workflow serve --help is still routed to the server")
+        golden = (PKG / "tests" / "serve_help.golden").read_bytes()
+        if proc.returncode == 0 and proc.stdout == golden and proc.stderr == b"":
+            self.ok("preserve", f"noko workflow serve --help is byte-identical to the golden ({len(golden)} bytes)")
         else:
-            self.fail("preserve", f"noko workflow serve --help: {proc.returncode} {proc.stderr!r}")
+            self.fail("preserve", f"noko workflow serve --help differs from the golden: {proc.returncode} {proc.stdout!r} {proc.stderr!r}")
+        for args, want in (
+            (["--version"], None),
+            (["pdf", "--help"], None),
+            (["ai", "--help"], None),
+        ):
+            # Their exact bytes are asserted by the pdfcli and aicli suites above;
+            # here the routing must still reach them with a clean exit and no stderr.
+            proc = subprocess.run([str(binary), *args], capture_output=True, timeout=60)
+            if proc.returncode == 0 and proc.stdout and proc.stderr == b"":
+                self.ok("preserve", f"noko {' '.join(args)} still exits 0 with output and no stderr")
+            else:
+                self.fail("preserve", f"noko {' '.join(args)}: {proc.returncode} {proc.stderr!r}")
 
     # -- driver ---------------------------------------------------------------
 
@@ -501,15 +533,57 @@ class Check:
         print(f"summary: {self.work / 'summary.log'}")
         return 1 if failed else (3 if skipped else 0)
 
+    def write_tests_md(self, path):
+        """Record a complete green run: exact commands, seeds, counts, logs, statuses."""
+        counts = self.state.get("coverage", {})
+        lines = [
+            "# odin/flowrun verification record",
+            "",
+            "Written by `python3 -B odin/flowrun/check.py --write-tests-md` only after every stage",
+            "ran to a zero exit. Foreground, from the repository root. Scratch and logs live under",
+            f"`{self.work.relative_to(ROOT)}`; every command's complete log path is listed below.",
+            "",
+            f"* Seed `{SEED}`; `{RANDOM_TRACES}` random traces of up to `{RANDOM_STEPS}` steps (`raven quint simulate`).",
+            f"* Directed Quint traces: `{len(self.state.get('directed', []))}`; random ITF traces replayed: `{len(self.state.get('random', []))}`.",
+            f"* Native tests: debug `{self.state.get('native-debug-tests')}`, optimized `{self.state.get('native-speed-tests')}`.",
+            f"* Production CLI checks: debug `{self.state.get('cli-debug-checks')}`, optimized `{self.state.get('cli-speed-checks')}`.",
+            f"* Replay coverage counts ({self.work / 'coverage.json'}):",
+            "",
+            "```json",
+            json.dumps(counts, indent=1, sort_keys=True),
+            "```",
+            "",
+            "## Commands, statuses and logs",
+            "",
+            "| Result | Stage | Command or note | Exit | Complete log |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for stage, text, status, log, ok in self.records:
+            lines.append(f"| {'PASS' if ok else 'FAIL'} | {stage} | `{text.replace('|', '/')}` | {status} | `{log}` |")
+        lines += ["", "## Negative-control logs (clean before every mutant)", ""]
+        lines += [f"* `{p}`" for p in self.state.get("replay_logs", [])]
+        lines += ["", "CLI oracle controls (clean case, then one mutation) print `CLEAN` and `MUTANT` lines",
+                  "in the `cli-debug`/`cli-speed` `workflow-run` logs above.", ""]
+        # Keep machine-specific roots out of published verification records.
+        report = "\n".join(lines).replace(str(ROOT) + "/", "")
+        report = report.replace(str(Path.home()) + "/", "~/")
+        Path(path).write_text(report + "\n")
+        print(f"tests record: {path}")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--stage", action="append", default=[], choices=STAGES, help="run only these stages (the gate then exits 3)")
+    parser.add_argument("--write-tests-md", action="store_true",
+                        help="after a complete green run, write odin/flowrun/tests.md")
     args = parser.parse_args()
     check = Check(args.stage)
     try:
         skipped = check.go()
-        return check.summary(skipped)
+        code = check.summary(skipped)
+        if code == 0 and args.write_tests_md:
+            check.write_tests_md(PKG / "tests.md")
+        return code
     finally:
         check.cleanup()
 

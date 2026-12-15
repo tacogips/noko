@@ -1,0 +1,11 @@
+usage: noko workflow serve [--once] FILE
+Serve a read-only GraphQL view of one local workflow file on 127.0.0.1.
+FILE is one explicit local JSON path, read once. The server never runs the
+workflow: it reports static topology (metadata, nodes, steps, dependencies,
+diagnostics) as counts and zero-based indices, with bounded pagination.
+stdin must carry the per-run secret from the launcher: exactly 64 lowercase
+hex characters and one LF, then EOF. Requests send it as
+"Authorization: Bearer <secret>". The secret is never taken from argv or the
+environment. On success stdout receives one line, http://127.0.0.1:PORT/graphql
+(POST, application/json). Each connection serves one request. The server
+handles at most 64 requests, or one with --once, and stops after 60 seconds.

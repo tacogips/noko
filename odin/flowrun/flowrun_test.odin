@@ -6,8 +6,11 @@ package flowrun
 // records (what the fake saw), never from the code under test.
 
 import "base:runtime"
+import "core:c"
 import "core:mem"
+import "core:strings"
 import "core:testing"
+import "../adapter"
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -69,6 +72,9 @@ Fake :: struct {
 	hold:            bool, // never deliver
 	fail_start_at:   int,
 	cancel_at_start: int,
+	complete_in_start: bool, // the job finishes inside start, before any reap
+	cancel_on_call:  int, // cancelled() turns true from its Nth sample on
+	cancel_calls:    int,
 	pend:            [2]^Job,
 	n_pend:          int,
 }
@@ -99,6 +105,9 @@ fake_start :: proc(ctx: rawptr, job: ^Job) -> bool {
 	}
 	f.pend[f.n_pend] = job
 	f.n_pend += 1
+	if f.complete_in_start {
+		fake_deliver(f, job)
+	}
 	return true
 }
 
@@ -158,6 +167,10 @@ fake_now :: proc(ctx: rawptr) -> u64 {
 
 fake_cancelled :: proc(ctx: rawptr) -> bool {
 	f := (^Fake)(ctx)
+	f.cancel_calls += 1
+	if f.cancel_on_call > 0 && f.cancel_calls >= f.cancel_on_call {
+		return true
+	}
 	return f.cancel_at_start > 0 && f.starts >= f.cancel_at_start
 }
 
@@ -202,7 +215,7 @@ test_plan_rejects_whole_input_before_effects :: proc(t: ^testing.T) {
 		{"junk suffix", H + NODE + STEP + `"transitions":[]} x`, .Invalid_Json},
 		{"unknown root key", H + NODE + STEP + `"transitions":[],"x":1}`, .Invalid_Plan},
 		{"duplicate root key", H + NODE + NODE + STEP + `"transitions":[]}`, .Invalid_Plan},
-		{"escaped duplicate key", H + `"id":"x",` + NODE + STEP + `"transitions":[]}`, .Invalid_Plan},
+		{"duplicate key", H + `"id":"x",` + NODE + STEP + `"transitions":[]}`, .Invalid_Plan},
 		{"wrong format", `{"format":"noko-local-v2","id":"m","entryStepId":"s",` + NODE + STEP + `"transitions":[]}`, .Invalid_Plan},
 		{"null text", H + `"nodes":[{"id":"n","kind":"literal","text":null}],` + STEP + `"transitions":[]}`, .Invalid_Plan},
 		{"blank text", H + `"nodes":[{"id":"n","kind":"literal","text":"  \t"}],` + STEP + `"transitions":[]}`, .Invalid_Plan},
@@ -351,6 +364,15 @@ test_remaining_ms_guards :: proc(t: ^testing.T) {
 	testing.expect(t, ok && r == 2, "no wrap at the maximal clock")
 	_, ok = remaining_ms(0, MAXU, 86_399_000)
 	testing.expect(t, !ok, "a huge elapsed time never wraps")
+	// The budget domain of remainingU64 is 1..=MAX_DEADLINE_MS.
+	_, ok = remaining_ms(10, 10, 0)
+	testing.expect(t, !ok, "a zero budget is never positive time")
+	_, ok = remaining_ms(0, 1, MAX_DEADLINE_MS + 1)
+	testing.expect(t, !ok, "a budget above the maximum is outside the domain")
+	r, ok = remaining_ms(0, 0, MAX_DEADLINE_MS)
+	testing.expect(t, ok && r == MAX_DEADLINE_MS, "the maximal budget is accepted")
+	_, ok = remaining_ms(5, 6, 1)
+	testing.expect(t, !ok, "a budget of one is spent after one millisecond")
 }
 
 // ---------------------------------------------------------------------------
@@ -631,8 +653,13 @@ test_decide_argv :: proc(t: ^testing.T) {
 		{{"f.json"}, .None},
 		{{"--help"}, .None},
 		{{"--max-steps", "1", "--deadline-ms", "86399000", "f.json"}, .None},
-		{{"f.json", "--max-steps", "256"}, .None},
 		{full, .None},
+		// Options precede exactly one file: nothing may follow it.
+		{{"f.json", "--max-steps", "256"}, .Usage},
+		{{"f.json", "--deadline-ms", "5"}, .Usage},
+		{{"f.json", "--authorize-launch"}, .Usage},
+		{{"--max-steps", "1", "f.json", "--deadline-ms", "5"}, .Usage},
+		{{"--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "f.json", "--model", "m"}, .Usage},
 		{{}, .Usage},
 		{{"--help", "f.json"}, .Usage},
 		{{"--max-steps", "0", "f.json"}, .Usage},
@@ -794,4 +821,469 @@ test_exit_codes_and_texts :: proc(t: ^testing.T) {
 	testing.expect_value(t, exit_code(.Failed), 1)
 	testing.expect_value(t, exit_code(.Out_Of_Memory), 1)
 	testing.expect_value(t, code_text(.Step_Limit), "step_limit")
+}
+
+// ---------------------------------------------------------------------------
+// Review repairs: graph roles, grant validation, text limits, escapes
+// ---------------------------------------------------------------------------
+
+// start -> branch(s1 on "x", s2 otherwise); s1 -> wave 1 (w1, j1); s2 -> wave 2 (w2, j2).
+// The caller appends the transitions that leave j1.
+JOIN_PREFIX :: `{"format":"noko-local-v1","id":"m","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"x"},{"id":"p","kind":"pass"}],` +
+	`"steps":[{"id":"s","nodeId":"n"},{"id":"s1","nodeId":"p"},{"id":"s2","nodeId":"p"},{"id":"w1","nodeId":"p"},{"id":"j1","nodeId":"p"},{"id":"w2","nodeId":"p"},{"id":"j2","nodeId":"p"}],` +
+	`"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"s1","equals":"x"}},{"fromStepId":"s","target":{"kind":"local","toStepId":"s2","otherwise":true}},` +
+	`{"fromStepId":"s1","target":{"kind":"fanout","targetStepId":"w1","joinStepId":"j1","fanoutDecl":{"items":["x"],"concurrency":1}}},` +
+	`{"fromStepId":"s2","target":{"kind":"fanout","targetStepId":"w2","joinStepId":"j2","fanoutDecl":{"items":["x"],"concurrency":1}}},`
+
+@(test)
+test_join_may_only_lead_to_ordinary_steps :: proc(t: ^testing.T) {
+	Case :: struct {
+		name: string,
+		tail: string,
+		want: Code,
+	}
+	cases := [?]Case {
+		// Control: a join continues into an ordinary step.
+		{"join to ordinary", `{"fromStepId":"j1","target":{"kind":"local","toStepId":"s2"}}]}`, .None},
+		{"join to worker", `{"fromStepId":"j1","target":{"kind":"local","toStepId":"w2"}}]}`, .Invalid_Plan},
+		{"join to join", `{"fromStepId":"j1","target":{"kind":"local","toStepId":"j2"}}]}`, .Invalid_Plan},
+		{"join branch to worker", `{"fromStepId":"j1","target":{"kind":"local","toStepId":"w2","equals":"x"}},{"fromStepId":"j1","target":{"kind":"local","toStepId":"s2","otherwise":true}}]}`, .Invalid_Plan},
+		{"join branch to join", `{"fromStepId":"j1","target":{"kind":"local","toStepId":"s2","equals":"x"}},{"fromStepId":"j1","target":{"kind":"local","toStepId":"j2","otherwise":true}}]}`, .Invalid_Plan},
+		{"join branch to worker and join", `{"fromStepId":"j1","target":{"kind":"local","toStepId":"w2","equals":"x"}},{"fromStepId":"j1","target":{"kind":"local","toStepId":"j2","otherwise":true}}]}`, .Invalid_Plan},
+	}
+	for c in cases {
+		json, _ := strings.concatenate({JOIN_PREFIX, c.tail})
+		testing.expect_value(t, compile_code(json), c.want)
+		delete(json)
+	}
+}
+
+@(test)
+test_plan_rejects_escaped_duplicate_key :: proc(t: ^testing.T) {
+	// A unicode escape spelling of "id": backslash, u, 0069, d.
+	bs := [7]u8{92, 'u', '0', '0', '6', '9', 'd'}
+	esc := string(bs[:])
+	root, _ := strings.concatenate({H, `"`, esc, `":"x",`, NODE, STEP, `"transitions":[]}`})
+	defer delete(root)
+	testing.expect_value(t, compile_code(root), Code.Invalid_Plan)
+	inner, _ := strings.concatenate({H, `"nodes":[{"id":"n","kind":"literal","text":"t","`, esc, `":"m"}],`, STEP, `"transitions":[]}`})
+	defer delete(inner)
+	testing.expect_value(t, compile_code(inner), Code.Invalid_Plan)
+	// Control: without the escaped key the same plan compiles.
+	testing.expect_value(t, compile_code(H + NODE + STEP + `"transitions":[]}`), Code.None)
+}
+
+@(private = "file")
+lit_plan :: proc(n: int) -> string {
+	body, _ := strings.repeat("a", n)
+	defer delete(body)
+	j, _ := strings.concatenate({H, `"nodes":[{"id":"n","kind":"literal","text":"`, body, `"}],`, STEP, `"transitions":[]}`})
+	return j
+}
+
+@(private = "file")
+item_plan :: proc(n: int) -> string {
+	body, _ := strings.repeat("a", n)
+	defer delete(body)
+	j, _ := strings.concatenate({
+		`{"format":"noko-local-v1","id":"m","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"t"},{"id":"p","kind":"pass"}],`,
+		`"steps":[{"id":"s","nodeId":"n"},{"id":"w","nodeId":"p"},{"id":"j","nodeId":"p"}],`,
+		`"transitions":[{"fromStepId":"s","target":{"kind":"fanout","targetStepId":"w","joinStepId":"j","fanoutDecl":{"items":["`,
+		body, `"],"concurrency":1}}}]}`,
+	})
+	return j
+}
+
+@(test)
+test_plan_text_byte_limits :: proc(t: ^testing.T) {
+	for n, want in ([?]struct{ n: int, want: Code }{{MAX_TEXT_BYTES, .None}, {MAX_TEXT_BYTES + 1, .Invalid_Plan}}) {
+		_ = want
+		j := lit_plan(n.n)
+		testing.expect_value(t, compile_code(j), n.want)
+		delete(j)
+		j = item_plan(n.n)
+		testing.expect_value(t, compile_code(j), n.want)
+		delete(j)
+	}
+}
+
+@(test)
+test_agent_result_text_rules :: proc(t: ^testing.T) {
+	g := grant()
+	big, _ := strings.repeat("a", MAX_TEXT_BYTES + 1)
+	defer delete(big)
+	Case :: struct {
+		name:  string,
+		reply: string,
+		want:  Code,
+	}
+	cases := [?]Case {
+		{"maximum text", big[:MAX_TEXT_BYTES], .None},
+		{"oversize result", big, .Failed},
+		{"empty result", "", .Failed},
+		{"blank result", " \t\n", .Failed},
+		{"nul byte", "a\x00b", .Failed},
+		{"invalid utf-8", "\xff\xfe", .Failed},
+		{"truncated sequence", "\xe2\x82", .Failed},
+	}
+	for c in cases {
+		f := Fake{first_reply = c.reply}
+		res, code := run_json(CHAIN, &f, 256, 1000, &g)
+		testing.expect_value(t, code, c.want)
+		testing.expect_value(t, f.starts, 1) // the failing agent is never retried and nothing follows it
+		if c.want == .None {
+			testing.expect_value(t, string(result_bytes(&res)), "stop")
+		} else {
+			testing.expect(t, res.output == nil, c.name)
+		}
+		run_result_release(&res)
+	}
+}
+
+@(test)
+test_job_complete_never_publishes_oversize :: proc(t: ^testing.T) {
+	rn := new(Runner)
+	defer free(rn)
+	job := new(Job)
+	defer free(job)
+	job.owner = rn
+	big := make([]u8, MAX_TEXT_BYTES + 1)
+	defer delete(big)
+	job_complete(job, .Ok, big)
+	testing.expect_value(t, job.status, Status.Failed)
+	testing.expect_value(t, job.n, 0)
+	testing.expect_value(t, job.done, u32(1))
+	job.done = 0
+	job_complete(job, .Ok, big[:MAX_TEXT_BYTES])
+	testing.expect_value(t, job.status, Status.Ok)
+	testing.expect_value(t, job.n, MAX_TEXT_BYTES)
+}
+
+@(test)
+test_run_validates_every_grant_field_before_any_effect :: proc(t: ^testing.T) {
+	long_dir, _ := strings.repeat("a", MAX_WORKDIR_BYTES)
+	long_home, _ := strings.repeat("a", MAX_HOME_BYTES)
+	long_exe, _ := strings.repeat("a", MAX_PATH_BYTES)
+	defer delete(long_dir)
+	defer delete(long_home)
+	defer delete(long_exe)
+	over_dir, _ := strings.concatenate({"/", long_dir})
+	over_home, _ := strings.concatenate({"/", long_home})
+	over_exe, _ := strings.concatenate({"/", long_exe})
+	defer delete(over_dir)
+	defer delete(over_home)
+	defer delete(over_exe)
+	at_dir, _ := strings.concatenate({"/", long_dir[1:]})
+	defer delete(at_dir)
+
+	bad := [?]Grant {
+		{executable = "claude", working_dir = "/w", home = "/h"},
+		{executable = "", working_dir = "/w", home = "/h"},
+		{executable = "/c", working_dir = "w", home = "/h"},
+		{executable = "/c", working_dir = "", home = "/h"},
+		{executable = "/c", working_dir = "/w", home = "h"},
+		{executable = "/c", working_dir = "/w", home = ""},
+		{executable = "/c\x00x", working_dir = "/w", home = "/h"},
+		{executable = "/c", working_dir = "/w\x00", home = "/h"},
+		{executable = "/c", working_dir = "/w", home = "/h\x00"},
+		{executable = "/\xff", working_dir = "/w", home = "/h"},
+		{executable = "/c", working_dir = "/\xc3", home = "/h"},
+		{executable = "/c", working_dir = "/w", home = "/\xe2\x82"},
+		{executable = "/c", working_dir = "/w", home = "/h", model = "-x"},
+		{executable = "/c", working_dir = "/w", home = "/h", model = "a b"},
+		{executable = "/c", working_dir = "/w", home = "/h", model = ".x"},
+		{executable = over_exe, working_dir = "/w", home = "/h"},
+		{executable = "/c", working_dir = over_dir, home = "/h"},
+		{executable = "/c", working_dir = "/w", home = over_home},
+	}
+	for candidate, i in bad {
+		cand := candidate
+		for json in ([?]string{CHAIN, EXAMPLE}) {
+			f := Fake{tick = 1, first_reply = "green"}
+			res, code := run_json(json, &f, 256, 1000, &cand)
+			testing.expect_value(t, code, Code.Usage)
+			testing.expect_value(t, f.starts, 0)
+			testing.expect_value(t, f.waits, 0)
+			testing.expect_value(t, f.now, u64(0)) // the clock was never sampled: no work began
+			testing.expect_value(t, res.used, u32(0))
+			testing.expect(t, res.output == nil, "no output")
+			_ = i
+		}
+	}
+	// Controls: the same fields at their exact limits are accepted.
+	at := Grant{executable = "/c", working_dir = at_dir, home = "/h", model = "a.b_c:d-1"}
+	f := Fake{first_reply = "green"}
+	res, code := run_json(CHAIN, &f, 256, 1000, &at)
+	testing.expect_value(t, code, Code.None)
+	testing.expect_value(t, f.starts, 2)
+	run_result_release(&res)
+}
+
+@(test)
+test_input_is_not_borrowed_after_compile :: proc(t: ^testing.T) {
+	buf := make([]u8, len(EXAMPLE))
+	copy(buf, EXAMPLE)
+	plan, code := plan_compile(buf, context.allocator)
+	testing.expect_value(t, code, Code.None)
+	// Poison and free the caller's bytes at once: the plan owns its own pool.
+	mem.set(raw_data(buf), 0xAA, len(buf))
+	delete(buf)
+	f := Fake{}
+	res := run(plan, Run_Config{run_id = 1, max_steps = 8, deadline_ms = 1000}, fake_host(&f), context.allocator)
+	testing.expect_value(t, res.code, Code.None)
+	// The owned output outlives the plan.
+	plan_release(&plan)
+	testing.expect_value(t, string(result_bytes(&res)), `["left","right"]`)
+	run_result_release(&res)
+}
+
+@(test)
+test_completion_bytes_are_copied_before_release :: proc(t: ^testing.T) {
+	plan, _ := plan_compile(transmute([]u8)string(AGENT_WAVE), context.allocator)
+	defer plan_release(&plan)
+	g := grant()
+	f := Fake{}
+	sched, _ := sched_init(plan, 5, 16)
+	final, _ := make([]u8, MAX_JOINED_BYTES)
+	defer delete(final)
+	rn := new(Runner)
+	defer free(rn)
+	rn.plan, rn.sched, rn.host, rn.grant, rn.final = plan, sched, fake_host(&f), &g, final
+	rn.run_id, rn.budget_ms = 5, 1000
+
+	buf: [16]u8
+	send :: proc(tt: ^testing.T, run_: ^Runner, tk: Ticket, bytes: []u8, text: string, what: string) {
+		n := copy(bytes, text)
+		testing.expect(tt, settle(run_, Completion{ticket = tk, status = .Ok, data = bytes[:n]}), what)
+		for i in 0 ..< len(bytes) {
+			bytes[i] = 0xAA // poison the producer's bytes immediately after settlement
+		}
+	}
+	source, _ := sched_issue(&rn.sched)
+	send(t, rn, source, buf[:], "go", "source")
+	c0, ok0 := sched_issue(&rn.sched)
+	c1, ok1 := sched_issue(&rn.sched)
+	testing.expect(t, ok0 && ok1, "two children")
+	send(t, rn, c1, buf[:], "y", "second child first")
+	send(t, rn, c0, buf[:], "x", "first child")
+	testing.expect_value(t, string(rn.cur[rn.cur_idx][:rn.cur_len]), `["x","y"]`)
+	join_tk, okj := sched_issue(&rn.sched)
+	testing.expect(t, okj, "the join is issued once")
+	send(t, rn, join_tk, buf[:], "J", "join")
+	testing.expect_value(t, string(rn.final[:rn.final_len]), "J")
+	testing.expect_value(t, rn.sched.cause, Term.Succeeded)
+}
+
+@(test)
+test_runner_start_failure_with_live_sibling :: proc(t: ^testing.T) {
+	g := grant()
+	f := Fake{fail_start_at = 2}
+	res, code := run_json(AGENT_WAVE, &f, 256, 1000, &g)
+	testing.expect_value(t, code, Code.Internal)
+	testing.expect_value(t, f.starts, 2) // the second child never started, no join was launched
+	testing.expect_value(t, f.joins, 1) // the live sibling was stopped and joined
+	testing.expect_value(t, f.n_pend, 0)
+	testing.expect_value(t, res.used, u32(3)) // source, first child, second child (its ticket is consumed)
+	testing.expect(t, res.output == nil, "no partial output")
+	testing.expect_value(t, fake_prompt(&f, 0), "x")
+}
+
+@(test)
+test_runner_cancel_races_completed_success :: proc(t: ^testing.T) {
+	g := grant()
+	// The agent finished inside start. Cancellation is first sampled at the
+	// boundary of the fifth sample, which is the one reap makes before it
+	// settles the finished job: the cancel wins, the success is never applied.
+	f := Fake{first_reply = "green", complete_in_start = true, cancel_on_call = 5}
+	res, code := run_json(CHAIN, &f, 256, 1000, &g)
+	testing.expect_value(t, code, Code.Cancelled)
+	testing.expect_value(t, res.term, Term.Cancelled)
+	testing.expect_value(t, f.cancel_calls, 5)
+	testing.expect_value(t, f.starts, 1) // the branch decision of the finished agent never ran
+	testing.expect_value(t, f.joins, 1)
+	testing.expect_value(t, res.used, u32(2))
+	testing.expect(t, res.output == nil, "a cancelled run publishes no output")
+
+	// Control: one sample later the same run is not cancelled and succeeds.
+	f = Fake{first_reply = "green", complete_in_start = true}
+	res, code = run_json(CHAIN, &f, 256, 1000, &g)
+	testing.expect_value(t, code, Code.None)
+	testing.expect_value(t, string(result_bytes(&res)), "done")
+	run_result_release(&res)
+}
+
+@(test)
+test_outcome_mapping_requires_full_evidence_and_clean_teardown :: proc(t: ^testing.T) {
+	o := adapter.Step_Outcome{reason = .None, evidence = adapter.ALL_EVIDENCE}
+	testing.expect_value(t, map_outcome(&o), Status.Ok)
+	o.cleanup_failed = true
+	testing.expect_value(t, map_outcome(&o), Status.Failed) // cleanup_failed never publishes
+	o.cleanup_failed = false
+	o.evidence = {}
+	testing.expect_value(t, map_outcome(&o), Status.Failed) // missing stop evidence never publishes
+	o.evidence = adapter.ALL_EVIDENCE
+	o.reason = .Cancelled
+	testing.expect_value(t, map_outcome(&o), Status.Cancelled)
+	o.reason = .Timed_Out
+	testing.expect_value(t, map_outcome(&o), Status.Timed_Out)
+	o.reason = .Out_Of_Memory
+	testing.expect_value(t, map_outcome(&o), Status.Out_Of_Memory)
+}
+
+@(test)
+test_cleanup_failure_fails_the_run_without_output :: proc(t: ^testing.T) {
+	// A worker that reports Failed (what map_outcome yields for cleanup_failed)
+	// ends the run as failed, publishes nothing and never launches the next step.
+	g := grant()
+	f := Fake{first_reply = "green", fail_prompt = "ask"}
+	res, code := run_json(CHAIN, &f, 256, 1000, &g)
+	testing.expect_value(t, code, Code.Failed)
+	testing.expect_value(t, f.starts, 1)
+	testing.expect(t, res.output == nil, "no output")
+}
+
+// ---------------------------------------------------------------------------
+// Short reads, short writes and interrupted calls
+// ---------------------------------------------------------------------------
+
+Io_Fake :: struct {
+	src:       []u8,
+	pos:       int,
+	sink:      [64]u8,
+	sink_n:    int,
+	max_chunk: int,
+	calls:     int,
+	eintr_at:  int,
+	eagain_at: int,
+	fail_at:   int,
+	zero_at:   int,
+	pauses:    int,
+}
+
+io_read :: proc(ctx: rawptr, dst: []u8) -> (int, int) {
+	f := (^Io_Fake)(ctx)
+	f.calls += 1
+	if f.calls == f.eintr_at {
+		return -1, EINTR
+	}
+	if f.calls == f.fail_at {
+		return -1, 5
+	}
+	rest := len(f.src) - f.pos
+	if rest == 0 {
+		return 0, 0
+	}
+	n := min(rest, len(dst), f.max_chunk)
+	copy(dst[:n], f.src[f.pos:f.pos + n])
+	f.pos += n
+	return n, 0
+}
+
+io_write :: proc(ctx: rawptr, src: []u8) -> (int, int) {
+	f := (^Io_Fake)(ctx)
+	f.calls += 1
+	if f.calls == f.eintr_at {
+		return -1, EINTR
+	}
+	if f.calls == f.eagain_at {
+		return -1, EAGAIN
+	}
+	if f.calls == f.fail_at {
+		return -1, 32 // EPIPE
+	}
+	if f.calls == f.zero_at {
+		return 0, 0
+	}
+	n := min(len(src), f.max_chunk)
+	copy(f.sink[f.sink_n:], src[:n])
+	f.sink_n += n
+	return n, 0
+}
+
+io_pause :: proc(ctx: rawptr) {
+	(^Io_Fake)(ctx).pauses += 1
+}
+
+@(test)
+test_short_reads_and_interrupts_fill_the_buffer :: proc(t: ^testing.T) {
+	data := "0123456789"
+	buf: [16]u8
+	f := Io_Fake{src = transmute([]u8)data, max_chunk = 3, eintr_at = 2}
+	total, ok := read_fill(&f, io_read, buf[:])
+	testing.expect(t, ok, "short reads and one EINTR still succeed")
+	testing.expect_value(t, total, 10)
+	testing.expect_value(t, string(buf[:total]), data)
+
+	// A full buffer stops without a further read past it.
+	f = Io_Fake{src = transmute([]u8)data, max_chunk = 4}
+	total, ok = read_fill(&f, io_read, buf[:6])
+	testing.expect(t, ok, "full buffer")
+	testing.expect_value(t, total, 6)
+	testing.expect_value(t, f.pos, 6)
+
+	f = Io_Fake{src = transmute([]u8)data, max_chunk = 3, fail_at = 3}
+	_, ok = read_fill(&f, io_read, buf[:])
+	testing.expect(t, !ok, "a hard error is reported")
+}
+
+@(test)
+test_short_writes_and_interrupts_deliver_every_byte :: proc(t: ^testing.T) {
+	data := "abcdefghij"
+	f := Io_Fake{max_chunk = 3, eintr_at = 2, eagain_at = 4}
+	testing.expect(t, write_all_bytes(&f, io_write, io_pause, transmute([]u8)data), "short writes, EINTR and EAGAIN")
+	testing.expect_value(t, string(f.sink[:f.sink_n]), data)
+	testing.expect_value(t, f.pauses, 1)
+
+	f = Io_Fake{max_chunk = 3, fail_at = 2}
+	testing.expect(t, !write_all_bytes(&f, io_write, io_pause, transmute([]u8)data), "EPIPE fails")
+	f = Io_Fake{max_chunk = 3, zero_at = 2}
+	testing.expect(t, !write_all_bytes(&f, io_write, io_pause, transmute([]u8)data), "a zero write fails")
+	f = Io_Fake{max_chunk = 3}
+	testing.expect(t, write_all_bytes(&f, io_write, io_pause, nil), "an empty write succeeds")
+}
+
+// ---------------------------------------------------------------------------
+// Real host: descriptor and thread teardown (no process is ever launched)
+// ---------------------------------------------------------------------------
+
+open_fd_count :: proc() -> int {
+	st: [STAT_BYTES / 8]u64
+	n := 0
+	for fd in 0 ..< 256 {
+		if c_fstat(c.int(fd), raw_data(st[:])) == 0 {
+			n += 1
+		}
+	}
+	return n
+}
+
+@(test)
+test_real_host_threads_and_descriptors_are_stable :: proc(t: ^testing.T) {
+	rc := Real_Ctx{a = context.allocator}
+	rn := new(Runner)
+	defer free(rn)
+	rn.host = Host{ctx = &rc, start = host_start, join = host_join, wait = host_wait, now_ms = host_now_ms, cancelled = host_cancelled}
+	// No grant: the worker can only report Internal and can never launch.
+	before := open_fd_count()
+	for i in 0 ..< 50 {
+		job := &rn.jobs[i % len(rn.jobs)]
+		job.owner = rn
+		job.used = true
+		job.done = 0
+		testing.expect(t, host_start(&rc, job), "the worker starts")
+		host_join(&rc, job)
+		testing.expect_value(t, job.done, u32(1))
+		testing.expect_value(t, job.status, Status.Internal)
+		testing.expect(t, job.handle == nil, "the thread record is destroyed by join")
+		job.used = false
+	}
+	testing.expect_value(t, open_fd_count(), before)
+	// Reading a regular file closes its descriptor on every path.
+	for _ in 0 ..< 20 {
+		snap := host_snapshot(nil, "/etc/hosts", context.allocator)
+		delete(snap.backing, context.allocator)
+	}
+	_ = host_snapshot(nil, "/dev/null", context.allocator) // not a regular file
+	_ = host_snapshot(nil, "/nonexistent-noko-flowrun", context.allocator)
+	testing.expect_value(t, open_fd_count(), before)
 }

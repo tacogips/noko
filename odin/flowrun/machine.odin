@@ -287,7 +287,7 @@ term_code :: proc "contextless" (c: Term) -> Code {
 // remainingU64_spec: clock regression and expiry both yield no time, and
 // nothing is added to a timestamp, so a maximal clock cannot wrap.
 remaining_ms :: proc "contextless" (start, now, budget: u64) -> (rem: u64, ok: bool) {
-	if now < start {
+	if budget < 1 || budget > MAX_DEADLINE_MS || now < start {
 		return 0, false
 	}
 	elapsed := now - start

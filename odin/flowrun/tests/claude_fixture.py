@@ -16,6 +16,8 @@ Actions
   exit         exit with `code` without a protocol frame
   garbage      print a line that is not JSON, then exit 0
   tool         request a tool, then wait
+  raw_reply    answer with the bytes of hex string `hex` as the result text
+  hold_pipes   like stall, but a grandchild keeps the output pipes open
   stall        initialize, then wait forever (SIGTERM ends it)
   ignore_term  like stall, but SIGTERM is ignored (SIGKILL is needed)
   gate         write launch-KEY, wait for release-KEY in $HOME, then reply `text`
@@ -28,6 +30,7 @@ the child only has PATH=/usr/bin:/bin.
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -138,6 +141,20 @@ def main():
     action = rule["action"]
     if action == "reply":
         reply(rule["text"], rule.get("stop", "end_turn"))
+    elif action == "raw_reply":
+        # A result frame whose text is the given hex bytes, inserted unvalidated.
+        frame = json.dumps(result("@@", "end_turn"), separators=(",", ":"))
+        head, tail = frame.split("@@")
+        emit(INIT)
+        sys.stdout.buffer.write(head.encode() + bytes.fromhex(rule["hex"]) + tail.encode() + b"\n")
+        sys.stdout.flush()
+    elif action == "hold_pipes":
+        # A grandchild in the same group keeps this process's stdout and stderr open.
+        emit(INIT)
+        child = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({int(WAIT_LIMIT)})"])
+        touch(f"grandchild-{key}", str(child.pid))
+        touch(f"launch-{key}", str(os.getpid()))
+        time.sleep(WAIT_LIMIT)
     elif action == "exit":
         sys.exit(int(rule.get("code", 7)))
     elif action == "garbage":

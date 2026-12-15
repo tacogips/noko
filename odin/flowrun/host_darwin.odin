@@ -32,8 +32,6 @@ foreign import libc "system:c"
 @(private) O_CLOEXEC  :: 0x01000000
 @(private) S_IFMT     :: 0o170000
 @(private) S_IFREG    :: 0o100000
-@(private) EINTR      :: 4
-@(private) EAGAIN     :: 35
 @(private) SIGHUP     :: 1
 @(private) SIGINT     :: 2
 @(private) SIGPIPE    :: 13
@@ -191,19 +189,9 @@ host_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
 	if err != nil {
 		return Snapshot{status = .Out_Of_Memory}
 	}
-	total := 0
-	for total < len(buf) {
-		got := c_read(fd, rawptr(&buf[total]), uint(len(buf)) - uint(total))
-		if got > 0 {
-			total += got
-			continue
-		}
-		if got == 0 {
-			break
-		}
-		if c_errno_loc()^ == EINTR {
-			continue
-		}
+	fdv := fd
+	total, read_ok := read_fill(&fdv, fd_read, buf)
+	if !read_ok {
 		delete(buf, a)
 		return Snapshot{status = .Io}
 	}
@@ -214,6 +202,30 @@ host_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
 	return Snapshot{status = .Ok, bytes = buf[:total], backing = buf}
 }
 
+@(private)
+fd_read :: proc(ctx: rawptr, dst: []u8) -> (int, int) {
+	got := c_read((^c.int)(ctx)^, raw_data(dst), uint(len(dst)))
+	if got < 0 {
+		return -1, int(c_errno_loc()^)
+	}
+	return got, 0
+}
+
+@(private)
+fd_write :: proc(ctx: rawptr, src: []u8) -> (int, int) {
+	wrote := c_write((^c.int)(ctx)^, raw_data(src), uint(len(src)))
+	if wrote < 0 {
+		return -1, int(c_errno_loc()^)
+	}
+	return wrote, 0
+}
+
+@(private)
+fd_pause :: proc(ctx: rawptr) {
+	pfd := Pollfd{fd = (^c.int)(ctx)^, events = POLLOUT}
+	_ = c_poll(&pfd, 1, 100)
+}
+
 // All bytes or false. Retries EINTR, polls on EAGAIN; EPIPE and the rest fail.
 @(private)
 host_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
@@ -221,29 +233,7 @@ host_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
 	if stream == .Err {
 		fd = 2
 	}
-	base := raw_data(data)
-	off := 0
-	for off < len(data) {
-		wrote := c_write(fd, rawptr(&base[off]), uint(len(data)) - uint(off))
-		if wrote > 0 {
-			off += wrote
-			continue
-		}
-		if wrote == 0 {
-			return false
-		}
-		e := c_errno_loc()^
-		if e == EINTR {
-			continue
-		}
-		if e == EAGAIN {
-			pfd := Pollfd{fd = fd, events = POLLOUT}
-			_ = c_poll(&pfd, 1, 100)
-			continue
-		}
-		return false
-	}
-	return true
+	return write_all_bytes(&fd, fd_write, fd_pause, transmute([]u8)data)
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +264,24 @@ decimal :: proc(buf: []u8, v: u64) -> string {
 		}
 	}
 	return string(buf[i:])
+}
+
+// Only reason None with full evidence and successful cleanup can publish text.
+@(private)
+map_outcome :: proc(o: ^adapter.Step_Outcome) -> Status {
+	#partial switch o.reason {
+	case .None:
+		if o.evidence == adapter.ALL_EVIDENCE && !o.cleanup_failed {
+			return .Ok
+		}
+	case .Cancelled:
+		return .Cancelled
+	case .Timed_Out:
+		return .Timed_Out
+	case .Out_Of_Memory:
+		return .Out_Of_Memory
+	}
+	return .Failed
 }
 
 // One authorized dispatch. The sole caller of the adapter.
@@ -328,19 +336,7 @@ agent_job :: proc(job: ^Job, a: mem.Allocator) {
 	}
 	outcome := adapter.run_claude_step(step, &auth, launch, limits, {}, cancel, a)
 
-	status := Status.Failed
-	#partial switch outcome.reason {
-	case .None:
-		if outcome.evidence == adapter.ALL_EVIDENCE && !outcome.cleanup_failed {
-			status = .Ok
-		}
-	case .Cancelled:
-		status = .Cancelled
-	case .Timed_Out:
-		status = .Timed_Out
-	case .Out_Of_Memory:
-		status = .Out_Of_Memory
-	}
+	status := map_outcome(&outcome)
 	if status == .Ok {
 		job_complete(job, .Ok, bytes_of(outcome.result_text))
 	} else {

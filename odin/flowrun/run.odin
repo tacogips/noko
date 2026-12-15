@@ -506,6 +506,15 @@ run :: proc(plan: ^Plan, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res:
 		res.code = .Denied
 		return
 	}
+	if g := cfg.grant; g != nil {
+		if !abs_path_ok(g.executable, MAX_PATH_BYTES) ||
+		   !abs_path_ok(g.working_dir, MAX_WORKDIR_BYTES) ||
+		   !abs_path_ok(g.home, MAX_HOME_BYTES) ||
+		   (len(g.model) != 0 && !model_ok(g.model)) {
+			res.code = .Usage
+			return
+		}
+	}
 	rn, err := new(Runner, a)
 	if err != nil {
 		res.code = .Out_Of_Memory
