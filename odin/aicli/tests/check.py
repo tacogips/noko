@@ -28,6 +28,14 @@ ROOT = HERE.parents[2]
 (ROOT / ".raven" / "noko-aicli").mkdir(parents=True, exist_ok=True)
 WORK = Path(tempfile.mkdtemp(prefix="check-", dir=ROOT / ".raven" / "noko-aicli"))
 
+# Resolve against the real home before constructing any child environment.
+# The executable is a verification artifact. Disposable child homes, logs
+# and working directories belong in the checkout's private build temp area.
+TMP = (Path.home() / ".builds" / "odin" / "noko" / "tmp").resolve()
+TMP.mkdir(parents=True, exist_ok=True, mode=0o700)
+CHILDREN = tempfile.TemporaryDirectory(prefix="ai-check-", dir=TMP)
+CHILD_ROOT = Path(CHILDREN.name)
+
 CLAUDE = WORK / "claude"
 CLAUDE.write_text(f"#!{sys.executable}\n" + (HERE / "provider.py").read_text())
 CLAUDE.chmod(0o755)
@@ -36,7 +44,7 @@ CANARIES = {
     "ANTHROPIC_API_KEY": "CANARY-API-KEY-VALUE",
     "CLAUDE_CODE_OAUTH_TOKEN": "CANARY-OAUTH-VALUE",
     "NOKO_AUTHORIZE_LAUNCH": "CANARY-AUTHORIZE-SENTRY",
-    "HOME": "/nonexistent-canary-home",
+    "HOME": str(CHILD_ROOT / "nonexistent-canary-home"),
 }
 PARENT_ENV = {"PATH": "/usr/bin:/bin", **CANARIES}
 # Names a Python interpreter may add to its own environment on macOS.
@@ -63,7 +71,7 @@ class Case:
 
     def __init__(self, scenario):
         Case.counter += 1
-        self.root = WORK / f"case{Case.counter:03d}"
+        self.root = CHILD_ROOT / f"case{Case.counter:03d}"
         self.home = self.root / "home"
         self.wd = self.root / "wd" / scenario
         self.home.mkdir(parents=True)
