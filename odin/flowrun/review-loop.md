@@ -1,132 +1,121 @@
-REJECTED
+APPROVED
 
-# Implementation review (round 2): `odin/flowrun` (`noko workflow run`)
+# Implementation review (round 3): `odin/flowrun` (`noko workflow run`)
 
-Independent review of the updated `odin/flowrun` and `odin/cmd/noko`
-implementation against `odin/flowrun/design.md` (approved SHA-256 `418962ce…`),
-`odin/flowrun/design-review.md`, `odin/flowrun/proofs/Flowrun.lean` (approved
-SHA-256 `71c6ac4c…`), the Rust reference snapshot
+Independent final review of `odin/flowrun` and `odin/cmd/noko/main.odin`
+against `odin/flowrun/design.md` (approved SHA-256 `418962ce…`),
+`odin/flowrun/design-review.md` (`APPROVED`), `odin/flowrun/proofs/Flowrun.lean`
+(approved SHA-256 `71c6ac4c…`), the Rust reference snapshot under
 `.raven/noko-flowrun-reference/crates/core`
-(`3c7ee3803cbf1a57c79f0bdfd16bedb5c5fa20e7`), the prior `odin/flowrun/review-loop.md`
-findings, `odin/flowrun/check.py`, `odin/flowrun/tests/check.py`, and
-`.raven/noko-flowrun-check.log`.
+(`3c7ee3803cbf1a57c79f0bdfd16bedb5c5fa20e7`), prior `review-loop.md` findings
+(rounds 1 and 2), `odin/flowrun/check.py`, `odin/flowrun/tests/check.py`,
+`odin/flowrun/tests.md`, and `.raven/noko-flowrun-check.log`.
 
 ## Verdict
 
-`approved: false` — All functional, validation, proof-correspondence,
-concurrency, leak, and test-coverage defects from round 1 have been repaired
-and verified cleanly, **except** that the required verification report
-`odin/flowrun/tests.md` is still missing from the repository (and
-`odin/flowrun/implementation.md` still states that nothing has been compiled or
-run). One small repair in `odin/flowrun/check.py` so a complete green run
-writes `odin/flowrun/tests.md` by default—plus updating `implementation.md` and
-tightening the two `kind = None` malformed-trace assertions—will bring all
-acceptance criteria to pass.
+`approved: true` — All acceptance criteria and every finding from rounds 1 and 2
+are satisfied and verified cleanly with zero unresolved issues.
 
-## Round 1 findings verified resolved
+## Round 2 findings verified resolved
 
-1. **Options after `FILE` (`odin/flowrun/decide.odin:86`, `flowrun_test.odin:658-662`, `tests/check.py:507-523`):**
-   - `decide()` now rejects every argument once `have_file` is true.
-   - Independently re-tested against `.raven/noko-flowrun/check.tob9ej2p/noko-debug`:
-     `workflow run <tmp>/ex.json --max-steps 1` exited `2` with empty stdout
-     and stderr `noko: workflow run: usage\n`.
-2. **Join target-role validation (`odin/flowrun/plan.odin:889-892`, `flowrun_test.odin:839-859`, `tests/check.py:549-565,591-593`):**
-   - The `.Local`/`.Branch` target-role check now executes for all source roles
-     (including `.Join`), while preserving valid `join -> ordinary` and
-     sequential waves.
-   - Independently re-tested against `.raven/noko-flowrun/check.tob9ej2p/noko-debug`:
-     `j1 -> local -> w2` exited `1` with empty stdout and stderr
-     `noko: workflow run: invalid_plan\n`.
-3. **Reusable `run()` typed `Grant` validation and `remaining_ms` upper bound (`odin/flowrun/run.odin:509-517`, `machine.odin:290`, `flowrun_test.odin:368-375,963-1020`):**
-   - `run()` validates `executable`, `working_dir`, `home`, and optional `model`
-     before allocating `Runner`, sampling the clock, or issuing any effect
-     (returns `.Usage`).
-   - `remaining_ms()` rejects `budget < 1 || budget > MAX_DEADLINE_MS`, matching
-     `Flowrun.lean:remainingU64` unconditionally.
-4. **Negative-control log preservation and pristine-before-mutant isolation (`odin/flowrun/check.py:108-121,301-413`, `tests/check.py:394-459`):**
-   - `ok()`/`fail()` write unique sequential note/failure logs (`note-001.log`
-     through `note-035.log`), never overwriting earlier logs.
-   - `replay_once()` records every clean and mutant replay command, output, and
-     exit status in `.raven/noko-flowrun/check.tob9ej2p/replay-logs/` (22 files:
-     11 clean + 11 mutant), running the pristine trace before every semantic
-     and malformed-trace control.
-   - `tests/check.py` runs `pristine_run()` before each of the 8 CLI/launch
-     oracle mutants and logs `CLEAN` and `MUTANT` lines in
-     `cli-debug.workflow-run.log` and `cli-speed.workflow-run.log`.
-5. **Acceptance test coverage (`design.md` items 2–6) and package hygiene:**
-   - 4096/4097-byte plan texts and agent results, empty/blank/NUL/non-UTF-8
-     dynamic results (`raw_reply`), short reads/writes with EINTR/EAGAIN/EPIPE
-     (`io_loops.odin` + 196,634-byte delayed-reader CLI pipe test),
-     `cleanup_failed` (`map_outcome`), held pipes (`hold_pipes` under timeout
-     and SIGINT) with `os.kill(-pid, 0)` process-group liveness checks,
-     descriptor stability (`lsof` across repeated CLI runs and in-process
-     `open_fd_count()` across 50 start/join + 20 `host_snapshot` cycles),
-     post-compile input poisoning, post-settlement completion poisoning,
-     `AGENT_WAVE` with `fail_start_at = 2`, cancellation racing completed
-     success at reap's boundary, escaped duplicate key (`\u0069d`), exact
-     776-byte `tests/serve_help.golden` (verified against `odin/flowapi/route.odin`),
-     and `@(private)` on `Raw_Step` and `Raw_Trans` are all in place and passing.
+1. **Default generation of `odin/flowrun/tests.md` and updated `odin/flowrun/implementation.md`:**
+   - `odin/flowrun/check.py:574-583` now writes `odin/flowrun/tests.md` by
+     default whenever a complete green run completes (`code == 0`, zero failures,
+     zero skipped stages), keeping `--write-tests-md` for compatibility and
+     providing `--no-write-tests-md` to opt out.
+   - `odin/flowrun/tests.md` is present and matches the latest complete green
+     run (`.raven/noko-flowrun/check.aipu0xvm`), recording exact commands, seed
+     `12345`, trace/test/check counts (`7` directed, `120` random x `40` steps,
+     `39` native tests in debug and `-o:speed`, `1175` CLI checks in debug and
+     `-o:speed`), all `20` positive replay coverage counts (`coverage.json`),
+     complete log paths for all 63 checks, and all 22 clean/mutant replay
+     control log paths plus CLI oracle control references.
+   - `odin/flowrun/implementation.md:49-62` no longer contains stale "nothing
+     below has been compiled or run" / "Known unverified assumptions" claims and
+     accurately points to `odin/flowrun/tests.md` and
+     `.raven/noko-flowrun-check.log` as the authoritative verification record.
+2. **Exact rejection kinds for malformed-trace negative controls (`odin/flowrun/check.py:399-400`):**
+   - `empty-run` now asserts exact rejection kind `"BAD_TRACE"` (verified in
+     `.raven/noko-flowrun/check.aipu0xvm/replay-logs/green.empty-run.mutant.itf.json.log`:
+     `step 0 action - kind BAD_TRACE`, `detail: missing states`, exit `1`).
+   - `trailing-junk` now asserts exact rejection kind `"PARSE"` (verified in
+     `.raven/noko-flowrun/check.aipu0xvm/replay-logs/green.trailing-junk.mutant.itf.json.log`:
+     `step 0 action - kind PARSE`, `detail: Trailing_Data`, exit `1`).
+
+## Independent audit summary
+
+- **Design & Rust parity:**
+  - `odin/cmd/noko/main.odin:27-29` adds only the exact
+    `len(args) >= 3 && args[1] == "workflow" && args[2] == "run"` dispatch to
+    `flowrun.process_main(args[3:])` before the `workflow` fallback, preserving
+    `workflow serve`, `workflow inspect`, `workflow --help`, `pdf`, `ai`,
+    `--version`, and the `DISCOVERY` suffix unchanged.
+  - `decide.odin` enforces options-before-FILE, single occurrence, exact decimal
+    bounds (`1..256` steps, `1..86_399_000` ms), all-or-none launcher grant
+    group, absolute UTF-8 path caps (`4096`/`1023`/`4096`), and ASCII model
+    regex without opening any file on `--help` or syntax errors.
+  - `plan.odin` runs whole-snapshot `flowgraph.scan_json` (strict UTF-8, depth
+    64, 1 MiB cap) before closed `noko-local-v1` decoding with escape decoding
+    before comparing keys, bitmask rejection of duplicate or unknown keys, distinct
+    static possible-edge acyclicity (Kahn) and reachability (DFS) checks, strict
+    worker/join role isolation (including from join sources), and immediate
+    release/zeroing of the snapshot buffer after compilation.
+  - `host_darwin.odin` invokes only `adapter.run_claude_step` with fresh
+    per-attempt `adapter.authorize(identity, .Claude_Code, .Deny_All)`,
+    `.NoTools`, caller `HOME` + `PATH=/usr/bin:/bin`, no workflow-sourced
+    executable/env/tools, strict outcome mapping (`reason == .None`,
+    `evidence == adapter.ALL_EVIDENCE`, `!cleanup_failed`, `text_valid`), and
+    `adapter.free_step_outcome`.
+- **Proof & model correspondence:**
+  - Approved digests verified unchanged: `odin/flowrun/design.md`
+    (`418962ce1e4c14a8a97d121732683cc55a2f84d4cbd0a520457b7f070f621ee6`) and
+    `odin/flowrun/proofs/Flowrun.lean`
+    (`71c6ac4cb7f22464e0903fae2fd18b4a865a615643359bb85b6e61133555a18f`);
+    `design-review.md` starts with `APPROVED`.
+  - `machine.odin` mirrors `Flowrun.lean` (`schedStep`, `canOpenBatchU32`,
+    `remainingU64`) and `flowrun.qnt` (`doIssue`, `doSuccess`, `doFail`,
+    `doStop`) 1-for-1, verified by `7` directed + `120` random 40-step ITF
+    traces replayed through production `plan_compile`, `sched_*`, and
+    `plan_route` in debug and `-o:speed` with `leaks=0 bad_frees=0` and positive
+    coverage across all 20 cases.
+- **Concurrency, ownership & leak hygiene:**
+  - Single-writer coordinator owns `Sched`, `Runner`, `slots`, and alternating
+    `196_633`-byte `cur` buffers; at most 2 joinable `core:thread` workers read
+    only immutable borrowed inputs valid through `host_join`, write only to
+    their own `Job` slot, and synchronize via `Release`/`Acquire` on `job.done`
+    and `rn.stop`.
+  - `drain()` signals stop and joins every started worker before zeroing and
+    freeing `Runner`; `run_result_release` and `plan_release` are idempotent and
+    zero/free with the originating allocator.
+  - Native tests pass with `ODIN_TEST_FAIL_ON_BAD_MEMORY=true` in both debug
+    and `-o:speed` (including exhaustive 1..4 allocation failure injection,
+    post-compile and post-settlement buffer poisoning, `fail_start_at = 2` with
+    a live sibling, cancellation racing completion, short I/O/EINTR/EAGAIN/EPIPE,
+    and 50-cycle real-thread + 20-cycle `host_snapshot` descriptor stability).
+  - Production CLI tests verify concurrent rendezvous and order-independent
+    joins, fail-fast sibling termination, timeout, SIGINT/SIGTERM/SIGHUP,
+    ignored SIGTERM, held pipes (`hold_pipes`) with `os.kill(-pid, 0)` group
+    liveness checks, `lsof` descriptor stability, and 196,634-byte delayed
+    stdout pipe delivery.
 
 ## Verification evidence inspected
 
 - `.raven/noko-flowrun-check.log` (all three commands exited `0`):
-  - Native `odin test odin/flowrun -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true`:
-    `39 tests` passed in both debug (`native-debug.odin-test.log`) and `-o:speed`
-    (`native-speed.odin-test.log`) with zero bad memory or leaks.
+  - `mise exec -- odin test odin/flowrun -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -custom-attribute:raven_checked,raven_wrap -out:.raven/noko-flowrun-native`:
+    `Finished 39 tests in 13.67ms. All tests were successful.` (exit `0`).
   - `mise exec -- python -B odin/flowrun/check.py`: `63 passed, 0 failed, 0 skipped`
-    (`summary.log` under `.raven/noko-flowrun/check.tob9ej2p/`), including:
-    - Lean proof + axiom audit (`712 declarations, 379 theorems, only propext/Classical.choice/Quot.sound`),
-    - approved SHA-256 verification of `design.md` (`418962ce…`) and `proofs/Flowrun.lean` (`71c6ac4c…`),
-    - standalone Mach-O Quint `0.35.0` `--backend rust` (`7` directed + `120` random traces, `seed 12345`, invariant `safe`),
-    - external ITF replay in debug and `-o:speed` (`leaks=0 bad_frees=0`, positive coverage across all 20 cases in `coverage.json`),
-    - `deps.py` confirming `odin/flowrun` depends only on `odin/flowgraph`, `odin/adapter`, and `vendor/miko/*` and forbids `cmd`/`flowapi`/`aicli`/`pdfcli`/`cliargs`,
-    - production CLI checks (`1175 checks, 0 failures` in both debug and speed + 8 `tests/workflow_run.py` cases),
-    - preserved suites (`flowgraph` 76, `aicli` 571, `pdfcli` 947, plus exact `workflow --help` and `workflow serve --help` goldens).
-  - `sh scripts/verify-design.sh flowrun recheck`: exited `0`, all digests OK.
-- Scope check: no files outside `odin/flowrun` (and the approved narrow
-  `odin/cmd/noko/main.odin` dispatch) were modified; approved design/proof files
-  are untouched.
-
-## Blocking findings and required repairs
-
-### 1. Required `odin/flowrun/tests.md` is still missing (`odin/flowrun/check.py:571-583`, `odin/flowrun/implementation.md:49-62`)
-
-- **Contract (`design.md` line 245 & prompt):** *"Keep exact commands, seeds,
-  coverage counts, complete log paths and final statuses in tests.md."* *"Keep
-  reports in odin/flowrun."*
-- **Defect:**
-  - `odin/flowrun/tests.md` does not exist (`test -e odin/flowrun/tests.md`
-    confirmed missing).
-  - `odin/flowrun/check.py:574-582` gates `check.write_tests_md(PKG / "tests.md")`
-    behind an opt-in `--write-tests-md` flag (`default=False`), while the
-    verification harness runs `mise exec -- python -B odin/flowrun/check.py`
-    without `--write-tests-md` (`.raven/noko-flowrun-check.log:10`), so
-    `odin/flowrun/tests.md` is never generated during verification.
-  - Additionally, `odin/flowrun/implementation.md:49-62` still states *"nothing
-    below has been compiled or run"* and lists items already proven in
-    `.raven/noko-flowrun-check.log` as *"Known unverified assumptions"*.
-- **Repair:**
-  1. In `odin/flowrun/check.py:571-583`, write `odin/flowrun/tests.md` **by
-     default** whenever a complete green run completes (`code == 0`, i.e., zero
-     failures and zero skipped stages). Keep `--write-tests-md` accepted for
-     compatibility (and optionally add `--no-write-tests-md` to opt out), and
-     update the header text in `write_tests_md()` (`check.py:542`) to match
-     `mise exec -- python -B odin/flowrun/check.py`.
-  2. Update `odin/flowrun/implementation.md:49-62` to remove the stale
-     *"nothing below has been compiled or run"* and *"Known unverified
-     assumptions"* prose, referencing `odin/flowrun/tests.md` and
-     `.raven/noko-flowrun-check.log` for the verified evidence.
-
-### 2. Minor hardening in malformed-trace negative controls (`odin/flowrun/check.py:399-400`)
-
-- **Contract (`design.md` line 293):** *"Compilation, parsing, missing input,
-  unrelated assertion, crash or timeout cannot satisfy a semantic negative
-  control."*
-- **Observation:** In `stage_replay_negative` (`check.py:394-413`), the
-  `empty-run` and `trailing-junk` controls pass `kind = None`, which only
-  checks `status == 1` (any exit-1 failure would pass). Their actual logs
-  (`green.empty-run.mutant.itf.json.log`, `green.trailing-junk.mutant.itf.json.log`)
-  emit `kind BAD_TRACE` and `kind PARSE` respectively.
-- **Repair:** In `odin/flowrun/check.py:399-400`, replace `None` with
-  `"BAD_TRACE"` for `empty-run` and `"PARSE"` for `trailing-junk` so both
-  controls verify the exact rejection kind rather than any exit-1 error.
+    (exit `0`; summary `.raven/noko-flowrun/check.aipu0xvm/summary.log`,
+    verification record `odin/flowrun/tests.md`), including:
+    - Lean proof + axiom audit (`712 declarations, 379 theorems, only propext/Classical.choice/Quot.sound`, `proof.lean.log`),
+    - `sh scripts/verify-design.sh flowrun` (`proof.design-gate.log`),
+    - standalone Mach-O Quint `0.35.0` `--backend rust` check/test/run/simulate (`seed 12345`, `1000` invariant samples, `7` directed + `120` nonempty random traces),
+    - debug and `-o:speed` external ITF replay (`leaks=0 bad_frees=0`, positive coverage across all 20 cases in `coverage.json`),
+    - 11 replay negative controls (5 semantic + 6 malformed, each preceded by its own clean replay, 22 logs under `check.aipu0xvm/replay-logs/`),
+    - `odin check -vet` and `deps.py` (`odin/flowrun` depends only on `odin/flowgraph`, `odin/adapter`, `vendor/miko/*`; forbids `cmd`/`flowapi`/`aicli`/`pdfcli`/`cliargs`),
+    - native tests in debug and `-o:speed` (`39` tests each, `ODIN_TEST_FAIL_ON_BAD_MEMORY=true`),
+    - production CLI checks on `noko-debug` and `noko-speed` (`1175 checks, 0 failures` each, including 8 clean-before-mutant CLI/launch oracle pairs, plus 8 `tests/workflow_run.py` cases each),
+    - preserved suites: `flowgraph` (`76`), `aicli` (`571`), `pdfcli` (`947`), plus exact `workflow --help`, 776-byte `workflow serve --help` golden, `--version`, `pdf --help`, and `ai --help`.
+  - `mise exec -- sh scripts/verify-design.sh flowrun recheck`: exited `0`,
+    `design.md`, `design-review.md`, and `proofs/Flowrun.lean` all `OK`.
+- Scope confirmed clean: no unrelated Odin packages were modified and approved
+  design/proof files are untouched.
