@@ -916,6 +916,16 @@ test_allocation_failure_at_every_point :: proc(t: ^testing.T) {
 		} else {
 			testing.expect(t, out.result_text == "", "no text without success")
 		}
+		// F6: nothing here is a genuine driver cancellation, so a local allocation
+		// failure must never be reported as one.
+		testing.expectf(t, out.reason != .Driver_Cancelled, "fail_from=%v reason=%v", n, out.reason)
+		if out.reason == .Out_Of_Memory {
+			testing.expect_value(t, out.category, Category.Internal)
+			testing.expect_value(t, out.miko_kind, agent.Error_Kind.OutOfMemory)
+		}
+		if n <= 2 {
+			testing.expectf(t, out.reason == .Out_Of_Memory, "fail_from=%v reason=%v kind=%v", n, out.reason, out.miko_kind)
+		}
 		testing.expect_value(t, p.closes, p.opens) // join, even when memory runs out
 		testing.expect_value(t, r.auth.state, Auth_State.Spent)
 		free_step_outcome(&out, a)

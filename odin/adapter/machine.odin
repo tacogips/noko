@@ -546,6 +546,12 @@ classify :: proc(f: Facts) -> Reason {
 	if f.cause != .None { // D3
 		return cause_reason(f.cause)
 	}
+	if f.inner_err == .Cancelled && f.core_err == .OutOfMemory { // D4a (F6)
+		// Miko's core refused an event it could not buffer, with no cause recorded,
+		// and the driver reacted with .Cancelled. A local allocation failure is not
+		// a provider cancellation. Any other driver error keeps its own mapping.
+		return .Out_Of_Memory
+	}
 	if f.inner_err != .None { // D4
 		return kind_reason(f.inner_err)
 	}

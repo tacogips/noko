@@ -184,6 +184,7 @@ module adapter {
     if (s.admission != "None") s.admission
     else if (s.violation or s.faults > 0) "Contract_Violation"
     else if (s.cause != "None") CAUSE_REASON.get(s.cause)
+    else if (s.innerErr == "Cancelled" and s.coreErr == "OutOfMemory") "Out_Of_Memory"
     else if (s.innerErr != "None") KIND_REASON.get(s.innerErr)
     else if (s.coreErr != "None") KIND_REASON.get(s.coreErr)
     else if (s.closeRan and s.closeErr != "None") "Cleanup_Failed"
@@ -886,4 +887,79 @@ module adapter {
       .then(doOp(mk("closeDone")))
       .then(doOp(withCore(mk("finish"), CORE_OK)))
       .then(check(reason == "Contract_Violation"))
+
+  // Review round 3, F6 (decision D4a). Miko's core cannot buffer an event, reports
+  // OutOfMemory and records no cause; the driver sees a refused sink and returns
+  // Cancelled. A local allocation failure must not be blamed on the provider.
+  action oomFinish(k: str, ce: str): bool =
+    toPrompted(100, 5)
+      .then(doOp(withKind(mk("promptDone"), k)))
+      .then(doOp(mk("closeStart")))
+      .then(doOp(mk("closeDone")))
+      .then(doOp(withCore(mk("finish"), { ...CORE_OK, err: ce })))
+
+  run core_oom_run =
+    oomFinish("Cancelled", "OutOfMemory")
+      .then(check(reason == "Out_Of_Memory" and closes == 1 and cause == "None" and
+        innerErr == "Cancelled" and coreErr == "OutOfMemory" and not(turnCompleted) and
+        not(evidence.contains("Core_Ok")) and not(evidence.contains("Prompt_Ok")) and
+        not(cleanupFailed) and faults == 0))
+      // an open failure that the driver reports as Cancelled gets the same rule
+      .then(restartWith("Fresh", 100, 5))
+      .then(doOp(mk("admit")))
+      .then(doOp(mk("openStart")))
+      .then(doOp(withKind(mk("openDone"), "Cancelled")))
+      .then(doOp(withCore(mk("finish"), { ...CORE_ZERO, err: "OutOfMemory" })))
+      .then(check(reason == "Out_Of_Memory" and opens == 1 and closes == 0 and not(opened)))
+      // a driver that returned success over a core out-of-memory already reached D5
+      .then(oomFinish("None", "OutOfMemory"))
+      .then(check(reason == "Out_Of_Memory" and turnCompleted))
+
+  // Genuine driver cancellation: a cause-less driver Cancelled over any other
+  // core error stays Driver_Cancelled.
+  run genuine_driver_cancel_run =
+    oomFinish("Cancelled", "Cancelled")
+      .then(check(reason == "Driver_Cancelled" and closes == 1 and cause == "None"))
+      .then(oomFinish("Cancelled", "None"))
+      .then(check(reason == "Driver_Cancelled"))
+      .then(oomFinish("Cancelled", "Internal"))
+      .then(check(reason == "Driver_Cancelled"))
+
+  // Unrelated driver faults keep their own mapping over a core out-of-memory.
+  run core_oom_unrelated_fault_run =
+    oomFinish("Process", "OutOfMemory")
+      .then(check(reason == "Process_Failed"))
+      .then(oomFinish("Transport", "OutOfMemory"))
+      .then(check(reason == "Transport_Failed"))
+      .then(oomFinish("Protocol", "OutOfMemory"))
+      .then(check(reason == "Protocol_Failed"))
+
+  // A recorded cause (D3), a violation (D2) and an admission refusal (D1) still
+  // win over D4a.
+  run core_oom_cause_first_run =
+    toPrompted(100, 5)
+      .then(doOp(mk("hostCancel")))
+      .then(doOp(withKind(mk("promptDone"), "Cancelled")))
+      .then(doOp(mk("closeStart")))
+      .then(doOp(mk("closeDone")))
+      .then(doOp(withCore(mk("finish"), { ...CORE_OK, err: "OutOfMemory" })))
+      .then(check(reason == "Cancelled" and closes == 1))
+      .then(toPrompted(100, 5))
+      .then(doOp(withFlag(mk("clock"), true)))
+      .then(doOp(withKind(mk("promptDone"), "Cancelled")))
+      .then(doOp(mk("closeStart")))
+      .then(doOp(mk("closeDone")))
+      .then(doOp(withCore(mk("finish"), { ...CORE_OK, err: "OutOfMemory" })))
+      .then(check(reason == "Timed_Out"))
+      .then(toPrompted(100, 5))
+      .then(doOp(withKind(mk("promptDone"), "Cancelled")))
+      .then(doOp(mk("leak")))
+      .then(doOp(mk("closeStart")))
+      .then(doOp(mk("closeDone")))
+      .then(doOp(withCore(mk("finish"), { ...CORE_OK, err: "OutOfMemory" })))
+      .then(check(reason == "Contract_Violation"))
+      .then(restartWith("Fresh", 100, 5))
+      .then(doOp(withRq(mk("admit"), { ...RQ_OK, route: 0 })))
+      .then(doOp(withCore(mk("finish"), { ...CORE_ZERO, err: "OutOfMemory" })))
+      .then(check(reason == "Unsupported_Route"))
 }

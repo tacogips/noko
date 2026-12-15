@@ -88,6 +88,26 @@ must re-check each one and stop if any no longer holds.
     polls cancel before and after the final `ResponseSnapshot`, so a cancel seen
     there returns `.Cancelled`. Every one of these failures reaches the adapter as
     a Miko error kind or a recorded cause, never as success.
+13. Core allocation failure while buffering an event (review round 3, F6).
+    `core_emit` (`agent/session.odin`) appends every stream event to the answer
+    buffer, guards and queue from `a`. When one of those allocations fails,
+    `turn_fail_oom` sets `t.oom` and `core_emit` returns false. It records no
+    cancellation and calls no host callback. The Claude driver reacts to any false
+    emit with its first latch, `.Cancelled` "event sink stopped"
+    (`claude/frames.odin` `emit`, `claude/session.odin` `decide`), and stops
+    emitting. After the prompt returns, `turn_drive` tests `t.oom` before the
+    driver's error and reports `fatal`. `machine_prompt_done` tests `fatal` before
+    `cancelled`, so the verdict is `.Failure` and `agent.Outcome.err.kind` is
+    `.OutOfMemory` with `attempts == 1`. The adapter therefore sees a wrapped
+    prompt error `.Cancelled` with no recorded cause, and a core error
+    `.OutOfMemory`. Every other reason for `core_emit` to refuse comes with an
+    adapter cause: `t.cancelled` is set only by Miko's cancel poll (the adapter's
+    cancel wrapper returns true only after it records a cause) or by a false host
+    sink (the host-side wrapper records `Sink_Closed`). A refusal outside
+    `Prompting` is a violation in the adapter's own machine first. So `t.oom` is
+    the only cause-less refusal by the core. `sanitize_error`
+    (`agent/redact.odin`) can also replace a `.Failure` error by `.OutOfMemory`
+    when copying its message fails.
 
 ## 3. Scope
 
@@ -181,7 +201,7 @@ Counts :: struct {
 Step_Outcome :: struct {
     reason:      Reason,              // .None means completed
     category:    Category,
-    miko_kind:   agent.Error_Kind,    // first Miko error observed, else .None
+    miko_kind:   agent.Error_Kind,    // §6 "Diagnostic kind", else .None
     code:        i64,                 // that error's numeric code, else 0
     stop:        Stop_Class,
     unknown_outcome, retry_safe, cleanup_failed, turn_completed: bool,
@@ -304,11 +324,11 @@ the only driver-derived diagnostics.
 | `Capability_Blocked` | Policy_Blocked | Miko `.UnsupportedCapability`, `.InterruptUnsupported` |
 | `Process_Failed` | Provider_Error | Miko `.Process` |
 | `Transport_Failed` | Provider_Error | Miko `.Transport` |
-| `Driver_Cancelled` | Provider_Error | Miko `.Cancelled` with no cause recorded by the adapter |
+| `Driver_Cancelled` | Provider_Error | Miko `.Cancelled` with no cause recorded by the adapter, unless Miko's core reported `.OutOfMemory` (D4a) |
 | `Driver_Internal` | Provider_Error | Miko `.Internal` |
 | `Protocol_Failed` | Invalid_Output | Miko `.Protocol`, `.Codex` |
 | `Empty_Response` | Invalid_Output | Miko `.EmptyResponse` |
-| `Out_Of_Memory` | Internal | Miko `.OutOfMemory` |
+| `Out_Of_Memory` | Internal | Miko `.OutOfMemory`, including a cause-less driver `.Cancelled` caused by Miko's core running out of memory (D4a) |
 | `Cleanup_Failed` | Provider_Error | Miko `.CloseTimeout`, or close failed on an otherwise complete turn |
 | `Truncated` | Invalid_Output | Stop reason `max_tokens` |
 | `Refused` | Provider_Error | Stop reason `refusal` |
@@ -351,6 +371,7 @@ wins.
 | D1 | admission reason is set | that reason |
 | D2 | `No_Violation` is clear | `Contract_Violation` |
 | D3 | a cause is recorded | `Host_Cancel` gives `Cancelled`, `Sink_Closed` gives `Sink_Closed`, `Deadline` gives `Timed_Out`, `Output_Limit` and `Event_Limit` give `Output_Exceeded`, `Permission_Denied` gives `Permission_Denied` |
+| D4a | the first wrapped open or prompt error is `.Cancelled` and `agent.Outcome.err.kind == .OutOfMemory` | `Out_Of_Memory` |
 | D4 | open or prompt returned an error | mapped from its Miko kind |
 | D5 | `agent.Outcome.err.kind != .None` | mapped from that kind |
 | D6 | close failed | `Cleanup_Failed` |
@@ -363,6 +384,51 @@ D2 tests only `No_Violation` as redefined above. An open failure (opens 1,
 prompts 0) therefore reaches D4 and maps from its Miko kind. It is not a contract
 violation (review R2). D10 makes `classify` total over the whole `Facts` domain
 with `None` only under full evidence (Lean `classify_none_iff`).
+
+D4a (review round 3, F6). With no recorded cause, a driver `.Cancelled` can only
+be the driver's reaction to a cause-less refusal by Miko's core, or a cancellation
+the driver decided on its own. Miko fact 13 shows that the only cause-less core
+refusal is a local allocation failure, and that Miko then reports `.OutOfMemory`.
+Without D4a the local fault was reported as `Driver_Cancelled`, category
+`Provider_Error`, and blamed the provider. D4a is deliberately narrow:
+
+* It sits after D1 to D3. Admission refusals, violations and every recorded cause
+  (host cancel, sink closed, deadline, output and event limits, permission
+  denial) still win (Lean `revision_only_cell`, `cause_beats_oom`).
+* It needs exactly a driver `.Cancelled`. Any other driver error keeps its own D4
+  mapping even when Miko's core also ran out of memory, because the driver
+  reported a fault of its own (Lean `unrelated_inner_fault`).
+* It needs exactly Miko `.OutOfMemory`. A cause-less driver `.Cancelled` with any
+  other core error, including Miko `.Cancelled`, stays `Driver_Cancelled` (Lean
+  `genuine_driver_cancel`).
+* Outside that one cell, `classify` is unchanged from round 2 (Lean
+  `revision_conservative`).
+* A driver that returns `.None` after the refused event already reached D5 and
+  `Out_Of_Memory` before this change. A core out-of-memory before open (Miko's
+  secret collection) makes no wrapped call and also reaches D5.
+
+Known imprecision, accepted: when a driver cancels on its own and Miko then fails
+to copy that error's message (`sanitize_error`), Miko also reports
+`.OutOfMemory`, and D4a gives `Out_Of_Memory`. A real local allocation failure
+happened in that run, so the report is not false, and both reasons are non-success
+and never retried. Telling the two apart would need a new recorded fact (a
+cause-less core refusal). That is not worth a machine change.
+
+### Diagnostic kind
+
+`miko_kind` and `code` are chosen in this order:
+
+1. When the first wrapped open or prompt error is `.Cancelled` and
+   `agent.Outcome.err.kind == .OutOfMemory`: Miko's outcome error
+   (`.OutOfMemory`, its code).
+2. Otherwise the first wrapped open or prompt error.
+3. Otherwise `agent.Outcome.err`.
+4. Otherwise the close error.
+
+So when D4a, D4 or D5 decides, the reason is exactly the mapping of `miko_kind`
+(Lean `reason_matches_diag`). Rule 1 applies whatever the reason. Under a recorded
+cause the reason still comes from D3, and `miko_kind` reports the allocation
+failure.
 
 Flags:
 
@@ -381,6 +447,11 @@ Flags:
   turns that case into `.Cancelled`.)
 * On every reason other than `None`, `result_text` is empty and `usage` is zero. The
   text Miko returned is freed, not exposed.
+* Under D4a the flags follow the general rules: `retry_safe` is false (the reason
+  is not `Transport_Failed`), `turn_completed` is false (the inner prompt returned
+  `.Cancelled`), `unknown_outcome` follows the driver's flag on the wrapped prompt
+  error, `cleanup_failed` follows the close, and no output is exposed (Lean
+  `oom_rule_outcome`).
 
 Consequence the owner should confirm: a real Claude Code build that reports a
 successful result frame with a null or missing `stop_reason` yields `Unverified`,
@@ -552,6 +623,15 @@ Arithmetic and decision theorems (Lean, mirrored by Test):
 * **T5 precedence.** `classify` is total, and each row of D1 to D9 holds as an
   implication given the negation of all earlier rows. In particular a clear
   `No_Violation` never yields `None`, and a recorded cause never yields `None`.
+* **T5a out-of-memory rule (round 3).** After D1 to D3, a wrapped error decides
+  `Out_Of_Memory` if it is `.Cancelled` and the core error is `.OutOfMemory`, and
+  its own mapping otherwise. A cause-less driver `.Cancelled` over any other core
+  error stays `Driver_Cancelled`. A driver error other than `.Cancelled` keeps its
+  mapping whatever the core reported. A recorded cause still wins. The revised list
+  equals the round-2 list everywhere except that one cell, where round 2 said
+  `Driver_Cancelled`. Under D4a: category `Internal`, `miko_kind` `.OutOfMemory`,
+  no output, no retry advice. Whenever D4a, D4 or D5 decides, the reason is the
+  mapping of `miko_kind`.
 * **T6 permission.** With levels as naturals (`Unspecified = 0`, `Deny_All = 1`),
   the admitted level is defined only when the request is 1 and the grant is at
   least 1, and it is then 1. For every request and grant, an admitted level is at
@@ -576,14 +656,21 @@ Arithmetic and decision theorems (Lean, mirrored by Test):
 
 Lean names: `budget_*`, `fold_*`, `stream_bounded` (T1, T2); `deadline_*` (T3);
 `classify_none_iff` (T4); `d1`–`d7` and the `*_never_success` corollaries (T5);
+`d4a`, `d4_rule`, `genuine_driver_cancel`, `unrelated_inner_fault`,
+`revision_conservative`, `revision_only_cell`, `revision_cell_values`,
+`cause_beats_oom`, `reason_matches_diag`, `oom_rule_outcome`,
+`genuine_cancel_outcome` (T5a);
 `perm_*` (T6); `auth_*` (T7); `satInc_*` (T8); `reachable_inv`,
 `at_most_one_dispatch`, `budgets_hold`, `join_on_done`, `cause_latched_run`,
 `no_call_after_cause`, `deadline_closed_after_prompt`,
 `prompt_success_not_timed_out`, `settle_*`, `leak_settles`,
 `duplicate_zero_calls`, `admission_spends` (T9).
 
-Test for T4 and T5 is exhaustive over the whole finite `Facts` domain, checking the
-properties directly. It must not be a second copy of `classify`.
+Test for T4, T5 and T5a is exhaustive over the whole finite `Facts` domain,
+checking the properties directly. It must not be a second copy of `classify`. For
+T5a it checks the D4a cell, genuine cancellation and unrelated driver faults
+against their stated reasons, and checks that every other fact vector gets the
+reason the round-2 rows give.
 
 State invariants (Quint `safe`, and `machine_safe` in production):
 
@@ -620,6 +707,10 @@ Shell properties (Test, with recording, scripted and misbehaving drivers):
   The only memory a `Step_Outcome` owns is `result_text`, moved from Miko.
   `free_step_outcome` with the same allocator leaves a tracking allocator empty on
   every path, including Miko out-of-memory injected through a failing allocator.
+  Each injected failure that Miko reports as `.OutOfMemory` with no recorded cause
+  must end `Out_Of_Memory`, category `Internal`, `miko_kind` `.OutOfMemory`,
+  `retry_safe` false, empty `result_text`, and exactly one close after an open. It
+  must never end `Driver_Cancelled` (F6).
 * **E5 bounded retention.** With an injected driver that streams without end, the
   bytes Miko is asked to retain never exceed `max_stream_bytes`, and the step ends
   `Output_Exceeded` with exactly one close.
@@ -665,7 +756,13 @@ and replays all of them) and these fixed runs, whose names must end in `_run`:
 `precancel_run`, `open_failure_run`, `prompt_failure_run`, `cancel_mid_run`,
 `cancel_after_completion_run`, `deadline_run`, `output_limit_run`, `event_limit_run`,
 `denial_run`, `sink_closed_run`, `retry_refused_run`, `core_leak_run`,
-`close_failure_run`, `unverified_stop_run`, `late_event_run`.
+`close_failure_run`, `unverified_stop_run`, `late_event_run`, plus the round-2
+runs `deadline_late_success_run` and `deadline_after_success_run`, and the round-3
+`core_oom_run`. The Quint decision list carries row D4a exactly as in §6.
+`core_oom_run` is a prompt that fails `.Cancelled` with no cause, then close, then
+finish with core `.OutOfMemory`, and must end `Out_Of_Memory`. In the same run or
+a sibling, core `.Cancelled` must end `Driver_Cancelled`, and a recorded cause
+before the same failure must end with that cause's reason.
 
 ### Replay
 
@@ -692,6 +789,7 @@ shrink, and replay the reduced trace before and after the fix.
 | Cancellation | Cancel before admission, during open, after partial output, after prompt success, sink returning false | Reason per D3, one close after any open, no event after the cause, `turn_completed` correct |
 | Deadline | Injected clock crossing the deadline during a delay, and after a successful prompt (including during Miko's post-prompt poll, flush and close) | `Timed_Out` in the first case, `None` in the second |
 | Review regressions | Prompt of only U+00A0/U+3000; `max_stream_bytes = 2 * max_result_bytes - 1`; inner open returning `.None` with nil handle; open failing with each kind (must not be `Contract_Violation`); host cancel after a successful prompt; scripted driver emitting after a cause until `late_events` saturates | `Invalid_Prompt`; `Invalid_Limits`; `Protocol_Failed` with `Opened` clear and zero closes; D4 mapping; `Cancelled` with `turn_completed` true; no wrap |
+| Core out of memory (F6) | Failing allocator from every allocation index through the first event (the coordinator's `fail_from` 0, 1, 2 on pin `421561a`); scripted driver returning `.Cancelled` with no cause over core `.OutOfMemory`, over core `.Cancelled`, and with a host cancel recorded first; driver returning `.Process` or `.Transport` after a refused event while the core is out of memory | `Out_Of_Memory`, `Internal`, `miko_kind` `.OutOfMemory`, no output, `retry_safe` false, one close; `Driver_Cancelled` with `miko_kind` `.Cancelled`; `Cancelled`; `Process_Failed` or `Transport_Failed` with `retry_safe` false (an event was accepted) |
 | Limits | Stream of exactly cap and cap + 1 bytes; event count cap and cap + 1; result of cap and cap + 1 bytes | Accept at cap, `Output_Exceeded` above, E5 |
 | Escalation | Driver emits `PermissionDenied` then returns success; step requests each `Feature`, each tool policy, each permission byte | `Permission_Denied` or the admission reason, never `None` |
 | Violations | Driver wrappers called out of order by a test harness; a core stub that skips close; events outside the prompt | `Contract_Violation`, inner close still called once, S3 |

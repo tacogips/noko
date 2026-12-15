@@ -188,6 +188,11 @@ facts_hold :: proc(f: Facts) -> bool {
 	if f.cause != .None {
 		return r == expected_for_cause(f.cause)
 	}
+	// D4a (round 3, F6): a driver Cancelled over Miko's own OutOfMemory is the
+	// local allocation failure.
+	if f.inner_err == .Cancelled && f.core_err == .OutOfMemory {
+		return r == .Out_Of_Memory
+	}
 	// D4
 	if f.inner_err != .None {
 		return r == expected_for_kind(f.inner_err)
@@ -321,6 +326,47 @@ test_classify_exhaustive :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, checked > 1_000_000, "the domain was enumerated")
+}
+
+// T5a (round 3): the D4a cell and its boundaries, over every wrapped and core kind
+// after D1 to D3 have passed. Stated as properties, not as a copy of `classify`.
+@(test)
+test_classify_core_out_of_memory_rule :: proc(t: ^testing.T) {
+	for inner in agent.Error_Kind {
+		for core_err in agent.Error_Kind {
+			f := Facts{inner_err = inner, core_err = core_err, attempts = 1, opened = true, prompt_ok = true, close_ran = true, stop = .Completed, result_utf8 = true}
+			r := classify(f)
+			switch {
+			case inner == .Cancelled && core_err == .OutOfMemory:
+				testing.expect_value(t, r, Reason.Out_Of_Memory)
+				testing.expect_value(t, reason_category(r), Category.Internal)
+			case inner == .Cancelled:
+				// genuine driver cancellation, whatever else the core reported
+				testing.expect_value(t, r, Reason.Driver_Cancelled)
+			case inner != .None:
+				// an unrelated driver fault keeps its own mapping
+				testing.expect_value(t, r, expected_for_kind(inner))
+			case core_err == .OutOfMemory:
+				testing.expect_value(t, r, Reason.Out_Of_Memory) // D5
+			}
+		}
+	}
+	// A recorded cause, a violation or an admission refusal still wins.
+	base := Facts{inner_err = .Cancelled, core_err = .OutOfMemory, attempts = 1, opened = true, prompt_ok = true, close_ran = true, stop = .Completed, result_utf8 = true}
+	for cause in Cause {
+		if cause == .None {
+			continue
+		}
+		f := base
+		f.cause = cause
+		testing.expect_value(t, classify(f), expected_for_cause(cause))
+	}
+	v := base
+	v.violation = true
+	testing.expect_value(t, classify(v), Reason.Contract_Violation)
+	a := base
+	a.admission = .Unsupported_Route
+	testing.expect_value(t, classify(a), Reason.Unsupported_Route)
 }
 
 @(test)

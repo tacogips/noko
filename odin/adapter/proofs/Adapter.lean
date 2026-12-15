@@ -405,10 +405,17 @@ structure Evidence (f : Facts) : Prop where
   noViolation : f.violation = false
   noCause     : f.cause = .none
 
-/-- Decision list D2–D10, after admission passed. -/
+/-- Decision list D2–D10, after admission passed.
+
+D4a (round 3, finding F6): Miko's core ran out of memory while buffering an
+event, refused it without any adapter cause, and the driver reacted to the
+refused sink with `.Cancelled`. The local allocation failure decides, not the
+driver's reaction to it. Every other combination keeps the round-2 row. -/
 def classifyAdmitted (f : Facts) : Reason :=
   if f.violation = true then .contractViolation                     -- D2
   else if f.cause ≠ .none then mapCause f.cause                      -- D3
+  else if f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory
+    then .outOfMemory                                               -- D4a
   else if f.innerErr ≠ .none then mapKind f.innerErr                 -- D4
   else if f.coreErr ≠ .none then mapKind f.coreErr                   -- D5
   else if f.closeRan = true ∧ f.closeErr ≠ .none then .cleanupFailed -- D6
@@ -434,6 +441,44 @@ theorem classify_of_none (f : Facts) (h : f.admission = none) :
     classify f = classifyAdmitted f := by
   unfold classify
   rw [h]
+
+/-- The round-2 decision list, kept only to prove that the round-3 revision
+changes exactly one cell (`revision_conservative`, `revision_only_cell`). -/
+def classifyPrevAdmitted (f : Facts) : Reason :=
+  if f.violation = true then .contractViolation
+  else if f.cause ≠ .none then mapCause f.cause
+  else if f.innerErr ≠ .none then mapKind f.innerErr
+  else if f.coreErr ≠ .none then mapKind f.coreErr
+  else if f.closeRan = true ∧ f.closeErr ≠ .none then .cleanupFailed
+  else if f.stop ≠ .completed then mapStop f.stop
+  else if f.resultCap < f.resultBytes then .outputExceeded
+  else if f.resultUtf8 = false then .invalidResult
+  else if f.opened = true ∧ f.promptOk = true ∧ f.closeRan = true ∧ f.attempts = 1
+    then .none
+  else .contractViolation
+
+def classifyPrev (f : Facts) : Reason :=
+  match f.admission with
+  | some r => admitReason r
+  | none => classifyPrevAdmitted f
+
+theorem classifyPrev_of_some (f : Facts) (r : AdmitReason) (h : f.admission = some r) :
+    classifyPrev f = admitReason r := by
+  unfold classifyPrev
+  rw [h]
+
+theorem classifyPrev_of_none (f : Facts) (h : f.admission = none) :
+    classifyPrev f = classifyPrevAdmitted f := by
+  unfold classifyPrev
+  rw [h]
+
+/-- With no wrapped-call error the D4a condition is false. -/
+theorem not_oomMask_of_inner_none {f : Facts} (h : f.innerErr = .none) :
+    ¬ (f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory) := by
+  intro hn
+  have hc := hn.1
+  rw [h] at hc
+  cases hc
 
 theorem bool_false_of_not_true {b : Bool} (h : ¬ b = true) : b = false := by
   cases b
@@ -462,6 +507,9 @@ theorem classify_none_iff (f : Facts) : classify f = .none ↔ Evidence f := by
       by_cases h2 : f.cause ≠ .none
       · rw [iteT h2] at h; exact absurd h (mapCause_ne_none _)
       rw [iteF h2] at h
+      by_cases h25 : f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory
+      · rw [iteT h25] at h; cases h
+      rw [iteF h25] at h
       by_cases h3 : f.innerErr ≠ .none
       · rw [iteT h3] at h; exact absurd h (mapKind_ne_none _)
       rw [iteF h3] at h
@@ -498,6 +546,7 @@ theorem classify_none_iff (f : Facts) : classify f = .none ↔ Evidence f := by
     unfold classifyAdmitted
     have n1 : ¬ f.violation = true := by rw [e.noViolation]; decide
     have n2 : ¬ f.cause ≠ .none := fun hn => hn e.noCause
+    have n25 := not_oomMask_of_inner_none e.promptOk.2
     have n3 : ¬ f.innerErr ≠ .none := fun hn => hn e.promptOk.2
     have n4 : ¬ f.coreErr ≠ .none := fun hn => hn e.coreOk.1
     have n5 : ¬ (f.closeRan = true ∧ f.closeErr ≠ .none) := fun hn => hn.2 e.closedOk.2
@@ -506,7 +555,7 @@ theorem classify_none_iff (f : Facts) : classify f = .none ↔ Evidence f := by
     have n8 : ¬ f.resultUtf8 = false := by rw [e.resultOk.1]; decide
     have p9 : f.opened = true ∧ f.promptOk = true ∧ f.closeRan = true ∧ f.attempts = 1 :=
       ⟨e.opened, e.promptOk.1, e.closedOk.1, e.coreOk.2⟩
-    rw [iteF n1, iteF n2, iteF n3, iteF n4, iteF n5, iteF n6, iteF n7,
+    rw [iteF n1, iteF n2, iteF n25, iteF n3, iteF n4, iteF n5, iteF n6, iteF n7,
       iteF n8, iteT p9]
 
 /-- T5, row by row: each row decides when every earlier row is negative. -/
@@ -522,31 +571,270 @@ theorem d3 (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
   rw [classify_of_none f h0]; unfold classifyAdmitted
   rw [iteF (by rw [h1]; decide), iteT h]
 
-theorem d4 (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
-    (h2 : f.cause = .none) (h : f.innerErr ≠ .none) : classify f = mapKind f.innerErr := by
+/-- D4a: a cause-less driver `.Cancelled` over Miko's own `.OutOfMemory`. -/
+theorem d4a (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
+    (h2 : f.cause = .none) (h : f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory) :
+    classify f = .outOfMemory := by
   rw [classify_of_none f h0]; unfold classifyAdmitted
   rw [iteF (by rw [h1]; decide), iteF (fun hn => hn h2), iteT h]
+
+theorem d4 (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
+    (h2 : f.cause = .none) (hm : ¬ (f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory))
+    (h : f.innerErr ≠ .none) : classify f = mapKind f.innerErr := by
+  rw [classify_of_none f h0]; unfold classifyAdmitted
+  rw [iteF (by rw [h1]; decide), iteF (fun hn => hn h2), iteF hm, iteT h]
 
 theorem d5 (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
     (h2 : f.cause = .none) (h3 : f.innerErr = .none) (h : f.coreErr ≠ .none) :
     classify f = mapKind f.coreErr := by
   rw [classify_of_none f h0]; unfold classifyAdmitted
-  rw [iteF (by rw [h1]; decide), iteF (fun hn => hn h2), iteF (fun hn => hn h3), iteT h]
+  rw [iteF (by rw [h1]; decide), iteF (fun hn => hn h2), iteF (not_oomMask_of_inner_none h3),
+    iteF (fun hn => hn h3), iteT h]
 
 theorem d6 (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
     (h2 : f.cause = .none) (h3 : f.innerErr = .none) (h4 : f.coreErr = .none)
     (h : f.closeRan = true ∧ f.closeErr ≠ .none) : classify f = .cleanupFailed := by
   rw [classify_of_none f h0]; unfold classifyAdmitted
-  rw [iteF (by rw [h1]; decide), iteF (fun hn => hn h2), iteF (fun hn => hn h3),
-    iteF (fun hn => hn h4), iteT h]
+  rw [iteF (by rw [h1]; decide), iteF (fun hn => hn h2), iteF (not_oomMask_of_inner_none h3),
+    iteF (fun hn => hn h3), iteF (fun hn => hn h4), iteT h]
 
 theorem d7 (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
     (h2 : f.cause = .none) (h3 : f.innerErr = .none) (h4 : f.coreErr = .none)
     (h5 : ¬ (f.closeRan = true ∧ f.closeErr ≠ .none)) (h : f.stop ≠ .completed) :
     classify f = mapStop f.stop := by
   rw [classify_of_none f h0]; unfold classifyAdmitted
-  rw [iteF (by rw [h1]; decide), iteF (fun hn => hn h2), iteF (fun hn => hn h3),
-    iteF (fun hn => hn h4), iteF h5, iteT h]
+  rw [iteF (by rw [h1]; decide), iteF (fun hn => hn h2), iteF (not_oomMask_of_inner_none h3),
+    iteF (fun hn => hn h3), iteF (fun hn => hn h4), iteF h5, iteT h]
+
+/-! ### Round 3 (F6): the revised wrapped-error rule -/
+
+/-- The exact revised rule for a wrapped open or prompt error with no recorded
+cause: Miko's `.OutOfMemory` replaces only a driver `.Cancelled`; any other driver
+error keeps its own mapping. -/
+theorem d4_rule (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
+    (h2 : f.cause = .none) (h : f.innerErr ≠ .none) :
+    classify f = (if f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory then .outOfMemory
+                  else mapKind f.innerErr) := by
+  by_cases hm : f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory
+  · rw [d4a f h0 h1 h2 hm, iteT hm]
+  · rw [d4 f h0 h1 h2 hm h, iteF hm]
+
+/-- Genuine driver cancellation is preserved: a cause-less driver `.Cancelled`
+whose core error is anything other than `.OutOfMemory` stays `Driver_Cancelled`. -/
+theorem genuine_driver_cancel (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
+    (h2 : f.cause = .none) (hi : f.innerErr = .cancelled) (hc : f.coreErr ≠ .outOfMemory) :
+    classify f = .driverCancelled := by
+  have hm : ¬ (f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory) := fun hn => hc hn.2
+  have hn : f.innerErr ≠ .none := by rw [hi]; decide
+  rw [d4 f h0 h1 h2 hm hn, hi]
+  rfl
+
+/-- Unrelated driver faults are preserved, whatever Miko's core reported,
+including `.OutOfMemory`. -/
+theorem unrelated_inner_fault (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
+    (h2 : f.cause = .none) (hn : f.innerErr ≠ .none) (hk : f.innerErr ≠ .cancelled) :
+    classify f = mapKind f.innerErr :=
+  d4 f h0 h1 h2 (fun hm => hk hm.1) hn
+
+/-- The revision changes nothing outside the D4a cell: earlier rows (admission,
+violation, recorded cause) and every later row decide exactly as in round 2. -/
+theorem revision_conservative (f : Facts)
+    (h : ¬ (f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory)) :
+    classify f = classifyPrev f := by
+  cases hadm : f.admission with
+  | some r => rw [classify_of_some f r hadm, classifyPrev_of_some f r hadm]
+  | none =>
+    rw [classify_of_none f hadm, classifyPrev_of_none f hadm]
+    unfold classifyAdmitted classifyPrevAdmitted
+    by_cases h1 : f.violation = true
+    · rw [iteT h1, iteT h1]
+    · rw [iteF h1, iteF h1]
+      by_cases h2 : f.cause ≠ .none
+      · rw [iteT h2, iteT h2]
+      · rw [iteF h2, iteF h2, iteF h]
+
+/-- Precedence: the revision can only differ from round 2 when admission passed,
+no violation and no cause were recorded, and the facts are exactly a driver
+`.Cancelled` over Miko `.OutOfMemory`. So admission refusals, contract
+violations and every recorded cause (host cancel, sink closed, deadline,
+output and event limits, permission denial) still win over D4a. -/
+theorem revision_only_cell (f : Facts) (hd : classify f ≠ classifyPrev f) :
+    f.admission = none ∧ f.violation = false ∧ f.cause = .none ∧
+    f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory := by
+  have hm : f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory :=
+    Classical.byContradiction (fun hn => hd (revision_conservative f hn))
+  cases hadm : f.admission with
+  | some r =>
+    exfalso; apply hd
+    rw [classify_of_some f r hadm, classifyPrev_of_some f r hadm]
+  | none =>
+    have hv : f.violation = false := by
+      cases hb : f.violation with
+      | false => rfl
+      | true =>
+        exfalso; apply hd
+        rw [classify_of_none f hadm, classifyPrev_of_none f hadm]
+        unfold classifyAdmitted classifyPrevAdmitted
+        rw [iteT hb, iteT hb]
+    have hc : f.cause = .none := by
+      by_cases hn : f.cause ≠ .none
+      · exfalso; apply hd
+        rw [classify_of_none f hadm, classifyPrev_of_none f hadm]
+        unfold classifyAdmitted classifyPrevAdmitted
+        have hv' : ¬ f.violation = true := by rw [hv]; decide
+        rw [iteF hv', iteF hv', iteT hn, iteT hn]
+      · exact Classical.byContradiction hn
+    exact ⟨rfl, hv, hc, hm.1, hm.2⟩
+
+/-- In the D4a cell the round-2 list said `Driver_Cancelled` (the F6 defect) and
+the revised list says `Out_Of_Memory`. -/
+theorem revision_cell_values (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
+    (h2 : f.cause = .none) (hm : f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory) :
+    classify f = .outOfMemory ∧ classifyPrev f = .driverCancelled := by
+  refine ⟨d4a f h0 h1 h2 hm, ?_⟩
+  have hn : f.innerErr ≠ .none := by rw [hm.1]; decide
+  rw [classifyPrev_of_none f h0]; unfold classifyPrevAdmitted
+  rw [iteF (by rw [h1]; decide), iteF (fun hn' => hn' h2), iteT hn, hm.1]
+  rfl
+
+/-- §6 `miko_kind`: Miko's `.OutOfMemory` replaces a driver `.Cancelled` that it
+caused; otherwise the first wrapped open/prompt error, then Miko's outcome error,
+then the close error. -/
+def diagKind (f : Facts) : ErrKind :=
+  if f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory then .outOfMemory
+  else if f.innerErr ≠ .none then f.innerErr
+  else if f.coreErr ≠ .none then f.coreErr
+  else f.closeErr
+
+/-- Whenever D4a, D4 or D5 decides, the reason is the mapping of the reported
+`miko_kind`, so the diagnostic never contradicts the reason. -/
+theorem reason_matches_diag (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
+    (h2 : f.cause = .none) (he : f.innerErr ≠ .none ∨ f.coreErr ≠ .none) :
+    classify f = mapKind (diagKind f) := by
+  unfold diagKind
+  by_cases hm : f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory
+  · rw [d4a f h0 h1 h2 hm, iteT hm]
+    rfl
+  · rw [iteF hm]
+    by_cases hi : f.innerErr ≠ .none
+    · rw [d4 f h0 h1 h2 hm hi, iteT hi]
+    · rw [iteF hi]
+      have hi' : f.innerErr = .none := Classical.byContradiction hi
+      have hc : f.coreErr ≠ .none := he.resolve_left hi
+      rw [d5 f h0 h1 h2 hi' hc, iteT hc]
+
+theorem diag_oom (f : Facts) (hm : f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory) :
+    diagKind f = .outOfMemory := by
+  unfold diagKind
+  rw [iteT hm]
+
+theorem diag_genuine_cancel (f : Facts) (hi : f.innerErr = .cancelled)
+    (hc : f.coreErr ≠ .outOfMemory) : diagKind f = .cancelled := by
+  have hm : ¬ (f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory) := fun hn => hc hn.2
+  have hn : f.innerErr ≠ .none := by rw [hi]; decide
+  unfold diagKind
+  rw [iteF hm, iteT hn, hi]
+
+/-- §6 categories. -/
+inductive Category
+  | none | invalidInput | policyBlocked | cancelled | timeout | providerError
+  | invalidOutput | internal
+  deriving DecidableEq, Repr
+
+def reasonCategory : Reason → Category
+  | .none => .none
+  | .duplicateDispatch => .policyBlocked
+  | .authorizationMismatch => .policyBlocked
+  | .unsupportedRoute => .policyBlocked
+  | .permissionRequired => .policyBlocked
+  | .permissionEscalation => .policyBlocked
+  | .toolsUnavailable => .policyBlocked
+  | .unsupportedFeature => .policyBlocked
+  | .environmentNotAllowed => .policyBlocked
+  | .invalidDriver => .invalidInput
+  | .invalidIdentity => .invalidInput
+  | .invalidPrompt => .invalidInput
+  | .invalidModel => .invalidInput
+  | .invalidExecutable => .invalidInput
+  | .invalidWorkingDir => .invalidInput
+  | .invalidEnvironment => .invalidInput
+  | .invalidLimits => .invalidInput
+  | .cancelled => .cancelled
+  | .sinkClosed => .cancelled
+  | .timedOut => .timeout
+  | .outputExceeded => .invalidOutput
+  | .permissionDenied => .policyBlocked
+  | .driverRejected => .invalidInput
+  | .capabilityBlocked => .policyBlocked
+  | .processFailed => .providerError
+  | .transportFailed => .providerError
+  | .driverCancelled => .providerError
+  | .driverInternal => .providerError
+  | .protocolFailed => .invalidOutput
+  | .emptyResponse => .invalidOutput
+  | .outOfMemory => .internal
+  | .cleanupFailed => .providerError
+  | .truncated => .invalidOutput
+  | .refusedStop => .providerError
+  | .toolStop => .policyBlocked
+  | .unverified => .invalidOutput
+  | .invalidResult => .invalidOutput
+  | .contractViolation => .internal
+
+/-- §6 `retry_safe`: advice only, and only for `Transport_Failed`. -/
+def retryAdvice (r : Reason) (retryable known noEvents : Bool) : Bool :=
+  match r with
+  | .transportFailed => retryable && known && noEvents
+  | _ => false
+
+/-- §6: result bytes exposed to the host; zero on every reason but `None`. -/
+def exposedBytes (f : Facts) : Nat :=
+  if classify f = .none then f.resultBytes else 0
+
+/-- The D4a outcome in full: reason `Out_Of_Memory`, category `Internal`,
+`miko_kind` `.OutOfMemory`, never success, no result exposed and no retry advice,
+whatever the driver marked retryable. -/
+theorem oom_rule_outcome (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
+    (h2 : f.cause = .none) (hm : f.innerErr = .cancelled ∧ f.coreErr = .outOfMemory) :
+    classify f = .outOfMemory ∧ reasonCategory (classify f) = .internal ∧
+    diagKind f = .outOfMemory ∧ classify f ≠ .none ∧ exposedBytes f = 0 ∧
+    ∀ (a b c : Bool), retryAdvice (classify f) a b c = false := by
+  have hr := d4a f h0 h1 h2 hm
+  have hne : ¬ classify f = .none := by rw [hr]; decide
+  refine ⟨hr, by rw [hr]; rfl, diag_oom f hm, hne, ?_, ?_⟩
+  · unfold exposedBytes
+    rw [iteF hne]
+  · intro a b c
+    rw [hr]
+    rfl
+
+/-- A genuine driver cancellation keeps category `Provider_Error` and
+`miko_kind` `.Cancelled`. -/
+theorem genuine_cancel_outcome (f : Facts) (h0 : f.admission = none)
+    (h1 : f.violation = false) (h2 : f.cause = .none) (hi : f.innerErr = .cancelled)
+    (hc : f.coreErr ≠ .outOfMemory) :
+    classify f = .driverCancelled ∧ reasonCategory (classify f) = .providerError ∧
+    diagKind f = .cancelled ∧ exposedBytes f = 0 := by
+  have hr := genuine_driver_cancel f h0 h1 h2 hi hc
+  have hne : ¬ classify f = .none := by rw [hr]; decide
+  refine ⟨hr, by rw [hr]; rfl, diag_genuine_cancel f hi hc, ?_⟩
+  unfold exposedBytes
+  rw [iteF hne]
+
+/-- A recorded cause still wins over the D4a facts (first cause, then D4a). -/
+theorem cause_beats_oom (f : Facts) (h0 : f.admission = none) (h1 : f.violation = false)
+    (hc : f.cause ≠ .none) : classify f = mapCause f.cause ∧ classify f ≠ .outOfMemory := by
+  have hr := d3 f h0 h1 hc
+  refine ⟨hr, ?_⟩
+  rw [hr]
+  cases hcc : f.cause with
+  | none => exact absurd hcc hc
+  | hostCancel => decide
+  | sinkClosed => decide
+  | deadline => decide
+  | outputLimit => decide
+  | eventLimit => decide
+  | permissionDenied => decide
 
 /-- Safety corollaries the shell relies on. -/
 theorem cause_never_success (f : Facts) (h : f.cause ≠ .none) : classify f ≠ .none :=

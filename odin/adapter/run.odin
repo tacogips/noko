@@ -347,7 +347,12 @@ build_outcome :: proc(r: ^Run, reason: Reason, report: Core_Report, out: agent.O
 	if first.kind == .None {
 		first = r.prompt_diag
 	}
+	// Diagnostic kind rule 1 (design.md section 6): a cause-less driver .Cancelled
+	// over Miko's own .OutOfMemory reports the allocation failure, so that the
+	// reason never contradicts miko_kind.
 	switch {
+	case first.kind == .Cancelled && out.err.kind == .OutOfMemory:
+		o.miko_kind, o.code = out.err.kind, out.err.code
 	case first.kind != .None:
 		o.miko_kind, o.code = first.kind, first.code
 	case out.err.kind != .None:
