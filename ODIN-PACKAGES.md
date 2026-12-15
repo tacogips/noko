@@ -29,3 +29,16 @@ The new Miko pin also supplies a Codex driver. Neither driver belongs
 in the shared agent contract. Noko still exposes the concrete Claude
 launcher and accepts injected Miko drivers. Updating the pin does not
 select a new provider.
+
+## Workflow inspection and local GraphQL
+
+`odin/flowgraph` reads and validates one workflow snapshot. The CLI routes
+`noko workflow serve [--once] FILE` to `odin/flowapi`. It exposes read-only
+topology on loopback using the pinned `vendor/odin-graphql` transport and
+engine. A launcher supplies a fresh secret via standard input. See
+`noko workflow serve --help` for the protocol. The server does not execute
+workflows or start Miko agents.
+
+Run `mise run test:flowapi` to verify Lean contracts, replay Quint traces
+with the Rust evaluator, and exercise the CLI with local clients. The
+loopback checks need a local listener and use synthetic inputs.
