@@ -1,0 +1,8 @@
+{
+  "id": "design-review",
+  "executionBackend": "claude-code-agent",
+  "model": "claude-opus-5-5",
+  "agentSandbox": "workspace-write",
+  "promptTemplateFile": "prompts/design-review.md",
+  "variables": {}
+}

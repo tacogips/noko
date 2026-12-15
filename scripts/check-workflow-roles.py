@@ -49,5 +49,5 @@ def check(pkg):
     print(f"{pkg} workflow roles and audit order verified")
 
 
-for package in ("adapter", "cliargs", "aicli"):
+for package in ("adapter", "cliargs", "aicli", "pdfcli"):
     check(package)

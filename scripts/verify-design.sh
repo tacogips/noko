@@ -6,7 +6,8 @@ case "${1-}" in
   adapter) name=Adapter ;;
   cliargs) name=Cliargs ;;
   aicli) name=Aicli ;;
-  *) echo "expected adapter, cliargs or aicli" >&2; exit 2 ;;
+  pdfcli) name=Pdfcli ;;
+  *) echo "expected adapter, cliargs, aicli or pdfcli" >&2; exit 2 ;;
 esac
 pkg=odin/$1
 # WorkflowStdioNodeExecutor exposes the workflow session in this variable.
