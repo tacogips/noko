@@ -13,7 +13,7 @@ echo "Noko $1 artifacts $work"
 odin check "$pkg" -no-entry-point -vet -vet-packages:"$1"
 odin build "$pkg/replay" -vet -vet-packages:"main,$1" -out:"$work/replay"
 .raven/raven quint check "$spec"
-quint test "$spec" --match '_run$' --backend typescript --seed=12345 --out-itf "$work/{test}.itf.json"
+quint test "$spec" --match '_run$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 set -- "$work"/*_run.itf.json
 test -s "$1"
 "$work/replay" "$@"
@@ -28,7 +28,7 @@ done
 # The minimized ITF above checks the native machine even if sampling changes.
 if test "$pkg" = odin/adapter; then
   quint run "$spec" --invariant=safe --max-samples=1 --max-steps=60 \
-    --seed=0x99306 --backend typescript --verbosity=1 --out-itf "$work/deadline-{seq}.itf.json"
+    --seed=0x99306 --backend rust --verbosity=1 --out-itf "$work/deadline-{seq}.itf.json"
 fi
 
 # The pinned Raven can compile two packages named replay into the same
