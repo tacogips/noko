@@ -4,22 +4,46 @@ Role: Sonnet implementation after the design gate. Scope: `odin/aicli/` only.
 I did not edit `design.md`, `design-review.md` or `proofs/Aicli.lean`, did not
 touch git, mise, scripts or dependencies, and did not delegate.
 
-## Verification status: nothing was compiled or run
+## Verification status
 
-My shell refused every `odin`, `mise`, `quint`, `python` and `shasum` command
-("This command requires approval"). I could only read files and write files.
-Therefore **no Odin, Quint or Python in this directory has been compiled,
-type-checked, proved against, replayed or executed.** Everything below states
-what the code is meant to do, not what was measured. The first run of
-`mise run test:aicli` is the first verification and will probably find
-compile errors; I wrote against the sources I could read (`cliargs`, `adapter`,
-`vendor/miko/{agent,claude,process}`, `vendor/raven/quint-odin`, the adapter
-replay and Quint model) and checked each file by reading it again.
+### Round 1 (historical)
 
-The gate's own instruction says the next step must re-run the proof and
-`design-review.md` binds approval to the digest `6e2176d8…`. I could not
-recompute that digest (`shasum` denied). The coordinator's `proof-gate` message
-reported `approved: true`; I relied on it and did not re-run the proof.
+Sonnet's shell refused every `odin`, `mise`, `quint`, `python` and `shasum`
+command, so Sonnet compiled and ran nothing. The coordinator then ran the full
+gate (`.raven/noko-aicli/gate.log`, `mise run test:aicli`, exit 0: 32 package
+tests, 29 `*_run` traces, 533 `check.py` conditions) and Neon repeated it
+independently (`.raven/noko-aicli/review-test-aicli.log`, exit 0) and probed
+the binary (`.raven/noko-aicli/review-probe.log`). Neon's findings F1 to F6 are
+in `review.md`. The `proof-gate` message reported `approved: true`; Sonnet did
+not re-run the proof or recompute the digest `6e2176d8…`.
+
+### Round 2 (this change set, F1 to F6)
+
+Sonnet edited only files under `odin/aicli/`. **Sonnet ran nothing**: the shell
+refused every command except plain reads, so Sonnet compiled, executed and
+digested nothing. Evidence is the coordinator watcher's
+`.raven/noko-aicli/co-check.log` (10:30:34, after the last source edit):
+`odin check`, build and native tests passed (36 tests, 32 + 4 added), 29 `*_run`
+replays with leaks=0 bad_frees=0, the mutation script rejected every case
+including `invalid-promptLen`, `invalid-deadlineMs`, `invalid-exitCode` and
+`mutated-launches`, and `check.py` reported 571 conditions, 0 failures (533
+before), with no `*_FAILED` marker. This is the quick loop, not the full
+`mise run test:aicli` gate; that gate remains with the coordinator.
+
+Round 2 changes:
+
+| Finding | Change |
+| --- | --- |
+| F1 | `replay/main.odin` `decode_expected`: the negative-number check now runs after `reqOk`, `promptLen` and `deadlineMs` are decoded, and `exitCode` outside `-1..255` is rejected with `DECODE`. The coordinator owns the matching negative cases in `scripts/check-replay-mutation.py`. |
+| F2 | `decide.odin`: `RUN_OPTIONS` and `TOP_OPTIONS` are `@(private, rodata)`; `OPT_*`, `run_spec`, `top_spec`, `usage_decision`, `decide_top`, `find_item`, `absolute`, `decide_run` are `@(private)`; `render.odin` `diag_option_name` is `@(private)`. Replay and `cmd` use none of them. |
+| F3 | `aicli_test.odin`: `test_execute_stdin_buffer_allocation_failure` (failing allocator, exit 1, no run, no read, disarmed, empty stdout), `test_production_sources_have_no_forbidden_direct_imports` (`#load` of the six production sources, no `vendor/miko/{claude,process,wire}`, `core:os`, `core:net`, `core:sys/*`, `core:c/libc`), `test_option_tables_are_private_and_read_only`. |
+| F4 | `tests/check.py`: the stdin-wait signal test checks the child is still running, signals it, then uses `proc.wait()` with stdin open (no `communicate()`). Added: syntax errors combined with full run flags and an open `--prompt-stdin` stdin, NUL byte on stdin, closed stdout on `--help` and `--version`, and `provider_gone` also checks the process group `-pid`. |
+| F5 | `run.odin`: the detail line is written when `launches > 0 && (reason != None || stop == Unverified)` (design 7.2: after dispatch). `test_execute_unverified_without_reason_prints_detail` covers `unknown_outcome` and `cleanup_failed` with reason `None`. |
+| F6 | This file and `tests.md` now carry measured Round 1 facts and the Round 2 status above. The `argv_stop` (Odin) versus `argvStop` (Lean) naming difference is left as is: both match design 7.2 and 11, and `proofs/Aicli.lean` may not be edited. |
+
+The first-run risks (`@(rodata)` with `RUN_OPTIONS[:]` under `-vet`, the `#load`
+paths, the allocator mode cases, and the `SHAPE` regex with the new detail line)
+did not materialise in the coordinator's log.
 
 Process note from the review, repeated for the owner: the design step ran as
 Fable 5.2 while a memory note says Fable is not to be used. I implemented the
@@ -36,7 +60,7 @@ approved design as given.
 | `run.odin` | `Host`, `execute` (the only effect sequence), stdin stage |
 | `host_darwin.odin` | real `Host`, `process_main`, signals and I/O |
 | `cmd/main.odin` | `os.exit(aicli.process_main(os.args))` |
-| `aicli.qnt` | model, invariant `safe` (S1 to S12), 28 `*_run` cases including `success_run` |
+| `aicli.qnt` | model, invariant `safe` (S1 to S12), 29 `*_run` cases including `success_run` |
 | `replay/main.odin` | ITF replay on production procedures |
 | `aicli_test.odin` | package tests with a scripted `Host` |
 | `tests/check.py`, `tests/provider.py` | offline executable tests against the real binary |

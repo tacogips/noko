@@ -212,7 +212,9 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 			_ = host.write(host.ctx, .Err, render_usage(dbuf[:], m.stop, d.diag, d.offset))
 		} else {
 			_ = host.write(host.ctx, .Err, render_error(dbuf[:], m.stop, m.reason))
-			if m.launches > 0 && m.reason != .None {
+			// Design 7.2: after dispatch, a failing run carries the detail line.
+			// Unverified is always a post-dispatch stop, even with reason None.
+			if m.launches > 0 && (m.reason != .None || m.stop == .Unverified) {
 				_ = host.write(host.ctx, .Err, render_detail(dbuf[:], m.reason, detail))
 			}
 		}

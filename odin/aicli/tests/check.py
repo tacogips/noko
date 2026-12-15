@@ -124,7 +124,16 @@ def provider_gone(pid, seconds=5.0):
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
+            pass
+        else:
+            time.sleep(0.05)
+            continue
+        try:
+            os.kill(-pid, 0)  # the leader's process group
+        except ProcessLookupError:
             return True
+        except PermissionError:
+            pass
         time.sleep(0.05)
     return False
 
@@ -197,6 +206,32 @@ for args, text in syntax:
     proc = subprocess.run([BIN, *args], stdin=subprocess.DEVNULL, capture_output=True, env=PARENT_ENV, timeout=10)
     expect(proc, 2, b"", text, ["stray", "prod"], f"syntax {args}")
     check(case.calls() == [], f"syntax {args}: launched")
+
+# A syntax error with otherwise complete run flags and --prompt-stdin neither
+# waits on an open stdin nor launches.
+case = Case("ok")
+full = case.base("--prompt-stdin")
+for extra in (["--bogus"], ["--remote=prod"], ["--claude", "/other"], ["stray"]):
+    proc, killed = held_open([*full, *extra])
+    check(not killed, f"syntax+stdin {extra}: waited for stdin")
+    expect(proc, 2, b"", None, ["stray", "prod"], f"syntax+stdin {extra}")
+    check(case.calls() == [], f"syntax+stdin {extra}: launched")
+
+# A NUL byte in a stdin prompt is rejected before any launch.
+case = Case("ok")
+proc = subprocess.run([BIN, *case.base("--prompt-stdin")], input=b"a\x00b", capture_output=True,
+                      env=PARENT_ENV, timeout=10)
+expect(proc, 2, b"", None, ["a\x00b"], "stdin NUL byte")
+check(case.calls() == [], "stdin NUL byte: launched")
+
+# Help and version on a closed stdout fail with exit 1, not a signal death.
+for args in (["--help"], ["--version"]):
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    proc = subprocess.run([BIN, *args], stdin=subprocess.DEVNULL, stdout=write_end,
+                          stderr=subprocess.PIPE, env=PARENT_ENV, timeout=10)
+    os.close(write_end)
+    check(proc.returncode == 1, f"closed stdout {args}: exit {proc.returncode}")
 
 # --- consent and validation ---------------------------------------------------------------
 
@@ -391,13 +426,18 @@ for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     proc = subprocess.Popen([BIN, *case.base("--prompt-stdin")], stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=PARENT_ENV)
     time.sleep(0.4)
+    check(proc.poll() is None, f"stdin wait/{sig.name}: noko is still waiting before the signal")
     proc.send_signal(sig)
+    # wait() keeps the parent's write end open: communicate() would close it and
+    # race EOF (an empty prompt, exit 2) against the signal (exit 130).
     try:
-        out, err = proc.communicate(timeout=10)
+        proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         proc.kill()
-        out, err = proc.communicate()
+        proc.wait()
         check(False, f"stdin wait/{sig.name}: noko did not stop")
+    out, err = proc.stdout.read(), proc.stderr.read()
+    proc.stdin.close()
     result = subprocess.CompletedProcess([], proc.returncode, out, err)
     expect(result, 130, b"", "cancelled", case.secrets(), f"stdin wait/{sig.name}")
     check(case.calls() == [], f"stdin wait/{sig.name}: no launch")

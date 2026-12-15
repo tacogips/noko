@@ -44,6 +44,7 @@ render_version :: proc(buf: []u8) -> string {
 }
 
 // Static name of the option a diagnostic refers to, "" when there is none.
+@(private)
 diag_option_name :: proc "contextless" (diag: cliargs.Diagnostic, run: bool) -> string {
 	switch diag.option {
 	case cliargs.OPT_REMOTE:

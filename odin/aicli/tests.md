@@ -40,11 +40,30 @@ and rejects negative numbers. `decode_action` rejects negative `bytes`, `budget`
 and `elapsed` before any `u64` cast. Messages are fixed strings. The
 `tests/invalid/marker.itf.json` regression holds the reported marker leak.
 
-## Not yet run
+## Round 2 additions
 
-The shell was denied in this session, so none of the following has been run
-here: `mise run test:aicli` (compile, prove, replay, package tests, `check.py`
-in debug and speed). The coordinator's scratch runs showed 32 native tests and
-15 output cases passing with the `host_write` fix, and five `check.py` failures
-that are addressed above. Unconfirmed: the `exit7` and `blank` adapter messages
-(asserted by exit code only).
+- Package tests: stdin buffer allocation failure, a `#load` scan of the six
+  production sources for forbidden direct imports, private/read-only option
+  tables, and the detail line for `Unverified` with reason `None`.
+- `check.py`: the stdin-wait signal case keeps stdin open and uses `wait()`;
+  syntax errors with an open `--prompt-stdin` stdin; NUL on stdin; closed
+  stdout on help and version; `provider_gone` checks the process group.
+- Replay negative `promptLen`, `deadlineMs` and `exitCode` cases belong to the
+  coordinator's `scripts/check-replay-mutation.py`.
+
+## Run status
+
+Round 1 (measured by others, Sonnet ran nothing): the coordinator's
+`.raven/noko-aicli/gate.log` and Neon's `.raven/noko-aicli/review-test-aicli.log`
+both ended with exit 0 (32 package tests, 29 `*_run` traces, 533 `check.py`
+conditions in debug and speed).
+
+Round 2 (measured by the coordinator's watcher, not by Sonnet, whose shell was
+denied): `.raven/noko-aicli/co-check.log`, written 10:30:34 after the last
+source edit, shows `odin check`, build, native tests (36 tests, all
+successful), 29 `*_run` replays with leaks=0 bad_frees=0, the mutation script
+(including rejected `invalid-promptLen`, `invalid-deadlineMs`,
+`invalid-exitCode` and `mutated-launches`) and `check.py` with 571 conditions
+and 0 failures, with no `*_FAILED` marker. This is the quick loop, not the full
+`mise run test:aicli` gate, which the coordinator still owns. The `exit7` and
+`blank` adapter messages stay asserted by exit code only.

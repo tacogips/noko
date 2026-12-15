@@ -10,17 +10,18 @@ package aicli
 import "../adapter"
 import "../cliargs"
 
-OPT_AUTHORIZE    :: 0
-OPT_CLAUDE       :: 1
-OPT_WORKDIR      :: 2
-OPT_HOME         :: 3
-OPT_MODEL        :: 4
-OPT_DEADLINE     :: 5
-OPT_PROMPT_STDIN :: 6
+@(private) OPT_AUTHORIZE    :: 0
+@(private) OPT_CLAUDE       :: 1
+@(private) OPT_WORKDIR      :: 2
+@(private) OPT_HOME         :: 3
+@(private) OPT_MODEL        :: 4
+@(private) OPT_DEADLINE     :: 5
+@(private) OPT_PROMPT_STDIN :: 6
 
-OPT_VERSION :: 0
+@(private) OPT_VERSION :: 0
 
 // Seven non-repeatable options and zero positionals give at most 7 items.
+@(private, rodata)
 RUN_OPTIONS := [RUN_ITEMS]cliargs.Option_Spec {
 	{long = "authorize-launch", arity = .Flag},
 	{long = "claude", arity = .Value},
@@ -31,16 +32,20 @@ RUN_OPTIONS := [RUN_ITEMS]cliargs.Option_Spec {
 	{long = "prompt-stdin", arity = .Flag},
 }
 
+@(private, rodata)
 TOP_OPTIONS := [1]cliargs.Option_Spec{{long = "version", arity = .Flag}}
 
+@(private)
 run_spec :: proc "contextless" () -> cliargs.Command_Spec {
 	return cliargs.Command_Spec{options = RUN_OPTIONS[:], remote = {}, max_positionals = 0}
 }
 
+@(private)
 top_spec :: proc "contextless" () -> cliargs.Command_Spec {
 	return cliargs.Command_Spec{options = TOP_OPTIONS[:], remote = {}, max_positionals = 2}
 }
 
+@(private)
 usage_decision :: proc "contextless" (s: Stop) -> Decision {
 	return Decision{kind = .Usage, stop = s}
 }
@@ -53,6 +58,7 @@ decide :: proc(args: []string, buf: []cliargs.Item) -> Decision {
 	return decide_top(args, buf)
 }
 
+@(private)
 decide_top :: proc(args: []string, buf: []cliargs.Item) -> Decision {
 	spec := top_spec()
 	p := cliargs.parse(args, spec, buf)
@@ -69,6 +75,7 @@ decide_top :: proc(args: []string, buf: []cliargs.Item) -> Decision {
 	return usage_decision(.Unknown_Command)
 }
 
+@(private)
 find_item :: proc "contextless" (items: []cliargs.Item, opt: int) -> (item: cliargs.Item, found: bool) {
 	for it in items {
 		if int(it.opt) == opt && it.kind != .Positional {
@@ -78,10 +85,12 @@ find_item :: proc "contextless" (items: []cliargs.Item, opt: int) -> (item: clia
 	return {}, false
 }
 
+@(private)
 absolute :: proc "contextless" (s: string) -> bool {
 	return len(s) > 0 && s[0] == '/'
 }
 
+@(private)
 decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 	spec := run_spec()
 	p := cliargs.parse(tail, spec, buf)

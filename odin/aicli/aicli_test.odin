@@ -872,3 +872,110 @@ test_execute_provider_text_never_reaches_stderr :: proc(t: ^testing.T) {
 	testing.expect(t, !contains(err_of(&p), "/c"), "path withheld")
 	testing.expect_value(t, out_of(&p), "")
 }
+
+// --- F3: stdin buffer allocation failure --------------------------------------------
+
+@(private = "file")
+failing_alloc_proc :: proc(
+	allocator_data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]byte,
+	mem.Allocator_Error,
+) {
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		return nil, .Out_Of_Memory
+	}
+	return nil, nil
+}
+
+@(test)
+test_execute_stdin_buffer_allocation_failure :: proc(t: ^testing.T) {
+	args := []string{"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--prompt-stdin"}
+	p := new_probe()
+	p.input = "never read"
+	failing := mem.Allocator{procedure = failing_alloc_proc, data = nil}
+	code := execute(args, host_of(&p), failing)
+	testing.expect_value(t, code, 1)
+	testing.expect_value(t, p.runs, 0)
+	testing.expect_value(t, p.reads, 0)
+	testing.expect(t, p.disarms >= 1, "signal handlers were disarmed")
+	testing.expect_value(t, out_of(&p), "")
+	testing.expect(t, contains(err_of(&p), "noko: error: "), "fixed error line")
+	testing.expect(t, !contains(err_of(&p), "never read"), "no prompt bytes in diagnostics")
+}
+
+// --- F3/F2: direct-import boundary and encapsulation, over the embedded sources -----
+
+@(private = "file")
+PRODUCTION_SOURCES := [?]string {
+	#load("decide.odin", string),
+	#load("host_darwin.odin", string),
+	#load("machine.odin", string),
+	#load("render.odin", string),
+	#load("run.odin", string),
+	#load("types.odin", string),
+}
+
+@(test)
+test_production_sources_have_no_forbidden_direct_imports :: proc(t: ^testing.T) {
+	// deps.py checks the transitive closure only; Miko is reachable through
+	// ../adapter, so the direct edges are pinned here (design section 2).
+	forbidden := [?]string {
+		"\"../../vendor/miko/claude\"",
+		"\"../../vendor/miko/process\"",
+		"\"../../vendor/miko/wire\"",
+		"\"core:os\"",
+		"\"core:net\"",
+		"\"core:sys/posix\"",
+		"\"core:sys/darwin\"",
+		"\"core:c/libc\"",
+	}
+	for src, k in PRODUCTION_SOURCES {
+		testing.expectf(t, contains(src, "package aicli"), "source %d is not package aicli", k)
+		for bad in forbidden {
+			testing.expectf(t, !contains(src, bad), "source %d imports %s", k, bad)
+		}
+	}
+}
+
+@(test)
+test_option_tables_are_private_and_read_only :: proc(t: ^testing.T) {
+	src := PRODUCTION_SOURCES[0]
+	testing.expect(t, contains(src, "@(private, rodata)\nRUN_OPTIONS :="), "RUN_OPTIONS private rodata")
+	testing.expect(t, contains(src, "@(private, rodata)\nTOP_OPTIONS :="), "TOP_OPTIONS private rodata")
+	helpers := [?]string {
+		"@(private)\nrun_spec :: proc",
+		"@(private)\ntop_spec :: proc",
+		"@(private)\nusage_decision :: proc",
+		"@(private)\ndecide_top :: proc",
+		"@(private)\nfind_item :: proc",
+		"@(private)\nabsolute :: proc",
+		"@(private)\ndecide_run :: proc",
+	}
+	for h in helpers {
+		testing.expectf(t, contains(src, h), "helper not private: %s", h)
+	}
+	// The consent option is still a value-less flag.
+	testing.expect_value(t, RUN_OPTIONS[OPT_AUTHORIZE].long, "authorize-launch")
+	testing.expect_value(t, RUN_OPTIONS[OPT_AUTHORIZE].arity, cliargs.Arity.Flag)
+}
+
+// --- F5: the detail line follows every failing dispatched run -----------------------
+
+@(test)
+test_execute_unverified_without_reason_prints_detail :: proc(t: ^testing.T) {
+	o := ok_outcome()
+	o.stop = .Absent
+	o.unknown_outcome = true
+	run_with(t, o, 1, "noko: detail: reason=None kind=")
+
+	o = ok_outcome()
+	o.cleanup_failed = true
+	run_with(t, o, 1, "noko: detail: reason=None kind=")
+}

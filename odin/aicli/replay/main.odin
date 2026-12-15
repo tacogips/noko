@@ -279,12 +279,15 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
 	if e.code != "None" {
 		_ = enum_of(cliargs.Code, e.code, "unknown expected code") or_return
 	}
-	if e.launches < 0 || e.stdin_reads < 0 || e.limit_ms < 0 || e.faults < 0 || e.prompt_len < 0 || e.deadline_ms < 0 {
-		return e, fault("negative expected number")
-	}
 	e.req_ok = get_bool(row, "reqOk") or_return
 	e.prompt_len = get_int(row, "promptLen") or_return
 	e.deadline_ms = get_int(row, "deadlineMs") or_return
+	if e.launches < 0 || e.stdin_reads < 0 || e.limit_ms < 0 || e.faults < 0 || e.prompt_len < 0 || e.deadline_ms < 0 {
+		return e, fault("negative expected number")
+	}
+	if e.exit_code < -1 || e.exit_code > 255 {
+		return e, fault("expected exit code out of range")
+	}
 	return
 }
 

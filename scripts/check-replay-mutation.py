@@ -49,11 +49,16 @@ if package == "odin/aicli":
     trace["states"] = trace["states"][:1]
     row = trace["states"][0]
     for name in ("stop", "stdout", "consent", "source", "reason", "code",
-                 "bytes", "budget", "elapsed"):
-        numeric = name in ("bytes", "budget", "elapsed")
-        record = row["inp"] if numeric else row
+                 "bytes", "budget", "elapsed", "promptLen", "deadlineMs", "exitCode",
+                 "launches", "stdinReads", "faults", "limitMs"):
+        is_operand = name in ("bytes", "budget", "elapsed")
+        record = row["inp"] if is_operand else row
         saved = record[name]
-        record[name] = {"#bigint": "-1"} if numeric else "SYNTHETIC-CLI-MARKER"
+        # exitCode is -1 until Done. Other counts must be nonnegative.
+        if isinstance(saved, dict) and "#bigint" in saved:
+            record[name] = {"#bigint": "-2" if name == "exitCode" else "-1"}
+        else:
+            record[name] = "SYNTHETIC-CLI-MARKER"
         path = work / f"invalid-{name}.itf.json"
         path.write_text(json.dumps(trace))
         reject(path, "DECODE")
