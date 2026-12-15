@@ -26,14 +26,14 @@ BIN = sys.argv[1]
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from odin_paths import scratch_dir
+from odin_paths import build_dir
 (ROOT / ".raven" / "noko-aicli").mkdir(parents=True, exist_ok=True)
 WORK = Path(tempfile.mkdtemp(prefix="check-", dir=ROOT / ".raven" / "noko-aicli"))
 
 # Resolve against the real home before constructing any child environment.
 # The executable is a verification artifact. Disposable child homes, logs
-# and working directories belong in the checkout's private build temp area.
-TMP = scratch_dir(ROOT)
+# and working directories belong in the checkout's hashed build directory.
+TMP = build_dir(ROOT)
 CHILDREN = tempfile.TemporaryDirectory(prefix="ai-check-", dir=TMP)
 CHILD_ROOT = Path(CHILDREN.name)
 

@@ -33,7 +33,7 @@ BIN = sys.argv[1]
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from odin_paths import scratch_dir
+from odin_paths import build_dir
 MARKER = "SYNTHETIC-PDF-MARKER"
 BASE = ROOT / ".raven" / "noko-pdfcli"
 BASE.mkdir(parents=True, exist_ok=True)
@@ -47,7 +47,7 @@ STARTED = time.monotonic()
 # Children get an absolute private temporary directory under the Odin build
 # root, resolved before any HOME override, never one at the home root. The
 # canary HOME is a nonexistent subpath inside it.
-TMP_ROOT = scratch_dir(ROOT)
+TMP_ROOT = build_dir(ROOT)
 RUN_TMP = tempfile.TemporaryDirectory(prefix="pdf-check-", dir=TMP_ROOT)
 RUN_DIR = Path(RUN_TMP.name).resolve()
 PARENT_ENV = {
