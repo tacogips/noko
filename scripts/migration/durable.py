@@ -60,6 +60,15 @@ LANES = {
         crash boundaries, CLI and server integration. May edit odin/cmd/noko, planhost
         and flowapi integration files. Never execute database input as a command.""",
     },
+    "quota": {
+        "agentquota": """Implement bounded subscription usage acquisition and normalization
+        in odin/agentquota. Follow docs/migration/implementation-order.md agentquota.
+        Exercise Claude, Codex, Gemini, Antigravity, Muse and Kiro via a real public
+        consumer with offline process and response fixtures. Keep account, route,
+        window, units and freshness distinct. No cost inference or process-wide cache.
+        Include cancellation, supersession, expired grant and unknown reset tests.
+        Do not depend on unfinished agentusage. CLI and service remain separate joins.""",
+    },
     "providers": {
         "agentpolicy": """Follow docs/migration/runtime.md R4. Build a production policy
         package and consumer using vendor/miko/agent. Inventory all Rust vendor variants

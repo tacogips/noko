@@ -43,6 +43,12 @@ For each package use [the plan](../../docs/migration/README.md) to select
 operator journeys. Link the historical requirement, proposed replacement,
 actual caller, fixture and result. Preserve the user outcome when replacing
 old wire formats, commands or storage layouts. Keep unsupported journeys
-open across lane approvals. The three queues cover recovery, authoring and
-agent routing. Connectors, remote workers and operator surfaces have separate
+open across lane approvals. The four queues cover recovery, authoring and
+agent routing and subscription windows. Connectors, remote workers and operator surfaces have separate
 acceptance criteria.
+
+Use `NOKO_LANE=quota sh scripts/migration/start.sh` in a fourth checkout
+for agentquota. Its public fixture consumer can run independently of the
+per-turn ledger. Keep this checkout off the CLI and service files until
+the [consumer checks](../../docs/migration/implementation-order.md#agentquota)
+can run on the combined branch.

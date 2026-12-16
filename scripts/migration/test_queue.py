@@ -31,6 +31,10 @@ def check():
                 assert "docs/migration/recovery-cases.md" in prompt
                 assert "EVIDENCE_ROOT" not in prompt
                 assert "odin/" + pkg in prompt and "PACKAGE" not in prompt
+                if pkg == "agentquota":
+                    for route in ("Claude", "Codex", "Gemini", "Antigravity", "Muse", "Kiro"):
+                        assert route in prompt
+                    assert "implementation-order.md agentquota" in prompt
                 if key == "implement":
                     assert "Create missing Odin source files directly" in prompt
                     assert "leave acceptance false" in prompt
