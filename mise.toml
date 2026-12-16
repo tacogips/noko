@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:runstate"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -250,3 +250,22 @@ python -B odin/flowapi/check.py
 description = "Check local execution, authorization, ticket settlement and ordered joins"
 depends = ["noko:raven", "verify:packages"]
 run = "python -B odin/flowrun/check.py"
+
+[tasks."test:runstate"]
+description = "Verify durable ticket recovery, interrupted commits and the replay contract"
+depends = ["noko:raven", "verify:packages"]
+run = '''
+set -eu
+sh scripts/verify-design.sh runstate check
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstate/replay --require odin/runstate --require vendor/raven/quint-odin
+work=$(mktemp -d .raven/runstate-native.XXXXXXXX)
+for mode in none speed; do
+  odin test odin/runstate -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode"
+done
+.raven/raven quint check odin/runstate/model.qnt
+RAVEN_RUNNER=odin/runstate/replay .raven/raven quint test odin/runstate/model.qnt safe 1000 60 12345
+python -B odin/runstate/check.py
+sh scripts/verify-design.sh runstate check
+'''

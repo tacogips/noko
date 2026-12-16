@@ -33,7 +33,7 @@ rebuild :: proc(
 }
 
 terminal_result :: proc(s: ^Workspace) -> (Terminal, string, bool) {
-	if s == nil || s.revision == 0 || s.terminal.cause == .None {return {}, "", false}
+	if s == nil || s.revision == 0 || s.terminal.cause == .None || s.input.size > len(s.text) {return {}, "", false}
 	if s.terminal.cause != .Succeeded {return s.terminal, "", true}
 	return s.terminal, string(s.text[:s.input.size]), true
 }

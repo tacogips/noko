@@ -102,7 +102,7 @@ create :: proc(out: ^Workspace, plan: ^fr.Plan, header: Header) -> bool {
 }
 
 receipt :: proc(s: ^Workspace, ticket: fr.Ticket) -> (Receipt, bool) {
-	if s == nil || s.revision == 0 || ticket.serial == 0 || ticket.serial > s.scheduler.used {return {}, false}
+	if s == nil || s.revision == 0 || ticket.serial == 0 || ticket.serial > s.scheduler.used || ticket.serial > len(s.receipts) {return {}, false}
 	r := s.receipts[ticket.serial-1]
 	if r.ticket != ticket || r.disposition == .Absent {return {}, false}
 	return r, true
@@ -120,7 +120,7 @@ result_ref :: proc(data: []u8) -> (result: Ref) {
 
 // Borrow only until workspace reuse. Never use a view as dispatch authority.
 reservation_input :: proc(s: ^Workspace, plan: ^fr.Plan, key: Key) -> (kind: fr.Node_Kind, input: string, ok: bool) {
-	if s == nil || s.revision == 0 || plan == nil || !plan.admitted {return {}, "", false}
+	if s == nil || s.revision == 0 || plan == nil || !plan.admitted || s.active_n < 0 || s.active_n > len(s.active) || s.input.size > len(s.text) {return {}, "", false}
 	_, live := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], key, .Reserved)
 	if !live {return {}, "", false}
 	return fr.plan_node_kind(plan, key.ticket.step), input_for(s, plan, key.ticket), true
@@ -174,12 +174,12 @@ join_items :: proc(s: ^Workspace, n: u32) -> bool {
 // Views borrow the workspace and expire when it is reused. They convey no
 // dispatch authority; only a freshly committed Dispatch does that.
 active_view :: proc(s: ^Workspace) -> []Active {
-	if s == nil {return nil}
+	if s == nil || s.revision == 0 || s.active_n < 0 || s.active_n > len(s.active) {return nil}
 	return s.active[:s.active_n]
 }
 
 terminal_view :: proc(s: ^Workspace) -> (Terminal, bool) {
-	if s == nil || s.terminal.cause == .None {return {}, false}
+	if s == nil || s.revision == 0 || s.terminal.cause == .None {return {}, false}
 	return s.terminal, true
 }
 
@@ -189,6 +189,6 @@ head_revision :: proc(s: ^Workspace) -> u64 {
 }
 
 input_view :: proc(s: ^Workspace) -> []u8 {
-	if s == nil {return nil}
+	if s == nil || s.revision == 0 || s.input.size > len(s.text) {return nil}
 	return s.text[:s.input.size]
 }

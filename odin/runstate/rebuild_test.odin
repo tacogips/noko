@@ -36,6 +36,15 @@ check_prefix :: proc(t: ^testing.T, j: ^Journal, plan: ^fr.Plan, current: ^Works
 	j.cursor = 0
 	_, forged := rebuild(a, b, plan, current.header, current.header.identity, current.revision, read_next, j)
 	testing.expect(t, !forged && a.revision == 0 && b.revision == 0)
+	revoked_workspaces := [2]^Workspace{a, b}
+	for revoked in revoked_workspaces {
+		testing.expect(t, head_revision(revoked) == 0 && len(active_view(revoked)) == 0 && len(input_view(revoked)) == 0)
+		_, has_terminal := terminal_view(revoked)
+		_, _, has_result := terminal_result(revoked)
+		_, has_receipt := receipt(revoked, current.active[0].key.ticket)
+		_, _, has_reservation := reservation_input(revoked, plan, current.active[0].key)
+		testing.expect(t, !has_terminal && !has_result && !has_receipt && !has_reservation)
+	}
 	j.records[last].revision -= 1
 	j.cursor = 0
 	_, surplus := rebuild(a, b, plan, current.header, current.header.identity, current.revision-1, read_next, j)
