@@ -117,6 +117,16 @@ def main():
     if len(ids) != len(rows) or set(frozen["ids"]) - ids or set(frozen["surface_cli"]) - ids:
         raise ValueError("duplicate or missing historical capability")
     output("capabilities", "legacy_id rust_disposition reason ledger routes rust_targets rust_tests", rows, args.write)
+    # Manual assignments. Rebuilding the inventory cannot silently drop a journey.
+    with (OUT / "deferred.tsv").open() as stream:
+        deferred = list(csv.DictReader(stream, delimiter="\t"))
+    expected = sorted(row[0] for row in rows if row[2] == "deferred_phase8")
+    if sorted(row["legacy_id"] for row in deferred) != expected:
+        raise ValueError("missing, duplicate or extraneous deferred capability")
+    gates = re.findall(r"^\| ([a-z]+) \|", (OUT / "deferred.md").read_text(), re.M)
+    if sorted(set(row["journey"] for row in deferred)) != sorted(gates):
+        raise ValueError("unmapped or duplicate acceptance journey")
+    print("deferred capabilities", len(deferred), "journeys", len(gates))
     gaps = ledger("gaps.toml")["gap"]
     # Rationale lives in comments immediately above each [[gap]] table.
     raw = sources["testdata/audit/gaps.toml"].splitlines()

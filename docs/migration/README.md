@@ -28,6 +28,8 @@ an authoring registry or a production server.
 | Restore integrations by operation | 60 binary directories, 22 plugin families, 43 skills | [Connector matrix](connectors.md). Deliver PDF and storage first. Then shared authentication, productivity, communication, social, marketing and Apple operations. Account for reads, writes, deletes and admin separately |
 | Deliver operator interfaces | 42 CLI roots, including aliases. The Rust desktop was a prototype | [Surface matrix](surfaces.md). Use real domain services in terminal, voice, web and desktop. Share Emaki controls, keep platform rendering in Gekko |
 
+[Postponed application work](deferred.md) assigns all 61 historical Phase 8 exclusions to 14 acceptance journeys.
+
 ## Work order and ownership
 
 1. Freeze a runnable local baseline. Keep each Rust oracle tied to the
