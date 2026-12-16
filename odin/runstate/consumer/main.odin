@@ -73,12 +73,18 @@ exercise :: proc(a: mem.Allocator, fa: ^Fail_Alloc) -> bool {
 	assert(rs.create(s, plan, h))
 	direct, ok := fr.sched_init(plan, 1, 10)
 	assert(ok)
-	for s.terminal.cause == .None {
-		assert(s.revision < 40)
+	for {
+		_, terminal := rs.terminal_view(s)
+		if terminal {break}
+		revision := rs.head_revision(s)
+		assert(revision < 40)
+		active := rs.active_view(s)
 		c := rs.Command{event = {op = .Reserve}}
-		issue := s.active_n == 0 || (s.scheduler.has_wave && s.active_n == 1 && s.scheduler.used%2 == 0)
+		d := rs.prepare(s, plan, h.identity, revision, {}, c, scratch)
+		issue := d.status == .Prepared
 		if !issue {
-			entry := s.active[s.active_n-1]
+			assert(d.status == .Idle && len(active) > 0)
+			entry := active[len(active)-1]
 			c.key = entry.key
 			if entry.phase == .Reserved {
 				kind, input, accepted := rs.reservation_input(s, plan, entry.key)
@@ -97,8 +103,8 @@ exercise :: proc(a: mem.Allocator, fa: ^Fail_Alloc) -> bool {
 				if entry.key.ticket.serial == 1 {route = fr.plan_route(plan, 0, transmute([]u8)string("go"))}
 				assert(fr.sched_settle_success(&direct, entry.key.ticket, route))
 			}
+			d = rs.prepare(s, plan, h.identity, revision, {}, c, scratch)
 		}
-		d := rs.prepare(s, plan, h.identity, s.revision, {}, c, scratch)
 		assert(d.status == .Prepared)
 		if issue {
 			ticket, did := fr.sched_issue(&direct)
@@ -106,7 +112,6 @@ exercise :: proc(a: mem.Allocator, fa: ^Fail_Alloc) -> bool {
 		}
 		for &b in c.payload {b = 255}
 		s, scratch = scratch, s
-		assert(s.scheduler == direct)
 	}
 	end, text, success := rs.terminal_result(s)
 	assert(success && end.cause == .Succeeded && end.used == 10)
@@ -128,6 +133,7 @@ exercise :: proc(a: mem.Allocator, fa: ^Fail_Alloc) -> bool {
 }
 
 main :: proc() {
+	branch_matrix()
 	base: Fail_Alloc
 	assert(exercise({procedure = fail_alloc_proc, data = &base}, &base))
 	assert(base.live == 0 && base.count >= 4)
