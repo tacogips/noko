@@ -26,6 +26,35 @@ test_crash_cut_dispatch_and_recovery :: proc(t: ^testing.T) {
 	testing.expect_value(t, res.status, Status.Prepared)
 	old := res.record.issued[0]
 	send := Command{event = {op = .Dispatch, key = old}}
+	// Every part of the worker key is an ownership fence. A forged key must
+	// remain stale even when a simultaneous sample would otherwise stop work.
+	saved := new(Workspace)
+	defer free(saved)
+	saved^ = reserved^
+	rejected_journal: Journal
+	rejected_journal.n = 1
+	rejected_journal.records[0] = res.record
+	for field in 0..<9 {
+		forged := old
+		switch field {
+		case 0: forged.identity.run_id += 1
+		case 1: forged.identity.definition[0] += 1
+		case 2: forged.identity.policy[0] += 1
+		case 3: forged.ticket.run_id += 1
+		case 4: forged.ticket.serial += 1
+		case 5: forged.ticket.step += 1
+		case 6: forged.ticket.wave += 1
+		case 7: forged.ticket.item += 1
+		case 8: forged.attempt += 1
+		}
+		decision := prepare(reserved, p, h.identity, 2, {now_ms = 50, cancel = true}, {event = {op = .Dispatch, key = forged}}, candidate)
+		testing.expectf(t, decision.status == .Stale && decision.record == (Record{}) && reserved^ == saved^, "forged key field %d", field)
+		// Reconstruct the durable prefix after each refusal, not merely the
+		// in-memory head, and verify that its reservation remains usable.
+		rejected_journal.cursor = 0
+		rebuilt, ok := rebuild(candidate, other, p, h, h.identity, 2, read_next, &rejected_journal)
+		testing.expectf(t, ok && rebuilt != nil && rebuilt^ == saved^, "rebuild after forged key field %d", field)
+	}
 	dis := prepare(reserved, p, h.identity, 2, {now_ms = 2}, send, dispatched)
 	testing.expect_value(t, dis.status, Status.Prepared)
 	// Loss before dispatch commit. Takeover replaces the reservation.

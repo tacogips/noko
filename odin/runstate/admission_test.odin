@@ -86,3 +86,34 @@ test_priority_dispatched_deadlines :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Admission must reject invalid durable identity and policy before publishing a head.
+@(test)
+test_create_rejects_invalid_headers :: proc(t: ^testing.T) {
+	json :: `{"format":"noko-local-v1","id":"test","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"x"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+	plan, code := fr.plan_compile(transmute([]u8)string(json), context.allocator)
+	testing.expect(t, code == .None && plan != nil)
+	if plan == nil {return}
+	defer fr.plan_release(&plan)
+	valid := Header{identity = {run_id = 1, definition = {0 = 1}, policy = {0 = 1}}, limit = 1, deadline_ms = 1}
+	testing.expect(t, header_valid(valid))
+	testing.expect(t, !create(nil, plan, valid))
+	out := new(Workspace)
+	defer free(out)
+	testing.expect(t, !create(out, nil, valid) && head_revision(out) == 0)
+	for variant in 0..<8 {
+		h := valid
+		switch variant {
+		case 0: h.identity.run_id = 0
+		case 1: h.identity.definition = {}
+		case 2: h.identity.policy = {}
+		case 3: h.limit = 0
+		case 4: h.limit = fr.MAX_BUDGET + 1
+		case 5: h.deadline_ms = 0
+		case 6: h.deadline_ms = fr.MAX_DEADLINE_MS + 1
+		case 7: h.stall_ms = fr.MAX_DEADLINE_MS + 1
+		}
+		out^ = {}
+		testing.expectf(t, !header_valid(h) && !create(out, plan, h) && head_revision(out) == 0, "invalid header %d", variant)
+	}
+}

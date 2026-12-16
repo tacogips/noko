@@ -173,3 +173,58 @@ test_all_commit_cuts :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// A failed blob staging operation occurs after the dispatch is durable but
+// before any completion is proposed. Takeover must preserve uncertainty.
+@(test)
+test_failed_staging_after_dispatch :: proc(t: ^testing.T) {
+	p, code := fr.plan_compile(transmute([]u8)string(CUT_PLAN), context.allocator)
+	testing.expect_value(t, code, fr.Code.None)
+	if p == nil {return}
+	defer fr.plan_release(&p)
+	q, qc := fr.plan_compile(transmute([]u8)string(CUT_PLAN), context.allocator)
+	testing.expect_value(t, qc, fr.Code.None)
+	if q == nil {return}
+	defer fr.plan_release(&q)
+	h := Header{identity = {run_id = 42, definition = {0 = 7}, policy = {0 = 5}}, limit = 4, deadline_ms = 500}
+	s, scratch, a, b := new(Workspace), new(Workspace), new(Workspace), new(Workspace)
+	defer free(s); defer free(scratch); defer free(a); defer free(b)
+	store := new(Cut_Store)
+	defer free(store)
+	testing.expect(t, create(s, p, h))
+	key: Key
+	for op, i in ([5]Operation{.Reserve, .Dispatch, .Complete, .Reserve, .Dispatch}) {
+		cmd := Command{event = {op = op}}
+		if op != .Reserve {cmd.key = key}
+		if op == .Complete {cmd.outcome = .Success}
+		d := prepare(s, p, h.identity, s.revision, {now_ms = u64(i+1)}, cmd, scratch)
+		testing.expect_value(t, d.status, Status.Prepared)
+		if d.status != .Prepared {return}
+		if op == .Reserve {key = d.record.issued[0]}
+		testing.expect(t, append_cut(store, 0, d, nil, .After))
+		s, scratch = scratch, s
+	}
+	// No completion record or result bytes are appended when staging fails.
+	store.epoch += 1
+	store.j.cursor = 0
+	head, ok := rebuild(a, b, q, h, h.identity, s.revision, read_next, &store.j)
+	testing.expect(t, ok && head^ == s^)
+	if !ok {return}
+	s^, scratch^ = {}, {}
+	for cmd in ([2]Command{{event = {op = .Complete, key = key, outcome = .Lost}}, {event = {op = .Stop, reason = .Internal}}}) {
+		d := prepare(head, q, h.identity, head.revision, {now_ms = 10}, cmd, scratch)
+		testing.expect_value(t, d.status, Status.Prepared)
+		end, output, terminal := terminal_result(scratch)
+		want := Cause.Ambiguous if cmd.op == .Complete else Cause.Internal
+		testing.expect(t, terminal && end.cause == want && output == "")
+		r, found := receipt(scratch, key.ticket)
+		testing.expect(t, found && r.disposition == .Uncertain)
+	}
+	d := prepare(head, q, h.identity, head.revision, {now_ms = 10}, {event = {op = .Recover}}, scratch)
+	testing.expect_value(t, d.status, Status.Prepared)
+	testing.expect(t, append_cut(store, 1, d, nil, .After))
+	end, output, terminal := terminal_result(scratch)
+	testing.expect(t, terminal && end.cause == .Ambiguous && output == "")
+	r, found := receipt(scratch, key.ticket)
+	testing.expect(t, found && r.disposition == .Uncertain && store.launches[key.ticket.serial] == 1)
+}

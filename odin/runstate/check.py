@@ -80,9 +80,10 @@ def verify():
             raise ValueError("consumer coverage changed "+mode)
         print(mode, "3200 priority decisions, 5 allocation failures and maximum fanout join passed", flush=True)
 
-    def baseline(name):
+    def baseline(name, selected=None):
         exe = build(stage/"replay", name)
-        if run(name, exe, *traces) != f"Replayed {len(traces)} traces (runstate) leaks=0 bad_frees=0\n".encode():
+        cases = traces if selected is None else [selected]
+        if run(name, exe, *cases) != f"Replayed {len(cases)} traces (runstate) leaks=0 bad_frees=0\n".encode():
             raise ValueError("incomplete replay "+name)
 
     baseline("optimized")
@@ -118,6 +119,8 @@ def verify():
         if expected not in run(label, out/"none-clean", probe, code=1).decode():
             raise ValueError("wrong rejection "+label)
     for name, (path, old, new, case, step, op) in CASES.items():
+        trace = out/(case+"_run.itf.json")
+        baseline(name+"-pristine", trace)
         source = stage/path
         original = source.read_text()
         if original.count(old) != 1:
@@ -125,7 +128,6 @@ def verify():
         source.write_text(original.replace(old, new))
         try:
             exe = build(stage/"replay", name)
-            trace = out/(case+"_run.itf.json")
             output = run(name, exe, trace, code=1).decode().splitlines()
             header = f"{trace} step {step} action {op} kind STATE_MISMATCH"
             if output[:1] != [header]:
@@ -138,7 +140,7 @@ def verify():
             source.write_text(original)
         if source.read_bytes() != (HERE/path).read_bytes():
             raise ValueError("source drift "+path)
-        baseline(name+"-restored")
+        baseline(name+"-restored", trace)
 
 
 if __name__ == "__main__":
