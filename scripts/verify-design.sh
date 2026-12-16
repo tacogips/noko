@@ -13,6 +13,12 @@ case "${1-}" in
   runstate) name=Runstate ;;
   runstore) name=Runstore ;;
   runhost) name=Runhost ;;
+  flowplan) name=Flowplan ;;
+  planhost) name=Planhost ;;
+  catalog) name=Catalog ;;
+  agentpolicy) name=Agentpolicy ;;
+  codexturn) name=Codexturn ;;
+  agentusage) name=Agentusage ;;
   *) echo "expected adapter, cliargs, aicli, pdfcli, flowgraph, flowapi or flowrun" >&2; exit 2 ;;
 esac
 pkg=odin/$1

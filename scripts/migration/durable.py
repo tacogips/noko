@@ -33,6 +33,50 @@ JOBS = {
     odin/cmd/noko and odin/flowrun implementation as well as odin/runhost. Preserve
     existing proofs, workflow verification and standalone run behavior.""",
 }
+LANES = {
+    "durable": JOBS,
+    "authoring": {
+        "flowplan": """Compile one immutable executable workflow plan shared by inspection,
+        admission and execution as described in docs/migration/runtime.md R1. Audit actual
+        odin/flowrun/plan.odin and odin/flowgraph first. Use one bounded parser, dense
+        indices, allocator-owned strings and explicit tagged edges. Resolve distinct node
+        and step identities, parameters, inheritance, guards, projections and requirements.
+        Never drop unsupported behavior. Require precise field diagnostics with no secrets.
+        Include an actual executable consumer comparing all supported examples, failure
+        precedence and adversarial limits against the real current runner. No fake scheduler.""",
+        "planhost": """Integrate flowplan across the production local workflow validate,
+        inspect, run and GraphQL views. Remove competing semantic parsers. The same input
+        must lead to the same admission result before an effect on all surfaces.
+        May edit odin/flowgraph, flowapi, flowrun and cmd/noko implementation in addition
+        to odin/planhost. Preserve existing acceptance gates. Add CLI and loopback
+        differential tests and use a synthetic launcher proving zero invalid dispatches.""",
+        "catalog": """Author and manage versioned workflow definitions through the common
+        compiler. Implement D39 registry semantics from docs/migration/runtime.md, include
+        import, export, list, update, compare, restore, delete and conflicting edits.
+        Isolate SQLite ownership behind a single writer. Use the existing macOS system
+        framework or a coordinator-pinned sqlite submodule. Include atomicity tests at
+        crash boundaries, CLI and server integration. May edit odin/cmd/noko, planhost
+        and flowapi integration files. Never execute database input as a command.""",
+    },
+    "providers": {
+        "agentpolicy": """Follow docs/migration/runtime.md R4. Build a production policy
+        package and consumer using vendor/miko/agent. Inventory all Rust vendor variants
+        and capability boundaries against RielaAdapters. Separate grants, routes, run
+        lifecycle, terminal evidence and accounting. No silent fallback, implicit discovery
+        or external calls. Reject unimplemented transports. Avoid a parallel copy of Miko.""",
+        "codexturn": """Expose Miko Codex as a real second route for both noko ai run and
+        workflow run. Use agentpolicy and Miko's existing Codex driver, including
+        cancellation, scoped environment, safe result and usage reporting. May edit
+        odin/adapter, aicli, cmd/noko and flowrun implementation. Use only offline
+        fixtures and fake executables for tests. Prove denial before child creation,
+        malformed event rejection, exactly one terminal result and no retry on ambiguity.""",
+        "agentusage": """Unify per-turn usage and cost reporting with a typed provider
+        ledger and stable operator view. Handle resets, corrections, partial data, unknown
+        price and duplicate terminal events without double charging. Integrate through
+        adapter, aicli and flowrun. Test real CLI paths against independent fixtures.""",
+    },
+}
+JOBS = LANES[os.environ.get("NOKO_LANE", "durable")]
 COMMON = """Work from the Noko root. Read AGENTS.md, Odin and Raven skills and odin/flowrun/design.md.
 Use .raven/reference/{design-docs,impl-plans,crates/core,Sources/RielaCore} for intent,
 including Rust session/runner and Riela recovery and persistence. Prefer idiomatic Odin
