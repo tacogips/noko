@@ -1,0 +1,288 @@
+source	key	journey
+capabilities	subsystem:CRielaPrivateWorker	worker
+capabilities	subsystem:CRielaPublicWeb	service
+capabilities	subsystem:CRielaSQLite3	store
+capabilities	subsystem:CRielaXML2	connector
+capabilities	subsystem:RielaApp	shell
+capabilities	subsystem:RielaKaibaAddons	search
+capabilities	subsystem:RielaKaibaSupport	search
+capabilities	unit:noko-app	shell
+capabilities	binary:noko-app	shell
+capabilities	subsystem:RielaAdapters	provider
+capabilities	subsystem:RielaWork	handover
+capabilities	subsystem:RielaObservability	observe
+capabilities	subsystem:RielaViewer	shell
+capabilities	subsystem:RielaCore	plan
+capabilities	subsystem:RielaAppSupport	shell
+capabilities	subsystem:RielaJavaScript	plan
+capabilities	subsystem:RielaVersion	release
+capabilities	vemna-feature:core-a.md:7. Dynamic workflow policy	plan
+capabilities	vemna-feature:core-b.md:10. Workflow requirements (backend + environment)	plan
+capabilities	vemna-feature:core-b.md:11. Workflow inheritance (derived workflows via `extends`)	plan
+capabilities	vemna-feature:core-b.md:19. Runtime capability preflight (unsupported workflow features)	plan
+capabilities	vemna-feature:runtime-libs.md:J1: JavaScript boolean expression evaluator	plan
+capabilities	vemna-feature:runtime-libs.md:V1: Embedded version constant	release
+capabilities	vemna-feature:services.md:Component: CRielaXML2 (libxml2 module map) - dropped	connector
+capabilities	vemna-feature:services.md:Component: Telemetry and standard streams (RielaObservability)	observe
+capabilities	vemna-feature:services.md:Component: Kaiba modules (out of scope, reference only)	search
+capabilities	vemna-feature:README.md:Inventory file format	release
+capabilities	vemna-feature:README.md:Port scope (from the project owner)	release
+capabilities	vemna-feature:runtime-libs.md:Risks and hard parts: RielaSQLite, RielaMemory, RielaJavaScript, RielaVersion	store
+capabilities	vemna-feature:core-b.md:Detail: risks for components 18-25	plan
+capabilities	vemna-feature:core-b.md:Detail: risks for components 2-6	plan
+capabilities	vemna-feature:core-b.md:Detail: risks for components 7-11	plan
+capabilities	vemna-feature:core-b.md:20. Swift deletion / packaging readiness (TypeScript-to-Swift migration bookkeeping)	release
+capabilities	vemna-feature:core-b.md:Detail: components 18-25	plan
+capabilities	vemna-feature:core-b.md:Detail: components 2-6	plan
+capabilities	vemna-feature:core-b.md:Detail: components 7-11	plan
+capabilities	vemna-feature:runtime-libs.md:W10: Handover packet pipeline (build, redact, render, collect deliverables, seal, sink protocols)	handover
+capabilities	vemna-feature:runtime-libs.md:W2: Pure decision logic (guards, directors, applier, completion, finding merge)	handover
+capabilities	vemna-feature:runtime-libs.md:W6: Attempt reservation, launch fence, cancellation, leases, director reissue, adoption	handover
+capabilities	vemna-feature:runtime-libs.md:W8: Handover records, handover requests, answers, takeover and orphan fencing	handover
+capabilities	vemna-feature:core-b.md:12. Workflow instances (model, resolver, store file)	plan
+capabilities	vemna-feature:core-b.md:16. Branch expression evaluation and input filter evaluation	plan
+capabilities	vemna-feature:core-a.md:Input filters (`+InputFilters`)	plan
+capabilities	vemna-feature:runtime-libs.md:W1: Identifiers and domain model (Codable records)	handover
+capabilities	vemna-feature:runtime-libs.md:RielaSQLite, RielaMemory, RielaJavaScript, RielaVersion	store
+capabilities	vemna-feature:runtime-libs.md:RielaWork	handover
+capabilities	vemna-feature:runtime-libs.md:RielaWorkflowRegistry	catalog
+capabilities	vemna-feature:app-web.md:A. RielaApp (Swift executable target `RielaApp`)	shell
+capabilities	vemna-feature:app-web.md:A1. App lifecycle, status item and menu (AppKit)	shell
+capabilities	vemna-feature:app-web.md:A2. Single-instance ownership and local control host	shell
+capabilities	vemna-feature:app-web.md:A9. Legacy native AppKit windows (unreachable in production)	shell
+capabilities	vemna-feature:app-web.md:D. Web UI (`web/`)	shell
+capabilities	vemna-feature:app-web.md:E. Packaging scripts	release
+capabilities	vemna-feature:app-web.md:S2. App settings, launch options, small utilities	shell
+capabilities	vemna-feature:app-web.md:S6. Instance reload, cancel and execution projection	observe
+capabilities	vemna-feature:app-web.md:T1. Process entry, stdio bridge, window control	shell
+capabilities	vemna-feature:app-web.md:T3. Passkey login launcher	shell
+capabilities	vemna-feature:app-web.md:T4. Startup window fitting	shell
+capabilities	vemna-feature:delta-53f3a229.md:2.5 Pairing and remotes	pair
+capabilities	vemna-feature:delta-53f3a229.md:2.7 Workflow-editor generation chat removed	plan
+capabilities	vemna-feature:delta-53f3a229.md:3.2 Ask Riela: RielaCore/Ask (10 files), RielaCLI/Ask (32 files), RielaAdapters additions (3 files)	ask
+capabilities	vemna-feature:delta-53f3a229.md:Ask actions: proposal validation, confirm/dismiss, mutation surface, workflow apply	ask
+capabilities	vemna-feature:delta-53f3a229.md:Ask domain model, limits, tool descriptors, rounds protocol, citations (RielaCore)	ask
+capabilities	vemna-feature:delta-53f3a229.md:Ask panel	ask
+capabilities	vemna-feature:delta-53f3a229.md:Ask slice	ask
+capabilities	vemna-feature:delta-53f3a229.md:Ask tools: executor, read surface, redaction, retain key	ask
+capabilities	vemna-feature:delta-53f3a229.md:Ask turn engine (host, service, runtime, execution, policy, prompt)	ask
+capabilities	vemna-feature:delta-53f3a229.md:Long-poll activity model	observe
+capabilities	vemna-feature:delta-53f3a229.md:Markdown component	shell
+capabilities	vemna-feature:delta-53f3a229.md:Models view	provider
+capabilities	vemna-feature:delta-53f3a229.md:Remote switcher	pair
+capabilities	vemna-feature:delta-53f3a229.md:Routes and shell	shell
+capabilities	vemna-feature:delta-53f3a229.md:Run view changes	observe
+capabilities	vemna-feature:delta-53f3a229.md:The optional `remote` argument	pair
+capabilities	vemna-feature:delta-53f3a229.md:Workflow editor changes	plan
+capabilities	vemna-feature:delta-53f3a229.md:docs/ask.md (159 lines, added)	ask
+capabilities	vemna-feature:delta-53f3a229.md:examples/ask-run-status (7 files, added)	ask
+capabilities	vemna-feature:infra.md:RielaApp launch flags (from README)	shell
+capabilities	vemna-feature:app-web.md:A10. Kaiba touchpoints inside RielaApp (excluded)	search
+capabilities	vemna-feature:app-web.md:S10. Kaiba support (excluded)	search
+capabilities	vemna-feature:app-web.md:F. Design docs (constraints and status)	release
+capabilities	vemna-feature:app-web.md:Open questions for the project owner	release
+capabilities	vemna-feature:app-web.md:Porting order	release
+capabilities	vemna-feature:app-web.md:Recommended shape of the Wails app	shell
+capabilities	vemna-feature:app-web.md:Risks and hard parts	release
+capabilities	vemna-feature:delta-53f3a229.md:10.1 Impact table	release
+capabilities	vemna-feature:delta-53f3a229.md:10.2 Plan files to amend or add	release
+capabilities	vemna-feature:delta-53f3a229.md:10.3 Suggested order for the delta work	release
+capabilities	vemna-feature:delta-53f3a229.md:10.4 Notes for port plans, by slice	release
+capabilities	vemna-feature:delta-53f3a229.md:11.4 Coverage check against the existing inventories	release
+capabilities	vemna-feature:delta-53f3a229.md:5.1 Deleted source files	release
+capabilities	vemna-feature:delta-53f3a229.md:5.2 Deleted test and web files	release
+capabilities	vemna-feature:delta-53f3a229.md:5.3 Declarations that moved without a file rename	release
+capabilities	vemna-feature:delta-53f3a229.md:5.4 Removed surface without a file deletion	release
+capabilities	vemna-feature:delta-53f3a229.md:Root field totals	release
+capabilities	vemna-feature:delta-53f3a229.md:Web test and tooling totals	release
+capabilities	vemna-feature:delta-53f3a229.md:design-docs additions	release
+capabilities	vemna-feature:delta-53f3a229.md:impl-plans additions	release
+capabilities	vemna-feature:delta-53f3a229.md:4.1 RielaCore (18 files)	plan
+capabilities	vemna-feature:delta-53f3a229.md:4.2 RielaAdapters (2 files)	provider
+capabilities	vemna-feature:delta-53f3a229.md:4.3 RielaCLI (30 files)	release
+capabilities	vemna-feature:delta-53f3a229.md:4.4 RielaGraphQL (9 files)	service
+capabilities	vemna-feature:delta-53f3a229.md:4.5 RielaServer (1 file)	service
+capabilities	vemna-feature:delta-53f3a229.md:4.6 RielaWorkflowRegistry (4 files)	catalog
+capabilities	vemna-feature:delta-53f3a229.md:4.7 RielaApp and RielaAppSupport (8 files)	shell
+capabilities	vemna-feature:infra.md:Products	release
+capabilities	vemna-feature:infra.md:Targets	release
+capabilities	vemna-feature:delta-53f3a229.md:README.md (+40/-13)	release
+capabilities	vemna-feature:delta-53f3a229.md:RielaAdaptersTests	provider
+capabilities	vemna-feature:delta-53f3a229.md:RielaAppSupportTests	shell
+capabilities	vemna-feature:delta-53f3a229.md:RielaCLITests	release
+capabilities	vemna-feature:delta-53f3a229.md:RielaCoreTests	plan
+capabilities	vemna-feature:delta-53f3a229.md:RielaGraphQLTests	service
+capabilities	vemna-feature:delta-53f3a229.md:RielaServerTests	service
+capabilities	vemna-feature:delta-53f3a229.md:examples/README.md (+3/-0)	release
+capabilities	vemna-feature:delta-agy.md:Effect on vemna	provider
+capabilities	vemna-feature:delta-53f3a229.md:Golden-vector candidates for the Go port (collected)	release
+capabilities	vemna-feature:delta-53f3a229.md:Tests/RielaCLITests/RielaExampleCatalog.swift expectations	release
+capabilities	vemna-feature:delta-53f3a229.md:2.9 Consolidated surface delta, by slice	release
+capabilities	vemna-feature:infra.md:`design-docs/specs/` by subsystem	release
+capabilities	vemna-feature:delta-53f3a229.md:Web, tests and examples slice	release
+capabilities	vemna-feature:infra.md:Test strategy: reuse riela assets as cross-implementation conformance fixtures	release
+capabilities	vemna-feature:infra.md:Router subcommands (28): gateway	connector
+capabilities	vemna-feature:infra.md:Router subcommands (28): kaiba	search
+capabilities	vemna-feature:infra.md:Router subcommands (28): pre-router worker	release
+capabilities	vemna-feature:delta-53f3a229.md:New Query fields (16): pairingGrants	pair
+capabilities	vemna-feature:delta-53f3a229.md:New Query fields (16): remotes	pair
+capabilities	vemna-feature:delta-53f3a229.md:New Query fields (16): askConversations	ask
+capabilities	vemna-feature:delta-53f3a229.md:New Query fields (16): askConversation	ask
+capabilities	vemna-feature:delta-53f3a229.md:New Query fields (16): askActivity	ask
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): createBot	bot
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): updateBot	bot
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): setBotPaused	bot
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): removeBot	bot
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): setBotListState	bot
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): answerBotRequest	bot
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): updateBotMemory	bot
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): undoBotMemoryChange	bot
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): captureBotFeedback	bot
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): runBotJob	bot
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): decideBotSuggestion	bot
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): mintPairingCode	pair
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): revokePairingGrant	pair
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): addRemote	pair
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): removeRemote	pair
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): useRemote	pair
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): startAsk	ask
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): sendAskMessage	ask
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): cancelAsk	ask
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): confirmAskAction	ask
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): dismissAskAction	ask
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25): removeAskConversation	ask
+capabilities	vemna-feature:delta-53f3a229.md:New types (92): fields and types: Pairing (5)	pair
+capabilities	vemna-feature:delta-53f3a229.md:New types (92): fields and types: Remotes (5)	pair
+capabilities	vemna-feature:delta-53f3a229.md:New types (92): fields and types: Ask (20)	ask
+capabilities	vemna-feature:gateways-a.md:Envelope, errors and the SDK protocol	connector
+capabilities	vemna-feature:gateways-a.md:JSON value and variable type check	connector
+capabilities	vemna-feature:gateways-b.md:C17. Platform shim (C)	connector
+capabilities	vemna-feature:gateways-c.md:Credential environment variables (names only)	connector
+capabilities	vemna-feature:gateways-c.md:Platform notes	connector
+capabilities	vemna-feature:app-web.md:B. RielaAppSupport (Swift library target, shared with RielaCLI)	shell
+capabilities	vemna-feature:app-web.md:S1. Profile and instance state model	shell
+capabilities	vemna-feature:app-web.md:S4. Runtime environment snapshots	shell
+capabilities	vemna-feature:app-web.md:S5. Single-instance lock and local control channel	shell
+capabilities	vemna-feature:app-web.md:S7. Import, install, marketplace, default profile bootstrap	catalog
+capabilities	vemna-feature:delta-53f3a229.md:11.2 Workflow structure	plan
+capabilities	vemna-feature:delta-53f3a229.md:11.3 Runtime features relied on	plan
+capabilities	vemna-feature:delta-53f3a229.md:11.5 Use as a conformance fixture	release
+capabilities	vemna-feature:delta-53f3a229.md:2.8 Smaller behavior changes to existing features	release
+capabilities	vemna-feature:delta-53f3a229.md:Activity model, journal, reducer, permission requests and recorder	observe
+capabilities	vemna-feature:delta-53f3a229.md:Changed existing types	service
+capabilities	vemna-feature:delta-53f3a229.md:HTTP routes (RielaWebAPIRouteTable)	service
+capabilities	vemna-feature:delta-53f3a229.md:New Mutation fields (25)	service
+capabilities	vemna-feature:delta-53f3a229.md:New Query fields (16)	service
+capabilities	vemna-feature:delta-53f3a229.md:New types (92): fields and types	service
+capabilities	vemna-feature:delta-53f3a229.md:Typed error codes (in `errors[].extensions.code`)	service
+capabilities	vemna-feature:delta-agy.md:riela	provider
+capabilities	vemna-feature:infra.md:GitHub workflows (`.github/workflows/`)	release
+capabilities	vemna-feature:infra.md:Tooling (`mise.toml`)	release
+capabilities	vemna-plan:active:px-swift-relocation.md	release
+capabilities	vemna-plan:active:w0-swiftstring-debugquote.md	release
+capabilities	vemna-plan:completed:run00-relocate-emitters.md	release
+capabilities	vemna-reference:README.md	release
+capabilities	vemna-reference:app-web.md	shell
+capabilities	vemna-reference:core-a.md	plan
+capabilities	vemna-reference:core-b.md	plan
+capabilities	vemna-reference:delta-53f3a229.md	release
+capabilities	vemna-reference:delta-agy.md	provider
+capabilities	vemna-reference:gateways-a.md	connector
+capabilities	vemna-reference:gateways-b.md	connector
+capabilities	vemna-reference:gateways-c.md	connector
+capabilities	vemna-reference:infra.md	release
+capabilities	vemna-reference:runtime-libs.md	handover
+capabilities	vemna-reference:services.md	service
+capabilities	vemna-plan:active:p7b-ask-actions.md	ask
+capabilities	vemna-plan:active:p7b-ask-adapter.md	ask
+capabilities	vemna-plan:active:p7b-ask-engine.md	ask
+capabilities	vemna-plan:active:p7b-ask-mcp.md	ask
+capabilities	vemna-plan:active:p7b-ask-model.md	ask
+capabilities	vemna-plan:active:p7b-ask-store.md	ask
+capabilities	vemna-plan:active:p7b-ask-tools.md	ask
+capabilities	vemna-plan:completed:p0-foundation-fs.md	store
+capabilities	vemna-plan:completed:p0-foundation-process.md	provider
+capabilities	vemna-plan:completed:p4-core-model-workflow.md	plan
+capabilities	vemna-plan:completed:p5-pkgmanager-sources.md	catalog
+capabilities	vemna-plan:active:p5-work-handover.md	handover
+capabilities	vemna-plan:active:p5-work-logic.md	handover
+capabilities	vemna-plan:active:p5-work-model.md	handover
+capabilities	vemna-plan:active:p5-work-store.md	handover
+capabilities	vemna-plan:active:run04-surface.md	observe
+capabilities	vemna-plan:completed:run04-observe.md	observe
+capabilities	vemna-plan:active:p4-core-surface-observe.md	observe
+capabilities	vemna-plan:completed:p4-core-model-evaluation.md	plan
+capabilities	vemna-plan:completed:p4-core-validate-raw.md	plan
+capabilities	vemna-plan:completed:p4-core-validate-semantic.md	plan
+capabilities	vemna-plan:completed:p1-gatewaykit-builders.md	connector
+capabilities	vemna-plan:active:p6-adapter-core.md	provider
+capabilities	vemna-plan:active:w0-env-archtest.md	release
+capabilities	vemna-plan:active:w0-env-sites.md	release
+capabilities	vemna-plan:completed:p0-foundation-seams.md	release
+capabilities	vemna-plan:completed:p0-foundation-scaffold.md	release
+capabilities	vemna-plan:active:p8-app-coverage.md	shell
+capabilities	vemna-plan:active:p8-app-discovery.md	shell
+capabilities	vemna-plan:active:p8-app-host-core.md	shell
+capabilities	vemna-plan:active:p8-app-host-web.md	shell
+capabilities	vemna-plan:active:p8-app-instance-importer.md	catalog
+capabilities	vemna-plan:active:p8-app-profile-settings.md	shell
+capabilities	vemna-plan:active:p8-web-carryover.md	shell
+capabilities	webapi:POST /api/v1/pairing/redeem	pair
+capabilities	webapi:POST /api/v1/instances/{identity}/reload	observe
+capabilities	webapi:POST /api/v1/instances/{identity}/actions	observe
+capabilities	webapi:GET /api/v1/settings/workers	worker
+capabilities	webapi:PUT /api/v1/settings/workers	worker
+capabilities	webapi:POST /api/v1/settings/workers/start	worker
+capabilities	webapi:POST /api/v1/settings/workers/stop	worker
+capabilities	webapi:GET /api/v1/settings/api-keys	credential
+capabilities	webapi:POST /api/v1/settings/api-keys	credential
+capabilities	webapi:PUT /api/v1/settings/api-keys	credential
+capabilities	webapi:DELETE /api/v1/settings/api-keys	credential
+issues	GAP-BOOKKEEPING-04	release
+issues	GAP-KV-01	store
+issues	GAP-KV-03	store
+issues	GAP-CACHE-04	store
+issues	GAP-CACHE-08	store
+issues	GAP-CACHE-09	store
+issues	GAP-SLACK-01	connector
+issues	GAP-SLACK-02	connector
+issues	GAP-SLACK-03	connector
+issues	GAP-SLACK-04	connector
+issues	GAP-SLACK-05	connector
+issues	GAP-P711H2-05	connector
+issues	GAP-P711H2-06	connector
+issues	GAP-P711H2-07	connector
+issues	GAP-P7PLGFIX2-06	release
+issues	GAP-P7PLGFIX2-07	release
+issues	GAP-P717B3A-02	handover
+issues	GAP-P716B3-04	handover
+issues	GAP-P716B3-05	handover
+issues	GAP-P716B3-06	handover
+issues	GAP-P10C1-05	release
+issues	GAP-P11E2MOCK-07	release
+issues	GAP-P11E2MOCK-08	release
+issues	GAP-P11FIXGCALBINS-01	connector
+issues	GAP-P11E2HARNESS5B-01	release
+issues	GAP-P11E2HARNESS5B-02	release
+issues	GAP-LINUX-01	release
+issues	GAP-LIVE-01	release
+issues	GAP-NODEWORKER-01	worker
+issues	GAP-EXTERNAL-01	plan
+issues	GAP-NODEID-01	plan
+cli-differences	noko ask	ask
+cli-differences	noko ask cancel	ask
+cli-differences	noko ask confirm	ask
+cli-differences	noko ask dismiss	ask
+cli-differences	noko ask list	ask
+cli-differences	noko ask remove	ask
+cli-differences	noko ask show	ask
+cli-differences	noko remote add	pair
+cli-differences	noko remote list	pair
+cli-differences	noko remote remove	pair
+cli-differences	noko remote show	pair
+cli-differences	noko remote use	pair
+cli-differences	noko worker	worker
+cli-differences	noko worker status	worker
+cli-differences	noko workflow versions --before-snapshot	catalog
+cli-differences	noko gql execute	service
+cli-differences	noko model show	provider
