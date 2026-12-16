@@ -1,0 +1,80 @@
+package flowplan
+
+import "core:mem"
+import "core:testing"
+
+@(test)
+plan_ownership :: proc(t: ^testing.T) {
+	data: [len(ALLOC_SOURCE)]u8
+	copy(data[:],ALLOC_SOURCE)
+	buf := [3]u8{'b','a','r'}
+	p, d := compile(data[:],{{"p",string(buf[:])}},context.allocator)
+	defer release(&p)
+	if !testing.expect(t,p != nil && d.code == .None) {return}
+	mem.zero_slice(data[:])
+	mem.zero_slice(buf[:])
+	b := backing(&p)
+	testing.expect_value(t,material(b.pool,b.graph.nodes[0].text),"bar")
+	n, ok := export_source(&p,data[:len(data)-1])
+	testing.expect(t,!ok && n == len(data) && data[0] == 0)
+	n,ok = export_source(&p,data[:])
+	testing.expect(t,ok && n == len(data) && string(data[:]) == ALLOC_SOURCE)
+	testing.expect_value(t,admit(&p,{}).code,.Denied)
+	testing.expect_value(t,admit(&p,{roles={.Compute}}).code,.None)
+	release(&p)
+	testing.expect_value(t,admit(&p,{}).code,.Internal)
+	release(nil)
+}
+
+@(test)
+plan_admission_order :: proc(t: ^testing.T) {
+	input := `{"format":"noko-plan-1","id":"root","extends":"base","requires":["active","common"],
+	"nodes":[{"id":"w","kind":"agent","role":"reviewer","requires":["read"]}],
+	"bases":[{"id":"base","entryStepId":"s","requires":["common"],
+	"nodes":[{"id":"n","kind":"literal","text":"ok"},{"id":"w","kind":"pass","requires":["obsolete"]}],
+	"steps":[{"id":"s","nodeId":"n"},{"id":"t","nodeId":"w"}],
+	"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"t"}}]}]}`
+	p,d := compile(transmute([]u8)input,nil,context.allocator)
+	defer release(&p)
+	if !testing.expect(t,p != nil && d.code == .None) {return}
+	caps := Capabilities{roles={.Compute,.Reviewer},dependencies={"active","read","common"},agent=true}
+	testing.expect_value(t,admit(&p,caps).code,.None)
+	caps.agent = false
+	testing.expect_value(t,admit(&p,caps).code,.Denied)
+	caps.dependencies = {"active","read"}
+	d = admit(&p,caps)
+	testing.expect_value(t,d.code,.Denied)
+	testing.expect_value(t,input[d.at.offset:][:8],`"common"`)
+	caps.roles = {}
+	d = admit(&p,caps)
+	testing.expect_value(t,input[d.at.offset:][:3],`"s"`)
+	caps.roles = transmute(Roles)u8(128)
+	testing.expect_value(t,admit(&p,caps).code,.Usage)
+	caps.dependencies = {"unused","unused"}
+	d = admit(&p,caps)
+	testing.expect(t,d.code == .Duplicate_Id && d.has_related && d.at.segments[1].index == 1)
+}
+
+@(test)
+plan_no_partial_owner :: proc(t: ^testing.T) {
+	for c in ([]struct{input: string, code: Code}{
+		{"",.Invalid_Json},
+		{`{"format":"noko-plan-1","secret":"value"}!`,.Invalid_Json},
+		{`{"format":"noko-plan-1","id":"r","bases":[{"id":"b","secret":"value"}]}`,.Unsupported},
+		{`{"format":"noko-plan-1","id":"r","id":"again"}`,.Duplicate_Key},
+		{`{"format":"noko-plan-1","id":"r","extends":"absent"}`,.Missing_Parent},
+		{BRANCH_ROOT+`"transitions":[]}`,.Unreachable},
+	}) {
+		p, d := compile(transmute([]u8)c.input,nil,context.allocator)
+		defer release(&p)
+		testing.expect(t,p == nil)
+		testing.expect_value(t,d.code,c.code)
+		if c.code == .Unsupported {
+			testing.expect_value(t,d.at.count,4)
+			testing.expect_value(t,d.at.segments[0].field,"bases")
+			testing.expect_value(t,d.at.segments[2].field,"member")
+			testing.expect_value(t,d.at.segments[3].index,1)
+		}
+		if c.code == .Duplicate_Key {testing.expect(t,d.has_related && d.related.offset < d.at.offset)}
+	}
+}

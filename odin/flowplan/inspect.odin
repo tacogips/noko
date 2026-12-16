@@ -1,0 +1,137 @@
+package flowplan
+
+Summary :: struct {
+	id: string,
+	entry: Step_Index,
+	nodes, steps, edges, parameters, dependencies, agents: u32,
+	max_issues: u32,
+	explicit_limit: bool,
+	revision, instance: [32]u8,
+}
+
+Node_View :: struct {
+	id: string,
+	at: Location,
+	kind: Node_Kind,
+	role: Role,
+	literal_size: u32,
+}
+
+Step_View :: struct {
+	id: string,
+	at: Location,
+	node: Node_Index,
+	role: Step_Role,
+	owner: Step_Index,
+	route: Route_Kind,
+	first: Edge_Index,
+	projection: Projection,
+	value_size, advisory_size, incoming_limit: u32,
+}
+
+Edge_View :: struct {
+	source, destination: Step_Index,
+	ordinal, equals_size: u32,
+	wave: bool,
+	join: Step_Index,
+	items, concurrency: u32,
+}
+
+summary :: proc(p: ^Plan) -> (v: Summary, ok: bool) {
+	b := backing(p)
+	if b == nil {return {},false}
+	g := &b.graph
+	v.id,v.entry = material(b.pool,b.workflow),g.entry
+	v.nodes,v.steps,v.edges = g.n_nodes,g.n_steps,g.n_edges
+	v.parameters,v.dependencies = b.n_params,b.n_deps
+	v.revision,v.instance = b.revision,b.instance
+	v.explicit_limit = g.max_issues != 0
+	v.max_issues = g.max_issues if v.explicit_limit else 256
+	for st in g.steps[:g.n_steps] {
+		if g.nodes[st.node].kind == .Agent {v.agents += 1}
+	}
+	return v,true
+}
+
+node :: proc(p: ^Plan, i: Node_Index) -> (Node_View,bool) {
+	b := backing(p)
+	if b == nil || u32(i) >= b.graph.n_nodes {return {},false}
+	n := &b.graph.nodes[i]
+	return {material(b.pool,b.nodes[i].span),b.nodes[i].at,n.kind,b.roles[i],n.text.size},true
+}
+
+step :: proc(p: ^Plan, i: Step_Index) -> (Step_View,bool) {
+	b := backing(p)
+	if b == nil || u32(i) >= b.graph.n_steps {return {},false}
+	st := &b.graph.steps[i]
+	return {material(b.pool,b.steps[i].span),b.steps[i].at,st.node,st.role,st.owner,st.route,
+	        st.first,st.projection,st.value.size,st.advisory.size,st.incoming},true
+}
+
+edge :: proc(p: ^Plan, i: Edge_Index) -> (Edge_View,bool) {
+	b := backing(p)
+	if b == nil || u32(i) >= b.graph.n_edges {return {},false}
+	e := &b.graph.edges[i]
+	return {e.source,e.destination,e.ordinal,e.equals.size,e.count != 0,e.join,e.count,e.concurrency},true
+}
+
+item :: proc(p: ^Plan, i: Edge_Index, k: u32) -> (u32,bool) {
+	b := backing(p)
+	if b == nil || u32(i) >= b.graph.n_edges || k >= b.graph.edges[i].count {return 0,false}
+	return b.graph.edges[i].items[k].size,true
+}
+
+requirement :: proc(p: ^Plan, i: u32) -> (string,Location,bool) {
+	b := backing(p)
+	if b == nil || i >= b.n_deps {return "",{},false}
+	return material(b.pool,b.deps[i].span),b.deps[i].at,true
+}
+
+parameter :: proc(p: ^Plan, i: Param_Index) -> (string,u32,Location,bool) {
+	b := backing(p)
+	if b == nil || u32(i) >= b.n_params {return "",0,{},false}
+	return material(b.pool,b.params[i].span),b.param_sizes[i],b.params[i].at,true
+}
+
+find_step :: proc(p: ^Plan, id: string) -> (Step_Index,bool) {
+	b := backing(p)
+	if b == nil {return 0,false}
+	for row,i in b.steps[:b.graph.n_steps] {
+		if material(b.pool,row.span) == id {return Step_Index(i),true}
+	}
+	return 0,false
+}
+
+find_node :: proc(p: ^Plan, id: string) -> (Node_Index,bool) {
+	b := backing(p)
+	if b == nil {return 0,false}
+	for row,i in b.nodes[:b.graph.n_nodes] {
+		if material(b.pool,row.span) == id {return Node_Index(i),true}
+	}
+	return 0,false
+}
+
+Finish :: struct {}
+Next :: struct {step: Step_Index}
+Wave :: struct {edge: Edge_Index}
+Route :: union {Finish,Next,Wave}
+
+// A worker must complete through its owning wave. It cannot route itself.
+route :: proc(p: ^Plan, i: Step_Index, output: string) -> (Route,Diagnostic) {
+	b := backing(p)
+	if b == nil || u32(i) >= b.graph.n_steps {return nil,{code=.Internal,phase=.Execution}}
+	st := &b.graph.steps[i]
+	if st.role == .Worker || b.graph.nodes[st.node].kind == .Fail {
+		return nil,{code=.Usage,phase=.Execution,at=b.steps[i].at}
+	}
+	switch st.route {
+	case .Finish: return Finish{},{}
+	case .Fanout: return Wave{st.first},{}
+	case .Local: return Next{b.graph.edges[st.first].destination},{}
+	case .Branch:
+		index := st.first
+		if material(b.pool,b.graph.edges[index].equals) != output {index += 1}
+		return Next{b.graph.edges[index].destination},{}
+	}
+	unreachable()
+}
