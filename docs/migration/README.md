@@ -8,7 +8,8 @@ operator's outcomes, authority boundaries, cancellation and recovery.
 Never silently accept an unsupported operation.
 
 Read the [recovery cases](recovery-cases.md) for history corruption,
-suspended questions, oversized handovers and timer ownership transfer.
+suspended questions, oversized handovers, timer ownership transfer,
+ambiguous writes, rerun provenance and review convergence.
 Use them when designing, testing and reviewing each contributing package.
 
 ## What an operator can use today
