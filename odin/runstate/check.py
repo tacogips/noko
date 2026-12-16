@@ -52,7 +52,8 @@ def verify():
     run("quint", "quint", "test", HERE/"model.qnt", "--match", "_run$", "--backend", "rust",
         "--seed", "12345", "--max-samples", "1", "--out-itf", out/"{test}.itf.json")
     traces = sorted(out.glob("*_run.itf.json"))
-    required = {"forward", "reverse", "takeover", "duplicate", "cancel", "budget", "timeout", "stall"}
+    required = {"forward", "reverse", "takeover", "duplicate", "cancel", "budget", "timeout", "stall",
+                "lost", "progress", "sampled", "regression"}
     if not {case + "_run.itf.json" for case in required}.issubset(p.name for p in traces):
         raise ValueError("missing directed traces")
 
@@ -87,12 +88,31 @@ def verify():
     baseline("optimized")
     mode = "none"
     baseline("clean")
-    for label, expected in [("empty", "kind BAD_TRACE"), ("extra", "Unexpected_Field")]:
-        obj = json.loads(traces[0].read_bytes())
+    for label, expected in [
+        ("empty", "kind BAD_TRACE"), ("extra", "Unexpected_Field"),
+        ("missing", "action: Missing_Field: cancel"),
+        ("bad_bool", "action: Type_Mismatch: expected bool"),
+        ("bad_slot", "action: Type_Mismatch: input outside model"),
+        ("short_phase", "state: Type_Mismatch: expected four tickets"),
+        ("negative", "action: Overflow: -1"),
+    ]:
+        obj = json.loads((out/"forward_run.itf.json").read_bytes())
+        row = obj["states"][1]
+        action = row["inp"]
         if label == "empty":
             obj["states"] = []
-        else:
-            obj["states"][1]["inp"]["unknown"] = True
+        elif label == "extra":
+            action["unknown"] = True
+        elif label == "missing":
+            del action["cancel"]
+        elif label == "bad_bool":
+            action["cancel"] = "false"
+        elif label == "bad_slot":
+            action["slot"] = {"#bigint": "4"}
+        elif label == "short_phase":
+            row["cur"]["phase"].pop()
+        elif label == "negative":
+            action["now"] = {"#bigint": "-1"}
         probe = out/(label+".json")
         probe.write_text(json.dumps(obj))
         if expected not in run(label, out/"none-clean", probe, code=1).decode():

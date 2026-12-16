@@ -8,7 +8,7 @@ module model {
     decisive:int, joins:int, phase:List[int], attempt:List[int],
     dispatched:List[int], progress:List[int], closed:List[int], result:List[int]
   }
-  type Input = { op:str, id:int, budget:int, rev:int, slot:int, attempt:int, now:int }
+  type Input = { op:str, id:int, budget:int, rev:int, slot:int, attempt:int, now:int, cancel:bool }
   pure val zeros = List(0,0,0,0)
   pure val blank = {id:0,budget:0,rev:0,clock:0,high:0,used:0,terminal:0,decisive:0,
     joins:0,phase:zeros,attempt:zeros,dispatched:zeros,progress:zeros,closed:zeros,result:zeros}
@@ -51,7 +51,7 @@ module model {
     else if (a.rev != s.rev) refuse(s,"Rejected_Revision")
     else if (s.terminal != 0) refuse(s,"Frozen")
     else if (worker and (a.attempt != s.attempt[i] or s.phase[i] != matchPhase)) refuse(s,"Stale")
-    else if (a.op == "cancel") changed(finishRun(n,5,0))
+    else if (a.op == "cancel" or a.cancel) changed(finishRun(n,5,0))
     else if (a.now < s.clock or a.now >= 40) changed(finishRun(n,4,0))
     else if (overdue > 0) changed(finishRun(n,6,overdue))
     else if (a.op == "poll") refuse(s,"Idle")
@@ -78,7 +78,7 @@ module model {
   action start(id, budget) = {
     val initial = { ...blank,id:id,budget:budget,rev:1 }
     all { cur'=initial, prev'=blank, status'="Created",
-      inp'={op:"init",id:id,budget:budget,rev:0,slot:0,attempt:0,now:0} }
+      inp'={op:"init",id:id,budget:budget,rev:0,slot:0,attempt:0,now:0,cancel:false} }
   }
   action init = {
     nondet id = 1.to(2).oneOf()
@@ -86,7 +86,7 @@ module model {
     start(id,budget)
   }
   def req(op, i) = {op:op,id:cur.id,budget:cur.budget,rev:cur.rev,
-                    slot:i,attempt:cur.attempt[i],now:cur.clock}
+                    slot:i,attempt:cur.attempt[i],now:cur.clock,cancel:false}
   action act(a) = {
     val d = advance(cur,a)
     all { cur'=d.s, prev'=cur, inp'=a, status'=d.status }
@@ -94,7 +94,7 @@ module model {
   action go(op, i) = act(req(op,i))
   action step = {
     nondet i = 0.to(3).oneOf()
-    nondet k = 0.to(31).oneOf()
+    nondet k = 0.to(33).oneOf()
     nondet op = Set("reserve","dispatch","progress","success","fail","lost","poll","cancel","recover").oneOf()
     val fresh = if (cur.phase[0] < 3) 0 else if (cur.used < 3) cur.used
       else if (cur.phase[1] < 3 and cur.phase[2] < 3) 1+i%2
@@ -111,6 +111,8 @@ module model {
       else if (k == 27) req("cancel",0)
       else if (k == 28) req("fail",fresh)
       else if (k == 29) req("lost",fresh)
+      else if (k == 30) { ...work, cancel:true }
+      else if (k == 31 and cur.clock > 0) { ...work, now:cur.clock-1 }
       else { ...req("progress",fresh),now:cur.clock+1 }
     act(a)
   }
@@ -146,6 +148,19 @@ module model {
   run stall_run = both.then(act({ ...req("poll",0),now:5 })).expect(safe and cur.decisive == 2 and cur.terminal == 6)
   run timeout_run = both.then(act({ ...req("recover",0),now:40 })).expect(safe and cur.terminal == 4)
   run cancel_run = both.then(act({ ...req("cancel",0),now:40 })).expect(safe and cur.terminal == 5)
+  run lost_run = both.then(go("lost",2))
+    .expect(safe and cur.terminal == 7 and cur.decisive == 3 and cur.phase == List(3,6,6,0))
+  run regression_run = pair.then(act({ ...req("dispatch",1),now:3 }))
+    .then(act({ ...req("success",1),now:2 }))
+    .expect(safe and cur.terminal == 4 and cur.clock == 3 and cur.result[1] == 0)
+  run sampled_run = both.then(act({ ...req("success",1),now:40,cancel:true }))
+    .expect(safe and cur.terminal == 5 and cur.decisive == 0 and cur.phase == List(3,6,6,0))
+  run progress_run = pair.then(go("dispatch",1))
+    .then(act({ ...req("progress",1),now:4 }))
+    .expect(safe and status == "Prepared" and cur.progress[1] == 4)
+    .then(go("progress",1)).expect(status == "Idle" and cur == prev)
+    .then(act({ ...req("poll",0),now:5 })).expect(status == "Idle" and cur == prev)
+    .then(act({ ...req("poll",0),now:9 })).expect(safe and cur.terminal == 6 and cur.decisive == 2)
   run budget_run = start(2,2).then(go("reserve",0)).then(go("dispatch",0)).then(go("success",0))
     .then(go("reserve",1)).expect(safe and cur.terminal == 3 and cur.used == 1)
 }

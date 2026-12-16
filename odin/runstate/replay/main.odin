@@ -14,7 +14,7 @@ PLAN :: `{"format":"noko-local-v1","id":"runstate","entryStepId":"seed",
 "transitions":[{"fromStepId":"seed","target":{"kind":"fanout","targetStepId":"work",
 "joinStepId":"sink","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`
 
-Action :: struct {op: string, id, budget, rev, slot, attempt, now: u64}
+Action :: struct {op: string, id, budget, rev, slot, attempt, now: u64, cancel: bool}
 Snapshot :: struct {
 	id, budget, rev, clock, high, used, terminal, decisive, joins: u64,
 	phase, attempt, dispatched, progress, closed, result: [4]u64,
@@ -40,7 +40,7 @@ number :: proc(r: q.Record, field: string) -> (u64, q.Decode_Error) {
 decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Decode_Error) {
 	q.require_exact_fields(row, {"cur", "prev", "inp", "status"}) or_return
 	r := q.expect_record(q.field_value(row, "inp")) or_return
-	q.require_exact_fields(r, {"op", "id", "budget", "rev", "slot", "attempt", "now"}) or_return
+	q.require_exact_fields(r, {"op", "id", "budget", "rev", "slot", "attempt", "now", "cancel"}) or_return
 	v.op = q.expect_string(q.field_value(r, "op")) or_return
 	v.id = number(r, "id") or_return
 	v.budget = number(r, "budget") or_return
@@ -48,6 +48,7 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Dec
 	v.slot = number(r, "slot") or_return
 	v.attempt = number(r, "attempt") or_return
 	v.now = number(r, "now") or_return
+	v.cancel = q.expect_bool(q.field_value(r, "cancel")) or_return
 	if v.id < 1 || v.id > 2 || v.budget < 2 || v.budget > 4 || v.slot > 3 ||
 	   v.rev > rs.MAX_REVISION || v.attempt > 2*rs.MAX_REVISION || v.now > 45 {
 		return {}, bad("input outside model")
@@ -96,7 +97,7 @@ identity :: proc(id: u64) -> rs.Identity {
 }
 
 apply_init :: proc(s: ^State, a: Action) -> bool {
-	if a.op != "init" || a.rev != 0 || a.slot != 0 || a.attempt != 0 || a.now != 0 ||
+	if a.op != "init" || a.cancel || a.rev != 0 || a.slot != 0 || a.attempt != 0 || a.now != 0 ||
 	   (count > 0 && steps == 0) {return false}
 	count += 1
 	steps = 0
@@ -183,7 +184,7 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 	case "poll": c.op = .Poll
 	case: return false
 	}
-	d := rs.prepare(s.current, s.plan, identity(a.id), a.rev, {now_ms = a.now}, c, s.scratch)
+	d := rs.prepare(s.current, s.plan, identity(a.id), a.rev, {now_ms = a.now, cancel = a.cancel}, c, s.scratch)
 	switch d.status {
 	case .Invalid: return false
 	case .Prepared:

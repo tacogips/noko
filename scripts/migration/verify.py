@@ -16,6 +16,13 @@ evidence = Path(tempfile.mkdtemp(prefix=pkg + ".", dir=".raven"))
 log = Path(f".raven/noko-{pkg}-check.log")
 audit = ["sh", "scripts/verify-design.sh", pkg, "recheck"]
 commands = [audit]
+if pkg == "runstate":
+    deps = ["python", "-B", ".agents/skills/odin-package-design/scripts/deps.py"]
+    commands.extend([
+        deps + [path, "--require", "odin/flowrun", "--forbid", "odin/flowapi",
+                "--forbid", "odin/cmd", "--forbid", "vendor/raven"],
+        deps + [path + "/replay", "--require", path, "--require", "vendor/raven/quint-odin"],
+    ])
 for mode in ("none", "speed"):
     commands.append(["odin", "test", path, "-vet", "-o:" + mode,
                      "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
@@ -23,6 +30,7 @@ for mode in ("none", "speed"):
 commands.extend([
     [".raven/raven", "quint", "check", model],
     ["quint", "test", model, "--backend", "rust", "--match", "_run$"],
+    ["python", "-B", path + "/trace_coverage.py"] if pkg == "runstate" else
     [".raven/raven", "quint", "test", model, "safe", "1000", "60", "12345"],
     ["python", "-B", path + "/check.py"],
     ["mise", "run", "build:noko"],
