@@ -150,7 +150,7 @@
           "label": "passed"
         },
         {
-          "toStepId": "implement",
+          "toStepId": "design-review",
           "label": "!(passed)"
         }
       ]

@@ -13,13 +13,17 @@ verification, both proof failures and exhaustion without acceptance.
 Run one writer at a time. To reuse a design in a new session, start at
 `--entry-step design-review` to authorize a new proof snapshot. A direct
 verification in a fresh session has no approval and will fail.
+When proof rechecking fails, return to design review and the proof gate.
+Implementation cannot issue a missing approval. An existing snapshot is
+immutable. If approved files changed, restore them or start a new session
+at design review to assess the new inputs.
 
 Astra designs and Neon reviews the design and writes the proof. The
 record and recheck commands in `scripts/verify-design.sh` bind approval to
 the reviewed files for this session. Inspect the record and recheck logs in
 `.raven` on failure. Run `sh scripts/watch-proof.sh flowapi` in a separate
 terminal when the reviewer needs compiler diagnostics.
-Neon can return the design to Astra. Sonnet implements,
+Neon can return the design to Astra. Terra implements,
 tests, and handles failed checks or review findings. The command node saves
 the latest result in `.raven/noko-flowapi-check.log`. Neon inspects the evidence
 and the source. Only explicit approval reaches the terminal step. Require
