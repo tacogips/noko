@@ -109,3 +109,40 @@ build before integration. Recheck the tested source revision and submodule
 pins. Merge verified increments into `migration/odin` without waiting for
 unrelated features. Keep each remaining item open until the operation,
 its negative cases and its consumer are all independently verified.
+
+## Cross-checks for the next integration gates
+
+[Historical issues](issues.tsv) retains the reason and the one-based table
+line in `testdata/audit/gaps.toml` at the pinned tree. All 833 IDs must
+remain unique. Review the 42 open major issues and the 27 previously
+accepted blockers before exposing the affected boundaries. Preserve a
+negative test for each applicable fixed defect. If a whole boundary has
+been removed, record how its replacement eliminates the failure mode.
+Text routing can miss the actual owner. Apply these decisions first.
+
+| Owner | Historical evidence | Required observable result |
+|---|---|---|
+| Run store and audit writer | GAP-P705C-01, 03, 04 | Write through one verified handle. With contention, return a bounded failure and record it. Transient I/O leaves valid data available. Separate policy rejection from retryable failure. |
+| Work and identity | GAP-STATE-05, GAP-P6C16B-01 | Derive authenticated authority from the host. An external edit cannot elevate a human entry to system origin. Check the returned diagnosis and unchanged durable state. |
+| Authoring and service | GAP-FANOUT-01, 02 | A malformed fanout yields the same failing step and reason on the CLI and GraphQL. Assert zero dispatches. |
+| Catalog and commands | [58 historical discrepancies](cli-differences.tsv) | Derive help, discovery and admission from the compiled catalog. Compare advertised and reachable operations in both directions. Cover the 47 missing paths and 11 unlisted leaves by operator intent, including session health, provider save, model inspection and event delivery. Retire duplicated ask and bot spellings where a shared operation serves them. |
+
+[Riela comparison index](riela.tsv) records 1,115 design and implementation
+documents at the pinned revision. Use the following comparisons as tests
+for the new contracts.
+
+* From `design-fanout-dependency-waves-and-change-evidence.md`, validate the
+  entire graph before dispatch. Reject duplicated completions, cycles and
+  accepted children with missing accepted parents. Retry a failed middle
+  branch while retaining original indices and accepted siblings. A successful
+  subprocess still needs reducer acceptance. Test the same sequence across
+  process loss with a late completion from the previous owner.
+* From `design-open-model-provider-routing.md`, separate provider identity
+  from transport choice. Reject unsupported adapter combinations before
+  launching Miko. Reject unknown routing fields explicitly to prevent a typo
+  from silently choosing the default provider. Check that the selected route
+  survives inspection, execution and usage reporting.
+* For the current flow compiler, require a single decision for parameter
+  projection under prefix, inherited restrictions after replacement, invalid
+  input on non-agent nodes, and missing host callbacks. Check precedence with
+  two faults at once. A review rejection keeps this stage open.

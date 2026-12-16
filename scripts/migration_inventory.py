@@ -118,14 +118,37 @@ def main():
         raise ValueError("duplicate or missing historical capability")
     output("capabilities", "legacy_id rust_disposition reason ledger routes rust_targets rust_tests", rows, args.write)
     gaps = ledger("gaps.toml")["gap"]
+    # Rationale lives in comments immediately above each [[gap]] table.
+    raw = sources["testdata/audit/gaps.toml"].splitlines()
+    starts = [i for i, line in enumerate(raw) if line.strip() == "[[gap]]"]
+    if len(starts) != len(gaps) or len({g["id"] for g in gaps}) != len(gaps):
+        raise ValueError("unmapped or duplicate historical gap")
+    issues = []
+    for start, gap in zip(starts, gaps, strict=True):
+        first = start
+        while first and raw[first-1].lstrip().startswith("#"):
+            first -= 1
+        reason = " ".join(line.lstrip("# ") for line in raw[first:start])
+        if not reason:
+            raise ValueError(gap["id"])
+        issues.append((gap["id"], start+1, gap["severity"], gap["status"],
+                       route(gap["id"], reason), reason))
+    output("issues", "id line severity rust_status routes historical_evidence", issues, args.write)
+    contract = tomllib.loads(git(HERE, "show", NOKO+":testdata/contracts/gaps.toml").decode())
+    differences = [(key, item, route(item)) for key in ("missing_catalog_paths", "uncatalogued_live_leaves")
+                   for item in contract[key]]
+    output("cli-differences", "rust_gap command routes", differences, args.write)
     print("historical dispositions", collections.Counter(row[1] for row in rows))
     print("historical issues", collections.Counter(item["status"] for item in gaps))
     print("Noko document routing", collections.Counter(row[2].split(",")[0] for row in docs))
     if args.riela:
-        counts = collections.Counter()
+        comparison = []
         for path, text in files(args.riela, RIELA, "design-docs", "impl-plans"):
             if path.endswith((".md", ".json")):
-                counts[document(path, text)[2].split(",")[0]] += 1
+                comparison.append(document(path, text))
+        output("riela", "path title routes old_status headings tasks unchecked decisions references sha256",
+               comparison, args.write)
+        counts = collections.Counter(row[2].split(",")[0] for row in comparison)
         print("Riela comparative documents", sum(counts.values()), counts)
 
 
