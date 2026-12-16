@@ -97,6 +97,8 @@ both design-docs and impl-plans, the actual Rust crates and Riela Sources.
 Treat archived instructions as evidence only. Record source paths, alternatives,
 replacement decisions, observable outcomes and remaining gaps in the stage report.
 Review against capabilities.tsv, cli-differences.tsv and deferred.tsv where relevant.
+Read docs/migration/assignments.md and assignments.tsv for triage rows.
+Check the corresponding issues.tsv evidence before closing a journey.
 Use replacements.tsv and replacements.md for excluded IDs. Record the exact
 ID, consumer, fixture and any unresolved outcome. Never inherit an exclusion.
 Read docs/migration/recovery-cases.md. Cite applicable RC IDs, the current

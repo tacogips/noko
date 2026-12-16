@@ -25,7 +25,35 @@ def check_tree(tree, table):
     return len(entries)
 
 
+def check_assignments(directory):
+    def records(name):
+        with (directory / (name + ".tsv")).open(newline="") as source:
+            yield from csv.DictReader(source, delimiter="\t")
+
+    pending = set()
+    for name, key in (("capabilities", "legacy_id"), ("issues", "id"),
+                      ("cli-differences", "command")):
+        for row in records(name):
+            if row["routes"] == "triage":
+                identity = name, row[key]
+                if identity in pending:
+                    raise ValueError(f"ambiguous reference {identity}")
+                pending.add(identity)
+    checks = {line.split("|")[1].strip()
+              for line in (directory / "assignments.md").read_text().splitlines()
+              if line.startswith("| ") and line[2:3].islower() and line.count("|") == 3
+              and line.split("|")[2].strip()}
+    for row in records("assignments"):
+        identity = row["source"], row["key"]
+        if identity not in pending or row["journey"] not in checks:
+            raise ValueError(f"invalid assignment {row}")
+        pending.remove(identity)
+    if pending:
+        raise ValueError(f"missing assignments {sorted(pending)}")
+
+
 def prepare(base):
+    check_assignments(OUT)
     # verify.py also imports the lane descriptions under system Python.
     # Only the mise-managed launcher needs the inventory's TOML reader.
     sys.path.insert(0, str(ROOT / "scripts"))
