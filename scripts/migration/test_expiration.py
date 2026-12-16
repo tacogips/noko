@@ -23,8 +23,8 @@ def expired(entry):
 
 class Expiration(unittest.TestCase):
     def test_resume(self):
-        for entry in ("implement", "test", "design", "design-review", "verify", "review", "accepted"):
-            expected = "verify" if entry in ("review", "accepted") else entry
+        for entry in ("implement", "test", "design", "design-review", "proof-gate", "proof-recheck", "verify", "review", "accepted"):
+            expected = "design" if entry == "design" else "design-review"
             events = expired(entry)
             self.assertEqual(durable.restart("noko-flowplan", events), ("noko-flowplan-session-2", expected))
             events[-1] = dict(type="session_failure", sessionId=events[0]["sessionId"], exitCode=1,
@@ -49,7 +49,7 @@ class Expiration(unittest.TestCase):
             old.parent.mkdir()
             old.write_text("".join(json.dumps(e)+"\n" for e in expired("review")))
             os.utime(old, (1,1))
-            self.assertEqual(durable.expired_entry(base,"flowplan")[1], "verify")
+            self.assertEqual(durable.expired_entry(base,"flowplan")[1], "design-review")
             newer = base / "flowplan.new/run.jsonl"
             newer.parent.mkdir()
             newer.write_text('{"type":"step_started"}\n')

@@ -19,7 +19,8 @@ case "${1-}" in
   agentpolicy) name=Agentpolicy ;;
   codexturn) name=Codexturn ;;
   agentusage) name=Agentusage ;;
-  *) echo "Usage: sh scripts/watch-proof.sh adapter|cliargs|aicli|pdfcli|flowgraph|flowapi|flowrun [--once]" >&2; exit 2 ;;
+  agentquota) name=Agentquota ;;
+  *) echo "Usage: sh scripts/watch-proof.sh PACKAGE [--once]" >&2; exit 2 ;;
 esac
 case "${2-}" in
   --once) once=true ;;
