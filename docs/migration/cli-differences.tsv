@@ -1,0 +1,59 @@
+rust_gap	command	routes
+missing_catalog_paths	noko ask	triage
+missing_catalog_paths	noko ask cancel	triage
+missing_catalog_paths	noko ask confirm	triage
+missing_catalog_paths	noko ask dismiss	triage
+missing_catalog_paths	noko ask list	triage
+missing_catalog_paths	noko ask remove	triage
+missing_catalog_paths	noko ask show	triage
+missing_catalog_paths	noko ask tool-server	service
+missing_catalog_paths	noko bot activity	work
+missing_catalog_paths	noko bot answer	work
+missing_catalog_paths	noko bot create	work
+missing_catalog_paths	noko bot feedback	work
+missing_catalog_paths	noko bot job list	work
+missing_catalog_paths	noko bot job run	work
+missing_catalog_paths	noko bot list	work
+missing_catalog_paths	noko bot memory diff	work
+missing_catalog_paths	noko bot memory edit	work
+missing_catalog_paths	noko bot memory export	work
+missing_catalog_paths	noko bot memory history	work
+missing_catalog_paths	noko bot memory show	work
+missing_catalog_paths	noko bot memory undo	work
+missing_catalog_paths	noko bot move	work
+missing_catalog_paths	noko bot pause	work
+missing_catalog_paths	noko bot pin	work
+missing_catalog_paths	noko bot remove	work
+missing_catalog_paths	noko bot resume	execution,work
+missing_catalog_paths	noko bot settle	work
+missing_catalog_paths	noko bot show	work
+missing_catalog_paths	noko bot snooze	work
+missing_catalog_paths	noko bot suggestion accept	work
+missing_catalog_paths	noko bot suggestion dismiss	work
+missing_catalog_paths	noko bot suggestion list	work
+missing_catalog_paths	noko bot unpin	work
+missing_catalog_paths	noko bot unsettle	work
+missing_catalog_paths	noko bot unsnooze	work
+missing_catalog_paths	noko bot update	work
+missing_catalog_paths	noko remote add	triage
+missing_catalog_paths	noko remote list	triage
+missing_catalog_paths	noko remote remove	triage
+missing_catalog_paths	noko remote show	triage
+missing_catalog_paths	noko remote use	triage
+missing_catalog_paths	noko serve pairing list	service
+missing_catalog_paths	noko serve pairing mint	service
+missing_catalog_paths	noko serve pairing revoke	service
+missing_catalog_paths	noko worker	triage
+missing_catalog_paths	noko worker status	triage
+missing_catalog_paths	noko workflow versions --before-snapshot	triage
+uncatalogued_live_leaves	noko gql document	connectors
+uncatalogued_live_leaves	noko gql execute	triage
+uncatalogued_live_leaves	noko gql inspect-session	execution
+uncatalogued_live_leaves	noko gql schema	catalog
+uncatalogued_live_leaves	noko gql session	execution
+uncatalogued_live_leaves	noko gql session-health	execution
+uncatalogued_live_leaves	noko gql session-progress	execution
+uncatalogued_live_leaves	noko gql workflow-session	execution
+uncatalogued_live_leaves	noko hook gemini	service
+uncatalogued_live_leaves	noko model show	triage
+uncatalogued_live_leaves	noko provider save	agents

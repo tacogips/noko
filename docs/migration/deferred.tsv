@@ -1,0 +1,62 @@
+journey	legacy_id
+shell	subsystem:RielaApp
+shell	unit:noko-app
+shell	binary:noko-app
+shell	vemna-feature:app-web.md:A. RielaApp (Swift executable target `RielaApp`)
+shell	vemna-feature:app-web.md:A1. App lifecycle, status item and menu (AppKit)
+shell	vemna-plan:active:p8-desktop-native.md
+shell	vemna-plan:active:p8-desktop-shell.md
+bundle	vemna-feature:agent-gateway.md:17. Packaging and release (`scripts`, `packaging`, root)
+bundle	vemna-feature:app-web.md:E. Packaging scripts
+bundle	vemna-plan:active:p8-desktop-packaging.md
+bundle	vemna-plan:active:p8-app-coverage.md
+control	vemna-feature:agent-gateway.md:14. CLI (`Sources/AgentGatewayAppCore`, `Sources/AgentGatewayCLI`, root)
+control	vemna-feature:app-web.md:A2. Single-instance ownership and local control host
+control	vemna-feature:app-web.md:B. RielaAppSupport (Swift library target, shared with RielaCLI)
+control	vemna-feature:app-web.md:S5. Single-instance lock and local control channel
+control	vemna-plan:active:p8-app-host-core.md
+control	desktop:local-connection
+profile	vemna-feature:app-web.md:S2. App settings, launch options, small utilities
+profile	vemna-feature:infra.md:RielaApp launch flags (from README)
+profile	vemna-feature:app-web.md:S1. Profile and instance state model
+profile	vemna-feature:app-web.md:S4. Runtime environment snapshots
+profile	vemna-plan:active:p8-app-profile-settings.md
+profile	desktop:instances
+profile	desktop:settings
+lifecycle	vemna-feature:app-web.md:A6. Instance orchestration glue
+lifecycle	vemna-feature:app-web.md:S6. Instance reload, cancel and execution projection
+lifecycle	desktop:run-detail
+lifecycle	webapi:POST /api/v1/instances/{identity}/reload
+lifecycle	webapi:POST /api/v1/instances/{identity}/actions
+service	vemna-feature:app-web.md:A4. Loopback HTTP listener host
+service	vemna-feature:app-web.md:A5. Web API and GraphQL handlers (app host side)
+service	vemna-feature:app-web.md:S8. Web API projection, route table, console GraphQL provider
+service	vemna-feature:delta-53f3a229.md:Schema generator Swift-source renderer
+service	vemna-plan:active:p8-app-host-web.md
+service	vemna-plan:active:p8-web-carryover.md
+service	webapi:POST /api/v1/settings/server/open
+supervision	vemna-feature:app-web.md:S3. Workflow discovery and daemon runtime (child process supervision)
+supervision	vemna-plan:active:p8-app-daemon.md
+supervision	webapi:GET /api/v1/settings/workers
+supervision	webapi:PUT /api/v1/settings/workers
+supervision	webapi:POST /api/v1/settings/workers/start
+supervision	webapi:POST /api/v1/settings/workers/stop
+catalog	vemna-feature:app-web.md:S7. Import, install, marketplace, default profile bootstrap
+catalog	vemna-plan:active:p8-app-discovery.md
+catalog	vemna-plan:active:p8-app-instance-importer.md
+catalog	desktop:workflow-detail
+catalog	desktop:workflows
+authoring	vemna-feature:app-web.md:S9. Assistant model catalog and workflow editor generation
+authoring	desktop:models
+bots	desktop:bot-detail
+bots	desktop:bots
+device	desktop:device-login-cancel
+device	desktop:device-login-poll
+device	desktop:device-login-start
+passkey	desktop:passkey-login
+remote	desktop:direct-server-connection
+remote	desktop:remote-management
+remote	desktop:remote-selection
+operations	desktop:logs
+operations	desktop:ops
+operations	desktop:ops-run
