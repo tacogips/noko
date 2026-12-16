@@ -1,0 +1,1693 @@
+legacy_id	rust_disposition	reason	ledger	routes	rust_targets	rust_tests
+cli:ask	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:ask cancel	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:ask confirm	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:ask dismiss	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:ask list	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:ask remove	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:ask show	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:ask tool-server	excluded	superseded_d25	traceability/cli.toml	service,surfaces	0	0
+cli:bot create	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot list	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot remove	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot show	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot update	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:gql	excluded	deprecated_alias	traceability/cli.toml	surfaces	0	0
+cli:graphql note-document	excluded	dead_graphql_stub	traceability/cli.toml	service,connectors,surfaces	0	0
+cli:kaiba instance add	excluded	kaiba	traceability/cli.toml	surfaces	0	0
+cli:kaiba instance list	excluded	kaiba	traceability/cli.toml	surfaces	0	0
+cli:kaiba instance remove	excluded	kaiba	traceability/cli.toml	surfaces	0	0
+cli:kaiba instance set-default	excluded	kaiba	traceability/cli.toml	surfaces	0	0
+cli:kaiba instance show	excluded	kaiba	traceability/cli.toml	surfaces	0	0
+cli:kaiba instance test	excluded	kaiba	traceability/cli.toml	surfaces	0	0
+cli:kaiba instance update	excluded	kaiba	traceability/cli.toml	surfaces	0	0
+cli:remote add	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:remote list	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:remote remove	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:remote show	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:remote use	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:rrun	excluded	deprecated_alias	traceability/cli.toml	surfaces	0	0
+cli:serve pairing list	excluded	superseded_d25	traceability/cli.toml	service,surfaces	0	0
+cli:serve pairing mint	excluded	superseded_d25	traceability/cli.toml	service,surfaces	0	0
+cli:serve pairing revoke	excluded	superseded_d25	traceability/cli.toml	service,surfaces	0	0
+cli:worker	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:worker status	excluded	superseded_d25	traceability/cli.toml	surfaces	0	0
+cli:environment status	ported		traceability/cli.toml	surfaces	1	1
+cli:environment reload	ported		traceability/cli.toml	surfaces	1	1
+cli:events emit	ported		traceability/cli.toml	service,surfaces	2	1
+cli:events list	ported		traceability/cli.toml	service,surfaces	2	1
+cli:events replay	ported		traceability/cli.toml	service,surfaces	2	1
+cli:events replies	ported		traceability/cli.toml	service,surfaces	2	1
+cli:events schedules list	ported		traceability/cli.toml	service,surfaces	2	1
+cli:events schedules cancel	ported		traceability/cli.toml	service,surfaces	2	1
+cli:events serve	ported		traceability/cli.toml	service,surfaces	2	1
+cli:events validate	ported		traceability/cli.toml	service,surfaces	2	1
+cli:gateway list	excluded	deprecated_alias	traceability/cli.toml	surfaces	0	0
+cli:auth invite	ported		traceability/cli.toml	surfaces,connectors,service	2	1
+cli:auth users	ported		traceability/cli.toml	surfaces,connectors,service	2	1
+cli:auth revoke-user	ported		traceability/cli.toml	surfaces,connectors,service	2	1
+cli:auth revoke-key	ported		traceability/cli.toml	surfaces,connectors,service	2	1
+cli:instance create	ported		traceability/cli.toml	surfaces	1	1
+cli:instance show	ported		traceability/cli.toml	surfaces	1	1
+cli:instance update	ported		traceability/cli.toml	surfaces	1	1
+cli:instance remove	ported		traceability/cli.toml	surfaces	1	1
+cli:instance list	ported		traceability/cli.toml	surfaces	1	1
+cli:instance reload	ported		traceability/cli.toml	surfaces	1	1
+cli:instance run	ported		traceability/cli.toml	surfaces	1	1
+cli:instance cancel	ported		traceability/cli.toml	surfaces	1	1
+cli:instance executions	ported		traceability/cli.toml	surfaces	1	1
+cli:plugin list	ported		traceability/cli.toml	connectors,surfaces	1	1
+cli:plugin search	ported		traceability/cli.toml	connectors,surfaces,work	1	1
+cli:plugin download	ported		traceability/cli.toml	connectors,surfaces	1	1
+cli:routine create	ported		traceability/cli.toml	service,surfaces	1	1
+cli:routine list	ported		traceability/cli.toml	service,surfaces	1	1
+cli:routine inspect	ported		traceability/cli.toml	service,surfaces	1	1
+cli:routine enable	ported		traceability/cli.toml	service,surfaces	1	1
+cli:routine disable	ported		traceability/cli.toml	service,surfaces	1	1
+cli:routine complete	ported		traceability/cli.toml	service,surfaces	1	1
+cli:routine delete	ported		traceability/cli.toml	service,surfaces	1	1
+cli:routine set-overlap-policy	ported		traceability/cli.toml	service,surfaces	1	1
+cli:session list	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop list	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop status	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:workflow inspect	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow register	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow validate	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow activate	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow deactivate	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow delete	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow definition update	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:workflow definition undo	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:workflow definition redo	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:workflow definition export	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:workflow definition restore	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:doctor	ported		traceability/cli.toml	surfaces	1	1
+cli:doctor storage	ported		traceability/cli.toml	surfaces	1	1
+cli:gc	ported		traceability/cli.toml	surfaces	1	1
+cli:storage compact	ported		traceability/cli.toml	surfaces	1	1
+cli:storage container	ported		traceability/cli.toml	isolation,surfaces	1	1
+cli:bot activity	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot answer	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot feedback	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot job list	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot job run	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot memory diff	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot memory edit	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot memory export	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot memory history	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot memory show	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot memory undo	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot move	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot pause	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot pin	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot resume	excluded	superseded_d25	traceability/cli.toml	execution,work,surfaces	0	0
+cli:bot settle	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot snooze	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot suggestion accept	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot suggestion dismiss	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot suggestion list	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot unpin	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot unsettle	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:bot unsnooze	excluded	superseded_d25	traceability/cli.toml	work,surfaces	0	0
+cli:call-step	ported		traceability/cli.toml	surfaces	1	1
+cli:gateway gmail	replaced		traceability/cli.toml	connectors,surfaces	1	1
+cli:gateway google-analytics	replaced		traceability/cli.toml	connectors,surfaces	1	1
+cli:gateway google-docs	replaced		traceability/cli.toml	connectors,surfaces	1	1
+cli:gateway google-drive	replaced		traceability/cli.toml	connectors,surfaces	1	1
+cli:gateway google-service	replaced		traceability/cli.toml	connectors,surfaces	1	1
+cli:gateway google-sheets	replaced		traceability/cli.toml	connectors,surfaces	1	1
+cli:gateway notion	replaced		traceability/cli.toml	connectors,surfaces	1	1
+cli:gateway wrike	replaced		traceability/cli.toml	connectors,surfaces	1	1
+cli:gateway x	replaced		traceability/cli.toml	surfaces	1	1
+cli:graphql execute	ported		traceability/cli.toml	service,surfaces	1	1
+cli:graphql schema	ported		traceability/cli.toml	service,surfaces,catalog	1	1
+cli:graphql send-manager-message	ported		traceability/cli.toml	service,surfaces	1	1
+cli:graphql session	ported		traceability/cli.toml	service,surfaces,execution	1	1
+cli:hook claude	ported		traceability/cli.toml	service,surfaces,agents	1	1
+cli:hook codex	ported		traceability/cli.toml	service,surfaces,agents	1	1
+cli:hook cursor	ported		traceability/cli.toml	service,surfaces	1	1
+cli:loop gates	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop start	ported		traceability/cli.toml	execution,surfaces	1	2
+cli:model list	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:node install	ported		traceability/cli.toml	surfaces	1	1
+cli:node list	ported		traceability/cli.toml	surfaces	1	1
+cli:node search	ported		traceability/cli.toml	surfaces,work	1	1
+cli:package checkout	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package ci	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package init	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package install	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package list	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package pack	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package publish	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package registry	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package registry add	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package registry list	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package run	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package search	ported		traceability/cli.toml	catalog,surfaces,work	1	1
+cli:package temp-run	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package update	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:plugin config set-sandbox	ported		traceability/cli.toml	connectors,surfaces,catalog	1	1
+cli:plugin exec	ported		traceability/cli.toml	connectors,surfaces	1	1
+cli:plugin link	ported		traceability/cli.toml	connectors,surfaces	1	1
+cli:provider add	ported		traceability/cli.toml	surfaces,agents,catalog	1	1
+cli:provider refresh	ported		traceability/cli.toml	surfaces,agents,catalog	1	1
+cli:provider remove	ported		traceability/cli.toml	surfaces,agents,catalog	1	1
+cli:run	ported		traceability/cli.toml	surfaces	1	1
+cli:sandbox run	ported		traceability/cli.toml	isolation,surfaces	1	1
+cli:sandbox container default	ported		traceability/cli.toml	isolation,surfaces	1	1
+cli:sandbox container list	ported		traceability/cli.toml	isolation,surfaces	1	1
+cli:sandbox container register	ported		traceability/cli.toml	isolation,surfaces	1	1
+cli:sandbox container remove	ported		traceability/cli.toml	isolation,surfaces	1	1
+cli:sandbox container show	ported		traceability/cli.toml	isolation,surfaces	1	1
+cli:serve	ported		traceability/cli.toml	service,surfaces	1	1
+cli:serve graphql	ported		traceability/cli.toml	service,surfaces	1	1
+cli:serve health	ported		traceability/cli.toml	service,surfaces	1	1
+cli:serve overview	ported		traceability/cli.toml	service,surfaces	1	1
+cli:session continue	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:session rerun	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:session resume	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:setup container	ported		traceability/cli.toml	isolation,surfaces	1	1
+cli:specialist cancel	ported		traceability/cli.toml	work,surfaces	1	1
+cli:specialist catalog	ported		traceability/cli.toml	work,surfaces,catalog	1	1
+cli:specialist catalog-refresh	ported		traceability/cli.toml	work,surfaces,catalog	1	1
+cli:specialist execute	ported		traceability/cli.toml	work,surfaces	1	1
+cli:specialist reconcile	ported		traceability/cli.toml	work,surfaces	1	1
+cli:specialist serve	ported		traceability/cli.toml	work,surfaces,service	1	1
+cli:specialist smoke	ported		traceability/cli.toml	work,surfaces	1	1
+cli:specialist status	ported		traceability/cli.toml	work,surfaces	1	1
+cli:specialist submit	ported		traceability/cli.toml	work,surfaces	1	1
+cli:task handover	ported		traceability/cli.toml	surfaces	1	1
+cli:task list	ported		traceability/cli.toml	surfaces	1	1
+cli:task run	ported		traceability/cli.toml	surfaces	1	1
+cli:task serve	ported		traceability/cli.toml	surfaces,service	1	1
+cli:task takeover	ported		traceability/cli.toml	surfaces	1	1
+cli:version	ported		traceability/cli.toml	surfaces	1	1
+cli:voice listen	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow run	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow version	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow version diff	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow versions	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow-call	ported		traceability/cli.toml	surfaces	1	1
+cli:gateway apple	replaced		traceability/cli.toml	connectors,surfaces	1	1
+cli:graphql inspect-session	ported		traceability/cli.toml	service,surfaces,execution	1	1
+cli:graphql workflow-session	ported		traceability/cli.toml	service,surfaces,execution	1	1
+cli:graphql session-health	ported		traceability/cli.toml	service,surfaces,execution	1	1
+cli:graphql session-progress	ported		traceability/cli.toml	service,surfaces,execution	1	1
+cli:provider show	ported		traceability/cli.toml	surfaces,agents,catalog	1	1
+cli:provider update	ported		traceability/cli.toml	surfaces,agents,catalog	1	1
+cli:workflow definition history	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:workflow definition show	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:workflow definition import	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:workflow definition prune	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:workflow definition purge-history	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:workflow restore	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow update	ported		traceability/cli.toml	surfaces	1	1
+cli:loop evidence	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:workflow checkout	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow create	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow consolidate	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow list	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow definition diff	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:workflow definition update-prompt	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:task show	ported		traceability/cli.toml	surfaces	1	1
+cli:task handovers	ported		traceability/cli.toml	surfaces	1	1
+cli:task reconcile	ported		traceability/cli.toml	surfaces	1	1
+cli:plugin install	ported		traceability/cli.toml	connectors,surfaces	1	1
+cli:plugin enable	ported		traceability/cli.toml	connectors,surfaces	1	1
+cli:plugin disable	ported		traceability/cli.toml	connectors,surfaces	1	1
+cli:plugin uninstall	ported		traceability/cli.toml	connectors,surfaces	1	1
+cli:plugin action	ported		traceability/cli.toml	connectors,surfaces	1	1
+cli:memory retire-history	ported		traceability/cli.toml	work,surfaces	1	1
+cli:cache configure	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:cache delete	ported		traceability/cli.toml	surfaces	1	1
+cli:cache get	ported		traceability/cli.toml	surfaces	1	1
+cli:cache keys	ported		traceability/cli.toml	surfaces	1	1
+cli:cache maintain	ported		traceability/cli.toml	surfaces	1	1
+cli:cache protect	ported		traceability/cli.toml	surfaces	1	1
+cli:cache prune	ported		traceability/cli.toml	surfaces	1	1
+cli:cache put	ported		traceability/cli.toml	surfaces	1	1
+cli:cache reconcile	ported		traceability/cli.toml	surfaces	1	1
+cli:memory history	ported		traceability/cli.toml	work,surfaces	1	1
+cli:memory load	ported		traceability/cli.toml	work,surfaces	1	1
+cli:memory metadata	ported		traceability/cli.toml	work,surfaces	1	1
+cli:memory redo	ported		traceability/cli.toml	work,surfaces	1	1
+cli:memory related-ids	ported		traceability/cli.toml	work,surfaces	1	1
+cli:memory restore-version	ported		traceability/cli.toml	work,surfaces	1	1
+cli:memory save	ported		traceability/cli.toml	work,surfaces	1	1
+cli:memory search	ported		traceability/cli.toml	work,surfaces	1	1
+cli:memory show-version	ported		traceability/cli.toml	work,surfaces	1	1
+cli:memory tags	ported		traceability/cli.toml	work,surfaces	1	1
+cli:memory undo	ported		traceability/cli.toml	work,surfaces	1	1
+cli:memory update	ported		traceability/cli.toml	work,surfaces	1	1
+cli:graphql manager-session	ported		traceability/cli.toml	service,surfaces,execution	1	1
+cli:graphql replay-communication	ported		traceability/cli.toml	service,surfaces	1	1
+cli:graphql retry-communication	ported		traceability/cli.toml	service,surfaces,execution	1	1
+cli:graphql retry-communication-delivery	ported		traceability/cli.toml	service,surfaces,execution	1	1
+cli:workflow manifest validate	ported		traceability/cli.toml	surfaces	1	1
+cli:provider list	ported		traceability/cli.toml	surfaces,agents,catalog	1	1
+cli:session export	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:workflow self-improve	ported		traceability/cli.toml	surfaces	1	1
+cli:session status	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:session progress	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:session health	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:session step-runs	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:session logs	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:session latest	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:session prune	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:session reconcile	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:session monitor	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:session handover	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop baseline	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop baseline clear	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop baseline set	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop baseline show	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop diff	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop findings	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop history	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop promote	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop recover	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop regress	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:loop stats	ported		traceability/cli.toml	execution,surfaces	1	1
+cli:node run	ported		traceability/cli.toml	surfaces	1	1
+cli:package validate	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:plugin config deny	ported		traceability/cli.toml	connectors,surfaces,catalog	1	1
+cli:events schedules inspect	ported		traceability/cli.toml	service,surfaces	1	1
+cli:graphql document	ported		traceability/cli.toml	service,surfaces,connectors	1	1
+cli:package registry index	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package remove	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package status	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:plugin config allow	ported		traceability/cli.toml	connectors,surfaces,catalog	1	1
+cli:plugin config set-auto-install	ported		traceability/cli.toml	connectors,surfaces,catalog	1	1
+cli:plugin config show	ported		traceability/cli.toml	connectors,surfaces,catalog	1	1
+cli:plugin config-dir	ported		traceability/cli.toml	connectors,surfaces,catalog	1	1
+cli:plugin log	ported		traceability/cli.toml	connectors,surfaces	1	1
+cli:plugin unlink	ported		traceability/cli.toml	connectors,surfaces	1	1
+cli:plugin update	ported		traceability/cli.toml	connectors,surfaces	1	1
+cli:serve status	ported		traceability/cli.toml	service,surfaces	1	1
+cli:task answer	ported		traceability/cli.toml	surfaces	1	1
+cli:task decide	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow package	ported		traceability/cli.toml	surfaces,catalog	1	1
+cli:workflow status	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow usage	ported		traceability/cli.toml	surfaces,agents	1	1
+cli:workflow version show	ported		traceability/cli.toml	surfaces	1	1
+cli:voice devices	ported		traceability/cli.toml	surfaces	1	1
+cli:config init	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:config path	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:config set	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:config show	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:config validate	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:package sync	ported		traceability/cli.toml	catalog,surfaces	1	1
+cli:workflow export	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow import	ported		traceability/cli.toml	surfaces	1	1
+cli:workflow show	ported		traceability/cli.toml	surfaces	1	1
+subsystem:CRielaPrivateWorker	excluded	c_shim	traceability/subsystem-units.toml	triage	0	0
+subsystem:CRielaPublicWeb	excluded	c_shim	traceability/subsystem-units.toml	triage	0	0
+subsystem:CRielaSQLite3	excluded	c_shim	traceability/subsystem-units.toml	triage	0	0
+subsystem:CRielaXML2	excluded	c_shim	traceability/subsystem-units.toml	triage	0	0
+subsystem:RielaApp	excluded	deferred_phase8	traceability/subsystem-units.toml	triage	0	0
+subsystem:RielaKaibaAddons	excluded	kaiba	traceability/subsystem-units.toml	triage	0	0
+subsystem:RielaKaibaSupport	excluded	kaiba	traceability/subsystem-units.toml	triage	0	0
+unit:noko-app	excluded	deferred_phase8	traceability/subsystem-units.toml	triage	0	0
+binary:noko-app	excluded	deferred_phase8	traceability/subsystem-units.toml	triage	0	0
+binary:noko-google-marketing-reader	excluded	deprecated_alias	traceability/subsystem-units.toml	connectors	0	0
+subsystem:RielaEvents	ported		traceability/subsystem-units.toml	service	1	1
+subsystem:RielaAdapters	ported		traceability/subsystem-units.toml	triage	1	1
+subsystem:RielaAddons	ported		traceability/subsystem-units.toml	connectors	1	1
+subsystem:RielaAddonSupport	ported		traceability/subsystem-units.toml	connectors	1	1
+subsystem:RielaGraphQL	ported		traceability/subsystem-units.toml	service	1	1
+subsystem:RielaServer	ported		traceability/subsystem-units.toml	service	1	1
+subsystem:RielaWork	ported		traceability/subsystem-units.toml	triage	1	1
+subsystem:RielaWorkflowRegistry	ported		traceability/subsystem-units.toml	catalog	1	1
+subsystem:RielaHook	ported		traceability/subsystem-units.toml	service	1	1
+subsystem:RielaObservability	ported		traceability/subsystem-units.toml	triage	1	1
+subsystem:RielaViewer	ported		traceability/subsystem-units.toml	triage	1	1
+unit:noko-ai-agents	ported		traceability/subsystem-units.toml	agents	2	1
+unit:noko-anydoc	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-apple	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-gmail	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-google-analytics	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-google-calendar	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-google-document-ocr	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-google-marketing	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-google-service	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-instagram	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-meta-marketing	ported		traceability/subsystem-units.toml	connectors,isolation	2	1
+unit:noko-notion	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-s3	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-wrike	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-x	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-youtube	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-ai-agents	ported		traceability/subsystem-units.toml	agents	2	1
+binary:noko-anydoc	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-apple	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-apple-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-gmail-draft	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-gmail-message-box	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-gmail-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-gmail-sender	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-gmail-threads	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-analytics-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-calendar-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-calendar-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-document-ocr	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-document-ocr-deleter	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-document-ocr-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-document-ocr-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-marketing-admin	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-marketing-deleter	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-marketing-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-service-admin	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-service-auth	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-service-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-instagram-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-meta-marketing-trusted-head-broker	ported		traceability/subsystem-units.toml	connectors,isolation	2	1
+binary:noko-meta-marketing-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-notion-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-notion-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-s3	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-wrike-admin	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-wrike-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-wrike-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-x-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-x-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-youtube	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-youtube-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-docs-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-drive-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-sheet-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-docs-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-google-documents	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-drive-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-sheet-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-instagram-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko	ported		traceability/subsystem-units.toml	surfaces	1	1
+binary:noko	ported		traceability/subsystem-units.toml	surfaces	1	1
+subsystem:RielaCLI	ported		traceability/subsystem-units.toml	surfaces	1	1
+subsystem:RielaCLIExecutable	ported		traceability/subsystem-units.toml	surfaces	1	1
+subsystem:RielaCore	ported		traceability/subsystem-units.toml	triage	1	1
+subsystem:RielaAddonWorkerExecutable	replaced		traceability/subsystem-units.toml	connectors	1	1
+binary:noko-google-analytics-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-service-deleter	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-webhooky	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-webhooky	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-service-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-resend-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-resend	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-tiktok-business-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-tiktok-business	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-google-analytics-admin	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-resend-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-tiktok-business-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-web	ported		traceability/subsystem-units.toml	connectors	2	1
+unit:noko-web	ported		traceability/subsystem-units.toml	connectors	2	1
+subsystem:RielaAppSupport	ported		traceability/subsystem-units.toml	triage	1	1
+subsystem:RielaJavaScript	ported		traceability/subsystem-units.toml	triage	1	1
+subsystem:RielaSQLite	ported		traceability/subsystem-units.toml	execution	2	1
+subsystem:RielaVersion	ported		traceability/subsystem-units.toml	triage	1	1
+unit:noko-thread	ported		traceability/subsystem-units.toml	connectors	3	1
+binary:noko-thread-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-thread-writer	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-meta-marketing-reader	ported		traceability/subsystem-units.toml	connectors	2	2
+binary:noko-meta-marketing-deleter	ported		traceability/subsystem-units.toml	connectors	2	2
+unit:noko-pdf	ported		traceability/subsystem-units.toml	connectors	3	1
+binary:noko-pdf	ported		traceability/subsystem-units.toml	connectors	2	1
+binary:noko-pdf-reader	ported		traceability/subsystem-units.toml	connectors	2	1
+vemna-feature:cli-1.md:C10. `riela cache` command	ported		traceability/vemna-cli.toml	surfaces,work	2	1
+vemna-feature:cli-1.md:C11. Container runtime drivers, storage maintenance, gateway-reader container executor	ported		traceability/vemna-cli.toml	isolation,surfaces	2	2
+vemna-feature:cli-1.md:C12. Package container add-on resolver and composite resolver	replaced		traceability/vemna-cli.toml	catalog,isolation,surfaces	2	1
+vemna-feature:cli-1.md:C13. Definition-store workflow bundle resolver	ported		traceability/vemna-cli.toml	catalog,surfaces	3	2
+vemna-feature:cli-1.md:C14. Distributed worker command (`riela worker`)	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces,isolation	0	0
+vemna-feature:cli-1.md:C16. Durable queue journal	replaced		traceability/vemna-cli.toml	surfaces,work,connectors	2	1
+vemna-feature:cli-1.md:C17. `riela environment` command	ported		traceability/vemna-cli.toml	surfaces	2	3
+vemna-feature:cli-1.md:C18. Event admission gate	ported		traceability/vemna-cli.toml	service,surfaces	1	2
+vemna-feature:cli-1.md:C19. Cron overlap dispatcher	ported		traceability/vemna-cli.toml	service,execution,surfaces	1	1
+vemna-feature:cli-1.md:C2. GraphQL API-key authorization wrapper	replaced		traceability/vemna-cli.toml	service,connectors,surfaces	3	1
+vemna-feature:cli-1.md:C20. `riela events serve` live server core (incl. Telegram polling loop, read-only mode)	ported		traceability/vemna-cli.toml	service,surfaces,execution	3	2
+vemna-feature:cli-1.md:C21. Webhooky stream source	replaced		traceability/vemna-cli.toml	connectors,surfaces,service	3	2
+vemna-feature:cli-1.md:C22. File-change watch source	ported		traceability/vemna-cli.toml	surfaces,service,catalog	2	1
+vemna-feature:cli-1.md:C23. Chat platform event sources (Telegram, Discord, Slack, Matrix)	ported		traceability/vemna-cli.toml	service,surfaces	2	2
+vemna-feature:cli-1.md:C24. Execution sandbox launcher	ported		traceability/vemna-cli.toml	isolation,surfaces,connectors	2	2
+vemna-feature:cli-1.md:C25. Fail-closed SQLite runtime store	replaced		traceability/vemna-cli.toml	execution,surfaces	1	1
+vemna-feature:cli-1.md:C26. Workflow instance store and `riela instance` commands	ported		traceability/vemna-cli.toml	surfaces	2	2
+vemna-feature:cli-1.md:C28. `riela gateway` command and native gateway dispatch	replaced		traceability/vemna-cli.toml	surfaces,execution,connectors	2	1
+vemna-feature:cli-1.md:C31. JSON data transform and projection mini-language	ported		traceability/vemna-cli.toml	surfaces,connectors	1	2
+vemna-feature:cli-1.md:C32. Live session probes and cancel registry	ported		traceability/vemna-cli.toml	execution,catalog,surfaces	3	2
+vemna-feature:cli-1.md:C33. `riela loop` commands	ported		traceability/vemna-cli.toml	surfaces,execution	3	2
+vemna-feature:cli-1.md:C34. Media pipeline add-ons (audio segments, video frames, speech-to-text)	ported		traceability/vemna-cli.toml	surfaces,service	2	1
+vemna-feature:cli-1.md:C35. `riela memory` commands	ported		traceability/vemna-cli.toml	surfaces,work	2	2
+vemna-feature:cli-1.md:C36. Native add-on bridge channel (guest <-> host file RPC)	replaced		traceability/vemna-cli.toml	surfaces,connectors	2	1
+vemna-feature:cli-1.md:C5. Built-in add-on container/sandbox execution (host side + in-container worker)	replaced		traceability/vemna-cli.toml	isolation,surfaces,connectors	2	1
+vemna-feature:cli-1.md:C6. Apple gateway container capability and native speech (macOS-only)	replaced		traceability/vemna-cli.toml	surfaces,isolation,connectors	2	2
+vemna-feature:cli-1.md:C7. Array batch receipt (fan-out/gather integrity)	ported		traceability/vemna-cli.toml	surfaces,execution,connectors	2	2
+vemna-feature:cli-1.md:C8. Built-in gateway JSON request building and authoring-time request checks	replaced		traceability/vemna-cli.toml	connectors,surfaces	2	1
+vemna-feature:cli-1.md:C9. CLI workflow session store and session resolution	ported		traceability/vemna-cli.toml	execution,surfaces	2	1
+vemna-feature:cli-2.md:C1. Native add-on bridge, host side (path pinning and Apple bridge)	replaced		traceability/vemna-cli.toml	connectors,surfaces	2	1
+vemna-feature:cli-2.md:C10. Durable local state add-ons (checkpoint, queue, write-intent, digest state)	ported		traceability/vemna-cli.toml	surfaces,work,connectors	2	2
+vemna-feature:cli-2.md:C11. Cache add-ons	ported		traceability/vemna-cli.toml	surfaces,connectors	1	1
+vemna-feature:cli-2.md:C12. Memory, key-value, snapshot, page-state, progress add-ons	ported		traceability/vemna-cli.toml	work,surfaces,connectors	2	2
+vemna-feature:cli-2.md:C13. Chat persona memory add-ons	ported		traceability/vemna-cli.toml	work,surfaces,service	2	1
+vemna-feature:cli-2.md:C14. Git add-ons and crash-safe finalization store	ported		traceability/vemna-cli.toml	surfaces,execution,service	3	1
+vemna-feature:cli-2.md:C15. In-process GraphQL gateway add-ons (Wrike, Gmail, Google Analytics, Notion)	replaced		traceability/vemna-cli.toml	connectors,service,surfaces	4	2
+vemna-feature:cli-2.md:C16. Google Documents and Google Service gateway add-ons	replaced		traceability/vemna-cli.toml	connectors,surfaces	2	2
+vemna-feature:cli-2.md:C17. Apple gateway add-ons (macOS only)	replaced		traceability/vemna-cli.toml	connectors,surfaces	2	1
+vemna-feature:cli-2.md:C18. Collection, web, digest, and Home Assistant add-ons	ported		traceability/vemna-cli.toml	surfaces,service,connectors	3	2
+vemna-feature:cli-2.md:C19. File-to-Markdown conversion add-on	replaced		traceability/vemna-cli.toml	surfaces,connectors	2	1
+vemna-feature:cli-2.md:C20. Workflow authoring, improvement, routine, time, and utterance add-ons	ported		traceability/vemna-cli.toml	connectors,service,surfaces	3	1
+vemna-feature:cli-2.md:C3. `riela node` command	ported		traceability/vemna-cli.toml	surfaces	1	2
+vemna-feature:cli-2.md:C4. Parity options, shared command result types, workflow scaffold commands	ported		traceability/vemna-cli.toml	surfaces,assurance	3	1
+vemna-feature:cli-2.md:C5. Command option parsers (workflow, workflow manifest, memory)	ported		traceability/vemna-cli.toml	surfaces,work	3	2
+vemna-feature:cli-2.md:C6. `riela auth` passkey admin command	ported		traceability/vemna-cli.toml	surfaces,connectors,service	2	2
+vemna-feature:cli-2.md:C7. Private workflow add-on (`riela/private-workflow`)	ported		traceability/vemna-cli.toml	surfaces,service	2	1
+vemna-feature:cli-2.md:C8. Built-in add-on resolver core, SDK workers, chat persona router/reply	ported		traceability/vemna-cli.toml	surfaces,service,connectors	2	2
+vemna-feature:cli-2.md:C9. Deterministic data and control add-ons	ported		traceability/vemna-cli.toml	surfaces,connectors	2	2
+vemna-feature:cli-3.md:A1. `riela/x-digest` built-in add-on (X follower digest state machine)	replaced		traceability/vemna-cli.toml	surfaces	1	1
+vemna-feature:cli-3.md:A2. Embedded X reader add-on (`riela/x-gateway-reader`)	replaced		traceability/vemna-cli.toml	surfaces,connectors	2	1
+vemna-feature:cli-3.md:A3. YouTube add-ons (`riela/youtube-collect`, `riela/youtube-gateway-read`)	replaced		traceability/vemna-cli.toml	connectors,surfaces	2	1
+vemna-feature:cli-3.md:A4. Public web HTTP policy + transport binding	ported		traceability/vemna-cli.toml	surfaces,connectors	1	1
+vemna-feature:cli-3.md:A5. Public web document parsing, publication date, reader, Chromium bridge	ported		traceability/vemna-cli.toml	connectors,surfaces	1	1
+vemna-feature:cli-3.md:A6. Public discovery (search providers)	ported		traceability/vemna-cli.toml	agents,work,surfaces	1	1
+vemna-feature:cli-3.md:A7. Record manifest algebra	ported		traceability/vemna-cli.toml	surfaces,connectors	1	1
+vemna-feature:cli-3.md:A8. Retention service, targets, lock/stamp, log pruner, SQLite reclaimer, scheduler, run-end maintenance	ported		traceability/vemna-cli.toml	execution,surfaces	2	2
+vemna-feature:cli-3.md:A9. RielaApp control clients (HTTP and local channel)	ported		traceability/vemna-cli.toml	surfaces	2	2
+vemna-feature:cli-3.md:B1. Runtime-environment channel and preparation (child side of `events serve --runtime-environment-channel`)	ported		traceability/vemna-cli.toml	service,surfaces	1	1
+vemna-feature:cli-3.md:B3. Sandbox host-side resources: credential projection and cross-process admission pool	ported		traceability/vemna-cli.toml	isolation,surfaces	1	1
+vemna-feature:cli-3.md:B4. Sandboxed node execution (host adapter + in-sandbox worker)	ported		traceability/vemna-cli.toml	isolation,surfaces	2	1
+vemna-feature:cli-3.md:B5. Scoped parity command runner: `session continue`, `call-step`/`workflow-call`, `graphql`/`gql`, `hook`, `events`, `serve <action>`	ported		traceability/vemna-cli.toml	service,surfaces,execution	4	2
+vemna-feature:cli-3.md:B6. Event record store and chat-gateway fixture normalization	replaced		traceability/vemna-cli.toml	service,surfaces	2	1
+vemna-feature:cli-3.md:B7. Long-running `riela serve` HTTP host and web console backend	ported		traceability/vemna-cli.toml	service,surfaces	2	2
+vemna-feature:cli-3.md:CLI surface	ported		traceability/vemna-cli.toml	surfaces,work	1	3
+vemna-feature:cli-3.md:Config file formats	ported		traceability/vemna-cli.toml	catalog,surfaces,work	1	1
+vemna-feature:cli-3.md:Cross-cutting risks	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:D1. Specialist command runner (`riela specialist ...`)	ported		traceability/vemna-cli.toml	work,surfaces,execution	1	1
+vemna-feature:cli-3.md:D3. Specialist transports (Matrix, Wrike, outbox worker)	ported		traceability/vemna-cli.toml	work,surfaces,connectors	1	1
+vemna-feature:cli-3.md:D4. Specialist child monitor control	ported		traceability/vemna-cli.toml	work,surfaces	1	2
+vemna-feature:cli-3.md:D5. Speech-to-text contract	ported		traceability/vemna-cli.toml	surfaces,agents,service	2	1
+vemna-feature:cli-3.md:D6. Storage doctor and compact CLI	ported		traceability/vemna-cli.toml	surfaces	2	2
+vemna-feature:cli-3.md:E1. Task command models (output DTOs)	ported		traceability/vemna-cli.toml	surfaces	2	1
+vemna-feature:cli-3.md:E2. `task` command runner: show / list / decide, store resolution, flag parsers	ported		traceability/vemna-cli.toml	surfaces,execution	2	2
+vemna-feature:cli-3.md:E3. Task dispatch core (`task run`): admission, execution, terminal reconciliation	ported		traceability/vemna-cli.toml	surfaces,execution	2	2
+vemna-feature:cli-3.md:E5. Handover CLI commands (`task handover|takeover|answer|handovers|reconcile`, `session handover`)	ported		traceability/vemna-cli.toml	surfaces,execution	2	2
+vemna-feature:cli-3.md:E6. Handover sinks (store, file, gitRef, command) and factory	ported		traceability/vemna-cli.toml	surfaces	2	1
+vemna-feature:cli-3.md:Execute (`execute(dispatchId:...)`)	ported		traceability/vemna-cli.toml	surfaces,execution,work	1	1
+vemna-feature:cli-3.md:Group A Go notes	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group A excluded items	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group A external dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group A internal dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group A tests	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group B Go notes	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group B excluded items	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group B external dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group B internal dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group B tests	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group D Go notes	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group D excluded items	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group D external dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group D internal dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group D tests	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group E Go notes	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group E excluded items	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group E external dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group E internal dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group E tests	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group K excluded items	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group K external dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group K internal dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group K tests	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group P excluded items	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group P external dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group P internal dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group P tests	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group S Go notes	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group S excluded items	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group S external dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group S internal dependencies	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Group S tests	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:K1. CLI application dispatcher, global help text, shared JSON output	ported		traceability/vemna-cli.toml	surfaces,execution	3	2
+vemna-feature:cli-3.md:K2. Command model and argument parser (first-token router, family sub-parsers, output flag)	ported		traceability/vemna-cli.toml	surfaces	3	2
+vemna-feature:cli-3.md:K5. `riela routine` command	ported		traceability/vemna-cli.toml	surfaces,service	1	2
+vemna-feature:cli-3.md:K6. Bounded round-robin turn selection	ported		traceability/vemna-cli.toml	surfaces,connectors	1	1
+vemna-feature:cli-3.md:P1. Production node adapter factory and built-in add-on resolver core	ported		traceability/vemna-cli.toml	surfaces,connectors	2	1
+vemna-feature:cli-3.md:Porting order	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:Proposed packages	excluded	superseded_d25	traceability/vemna-cli.toml	catalog,surfaces	0	0
+vemna-feature:cli-3.md:S1. Session subcommand surface (routing contract; parsing files inventoried elsewhere)	ported		traceability/vemna-cli.toml	execution,surfaces	1	1
+vemna-feature:cli-3.md:S10. Shared add-on store projection	replaced		traceability/vemna-cli.toml	surfaces,connectors,catalog	2	1
+vemna-feature:cli-3.md:S11. Snapshot work safety and locked cache reconciliation	ported		traceability/vemna-cli.toml	surfaces,work,connectors	2	2
+vemna-feature:cli-3.md:S2. Session resume / rerun execution	ported		traceability/vemna-cli.toml	execution,surfaces	2	2
+vemna-feature:cli-3.md:S3. Session inspection and observability rendering	ported		traceability/vemna-cli.toml	execution,surfaces,connectors	2	1
+vemna-feature:cli-3.md:S4. Session discovery (`session list`, `session latest`)	ported		traceability/vemna-cli.toml	execution,surfaces	1	1
+vemna-feature:cli-3.md:S5. Session execution lock, id reservation, retention guards	ported		traceability/vemna-cli.toml	execution,surfaces	2	2
+vemna-feature:cli-3.md:S6. Session reconcile (orphaned runners and abandoned nested invocations)	ported		traceability/vemna-cli.toml	execution,surfaces	1	2
+vemna-feature:cli-3.md:S7. Session monitor and session prune	ported		traceability/vemna-cli.toml	execution,surfaces	2	2
+vemna-feature:cli-3.md:S8. GraphQL session control provider	ported		traceability/vemna-cli.toml	service,execution,agents	2	1
+vemna-feature:cli-3.md:S9. `setup container` (Apple Container installer)	ported		traceability/vemna-cli.toml	isolation,surfaces,connectors	1	2
+vemna-feature:cli-3.md:Service (`serve`)	ported		traceability/vemna-cli.toml	service,surfaces,work	1	1
+vemna-feature:cli-3.md:Smoke	ported		traceability/vemna-cli.toml	surfaces,work	1	1
+vemna-feature:cli-3.md:Submit pipeline (`submit(command:parsed:store:principal:inboundRequest:)`)	ported		traceability/vemna-cli.toml	surfaces,work	1	1
+vemna-feature:cli-4.md:Callee workflow resolution	ported		traceability/vemna-cli.toml	surfaces	1	1
+vemna-feature:cli-4.md:Directory transaction support: staged verification and generation store	ported		traceability/vemna-cli.toml	execution,surfaces,assurance	2	2
+vemna-feature:cli-4.md:Executable entry point	ported		traceability/vemna-cli.toml	surfaces	2	1
+vemna-feature:cli-4.md:GitHub package source	ported		traceability/vemna-cli.toml	catalog,surfaces	2	1
+vemna-feature:cli-4.md:Installed add-on dependency verification	ported		traceability/vemna-cli.toml	surfaces,assurance,connectors	1	1
+vemna-feature:cli-4.md:Live session persistence during a run	ported		traceability/vemna-cli.toml	execution,surfaces	3	1
+vemna-feature:cli-4.md:Package lock file (`riela-lock.json`)	ported		traceability/vemna-cli.toml	catalog,surfaces	2	2
+vemna-feature:cli-4.md:Package manager command runner (`riela package ...` / `riela workflow package ...`)	ported		traceability/vemna-cli.toml	catalog,surfaces,execution	2	2
+vemna-feature:cli-4.md:Package pre-install check (static scanner)	ported		traceability/vemna-cli.toml	catalog,surfaces	2	1
+vemna-feature:cli-4.md:Package publish git transport	ported		traceability/vemna-cli.toml	catalog,surfaces	2	1
+vemna-feature:cli-4.md:Part A - task handover, retention, TTS, voice, worker JSONL, entry point	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces,execution	0	0
+vemna-feature:cli-4.md:Part B - workflow catalog, definition store CLI, GraphQL providers, history persistence, directory transactions	excluded	superseded_d25	traceability/vemna-cli.toml	catalog,surfaces,execution	0	0
+vemna-feature:cli-4.md:Part C - package manager, registry commands, history sidecars, improvement digest	excluded	superseded_d25	traceability/vemna-cli.toml	catalog,surfaces	0	0
+vemna-feature:cli-4.md:Part D - resolution, workflow run, validate/inspect, versions, self-improve	excluded	superseded_d25	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-4.md:Part E - web/X/YouTube collection engines, X gateway support, web workflow handlers	excluded	superseded_d25	traceability/vemna-cli.toml	connectors,surfaces	0	0
+vemna-feature:cli-4.md:Public Web collection add-on engine (`riela/web-collect`)	replaced		traceability/vemna-cli.toml	surfaces,connectors	2	1
+vemna-feature:cli-4.md:Registry index generator (`registry-index.json`)	ported		traceability/vemna-cli.toml	catalog,surfaces	2	1
+vemna-feature:cli-4.md:Remote takeover client and `task serve --takeover`	ported		traceability/vemna-cli.toml	surfaces,service	1	1
+vemna-feature:cli-4.md:Task handover GraphQL provider (controller side)	ported		traceability/vemna-cli.toml	service,agents,surfaces	1	1
+vemna-feature:cli-4.md:Task handover runtime and sealing	ported		traceability/vemna-cli.toml	surfaces	2	1
+vemna-feature:cli-4.md:Task run cancellation, signal, and live guard observer	ported		traceability/vemna-cli.toml	surfaces	3	2
+vemna-feature:cli-4.md:Terminal session retention (prune executor)	ported		traceability/vemna-cli.toml	execution,surfaces	1	1
+vemna-feature:cli-4.md:Text-to-speech built-in add-on (`riela/text-to-speech`)	ported		traceability/vemna-cli.toml	surfaces,service	1	1
+vemna-feature:cli-4.md:Voice capture CLI (`riela voice`)	ported		traceability/vemna-cli.toml	surfaces	3	2
+vemna-feature:cli-4.md:Worker JSONL request framing	ported		traceability/vemna-cli.toml	surfaces,isolation	1	1
+vemna-feature:cli-4.md:Workflow bundle resolution (filesystem resolver, JSON references)	ported		traceability/vemna-cli.toml	surfaces,catalog	2	2
+vemna-feature:cli-4.md:Workflow catalog (`workflow list`, `workflow status`) and manifest validate	ported		traceability/vemna-cli.toml	surfaces,catalog	3	2
+vemna-feature:cli-4.md:Workflow command result/record types and remote-run GraphQL transport	ported		traceability/vemna-cli.toml	surfaces,service	2	1
+vemna-feature:cli-4.md:Workflow definition and execution GraphQL providers	ported		traceability/vemna-cli.toml	service,catalog,agents	2	2
+vemna-feature:cli-4.md:Workflow definition store CLI (`workflow definition ...`)	ported		traceability/vemna-cli.toml	catalog,surfaces	2	2
+vemna-feature:cli-4.md:Workflow directory transaction coordinator (journal, durability, recovery)	ported		traceability/vemna-cli.toml	execution,surfaces	1	2
+vemna-feature:cli-4.md:Workflow history secure persistence and change-set store	ported		traceability/vemna-cli.toml	surfaces,catalog	1	2
+vemna-feature:cli-4.md:Workflow history sidecar stores (audit, preflight attempts, pinned cleanup)	ported		traceability/vemna-cli.toml	surfaces,assurance	1	1
+vemna-feature:cli-4.md:Workflow improvement digest	ported		traceability/vemna-cli.toml	surfaces,service	1	1
+vemna-feature:cli-4.md:Workflow registry mutation commands (`workflow register|update|delete|activate|deactivate|consolidate`)	ported		traceability/vemna-cli.toml	surfaces,catalog	3	2
+vemna-feature:cli-4.md:Workflow self-improve versioning (proposal, review finalization, apply)	ported		traceability/vemna-cli.toml	surfaces,assurance	1	1
+vemna-feature:cli-4.md:Workflow validate / inspect commands	ported		traceability/vemna-cli.toml	surfaces	2	2
+vemna-feature:cli-4.md:Workflow version commands (versions / version show / version diff / restore)	ported		traceability/vemna-cli.toml	surfaces	1	2
+vemna-feature:cli-4.md:X collection add-on engine (`riela/x-collect`)	replaced		traceability/vemna-cli.toml	surfaces,connectors	2	1
+vemna-feature:cli-4.md:X gateway support: operation catalog, provider-failure mapping, usage and user caches	replaced		traceability/vemna-cli.toml	agents,catalog,surfaces	3	1
+vemna-feature:cli-4.md:YouTube collection add-on engine (`riela/youtube-collect`)	replaced		traceability/vemna-cli.toml	connectors,surfaces	1	1
+vemna-feature:cli-4.md:`workflow run` command (local execution pipeline)	ported		traceability/vemna-cli.toml	surfaces	2	1
+vemna-feature:cli-1.md:C1. CLI entry point, signal handling, surface enumeration, help	remediated		traceability/vemna-cli.toml	surfaces	3	5
+vemna-feature:cli-1.md:C15. `riela doctor` and host capability resolution	remediated		traceability/vemna-cli.toml	surfaces,isolation	2	3
+vemna-feature:cli-1.md:C27. `riela gc` command	ported		traceability/vemna-cli.toml	surfaces	1	1
+vemna-feature:cli-1.md:C37. Kaiba integration (OUT OF SCOPE - do not port)	excluded	kaiba	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-2.md:C2. Kaiba native bridge (EXCLUDED)	excluded	kaiba	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:cli-3.md:E7. Kaiba handover sink (NOT ported)	excluded	kaiba	traceability/vemna-cli.toml	surfaces	0	0
+vemna-feature:agent-gateway.md:1. ACP wire core (`Sources/ACP`)	ported		traceability/vemna-core-services.toml	agents	1	2
+vemna-feature:agent-gateway.md:10. Subscription usage reader (`Sources/AgentGatewayAppCore`)	ported		traceability/vemna-core-services.toml	agents,service	1	2
+vemna-feature:agent-gateway.md:11. Model catalog and pricing (`Sources/AgentGatewayAppCore`, `data`, `scripts`)	ported		traceability/vemna-core-services.toml	agents,catalog	1	2
+vemna-feature:agent-gateway.md:12. OpenRouter decisions (`Sources/AgentGatewayAppCore`)	ported		traceability/vemna-core-services.toml	agents	1	2
+vemna-feature:agent-gateway.md:13. Audio transcription (`Sources/AgentGatewayAppCore`)	ported		traceability/vemna-core-services.toml	agents	1	1
+vemna-feature:agent-gateway.md:2. ACP v1 protocol types (`Sources/ACP`)	ported		traceability/vemna-core-services.toml	agents	1	1
+vemna-feature:agent-gateway.md:3. ACP v2 protocol types (`Sources/ACP`)	ported		traceability/vemna-core-services.toml	agents	1	2
+vemna-feature:agent-gateway.md:4. ACP agent server and version router (`Sources/ACP`)	ported		traceability/vemna-core-services.toml	agents,service	1	2
+vemna-feature:agent-gateway.md:5. ACP client (`Sources/ACP`)	ported		traceability/vemna-core-services.toml	agents,surfaces	1	1
+vemna-feature:core-a.md:7. Dynamic workflow policy	ported		traceability/vemna-core-services.toml	triage	1	1
+vemna-feature:core-b.md:10. Workflow requirements (backend + environment)	ported		traceability/vemna-core-services.toml	triage	1	1
+vemna-feature:core-b.md:11. Workflow inheritance (derived workflows via `extends`)	ported		traceability/vemna-core-services.toml	triage	1	1
+vemna-feature:core-b.md:19. Runtime capability preflight (unsupported workflow features)	ported		traceability/vemna-core-services.toml	triage	1	1
+vemna-feature:core-b.md:7. Workflow model (workflow.json schema types)	ported		traceability/vemna-core-services.toml	catalog	1	2
+vemna-feature:core-b.md:8. Workflow validation (raw JSON + typed + semantic validators)	ported		traceability/vemna-core-services.toml	catalog	1	1
+vemna-feature:core-b.md:9. Step retry policy and template reference classification	ported		traceability/vemna-core-services.toml	execution	1	1
+vemna-feature:runtime-libs.md:J1: JavaScript boolean expression evaluator	ported		traceability/vemna-core-services.toml	triage	1	2
+vemna-feature:runtime-libs.md:R13: Routine service and routine GraphQL provider	ported		traceability/vemna-core-services.toml	service,agents,catalog	1	1
+vemna-feature:runtime-libs.md:S1: SQLite connection wrapper	ported		traceability/vemna-core-services.toml	execution	1	1
+vemna-feature:runtime-libs.md:S2: Schema generation migrator	ported		traceability/vemna-core-services.toml	catalog,execution	1	1
+vemna-feature:runtime-libs.md:S3: CRielaSQLite3 system-library shim (not ported)	excluded	c_shim	traceability/vemna-core-services.toml	connectors	0	0
+vemna-feature:runtime-libs.md:V1: Embedded version constant	ported		traceability/vemna-core-services.toml	triage	1	1
+vemna-feature:services.md:Component: API key store and HTTP authorization	ported		traceability/vemna-core-services.toml	connectors,service	1	2
+vemna-feature:services.md:Component: Agent hook contracts (RielaHook)	ported		traceability/vemna-core-services.toml	service,agents	1	3
+vemna-feature:services.md:Component: CRielaXML2 (libxml2 module map) - dropped	excluded	c_shim	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:services.md:Component: Passkey (WebAuthn) authentication	ported		traceability/vemna-core-services.toml	connectors,service	1	2
+vemna-feature:services.md:Component: Routine domain	ported		traceability/vemna-core-services.toml	service	1	1
+vemna-feature:services.md:Component: Schema contract and SDL generator	ported		traceability/vemna-core-services.toml	catalog,service	1	1
+vemna-feature:services.md:Component: Static asset serving (SPA)	ported		traceability/vemna-core-services.toml	service	1	1
+vemna-feature:services.md:Component: Task handover domain	ported		traceability/vemna-core-services.toml	service	1	1
+vemna-feature:services.md:Component: Telemetry and standard streams (RielaObservability)	ported		traceability/vemna-core-services.toml	triage	1	3
+vemna-feature:services.md:Component: Workflow package manifest, archive and checksum	ported		traceability/vemna-core-services.toml	catalog	2	2
+vemna-feature:services.md:Component: Workflow registry domain	ported		traceability/vemna-core-services.toml	catalog,service	1	1
+vemna-feature:services.md:Component: Kaiba modules (out of scope, reference only)	excluded	kaiba	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:core-a.md:12. Loop engineering	ported		traceability/vemna-core-services.toml	execution	1	2
+vemna-feature:core-a.md:13. Distributed execution	ported		traceability/vemna-core-services.toml	isolation	1	2
+vemna-feature:core-a.md:14. Retention and garbage collection	ported		traceability/vemna-core-services.toml	execution	1	2
+vemna-feature:core-a.md:Prompt size guard (`+PromptGuard`)	ported		traceability/vemna-core-services.toml	execution	1	2
+vemna-feature:README.md:Inventory file format	excluded	superseded_d25	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:README.md:Port scope (from the project owner)	excluded	superseded_d25	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:agent-gateway.md:18. Documentation and project meta (not ported as code)	excluded	superseded_d25	traceability/vemna-core-services.toml	agents,connectors	0	0
+vemna-feature:agent-gateway.md:Risks and hard parts	excluded	superseded_d25	traceability/vemna-core-services.toml	agents	0	0
+vemna-feature:agent-gateway.md:Surprises found while reading	excluded	superseded_d25	traceability/vemna-core-services.toml	agents	0	0
+vemna-feature:runtime-libs.md:Risks and hard parts: RielaSQLite, RielaMemory, RielaJavaScript, RielaVersion	excluded	superseded_d25	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:services.md:Excluded touchpoints (Adapters, Hook, Observability, Add-ons, Events)	excluded	superseded_d25	traceability/vemna-core-services.toml	service	0	0
+vemna-feature:services.md:Excluded touchpoints (GraphQL)	excluded	superseded_d25	traceability/vemna-core-services.toml	service	0	0
+vemna-feature:services.md:Excluded touchpoints (Server/Viewer)	excluded	superseded_d25	traceability/vemna-core-services.toml	service,surfaces	0	0
+vemna-feature:services.md:External dependencies (Adapters, Hook, Observability, Add-ons, Events)	excluded	superseded_d25	traceability/vemna-core-services.toml	service	0	0
+vemna-feature:services.md:External dependencies (GraphQL)	excluded	superseded_d25	traceability/vemna-core-services.toml	service	0	0
+vemna-feature:services.md:External dependencies (Server/Viewer)	excluded	superseded_d25	traceability/vemna-core-services.toml	service,surfaces	0	0
+vemna-feature:services.md:Go mapping notes (Adapters, Hook, Observability, Add-ons, Events)	excluded	superseded_d25	traceability/vemna-core-services.toml	service	0	0
+vemna-feature:services.md:Go mapping notes (GraphQL)	excluded	superseded_d25	traceability/vemna-core-services.toml	service	0	0
+vemna-feature:services.md:Go mapping notes (Server/Viewer)	excluded	superseded_d25	traceability/vemna-core-services.toml	service,surfaces	0	0
+vemna-feature:services.md:Internal dependencies (Adapters, Hook, Observability, Add-ons, Events)	excluded	superseded_d25	traceability/vemna-core-services.toml	service	0	0
+vemna-feature:services.md:Internal dependencies (GraphQL)	excluded	superseded_d25	traceability/vemna-core-services.toml	service	0	0
+vemna-feature:services.md:Internal dependencies (Server/Viewer)	excluded	superseded_d25	traceability/vemna-core-services.toml	service,surfaces	0	0
+vemna-feature:agent-gateway.md:Pinned revision versus sibling checkout	excluded	superseded_d25	traceability/vemna-core-services.toml	agents	0	0
+vemna-feature:core-b.md:Detail: risks for components 18-25	excluded	superseded_d25	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:core-b.md:Detail: risks for components 2-6	excluded	superseded_d25	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:core-b.md:Detail: risks for components 7-11	excluded	superseded_d25	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:core-b.md:20. Swift deletion / packaging readiness (TypeScript-to-Swift migration bookkeeping)	excluded	superseded_d25	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:core-b.md:Detail: persistence, definition store, history coding (components 2-6)	excluded	superseded_d25	traceability/vemna-core-services.toml	catalog	0	0
+vemna-feature:core-b.md:Detail: surface catalog, events, diagnostics, registry models (components 18-25)	excluded	superseded_d25	traceability/vemna-core-services.toml	catalog,service	0	0
+vemna-feature:core-b.md:Detail: workflow model and validation (components 7-11)	excluded	superseded_d25	traceability/vemna-core-services.toml	catalog	0	0
+vemna-feature:runtime-libs.md:Package overview and order for the whole slice	excluded	superseded_d25	traceability/vemna-core-services.toml	catalog	0	0
+vemna-feature:core-b.md:Detail: components 18-25	excluded	superseded_d25	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:core-b.md:Detail: components 2-6	excluded	superseded_d25	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:core-b.md:Detail: components 7-11	excluded	superseded_d25	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:runtime-libs.md:SQLite access: current state and Go driver choice	excluded	superseded_d25	traceability/vemna-core-services.toml	execution	0	0
+vemna-feature:agent-gateway.md:15. Tests (`Tests`)	excluded	superseded_d25	traceability/vemna-core-services.toml	agents	0	0
+vemna-feature:services.md:Tests (Adapters, Hook, Observability, Add-ons, Events)	excluded	superseded_d25	traceability/vemna-core-services.toml	service	0	0
+vemna-feature:services.md:Tests (GraphQL)	excluded	superseded_d25	traceability/vemna-core-services.toml	service	0	0
+vemna-feature:services.md:Tests (Server/Viewer)	excluded	superseded_d25	traceability/vemna-core-services.toml	service,surfaces	0	0
+vemna-feature:core-b.md:Tauri / desktop app references (components 18-25)	excluded	superseded_d25	traceability/vemna-core-services.toml	surfaces	0	0
+vemna-feature:runtime-libs.md:M7: RielaMemory package tests	excluded	superseded_d25	traceability/vemna-core-services.toml	catalog	0	0
+vemna-feature:agent-gateway.md:14. CLI (`Sources/AgentGatewayAppCore`, `Sources/AgentGatewayCLI`, root)	excluded	deferred_phase8	traceability/vemna-core-services.toml	agents,surfaces	0	0
+vemna-feature:agent-gateway.md:17. Packaging and release (`scripts`, `packaging`, root)	excluded	deferred_phase8	traceability/vemna-core-services.toml	agents,assurance	0	0
+vemna-feature:runtime-libs.md:M0: RielaMemory package manifest and system-library shims	excluded	superseded_d25	traceability/vemna-core-services.toml	catalog	0	0
+vemna-feature:agent-gateway.md:7. Gateway ACP agent (`Sources/AgentGatewayAppCore`)	ported		traceability/vemna-core-services.toml	agents,service	2	2
+vemna-feature:agent-gateway.md:8. Vendor execution (`Sources/AgentGatewayAppCore`)	ported		traceability/vemna-core-services.toml	agents	2	2
+vemna-feature:agent-gateway.md:9. Process running (`Sources/AgentGatewayAppCore`, `Sources/GatewayProcessNative`)	ported		traceability/vemna-core-services.toml	agents,execution	2	2
+vemna-feature:runtime-libs.md:W10: Handover packet pipeline (build, redact, render, collect deliverables, seal, sink protocols)	ported		traceability/vemna-core-services.toml	triage	2	2
+vemna-feature:core-a.md:9. Runtime session model and store	ported		traceability/vemna-core-services.toml	execution	2	2
+vemna-feature:core-b.md:1. Runtime persistence store core (snapshots table, schema generation, loop baselines/leases, rollup)	ported		traceability/vemna-core-services.toml	execution,catalog	2	1
+vemna-feature:core-b.md:3. Runtime persistence snapshot model and file-backed store	ported		traceability/vemna-core-services.toml	execution	2	1
+vemna-feature:services.md:Component: HTTP transport (hand-written HTTP/1.1 server)	ported		traceability/vemna-core-services.toml	service	1	2
+vemna-feature:services.md:Component: Local process runner and process-tree cancellation	ported		traceability/vemna-core-services.toml	execution	2	2
+vemna-feature:services.md:Component: Event contracts, validation and dry-run (RielaEvents)	ported		traceability/vemna-core-services.toml	service	1	2
+vemna-feature:runtime-libs.md:W2: Pure decision logic (guards, directors, applier, completion, finding merge)	ported		traceability/vemna-core-services.toml	triage	1	2
+vemna-feature:runtime-libs.md:W4: Backend and host capability placement	ported		traceability/vemna-core-services.toml	isolation	1	2
+vemna-feature:runtime-libs.md:W5: WorkStore core, schema, hosts, isolation	ported		traceability/vemna-core-services.toml	catalog	1	2
+vemna-feature:runtime-libs.md:W6: Attempt reservation, launch fence, cancellation, leases, director reissue, adoption	ported		traceability/vemna-core-services.toml	triage	2	2
+vemna-feature:runtime-libs.md:W8: Handover records, handover requests, answers, takeover and orphan fencing	ported		traceability/vemna-core-services.toml	triage	2	2
+vemna-feature:runtime-libs.md:W9: Dispatch, guard coordination, session adoption (orchestration over the store)	ported		traceability/vemna-core-services.toml	execution,work	2	2
+vemna-feature:runtime-libs.md:W7: Decision application transaction	ported		traceability/vemna-core-services.toml	execution	1	1
+vemna-feature:runtime-libs.md:M1: Memory record store (core)	ported		traceability/vemna-core-services.toml	work	1	1
+vemna-feature:runtime-libs.md:M3: Memory record history, legacy evolution chain, retirement	ported		traceability/vemna-core-services.toml	work	1	2
+vemna-feature:runtime-libs.md:M4: Memory snapshots and snapshot retention pins	ported		traceability/vemna-core-services.toml	work,execution	1	1
+vemna-feature:runtime-libs.md:M5: Key-value store and write-intent store	ported		traceability/vemna-core-services.toml	work	2	2
+vemna-feature:runtime-libs.md:M6: Retrieval cache (store, exchange, reference snapshot)	ported		traceability/vemna-core-services.toml	work	2	2
+vemna-feature:runtime-libs.md:M2: VersionedHistory engine (reusable)	ported		traceability/vemna-core-services.toml	catalog,execution,work	2	2
+vemna-feature:core-a.md:8. Cron, routines, event overlap	ported		traceability/vemna-core-services.toml	service,surfaces	2	2
+vemna-feature:core-a.md:15. Deterministic workflow runner	ported		traceability/vemna-core-services.toml	execution	1	2
+vemna-feature:core-a.md:Entry point and wiring	ported		traceability/vemna-core-services.toml	execution	1	2
+vemna-feature:core-a.md:Main loop (`DeterministicWorkflowRunner.swift`)	ported		traceability/vemna-core-services.toml	execution	1	2
+vemna-feature:core-a.md:6. Handover contracts	ported		traceability/vemna-core-services.toml	catalog	2	2
+vemna-feature:agent-gateway.md:6. Provider configuration and shared protocol types (`Sources/AgentGateway`)	ported		traceability/vemna-core-services.toml	agents,catalog	2	2
+vemna-feature:core-a.md:2. Adapter contracts	ported		traceability/vemna-core-services.toml	execution	2	1
+vemna-feature:core-a.md:3. Agent node payload and tool policy	ported		traceability/vemna-core-services.toml	agents	2	2
+vemna-feature:services.md:Component: Server route contracts (overview, health, GraphQL envelope)	ported		traceability/vemna-core-services.toml	service	1	1
+vemna-feature:services.md:Component: GraphQL document engine (parser, fragments, variables, limits)	ported		traceability/vemna-core-services.toml	service,connectors	2	2
+vemna-feature:services.md:Component: Workflow execution domain	ported		traceability/vemna-core-services.toml	service	1	2
+vemna-feature:core-b.md:2. Runtime persistence store extensions: nested invocations, session family / execution rows, web summaries, startup identities	ported		traceability/vemna-core-services.toml	execution	2	2
+vemna-feature:core-b.md:5. Workflow definition store: versions, heads, audit, pins, retention, diff	ported		traceability/vemna-core-services.toml	catalog,execution,assurance	1	2
+vemna-feature:core-b.md:28. Sleep node execution	ported		traceability/vemna-core-services.toml	execution	1	1
+vemna-feature:core-b.md:4. Terminal retention plan	ported		traceability/vemna-core-services.toml	execution,surfaces	1	2
+vemna-feature:runtime-libs.md:R2: Bundle loader, inheritance, shared-node references	ported		traceability/vemna-core-services.toml	catalog	1	2
+vemna-feature:runtime-libs.md:R4: Mutable workflow registry (journaled directory transactions)	ported		traceability/vemna-core-services.toml	catalog,execution	1	2
+vemna-feature:runtime-libs.md:R6: Activation store and origin identity	ported		traceability/vemna-core-services.toml	catalog	1	2
+vemna-feature:runtime-libs.md:R8: Compact (specialist) catalog	ported		traceability/vemna-core-services.toml	catalog,work	1	2
+vemna-feature:runtime-libs.md:R10: History identity, ownership inventory, snapshot store, chunking, shared-node dependencies	ported		traceability/vemna-core-services.toml	catalog	1	2
+vemna-feature:runtime-libs.md:R11: Workflow definition service (versioned store facade), JSON Patch, source drift	ported		traceability/vemna-core-services.toml	catalog	1	2
+vemna-feature:runtime-libs.md:R12: Registry GraphQL provider (file-backed) and web retain-handle projection	ported		traceability/vemna-core-services.toml	catalog,agents,service	1	2
+vemna-feature:runtime-libs.md:R3: Mutable-registry pinned root and descriptor-relative reader	ported		traceability/vemna-core-services.toml	catalog	1	2
+vemna-feature:runtime-libs.md:R7: Catalog, registry service, consolidation coordinator, editor node settings	ported		traceability/vemna-core-services.toml	catalog	1	2
+vemna-feature:runtime-libs.md:R9: History filesystem primitives	ported		traceability/vemna-core-services.toml	catalog	1	2
+vemna-feature:runtime-libs.md:R5: Detached ownership containers	ported		traceability/vemna-core-services.toml	isolation	1	1
+vemna-feature:core-b.md:18. Surface catalog (control-surface parity matrix)	ported		traceability/vemna-core-services.toml	catalog,assurance	2	2
+vemna-feature:core-b.md:27. Session observability (progress digests, rollup tree, backend activity verdicts)	ported		traceability/vemna-core-services.toml	execution	2	2
+vemna-feature:core-b.md:15. Fanout scheduling and change evidence	ported		traceability/vemna-core-services.toml	execution	1	2
+vemna-feature:core-b.md:12. Workflow instances (model, resolver, store file)	ported		traceability/vemna-core-services.toml	triage	2	2
+vemna-feature:core-b.md:16. Branch expression evaluation and input filter evaluation	ported		traceability/vemna-core-services.toml	triage	2	2
+vemna-feature:core-a.md:Nested sessions: cross-workflow, dynamic, fanout (`+CrossWorkflow`, `+DynamicWorkflow`, `+Fanout`, `+FanoutCursor`, `+NestedPublication`, `+NestedReservations`, `+Distributed`)	ported		traceability/vemna-core-services.toml	execution,isolation	1	1
+vemna-feature:core-a.md:Memory integration (`+Memory`)	ported		traceability/vemna-core-services.toml	work,execution	1	2
+vemna-feature:core-a.md:Input filters (`+InputFilters`)	ported		traceability/vemna-core-services.toml	triage	1	2
+vemna-feature:core-a.md:Concurrency model of the runner	ported		traceability/vemna-core-services.toml	execution	1	2
+vemna-feature:services.md:Component: CRielaPublicWeb (C: SSRF-safe HTTPS fetch and HTML/XML parsing) - not ported as C	ported		traceability/vemna-core-services.toml	connectors	2	2
+vemna-feature:services.md:Component: Distributed worker protocol, controller host and worker client	ported		traceability/vemna-core-services.toml	isolation,surfaces	2	2
+vemna-feature:services.md:Component: OS sandbox launchers (Seatbelt, bubblewrap, seccomp)	ported		traceability/vemna-core-services.toml	isolation	2	2
+vemna-feature:core-a.md:Loop guards, budgets, routing (`+LoopPolicy`)	ported		traceability/vemna-core-services.toml	execution	2	2
+vemna-feature:services.md:Component: Stdio node executor and command execution locks	ported		traceability/vemna-core-services.toml	surfaces,execution	2	2
+vemna-feature:core-a.md:1. JSON and platform foundation	ported		traceability/vemna-core-services.toml	work	2	1
+vemna-feature:core-a.md:10. Output publication and validation	ported		traceability/vemna-core-services.toml	execution	2	2
+vemna-feature:core-a.md:11. SQLite pieces in this slice	ported		traceability/vemna-core-services.toml	execution	2	2
+vemna-feature:services.md:Component: Agent-gateway node adapter (in-process ACP)	ported		traceability/vemna-core-services.toml	agents	2	2
+vemna-feature:core-b.md:23. Review findings (extraction and replay context)	ported		traceability/vemna-core-services.toml	assurance,execution	2	2
+vemna-feature:core-b.md:26. Specialist supervisor store (requests, routing, tasks, dispatches, outbox, delivery receipts)	ported		traceability/vemna-core-services.toml	work,execution	2	2
+vemna-feature:core-b.md:22. Run events and run result	ported		traceability/vemna-core-services.toml	service,execution	2	1
+vemna-feature:core-b.md:25. Workflow registry models (scopes, provenance, origin identity, errors)	ported		traceability/vemna-core-services.toml	catalog	2	2
+vemna-feature:services.md:Component: Workflow serving contracts and controller	ported		traceability/vemna-core-services.toml	service	1	2
+vemna-feature:core-b.md:6. Workflow history canonical coding and models	ported		traceability/vemna-core-services.toml	catalog	2	2
+vemna-feature:core-b.md:13. Execution sandbox, admission, command locks, container execution selection	ported		traceability/vemna-core-services.toml	isolation,surfaces	2	2
+vemna-feature:core-a.md:Execution records, events, telemetry (`+ExecutionEvents`, `+Events`)	ported		traceability/vemna-core-services.toml	service,execution	2	1
+vemna-feature:runtime-libs.md:W1: Identifiers and domain model (Codable records)	ported		traceability/vemna-core-services.toml	triage	2	1
+vemna-feature:core-b.md:14. Add-on execution contracts (input, identity, attachments, resolved payload)	ported		traceability/vemna-core-services.toml	execution	1	2
+vemna-feature:services.md:Component: Loop analytics contracts	ported		traceability/vemna-core-services.toml	execution,service	2	1
+vemna-feature:core-a.md:Cancellation and failure finalization (`+Cancellation`)	ported		traceability/vemna-core-services.toml	execution	2	1
+vemna-feature:core-a.md:Agent execution and validation retries (`+AdapterPublication`, `+Prompting`, `+FailurePublication`)	ported		traceability/vemna-core-services.toml	agents,execution	2	1
+vemna-feature:services.md:Component: Configuration domain	ported		traceability/vemna-core-services.toml	catalog,service	2	2
+vemna-feature:services.md:Component: Console domain	ported		traceability/vemna-core-services.toml	service	2	2
+vemna-feature:services.md:Component: Workflow definition domain	ported		traceability/vemna-core-services.toml	catalog,service	1	2
+vemna-feature:services.md:Component: Session control, session read model, observability, and manager-control contracts	ported		traceability/vemna-core-services.toml	execution,service	2	2
+vemna-feature:agent-gateway.md:Codex vendor: current approach and the ACP-adapter approach	ported		traceability/vemna-core-services.toml	agents,execution	1	2
+vemna-feature:services.md:Component: Executor composition, selection projection, and domain preflight	ported		traceability/vemna-core-services.toml	service,catalog	2	2
+vemna-feature:services.md:Auth model (cross-cutting; what this module enforces vs delegates)	ported		traceability/vemna-core-services.toml	connectors,service	2	2
+vemna-feature:runtime-libs.md:W3: Evidence projection from a terminal session snapshot	ported		traceability/vemna-core-services.toml	execution,surfaces	2	1
+vemna-feature:core-a.md:Add-ons and step supervision (`+Addons`, `+StepSupervisor`)	ported		traceability/vemna-core-services.toml	connectors,execution	2	2
+vemna-feature:services.md:Component: Adapter dispatch, utilities, probes, wait signals, mock scenarios	ported		traceability/vemna-core-services.toml	execution	2	2
+vemna-feature:services.md:Component: Built-in add-on catalog and execution contracts	ported		traceability/vemna-core-services.toml	catalog,execution,connectors	2	2
+vemna-feature:core-a.md:4. Built-in add-on container protocol	ported		traceability/vemna-core-services.toml	isolation,connectors	2	2
+vemna-feature:services.md:Component: Add-on support helpers and add-on worker executable	ported		traceability/vemna-core-services.toml	connectors,work	2	1
+vemna-feature:services.md:Component: Native-bundle add-on resolver (dlopen C ABI)	ported		traceability/vemna-core-services.toml	connectors	2	2
+vemna-feature:services.md:Component: CRielaPrivateWorker (C: Linux pre-main hardening) - replaced by Go	ported		traceability/vemna-core-services.toml	service,isolation	2	2
+vemna-feature:runtime-libs.md:R1: Runtime environment, usage error, shared transaction metadata	ported		traceability/vemna-core-services.toml	execution,agents	1	2
+vemna-feature:core-b.md:21. Web projection policy (bounded, redacted console projections)	ported		traceability/vemna-core-services.toml	service	1	1
+vemna-feature:core-b.md:24. Command failure diagnostics and retained backend-event metadata	ported		traceability/vemna-core-services.toml	service,surfaces	2	1
+vemna-feature:core-b.md:17. Small runtime contracts	ported		traceability/vemna-core-services.toml	catalog	2	2
+vemna-feature:runtime-libs.md:RielaSQLite, RielaMemory, RielaJavaScript, RielaVersion	excluded	superseded_d25	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:runtime-libs.md:RielaWork	excluded	superseded_d25	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:runtime-libs.md:RielaWorkflowRegistry	excluded	superseded_d25	traceability/vemna-core-services.toml	triage	0	0
+vemna-feature:services.md:Host protocols the embedder must implement	ported		traceability/vemna-core-services.toml	service,catalog,agents	2	2
+vemna-feature:services.md:Component: Workflow viewer models and loader (RielaViewer)	ported		traceability/vemna-core-services.toml	surfaces,service,catalog	2	1
+vemna-feature:core-a.md:5. Prompt templating	ported		traceability/vemna-core-services.toml	agents	1	1
+vemna-feature:core-a.md:Git finalization evidence (`+GitFinalizationEvidence`)	ported		traceability/vemna-core-services.toml	execution	2	2
+vemna-feature:core-a.md:Session entry: run, resume, rerun (`+Recovery`, `+Lifecycle`, `+History`, `+RerunCarryover`, `+RerunFinalizationEvidence`, `+Suspend`)	ported		traceability/vemna-core-services.toml	execution,service	2	2
+vemna-feature:app-web.md:A. RielaApp (Swift executable target `RielaApp`)	excluded	deferred_phase8	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:A1. App lifecycle, status item and menu (AppKit)	excluded	deferred_phase8	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:A2. Single-instance ownership and local control host	excluded	deferred_phase8	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:A3. Desktop window host (parent side of the Tauri bridge)	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	surfaces	0	0
+vemna-feature:app-web.md:A6. Instance orchestration glue	excluded	deferred_phase8	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:app-web.md:A7. Assistant (in-app agent chat)	excluded	dead_app_kit	traceability/vemna-delta-app-infra.toml	agents	0	0
+vemna-feature:app-web.md:A8. Distributed worker controller host	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	isolation	0	0
+vemna-feature:app-web.md:A9. Legacy native AppKit windows (unreachable in production)	excluded	dead_app_kit	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:C. Tauri shell (`web/src-tauri`, crate `riela-desktop` 0.1.0, Tauri v2)	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	surfaces	0	0
+vemna-feature:app-web.md:D. Web UI (`web/`)	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:E. Packaging scripts	excluded	deferred_phase8	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:S2. App settings, launch options, small utilities	excluded	deferred_phase8	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:S6. Instance reload, cancel and execution projection	excluded	deferred_phase8	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:T1. Process entry, stdio bridge, window control	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:T2. Remote server proxy	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	service	0	0
+vemna-feature:app-web.md:T3. Passkey login launcher	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:T4. Startup window fitting	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:T5. Tauri configuration, capabilities, bundling	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	catalog	0	0
+vemna-feature:delta-53f3a229.md:2.5 Pairing and remotes	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:2.6 Ask Riela (runtime-grounded chat with confirmed actions and workflow authoring)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	connectors	0	0
+vemna-feature:delta-53f3a229.md:2.7 Workflow-editor generation chat removed	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:3.2 Ask Riela: RielaCore/Ask (10 files), RielaCLI/Ask (32 files), RielaAdapters additions (3 files)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Adapter: ACP activity mapping, permission delegate, MCP server pass-through	ported		traceability/vemna-delta-app-infra.toml	agents,service	3	3
+vemna-feature:delta-53f3a229.md:Ask GraphQL executor, contracts and descriptors	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	service	0	0
+vemna-feature:delta-53f3a229.md:Ask MCP stdio tool server (`riela ask tool-server`)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	service	0	0
+vemna-feature:delta-53f3a229.md:Ask Riela (core, CLI engine, adapters)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	surfaces	0	0
+vemna-feature:delta-53f3a229.md:Ask SQLite store (extension of `BotStore`)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	execution,work	0	0
+vemna-feature:delta-53f3a229.md:Ask actions: proposal validation, confirm/dismiss, mutation surface, workflow apply	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Ask domain model, limits, tool descriptors, rounds protocol, citations (RielaCore)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Ask panel	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Ask slice	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Ask tools: executor, read surface, redaction, retain key	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Ask turn engine (host, service, runtime, execution, policy, prompt)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Bot activity GraphQL contracts (long-poll page, permission answers)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work,service	0	0
+vemna-feature:delta-53f3a229.md:Bot jobs and suggestions GraphQL contracts	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work,service	0	0
+vemna-feature:delta-53f3a229.md:Bot memory GraphQL contracts	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work,service	0	0
+vemna-feature:delta-53f3a229.md:Bot memory: audited writer over the riela memory store	replaced		traceability/vemna-delta-app-infra.toml	work,assurance	1	3
+vemna-feature:delta-53f3a229.md:Bot records, session links and the bot store (schema generation 13)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work,catalog,execution	0	0
+vemna-feature:delta-53f3a229.md:Bots view	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:BotsService (local application service behind CLI and GraphQL)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work,service,surfaces	0	0
+vemna-feature:delta-53f3a229.md:CLI bot command family (`riela bot ...`)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work,surfaces	0	0
+vemna-feature:delta-53f3a229.md:GraphQLSelectionBuilder (schema-driven full-selection document builder)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	catalog,service,connectors	0	0
+vemna-feature:delta-53f3a229.md:Long-poll activity model	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Markdown component	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Model and provider catalog CLI + service	replaced		traceability/vemna-delta-app-infra.toml	catalog,surfaces,agents	2	2
+vemna-feature:delta-53f3a229.md:Model catalog and provider instances	ported		traceability/vemna-delta-app-infra.toml	catalog,agents	3	3
+vemna-feature:delta-53f3a229.md:Model catalog and provider-instance GraphQL contracts	replaced		traceability/vemna-delta-app-infra.toml	agents,service,catalog	1	1
+vemna-feature:delta-53f3a229.md:Models view	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Pairing and remotes GraphQL contracts	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	service	0	0
+vemna-feature:delta-53f3a229.md:Pairing service and `serve pairing` CLI	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	service,surfaces	0	0
+vemna-feature:delta-53f3a229.md:Remote forwarding provider and routing glue for bots GraphQL	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	agents,work,service	0	0
+vemna-feature:delta-53f3a229.md:Remote registry (client credential store)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	catalog,surfaces	0	0
+vemna-feature:delta-53f3a229.md:Remote switcher	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Remote transport, pairing client, remote GraphQL client	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	surfaces,service	0	0
+vemna-feature:delta-53f3a229.md:Routes and shell	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Run view changes	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Server pairing primitives (address validation, redeem route, identity, audit, scope policy)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	service,assurance	0	0
+vemna-feature:delta-53f3a229.md:Shared GraphQL helper (new)	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	service	0	0
+vemna-feature:delta-53f3a229.md:The optional `remote` argument	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Workflow editor changes	excluded	tauri_wails_web_view	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Workflow registry revision behavior	ported		traceability/vemna-delta-app-infra.toml	catalog,agents,service	2	3
+vemna-feature:delta-53f3a229.md:`riela ask` CLI, GraphQL provider glue, remote provider	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	agents,service,surfaces	0	0
+vemna-feature:delta-53f3a229.md:`riela remote` CLI and remote registry GraphQL resolvers	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	catalog,service,surfaces	0	0
+vemna-feature:delta-53f3a229.md:docs/ask.md (159 lines, added)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:examples/ask-run-status (7 files, added)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-agy.md:agent-gateway (ported as `internal/aiagents`)	ported		traceability/vemna-delta-app-infra.toml	agents	2	3
+vemna-feature:infra.md:RielaApp launch flags (from README)	excluded	deferred_phase8	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:infra.md:events / routine / hook	ported		traceability/vemna-delta-app-infra.toml	service,surfaces	3	3
+vemna-feature:infra.md:loop	ported		traceability/vemna-delta-app-infra.toml	execution,surfaces	2	2
+vemna-feature:infra.md:memory / cache	ported		traceability/vemna-delta-app-infra.toml	work,surfaces	2	2
+vemna-feature:infra.md:node / rrun	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	2
+vemna-feature:infra.md:package (also `workflow package`)	ported		traceability/vemna-delta-app-infra.toml	catalog,surfaces	2	2
+vemna-feature:infra.md:session	ported		traceability/vemna-delta-app-infra.toml	execution,surfaces	2	2
+vemna-feature:infra.md:specialist	ported		traceability/vemna-delta-app-infra.toml	work,surfaces	2	2
+vemna-feature:infra.md:task (Work Runtime)	ported		traceability/vemna-delta-app-infra.toml	work,surfaces	2	2
+vemna-feature:infra.md:workflow	ported		traceability/vemna-delta-app-infra.toml	surfaces	2	2
+vemna-feature:app-web.md:A10. Kaiba touchpoints inside RielaApp (excluded)	excluded	kaiba	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:S10. Kaiba support (excluded)	excluded	kaiba	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:F. Design docs (constraints and status)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:Open questions for the project owner	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:Porting order	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:Proposed packages	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	catalog	0	0
+vemna-feature:app-web.md:Recommended shape of the Wails app	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:app-web.md:Risks and hard parts	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:10.1 Impact table	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:10.2 Plan files to amend or add	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:10.3 Suggested order for the delta work	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:10.4 Notes for port plans, by slice	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:11.4 Coverage check against the existing inventories	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:5.1 Deleted source files	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:5.2 Deleted test and web files	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:5.3 Declarations that moved without a file rename	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:5.4 Removed surface without a file deletion	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Root field totals	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Web test and tooling totals	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:design-docs additions	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:impl-plans additions	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:4.1 RielaCore (18 files)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:4.2 RielaAdapters (2 files)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:4.3 RielaCLI (30 files)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:4.4 RielaGraphQL (9 files)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:4.5 RielaServer (1 file)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:4.6 RielaWorkflowRegistry (4 files)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:4.7 RielaApp and RielaAppSupport (8 files)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:4.8 Package manifest (2 files)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	catalog	0	0
+vemna-feature:infra.md:Layout	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	surfaces	0	0
+vemna-feature:infra.md:Products	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:infra.md:Targets	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:3.1 RielaCore: bots, activity, board, jobs, memory, model catalog, surface catalog rows (34 files)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	catalog,work	0	0
+vemna-feature:delta-53f3a229.md:3.3 RielaCLI: bot commands, BotsService, GraphQL provider, jobs, run-time glue (23 files)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work,agents,service	0	0
+vemna-feature:delta-53f3a229.md:3.4 RielaCLI and RielaServer: model/provider catalog, pairing, remotes (14 + 5 files)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	catalog,agents	0	0
+vemna-feature:delta-53f3a229.md:3.5 RielaGraphQL: bots, ask, schema generator (18 files)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	catalog,work	0	0
+vemna-feature:delta-53f3a229.md:README.md (+40/-13)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:RielaAdaptersTests	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:RielaAppSupportTests	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:RielaCLITests	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:RielaCoreTests	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:RielaGraphQLTests	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:RielaServerTests	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:docs/bots.md (219 lines, added)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:examples/README.md (+3/-0)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-agy.md:Effect on vemna	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Golden-vector candidates for the Go port (collected)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Tests/RielaCLITests/RielaExampleCatalog.swift expectations	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:2.9 Consolidated surface delta, by slice	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:infra.md:External dependencies and pins (`Package.resolved`)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	catalog	0	0
+vemna-feature:infra.md:`design-docs/specs/` by subsystem	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:infra.md:`docs/` (user guides)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	surfaces	0	0
+vemna-feature:infra.md:Excluded command family	excluded	kaiba	traceability/vemna-delta-app-infra.toml	surfaces	0	0
+vemna-feature:delta-53f3a229.md:Files on disk, env vars, SQLite, CLI, MCP/ACP	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	execution,agents,surfaces	0	0
+vemna-feature:delta-53f3a229.md:Web, tests and examples slice	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Catalog, pairing and remotes slice	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	catalog	0	0
+vemna-feature:delta-53f3a229.md:GraphQL, registry and app host slice	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	catalog,service	0	0
+vemna-feature:delta-53f3a229.md:RielaCLI bots slice	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:RielaCore bots slice	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:infra.md:Test strategy: reuse riela assets as cross-implementation conformance fixtures	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:infra.md:Router subcommands (28): workflow	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): package	ported		traceability/vemna-delta-app-infra.toml	catalog,surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): node	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	1
+vemna-feature:infra.md:Router subcommands (28): rrun	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): setup	ported		traceability/vemna-delta-app-infra.toml	isolation,surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): memory	ported		traceability/vemna-delta-app-infra.toml	work,surfaces	1	1
+vemna-feature:infra.md:Router subcommands (28): cache	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	1
+vemna-feature:infra.md:Router subcommands (28): environment	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): voice	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): instance	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): doctor	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): storage	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): gc	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): specialist	ported		traceability/vemna-delta-app-infra.toml	work,surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): session	ported		traceability/vemna-delta-app-infra.toml	execution,surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): loop	ported		traceability/vemna-delta-app-infra.toml	execution,surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): task	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): graphql	ported		traceability/vemna-delta-app-infra.toml	service,surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): gql	ported		traceability/vemna-delta-app-infra.toml	service,surfaces	1	1
+vemna-feature:infra.md:Router subcommands (28): hook	ported		traceability/vemna-delta-app-infra.toml	service,surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): events	ported		traceability/vemna-delta-app-infra.toml	service,surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): routine	ported		traceability/vemna-delta-app-infra.toml	service,surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): serve	ported		traceability/vemna-delta-app-infra.toml	service,surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): call-step	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): workflow-call	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	1
+vemna-feature:infra.md:Router subcommands (28): version	ported		traceability/vemna-delta-app-infra.toml	surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): pre-router auth	ported		traceability/vemna-delta-app-infra.toml	connectors,surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): pre-router sandbox	ported		traceability/vemna-delta-app-infra.toml	isolation,surfaces	1	2
+vemna-feature:infra.md:Router subcommands (28): gateway	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:infra.md:Router subcommands (28): kaiba	excluded	kaiba	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:infra.md:Router subcommands (28): pre-router worker	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16): bots	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16): bot	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16): botActivity	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16): botMemory	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16): botMemoryHistory	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16): botMemoryDiff	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16): botJobHistory	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16): botSuggestions	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16): modelCatalog	ported		traceability/vemna-delta-app-infra.toml	agents,service	1	1
+vemna-feature:delta-53f3a229.md:New Query fields (16): providers	ported		traceability/vemna-delta-app-infra.toml	agents,service	1	1
+vemna-feature:delta-53f3a229.md:New Query fields (16): provider	ported		traceability/vemna-delta-app-infra.toml	agents,service	1	1
+vemna-feature:delta-53f3a229.md:New Query fields (16): pairingGrants	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16): remotes	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16): askConversations	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16): askConversation	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16): askActivity	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): createBot	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): updateBot	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): setBotPaused	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): removeBot	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): setBotListState	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): answerBotRequest	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): updateBotMemory	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): undoBotMemoryChange	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): captureBotFeedback	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): runBotJob	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): decideBotSuggestion	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): refreshProviders	ported		traceability/vemna-delta-app-infra.toml	agents,service	1	1
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): saveProviderInstance	ported		traceability/vemna-delta-app-infra.toml	agents,service	1	1
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): removeProviderInstance	ported		traceability/vemna-delta-app-infra.toml	agents,service	1	1
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): mintPairingCode	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): revokePairingGrant	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): addRemote	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): removeRemote	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): useRemote	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): startAsk	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): sendAskMessage	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): cancelAsk	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): confirmAskAction	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): dismissAskAction	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): removeAskConversation	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Bots core (23)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Bot activity (9)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Bot memory (12)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Bot jobs and suggestions (10)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	work	0	0
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Pairing (5)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Remotes (5)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Ask (20)	excluded	superseded_d25	traceability/vemna-delta-app-infra.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Model catalog and providers (8)	ported		traceability/vemna-delta-app-infra.toml	agents,catalog,service	1	1
+vemna-feature:gateways-a.md:API client and resources	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	1
+vemna-feature:gateways-a.md:API keys	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Admin capabilities (admin tier)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Authentication and credential storage	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Authentication: OAuth1, OAuth2, doctor	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Billing	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Bootstrap (argv interception and gcloud provider)	ported		traceability/vemna-gateways.toml	agents,connectors	1	1
+vemna-feature:gateways-a.md:CLI	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	1
+vemna-feature:gateways-a.md:CLI and executables	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	2
+vemna-feature:gateways-a.md:CLI frame and composition	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	1
+vemna-feature:gateways-a.md:CLI frame, flags, usage, mains	ported		traceability/vemna-gateways.toml	surfaces,agents,connectors	1	1
+vemna-feature:gateways-a.md:Capability engine	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Catalog and SDK	ported		traceability/vemna-gateways.toml	catalog,connectors	1	1
+vemna-feature:gateways-a.md:Catalog model and validation	ported		traceability/vemna-gateways.toml	catalog	1	1
+vemna-feature:gateways-a.md:Client registration and logout	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	1
+vemna-feature:gateways-a.md:Credential stores	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Document, selection and argv builders	ported		traceability/vemna-gateways.toml	connectors,service	2	1
+vemna-feature:gateways-a.md:Envelope, errors and the SDK protocol	ported		traceability/vemna-gateways.toml	triage	1	1
+vemna-feature:gateways-a.md:Error model and diagnostics	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Error model, JSON value, validation, digest	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Errors and secrets	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Executables and role adapters	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	2
+vemna-feature:gateways-a.md:GraphQL contract: schema, lexing, argument extraction, operation parsing	ported		traceability/vemna-gateways.toml	catalog,service,connectors	1	1
+vemna-feature:gateways-a.md:GraphQL front end	ported		traceability/vemna-gateways.toml	service,connectors	1	1
+vemna-feature:gateways-a.md:GraphQL runtime	ported		traceability/vemna-gateways.toml	service	1	1
+vemna-feature:gateways-a.md:HTTP transport and error model	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Image and file transfer	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:JSON value and variable type check	ported		traceability/vemna-gateways.toml	triage	1	1
+vemna-feature:gateways-a.md:Live executor, request encoding and adapters	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Loopback GraphQL HTTP server	ported		traceability/vemna-gateways.toml	service,execution,connectors	1	1
+vemna-feature:gateways-a.md:OAuth and storage	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:OAuth callback server, settings and validation	ported		traceability/vemna-gateways.toml	connectors,service	1	1
+vemna-feature:gateways-a.md:OAuth client, login and auth adapter	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	1
+vemna-feature:gateways-a.md:Page path helpers	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Private storage helpers	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Product table and errors	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Quotas and usage	ported		traceability/vemna-gateways.toml	agents,connectors	1	1
+vemna-feature:gateways-a.md:Read capabilities (reader tier)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Request planning and HTTP transport	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Response projection	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:SDK facade	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	1
+vemna-feature:gateways-a.md:SDL printer and schema search	ported		traceability/vemna-gateways.toml	catalog,work	1	1
+vemna-feature:gateways-a.md:Service Usage, operations, IAM, projects	ported		traceability/vemna-gateways.toml	agents,connectors	1	1
+vemna-feature:gateways-a.md:Transport	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Transport and token providers	ported		traceability/vemna-gateways.toml	agents,connectors	1	1
+vemna-feature:gateways-a.md:Usage observations and user memory	ported		traceability/vemna-gateways.toml	agents,work,connectors	1	1
+vemna-feature:gateways-a.md:Value model	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-a.md:Write capabilities (writer tier)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C1. C ABI (`CAnydocFFI` + `native/anydoc-ffi`)	excluded	c_shim	traceability/vemna-gateways.toml	connectors	0	0
+vemna-feature:gateways-b.md:C1. Executable entry points (317 lines)	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	2
+vemna-feature:gateways-b.md:C1. Executable entry points (5 binaries)	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	2
+vemna-feature:gateways-b.md:C1. Executable entry points (67 lines)	ported		traceability/vemna-gateways.toml	connectors,surfaces	2	1
+vemna-feature:gateways-b.md:C1. Package manifest and executable entry points	ported		traceability/vemna-gateways.toml	catalog,connectors,surfaces	1	1
+vemna-feature:gateways-b.md:C1. WebHooky client library (1,746 lines)	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	1
+vemna-feature:gateways-b.md:C10. Admin capability declarations (`GoogleAnalyticsGatewayAdmin`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C10. Mail domain (2,754 lines)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C10. Message file materialization and bounded in-memory reads	ported		traceability/vemna-gateways.toml	work,connectors	1	1
+vemna-feature:gateways-b.md:C11. Notifications domain (1,650 lines)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C11. Write services (send, draft, reply/forward, mailbox, ingest)	ported		traceability/vemna-gateways.toml	connectors	4	1
+vemna-feature:gateways-b.md:C12. Clock alarms and phone calls domains (2,524 lines)	ported		traceability/vemna-gateways.toml	connectors	2	2
+vemna-feature:gateways-b.md:C12. GraphQL schema catalog, executor, resolvers, SDK	ported		traceability/vemna-gateways.toml	catalog,service,connectors	1	1
+vemna-feature:gateways-b.md:C13. GraphQL runtime and schema modules (4,574 lines)	ported		traceability/vemna-gateways.toml	catalog,service,connectors	1	1
+vemna-feature:gateways-b.md:C13. Tests: CLI, config, catalog, SDK, request protocol	excluded	superseded_d25	traceability/vemna-gateways.toml	catalog,surfaces	0	0
+vemna-feature:gateways-b.md:C14. SDK facade (365 lines)	replaced		traceability/vemna-gateways.toml	connectors,catalog,surfaces	3	3
+vemna-feature:gateways-b.md:C14. Tests: persistent auth	excluded	superseded_d25	traceability/vemna-gateways.toml	connectors	0	0
+vemna-feature:gateways-b.md:C15. Tests: gateway behavior (drafts, mailbox, reply/forward, reads, retry)	excluded	superseded_d25	traceability/vemna-gateways.toml	execution	0	0
+vemna-feature:gateways-b.md:C16. Smoke-test executable	replaced		traceability/vemna-gateways.toml	connectors,surfaces	3	3
+vemna-feature:gateways-b.md:C17. Platform shim (C)	excluded	c_shim	traceability/vemna-gateways.toml	triage	0	0
+vemna-feature:gateways-b.md:C2. AnydocKit (162 lines)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C2. CLI command layer (1,021 lines)	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	1
+vemna-feature:gateways-b.md:C2. CLI frame (`Core/CLI`)	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	1
+vemna-feature:gateways-b.md:C2. CLI front end, argument parsing, help, doctor	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	2
+vemna-feature:gateways-b.md:C2. Role model, capability catalog, version (167 lines)	ported		traceability/vemna-gateways.toml	catalog,connectors	1	1
+vemna-feature:gateways-b.md:C2. webhooky CLI (1,194 lines; not linked by riela)	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	1
+vemna-feature:gateways-b.md:C3. Authentication and credentials (`Core/Auth`, `Core/Files`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C3. CLI (`AnydocAppCore` + `AnydocCLI`, 373 lines)	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	2
+vemna-feature:gateways-b.md:C3. Command runner and CLI (985 lines)	ported		traceability/vemna-gateways.toml	surfaces,execution,connectors	1	1
+vemna-feature:gateways-b.md:C3. Core types, error model, service facade, utilities	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C3. Error envelope (223 lines)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C3. Package manifests (out of line counts above except 35)	excluded	superseded_d25	traceability/vemna-gateways.toml	catalog	0	0
+vemna-feature:gateways-b.md:C4. Capability framework (`Core/Capabilities`, `Core/Models`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C4. Configuration (879 lines)	ported		traceability/vemna-gateways.toml	catalog,connectors	1	1
+vemna-feature:gateways-b.md:C4. Configuration loading and credential environment	ported		traceability/vemna-gateways.toml	catalog,connectors,surfaces	1	1
+vemna-feature:gateways-b.md:C4. Request builder (491 lines)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C5. OAuth client, login bootstrap, token refresh	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	1
+vemna-feature:gateways-b.md:C5. Permissions (989 lines)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C5. Runtime: transport, authorizers, input validation (658 lines)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C5. Transport and upstream error mapping (`Core/Transport`, `Core/Errors`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C6. Credentials, OAuth, secure token files (743 lines)	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	1
+vemna-feature:gateways-b.md:C6. File store and download keys (565 lines)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C6. GraphQL engine (`Core/GraphQL`)	ported		traceability/vemna-gateways.toml	service,connectors	1	1
+vemna-feature:gateways-b.md:C6. Persistent auth coordinator, resolver, vault	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C7. Apple Event bridge (480 lines)	ported		traceability/vemna-gateways.toml	connectors,service	1	1
+vemna-feature:gateways-b.md:C7. SDK facade (`Core/SDK`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C7. SDK facade and command catalog (3,659 lines)	ported		traceability/vemna-gateways.toml	catalog,surfaces,connectors	1	1
+vemna-feature:gateways-b.md:C7. Token file security, lifecycle lock, legacy migration (POSIX-level)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C8. Calendar and Reminders domain (2,698 lines)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C8. Gmail HTTP transport, request builders, retry and budgets	ported		traceability/vemna-gateways.toml	connectors,execution	1	1
+vemna-feature:gateways-b.md:C8. Reader capability declarations (`GoogleAnalyticsGatewayRead`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C9. Notes domain (2,469 lines)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:C9. Provider adapter and live Gmail readers/writers	ported		traceability/vemna-gateways.toml	connectors,agents	1	1
+vemna-feature:gateways-b.md:C9. Writer capability declarations (`GoogleAnalyticsGatewayWrite`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-b.md:Tier separation and how it is enforced	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:1. Package manifest	excluded	superseded_d25	traceability/vemna-gateways.toml	catalog	0	0
+vemna-feature:gateways-c.md:10. Writer operations	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:11. Webhooks and web intents	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:2. Executable entry points	ported		traceability/vemna-gateways.toml	connectors,surfaces	2	2
+vemna-feature:gateways-c.md:3. CLI	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	2
+vemna-feature:gateways-c.md:3. CLI dispatcher and argument parser	ported		traceability/vemna-gateways.toml	surfaces,execution,connectors	1	1
+vemna-feature:gateways-c.md:4. Authorization model and OAuth	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:4. Core library (single file)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:5. HTTP transport, client, errors	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	1
+vemna-feature:gateways-c.md:6. Field enums	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:7. Response models	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:8. Publishing request models	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:9. Reader operations	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Application and service	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:CLI (`Sources/AppCLI`)	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	1
+vemna-feature:gateways-c.md:CLI and server lifecycle	ported		traceability/vemna-gateways.toml	service,surfaces,connectors	1	1
+vemna-feature:gateways-c.md:CLI dispatch and reader commands	ported		traceability/vemna-gateways.toml	surfaces,execution,connectors	1	1
+vemna-feature:gateways-c.md:CLI framework (`Sources/ResendGatewayCore/CLI`)	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	2
+vemna-feature:gateways-c.md:Capability catalog, generator and build plugin	ported		traceability/vemna-gateways.toml	connectors,catalog	1	1
+vemna-feature:gateways-c.md:Configuration	ported		traceability/vemna-gateways.toml	catalog,connectors	1	1
+vemna-feature:gateways-c.md:Configuration and orchestration (`Sources/AppCore/Gateway`)	ported		traceability/vemna-gateways.toml	catalog,work,connectors	1	1
+vemna-feature:gateways-c.md:Configuration loading	ported		traceability/vemna-gateways.toml	catalog,connectors	1	1
+vemna-feature:gateways-c.md:Core service, models and mutations	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Credential environment variables (names only)	excluded	superseded_d25	traceability/vemna-gateways.toml	triage	0	0
+vemna-feature:gateways-c.md:Credential profiles and resolution	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	1
+vemna-feature:gateways-c.md:Credentials (`Sources/ResendGatewayCore/Auth`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Credentials and auth	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Credentials, OAuth and token storage	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	1
+vemna-feature:gateways-c.md:Deleter kit and CLI	ported		traceability/vemna-gateways.toml	surfaces,connectors	2	1
+vemna-feature:gateways-c.md:Discovery catalog and request construction	ported		traceability/vemna-gateways.toml	catalog,connectors	1	1
+vemna-feature:gateways-c.md:Domain (`Sources/AppCore/Domain`, `Version.swift`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Domain model	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Entry point and CLI (`Sources/AppCLI`, `DocumentAICLI.swift`, `Command.swift`)	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	2
+vemna-feature:gateways-c.md:Errors and redaction (`Sources/ResendGatewayCore/Errors`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Executables	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	2
+vemna-feature:gateways-c.md:Executables and tiers	ported		traceability/vemna-gateways.toml	connectors,surfaces	2	2
+vemna-feature:gateways-c.md:Executables, CLI and argument parsing	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	2
+vemna-feature:gateways-c.md:Google Calendar live client and write retry	ported		traceability/vemna-gateways.toml	connectors,execution,surfaces	1	1
+vemna-feature:gateways-c.md:Graph primitives (`Sources/MetaGraphPrimitives`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:GraphQL surface	ported		traceability/vemna-gateways.toml	service,connectors	1	1
+vemna-feature:gateways-c.md:HTTP transport (SwiftNIO)	ported		traceability/vemna-gateways.toml	connectors,service	1	1
+vemna-feature:gateways-c.md:JSON, crypto, webhook verification	ported		traceability/vemna-gateways.toml	connectors,assurance	1	1
+vemna-feature:gateways-c.md:LLM clients (`Sources/AppCore/LLM`)	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	1
+vemna-feature:gateways-c.md:Models (`Sources/ResendGatewayCore/Models`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:OAuth	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	1
+vemna-feature:gateways-c.md:Operation catalog	ported		traceability/vemna-gateways.toml	catalog,connectors	1	1
+vemna-feature:gateways-c.md:POSIX backend	ported		traceability/vemna-gateways.toml	connectors	1	2
+vemna-feature:gateways-c.md:Package manifest	excluded	superseded_d25	traceability/vemna-gateways.toml	catalog	0	0
+vemna-feature:gateways-c.md:Packaging and release	replaced		traceability/vemna-gateways.toml	assurance	2	1
+vemna-feature:gateways-c.md:Persistence (`Sources/AppCore/Persistence`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Platform notes	excluded	superseded_d25	traceability/vemna-gateways.toml	triage	0	0
+vemna-feature:gateways-c.md:REST passthrough and retry (`Sources/AppCore/REST`, `Sources/AppCore/Retry`)	ported		traceability/vemna-gateways.toml	execution,connectors	1	1
+vemna-feature:gateways-c.md:Read surface (`Sources/ResendGatewayRead`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Reader core	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Reader kit and CLI	ported		traceability/vemna-gateways.toml	surfaces,connectors	2	1
+vemna-feature:gateways-c.md:Request builders: Google Ads	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Request builders: publisher, analytics, search console	ported		traceability/vemna-gateways.toml	work,connectors	1	1
+vemna-feature:gateways-c.md:S3 protocol layer	ported		traceability/vemna-gateways.toml	connectors	1	2
+vemna-feature:gateways-c.md:Scraping backends and process/HTTP plumbing (`Sources/AppCore/Scraping`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Security: credentials, SigV4, authorization, pagination tokens	ported		traceability/vemna-gateways.toml	connectors	2	1
+vemna-feature:gateways-c.md:Shared: HTTP transport, API envelope, JSON, errors	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Shared: operation catalog, configuration, credentials	ported		traceability/vemna-gateways.toml	catalog,connectors	1	1
+vemna-feature:gateways-c.md:Strategy learning (`Sources/AppCore/Learning`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Strategy model, extraction, normalization (`Sources/AppCore/Strategy`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Tier commands: writer, deleter, admin	ported		traceability/vemna-gateways.toml	surfaces,connectors	1	1
+vemna-feature:gateways-c.md:Transport and diagnostics	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Transport and secure files	ported		traceability/vemna-gateways.toml	connectors,surfaces	1	1
+vemna-feature:gateways-c.md:Transport, executor, retry (`Sources/ResendGatewayCore/Transport`)	ported		traceability/vemna-gateways.toml	connectors,execution	1	1
+vemna-feature:gateways-c.md:Trusted-head protocol and broker	ported		traceability/vemna-gateways.toml	isolation,connectors	1	1
+vemna-feature:gateways-c.md:Upstream S3 backend	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Workflows: pagination, local documents, long-running operations	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Write surface (`Sources/ResendGatewayWrite`)	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Writer core	ported		traceability/vemna-gateways.toml	connectors	1	1
+vemna-feature:gateways-c.md:Writer kit and CLI	ported		traceability/vemna-gateways.toml	surfaces,connectors	2	1
+vemna-feature:agent-gateway.md:16. Conformance tooling (`scripts`)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	agents	0	0
+vemna-feature:app-web.md:A4. Loopback HTTP listener host	excluded	deferred_phase8	traceability/vemna-inventory-reconcile.toml	execution	0	0
+vemna-feature:app-web.md:A5. Web API and GraphQL handlers (app host side)	excluded	deferred_phase8	traceability/vemna-inventory-reconcile.toml	service	0	0
+vemna-feature:app-web.md:B. RielaAppSupport (Swift library target, shared with RielaCLI)	excluded	deferred_phase8	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:app-web.md:S1. Profile and instance state model	excluded	deferred_phase8	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:app-web.md:S3. Workflow discovery and daemon runtime (child process supervision)	excluded	deferred_phase8	traceability/vemna-inventory-reconcile.toml	service,connectors	0	0
+vemna-feature:app-web.md:S4. Runtime environment snapshots	excluded	deferred_phase8	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:app-web.md:S5. Single-instance lock and local control channel	excluded	deferred_phase8	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:app-web.md:S7. Import, install, marketplace, default profile bootstrap	excluded	deferred_phase8	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:app-web.md:S8. Web API projection, route table, console GraphQL provider	excluded	deferred_phase8	traceability/vemna-inventory-reconcile.toml	agents,service	0	0
+vemna-feature:app-web.md:S9. Assistant model catalog and workflow editor generation	excluded	deferred_phase8	traceability/vemna-inventory-reconcile.toml	catalog	0	0
+vemna-feature:cli-1.md:C29. Git branch workspace runtime (task handover)	ported		traceability/vemna-inventory-reconcile.toml	surfaces	2	1
+vemna-feature:cli-1.md:C3. Automatic retention hook (run-end storage maintenance)	ported		traceability/vemna-inventory-reconcile.toml	execution,service,surfaces	1	1
+vemna-feature:cli-1.md:C30. Gmail mailbox collection engine (riela/gmail-collection add-on core)	replaced		traceability/vemna-inventory-reconcile.toml	connectors,surfaces	1	1
+vemna-feature:cli-1.md:C4. Bounded session-store I/O	ported		traceability/vemna-inventory-reconcile.toml	execution,surfaces	3	1
+vemna-feature:cli-3.md:B2. `riela sandbox run` command	ported		traceability/vemna-inventory-reconcile.toml	surfaces,isolation	1	1
+vemna-feature:cli-3.md:D2. Specialist classifier providers	ported		traceability/vemna-inventory-reconcile.toml	work,surfaces,agents	1	1
+vemna-feature:cli-3.md:D7. Automatic storage maintenance conversion	ported		traceability/vemna-inventory-reconcile.toml	surfaces	2	2
+vemna-feature:cli-3.md:E4. Director child dispatch (bounded agent director)	ported		traceability/vemna-inventory-reconcile.toml	execution,surfaces,agents	2	2
+vemna-feature:cli-3.md:K3. Embedding facade and workflow-registry re-exports	ported		traceability/vemna-inventory-reconcile.toml	surfaces,catalog	3	2
+vemna-feature:cli-3.md:K4. Web workflow-editor runtime shell and assistant vendor resolution	excluded	tauri_wails_web_view	traceability/vemna-inventory-reconcile.toml	surfaces	0	0
+vemna-feature:cli-4.md:Web workflow editor and configured-launch HTTP handlers	excluded	tauri_wails_web_view	traceability/vemna-inventory-reconcile.toml	catalog,surfaces	0	0
+vemna-feature:cli-4.md:Workflow bundle scaffolder	ported		traceability/vemna-inventory-reconcile.toml	surfaces,catalog	2	2
+vemna-feature:delta-53f3a229.md:11.1 What the package is	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	catalog	0	0
+vemna-feature:delta-53f3a229.md:11.2 Workflow structure	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:11.3 Runtime features relied on	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:11.5 Use as a conformance fixture	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:2.1 Bots (identity, overview, board, list state)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	work	0	0
+vemna-feature:delta-53f3a229.md:2.10 GraphQL schema delta (exact) and related HTTP routes	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	catalog,service	0	0
+vemna-feature:delta-53f3a229.md:2.2 Bot activity and permission answers	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	work	0	0
+vemna-feature:delta-53f3a229.md:2.3 Bot memory, jobs, suggestions, feedback	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	work	0	0
+vemna-feature:delta-53f3a229.md:2.4 Model and provider catalog (Models view)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	catalog,agents	0	0
+vemna-feature:delta-53f3a229.md:2.8 Smaller behavior changes to existing features	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Activity model, journal, reducer, permission requests and recorder	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Bot board and overview projection, list state	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	work	0	0
+vemna-feature:delta-53f3a229.md:Bot job runner and scheduler (upkeep and look-around)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	execution,work	0	0
+vemna-feature:delta-53f3a229.md:Bot jobs: schedule due computation, job ledger, suggestions, look-around policy	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	work	0	0
+vemna-feature:delta-53f3a229.md:Bot run-time glue (run linker, activity runtime, memory runtime, run context)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	work	0	0
+vemna-feature:delta-53f3a229.md:Bots GraphQL executor and core bot contracts	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	work,service	0	0
+vemna-feature:delta-53f3a229.md:BotsGraphQLProvider (GraphQL provider with remote forwarding)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	agents,work,service	0	0
+vemna-feature:delta-53f3a229.md:Changed existing types	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:HTTP routes (RielaWebAPIRouteTable)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:Model/provider catalog CLI, pairing, remotes, serve	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	catalog,agents,service	0	0
+vemna-feature:delta-53f3a229.md:New Mutation fields (25)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New Query fields (16)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:New types (92): fields and types	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:RielaCLI bots (bot commands, jobs, run-time glue)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	work,surfaces	0	0
+vemna-feature:delta-53f3a229.md:RielaCore (bots, activity, memory, jobs, model catalog, surface catalog)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	catalog,work	0	0
+vemna-feature:delta-53f3a229.md:Routine bot wiring	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	work,service	0	0
+vemna-feature:delta-53f3a229.md:Schema generator Swift-source renderer	excluded	deferred_phase8	traceability/vemna-inventory-reconcile.toml	catalog	0	0
+vemna-feature:delta-53f3a229.md:Settings and config client	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	catalog,surfaces	0	0
+vemna-feature:delta-53f3a229.md:Surface catalog rows for bots, catalog, remotes and Ask	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	catalog,work	0	0
+vemna-feature:delta-53f3a229.md:Typed error codes (in `errors[].extensions.code`)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:delta-53f3a229.md:examples/bot-routine-memory-upkeep (7 files, added)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	work,service	0	0
+vemna-feature:delta-agy.md:riela	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:gateways-b.md:C4. Server and other clients (not ported; summary only)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	service,surfaces	0	0
+vemna-feature:gateways-c.md:Cache management	ported		traceability/vemna-inventory-reconcile.toml	connectors	1	2
+vemna-feature:gateways-c.md:Samba backend	ported		traceability/vemna-inventory-reconcile.toml	connectors	1	1
+vemna-feature:infra.md:GitHub workflows (`.github/workflows/`)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:infra.md:Project scope: `<project>/.riela/`	ported		traceability/vemna-inventory-reconcile.toml	surfaces	2	2
+vemna-feature:infra.md:Router subcommands (28)	ported		traceability/vemna-inventory-reconcile.toml	surfaces	2	2
+vemna-feature:infra.md:Stores (all SQLite, WAL)	ported		traceability/vemna-inventory-reconcile.toml	execution,surfaces,work	2	2
+vemna-feature:infra.md:Tooling (`mise.toml`)	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-feature:infra.md:User scope: `~/.riela/` (override `RIELA_WORKFLOW_HOME`)	ported		traceability/vemna-inventory-reconcile.toml	surfaces	2	2
+vemna-feature:infra.md:gateway / setup / sandbox / voice / doctor / storage / gc	ported		traceability/vemna-inventory-reconcile.toml	surfaces,isolation,execution	2	2
+vemna-feature:infra.md:instance / environment	ported		traceability/vemna-inventory-reconcile.toml	execution,surfaces	2	2
+vemna-feature:infra.md:serve / graphql / call-step / workflow-call / auth / worker	ported		traceability/vemna-inventory-reconcile.toml	service,connectors,surfaces	2	2
+vemna-plan:active:px-swift-relocation.md	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-plan:active:w0-swiftstring-debugquote.md	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-plan:completed:run00-relocate-emitters.md	excluded	superseded_d25	traceability/vemna-inventory-reconcile.toml	triage	0	0
+vemna-plan:active:p7b-pairing-remote-client.md	excluded	superseded_d25	traceability/vemna-plans.toml	surfaces	0	0
+vemna-plan:active:p7b-pairing-remote-server.md	excluded	superseded_d25	traceability/vemna-plans.toml	service	0	0
+vemna-plan:active:p8-desktop-native.md	excluded	deferred_phase8	traceability/vemna-plans.toml	surfaces	0	0
+vemna-plan:active:p8-desktop-packaging.md	excluded	deferred_phase8	traceability/vemna-plans.toml	surfaces	0	0
+vemna-plan:active:p8-desktop-shell.md	excluded	deferred_phase8	traceability/vemna-plans.toml	surfaces	0	0
+vemna-reference:README.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-reference:agent-gateway.md	excluded	superseded_d25	traceability/vemna-plans.toml	agents	0	0
+vemna-reference:app-web.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-reference:cli-1.md	excluded	superseded_d25	traceability/vemna-plans.toml	surfaces	0	0
+vemna-reference:cli-2.md	excluded	superseded_d25	traceability/vemna-plans.toml	surfaces	0	0
+vemna-reference:cli-3.md	excluded	superseded_d25	traceability/vemna-plans.toml	surfaces	0	0
+vemna-reference:cli-4.md	excluded	superseded_d25	traceability/vemna-plans.toml	surfaces	0	0
+vemna-reference:core-a.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-reference:core-b.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-reference:delta-53f3a229.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-reference:delta-agy.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-reference:gateways-a.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-reference:gateways-b.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-reference:gateways-c.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-reference:infra.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-reference:runtime-libs.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-reference:services.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p2-aiagents-codex.md	ported		traceability/vemna-plans.toml	agents,execution	1	2
+vemna-plan:active:p7b-bots-memory.md	ported		traceability/vemna-plans.toml	work	1	2
+vemna-plan:active:p8-app-control.md	ported		traceability/vemna-plans.toml	service,surfaces	3	2
+vemna-plan:active:p8-app-webapi.md	ported		traceability/vemna-plans.toml	service	2	2
+vemna-plan:active:p3-anydoc.md	replaced		traceability/vemna-plans.toml	connectors	3	2
+vemna-plan:active:p3-gmail-tokenfile.md	replaced		traceability/vemna-plans.toml	connectors,agents	2	1
+vemna-plan:active:p3-apple-phone.md	ported		traceability/vemna-plans.toml	connectors,surfaces	2	3
+vemna-plan:active:p3-google-calendar-service.md	ported		traceability/vemna-plans.toml	connectors,surfaces	3	2
+vemna-plan:active:p3-gmail-transport.md	ported		traceability/vemna-plans.toml	connectors	2	2
+vemna-plan:active:p3-gmail-auth.md	ported		traceability/vemna-plans.toml	connectors,surfaces	3	2
+vemna-plan:active:p3-google-analytics-core.md	ported		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-apple-native-calendar.md	ported		traceability/vemna-plans.toml	connectors	3	1
+vemna-plan:active:p2-aiagents-antigravity.md	ported		traceability/vemna-plans.toml	agents	2	2
+vemna-plan:active:p3-gmail-core-config.md	ported		traceability/vemna-plans.toml	connectors,catalog	1	2
+vemna-plan:active:p3-gmail-provider.md	ported		traceability/vemna-plans.toml	connectors,agents	2	2
+vemna-plan:active:p3-gmail-service-files.md	ported		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-gmail-graphql-cli.md	ported		traceability/vemna-plans.toml	connectors,surfaces,service	3	2
+vemna-plan:completed:p2-aiagents-core.md	replaced		traceability/vemna-plans.toml	agents	1	1
+vemna-plan:completed:p2-aiagents-drivers-cli.md	replaced		traceability/vemna-plans.toml	surfaces,agents	1	1
+vemna-plan:completed:p2-aiagents-agent.md	replaced		traceability/vemna-plans.toml	agents	1	1
+vemna-plan:active:p2-aiagents-drivers-http.md	replaced		traceability/vemna-plans.toml	agents	1	1
+vemna-plan:active:p2-aiagents-cli-embed.md	replaced		traceability/vemna-plans.toml	surfaces,agents	1	1
+vemna-plan:completed:p2-aiagents-utilities.md	replaced		traceability/vemna-plans.toml	agents	1	1
+vemna-plan:completed:p1-acp-server-client.md	replaced		traceability/vemna-plans.toml	agents,service,surfaces	1	1
+vemna-plan:completed:p1-acp-types-v1.md	replaced		traceability/vemna-plans.toml	agents	1	1
+vemna-plan:completed:p1-acp-types-v2.md	replaced		traceability/vemna-plans.toml	agents	1	1
+vemna-plan:completed:p1-acp-wire.md	replaced		traceability/vemna-plans.toml	agents	1	1
+vemna-plan:active:p7b-ask-actions.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p7b-ask-adapter.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p7b-ask-cli.md	excluded	superseded_d25	traceability/vemna-plans.toml	surfaces	0	0
+vemna-plan:active:p7b-ask-engine.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p7b-ask-mcp.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p7b-ask-model.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p7b-ask-store.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p7b-ask-tools.md	excluded	superseded_d25	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p3-google-calendar-core.md	replaced		traceability/vemna-plans.toml	connectors	2	1
+vemna-plan:active:p3-google-calendar-cli.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	2	1
+vemna-plan:active:p3-apple-cli.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p3-apple-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-apple-graphql.md	replaced		traceability/vemna-plans.toml	connectors,service	1	1
+vemna-plan:active:p3-apple-notes-mail.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-apple-notifications-clock.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-google-documents-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-google-documents-cli-sdk.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p3-google-marketing-cli.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p3-google-marketing-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-google-marketing-requests.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-google-analytics-admin-binaries.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-google-analytics-auth-cli.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p3-google-analytics-engine.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-google-analytics-graphql-sdk.md	replaced		traceability/vemna-plans.toml	connectors,service	1	1
+vemna-plan:active:p3-google-analytics-read.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-google-analytics-write.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-google-document-ocr.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:completed:p1-googleauth-bootstrap.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:completed:p1-googleauth-storage.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:completed:p1-oauth.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:completed:p3-google-service-apis.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:completed:p3-google-service-auth.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:completed:p3-google-service-cli.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:completed:p3-google-service-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:completed:p0-foundation-fs.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:completed:p0-foundation-sqlite.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:completed:p0-foundation-process.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:active:p4-core-runner-core.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:p4-core-runner-nested.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:p4-core-sessionstore-core.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:p4-core-node-stall-recovery.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:completed:p4-core-definition-history.md	replaced		traceability/vemna-plans.toml	catalog,execution	1	1
+vemna-plan:completed:p4-core-loop.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:completed:p4-core-model-workflow.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:completed:p4-core-publication.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:completed:p4-core-session.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:p4-core-distributed.md	replaced		traceability/vemna-plans.toml	isolation	1	1
+vemna-plan:completed:p4-memory-evolution.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:completed:p4-memory-history.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:completed:p4-memory-kvcache.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:completed:p4-memory-store.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:completed:p3-notion.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:completed:p3-youtube.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:completed:p3-wrike-auth.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:completed:p3-wrike-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:completed:p3-wrike-graphql.md	replaced		traceability/vemna-plans.toml	connectors,service	1	1
+vemna-plan:completed:p3-wrike-tiers-cli.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:completed:p3-x-cli.md	replaced		traceability/vemna-plans.toml	surfaces,connectors	1	1
+vemna-plan:completed:p3-x-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:completed:p3-x-operations.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-instagram.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-resend-cli.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p3-resend-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-resend-models.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-thread.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-tiktok-business.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-webhooky.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-apple-amendments.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-google-analytics-amendments.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-google-document-ocr-amendments.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-google-documents-amendments.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-google-marketing-amendments.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-instagram-amendments.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-resend-amendments.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-thread-amendments.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-tiktok-business-amendments.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p5-pkgmanager-runner.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:completed:p5-pkgmanager-sources.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:active:p5-registry-definition.md	replaced		traceability/vemna-plans.toml	catalog	1	1
+vemna-plan:active:p5-registry-fs.md	replaced		traceability/vemna-plans.toml	catalog	1	1
+vemna-plan:active:p5-registry-history.md	replaced		traceability/vemna-plans.toml	catalog	1	1
+vemna-plan:active:p5-registry-mutable.md	replaced		traceability/vemna-plans.toml	catalog	1	1
+vemna-plan:active:p5-registry-service.md	replaced		traceability/vemna-plans.toml	catalog	1	1
+vemna-plan:active:p5-work-handover.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:active:p5-work-logic.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:active:p5-work-model.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:active:p5-work-store.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:active:p6-graphql-ask.md	excluded	superseded_d25	traceability/vemna-plans.toml	service	0	0
+vemna-plan:active:p6-graphql-engine.md	replaced		traceability/vemna-plans.toml	service	1	1
+vemna-plan:active:p6-graphql-schema.md	replaced		traceability/vemna-plans.toml	service,catalog	1	1
+vemna-plan:active:p6-graphql-registry.md	replaced		traceability/vemna-plans.toml	service,catalog	1	1
+vemna-plan:active:p6-server-http.md	replaced		traceability/vemna-plans.toml	service	1	1
+vemna-plan:active:p6-server-passkey.md	replaced		traceability/vemna-plans.toml	service	1	1
+vemna-plan:active:p7-cli1-instance.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli1-loop.md	replaced		traceability/vemna-plans.toml	surfaces,execution	1	1
+vemna-plan:active:p7-cli1-events-sources.md	replaced		traceability/vemna-plans.toml	surfaces,service	1	1
+vemna-plan:active:p7-cli3-serve.md	replaced		traceability/vemna-plans.toml	surfaces,service	1	1
+vemna-plan:active:p7-cli4-definition-versions.md	replaced		traceability/vemna-plans.toml	surfaces,catalog	1	1
+vemna-plan:active:p7-cli4-task-handover.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli4-terminal-retention.md	replaced		traceability/vemna-plans.toml	surfaces,execution	1	1
+vemna-plan:active:p3-meta-marketing-graph-reader.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-meta-marketing-journal-broker.md	replaced		traceability/vemna-plans.toml	connectors,isolation	1	1
+vemna-plan:active:p3-meta-marketing-writer.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-meta-marketing-amendments.md	replaced		traceability/vemna-plans.toml	connectors,catalog	1	1
+vemna-plan:active:p3-s3-backends.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-s3-server.md	replaced		traceability/vemna-plans.toml	connectors,service	1	1
+vemna-plan:completed:p3-s3-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-web.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p3-web-amendments.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run09-auth.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run09-tokenfile.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run09-core-config.md	replaced		traceability/vemna-plans.toml	catalog,connectors	1	1
+vemna-plan:active:run09-transport.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run09-cli-commands.md	replaced		traceability/vemna-plans.toml	surfaces,connectors	1	1
+vemna-plan:active:run09-cli-core.md	replaced		traceability/vemna-plans.toml	surfaces,connectors	1	1
+vemna-plan:active:run09-cli-doctor.md	replaced		traceability/vemna-plans.toml	surfaces,connectors	1	1
+vemna-plan:active:run09-cli-hosted.md	replaced		traceability/vemna-plans.toml	surfaces,connectors	1	1
+vemna-plan:active:run09-cli-parser-help.md	replaced		traceability/vemna-plans.toml	surfaces,connectors	1	1
+vemna-plan:active:run09-cli-runner-graphql.md	replaced		traceability/vemna-plans.toml	surfaces,execution,service	1	1
+vemna-plan:active:run09-cli-tiers-mailbox.md	replaced		traceability/vemna-plans.toml	surfaces,connectors	1	1
+vemna-plan:active:run09-cli-tiers-outbound.md	replaced		traceability/vemna-plans.toml	surfaces,connectors	1	1
+vemna-plan:active:run09-gql-runtime.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:run09-gql-schema.md	replaced		traceability/vemna-plans.toml	catalog,connectors,surfaces	1	1
+vemna-plan:active:run09-service-gql.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:run09-service.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:run09-read-provider-files.md	replaced		traceability/vemna-plans.toml	agents,connectors	1	1
+vemna-plan:active:run09-write-draft-send.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run09-write-draft.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run09-write-ingest.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run09-write-mailbox-ingest.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run09-write-mailbox.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run09-write-outbound.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run09-write-send.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p7-cli1-container.md	replaced		traceability/vemna-plans.toml	surfaces,isolation	1	1
+vemna-plan:active:p7-cli1-entry-surface.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli1-events-serve.md	replaced		traceability/vemna-plans.toml	service,surfaces	1	1
+vemna-plan:active:p7-cli1-session-store.md	replaced		traceability/vemna-plans.toml	surfaces,execution	1	1
+vemna-plan:active:p7-cli3-session.md	replaced		traceability/vemna-plans.toml	surfaces,execution	1	1
+vemna-plan:active:p7-cli3-specialist.md	replaced		traceability/vemna-plans.toml	surfaces,work	1	1
+vemna-plan:active:p7-cli3-task.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli4-run.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli4-validate-catalog.md	replaced		traceability/vemna-plans.toml	surfaces,catalog	1	1
+vemna-plan:active:p7-cli3-retention-storage.md	replaced		traceability/vemna-plans.toml	surfaces,execution	1	1
+vemna-plan:active:p3-gmail-amendments.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p7-cli1-data-addons.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p7-cli2-addon-core-data.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p7-cli2-addon-memory-persona.md	replaced		traceability/vemna-plans.toml	work,connectors,surfaces	1	1
+vemna-plan:active:p7-cli2-addon-state.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p7-cli2-addon-workflowops.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p7-cli3-publicweb.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p6-adapter-agent.md	replaced		traceability/vemna-plans.toml	agents	1	1
+vemna-plan:active:p6-addon-catalog.md	replaced		traceability/vemna-plans.toml	connectors,catalog	1	1
+vemna-plan:active:p6-events-contracts.md	replaced		traceability/vemna-plans.toml	service	1	1
+vemna-plan:active:p6-graphql-domains.md	replaced		traceability/vemna-plans.toml	service	1	1
+vemna-plan:active:p6-server-distributed.md	replaced		traceability/vemna-plans.toml	isolation,service	1	1
+vemna-plan:completed:p6-addon-package.md	replaced		traceability/vemna-plans.toml	catalog,connectors	1	1
+vemna-plan:completed:p6-telemetry-hook.md	replaced		traceability/vemna-plans.toml	service	1	1
+vemna-plan:active:run10-admin-declarations.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run10-auth.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run10-cli-frame.md	replaced		traceability/vemna-plans.toml	surfaces,connectors	1	1
+vemna-plan:active:run10-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run10-entries-boundary.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run10-graphql-sdk.md	replaced		traceability/vemna-plans.toml	service,connectors	1	1
+vemna-plan:active:run10-read-declarations.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run10-transport-engine.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run10-write-declarations.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run11-googlecalendar-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run11-googlecalendar-gql.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run11-googlecalendar-service.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run11-googlecalendar-write-cli.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:run11-googledocs-cli-sdk.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:run11-googledocs-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run11-googledocs-entries.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run11-googledocs-ops.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run11-googlemarketing-catalog-ads.md	replaced		traceability/vemna-plans.toml	connectors,catalog	1	1
+vemna-plan:active:run11-googlemarketing-cli.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:run11-googlemarketing-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run11-googlemarketing-publishers.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run12-ocr-cli.md	replaced		traceability/vemna-plans.toml	surfaces,connectors	1	1
+vemna-plan:active:run12-ocr-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run12-resend-cli-read.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:run12-resend-core-models.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run12-resend-write.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run12-thread-cli.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:run12-thread-core-ops.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run12-web-cli.md	replaced		traceability/vemna-plans.toml	surfaces,connectors	1	1
+vemna-plan:active:run12-web-core-scrape.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run12-web-strategy-store-llm.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run13-anydoc.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run13-instagram-cli.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:run13-instagram-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run13-instagram-services.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run13-meta-core-catalog.md	replaced		traceability/vemna-plans.toml	catalog,connectors	1	1
+vemna-plan:active:run13-meta-journal.md	replaced		traceability/vemna-plans.toml	connectors,catalog	1	1
+vemna-plan:active:run13-meta-reader-deleter.md	replaced		traceability/vemna-plans.toml	connectors,catalog	1	1
+vemna-plan:active:run13-meta-trustedhead.md	replaced		traceability/vemna-plans.toml	connectors,catalog	1	1
+vemna-plan:active:run13-meta-writer.md	replaced		traceability/vemna-plans.toml	connectors,catalog	1	1
+vemna-plan:active:run13-tiktok-clients-cli.md	replaced		traceability/vemna-plans.toml	surfaces,connectors	1	1
+vemna-plan:active:run13-tiktok-core.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run04-distributed-core.md	replaced		traceability/vemna-plans.toml	isolation	1	1
+vemna-plan:active:run04-distributed-worker.md	replaced		traceability/vemna-plans.toml	isolation	1	1
+vemna-plan:active:run04-sessionstore-finish.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run04-surface.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:completed:run04-distributed-controller-and-archtest.md	replaced		traceability/vemna-plans.toml	isolation	1	1
+vemna-plan:completed:run04-observe.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:completed:run04-specialist-store.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:active:run05-runevent-stall.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run05-runner-core-loop.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run05-runner-stall-watchdog.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run06a-fanout.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run06a-gitfinal-cancel.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run06a-loop-policy.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run06a-nested-recovery.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run06a-publication-hooks.md	replaced		traceability/vemna-plans.toml	service,execution	1	1
+vemna-plan:active:run06a-rerun-history.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run06a-runner-loop-wiring.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:p4-core-sessionstore-rows.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:p4-core-specialist-store.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:active:p4-core-surface-observe.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:completed:p4-core-contracts.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:completed:p4-core-model-contracts.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:completed:p4-core-model-evaluation.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:completed:p4-core-schedule-retention.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:completed:p4-core-validate-raw.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:completed:p4-core-validate-semantic.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:active:p7-cli1-addon-worker.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p7-cli4-dirtxn-engine.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli4-dirtxn-journal.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli1-gateway.md	replaced		traceability/vemna-plans.toml	surfaces,connectors	1	1
+vemna-plan:active:p7-cli2-addon-apple.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p7-cli2-addon-collect.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p7-cli2-addon-gateways.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p7-cli3-addon-resolver.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p7-cli3-sandbox.md	replaced		traceability/vemna-plans.toml	isolation,surfaces,connectors	1	1
+vemna-plan:active:p7-cli4-web-collect.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli4-x-youtube-collect.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:w0-aiagents-cli-env.md	replaced		traceability/vemna-plans.toml	surfaces,agents	1	1
+vemna-plan:active:w0-aiagents-closure.md	replaced		traceability/vemna-plans.toml	agents	1	1
+vemna-plan:active:w0-distributed-executors.md	replaced		traceability/vemna-plans.toml	isolation	1	1
+vemna-plan:active:w0-distributed-store-controller.md	replaced		traceability/vemna-plans.toml	isolation	1	1
+vemna-plan:active:w0-s3-closure.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:w0-sessionstore-closure.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:w0-sqlitex-genprobe.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:completed:p1-gatewaykit-builders.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:completed:p1-gatewaykit-catalog.md	replaced		traceability/vemna-plans.toml	catalog	1	1
+vemna-plan:completed:p1-gatewaykit-graphql.md	replaced		traceability/vemna-plans.toml	service	1	1
+vemna-plan:active:run09-binaries-conformance.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:run09-binaries-release.md	replaced		traceability/vemna-plans.toml	assurance,connectors	1	1
+vemna-plan:active:p2-aiagents-amendments.md	replaced		traceability/vemna-plans.toml	agents	1	1
+vemna-plan:active:p6-adapter-core.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:active:run11-cmd-packaging.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:w0-env-archtest.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:active:w0-env-sites.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:active:w0-release-units.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:p0-release-tooling.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:px-cutover.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:px-e2e.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:px-lean-rollout.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:px-live-verification.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:px-performance.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:px-security-review.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:px-supply-chain.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:px-docs.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:p10-completeness-audit.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:w0-memory-refusal.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:active:p7-cli1-ops-commands.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli2-options-commands.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli3-kernel.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli3-scoped.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli4-entry-coverage.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli4-resolve.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli4-voice-tts.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p9-conformance-examples.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:p9-conformance-riela-interop.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:p9-conformance-test-parity.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:run09-parity-closeout.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:p7b-bots-activity.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:active:p7b-bots-board-jobs.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:active:p7b-bots-core-store.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:active:p7b-bots-integration.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:active:p7b-bots-runtime-jobs.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:active:p7b-bots-service.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:active:p7b-catalog-core-cli.md	replaced		traceability/vemna-plans.toml	catalog,surfaces	1	1
+vemna-plan:active:p7b-bots-cli.md	excluded	superseded_d25	traceability/vemna-plans.toml	work,surfaces	0	0
+vemna-plan:active:run05-adapter-followup.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run05-adapter-scenario.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run05-e2e-harness.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run05-runner-features.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run05-runner-testkit.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run05-stall-model-validate.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run06a-cross-dynamic.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:run06a-nested-model-lift.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:p4-core-runner-conformance.md	replaced		traceability/vemna-plans.toml	execution	1	1
+vemna-plan:active:p6-sandbox-publicweb.md	replaced		traceability/vemna-plans.toml	connectors,isolation	1	1
+vemna-plan:active:p6-graphql-bots-domain.md	replaced		traceability/vemna-plans.toml	service,work	1	1
+vemna-plan:active:p6-serving-viewer.md	replaced		traceability/vemna-plans.toml	surfaces,service	1	1
+vemna-plan:active:w0-bots-closure.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:active:p6-services-delta-amendments.md	replaced		traceability/vemna-plans.toml	service	1	1
+vemna-plan:active:p6-services-integration.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:p7-cli1-media.md	replaced		traceability/vemna-plans.toml	surfaces,service	1	1
+vemna-plan:active:p7-cli1-review.md	replaced		traceability/vemna-plans.toml	assurance,surfaces	1	1
+vemna-plan:active:p7-cli2-addon-git-ops.md	replaced		traceability/vemna-plans.toml	connectors,surfaces,service	1	1
+vemna-plan:active:p7-cli2-addon-git-store.md	replaced		traceability/vemna-plans.toml	connectors,surfaces,service	1	1
+vemna-plan:active:p7-cli3-addons.md	replaced		traceability/vemna-plans.toml	connectors,surfaces	1	1
+vemna-plan:active:p7-cli3-delta.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli3-integration.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli1-native-bridge.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:active:p7-cli2-nativebridge-privateworkflow.md	replaced		traceability/vemna-plans.toml	surfaces,service	1	1
+vemna-plan:active:p7-cli4-web-editor.md	replaced		traceability/vemna-plans.toml	surfaces,service	1	1
+vemna-plan:active:p9-containers-docs.md	replaced		traceability/vemna-plans.toml	isolation,assurance	1	1
+vemna-plan:completed:p0-foundation-extensions.md	replaced		traceability/vemna-plans.toml	surfaces	1	1
+vemna-plan:completed:p0-foundation-seams.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:completed:p0-foundation-scaffold.md	replaced		traceability/vemna-plans.toml	triage	1	1
+vemna-plan:completed:run00-release-check.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:completed:p0-foundation-golden.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:completed:run00-capture-driver.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:completed:run00-captures-and-retire-dupes.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:completed:run00-golden-contract.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:completed:run00-provenance-core-foundation.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:completed:run00-provenance-gateways-aiagents.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:completed:run00-replay-gates-and-closure.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:px-owner-decisions.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:px-registry-packages.md	replaced		traceability/vemna-plans.toml	catalog	1	1
+vemna-plan:active:px-review-passes.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:run04-formal-models.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:run12-webhooky-blocked.md	replaced		traceability/vemna-plans.toml	connectors	1	1
+vemna-plan:active:w0-handover-finalize.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:w0-provenance-references.md	replaced		traceability/vemna-plans.toml	assurance	1	1
+vemna-plan:active:w0-routine-refusal.md	replaced		traceability/vemna-plans.toml	service	1	1
+vemna-plan:completed:p0-foundation-json.md	replaced		traceability/vemna-plans.toml	work	1	1
+vemna-plan:active:p8-app-coverage.md	excluded	deferred_phase8	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p8-app-daemon.md	excluded	deferred_phase8	traceability/vemna-plans.toml	service	0	0
+vemna-plan:active:p8-app-discovery.md	excluded	deferred_phase8	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p8-app-host-core.md	excluded	deferred_phase8	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p8-app-host-web.md	excluded	deferred_phase8	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p8-app-instance-importer.md	excluded	deferred_phase8	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p8-app-profile-settings.md	excluded	deferred_phase8	traceability/vemna-plans.toml	triage	0	0
+vemna-plan:active:p8-web-carryover.md	excluded	deferred_phase8	traceability/vemna-plans.toml	triage	0	0
+desktop:bot-detail	excluded	deferred_phase8	traceability/web-desktop.toml	work,surfaces	0	0
+desktop:bots	excluded	deferred_phase8	traceability/web-desktop.toml	work,surfaces	0	0
+desktop:device-login-cancel	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:device-login-poll	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:device-login-start	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:direct-server-connection	excluded	deferred_phase8	traceability/web-desktop.toml	service,surfaces	0	0
+desktop:instances	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:local-connection	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:logs	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:models	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:ops	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:ops-run	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:passkey-login	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:remote-management	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:remote-selection	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:run-detail	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:settings	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:workflow-detail	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+desktop:workflows	excluded	deferred_phase8	traceability/web-desktop.toml	surfaces	0	0
+hostweb:api-v1-routes	ported		traceability/web-desktop.toml	service	2	3
+hostweb:browser-csrf-profile-auth	ported		traceability/web-desktop.toml	connectors,service	2	3
+hostweb:config-graphql-chain	ported		traceability/web-desktop.toml	catalog,service	2	2
+hostweb:loopback-listener	ported		traceability/web-desktop.toml	execution,service	1	2
+hostweb:machine-apikey-graphql	ported		traceability/web-desktop.toml	service,catalog	2	5
+webapi:GET /api/v1/auth/status	ported		traceability/web-desktop.toml	connectors,service	1	1
+webapi:POST /api/v1/auth/device/cancel	ported		traceability/web-desktop.toml	connectors,service	1	1
+webapi:POST /api/v1/auth/device/info	ported		traceability/web-desktop.toml	connectors,service	1	1
+webapi:POST /api/v1/auth/device/poll	ported		traceability/web-desktop.toml	connectors,service	1	1
+webapi:POST /api/v1/auth/device/start	ported		traceability/web-desktop.toml	connectors,service	1	1
+webapi:POST /api/v1/auth/login/finish	ported		traceability/web-desktop.toml	connectors,service	1	1
+webapi:POST /api/v1/auth/login/options	ported		traceability/web-desktop.toml	connectors,service	1	1
+webapi:POST /api/v1/auth/logout	ported		traceability/web-desktop.toml	connectors,service	1	1
+webapi:POST /api/v1/auth/register/finish	ported		traceability/web-desktop.toml	connectors,service	1	1
+webapi:POST /api/v1/auth/register/options	ported		traceability/web-desktop.toml	connectors,service	1	1
+webapi:POST /api/v1/pairing/redeem	excluded	superseded_d25	traceability/web-desktop.toml	triage	0	0
+webapi:GET /api/v1/executions/{sessionId}	replaced		traceability/web-desktop.toml	execution,service	1	1
+webapi:GET /api/v1/workflow-editor/runs/{sessionId}	replaced		traceability/web-desktop.toml	execution,service	1	1
+webapi:GET /api/v1/bootstrap	ported		traceability/web-desktop.toml	service	1	1
+hostweb:webview-asset-handler	replaced		traceability/web-desktop.toml	service	1	1
+webapi:POST /api/v1/instances	replaced		traceability/web-desktop.toml	service	1	2
+webapi:GET /api/v1/instances/{identity}/environment	replaced		traceability/web-desktop.toml	service	1	2
+webapi:POST /api/v1/instances/{identity}/cancel	replaced		traceability/web-desktop.toml	service	1	2
+webapi:POST /api/v1/instances/{identity}/executions/{sessionId}/cancel	replaced		traceability/web-desktop.toml	execution,service	1	2
+webapi:GET /api/v1/instances/{identity}/executions/{sessionId}	replaced		traceability/web-desktop.toml	execution,service	1	1
+webapi:GET /api/v1/workflow-editor/launches/{launchId}	replaced		traceability/web-desktop.toml	service	1	1
+webapi:GET /api/v1/workflow-editor/runs/{sessionId}/steps/{executionId}	replaced		traceability/web-desktop.toml	execution,service	1	1
+webapi:GET /api/v1/workflows/sources/{sourceId}/definition	replaced		traceability/web-desktop.toml	catalog,service	1	2
+webapi:POST /api/v1/workflows/sources/{sourceId}/editable-copy	replaced		traceability/web-desktop.toml	catalog,service	1	2
+webapi:POST /api/v1/workflow-editor/definition	replaced		traceability/web-desktop.toml	catalog,service	1	2
+webapi:POST /api/v1/workflow-editor/node-settings	replaced		traceability/web-desktop.toml	catalog,service	1	2
+webapi:POST /api/v1/instances/{identity}/runs	replaced		traceability/web-desktop.toml	service	1	1
+webapi:POST /api/v1/workflow-editor/launches	replaced		traceability/web-desktop.toml	service	1	1
+webapi:GET /api/v1/instances/{identity}/executions	replaced		traceability/web-desktop.toml	execution,service	1	1
+webapi:POST /api/v1/instances/{identity}/reload	excluded	deferred_phase8	traceability/web-desktop.toml	triage	0	0
+webapi:POST /api/v1/instances/{identity}/actions	excluded	deferred_phase8	traceability/web-desktop.toml	triage	0	0
+webapi:GET /api/v1/settings/workers	excluded	deferred_phase8	traceability/web-desktop.toml	triage	0	0
+webapi:PUT /api/v1/settings/workers	excluded	deferred_phase8	traceability/web-desktop.toml	triage	0	0
+webapi:POST /api/v1/settings/workers/start	excluded	deferred_phase8	traceability/web-desktop.toml	triage	0	0
+webapi:POST /api/v1/settings/workers/stop	excluded	deferred_phase8	traceability/web-desktop.toml	triage	0	0
+webapi:POST /api/v1/settings/server/open	excluded	deferred_phase8	traceability/web-desktop.toml	service	0	0
+webapi:GET /api/v1/settings/api-keys	excluded	superseded_d25	traceability/web-desktop.toml	triage	0	0
+webapi:POST /api/v1/settings/api-keys	excluded	superseded_d25	traceability/web-desktop.toml	triage	0	0
+webapi:PUT /api/v1/settings/api-keys	excluded	superseded_d25	traceability/web-desktop.toml	triage	0	0
+webapi:DELETE /api/v1/settings/api-keys	excluded	superseded_d25	traceability/web-desktop.toml	triage	0	0
+webapi:GET /api/v1/workflows/sources	replaced		traceability/web-desktop.toml	catalog,service	1	1
