@@ -55,3 +55,18 @@ test_binding_precedence :: proc(t: ^testing.T) {
 	span,ok := reserve_span(max(u32),&cursor,4)
 	testing.expect(t,ok && span.offset == max(u32)-4 && cursor == max(u32))
 }
+
+@(test)
+test_missing_binding_does_not_publish_partial_resolution :: proc(t: ^testing.T) {
+	pool: [16]u8
+	copy(pool[:], "xy")
+	before := pool
+	used := u32(2)
+	rows := [2]Parameter_Row{{name={0,1}}, {name={1,1}}}
+	bindings := [1]Binding{{"x", "value"}}
+	values := [2]Span{{7, 2}, {9, 3}}
+	prior := values
+	err := resolve_bindings(pool[:], &used, rows[:], bindings[:], values[:])
+	testing.expect(t, err.code == .Missing_Binding && err.index == 1)
+	testing.expect(t, used == 2 && pool == before && values == prior)
+}
