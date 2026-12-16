@@ -1,1 +1,0 @@
-{"sources":[{"id":"parity-webhook","kind":"webhook"}],"rules":[{"id":"parity-binding","source":"parity-webhook","workflow":"synthetic-worker","input_template":{"request":"synthetic parity event"}}]}

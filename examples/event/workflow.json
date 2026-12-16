@@ -1,1 +1,0 @@
-{"id":"fixture","nodes":[{"id":"one","kind":"agent"},{"id":"compose","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"value":"{{input.value}}"}}}],"steps":[{"id":"one","nodeId":"one"},{"id":"compose","nodeId":"compose"}],"transitions":[{"fromStepId":"one","target":{"kind":"local","toStepId":"compose"}}]}

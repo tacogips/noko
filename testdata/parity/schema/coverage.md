@@ -1,7 +1,0 @@
-# Coverage selection and overlays
-
-`noko-parity coverage [--run DIR] [--rows GLOB[,GLOB...]] [--area NAME[,NAME...]]` checks the inventory. `--rows` matches row IDs; an area selects rows mapped in `inventory/map/<area>.toml` or referencing scenario IDs defined under `features/<area>/` or `plugins/<area>/`. Multiple globs or areas are alternatives within their option; the two options intersect when both are supplied. Global totals remain visible even when checks are filtered.
-
-Each `inventory/map/<area>.toml` file contains `[[mapping]]` entries with an exact inventory row `id` and a `scenarios` array of scenario IDs. Files are evaluated independently: a parse or validation failure identifies its path without preventing evaluation of other files. In unfiltered coverage every such diagnostic is an error. With only an area filter the matching overlay filename is related; with both filters an overlay is related when it names a selected row or difference. Diagnostics for unrelated files are warnings. Missing-row and invalid-mapping errors are limited to selected rows. Difference overlays in `differences/<area>.toml` are handled independently in the same way; the base differences ledger remains global.
-
-Use `mise run parity:coverage --` followed by the same options to invoke the gate through mise. `coverage --help` prints its usage. Case selection for run and record accepts comma-separated ID globs via `--case`.

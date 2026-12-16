@@ -1,7 +1,0 @@
-[[mapping]]
-id = "surface:voice.devices"
-scenarios = ["feat-surface-voice-devices-147da2fc"]
-
-[[mapping]]
-id = "surface:voice.listen"
-scenarios = []

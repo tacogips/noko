@@ -1,1 +1,0 @@
-{"id": "main-worker", "nodeType": "agent", "description": "Synthetic ACP worker", "executionBackend": "cursor-cli-agent", "model": "auto", "promptTemplate": "Return the synthetic result."}

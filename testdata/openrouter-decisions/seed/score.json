@@ -1,1 +1,0 @@
-{"model":"perplexity/pplx-decider-v1.3","answers":{"answer":{"type":"score","score":0.7,"probabilities":{"0":0.3,"1":0.7},"legend":{"0":"low","1":"high"}}},"usage":{"input_tokens":10,"output_tokens":2}}

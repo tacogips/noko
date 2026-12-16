@@ -1,8 +1,0 @@
-# DIFF-I11-DEDUPE-01: unresolved product mismatch, not an approved difference.
-# Riela deduplicates the second CLI emit on payload eventId across the serve
-# restart (duplicate=true); Noko generates a fresh event ID and dispatches again.
-# CLI emits bypass the chat and webhooky seen-set, so this fixture cannot test
-# source dedupe. The emit-path owner must resolve this mismatch before a
-# difference contract or expected Noko failure is recorded.
-
-difference = []

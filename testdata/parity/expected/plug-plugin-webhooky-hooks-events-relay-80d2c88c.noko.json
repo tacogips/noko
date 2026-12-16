@@ -1,4 +1,0 @@
-{
-  "/steps/0/exit": 1,
-  "/steps/0/stderr": "plugin filesystem: stat failed for noko-webhooky: No such file or directory (os error 2)\n"
-}

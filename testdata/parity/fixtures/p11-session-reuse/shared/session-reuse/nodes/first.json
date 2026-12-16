@@ -1,9 +1,0 @@
-{
-  "id": "first",
-  "description": "Synthetic first node.",
-  "executionBackend": "claude-code-agent",
-  "model": "synthetic",
-  "agentSandbox": "read-only",
-  "sessionStartPromptTemplate": "START",
-  "promptTemplate": "ASK"
-}

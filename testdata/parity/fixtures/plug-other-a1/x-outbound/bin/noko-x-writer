@@ -1,4 +1,0 @@
-#!/bin/sh
-export NOKO_X_API_BASE_URL="${mock:upstream}"
-export X_GW_TOKEN="synthetic-token"
-exec "${prebuilt_bin}/noko-x-writer" "$@"

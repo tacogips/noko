@@ -1,4 +1,0 @@
-{
-  "/steps/0/exit": 1,
-  "/steps/0/stderr": "media-tools-unavailable: media tools require a Linux container engine until Apple Container admission\nmedia-tools-unavailable: media tools require a Linux container engine until Apple Container admission\nINVALID_EXECUTION: Workflow failed validation\n"
-}

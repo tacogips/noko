@@ -1,8 +1,0 @@
-{
-  "main-worker": {
-    "provider": "scenario-mock",
-    "model": "synthetic",
-    "when": { "always": true },
-    "payload": { "result": "synthetic result" }
-  }
-}

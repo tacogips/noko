@@ -1,1 +1,0 @@
-{"id":"continuation","nodes":[{"id":"one","kind":"agent"},{"id":"two","kind":"projection"}],"steps":[{"id":"one","nodeId":"one"},{"id":"two","nodeId":"two"}],"transitions":[{"fromStepId":"one","target":{"kind":"local","toStepId":"two"}}]}

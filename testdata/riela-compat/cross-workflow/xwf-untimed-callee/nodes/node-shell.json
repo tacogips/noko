@@ -1,9 +1,0 @@
-{
-  "id": "shell",
-  "nodeType": "command",
-  "command": {
-    "executable": "scripts/synthetic.sh",
-    "argvTemplate": []
-  },
-  "variables": {}
-}

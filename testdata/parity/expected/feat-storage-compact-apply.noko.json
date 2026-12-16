@@ -1,6 +1,0 @@
-{
-  "": [
-    "cache/reclaimable.sqlite"
-  ],
-  "/steps/1/stdout": "{\"applied\":true,\"stores\":[{\"bytes_after\":8192,\"bytes_before\":139264,\"path\":\"${fixture}/cache/reclaimable.sqlite\"}]}\n"
-}

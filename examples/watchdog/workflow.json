@@ -1,1 +1,0 @@
-{"id": "watchdog", "nodes": [{"id": "wait", "kind": "agent"}], "defaults": {"stallRecovery": {"enabled": true, "checkIntervalSeconds": 5, "stallThresholdSeconds": 5, "strategy": "nudge", "maxNudges": 1, "nudgeGraceSeconds": 1}}}

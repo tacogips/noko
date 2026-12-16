@@ -1,4 +1,0 @@
-{
-  "id": "agent_template",
-  "nodes": [{"id": "agent", "kind": "agent", "executionBackend": "codex-agent", "promptTemplate": ""}]
-}

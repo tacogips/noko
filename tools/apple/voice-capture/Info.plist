@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>dev.noko.voice-capture</string>
-<key>CFBundleName</key><string>Noko Voice Capture</string>
-<key>NSMicrophoneUsageDescription</key><string>Noko uses the microphone to capture voice segments you request.</string>
-</dict></plist>

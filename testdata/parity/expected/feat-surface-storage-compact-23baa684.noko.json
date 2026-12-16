@@ -1,4 +1,0 @@
-{
-  "": [],
-  "/steps/1/stdout": "{\"applied\":false,\"stores\":[{\"bytes\":139264,\"freelist_count\":32,\"page_count\":34,\"path\":\"${fixture}/cache/reclaimable.sqlite\",\"reclaimable_bytes\":131072}]}\n"
-}

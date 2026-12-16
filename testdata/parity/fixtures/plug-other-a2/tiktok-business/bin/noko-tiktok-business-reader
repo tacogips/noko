@@ -1,3 +1,0 @@
-#!/bin/sh
-export TEST_TOKEN=synthetic-token TEST_SECRET=synthetic-secret
-exec "${prebuilt_bin}/noko-tiktok-business-reader" "$@"

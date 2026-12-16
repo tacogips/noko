@@ -1,3 +1,0 @@
-# DIFF-0045 remains in the shared ledger until CLOSE reconciles admission evidence.
-# Linux engine parity is assigned to P11-E5-LINUX under D-P11-LINUX-SINGLE.
-difference = []

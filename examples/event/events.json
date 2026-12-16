@@ -1,1 +1,0 @@
-{"sources":[{"kind":"webhook","id":"source"}],"rules":[{"id":"rule","source":"source","workflow":"{bundle}","input_template":{"text":"{{event.payload.text}}"}}]}
