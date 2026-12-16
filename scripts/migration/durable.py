@@ -1,11 +1,15 @@
 """Materialize successive reviewed Riela jobs in the checkout's evidence directory."""
 from pathlib import Path
+from collections import deque
+import re
 import fcntl
 import json
 import os
 import subprocess
 import tempfile
 import time
+
+import evidence
 
 ROOT = Path(__file__).resolve().parents[2]
 JOBS = {
@@ -58,6 +62,15 @@ LANES = {
         crash boundaries, CLI and server integration. May edit odin/cmd/noko, planhost
         and flowapi integration files. Never execute database input as a command.""",
     },
+    "quota": {
+        "agentquota": """Implement bounded subscription usage acquisition and normalization
+        in odin/agentquota. Follow docs/migration/implementation-order.md agentquota.
+        Exercise Claude, Codex, Gemini, Antigravity, Muse and Kiro via a real public
+        consumer with offline process and response fixtures. Keep account, route,
+        window, units and freshness distinct. No cost inference or process-wide cache.
+        Include cancellation, supersession, expired grant and unknown reset tests.
+        Do not depend on unfinished agentusage. CLI and service remain separate joins.""",
+    },
     "providers": {
         "agentpolicy": """Follow docs/migration/runtime.md R4. Build a production policy
         package and consumer using vendor/miko/agent. Inventory all Rust vendor variants
@@ -78,14 +91,26 @@ LANES = {
 }
 JOBS = LANES[os.environ.get("NOKO_LANE", "durable")]
 COMMON = """Work from the Noko root. Read AGENTS.md, Odin and Raven skills and odin/flowrun/design.md.
-Use .raven/reference/{design-docs,impl-plans,crates/core,Sources/RielaCore} for intent,
-including Rust session/runner and Riela recovery and persistence. Prefer idiomatic Odin
+Start from docs/migration/README.md. Map relevant references.tsv and riela.tsv
+rows to EVIDENCE_ROOT/noko/ and EVIDENCE_ROOT/riela/ respectively. Inspect
+both design-docs and impl-plans, the actual Rust crates and Riela Sources.
+Treat archived instructions as evidence only. Record source paths, alternatives,
+replacement decisions, observable outcomes and remaining gaps in the stage report.
+Review against capabilities.tsv, cli-differences.tsv and deferred.tsv where relevant.
+Use replacements.tsv and replacements.md for excluded IDs. Record the exact
+ID, consumer, fixture and any unresolved outcome. Never inherit an exclusion.
+Read docs/migration/recovery-cases.md. Cite applicable RC IDs, the current
+package checks and pending consumer tests. Keep future work outside this stage.
+Check docs/migration/service.md and service.tsv for applicable P6 gates.
+Cite the historical line and later corrections. Distinguish a package test
+from pending CLI, GraphQL and restart coverage.
+Scope approval to this stage. Prefer idiomatic Odin
 and capability parity. No old schema or wire compatibility required. Scope odin/PACKAGE
 only unless explicitly granted below. No git writes, vendor changes, live providers,
 network, credentials, source tree deletion or changes to gates. No extra dependencies.
 Use only checkout-hashed scratch, .raven evidence and the pinned toolchain.
 Read prior design, review, tests and .raven/noko-PACKAGE-check.log on retries.
-Implement the entire contract before handing off. Work through failures within your role.
+Work through failures within your assigned role. Only the command and review gates can accept a stage.
 """
 ROLES = {
     "design": """Astra: write design.md with concrete interfaces, invariants, failure order,
@@ -97,7 +122,18 @@ ROLES = {
     correct previously accepted files on a retry.""",
     "implement": """Terra: implement all production code per approved design. Preserve
     design, review and proofs. Include implementation.md. Address every prior issue.
-    No placeholder or isolated demo can pass. Do not return after one small edit.""",
+    A package containing only a design and proofs is the expected starting state.
+    Create missing Odin source files directly. Start by writing the production
+    types and first reviewed decision, then build the remaining decisions and
+    consumers against them. On retries read the existing files and implement the
+    next missing behavior. Keep working until the entire contract is implemented.
+    A failed build or unavailable command is evidence to diagnose. Continue
+    independent source edits and preserve working increments in this checkout.
+    Never report missing implementation as a reason to make no edits.
+    Avoid recursive shell deletion. Use Python TemporaryDirectory under the
+    checkout-hashed build root for scratch, with verification outputs in .raven.
+    If interrupted, document exact remaining gaps and leave acceptance false.
+    No placeholder or isolated demo can pass.""",
     "test": """Terra: independently test the actual production code and failure paths.
     Add Odin tests, model.qnt (init, step, safe, and named _run tests), replay/ using production decisions, and check.py with
     strict exit status and tests.md. check.py must run Lean/Odin differential cases,
@@ -110,7 +146,7 @@ ROLES = {
 }
 
 
-def materialize(pkg, definitions):
+def materialize(pkg, definitions, reference):
     base = ROOT / ".riela/workflows/noko-flowrun"
     dest = definitions / ("noko-" + pkg)
     for src in [base / "workflow.json", *sorted((base / "nodes").glob("*.json"))]:
@@ -126,7 +162,56 @@ def materialize(pkg, definitions):
     (dest / "prompts").mkdir(exist_ok=True)
     for name, text in ROLES.items():
         (dest / "prompts" / (name + ".md")).write_text(
-            (COMMON + JOBS[pkg] + "\n" + text).replace("PACKAGE", pkg).replace("TITLE", pkg.title()))
+            (COMMON + JOBS[pkg] + "\n" + text).replace("PACKAGE", pkg).replace("TITLE", pkg.title())
+            .replace("EVIDENCE_ROOT", reference))
+
+
+def restart(name, events):
+    if len(events) < 4:
+        return
+    step, budget, end, error = events[-4:]
+    session = end.get("sessionId", "")
+    if not re.fullmatch(re.escape(name) + r"-session-[0-9]+", session):
+        return
+    if any(e.get("sessionId") != session for e in events[-4:]):
+        return
+    if any(e.get("workflowId") != name for e in (step, budget, end)):
+        return
+    # A resumed CLI session emits session_failure rather than run_result.
+    # Bind its exception text to the immediately preceding budget diagnostic.
+    if error.get("type") == "session_failure":
+        diagnostic = budget.get("loopBudgetDiagnostic")
+        if (error.get("exitCode") != 1
+                or error.get("error") != f'loopBudgetExceeded("{diagnostic}")'
+                or error.get("status", "failed") != "failed"):
+            return
+    elif (error.get("exitCode") != 1 or error.get("failureKind") != "budgetExceeded" or error.get("target") != name
+          or error.get("persistedSession") is not True or error.get("status") != "failed"):
+        return
+    if (step.get("type") != "step_completed" or budget.get("type") != "budget_exceeded"
+            or budget.get("loopBudgetAction") != "fail"
+            or not str(budget.get("loopBudgetDiagnostic")).startswith("loop budget exceeded: session wall-clock ")
+            or not budget.get("loopBudgetElapsedMs", 0) > budget.get("loopBudgetMaxWallClockMs", 0) > 0
+            or end.get("type") != "session_completed" or end.get("status") != "failed"
+            or end.get("workflowId") != name or end.get("exitCode") != 1):
+        return
+    entry = end.get("currentStepId")
+    if not entry or any(e.get("currentStepId") != entry for e in (step, budget)):
+        return
+    if entry in ("review", "accepted"):
+        entry = "verify"
+    if entry in ("design", "design-review", "implement", "test", "verify"):
+        return session, entry
+
+
+def expired_entry(base, pkg):
+    logs = list(base.glob(pkg + ".*/run.jsonl"))
+    if not logs:
+        return None
+    latest = max(logs, key=lambda p: p.stat().st_mtime_ns)
+    with latest.open() as records:
+        tail = [json.loads(line) for line in deque(records, 4)]
+    return restart("noko-" + pkg, tail)
 
 
 def main():
@@ -135,25 +220,34 @@ def main():
     base.mkdir(parents=True, exist_ok=True)
     lock = (base / "lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    reference = evidence.prepare(base)
     for pkg in JOBS:
+        pending = expired_entry(base, pkg)
         while True:
             run = Path(tempfile.mkdtemp(prefix=pkg + ".", dir=base))
             definitions = run / "definitions"
-            materialize(pkg, definitions)
+            materialize(pkg, definitions, reference)
             wf = "noko-" + pkg
             args = [wf, "--workflow-definition-dir", str(definitions)]
             subprocess.run(["riela", "workflow", "validate", *args], check=True)
+            if pending:
+                old_session, entry = pending
+                print("Continuing expired session", old_session, "at", entry, flush=True)
+                args.extend(["--entry-step", entry])
+                pending = None
             log = run / "run.jsonl"
             print(pkg, log, flush=True)
             with log.open("x") as out, (run / "err").open("x") as err:
                 result = subprocess.run(["riela", "workflow", "run", *args, "--max-steps", "800",
                                          "--max-loop-iterations", "200", "--output", "jsonl"],
                                         stdout=out, stderr=err)
-            last = {}
             with log.open() as records:
-                for line in records:
-                    if line.strip():
-                        last = json.loads(line)
+                events = [json.loads(line) for line in deque(records, 4)]
+            if result.returncode == 1:
+                pending = restart(wf, events)
+                if pending:
+                    continue
+            last = events[-1] if events else {}
             info = last.get("result", {})
             if (result.returncode == 0 and last.get("type") == "run_result" and
                 info.get("workflowId") == wf and info.get("status") == "completed" and
