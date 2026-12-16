@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -200,7 +200,7 @@ run = '''
 set -eu
 mkdir -p .raven/bin
 work=$(mktemp -d .raven/noko-build.XXXXXXXX)
-odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi -o:speed -out:"$work/noko"
+odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun -o:speed -out:"$work/noko"
 mv -f "$work/noko" .raven/bin/noko
 '''
 
@@ -245,3 +245,8 @@ work=$(mktemp -d .raven/noko-flowapi-native.XXXXXXXX)
 odin test odin/flowapi -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -custom-attribute:raven_checked,raven_wrap -out:"$work/native"
 python -B odin/flowapi/check.py
 '''
+
+[tasks."test:flowrun"]
+description = "Check local execution, authorization, ticket settlement and ordered joins"
+depends = ["noko:raven", "verify:packages"]
+run = "python -B odin/flowrun/check.py"

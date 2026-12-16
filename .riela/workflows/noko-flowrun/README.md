@@ -13,6 +13,10 @@ verification, both proof failures and exhaustion without acceptance.
 Run one writer at a time. To reuse a design in a new session, start at
 `--entry-step design-review` to authorize a new proof snapshot. A direct
 verification in a fresh session has no approval and will fail.
+When proof rechecking fails, return to design review and the proof gate.
+Implementation cannot issue a missing approval. An existing snapshot is
+immutable. If approved files changed, restore them or start a new session
+at design review to assess the new inputs.
 
 Astra designs and Neon reviews the design and writes the proof. The
 record and recheck commands in `scripts/verify-design.sh` bind approval to

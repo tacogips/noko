@@ -17,8 +17,8 @@ def check(pkg):
     agents = [
         ("design", "claude-code-agent", "claude-fable-5-2"),
         ("design-review", "claude-code-agent", "claude-opus-5-5"),
-        ("implement", "claude-code-agent", "sonnet"),
-        ("test", "claude-code-agent", "sonnet"),
+        ("implement", "codex-agent", "gpt-6.1-terra"),
+        ("test", "codex-agent", "gpt-6.1-terra"),
         ("review", "antigravity-agent", "gemini-4-neon"),
     ]
     if pkg == "flowgraph":
