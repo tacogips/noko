@@ -10,6 +10,9 @@ case "${1-}" in
   flowgraph) name=Flowgraph ;;
   flowapi) name=Flowapi ;;
   flowrun) name=Flowrun ;;
+  runstate) name=Runstate ;;
+  runstore) name=Runstore ;;
+  runhost) name=Runhost ;;
   *) echo "Usage: sh scripts/watch-proof.sh adapter|cliargs|aicli|pdfcli|flowgraph|flowapi|flowrun [--once]" >&2; exit 2 ;;
 esac
 case "${2-}" in

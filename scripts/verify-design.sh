@@ -10,6 +10,9 @@ case "${1-}" in
   flowgraph) name=Flowgraph ;;
   flowapi) name=Flowapi ;;
   flowrun) name=Flowrun ;;
+  runstate) name=Runstate ;;
+  runstore) name=Runstore ;;
+  runhost) name=Runhost ;;
   *) echo "expected adapter, cliargs, aicli, pdfcli, flowgraph, flowapi or flowrun" >&2; exit 2 ;;
 esac
 pkg=odin/$1

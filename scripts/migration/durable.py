@@ -1,0 +1,127 @@
+"""Materialize successive reviewed Riela jobs in the checkout's evidence directory."""
+from pathlib import Path
+import fcntl
+import json
+import os
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+JOBS = {
+    "runstate": """Implement a production, allocation-bounded transition kernel for restartable
+    local workflows. Define the durable contract for identity, revision, monotone attempt
+    fencing, claim-before-effect, terminal receipts, cancellation, timeout/stall, stale worker
+    responses and deterministic ordered fanout join. Distinguish provably unlaunched work
+    from uncertainty after dispatch. Never repeat an ambiguous effect automatically.
+    Test serialization-independent recovery by reconstructing after every transition.
+    Include a consumer mapping real flowrun tickets and their limits, without a second
+    scheduler. Make it usable directly by runstore and runhost.""",
+    "runstore": """Implement a durable local single-writer run journal for runstate with an
+    explicit bounded record format, checksums, exclusive ownership, revision compare and
+    commit, fsync and recovery under crashes and short writes. Prove replay invariants.
+    Reject corrupt, stale, symlinked or oversized records and avoid sensitive payloads.
+    Exercise two competing processes, reopen and injected interruption before and after
+    commit. Keep the storage interface isolated so the catalog can index committed runs.
+    Consume odin/runstate, never fork its state model.""",
+    "runhost": """Wire the reviewed runstate and runstore into real Noko workflow run,
+    status, cancel and resume CLI operations. Integrate with production flowrun before
+    each dispatch and at settlement, preserving terminal evidence, generation fencing
+    and honest ambiguous outcomes. Require fresh explicit launch permission. Exercise
+    the real CLI offline with a deterministic local driver, crash after reservation,
+    restart with stale and duplicate replies, ordered fanout and cancel races. May edit
+    odin/cmd/noko and odin/flowrun implementation as well as odin/runhost. Preserve
+    existing proofs, workflow verification and standalone run behavior.""",
+}
+COMMON = """Work from the Noko root. Read AGENTS.md, Odin and Raven skills and odin/flowrun/design.md.
+Use .raven/reference/{design-docs,impl-plans,crates/core,Sources/RielaCore} for intent,
+including Rust session/runner and Riela recovery and persistence. Prefer idiomatic Odin
+and capability parity. No old schema or wire compatibility required. Scope odin/PACKAGE
+only unless explicitly granted below. No git writes, vendor changes, live providers,
+network, credentials, source tree deletion or changes to gates. No extra dependencies.
+Use only checkout-hashed scratch, .raven evidence and the pinned toolchain.
+Read prior design, review, tests and .raven/noko-PACKAGE-check.log on retries.
+Implement the entire contract before handing off. Work through failures within your role.
+"""
+ROLES = {
+    "design": """Astra: write design.md with concrete interfaces, invariants, failure order,
+    resource bounds, ownership and integration tests. Resolve review findings. No code.""",
+    "design-review": """Neon: independently review design, write design-review.md starting
+    APPROVED only on acceptance. On approval author proofs/TITLE.lean with meaningful
+    general theorems and no postulates or sorry. Check .raven/noko-PACKAGE-record.log
+    for compilation failures. Return when.approved and payload.findings. Never edit
+    correct previously accepted files on a retry.""",
+    "implement": """Terra: implement all production code per approved design. Preserve
+    design, review and proofs. Include implementation.md. Address every prior issue.
+    No placeholder or isolated demo can pass. Do not return after one small edit.""",
+    "test": """Terra: independently test the actual production code and failure paths.
+    Add Odin tests, model.qnt (init, step, safe, and named _run tests), replay/ using production decisions, and check.py with
+    strict exit status and tests.md. check.py must run Lean/Odin differential cases,
+    allocation failures and pristine-mutant-restored controls. Keep proofs fixed.
+    Riela command nodes run both Odin modes, Raven, replay and check.py.""",
+    "review": """Neon: inspect full sources, design, reference behavior and fresh
+    .raven/noko-PACKAGE-check.log evidence. Reject incomplete behavior, disconnected
+    models, no-op checks, missing gates or regressions. Write review.md with findings.
+    Return when.approved and payload.findings. No implementation edits.""",
+}
+
+
+def materialize(pkg, definitions):
+    base = ROOT / ".riela/workflows/noko-flowrun"
+    dest = definitions / ("noko-" + pkg)
+    for src in [base / "workflow.json", *sorted((base / "nodes").glob("*.json"))]:
+        out = dest / src.relative_to(base)
+        out.parent.mkdir(exist_ok=True, parents=True)
+        obj = json.loads(src.read_text().replace("flowrun", pkg))
+        if src.name == "workflow.json":
+            obj["description"] = JOBS[pkg].strip()
+            obj["defaults"]["maxLoopIterations"] = 200
+        if obj.get("id") == "verify":
+            obj["command"]["arguments"] = ["python3", "-B", "scripts/migration/verify.py", pkg]
+        out.write_text(json.dumps(obj, indent=2) + "\n")
+    (dest / "prompts").mkdir(exist_ok=True)
+    for name, text in ROLES.items():
+        (dest / "prompts" / (name + ".md")).write_text(
+            (COMMON + JOBS[pkg] + "\n" + text).replace("PACKAGE", pkg).replace("TITLE", pkg.title()))
+
+
+def main():
+    os.chdir(ROOT)
+    base = ROOT / ".raven/durable"
+    base.mkdir(parents=True, exist_ok=True)
+    lock = (base / "lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for pkg in JOBS:
+        while True:
+            run = Path(tempfile.mkdtemp(prefix=pkg + ".", dir=base))
+            definitions = run / "definitions"
+            materialize(pkg, definitions)
+            wf = "noko-" + pkg
+            args = [wf, "--workflow-definition-dir", str(definitions)]
+            subprocess.run(["riela", "workflow", "validate", *args], check=True)
+            log = run / "run.jsonl"
+            print(pkg, log, flush=True)
+            with log.open("x") as out, (run / "err").open("x") as err:
+                result = subprocess.run(["riela", "workflow", "run", *args, "--max-steps", "800",
+                                         "--max-loop-iterations", "200", "--output", "jsonl"],
+                                        stdout=out, stderr=err)
+            last = {}
+            with log.open() as records:
+                for line in records:
+                    if line.strip():
+                        last = json.loads(line)
+            info = last.get("result", {})
+            if (result.returncode == 0 and last.get("type") == "run_result" and
+                info.get("workflowId") == wf and info.get("status") == "completed" and
+                info.get("exitCode") == 0 and info.get("rootOutput", {}).get("accepted") is True):
+                print("accepted", pkg, log, flush=True)
+                break
+            if info.get("status") not in ("failed", "cancelled"):
+                raise SystemExit(f"inspect nonterminal session before resuming {log}")
+            if info["status"] == "cancelled":
+                raise SystemExit("cancelled")
+            time.sleep(60)
+
+
+if __name__ == "__main__":
+    main()
