@@ -156,7 +156,8 @@ observe :: proc(s: ^State) -> bool {
 	if uncertain != int(w.terminal.uncertain_count) {return false}
 	if w.terminal.cause == .Succeeded {
 		_, text, ok := rs.terminal_result(w)
-		if !ok || text != texts[3] {return false}
+		if !ok {return false}
+		if text != texts[3] {o.result[3] = 0}
 	}
 	s.cur = o
 	return true

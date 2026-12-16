@@ -93,3 +93,34 @@ test_crash_cut_dispatch_and_recovery :: proc(t: ^testing.T) {
 	testing.expect(t, done.record.terminal.cause == .Succeeded && done.record.revision == MAX_REVISION)
 	testing.expect(t, apply_record(dispatched, p, done.record, nil, reserved))
 }
+
+@(test)
+test_failure_receipts_are_serial_ordered :: proc(t: ^testing.T) {
+	json :: `{"format":"noko-local-v1","id":"ordering","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"child","kind":"agent"},{"id":"join","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"child"},{"id":"end","nodeId":"join"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`
+	p, code := fr.plan_compile(transmute([]u8)string(json), context.allocator)
+	testing.expect_value(t, code, fr.Code.None)
+	if p == nil {return}
+	defer fr.plan_release(&p)
+	h := Header{identity = {run_id = 17, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
+	s, scratch := new(Workspace), new(Workspace)
+	defer free(s)
+	defer free(scratch)
+	testing.expect(t, create(s, p, h))
+	for step in 0..<7 {
+		c := Command{event = {op = .Reserve}}
+		switch step {
+		case 1, 4, 6: c = {event = {op = .Dispatch, key = s.active[s.active_n-1].key}}
+		case 2: c = {event = {op = .Complete, key = s.active[0].key, outcome = .Success}}
+		}
+		d := prepare(s, p, h.identity, s.revision, {}, c, scratch)
+		testing.expect_value(t, d.status, Status.Prepared)
+		if d.status != .Prepared {return}
+		s, scratch = scratch, s
+	}
+	fail := Command{event = {op = .Complete, key = s.active[1].key, outcome = .Failed}}
+	d := prepare(s, p, h.identity, s.revision, {}, fail, scratch)
+	testing.expect_value(t, d.status, Status.Prepared)
+	if d.status != .Prepared {return}
+	testing.expect_value(t, d.record.closed_count, u32(2))
+	testing.expect(t, d.record.closed[0].ticket.serial < d.record.closed[1].ticket.serial)
+}

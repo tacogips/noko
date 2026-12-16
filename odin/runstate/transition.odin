@@ -21,7 +21,13 @@ close_entry :: proc(s: ^Workspace, r: ^Record, i: int, disposition: Disposition,
 	key := s.active[i].key
 	item := Receipt{key.ticket, key.attempt, r.revision, disposition, output, failure}
 	s.receipts[key.ticket.serial-1] = item
-	r.closed[r.closed_count] = item
+	// Keep receipts in ticket order even when the later sibling failed first.
+	pos := int(r.closed_count)
+	for pos > 0 && r.closed[pos-1].ticket.serial > item.ticket.serial {
+		r.closed[pos] = r.closed[pos-1]
+		pos -= 1
+	}
+	r.closed[pos] = item
 	r.closed_count += 1
 	s.active_n -= 1
 	for j in i..<s.active_n {s.active[j] = s.active[j+1]}
