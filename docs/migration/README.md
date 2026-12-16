@@ -7,6 +7,10 @@ file hierarchy, plugin ABI and serialized formats may change. Preserve the
 operator's outcomes, authority boundaries, cancellation and recovery.
 Never silently accept an unsupported operation.
 
+Read the [recovery cases](recovery-cases.md) for history corruption,
+suspended questions, oversized handovers and timer ownership transfer.
+Use them when designing, testing and reviewing each contributing package.
+
 ## What an operator can use today
 
 The integration at `ac6f1cb` includes explicit one-shot Claude Code execution
@@ -27,6 +31,8 @@ an authoring registry or a production server.
 | Isolate remote execution | No local fallback can satisfy a remote-only grant | [R7](runtime.md). Reconnect, lease expiry and worker loss tests must show no duplicate effects |
 | Restore integrations by operation | 60 binary directories, 22 plugin families, 43 skills | [Connector matrix](connectors.md). Deliver PDF and storage first. Then shared authentication, productivity, communication, social, marketing and Apple operations. Account for reads, writes, deletes and admin separately |
 | Deliver operator interfaces | 42 CLI roots, including aliases. The Rust desktop was a prototype | [Surface matrix](surfaces.md). Use real domain services in terminal, voice, web and desktop. Share Emaki controls, keep platform rendering in Gekko |
+
+[Postponed application work](deferred.md) assigns all 61 historical Phase 8 exclusions to 14 acceptance journeys.
 
 ## Work order and ownership
 
@@ -73,6 +79,7 @@ failure cases even when abandoning a historical design.
 [Capabilities](capabilities.tsv) enumerates all 1,692 historical trace rows,
 including the 1,375 frozen IDs and the expanded CLI inventory. Rust classified
 843 as ported, 392 as replaced, 455 as excluded and two as remediated.
+[Replacement gates](replacements.md) assign the remaining 394 exclusions outside Phase 8 to 16 checks.
 The separate gap ledger contains 613 open, 182 fixed and 38 accepted issues.
 These are historical inputs. Every item starts unverified in Odin until
 paired with consumer evidence. For an exclusion check the stated reason
@@ -83,7 +90,7 @@ the affected code. Do not inherit a release waiver as proof of correctness.
 
 The routes in both tables are text-based search hints. They can overlap
 or require manual triage. The implementation decisions live in the three
-linked plans. The optional comparative pass reads 1,115 Markdown and JSON
+linked plans. The optional comparative pass reads 1,117 Markdown, JSON and SVG
 files from Riela. Inspect the Swift sources cited in the plans when comparing
 semantics. For example, a stalled dispatch needs a durable receipt decision
 even if a transport timeout looks retryable.
@@ -109,3 +116,40 @@ build before integration. Recheck the tested source revision and submodule
 pins. Merge verified increments into `migration/odin` without waiting for
 unrelated features. Keep each remaining item open until the operation,
 its negative cases and its consumer are all independently verified.
+
+## Cross-checks for the next integration gates
+
+[Historical issues](issues.tsv) retains the reason and the one-based table
+line in `testdata/audit/gaps.toml` at the pinned tree. All 833 IDs must
+remain unique. Review the 42 open major issues and the 27 previously
+accepted blockers before exposing the affected boundaries. Preserve a
+negative test for each applicable fixed defect. If a whole boundary has
+been removed, record how its replacement eliminates the failure mode.
+Text routing can miss the actual owner. Apply these decisions first.
+
+| Owner | Historical evidence | Required observable result |
+|---|---|---|
+| Run store and audit writer | GAP-P705C-01, 03, 04 | Write through one verified handle. With contention, return a bounded failure and record it. Transient I/O leaves valid data available. Separate policy rejection from retryable failure. |
+| Work and identity | GAP-STATE-05, GAP-P6C16B-01 | Derive authenticated authority from the host. An external edit cannot elevate a human entry to system origin. Check the returned diagnosis and unchanged durable state. |
+| Authoring and service | GAP-FANOUT-01, 02 | A malformed fanout yields the same failing step and reason on the CLI and GraphQL. Assert zero dispatches. |
+| Catalog and commands | [58 historical discrepancies](cli-differences.tsv) | Derive help, discovery and admission from the compiled catalog. Compare advertised and reachable operations in both directions. Cover the 47 missing paths and 11 unlisted leaves by operator intent, including session health, provider save, model inspection and event delivery. Retire duplicated ask and bot spellings where a shared operation serves them. |
+
+[Riela comparison index](riela.tsv) records 1,117 design and implementation
+documents at the pinned revision. Use the following comparisons as tests
+for the new contracts.
+
+* From `design-fanout-dependency-waves-and-change-evidence.md`, validate the
+  entire graph before dispatch. Reject duplicated completions, cycles and
+  accepted children with missing accepted parents. Retry a failed middle
+  branch while retaining original indices and accepted siblings. A successful
+  subprocess still needs reducer acceptance. Test the same sequence across
+  process loss with a late completion from the previous owner.
+* From `design-open-model-provider-routing.md`, separate provider identity
+  from transport choice. Reject unsupported adapter combinations before
+  launching Miko. Reject unknown routing fields explicitly to prevent a typo
+  from silently choosing the default provider. Check that the selected route
+  survives inspection, execution and usage reporting.
+* For the current flow compiler, require a single decision for parameter
+  projection under prefix, inherited restrictions after replacement, invalid
+  input on non-agent nodes, and missing host callbacks. Check precedence with
+  two faults at once. A review rejection keeps this stage open.

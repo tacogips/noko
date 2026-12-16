@@ -21,6 +21,8 @@ Track each item below as **pending** until a separate integration test exercises
 | `design-server-cli-bots-ask.md` describes Ask and pairing. `impl-plans/active/p6-server-http-graphql.md` explicitly withdraws standalone Ask, flat multi-bot CRUD, old pairing and remote-forwarding roots under D25. D38 combines the human-facing roles. | Expose one MainBot per instance with delegated work, knowledge and research. Keep authorization and task handoff. Verify unapproved legacy operations remain unavailable. |
 | The same server plan leaves fenced writes open. `impl-plans/active/fr10-services-graphql-server-core.md` calls out claim revocation before a Git push. `crates/services/noko-server/src/workflow_ops.rs` contains both local apply and provisioned authority. | Every external writer must demonstrate current authority immediately before the effect and explicit recovery afterward. Treat ambiguous external outcomes as unresolved until reconciled. |
 
+Apply the [cross-package recovery cases](recovery-cases.md) at each owning stage.
+
 ## Delivery sequence
 
 ### R1. Compile one executable definition
@@ -49,6 +51,25 @@ Use `crates/core/noko-runner/src/runner/execution/{claimed_launch,cross_workflow
 * Add review gates, convergence detection, timeout, retry delays and D18 recovery. Separate progress evidence from heartbeat traffic. Charge nudges, retries, replacement and handover restarts. Require an authenticated, matching attempt before progress resets a timer. Reject a second transition match. Park suspended work without occupying a worker thread.
 * Add Git finalization with pinned workspace identity, recorded predecessor and conditional ref updates. Check claim validity immediately before publication. Reconcile the actual ref after an interrupted push. Test against local temporary repositories only.
 * Replay empty and skewed fanout, out-of-order completion, restarted join, duplicate result, cancellation racing success, no progress despite heartbeat, exhausted budget, failed handover and revoked publication. In a stopped family no child may publish a successful continuation.
+
+#### Recovery checks from the Riela execution diagrams
+
+Use the pinned design-docs/assets/riela-workflow-internals.svg to trace
+a single invocation from CLI, event, service and child call. Feed all four
+through the same admission rule. Record input consumption, the accepted
+result, the outgoing publication intent and the next cursor in one local
+commit. Deliver from the outbox after commit. Kill the process before the
+commit, after it and after delivery before acknowledgement. Check that
+one receipt advances the cursor once. A receiver without deduplication
+requires an explicit unknown outcome after ambiguous delivery.
+
+Use riela-loop-engineering-comparison.svg to separate child ownership from
+gate repetition. Run a two-branch child, fail one review, request a repair
+and resume the parent only after a passing re-review. Reject missing gate
+evidence. Resume keeps the session and attempt history. An explicit rerun
+creates a linked child with independent receipts. Inject a delayed success
+from the old branch and check that it cannot complete the new one. Inspect
+both failures and accepted results after reopening the run.
 
 ### R4. Expand Miko routes independently of durable scheduling
 
