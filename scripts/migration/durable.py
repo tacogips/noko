@@ -198,10 +198,12 @@ def restart(name, events):
     entry = end.get("currentStepId")
     if not entry or any(e.get("currentStepId") != entry for e in (step, budget)):
         return
-    if entry in ("review", "accepted"):
-        entry = "verify"
-    if entry in ("design", "design-review", "implement", "test", "verify"):
+    if entry in ("design", "design-review"):
         return session, entry
+    # Each Riela session needs its own approved digest. A fresh design
+    # review and proof-gate must precede further implementation or checks.
+    if entry in ("proof-gate", "implement", "test", "proof-recheck", "verify", "review", "accepted"):
+        return session, "design-review"
 
 
 def expired_entry(base, pkg):
