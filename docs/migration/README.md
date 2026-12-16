@@ -75,6 +75,7 @@ failure cases even when abandoning a historical design.
 [Capabilities](capabilities.tsv) enumerates all 1,692 historical trace rows,
 including the 1,375 frozen IDs and the expanded CLI inventory. Rust classified
 843 as ported, 392 as replaced, 455 as excluded and two as remediated.
+[Replacement gates](replacements.md) assign the remaining 394 exclusions outside Phase 8 to 16 checks.
 The separate gap ledger contains 613 open, 182 fixed and 38 accepted issues.
 These are historical inputs. Every item starts unverified in Odin until
 paired with consumer evidence. For an exclusion check the stated reason
@@ -85,7 +86,7 @@ the affected code. Do not inherit a release waiver as proof of correctness.
 
 The routes in both tables are text-based search hints. They can overlap
 or require manual triage. The implementation decisions live in the three
-linked plans. The optional comparative pass reads 1,115 Markdown and JSON
+linked plans. The optional comparative pass reads 1,117 Markdown, JSON and SVG
 files from Riela. Inspect the Swift sources cited in the plans when comparing
 semantics. For example, a stalled dispatch needs a durable receipt decision
 even if a transport timeout looks retryable.
@@ -129,7 +130,7 @@ Text routing can miss the actual owner. Apply these decisions first.
 | Authoring and service | GAP-FANOUT-01, 02 | A malformed fanout yields the same failing step and reason on the CLI and GraphQL. Assert zero dispatches. |
 | Catalog and commands | [58 historical discrepancies](cli-differences.tsv) | Derive help, discovery and admission from the compiled catalog. Compare advertised and reachable operations in both directions. Cover the 47 missing paths and 11 unlisted leaves by operator intent, including session health, provider save, model inspection and event delivery. Retire duplicated ask and bot spellings where a shared operation serves them. |
 
-[Riela comparison index](riela.tsv) records 1,115 design and implementation
+[Riela comparison index](riela.tsv) records 1,117 design and implementation
 documents at the pinned revision. Use the following comparisons as tests
 for the new contracts.
 

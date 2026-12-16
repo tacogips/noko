@@ -30,9 +30,13 @@ def prepare(base):
     # Only the mise-managed launcher needs the inventory's TOML reader.
     sys.path.insert(0, str(ROOT / "scripts"))
     try:
-        from migration_inventory import NOKO, RIELA
+        from migration_inventory import NOKO, RIELA, check_replacements
     finally:
         sys.path.pop(0)
+    with (OUT / "capabilities.tsv").open(newline="") as source:
+        rows = csv.reader(source, delimiter="\t")
+        next(rows)
+        check_replacements(rows, OUT)
     ref = Path(tempfile.mkdtemp(prefix="evidence.", dir=base))
     riela = Path(os.environ.get("RIELA_SOURCE", ROOT.parent / "riela"))
     for name, repo, revision, table, paths in [

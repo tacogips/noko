@@ -95,6 +95,25 @@ def output(name, columns, records, write):
     print(name, len(records))
 
 
+def check_replacements(rows, directory):
+    """Each excluded ID has exactly one primary owner in one of the two plans."""
+    groups = {"deferred": [], "replacements": []}
+    for identifier, disposition, reason, *_ in rows:
+        if disposition == "excluded":
+            groups["deferred" if reason == "deferred_phase8" else "replacements"].append(identifier)
+    for table, field in [("deferred", "journey"), ("replacements", "gate")]:
+        with (directory / (table + ".tsv")).open(newline="") as source:
+            entries = list(csv.DictReader(source, delimiter="\t"))
+        ids = [row["legacy_id"] for row in entries]
+        if not ids or len(set(ids)) != len(ids) or sorted(ids) != sorted(groups[table]):
+            raise ValueError(f"missing, duplicate or extraneous assignment in {table}")
+        plan = (directory / (table + ".md")).read_text()
+        gates = re.findall(r"^\| ([a-z]+) \|", plan, re.M)
+        if sorted({row[field] for row in entries}) != sorted(gates):
+            raise ValueError(f"unmapped or duplicate {field} in {table}")
+        print(table, len(entries), field, len(gates))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--write", action="store_true")
@@ -117,16 +136,7 @@ def main():
     if len(ids) != len(rows) or set(frozen["ids"]) - ids or set(frozen["surface_cli"]) - ids:
         raise ValueError("duplicate or missing historical capability")
     output("capabilities", "legacy_id rust_disposition reason ledger routes rust_targets rust_tests", rows, args.write)
-    # Manual assignments. Rebuilding the inventory cannot silently drop a journey.
-    with (OUT / "deferred.tsv").open() as stream:
-        deferred = list(csv.DictReader(stream, delimiter="\t"))
-    expected = sorted(row[0] for row in rows if row[2] == "deferred_phase8")
-    if sorted(row["legacy_id"] for row in deferred) != expected:
-        raise ValueError("missing, duplicate or extraneous deferred capability")
-    gates = re.findall(r"^\| ([a-z]+) \|", (OUT / "deferred.md").read_text(), re.M)
-    if sorted(set(row["journey"] for row in deferred)) != sorted(gates):
-        raise ValueError("unmapped or duplicate acceptance journey")
-    print("deferred capabilities", len(deferred), "journeys", len(gates))
+    check_replacements(rows, OUT)
     gaps = ledger("gaps.toml")["gap"]
     # Rationale lives in comments immediately above each [[gap]] table.
     raw = sources["testdata/audit/gaps.toml"].splitlines()
@@ -154,7 +164,7 @@ def main():
     if args.riela:
         comparison = []
         for path, text in files(args.riela, RIELA, "design-docs", "impl-plans"):
-            if path.endswith((".md", ".json")):
+            if not path.endswith(".gitkeep"):
                 comparison.append(document(path, text))
         output("riela", "path title routes old_status headings tasks unchecked decisions references sha256",
                comparison, args.write)

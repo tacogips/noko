@@ -1,4 +1,6 @@
 path	title	routes	old_status	headings	tasks	unchecked	decisions	references	sha256
+design-docs/assets/riela-loop-engineering-comparison.svg	riela-loop-engineering-comparison	execution,assurance,connectors		0	0	0		0	98ed173ec90f80448500f24ebf2367e90f21823defbe3432218c10893c451540
+design-docs/assets/riela-workflow-internals.svg	riela-workflow-internals	execution,connectors,work		0	0	0		0	da9f22adeb973d9e4790e1104d5f3068d0087ce7e45c5310cb9fb064b72cc878
 design-docs/references/README.md	Design References	work,service,connectors		4	0	0		0	fc0f8e7f877824adf25d81e4c56eaeef0faaac4e7dd30f9aa35cf4a8792b5f24
 design-docs/references/riela-note-adversarial-review-findings-2026-07-12.json	riela-note-adversarial-review-findings-2026-07-12	assurance,catalog,execution		0	0	0		3	1835a67920f356ae097eacbaaa472241990aa27a90fe7d52f947e546e035d322
 design-docs/references/riela-note-new-feature-selection-2026-07-12.json	riela-note-new-feature-selection-2026-07-12	work,service,agents		0	0	0	D2	1	5fc1e77715113292d20f085dbc070fd1dc2c21bc647c2a7293f2342473069cb7

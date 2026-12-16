@@ -50,6 +50,25 @@ Use `crates/core/noko-runner/src/runner/execution/{claimed_launch,cross_workflow
 * Add Git finalization with pinned workspace identity, recorded predecessor and conditional ref updates. Check claim validity immediately before publication. Reconcile the actual ref after an interrupted push. Test against local temporary repositories only.
 * Replay empty and skewed fanout, out-of-order completion, restarted join, duplicate result, cancellation racing success, no progress despite heartbeat, exhausted budget, failed handover and revoked publication. In a stopped family no child may publish a successful continuation.
 
+#### Recovery checks from the Riela execution diagrams
+
+Use the pinned design-docs/assets/riela-workflow-internals.svg to trace
+a single invocation from CLI, event, service and child call. Feed all four
+through the same admission rule. Record input consumption, the accepted
+result, the outgoing publication intent and the next cursor in one local
+commit. Deliver from the outbox after commit. Kill the process before the
+commit, after it and after delivery before acknowledgement. Check that
+one receipt advances the cursor once. A receiver without deduplication
+requires an explicit unknown outcome after ambiguous delivery.
+
+Use riela-loop-engineering-comparison.svg to separate child ownership from
+gate repetition. Run a two-branch child, fail one review, request a repair
+and resume the parent only after a passing re-review. Reject missing gate
+evidence. Resume keeps the session and attempt history. An explicit rerun
+creates a linked child with independent receipts. Inject a delayed success
+from the old branch and check that it cannot complete the new one. Inspect
+both failures and accepted results after reopening the run.
+
 ### R4. Expand Miko routes independently of durable scheduling
 
 Start alongside R1. Use `crates/ai-agents/noko-ai-agents/src/{core/vendor.rs,driver/,routing/,utilities/usage/}`, `crates/services/noko-adapter/src/{agent_routes,permission,worker_exec,stdio_framing}.rs`, `p6-acp-agents-typed-providers.md` and `muse-03-aiagents-muse-acp.md` through `muse-07-formal-policy-vectors.md`. Riela's `RielaAdapters/AgentGatewayACPV2Turn.swift` projects stream updates and the terminal stop reason. `RielaAdapters/GatewayTurnLifetime.swift` owns a bounded turn lifetime. Keep these duties in Miko.
