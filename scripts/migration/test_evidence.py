@@ -8,7 +8,23 @@ def check():
     with tempfile.TemporaryDirectory(dir=evidence.ROOT / ".raven") as tmp:
         root = evidence.ROOT / evidence.prepare(Path(tmp))
         # prepare loads the same inventory module before exporting references.
-        from migration_inventory import check_replacements
+        from migration_inventory import SERVICE, check_replacements, service_checks
+        paths = [f"impl-plans/active/{stem}.md" for stem in SERVICE]
+        sources = {path: (root / "noko" / path).read_text() for path in paths}
+        assert len(list(service_checks(sources))) == 110
+        lines = SERVICE["p6-server-http-graphql"]["build"]
+        baseline = lines.copy()
+        for edit, expected in [(baseline + baseline[:1], "duplicate"),
+                               (baseline + [1], "obsolete"), (baseline[1:], "missing")]:
+            try:
+                lines[:] = edit
+                list(service_checks(sources))
+            except ValueError as exc:
+                assert expected in str(exc)
+            else:
+                raise AssertionError(expected)
+            finally:
+                lines[:] = baseline
         directory = Path(tmp)
         rows = [("a", "excluded", "superseded_d25"), ("b", "excluded", "deferred_phase8")]
         (directory / "replacements.md").write_text("| turn | test |\n")

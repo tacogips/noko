@@ -30,7 +30,7 @@ def prepare(base):
     # Only the mise-managed launcher needs the inventory's TOML reader.
     sys.path.insert(0, str(ROOT / "scripts"))
     try:
-        from migration_inventory import NOKO, RIELA, check_replacements
+        from migration_inventory import NOKO, RIELA, SERVICE, check_replacements, output, service_checks
     finally:
         sys.path.pop(0)
     with (OUT / "capabilities.tsv").open(newline="") as source:
@@ -52,4 +52,7 @@ def prepare(base):
             subprocess.run(["tar", "-xf", str(archive), "-C", str(dest)], check=True)
         count = check_tree(dest, table)
         print("reference", name, revision, count, dest, flush=True)
+    paths = [f"impl-plans/active/{stem}.md" for stem in SERVICE]
+    sources = {path: (ref / "noko" / path).read_text() for path in paths}
+    output("service", "path line gate", list(service_checks(sources)), False)
     return ref.relative_to(ROOT).as_posix()

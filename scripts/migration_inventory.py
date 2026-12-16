@@ -114,6 +114,47 @@ def check_replacements(rows, directory):
         print(table, len(entries), field, len(gates))
 
 
+# Reviewed line assignments at NOKO. A later progress note may supersede
+# a checkbox. Keep its replacement test discoverable in service.md.
+SERVICE = {
+    "p6-server-http-graphql": {
+        "build": [158,162,385,438,443,454,491,535,601,625,665,702,709,715,733,738,743,831],
+        "entry": [395,412,463,469,631,891],
+        "dispatch": [384,424,428,448,473,474,486,500,541,588,589,594,649,660,812,814,825,838,872,873,903],
+        "replay": [506,527,528,567,580,635,639,644,654,655,671,676,686,714,721,727],
+        "catalog": [830],
+    },
+    "p6-plugin-host-catalog": {
+        "build": [138,139,140,258],
+        "dispatch": [325,1162],
+        "catalog": [853],
+        "provider": [196,331,336,342,354,360,370,387,719,722,724,728,741,742],
+        "records": [392,400,405,411,416,427,428,467,473,479,489,490,502,513,518,530,
+                    535,542,548,553,558,563,576,580,581,625,751],
+    },
+}
+
+
+def service_checks(sources):
+    for stem, groups in SERVICE.items():
+        path = f"impl-plans/active/{stem}.md"
+        planned = {}
+        for gate, numbers in groups.items():
+            if f"## {gate}\n" not in (OUT / "service.md").read_text():
+                raise ValueError(f"missing gate {gate}")
+            for number in numbers:
+                if number in planned:
+                    raise ValueError(f"duplicate assignment {path} {number}")
+                planned[number] = gate
+        for number, line in enumerate(sources[path].splitlines(), 1):
+            if re.match(r"^\s*[-*] \[ \]", line):
+                if number not in planned:
+                    raise ValueError(f"missing assignment {path} {number}")
+                yield path, number, planned.pop(number)
+        if planned:
+            raise ValueError(f"obsolete assignments {path} {sorted(planned)}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--write", action="store_true")
@@ -123,6 +164,8 @@ def main():
     docs = [document(k, v) for k, v in sources.items()
             if k.split("/")[0] in ("impl-plans", "design-docs", "docs") and not k.endswith(".gitkeep")]
     output("references", "path title routes old_status headings tasks unchecked decisions references sha256", docs, args.write)
+    output("service", "path line gate", list(service_checks(sources)), args.write)
+
     def ledger(path):
         return tomllib.loads(sources["testdata/audit/"+path])
     frozen = ledger("frozen-inventory.toml")

@@ -90,6 +90,9 @@ Use replacements.tsv and replacements.md for excluded IDs. Record the exact
 ID, consumer, fixture and any unresolved outcome. Never inherit an exclusion.
 Read docs/migration/recovery-cases.md. Cite applicable RC IDs, the current
 package checks and pending consumer tests. Keep future work outside this stage.
+Check docs/migration/service.md and service.tsv for applicable P6 gates.
+Cite the historical line and later corrections. Distinguish a package test
+from pending CLI, GraphQL and restart coverage.
 Scope approval to this stage. Prefer idiomatic Odin
 and capability parity. No old schema or wire compatibility required. Scope odin/PACKAGE
 only unless explicitly granted below. No git writes, vendor changes, live providers,
