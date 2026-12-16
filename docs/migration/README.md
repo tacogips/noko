@@ -7,6 +7,10 @@ file hierarchy, plugin ABI and serialized formats may change. Preserve the
 operator's outcomes, authority boundaries, cancellation and recovery.
 Never silently accept an unsupported operation.
 
+Read the [recovery cases](recovery-cases.md) for history corruption,
+suspended questions, oversized handovers and timer ownership transfer.
+Use them when designing, testing and reviewing each contributing package.
+
 ## What an operator can use today
 
 The integration at `ac6f1cb` includes explicit one-shot Claude Code execution

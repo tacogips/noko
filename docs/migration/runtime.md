@@ -21,6 +21,8 @@ Track each item below as **pending** until a separate integration test exercises
 | `design-server-cli-bots-ask.md` describes Ask and pairing. `impl-plans/active/p6-server-http-graphql.md` explicitly withdraws standalone Ask, flat multi-bot CRUD, old pairing and remote-forwarding roots under D25. D38 combines the human-facing roles. | Expose one MainBot per instance with delegated work, knowledge and research. Keep authorization and task handoff. Verify unapproved legacy operations remain unavailable. |
 | The same server plan leaves fenced writes open. `impl-plans/active/fr10-services-graphql-server-core.md` calls out claim revocation before a Git push. `crates/services/noko-server/src/workflow_ops.rs` contains both local apply and provisioned authority. | Every external writer must demonstrate current authority immediately before the effect and explicit recovery afterward. Treat ambiguous external outcomes as unresolved until reconciled. |
 
+Apply the [cross-package recovery cases](recovery-cases.md) at each owning stage.
+
 ## Delivery sequence
 
 ### R1. Compile one executable definition

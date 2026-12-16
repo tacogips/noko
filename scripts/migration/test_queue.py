@@ -27,6 +27,7 @@ def check():
                 prompt = (base / nodes[key]["promptTemplateFile"]).read_text()
                 assert ".raven/example/noko/" in prompt and ".raven/example/riela/" in prompt
                 assert "replacements.tsv" in prompt and "replacements.md" in prompt
+                assert "docs/migration/recovery-cases.md" in prompt
                 assert "EVIDENCE_ROOT" not in prompt
                 assert "odin/" + pkg in prompt and "PACKAGE" not in prompt
                 if key == "implement":

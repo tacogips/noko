@@ -88,6 +88,8 @@ replacement decisions, observable outcomes and remaining gaps in the stage repor
 Review against capabilities.tsv, cli-differences.tsv and deferred.tsv where relevant.
 Use replacements.tsv and replacements.md for excluded IDs. Record the exact
 ID, consumer, fixture and any unresolved outcome. Never inherit an exclusion.
+Read docs/migration/recovery-cases.md. Cite applicable RC IDs, the current
+package checks and pending consumer tests. Keep future work outside this stage.
 Scope approval to this stage. Prefer idiomatic Odin
 and capability parity. No old schema or wire compatibility required. Scope odin/PACKAGE
 only unless explicitly granted below. No git writes, vendor changes, live providers,
