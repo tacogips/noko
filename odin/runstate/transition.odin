@@ -1,0 +1,259 @@
+package runstate
+
+import fr "../flowrun"
+
+@(private)
+scheduler_cause :: proc(c: Cause) -> fr.Term {
+	switch c {
+	case .Timeout, .Stalled: return .Timeout
+	case .Cancelled: return .Cancelled
+	case .Failed: return .Failed
+	case .Out_Of_Memory: return .Out_Of_Memory
+	case .Step_Limit: return .Step_Limit
+	case .Succeeded: return .Succeeded
+	case .Internal, .Ambiguous, .Exhausted, .None: return .Internal
+	}
+	return .Internal
+}
+
+@(private)
+close_entry :: proc(s: ^Workspace, r: ^Record, i: int, disposition: Disposition, output := Ref{}, failure := Cause.None) {
+	key := s.active[i].key
+	item := Receipt{key.ticket, key.attempt, r.revision, disposition, output, failure}
+	s.receipts[key.ticket.serial-1] = item
+	// Keep receipts in ticket order even when the later sibling failed first.
+	pos := int(r.closed_count)
+	for pos > 0 && r.closed[pos-1].ticket.serial > item.ticket.serial {
+		r.closed[pos] = r.closed[pos-1]
+		pos -= 1
+	}
+	r.closed[pos] = item
+	r.closed_count += 1
+	s.active_n -= 1
+	for j in i..<s.active_n {s.active[j] = s.active[j+1]}
+	s.active[s.active_n] = {}
+}
+
+@(private)
+freeze :: proc(s: ^Workspace, r: ^Record, cause: Cause, decisive := Key{}) {
+	fr.sched_stop(&s.scheduler, scheduler_cause(cause))
+	end := Terminal{
+		identity = s.header.identity, revision = r.revision, cause = cause,
+		decisive = decisive, used = s.scheduler.used, highest_attempt = s.highest_attempt,
+	}
+	for s.active_n > 0 {
+		if s.active[0].phase == .Dispatched {
+			end.uncertain[end.uncertain_count] = s.active[0].key
+			end.uncertain_count += 1
+			close_entry(s, r, 0, .Uncertain)
+		} else {
+			close_entry(s, r, 0, .Unlaunched)
+		}
+	}
+	if cause == .Succeeded {end.sink = s.input}
+	else {s.input = {}}
+	s.slots = {}
+	s.source_step = 0
+	s.terminal = end
+	r.terminal = end
+}
+
+@(private)
+settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8) -> bool {
+	key := r.event.key
+	t := key.ticket
+	outcome := r.event.outcome
+	text: string
+	if outcome == .Success {
+		switch fr.plan_node_kind(plan, t.step) {
+		case .Agent:
+			if fr.text_valid(data) {text = string(data)}
+			else {outcome = .Failed}
+		case .Fail: outcome = .Failed
+		case .Literal: text = fr.plan_literal(plan, t.step)
+		case .Pass: text = input_for(s, plan, t)
+		}
+		r.event.outcome = outcome
+	}
+	if outcome == .Lost {
+		freeze(s, r, .Ambiguous, key)
+		return true
+	}
+	if outcome != .Success {
+		cause: Cause
+		switch outcome {
+		case .Failed: cause = .Failed
+		case .Internal: cause = .Internal
+		case .Out_Of_Memory: cause = .Out_Of_Memory
+		case .Timeout: cause = .Timeout
+		case .Cancelled: cause = .Cancelled
+		case .Lost, .Success, .None: return false
+		}
+		if !fr.sched_settle_fail(&s.scheduler, t, scheduler_cause(cause)) {return false}
+		close_entry(s, r, index, .Failure, {}, cause)
+		freeze(s, r, cause, key)
+		return true
+	}
+
+	bytes := transmute([]u8)text
+	if len(bytes) == 0 || len(bytes) > fr.MAX_JOINED_BYTES {return false}
+	ref := result_ref(bytes)
+	if ref.hash == ([32]u8{}) {return false}
+	joins := s.scheduler.joins
+	n := s.scheduler.wave.n
+	if t.wave == 0 {
+		r.has_route = true
+		r.route = fr.plan_route(plan, t.step, bytes)
+	} else if len(bytes) > fr.MAX_TEXT_BYTES || t.item >= n {return false}
+	if !fr.sched_settle_success(&s.scheduler, t, r.route) {return false}
+	close_entry(s, r, index, .Success, ref)
+	if t.wave != 0 {
+		copy(s.items[t.item][:], bytes)
+		s.slots[t.item] = ref
+		if s.scheduler.joins != joins {
+			if !join_items(s, n) {return false}
+			s.slots = {}
+			s.source_step = 0
+		}
+	} else if r.route.kind == .Fanout {
+		s.source_step = t.step
+		s.slots = {}
+		s.input = {}
+	} else {
+		copy(s.text[:], bytes)
+		s.input = ref
+		if r.route.kind == .Sink {freeze(s, r, .Succeeded, key)}
+	}
+	return true
+}
+
+@(private)
+check_command :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
+	if u8(c.op) > u8(Operation.Recover) || u8(c.outcome) > u8(Outcome.Lost) ||
+	   u8(c.reason) > u8(Stop_Reason.Exhausted) {return 0, .Invalid}
+	if (c.op == .Stop) != (c.reason != .None) || (c.op == .Complete) != (c.outcome != .None) ||
+	   (c.reason == .Exhausted && (!replay || s.revision != MAX_REVISION-1)) {return 0, .Invalid}
+	if c.op == .Dispatch || c.op == .Progress || c.op == .Complete {
+		want := Active_Phase.Reserved if c.op == .Dispatch else Active_Phase.Dispatched
+		i, ok := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], c.key, want)
+		if !ok {return 0, .Stale}
+		if c.op == .Complete && c.outcome == .Success && fr.plan_node_kind(plan, c.key.ticket.step) == .Fail {return 0, .Invalid}
+		if len(c.payload) != 0 && (c.outcome != .Success || fr.plan_node_kind(plan, c.key.ticket.step) != .Agent) {
+			return 0, .Invalid
+		}
+		return i, .Prepared
+	}
+	if c.key != (Key{}) || len(c.payload) != 0 {return 0, .Invalid}
+	return 0, .Prepared
+}
+
+// The caller must keep the current workspace and scratch disjoint and the
+// plan immutable. Only a definite matching durable commit permits swapping.
+prepare :: proc(
+	current: ^Workspace, plan: ^fr.Plan, expected: Identity, revision: u64,
+	sample: Sample, command: Command, scratch: ^Workspace,
+) -> Decision {
+	return propose(current, plan, expected, revision, sample, command, scratch, false)
+}
+
+@(private)
+propose :: proc(
+	current: ^Workspace, plan: ^fr.Plan, expected: Identity, revision: u64,
+	sample: Sample, command: Command, scratch: ^Workspace, replay: bool,
+) -> Decision {
+	if current == nil || scratch == nil || scratch == current || plan == nil || !plan.admitted ||
+	   current.revision == 0 || current.revision > MAX_REVISION {return {}}
+	if current.header.identity != expected {return {status = .Rejected_Identity}}
+	if revision != current.revision {return {status = .Rejected_Revision}}
+	if current.terminal.cause != .None {return {status = .Frozen}}
+	if revision >= MAX_REVISION || current.highest_attempt > 2*(revision-1) {return {}}
+	i, status := check_command(current, plan, command, replay)
+	if status != .Prepared {return {status = status}}
+	tick := sample
+	tick.cancel = tick.cancel || command.reason == .Cancel
+	lost := command.reason == .Clock_Lost
+	entries := current.active[:current.active_n]
+	guard := decide_priority(current.header, current.last_ms, entries, tick, lost, command.op == .Recover)
+	if guard.priority == .Proceed {
+		if command.op == .Poll || (command.op == .Recover && len(entries) == 0) ||
+		   (command.op == .Progress && tick.now_ms <= entries[i].last_progress_ms) {
+			return {status = .Idle}
+		}
+	}
+	r := Record{identity = expected, expected = revision, revision = revision+1, now_ms = tick.now_ms, event = command.event}
+	s := scratch
+	s^ = current^
+	switch guard.priority {
+	case .Cancelled:
+		r.event = {op = .Stop, reason = .Cancel}
+		freeze(s, &r, .Cancelled)
+	case .Timeout:
+		r.event = {op = .Poll}
+		if lost {
+			r.now_ms = current.last_ms
+			r.event = {op = .Stop, reason = .Clock_Lost}
+		}
+		freeze(s, &r, .Timeout)
+	case .Stalled:
+		r.event = {op = .Poll}
+		freeze(s, &r, .Stalled, guard.decisive)
+	case .Ambiguous: freeze(s, &r, .Ambiguous)
+	case .Proceed:
+		switch command.op {
+		case .Reserve:
+			t, issued := fr.sched_issue(&s.scheduler)
+			if issued {
+				s.highest_attempt += 1
+				key := Key{expected, t, s.highest_attempt}
+				s.active[s.active_n] = {key = key, reservation_revision = r.revision}
+				s.active_n += 1
+				r.issued[0] = key
+				r.issued_count = 1
+			} else if s.scheduler.cause == .Step_Limit {
+				freeze(s, &r, .Step_Limit)
+			} else {return {status = .Idle}}
+		case .Recover:
+			if revision < MAX_REVISION-1 {
+				next, high, ok := replacement_wave(entries, revision, s.highest_attempt)
+				if !ok {return {}}
+				s.active, s.highest_attempt = next, high
+				r.issued_count = u32(s.active_n)
+				for e, j in next[:s.active_n] {r.issued[j] = e.key}
+			}
+		case .Dispatch:
+			s.active[i].phase = .Dispatched
+			s.active[i].dispatch_revision = r.revision
+			s.active[i].last_progress_ms = tick.now_ms
+		case .Progress: s.active[i].last_progress_ms = tick.now_ms
+		case .Complete:
+			if !settle(s, plan, &r, i, command.payload) {return {}}
+		case .Stop:
+			switch command.reason {
+			case .Internal: freeze(s, &r, .Internal)
+			case .Out_Of_Memory: freeze(s, &r, .Out_Of_Memory)
+			case .Exhausted: freeze(s, &r, .Exhausted)
+			case .None, .Cancel, .Clock_Lost: return {}
+			}
+		case .Poll: return {status = .Idle}
+		}
+	}
+	if r.revision == MAX_REVISION && s.terminal.cause == .None {
+		s^ = current^
+		r = {identity = expected, expected = revision, revision = MAX_REVISION, now_ms = tick.now_ms,
+		     event = {op = .Stop, reason = .Exhausted}}
+		freeze(s, &r, .Exhausted)
+	}
+	s.revision = r.revision
+	s.last_ms = max(current.last_ms, r.now_ms)
+	return {status = .Prepared, record = r}
+}
+
+// Reconstruct without acquiring launch authority. A malformed record leaves
+// current untouched and the candidate unusable, even on a matching prefix.
+apply_record :: proc(current: ^Workspace, plan: ^fr.Plan, record: Record, payload: []u8, scratch: ^Workspace) -> bool {
+	c := Command{event = record.event, payload = payload}
+	d := propose(current, plan, record.identity, record.expected, {now_ms = record.now_ms}, c, scratch, true)
+	if d.status == .Prepared && d.record == record {return true}
+	if scratch != nil && scratch != current {scratch.revision = 0}
+	return false
+}

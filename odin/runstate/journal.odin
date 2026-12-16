@@ -1,0 +1,194 @@
+package runstate
+
+import "core:crypto/sha2"
+import fr "../flowrun"
+
+Ref :: struct {
+	size: u32,
+	hash: [32]u8,
+}
+
+Cause :: enum u8 {
+	None, Succeeded, Failed, Step_Limit, Timeout, Cancelled, Stalled,
+	Ambiguous, Exhausted, Internal, Out_Of_Memory,
+}
+
+Disposition :: enum u8 {Absent, Success, Failure, Unlaunched, Uncertain}
+
+Receipt :: struct {
+	ticket: fr.Ticket,
+	attempt, revision: u64,
+	disposition: Disposition,
+	output: Ref,
+	failure: Cause,
+}
+
+Terminal :: struct {
+	identity: Identity,
+	revision: u64,
+	cause: Cause,
+	decisive: Key,
+	used: u32,
+	highest_attempt: u64,
+	sink: Ref,
+	uncertain: [fr.MAX_CONCURRENCY]Key,
+	uncertain_count: u32,
+}
+
+Operation :: enum u8 {Reserve, Dispatch, Progress, Complete, Stop, Poll, Recover}
+Outcome :: enum u8 {None, Success, Failed, Internal, Out_Of_Memory, Cancelled, Timeout, Lost}
+Stop_Reason :: enum u8 {None, Cancel, Clock_Lost, Internal, Out_Of_Memory, Exhausted}
+
+// Exhausted is an internal journal tag only. Zero values in unused fields
+// keep records canonical. The payload never becomes part of the record.
+Event :: struct {
+	op: Operation,
+	key: Key,
+	outcome: Outcome,
+	reason: Stop_Reason,
+}
+
+Command :: struct {
+	using event: Event,
+	payload: []u8,
+}
+
+Record :: struct {
+	identity: Identity,
+	expected, revision, now_ms: u64,
+	event: Event,
+	issued: [fr.MAX_CONCURRENCY]Key,
+	issued_count: u32,
+	closed: [fr.MAX_CONCURRENCY]Receipt,
+	closed_count: u32,
+	has_route: bool,
+	route: fr.Route,
+	terminal: Terminal,
+}
+
+Status :: enum u8 {Invalid, Prepared, Rejected_Identity, Rejected_Revision, Frozen, Stale, Idle}
+Decision :: struct {
+	status: Status,
+	record: Record,
+}
+
+// Opaque caller-owned cache. Never serialize a Workspace. The caller supplies
+// the same immutable, digest-verified Plan throughout a run and validates
+// the definition and policy against Header on every open.
+Workspace :: struct {
+	header: Header,
+	revision, last_ms, highest_attempt: u64,
+	scheduler: fr.Sched,
+	active: [fr.MAX_CONCURRENCY]Active,
+	active_n: int,
+	receipts: [fr.MAX_BUDGET]Receipt,
+	terminal: Terminal,
+	source_step: u32,
+	input: Ref,
+	slots: [fr.MAX_ITEMS]Ref,
+	text: [fr.MAX_JOINED_BYTES]u8,
+	items: [fr.MAX_ITEMS][fr.MAX_TEXT_BYTES]u8,
+}
+
+#assert(size_of(Workspace) <= 512*1024)
+#assert(size_of(Record) <= 2048)
+
+create :: proc(out: ^Workspace, plan: ^fr.Plan, header: Header) -> bool {
+	if out == nil || !header_valid(header) {return false}
+	scheduler, ok := fr.sched_init(plan, header.identity.run_id, header.limit)
+	if !ok {return false}
+	out^ = {header = header, revision = 1, last_ms = header.start_ms, scheduler = scheduler}
+	return true
+}
+
+receipt :: proc(s: ^Workspace, ticket: fr.Ticket) -> (Receipt, bool) {
+	if s == nil || s.revision == 0 || ticket.serial == 0 || ticket.serial > s.scheduler.used || ticket.serial > len(s.receipts) {return {}, false}
+	r := s.receipts[ticket.serial-1]
+	if r.ticket != ticket || r.disposition == .Absent {return {}, false}
+	return r, true
+}
+
+@(private)
+result_ref :: proc(data: []u8) -> (result: Ref) {
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	sha2.update(&ctx, data)
+	sha2.final(&ctx, result.hash[:])
+	result.size = u32(len(data))
+	return
+}
+
+// Borrow only until workspace reuse. Never use a view as dispatch authority.
+reservation_input :: proc(s: ^Workspace, plan: ^fr.Plan, key: Key) -> (kind: fr.Node_Kind, input: string, ok: bool) {
+	if s == nil || s.revision == 0 || plan == nil || !plan.admitted || s.active_n < 0 || s.active_n > len(s.active) || s.input.size > len(s.text) {return {}, "", false}
+	_, live := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], key, .Reserved)
+	if !live {return {}, "", false}
+	return fr.plan_node_kind(plan, key.ticket.step), input_for(s, plan, key.ticket), true
+}
+
+@(private)
+input_for :: proc(s: ^Workspace, plan: ^fr.Plan, t: fr.Ticket) -> string {
+	if t.wave != 0 {return fr.plan_item(plan, s.source_step, t.item)}
+	return string(s.text[:s.input.size])
+}
+
+@(private)
+join_items :: proc(s: ^Workspace, n: u32) -> bool {
+	hex := "0123456789abcdef"
+	if n == 0 || n > fr.MAX_ITEMS {return false}
+	s.text[0] = '['
+	pos := 1
+	for i in 0..<n {
+		size := s.slots[i].size
+		if size == 0 || size > fr.MAX_TEXT_BYTES {return false}
+		// Reserve the worst case for this item, both quotes, optional
+		// separator and the final bracket before writing a single byte.
+		need := 6*int(size) + 3 + int(i > 0)
+		if need > len(s.text)-pos {return false}
+		if i > 0 {s.text[pos] = ','; pos += 1}
+		s.text[pos] = '"'
+		pos += 1
+		for b in s.items[i][:size] {
+			if b == '"' || b == 92 {
+				s.text[pos] = 92
+				s.text[pos+1] = b
+				pos += 2
+			} else if b < 32 {
+				s.text[pos], s.text[pos+1] = 92, 'u'
+				s.text[pos+2], s.text[pos+3] = '0', '0'
+				s.text[pos+4], s.text[pos+5] = hex[b >> 4], hex[b & 15]
+				pos += 6
+			} else {
+				s.text[pos] = b
+				pos += 1
+			}
+		}
+		s.text[pos] = '"'
+		pos += 1
+	}
+	s.text[pos] = ']'
+	s.input = result_ref(s.text[:pos+1])
+	return true
+}
+
+// Views borrow the workspace and expire when it is reused. They convey no
+// dispatch authority; only a freshly committed Dispatch does that.
+active_view :: proc(s: ^Workspace) -> []Active {
+	if s == nil || s.revision == 0 || s.active_n < 0 || s.active_n > len(s.active) {return nil}
+	return s.active[:s.active_n]
+}
+
+terminal_view :: proc(s: ^Workspace) -> (Terminal, bool) {
+	if s == nil || s.revision == 0 || s.terminal.cause == .None {return {}, false}
+	return s.terminal, true
+}
+
+head_revision :: proc(s: ^Workspace) -> u64 {
+	if s == nil {return 0}
+	return s.revision
+}
+
+input_view :: proc(s: ^Workspace) -> []u8 {
+	if s == nil || s.revision == 0 || s.input.size > len(s.text) {return nil}
+	return s.text[:s.input.size]
+}
