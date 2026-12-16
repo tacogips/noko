@@ -298,3 +298,7 @@ the SHA-256 digest, command, diagnostics and exit status in
 checked the final result. Add `--once` to verify one revision and exit.
 Only the design reviewer can author a workflow proof and approve the design. The watcher
 does neither. Both workflow commands still verify the proof independently.
+
+## Capability audit and remaining work
+
+See the [Odin migration program](docs/migration/README.md) for the current runtime, integration and operator coverage plans.

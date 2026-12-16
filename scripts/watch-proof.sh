@@ -13,6 +13,12 @@ case "${1-}" in
   runstate) name=Runstate ;;
   runstore) name=Runstore ;;
   runhost) name=Runhost ;;
+  flowplan) name=Flowplan ;;
+  planhost) name=Planhost ;;
+  catalog) name=Catalog ;;
+  agentpolicy) name=Agentpolicy ;;
+  codexturn) name=Codexturn ;;
+  agentusage) name=Agentusage ;;
   *) echo "Usage: sh scripts/watch-proof.sh adapter|cliargs|aicli|pdfcli|flowgraph|flowapi|flowrun [--once]" >&2; exit 2 ;;
 esac
 case "${2-}" in

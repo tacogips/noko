@@ -1,4 +1,5 @@
 """Riela's independent verification node for the durable execution packages."""
+from durable import LANES
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import tempfile
 
 os.chdir(Path(__file__).resolve().parents[2])
 pkg = sys.argv[1]
-if pkg not in ("runstate", "runstore", "runhost"):
+if not any(pkg in lane for lane in LANES.values()):
     raise SystemExit("unknown package")
 path = f"odin/{pkg}"
 model = path + "/model.qnt"
