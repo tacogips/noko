@@ -153,3 +153,6 @@ for the new contracts.
   projection under prefix, inherited restrictions after replacement, invalid
   input on non-agent nodes, and missing host callbacks. Check precedence with
   two faults at once. A review rejection keeps this stage open.
+
+[Service and plugin decisions](service.md) map both P6 journals to ordered
+consumer tests. Check the [line assignments](service.tsv) when reviewing a route.
