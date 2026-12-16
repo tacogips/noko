@@ -1,0 +1,127 @@
+package runstate
+
+import fr "../flowrun"
+
+MAX_REVISION :: 4096
+
+Identity :: struct {
+	run_id: u64,
+	definition, policy: [32]u8,
+}
+
+Header :: struct {
+	identity: Identity,
+	limit: u32,
+	start_ms, deadline_ms, stall_ms: u64,
+}
+
+Key :: struct {
+	identity: Identity,
+	ticket: fr.Ticket,
+	attempt: u64,
+}
+
+Active_Phase :: enum u8 {Reserved, Dispatched}
+
+Active :: struct {
+	key: Key,
+	phase: Active_Phase,
+	reservation_revision, dispatch_revision, last_progress_ms: u64,
+}
+
+Sample :: struct {
+	now_ms: u64,
+	cancel: bool,
+}
+
+Priority :: enum u8 {Proceed, Cancelled, Timeout, Stalled, Ambiguous}
+
+Guard_Result :: struct {
+	priority: Priority,
+	decisive: Key, // present only on Stalled
+}
+
+header_valid :: proc "contextless" (h: Header) -> bool {
+	return h.identity.run_id != 0 && h.identity.definition != [32]u8{} &&
+	       h.identity.policy != [32]u8{} && h.limit > 0 && h.limit <= fr.MAX_BUDGET &&
+	       h.deadline_ms > 0 && h.deadline_ms <= fr.MAX_DEADLINE_MS &&
+	       h.stall_ms <= fr.MAX_DEADLINE_MS
+}
+
+// Shape checks alone confer no authority. The scheduler and the committed
+// reservation must independently agree with the worker's complete key.
+worker_slot :: proc "contextless" (
+	h: Header, scheduler: ^fr.Sched, entries: []Active, key: Key, phase: Active_Phase,
+) -> (index: int, ok: bool) {
+	t := key.ticket
+	if scheduler == nil || !scheduler.admitted || scheduler.phase != .Running ||
+	   scheduler.run_id != h.identity.run_id || scheduler.limit != h.limit ||
+	   scheduler.live_n > fr.MAX_CONCURRENCY || len(entries) != int(scheduler.live_n) ||
+	   key.identity != h.identity || t.run_id != h.identity.run_id || key.attempt == 0 ||
+	   t.serial == 0 || t.serial > h.limit || t.serial > scheduler.used ||
+	   t.step >= fr.MAX_STEPS || t.wave >= t.serial || t.item >= fr.MAX_ITEMS ||
+	   (t.wave == 0 && t.item != 0) || !fr.sched_is_live(scheduler, t) {
+		return 0, false
+	}
+	for entry, i in entries {
+		if entry.key == key && entry.phase == phase {return i, true}
+	}
+	return 0, false
+}
+
+// Runstate.decidePriority. Call after identity, revision, terminal, command
+// and worker checks. Fold explicit Stop(Cancel) into sample.cancel. Only a
+// recovery with no dispatched work can proceed to replace reservations.
+decide_priority :: proc "contextless" (
+	h: Header, last_ms: u64, entries: []Active, sample: Sample, clock_lost, recovering: bool,
+) -> Guard_Result {
+	if sample.cancel {return {priority = .Cancelled}}
+	now := sample.now_ms
+	_, remaining := fr.remaining_ms(h.start_ms, now, h.deadline_ms)
+	if clock_lost || now < last_ms || !remaining {return {priority = .Timeout}}
+
+	result: Guard_Result
+	for entry in entries {
+		if entry.phase != .Dispatched {continue}
+		if recovering && result.priority == .Proceed {result.priority = .Ambiguous}
+		if h.stall_ms == 0 || now < entry.last_progress_ms ||
+		   now - entry.last_progress_ms < h.stall_ms {continue}
+		if result.priority != .Stalled || entry.key.ticket.serial < result.decisive.ticket.serial {
+			result = {priority = .Stalled, decisive = entry.key}
+		}
+	}
+	return result
+}
+
+// Caller supplies a valid running head. Allocate a whole recovery wave in
+// serial order. Never expose a partially fenced wave to a losing coordinator.
+replacement_wave :: proc "contextless" (
+	entries: []Active, revision, highest_attempt: u64,
+) -> (next: [fr.MAX_CONCURRENCY]Active, high: u64, ok: bool) {
+	if revision == 0 || revision >= MAX_REVISION-1 || highest_attempt > 2*(revision-1) ||
+	   len(entries) == 0 || len(entries) > fr.MAX_CONCURRENCY {
+		return {}, highest_attempt, false
+	}
+	for entry, i in entries {
+		if entry.phase != .Reserved || entry.key.attempt == 0 ||
+		   entry.key.attempt > highest_attempt || entry.key.ticket.serial == 0 ||
+		   entry.dispatch_revision != 0 || entry.last_progress_ms != 0 {
+			return {}, highest_attempt, false
+		}
+		next[i] = entry
+	}
+	if len(entries) == 2 {
+		if next[0].key.ticket.serial == next[1].key.ticket.serial ||
+		   next[0].key.attempt == next[1].key.attempt {return {}, highest_attempt, false}
+		if next[0].key.ticket.serial > next[1].key.ticket.serial {
+			next[0], next[1] = next[1], next[0]
+		}
+	}
+	high = highest_attempt
+	for &entry in next[:len(entries)] {
+		high += 1
+		entry.key.attempt = high
+		entry.reservation_revision = revision + 1
+	}
+	return next, high, true
+}
