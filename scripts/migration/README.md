@@ -54,8 +54,9 @@ the [consumer checks](../../docs/migration/implementation-order.md#agentquota)
 can run on the combined branch.
 
 When a finished step is followed by an explicit session wall-clock failure,
-the next Riela session enters the pending step. If review or acceptance was
-pending, verification runs again first. An interrupted coordinator can
+the next Riela session resumes design if necessary. For all later steps it
+repeats design review and the proof gate to bind the current sources to
+the new session before implementation or verification. An interrupted coordinator can
 recover the same four terminal records from the newest package log after
 taking the checkout lock. A timeout while reading a live process does not
 qualify. Test with `python3 -B scripts/migration/test_expiration.py`.
