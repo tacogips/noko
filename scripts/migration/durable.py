@@ -1,5 +1,7 @@
 """Materialize successive reviewed Riela jobs in the checkout's evidence directory."""
 from pathlib import Path
+from collections import deque
+import re
 import fcntl
 import json
 import os
@@ -164,6 +166,54 @@ def materialize(pkg, definitions, reference):
             .replace("EVIDENCE_ROOT", reference))
 
 
+def restart(name, events):
+    if len(events) < 4:
+        return
+    step, budget, end, error = events[-4:]
+    session = end.get("sessionId", "")
+    if not re.fullmatch(re.escape(name) + r"-session-[0-9]+", session):
+        return
+    if any(e.get("sessionId") != session for e in events[-4:]):
+        return
+    if any(e.get("workflowId") != name for e in (step, budget, end)):
+        return
+    # A resumed CLI session emits session_failure rather than run_result.
+    # Bind its exception text to the immediately preceding budget diagnostic.
+    if error.get("type") == "session_failure":
+        diagnostic = budget.get("loopBudgetDiagnostic")
+        if (error.get("exitCode") != 1
+                or error.get("error") != f'loopBudgetExceeded("{diagnostic}")'
+                or error.get("status", "failed") != "failed"):
+            return
+    elif (error.get("exitCode") != 1 or error.get("failureKind") != "budgetExceeded" or error.get("target") != name
+          or error.get("persistedSession") is not True or error.get("status") != "failed"):
+        return
+    if (step.get("type") != "step_completed" or budget.get("type") != "budget_exceeded"
+            or budget.get("loopBudgetAction") != "fail"
+            or not str(budget.get("loopBudgetDiagnostic")).startswith("loop budget exceeded: session wall-clock ")
+            or not budget.get("loopBudgetElapsedMs", 0) > budget.get("loopBudgetMaxWallClockMs", 0) > 0
+            or end.get("type") != "session_completed" or end.get("status") != "failed"
+            or end.get("workflowId") != name or end.get("exitCode") != 1):
+        return
+    entry = end.get("currentStepId")
+    if not entry or any(e.get("currentStepId") != entry for e in (step, budget)):
+        return
+    if entry in ("review", "accepted"):
+        entry = "verify"
+    if entry in ("design", "design-review", "implement", "test", "verify"):
+        return session, entry
+
+
+def expired_entry(base, pkg):
+    logs = list(base.glob(pkg + ".*/run.jsonl"))
+    if not logs:
+        return None
+    latest = max(logs, key=lambda p: p.stat().st_mtime_ns)
+    with latest.open() as records:
+        tail = [json.loads(line) for line in deque(records, 4)]
+    return restart("noko-" + pkg, tail)
+
+
 def main():
     os.chdir(ROOT)
     base = ROOT / ".raven/durable"
@@ -172,6 +222,7 @@ def main():
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     reference = evidence.prepare(base)
     for pkg in JOBS:
+        pending = expired_entry(base, pkg)
         while True:
             run = Path(tempfile.mkdtemp(prefix=pkg + ".", dir=base))
             definitions = run / "definitions"
@@ -179,17 +230,24 @@ def main():
             wf = "noko-" + pkg
             args = [wf, "--workflow-definition-dir", str(definitions)]
             subprocess.run(["riela", "workflow", "validate", *args], check=True)
+            if pending:
+                old_session, entry = pending
+                print("Continuing expired session", old_session, "at", entry, flush=True)
+                args.extend(["--entry-step", entry])
+                pending = None
             log = run / "run.jsonl"
             print(pkg, log, flush=True)
             with log.open("x") as out, (run / "err").open("x") as err:
                 result = subprocess.run(["riela", "workflow", "run", *args, "--max-steps", "800",
                                          "--max-loop-iterations", "200", "--output", "jsonl"],
                                         stdout=out, stderr=err)
-            last = {}
             with log.open() as records:
-                for line in records:
-                    if line.strip():
-                        last = json.loads(line)
+                events = [json.loads(line) for line in deque(records, 4)]
+            if result.returncode == 1:
+                pending = restart(wf, events)
+                if pending:
+                    continue
+            last = events[-1] if events else {}
             info = last.get("result", {})
             if (result.returncode == 0 and last.get("type") == "run_result" and
                 info.get("workflowId") == wf and info.get("status") == "completed" and

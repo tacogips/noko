@@ -52,3 +52,10 @@ for agentquota. Its public fixture consumer can run independently of the
 per-turn ledger. Keep this checkout off the CLI and service files until
 the [consumer checks](../../docs/migration/implementation-order.md#agentquota)
 can run on the combined branch.
+
+When a finished step is followed by an explicit session wall-clock failure,
+the next Riela session enters the pending step. If review or acceptance was
+pending, verification runs again first. An interrupted coordinator can
+recover the same four terminal records from the newest package log after
+taking the checkout lock. A timeout while reading a live process does not
+qualify. Test with `python3 -B scripts/migration/test_expiration.py`.
