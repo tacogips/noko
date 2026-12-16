@@ -4,7 +4,30 @@ import tempfile
 import evidence
 
 
+def check_assignments():
+    with tempfile.TemporaryDirectory(dir=evidence.ROOT / ".raven") as tmp:
+        directory = Path(tmp)
+        for name in ("capabilities.tsv", "issues.tsv", "cli-differences.tsv", "assignments.md"):
+            (directory / name).symlink_to(evidence.OUT / name)
+        path = directory / "assignments.tsv"
+        rows = (evidence.OUT / path.name).read_text().splitlines(keepends=True)
+        path.write_text("".join(rows))
+        evidence.check_assignments(directory)
+        for bad in (rows[:-1], rows + rows[-1:], rows[:-1] + [
+                rows[-1].rsplit("\t", 1)[0] + "\tunknown\n"]):
+            path.write_text("".join(bad))
+            try:
+                evidence.check_assignments(directory)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid assignment accepted")
+        path.write_text("".join(rows))
+        evidence.check_assignments(directory)
+
+
 def check():
+    check_assignments()
     with tempfile.TemporaryDirectory(dir=evidence.ROOT / ".raven") as tmp:
         root = evidence.ROOT / evidence.prepare(Path(tmp))
         # prepare loads the same inventory module before exporting references.

@@ -89,8 +89,9 @@ regression. For each still-open defect assess applicability before migrating
 the affected code. Do not inherit a release waiver as proof of correctness.
 
 The routes in both tables are text-based search hints. They can overlap
-or require manual triage. The implementation decisions live in the three
-linked plans. The optional comparative pass reads 1,117 Markdown, JSON and SVG
+or require manual triage. See [consumer assignments](assignments.md) for
+239 capability records, 31 issues and 17 command differences with no route.
+The optional comparative pass reads 1,117 Markdown, JSON and SVG
 files from Riela. Inspect the Swift sources cited in the plans when comparing
 semantics. For example, a stalled dispatch needs a durable receipt decision
 even if a transport timeout looks retryable.
