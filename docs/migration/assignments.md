@@ -2,7 +2,8 @@
 
 [Assignments](assignments.tsv) gives every exact `triage` row a primary
 consumer check. Join on source and the original legacy ID, issue ID or
-command. Preserve the original text-based routes for reproducibility.
+command. Riela progress entries use their full pinned path. Preserve the
+original text-based routes for reproducibility.
 These are open reviews. Several records can concern a single operation.
 Keep the more detailed checks in [replacements](replacements.md),
 [deferred work](deferred.md) and [service](service.md) when they overlap.
@@ -40,3 +41,29 @@ at every merge. Downstream work remains open after a package is accepted.
 | connector | Use scoped operation descriptors and bounded decoders. Page through a synthetic Slack backlog across retries. Check calendar discovery, forged write intent, owner isolation and invalid variable types before any write. |
 | shell | Own one profile lock in the host. Use Emaki views for settings and activity. Open twice, cancel login, switch profile and resize across screens. A stale callback cannot repaint the new profile. Retire unreachable windows and duplicate web shell code. |
 | release | Compare runnable examples and adversarial fixtures against the pinned source and later corrections. Record revision, build identity, host and remaining gaps. Retire obsolete Swift packaging and wording tasks. Keep Linux and live-provider claims separate from local synthetic evidence. |
+
+## Riela progress records
+
+The 55 JSON records describe dispatch or task dependencies. A completed
+task in Riela grants no authority to publish an Odin feature. Consult
+the named documents in the pinned Riela tree for the related behavior.
+These checks are proposed Noko decisions even where the old plan is gone.
+
+| Journey | Odin decision and discriminating test |
+|---|---|
+| events | Use a source cursor and stable event ID per account and channel. Disconnect during history replay, overlap the live stream, then resume. Deliver once and refuse an attachment from another room. Compare design-discord-gateway-chat-history.md and matrix-attachment-text.md. |
+| timer | Store the registration and deduplication key before replying. Crash before reply and repeat the request. One timer survives. Revoke the owner before fire and require no launch. Compare design-scheduled-overlap-policy.md. |
+| supervise | Issue scoped child attempts from the scheduler. Treat manager instructions as data. Reject an unauthorized child, exhaust the review budget, restart and require the same terminal reason without another dispatch. Compare specialist-task-supervisor.md and design-graphql-manager-control-plane.md. |
+| publish | Decode the typed result once, bind it to the producing attempt and authorized edge, then publish an immutable receipt. Crash between artifact write and receipt, replay the callback and compare downstream bytes. Malformed envelopes and cross-run edges must produce no external delivery. Compare design-agent-node-output-contract.md. |
+| editor | Use the compiled plan projection for Emaki and the CLI. Edit one field, preview the changed graph, race a revision update, reject the stale save and reload. Preserve selection by stable ID. Discard SolidJS and browser component structure. Compare swift-native-migration/cutover-and-deletion-readiness.md. |
+
+For the existing journeys, run provider selection against
+design-open-model-provider-routing.md and rerun against
+efficient-history-07-abandoned-and-retention.md. A rerun retains provenance
+after pruning. Missing inputs disable rerun. In catalog, resolve the project
+root explicitly and reject IDs that escape it before opening any files.
+Require identical ready steps in plan inspection, direct execution and
+observe. Include a missing optional node, a waiting human decision and
+a malformed payload. Remove the legacy dialect and verify current examples
+through the shipped executable. The release check owns the phase index,
+example coverage and packaging. Retire TypeScript lint conventions.

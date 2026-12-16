@@ -7,13 +7,16 @@ import evidence
 def check_assignments():
     with tempfile.TemporaryDirectory(dir=evidence.ROOT / ".raven") as tmp:
         directory = Path(tmp)
-        for name in ("capabilities.tsv", "issues.tsv", "cli-differences.tsv", "assignments.md"):
+        for name in ("capabilities.tsv", "issues.tsv", "cli-differences.tsv", "references.tsv",
+                     "riela.tsv", "assignments.md"):
             (directory / name).symlink_to(evidence.OUT / name)
         path = directory / "assignments.tsv"
         rows = (evidence.OUT / path.name).read_text().splitlines(keepends=True)
         path.write_text("".join(rows))
         evidence.check_assignments(directory)
-        for bad in (rows[:-1], rows + rows[-1:], rows[:-1] + [
+        without_riela = [row for row in rows if not row.startswith("riela\t")]
+        assert len(rows) - len(without_riela) == 55
+        for bad in (without_riela, rows[:1] + rows[2:], rows[:-1], rows + rows[-1:], rows[:-1] + [
                 rows[-1].rsplit("\t", 1)[0] + "\tunknown\n"]):
             path.write_text("".join(bad))
             try:

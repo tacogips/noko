@@ -32,7 +32,8 @@ def check_assignments(directory):
 
     pending = set()
     for name, key in (("capabilities", "legacy_id"), ("issues", "id"),
-                      ("cli-differences", "command")):
+                      ("cli-differences", "command"), ("references", "path"),
+                      ("riela", "path")):
         for row in records(name):
             if row["routes"] == "triage":
                 identity = name, row[key]
