@@ -19,7 +19,7 @@ record and recheck commands in `scripts/verify-design.sh` bind approval to
 the reviewed files for this session. Inspect the record and recheck logs in
 `.raven` on failure. Run `sh scripts/watch-proof.sh flowapi` in a separate
 terminal when the reviewer needs compiler diagnostics.
-Neon can return the design to Astra. Sonnet implements,
+Neon can return the design to Astra. GPT 6.1 Terra implements,
 tests, and handles failed checks or review findings. The command node saves
 the latest result in `.raven/noko-flowapi-check.log`. Neon inspects the evidence
 and the source. Only explicit approval reaches the terminal step. Require
