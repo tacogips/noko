@@ -28,3 +28,34 @@ has a single writer. The default is `durable`. Launch the other two with
 three reviewed packages. Merge the pure contracts first. When combining host
 changes, rerun the complete CLI and loopback regression matrix on the merged
 tree. A green branch does not cover a competing change to the same adapter.
+
+## Reference coverage
+
+Each invocation exports separate Noko and Riela trees below .raven/durable
+after taking the lock. The log gives both commit IDs, document counts and
+paths. The launch fails on any missing or changed document listed in
+[references.tsv](../../docs/migration/references.tsv) or
+[riela.tsv](../../docs/migration/riela.tsv). Run
+`mise exec -- python -B scripts/migration/test_evidence.py` to exercise
+corruption, missing files and restoration on disposable exports.
+
+For each package use [the plan](../../docs/migration/README.md) to select
+operator journeys. Link the historical requirement, proposed replacement,
+actual caller, fixture and result. Preserve the user outcome when replacing
+old wire formats, commands or storage layouts. Keep unsupported journeys
+open across lane approvals. The four queues cover recovery, authoring and
+agent routing and subscription windows. Connectors, remote workers and operator surfaces have separate
+acceptance criteria.
+
+Use `NOKO_LANE=quota sh scripts/migration/start.sh` in a fourth checkout
+for agentquota. Its public fixture consumer can run independently of the
+per-turn ledger. Keep this checkout off the CLI and service files until
+the [consumer checks](../../docs/migration/implementation-order.md#agentquota)
+can run on the combined branch.
+
+When a finished step is followed by an explicit session wall-clock failure,
+the next Riela session enters the pending step. If review or acceptance was
+pending, verification runs again first. An interrupted coordinator can
+recover the same four terminal records from the newest package log after
+taking the checkout lock. A timeout while reading a live process does not
+qualify. Test with `python3 -B scripts/migration/test_expiration.py`.

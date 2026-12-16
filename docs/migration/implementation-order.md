@@ -1,4 +1,4 @@
-# Implementation order for the three initial packages
+# Implementation order for the initial packages
 
 Use the reviewed design in each checkout for signatures, bounds, error
 precedence and proof obligations. These are internal checkpoints for the
@@ -60,3 +60,36 @@ A missing production operation belongs to implementation. Avoid substitutes
 that duplicate the algorithm in replay. Re-run the original failing command,
 then the full independent verification and Neon review. Keep RC1–RC4 and
 service acceptance linked to the appropriate consumer in the migration ledger.
+
+## agentquota
+
+The active plan `impl-plans/active/muse-04-unified-usage.md` describes five
+provider implementations. In Noko a5e62e1 the registry in
+`crates/ai-agents/noko-ai-agents/src/utilities/usage/mod.rs` lines 189–197
+registers six routes. Gemini and Antigravity share the implementation.
+Preserve their independent identities. Use the normalization rules in
+`design-docs/specs/design-muse-acp-and-unified-usage.md` as input and compare
+each decoder against the adjacent Rust provider and its error fixtures.
+
+1. Use a bounded Odin value for each measurement, with a route tag, opaque
+   account identity, source, observation time, window identity, units and
+   optional reset. Keep missing, zero, expired authorization, unsupported
+   and temporary failure distinguishable. Do not infer a balance from a
+   turn cost. An unknown price cannot invalidate a measured quota.
+2. Give the caller explicit control of acquisition and cancellation. Decode
+   bounded responses before publishing a complete snapshot. Test an account
+   switch during acquisition, two overlapping windows, out-of-order delivery,
+   malformed input, oversize and timeout. An old response cannot update a
+   new profile. Cross-check Gemini and Antigravity using identical payloads.
+3. Apply Riela 627cecc `impl-plans/process-admission-deadline.md` at the
+   final process boundary. For an already expired or cancelled request the
+   fixture launch count must remain zero. For cancellation after launch,
+   join the child and reject late output. Keep credentials and raw account
+   payloads out of evidence. Use synthetic fixtures only.
+4. After the independent lane, join the CLI and service to the same query.
+   Poll twice across a reset, retry after expiry, and compare both surfaces
+   with the package result. Check that repeated polling leaves the per-turn
+   ledger unchanged. Reuse sanitized examples across AI Usage Gauge and
+   Noko to detect differences in units and reset boundaries. Keep the
+   graphical shell out of this package. Those consumer checks stay open
+   after approval of the decoder and acquisition contract.
