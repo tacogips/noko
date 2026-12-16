@@ -1,0 +1,39 @@
+package runstate
+
+import fr "../flowrun"
+
+// The store supplies a stable snapshot, followed by exactly one End.
+// Payload is borrowed until the next read and present only for agent success.
+Read_Status :: enum u8 {Failed, Next, End}
+Read_Record :: #type proc(ctx: rawptr) -> (record: Record, payload: []u8, status: Read_Status)
+
+// Both buffers are unpublished scratch. On failure revoke the partial head.
+// Neither success nor an outstanding Dispatched record grants launch rights.
+rebuild :: proc(
+	a, b: ^Workspace, plan: ^fr.Plan, header: Header, expected: Identity,
+	expected_revision: u64, read: Read_Record, ctx: rawptr,
+) -> (head: ^Workspace, ok: bool) {
+	if a == nil || b == nil || a == b {return nil, false}
+	defer if !ok {
+		a.revision = 0
+		b.revision = 0
+	}
+	if header.identity != expected || expected_revision < 1 || expected_revision > MAX_REVISION ||
+	   read == nil || !create(a, plan, header) {return nil, false}
+	current, scratch := a, b
+	for current.revision < expected_revision {
+		r, bytes, status := read(ctx)
+		if status != .Next || !apply_record(current, plan, r, bytes, scratch) {return nil, false}
+		current, scratch = scratch, current
+	}
+	_, extra, end := read(ctx)
+	if end != .End || len(extra) != 0 {return nil, false}
+	scratch.revision = 0
+	return current, true
+}
+
+terminal_result :: proc(s: ^Workspace) -> (Terminal, string, bool) {
+	if s == nil || s.revision == 0 || s.terminal.cause == .None {return {}, "", false}
+	if s.terminal.cause != .Succeeded {return s.terminal, "", true}
+	return s.terminal, string(s.text[:s.input.size]), true
+}
