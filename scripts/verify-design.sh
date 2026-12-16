@@ -19,7 +19,8 @@ case "${1-}" in
   agentpolicy) name=Agentpolicy ;;
   codexturn) name=Codexturn ;;
   agentusage) name=Agentusage ;;
-  *) echo "expected adapter, cliargs, aicli, pdfcli, flowgraph, flowapi or flowrun" >&2; exit 2 ;;
+  agentquota) name=Agentquota ;;
+  *) echo "unknown proof package: ${1-}" >&2; exit 2 ;;
 esac
 pkg=odin/$1
 # WorkflowStdioNodeExecutor exposes the workflow session in this variable.
