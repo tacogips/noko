@@ -12,6 +12,30 @@ suspended questions, oversized handovers, timer ownership transfer,
 ambiguous writes, rerun provenance and review convergence.
 Use them when designing, testing and reviewing each contributing package.
 
+## Integration checkpoints
+
+At `fd59054` the [runstate kernel](../../odin/runstate/review.md) passed
+independent review. Its public consumer exercises replay and restart cuts
+in memory. R2 and R3 remain open until the durable writer and the real CLI
+recover the same workflow across a process boundary. The queue below uses
+the package names in [durable.py](../../scripts/migration/durable.py).
+Each row may progress independently up to its first shared caller.
+
+| Lane | Package order | Required check at the shared caller |
+| --- | --- | --- |
+| Authoring | flowplan → planhost → catalog | Inspect, validate, serve and run identical bytes. Malformed edges must cause zero launches. Editing a registered workflow during execution must leave the pinned revision unchanged. |
+| Recovery | runstate → runstore → runhost | Kill the process on both sides of publication. Reopen with a fresh owner. A late reply cannot commit, an ambiguous effect cannot launch twice and fanout publishes in declaration order. |
+| Providers | agentpolicy → codexturn → agentusage | Compare direct and workflow execution with the same grants. A denied provider never starts. Duplicate terminal events cannot duplicate accounting. |
+| Subscription usage | agentquota | Compare offline provider fixtures at window boundaries. Distinguish unavailable, stale and zero. Keep subscription windows independent of per-turn costs. |
+
+When planhost, runhost or codexturn modifies the same dispatch path, integrate
+one reviewed change at a time. Rebuild the remaining candidates on the merged
+caller. Check a denied launch and an interrupted authorized launch against
+that same executable before accepting the combination. Persist the admitted
+plan identity and route decision before dispatch. A changed catalog entry
+or a different default provider cannot silently redirect a resumed run.
+Recheck the combined paths with Neon after resolving overlapping changes.
+
 ## What an operator can use today
 
 The integration at `ac6f1cb` includes explicit one-shot Claude Code execution

@@ -249,7 +249,7 @@ python -B odin/flowapi/check.py
 [tasks."test:flowrun"]
 description = "Check local execution, authorization, ticket settlement and ordered joins"
 depends = ["noko:raven", "verify:packages"]
-run = "python -B odin/flowrun/check.py"
+run = "python -B odin/flowrun/check.py --no-write-tests-md"
 
 [tasks."test:runstate"]
 description = "Verify durable ticket recovery, interrupted commits and the replay contract"
