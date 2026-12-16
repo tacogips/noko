@@ -7,9 +7,34 @@ from unittest import mock
 import durable as queue
 
 
+def check_proof_routes(root):
+    # Exercise both real selectors without invoking a compiler or creating
+    # an approval. A missing proof must agree with the generated review task.
+    raven = root / ".raven/raven"
+    raven.parent.mkdir(parents=True)
+    raven.touch(mode=0o700)
+    for jobs in queue.LANES.values():
+        for pkg in jobs:
+            folder = root / "odin" / pkg
+            folder.mkdir(parents=True)
+            (folder / "design.md").write_text("fixture")
+            (folder / "design-review.md").write_text("APPROVED\nfixture")
+            missing = f"odin/{pkg}/proofs/{pkg.capitalize()}.lean"
+            for script, mode, message in (
+                ("verify-design.sh", "check", "Missing or empty"),
+                ("watch-proof.sh", "--once", "Missing or unstable proof"),
+            ):
+                result = subprocess.run(
+                    ["sh", queue.ROOT / "scripts" / script, pkg, mode],
+                    cwd=root, capture_output=True, text=True, timeout=10)
+                if result.returncode != 1 or result.stderr.strip() != f"{message} {missing}":
+                    raise AssertionError((script, pkg, result.returncode, result.stderr))
+
+
 def check():
     with tempfile.TemporaryDirectory(dir=queue.ROOT / ".raven") as tmp:
         root = Path(tmp)
+        check_proof_routes(root / "selectors")
         definitions = root / "workflows"
         for pkg in queue.JOBS:
             queue.materialize(pkg, definitions, ".raven/example")
