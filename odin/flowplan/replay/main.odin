@@ -65,6 +65,10 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 		d: fp.Diagnostic
 		s.owner,d = fp.compile(transmute([]u8)source,nil,context.allocator)
 		v.allowed,v.last = false,""
+		if d.code == .Missing_Parent && s.owner == nil {
+			v.plan,v.result = "","missingParent"
+			return true
+		}
 		if d.code == .Invalid_Json && s.owner == nil {
 			v.plan,v.result = "","syntax"
 			return true
