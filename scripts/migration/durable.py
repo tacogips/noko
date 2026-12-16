@@ -85,7 +85,7 @@ only unless explicitly granted below. No git writes, vendor changes, live provid
 network, credentials, source tree deletion or changes to gates. No extra dependencies.
 Use only checkout-hashed scratch, .raven evidence and the pinned toolchain.
 Read prior design, review, tests and .raven/noko-PACKAGE-check.log on retries.
-Implement the entire contract before handing off. Work through failures within your role.
+Work through failures within your assigned role. Only the command and review gates can accept a stage.
 """
 ROLES = {
     "design": """Astra: write design.md with concrete interfaces, invariants, failure order,
@@ -97,7 +97,18 @@ ROLES = {
     correct previously accepted files on a retry.""",
     "implement": """Terra: implement all production code per approved design. Preserve
     design, review and proofs. Include implementation.md. Address every prior issue.
-    No placeholder or isolated demo can pass. Do not return after one small edit.""",
+    A package containing only a design and proofs is the expected starting state.
+    Create missing Odin source files directly. Start by writing the production
+    types and first reviewed decision, then build the remaining decisions and
+    consumers against them. On retries read the existing files and implement the
+    next missing behavior. Keep working until the entire contract is implemented.
+    A failed build or unavailable command is evidence to diagnose. Continue
+    independent source edits and preserve working increments in this checkout.
+    Never report missing implementation as a reason to make no edits.
+    Avoid recursive shell deletion. Use Python TemporaryDirectory under the
+    checkout-hashed build root for scratch, with verification outputs in .raven.
+    If interrupted, document exact remaining gaps and leave acceptance false.
+    No placeholder or isolated demo can pass.""",
     "test": """Terra: independently test the actual production code and failure paths.
     Add Odin tests, model.qnt (init, step, safe, and named _run tests), replay/ using production decisions, and check.py with
     strict exit status and tests.md. check.py must run Lean/Odin differential cases,

@@ -26,6 +26,11 @@ def check():
                 assert nodes[key]["model"] == model
                 prompt = (base / nodes[key]["promptTemplateFile"]).read_text()
                 assert "odin/" + pkg in prompt and "PACKAGE" not in prompt
+                if key == "implement":
+                    assert "Create missing Odin source files directly" in prompt
+                    assert "leave acceptance false" in prompt
+                else:
+                    assert "Create missing Odin source files directly" not in prompt
             assert nodes["verify"]["command"]["arguments"][-1] == pkg
             assert graph["entryStepId"] == "design"
             for node, flag, yes, no in [("verify", "passed", "review", "implement"),
