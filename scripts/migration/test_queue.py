@@ -12,7 +12,7 @@ def check():
         root = Path(tmp)
         definitions = root / "workflows"
         for pkg in queue.JOBS:
-            queue.materialize(pkg, definitions)
+            queue.materialize(pkg, definitions, ".raven/example")
             wf = "noko-" + pkg
             subprocess.run(["riela", "workflow", "validate", wf, "--workflow-definition-dir",
                             str(definitions)], check=True, stdout=subprocess.PIPE)
@@ -25,6 +25,8 @@ def check():
                                "review": "gemini-4-neon"}.items():
                 assert nodes[key]["model"] == model
                 prompt = (base / nodes[key]["promptTemplateFile"]).read_text()
+                assert ".raven/example/noko/" in prompt and ".raven/example/riela/" in prompt
+                assert "EVIDENCE_ROOT" not in prompt
                 assert "odin/" + pkg in prompt and "PACKAGE" not in prompt
                 if key == "implement":
                     assert "Create missing Odin source files directly" in prompt
@@ -51,7 +53,8 @@ def check():
                             workflowId=args[3], rootOutput=dict(accepted=ok))
                 print(json.dumps(dict(type="run_result", result=data)), file=kw["stdout"])
             return subprocess.CompletedProcess(args, 0)
-        with mock.patch.object(queue, "ROOT", root), mock.patch.object(queue, "materialize"), \
+        with mock.patch.object(queue.evidence, "prepare", return_value=".raven/example"), \
+                mock.patch.object(queue, "ROOT", root), mock.patch.object(queue, "materialize"), \
                 mock.patch.object(queue.subprocess, "run", fake), mock.patch.object(queue.time, "sleep"):
             try:
                 queue.main()

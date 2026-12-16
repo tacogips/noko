@@ -28,3 +28,21 @@ has a single writer. The default is `durable`. Launch the other two with
 three reviewed packages. Merge the pure contracts first. When combining host
 changes, rerun the complete CLI and loopback regression matrix on the merged
 tree. A green branch does not cover a competing change to the same adapter.
+
+## Reference coverage
+
+Each invocation exports separate Noko and Riela trees below .raven/durable
+after taking the lock. The log gives both commit IDs, document counts and
+paths. The launch fails on any missing or changed document listed in
+[references.tsv](../../docs/migration/references.tsv) or
+[riela.tsv](../../docs/migration/riela.tsv). Run
+`mise exec -- python -B scripts/migration/test_evidence.py` to exercise
+corruption, missing files and restoration on disposable exports.
+
+For each package use [the plan](../../docs/migration/README.md) to select
+operator journeys. Link the historical requirement, proposed replacement,
+actual caller, fixture and result. Preserve the user outcome when replacing
+old wire formats, commands or storage layouts. Keep unsupported journeys
+open across lane approvals. The three queues cover recovery, authoring and
+agent routing. Connectors, remote workers and operator surfaces have separate
+acceptance criteria.
