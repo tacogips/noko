@@ -11,7 +11,7 @@ main :: proc() {
  assert(len(os.args) == 3)
  fixture := os.args[1]
  cases := [?]struct { route: quota.Route, source: quota.Source, body: string, used: u64 } {
-  {.Claude, .OAuth, `{"five_hour":{"utilization":0,"resets_at":null},"seven_day":{"utilization":125,"resets_at":"1970-01-01T00:00:02Z"}}`, 0},
+  {.Claude, .OAuth, `{"five_hour":{"utilization":0,"resets_at":null},"seven_day":{"utilization":125,"resets_at":"1970-01-01T00:00:02Z"},"extra_usage":{"is_enabled":true,"used_credits":125}}`, 0},
   {.Codex, .Wham, `{"rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":18000,"reset_after_seconds":60}},"credits":{"unlimited":true,"balance":"12.5"}}`, 25_000_000},
   {.Codex, .Session, `{"observed_ms":1000,"primary":{"used_percent":100,"window_minutes":300,"resets_in_seconds":60}}`, 100_000_000},
   {.Gemini, .Status, `{"product":"antigravity","quota":{"gemini-5h":{"remaining_fraction":0.25}}}`, 75_000_000},
@@ -37,12 +37,29 @@ main :: proc() {
    assert(out.snapshot.key == key && out.snapshot.window_count > 0)
    assert(out.snapshot.windows[0].used_percent.present && out.snapshot.windows[0].used_percent.value == c.used)
    assert(!out.snapshot.windows[0].reset_ms.present || c.route == .Codex)
+   if c.route == .Claude {
+    assert(out.snapshot.window_count == 2 && out.snapshot.any_limit_hit)
+    first, second := out.snapshot.windows[0], out.snapshot.windows[1]
+    assert(first.name == .Five_Hour && first.duration_seconds == {true, 18000})
+    assert(first.remaining_percent == {true, 100_000_000} && !first.hit && !first.reset_ms.present)
+    assert(second.name == .Seven_Day && second.duration_seconds == {true, 604800})
+    assert(second.used_percent == {true, 125_000_000} && second.remaining_percent == {true, 0} && second.hit)
+    assert(second.reset_ms == {true, 2000} && out.snapshot.earliest_reset_ms == {true, 2000})
+    assert(out.snapshot.freshness == .Fresh && out.snapshot.credits.present)
+    assert(out.snapshot.credits.unit == .USD && out.snapshot.credits.enabled == {true, true})
+    assert(out.snapshot.credits.used == {true, 1_250_000} && !out.snapshot.credits.limit.present)
+   }
+   if c.route == .Gemini || c.route == .Antigravity {
+    assert(out.snapshot.windows[0].remaining_percent == {true, 25_000_000})
+    assert(!out.snapshot.windows[0].hit && !out.snapshot.any_limit_hit)
+    assert(!out.snapshot.earliest_reset_ms.present && out.snapshot.freshness == .Fresh)
+   }
    if c.source == .Session {
     assert(out.snapshot.freshness == .Stale && out.snapshot.any_limit_hit)
     assert(out.snapshot.windows[0].duration_seconds.present && out.snapshot.windows[0].duration_seconds.value == 18000)
     assert(out.snapshot.windows[0].reset_ms.present && out.snapshot.windows[0].reset_ms.value == 61000)
    }
-   assert(quota.read(&r, ticket).code == .Ok)
+   assert(quota.read(&r, ticket) == out)
    assert(!out.cleanup.lost && !out.cleanup.reap_failed && !out.cleanup.overrun)
   }
  }

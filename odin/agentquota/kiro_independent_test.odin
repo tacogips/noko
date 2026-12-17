@@ -38,3 +38,28 @@ test_kiro_public_fixture_matrix :: proc(t: ^testing.T) {
   }
  }
 }
+
+// CRLF terminators do not count towards the 1024-byte content bound.
+@(test)
+test_kiro_public_crlf_content_boundary :: proc(t: ^testing.T) {
+ for length in 1024..=1025 {
+  body: [1100]u8
+  for i in 0..<length { body[i] = 'x' }
+  suffix := "\r\nTrial credits: 1/2\r\n"
+  copy(body[length:], transmute([]u8)suffix)
+  r: Reader
+  testing.expect(t, init(&r, u64(1300+length)))
+  key := Key{route = .Kiro, source = .Text, transport = .Response, account = 11, generation = 4}
+  now: u64 = 1
+  ticket, code := begin(&r, {key = key, grant_id = 5, budget_ms = 100, max_age_ms = 1000},
+   {key = key, id = 5, expiry_ms = 200}, {ctx = &now, sample = sample_test_clock})
+  testing.expect(t, code == .Ok)
+  out := acquire(&r, ticket, {transport = .Response, reply = {ticket = ticket, status = .Ok, bytes = body[:length+len(suffix)]}})
+  if length == 1024 {
+   testing.expect(t, out.code == .Ok && out.snapshot.credits.used.value == 1_000_000)
+  } else {
+   testing.expect(t, out.code == .Malformed && out.snapshot.window_count == 0)
+  }
+  testing.expect(t, read(&r, ticket) == out)
+ }
+}

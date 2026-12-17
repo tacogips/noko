@@ -114,12 +114,17 @@ acquire_process :: proc(r: ^Reader, index: int, ticket: Ticket) -> Outcome {
    case .Progress:
     count += n
     if count > 65536 { failure = .Oversize; break }
-   case .Eof: eof = true; process.close_stdout(&child)
+    continue
+   case .Eof:
+    eof = true
+    process.close_stdout(&child)
+    // Resample the child immediately: it may have exited since the
+    // inspection above, and sleeping here can consume a short budget.
+    continue
    case .Failed, .Broken_Pipe: failure = .Temporary
    }
    if failure != .In_Progress { break }
   }
-  if eof && known == .Exited { continue }
   wait_ms := remaining_wait(r, index, ticket)
   if wait_ms == 0 { continue }
   ready := process.wait_ready(&child, false, !eof, wait_ms)

@@ -56,7 +56,7 @@ main :: proc() {
 	case "expiry", "pre-expiry", "final-expiry":
 		grant.expiry_ms = 1001
 		expect = .Expired_Grant
-	case "timeout", "pre-timeout", "final-timeout", "stream": expect = .Timeout
+	case "timeout", "pre-timeout", "final-timeout", "stream", "pipe", "early-eof": expect = .Timeout
 	case "cancel", "pre-cancel": expect = .Cancelled
 	case "oversize": expect = .Oversize
 	case "fragment", "exact": expect = .Ok
