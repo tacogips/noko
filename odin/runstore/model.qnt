@@ -57,8 +57,9 @@ module model {
     else if (k == 1) go("damage",cur.owner,cur.head)
     else if (k == 2) go("inspect",cur.owner,cur.head)
     else if (cur.phase == "Ready") {
-      if (k < 5) go("beforeSelect",cur.owner,cur.head)
-      else if (k < 7) go("loseAck",cur.owner,cur.head)
+      if (k < 4) go("beforeSelect",cur.owner,cur.head)
+      else if (k == 4) go("loseAckMiss",cur.owner,cur.head)
+      else if (k < 6) go("loseAck",cur.owner,cur.head)
       else go("reserve",cur.owner,cur.head)
     } else if (cur.phase == "Reserved") {
       if (k < 6 and cur.attempt < 4) go("close",cur.owner,cur.head)
@@ -78,7 +79,7 @@ module model {
     cur.acknowledged <= cur.head,
     cur.lost == (cur.proposed > cur.acknowledged),
     cur.proposed == 0 or cur.proposed == cur.head or cur.proposed == cur.head+1,
-    not(cur.lost) or (cur.owner == 0 and cur.phase == "Reserved"),
+    not(cur.lost) or (cur.owner == 0 and (cur.phase == "Reserved" or cur.phase == "Ready") and (cur.proposed == cur.head or cur.proposed == cur.head+1)),
     cur.attempt >= prev.attempt, cur.attempt <= 4,
     cur.launches <= 1, cur.launches == prev.launches or
       (inp.op == "dispatch" and prev.phase == "Reserved" and inp.expected == prev.head),
@@ -86,68 +87,121 @@ module model {
     (cur.uncertain == 1) == (cur.phase == "Ambiguous"),
     cur.receiptRev == 0 or cur.receiptRev == cur.head,
     prev.receipt == "Absent" or (prev.receipt == cur.receipt and cur.head == prev.head),
-    not(Set("Stale","Corrupt","Busy","Not_Selected").contains(outcome)) or cur == prev
+    not(Set("Stale","Corrupt","Busy","Not_Selected").contains(outcome)) or cur == prev or
+      (inp.op == "resolve" and cur.head == prev.head and cur.phase == prev.phase and
+       cur.attempt == prev.attempt and cur.receipt == prev.receipt and cur.launches == prev.launches and
+       cur.uncertain == prev.uncertain and not(cur.lost) and cur.acknowledged == cur.head and cur.proposed == 0)
   }
   run finish_run = init
     .then(go("acquire",1,0))
+    .expect(safe)
     .then(go("contend",2,0))
+    .expect(safe)
     .then(go("create",1,0))
+    .expect(safe)
     .then(go("beforeSelect",1,1))
+    .expect(safe)
     .then(go("reserve",1,1))
+    .expect(safe)
     .then(go("stale",1,1))
+    .expect(safe)
     .then(go("dispatch",1,2))
+    .expect(safe)
     .then(go("late",1,3))
+    .expect(safe)
     .then(go("complete",1,3))
+    .expect(safe)
     .then(go("inspect",1,4))
+    .expect(safe)
     .expect(safe and cur.head == 4 and cur.phase == "Failed")
   run interrupted_run = init
     .then(go("acquire",1,0))
+    .expect(safe)
     .then(go("create",1,0))
+    .expect(safe)
     .then(go("loseAck",1,1))
+    .expect(safe)
     .then(go("resolve",2,2))
+    .expect(safe)
     .then(go("takeover",1,2))
+    .expect(safe)
     .then(go("dispatch",1,3))
+    .expect(safe)
     .then(go("complete",1,4))
+    .expect(safe)
     .expect(safe and cur.head == 5 and cur.phase == "Failed")
   run replace_run = init
     .then(go("acquire",1,0))
+    .expect(safe)
     .then(go("create",1,0))
+    .expect(safe)
     .then(go("reserve",1,1))
+    .expect(safe)
     .then(go("close",1,2))
+    .expect(safe)
     .then(go("takeover",2,2))
+    .expect(safe)
     .then(go("dispatch",2,3))
+    .expect(safe)
     .then(go("close",2,4))
+    .expect(safe)
     .then(go("takeover",1,4))
+    .expect(safe)
     .then(go("inspect",1,5))
+    .expect(safe)
     .expect(safe and cur.head == 5 and cur.phase == "Ambiguous")
   run missed_run = init
     .then(go("acquire",1,0))
+    .expect(safe)
     .then(go("create",1,0))
+    .expect(safe)
     .then(go("loseAckMiss",1,1))
+    .expect(safe)
     .then(go("resolve",2,1))
+    .expect(safe)
     .then(go("takeover",1,1))
+    .expect(safe)
     .then(go("reserve",1,1))
+    .expect(safe)
     .then(go("dispatch",1,2))
+    .expect(safe)
     .then(go("completeOk",1,3))
+    .expect(safe)
     .then(go("inspect",1,4))
+    .expect(safe)
     .expect(safe and cur.head == 4 and cur.phase == "Succeeded" and cur.proposed == 0)
   run succeeded_run = init
     .then(go("acquire",1,0))
+    .expect(safe)
     .then(go("create",1,0))
+    .expect(safe)
     .then(go("reserve",1,1))
+    .expect(safe)
     .then(go("dispatch",1,2))
+    .expect(safe)
     .then(go("completeOk",1,3))
+    .expect(safe)
     .then(go("inspect",1,4))
+    .expect(safe)
     .expect(safe and cur.head == 4 and cur.phase == "Succeeded")
   run terminal_run = init
     .then(go("acquire",1,0))
+    .expect(safe)
     .then(go("create",1,0))
+    .expect(safe)
     .then(go("reserve",1,1))
+    .expect(safe)
     .then(go("dispatch",1,2))
+    .expect(safe)
     .then(go("complete",1,3))
+    .expect(safe)
     .then(go("close",1,4))
+    .expect(safe)
     .then(go("takeover",2,4))
+    .expect(safe)
     .then(go("damage",2,4))
+    .expect(safe)
     .then(go("inspect",2,4))
+    .expect(safe)
     .expect(safe and cur.head == 4 and cur.phase == "Failed")
 }

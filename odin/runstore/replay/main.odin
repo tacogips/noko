@@ -68,6 +68,7 @@ State :: struct {
 	stamp, predecessor, proposed_stamp: store.Stamp,
 	prev, cur: View,
 	outcome: string,
+	cancel_count: int,
 }
 
 binding :: proc(s: ^State) -> store.Binding { return {s.plan,s.header.identity} }
@@ -209,7 +210,19 @@ damage :: proc(s: ^State) -> bool {
 	return observe(s)
 }
 
-fault_select :: proc "contextless" (dir, pinned: i32) -> store.Reason { return .IO }
+// Public cancellation that fires exactly at the Select sample of a
+// revision-1 append: the five samples before it (selected-image validation,
+// candidate staging and post-sync validation of the 224-byte rev-1 image)
+// pass and the sixth (Select) fires. The attempt has staged and synced a
+// genuine candidate and reports its exact proposed digest in
+// Commit_Result, but selects nothing and does not poison the owner. If the
+// package's sampling points change, the phase/digest assertions at the call
+// sites fail loudly rather than silently selecting.
+cancel_at_select :: proc "contextless" (ctx: rawptr) -> bool {
+	c := cast(^int)ctx
+	c^ += 1
+	return c^ >= 6
+}
 
 apply_step :: proc(s: ^State, x: Input) -> bool {
 	s.prev = s.cur
@@ -256,9 +269,18 @@ apply_step :: proc(s: ^State, x: Input) -> bool {
 		s.cur.acknowledged = int(result.revision)
 		return observe(s)
 	case "beforeSelect":
-		// No successor selected. No proposed digest may authorize dispatch.
+		// Stage the exact Reserve successor through the public append, stop
+		// it before renameat, then resolve its genuine proposed digest:
+		// nothing was selected, so no dispatch authority exists.
+		probe := rs.Command{event={op=.Reserve}}
+		decision := rs.prepare(s.a,s.plan,s.header.identity,s.a.revision,{now_ms=1},probe,s.b)
+		if decision.status != .Prepared { return false }
+		s.cancel_count = 0
+		cancelled, next := store.append(&s.owner,s.token,s.stamp,s.a,binding(s),{now_ms=1},probe,decision.record,nil,nil,s.b,cancel_at_select,&s.cancel_count)
+		if cancelled.status.reason != .Cancelled || cancelled.status.phase != .Select || next != {} { return false }
+		if cancelled.revision != s.stamp.revision+1 || cancelled.digest == {} { return false }
 		res, status := store.resolve(&s.owner,s.token,s.header.identity,s.stamp.revision,s.stamp.digest,
-			s.stamp.revision+1,{0=42})
+			cancelled.revision,cancelled.digest)
 		if res != .Not_Selected || status.reason != .None { return false }
 		s.outcome = "Not_Selected"
 		return observe(s)
@@ -291,7 +313,10 @@ apply_step :: proc(s: ^State, x: Input) -> bool {
 	result: store.Commit_Result
 	next: store.Stamp
 	if x.op == "loseAckMiss" {
-		result, next = store.append_internal(&s.owner,s.token,cursor,s.a,binding(s),{now_ms=1},cmd,decision.record,nil,nil,s.b,false,nil,nil,fault_select)
+		// Public pre-rename cancellation: a genuine candidate is staged and
+		// synced, its exact digest is reported, and nothing is selected.
+		s.cancel_count = 0
+		result, next = store.append(&s.owner,s.token,cursor,s.a,binding(s),{now_ms=1},cmd,decision.record,nil,nil,s.b,cancel_at_select,&s.cancel_count)
 	} else {
 		result, next = store.append(&s.owner,s.token,cursor,s.a,binding(s),{now_ms=1},cmd,decision.record,nil,nil,s.b)
 	}
@@ -301,14 +326,14 @@ apply_step :: proc(s: ^State, x: Input) -> bool {
 		return observe(s)
 	}
 	if x.op == "loseAckMiss" {
-		if result.status.reason != .Unknown_Commit || result.revision != s.stamp.revision+1 { return false }
+		if result.status.reason != .Cancelled || result.status.phase != .Select || result.revision != s.stamp.revision+1 || result.digest == {} { return false }
 		s.predecessor = s.stamp
 		s.proposed_stamp = {}
 		s.proposed_stamp.revision = result.revision
 		s.proposed_stamp.digest = result.digest
 		s.proposed_stamp.identity = s.header.identity
-		// The poisoned owner has no live workspace to observe; the model
-		// view is the unchanged predecessor plus the proposed revision.
+		// Nothing was selected; the model view is the unchanged predecessor
+		// plus the genuine proposed revision, resolved on reopen.
 		s.cur.lost = true
 		s.cur.proposed = int(result.revision)
 		s.outcome = "Lost"
@@ -319,11 +344,23 @@ apply_step :: proc(s: ^State, x: Input) -> bool {
 	s.a,s.b = s.b,s.a
 	if !observe(s) { return false }
 	if x.op == "loseAck" {
+		// The successor was durably selected but its acknowledgement is
+		// lost to the caller. Reopen under the other actor and resolve the
+		// exact predecessor/proposed pair through the public API: the
+		// resolution must be Selected before the model view (lost ack,
+		// acknowledged still at the predecessor) is restored.
+		pred := s.predecessor
 		s.proposed_stamp = next
+		if !release(s) { return false }
+		if !open_owner(s,3-x.actor) { return false }
+		res, status := store.resolve(&s.owner,s.token,s.header.identity,pred.revision,pred.digest,next.revision,next.digest)
+		if status.reason != .None || res != .Selected { return false }
+		if !release(s) { return false }
 		s.cur.lost = true
 		s.cur.proposed = int(next.revision)
+		s.cur.acknowledged = int(pred.revision)
 		s.outcome = "Lost"
-		return release(s)
+		return true
 	}
 	if decision.record.event.op == .Dispatch { s.cur.launches += 1 }
 	s.cur.acknowledged = int(result.revision)

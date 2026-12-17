@@ -64,7 +64,7 @@ def main():
     print("link stale_owner contention-busy1-committed1")
 
     allocfail = run_ok([str(binary), "allocfail", str(evidence)])
-    if "allocfail first_ok" not in allocfail or "leaks=0" not in allocfail:
+    if allocfail.strip() != "allocfail first_ok 2 leaks= 0 bad= 0":
         raise ValueError(f"allocfail mismatch {allocfail!r}")
     print("link allocfail tracking-clean")
 

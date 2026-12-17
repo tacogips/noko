@@ -7,6 +7,13 @@ import "core:sys/posix"
 // Create permanently reserves the ID before selecting its first sealed image.
 // Any failure after rename is indeterminate and revokes the owner and cursor.
 create :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, out: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, stamp: Stamp) {
+ return create_internal(owner, token, header, binding, out, cancel, cancel_ctx)
+}
+
+// Private publication core for create. Package tests inject sync/selection
+// failures through the seams; external callers always get native barriers.
+@(private)
+create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, out: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, sync_fn: Sync_Fn = nil) -> (result: Commit_Result, stamp: Stamp) {
  result.status.phase = .Validate
  active: ^rs.Workspace
  if owner != nil {active = owner.workspace}
@@ -36,7 +43,7 @@ create :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, o
  if staged != .None {result.status.reason = staged; return}
  result.revision, result.digest = summary.revision, summary.digest
  result.status.phase = .Sync
- if reason = prepare_pending(dir, fd, owner.root_device, owner.root_uid, header, summary, cancel, cancel_ctx); reason != .None {
+ if reason = prepare_pending(dir, fd, owner.root_device, owner.root_uid, header, summary, cancel, cancel_ctx, sync_fn); reason != .None {
   if reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
   result.status.reason = reason; return
  }
@@ -76,7 +83,8 @@ create :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, o
  if !journal_absent {result.status.reason = .IO; return}
  if cancel != nil && cancel(cancel_ctx) {result.status.phase = .Select; result.status.reason = .Cancelled; return}
  result.status.phase = .Select
- if native_select(dir, i32(pinned)) != .None {
+ select_reason := select_fn != nil ? select_fn(dir, i32(pinned)) : native_select(dir, i32(pinned))
+ if select_reason != .None {
   owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return
  }
  result.status.phase = .Acknowledge

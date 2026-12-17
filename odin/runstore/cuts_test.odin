@@ -129,15 +129,18 @@ dispatch_takeover_recover_is_ambiguous_and_frozen :: proc(t: ^testing.T) {
  head, stamp2, rebuilt := rebuild(&owner, token2, h, binding, 0, {}, nil, nil, a, b)
  if !testing.expect(t, rebuilt.reason == .None && head != nil && owner.recovery_required) {return}
  if head == b {current, scratch = b, a} else {current, scratch = a, b}
- result, _ := recover(&owner, token2, stamp2, head, binding, {now_ms = 2}, scratch)
- testing.expect(t, result.status.reason == .None && result.outcome == .Committed)
+ result, recovered_stamp := recover(&owner, token2, stamp2, head, binding, {now_ms = 2}, scratch)
+ testing.expect(t, result.status.reason == .None && result.outcome == .Committed && recovered_stamp.revision == stamp2.revision + 1)
  summary, inspected := inspect(&owner, token2, h.identity, 0, {})
- testing.expect(t, inspected.reason == .None && summary.terminal.cause == .Ambiguous && summary.terminal.uncertain_count == 1)
- // Terminal heads are read-only: ordinary work is frozen, never relaunched.
- head2 := head if result.outcome == .Idle else scratch
- denied, _ := append(&owner, token2, stamp2, head2, binding, {now_ms = 3}, rs.Command{event = {op = .Poll}}, {}, nil, nil, current)
- _ = head2
- testing.expect(t, denied.status.reason == .Frozen || denied.status.reason == .Invalid || denied.status.reason == .Stale)
+ testing.expect(t, inspected.reason == .None && summary.revision == recovered_stamp.revision && summary.terminal.cause == .Ambiguous && summary.terminal.uncertain_count == 1)
+ // Terminal heads are read-only: ordinary work against the exact recovered
+ // stamp and workspace is Frozen (not Stale/Invalid), never relaunched, and
+ // the rejection neither poisons the owner nor moves the head.
+ forged := rs.Record{identity = h.identity, expected = recovered_stamp.revision, revision = recovered_stamp.revision + 1, now_ms = 3, event = {op = .Poll}}
+ denied, denied_stamp := append(&owner, token2, recovered_stamp, scratch, binding, {now_ms = 3}, rs.Command{event = {op = .Poll}}, forged, nil, nil, head)
+ testing.expect(t, denied.status.reason == .Frozen && denied_stamp == (Stamp{}) && !owner.poisoned && !owner.recovery_required)
+ summary, inspected = inspect(&owner, token2, h.identity, 0, {})
+ testing.expect(t, inspected.reason == .None && summary.revision == recovered_stamp.revision && summary.terminal.cause == .Ambiguous && summary.terminal.uncertain_count == 1)
 }
 
 @(test)
@@ -220,7 +223,7 @@ copied_owner_handle_is_rejected_without_harming_live_owner :: proc(t: ^testing.T
 failed_appends_do_not_leak_descriptors :: proc(t: ^testing.T) {
  owner: Owner
  token: u64
- root, _, ok := coverage_root(t, &owner, &token, "leak")
+ root, root_meta, ok := coverage_root(t, &owner, &token, "leak")
  if !ok {return}
  defer close(&owner, token)
  defer posix.unlinkat(root, "owner.lock", {})
@@ -244,40 +247,33 @@ failed_appends_do_not_leak_descriptors :: proc(t: ^testing.T) {
  cmd := rs.Command{event = {op = .Reserve}}
  d := rs.prepare(a, plan, h.identity, 1, {now_ms = 1}, cmd, b)
  if !testing.expect(t, d.status == .Prepared) {return}
- // Minimum-of-samples counting: parallel tests may transiently open
- // descriptors, but the settled baseline is the minimum observed count.
- stable_count :: proc() -> (int, int) {
-  count_once :: proc() -> int {
-   d := cuts_opendir("/dev/fd")
-   if d == nil {return -1}
-   defer cuts_closedir(d)
-   n := 0
-   for cuts_readdir(d) != nil {n += 1}
-   return n - 2 // "." and ".."
+ // Count only descriptors aimed at this fixture's own entries (root, run
+ // dir, journal, pending) by device/inode via fstat, so parallel neighbor
+ // fixtures cannot perturb the baseline. A leaked descriptor from a
+ // failed append would raise exactly this count. (macOS readlink on
+ // /dev/fd/<n> returns EINVAL, so inode comparison is the mechanism.)
+ dir_meta, dir_ok := fd_metadata(i32(dir))
+ journal_meta, journal_ok := named_metadata(i32(dir), "journal")
+ pending_meta, pending_ok := named_metadata(i32(dir), "pending")
+ if !testing.expect(t, dir_ok && journal_ok && pending_ok) {return}
+ targets := [4]Metadata{root_meta, dir_meta, journal_meta, pending_meta}
+ own_fd_count :: proc(targets: [4]Metadata) -> int {
+  n := 0
+  for fdno in 0..<1024 {
+   m, open := fd_metadata(i32(fdno))
+   if !open {continue}
+   for target in targets {if m.device == target.device && m.inode == target.inode {n += 1; break}}
   }
-  lo := count_once()
-  hi := lo
-  for _ in 0..<20 {
-   cur := count_once()
-   if cur >= 0 && (lo < 0 || cur < lo) {lo = cur}
-   if cur > hi {hi = cur}
-  }
-  return lo, hi
+  return n
  }
- before, before_hi := stable_count()
+ before := own_fd_count(targets)
+ testing.expect(t, before > 0)
  for _ in 0..<3 {
   denied, _ := append(&owner, token, stamp, a, binding, {now_ms = 1}, cmd, d.record, nil, nil, b)
   testing.expect(t, denied.status.reason == .Policy)
  }
- after, after_hi := stable_count()
- // Exact equality is asserted whenever the process baseline was settled
- // during measurement (the single-threaded gate); under parallel tests
- // neighboring fixtures legitimately hold transient descriptors.
- if before == before_hi && after == after_hi {
-  testing.expect(t, before > 0 && after == before)
- } else {
-  testing.expect(t, before > 0 && after >= 0)
- }
+ after := own_fd_count(targets)
+ testing.expect_value(t, after, before)
 }
 
 @(test)
@@ -441,4 +437,152 @@ selection_barrier_failure_after_rename_resolves_selected :: proc(t: ^testing.T) 
 	testing.expect(t, inspected.reason == .Ownership_Lost)
 	summary, inspected = inspect(&owner, token2, h.identity, 0, {})
 	testing.expect(t, inspected.reason == .None && summary.revision == 2 && summary.digest == failed.digest)
+}
+
+// A real rs.prepare clock-regression record (not a forged record rejected
+// by append) commits a Timeout terminal through the public append path and
+// replays through rebuild.
+@(test)
+clock_regression_prepare_commits_timeout_and_replays :: proc(t: ^testing.T) {
+	owner: Owner
+	token: u64
+	root, _, ok := coverage_root(t, &owner, &token, "clk")
+	if !ok {return}
+	defer close(&owner, token)
+	defer posix.unlinkat(root, "owner.lock", {})
+	defer posix.unlinkat(root, "0000000000000007/journal", {})
+	defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
+	defer posix.close(root)
+	plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+	if !testing.expect(t, code == .None && plan != nil) {return}
+	defer fr.plan_release(&plan)
+	h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 1000000}
+	binding := Binding{plan = plan, identity = h.identity}
+	a, b := new(rs.Workspace), new(rs.Workspace)
+	defer free(a); defer free(b)
+	created, stamp := create(&owner, token, h, binding, a)
+	if !testing.expect(t, created.status.reason == .None) {return}
+	cmd := rs.Command{event = {op = .Reserve}}
+	d := rs.prepare(a, plan, h.identity, 1, {now_ms = 5}, cmd, b)
+	if !testing.expect(t, d.status == .Prepared) {return}
+	saved, stamp2 := append(&owner, token, stamp, a, binding, {now_ms = 5}, cmd, d.record, nil, nil, b)
+	if !testing.expect(t, saved.status.reason == .None && stamp2.revision == 2) {return}
+	// Sample time regresses below the last committed record (now=5): the
+	// pure prepare decision itself yields the Timeout freeze record.
+	poll := rs.Command{event = {op = .Poll}}
+	timed := rs.prepare(b, plan, h.identity, 2, {now_ms = 3}, poll, a)
+	if !testing.expect(t, timed.status == .Prepared) {return}
+	testing.expect(t, timed.record.terminal.cause == .Timeout)
+	saved2, stamp3 := append(&owner, token, stamp2, b, binding, {now_ms = 3}, poll, timed.record, nil, nil, a)
+	if !testing.expect(t, saved2.status.reason == .None && stamp3.revision == 3) {return}
+	summary, inspected := inspect(&owner, token, h.identity, 0, {})
+	testing.expect(t, inspected.reason == .None && summary.revision == 3 && summary.terminal.cause == .Timeout)
+	head, rstamp, rebuilt := rebuild(&owner, token, h, binding, 0, {}, nil, nil, a, b)
+	testing.expect(t, rebuilt.reason == .None && head != nil && head.terminal.cause == .Timeout && rstamp.revision == 3 && rstamp.digest == stamp3.digest)
+	if head != nil {
+		term, output, term_ok := rs.terminal_result(head)
+		testing.expect(t, term_ok && term.cause == .Timeout && output == "")
+	}
+}
+
+// Injected candidate-sync failure on create (package-private seam): the
+// reservation remains, nothing is selected, and resolve_initial/rebuild
+// report Incomplete without poisoning the owner.
+@(test)
+create_sync_failure_leaves_reservation_unresolved :: proc(t: ^testing.T) {
+	owner: Owner
+	token: u64
+	root, _, ok := coverage_root(t, &owner, &token, "csf")
+	if !ok {return}
+	defer close(&owner, token)
+	defer posix.unlinkat(root, "owner.lock", {})
+	defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
+	defer posix.close(root)
+	plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+	if !testing.expect(t, code == .None && plan != nil) {return}
+	defer fr.plan_release(&plan)
+	h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
+	binding := Binding{plan = plan, identity = h.identity}
+	a, b := new(rs.Workspace), new(rs.Workspace)
+	defer free(a); defer free(b)
+	failed, failed_stamp := create_internal(&owner, token, h, binding, a, nil, nil, nil, fault_sync_io)
+	testing.expect(t, failed.status.reason == .IO && failed.revision == 1 && failed_stamp == (Stamp{}) && !owner.poisoned)
+	outcome, status := resolve_initial(&owner, token, h.identity, failed.digest)
+	testing.expect(t, outcome == .Unresolved && status.reason == .Incomplete && !owner.poisoned)
+	head, _, rebuilt := rebuild(&owner, token, h, binding, 0, {}, nil, nil, a, b)
+	testing.expect(t, rebuilt.reason == .Incomplete && head == nil && !owner.poisoned)
+}
+
+// Injected selection failures on create (package-private seam): a failure
+// before renameat selects nothing (resolve_initial Incomplete, ID fenced);
+// a failure after renameat with a lost reply resolves Selected from the
+// exact genuine digest and replays to revision 1.
+@(test)
+create_selection_failure_before_rename_resolves_initial_incomplete :: proc(t: ^testing.T) {
+	owner: Owner
+	token: u64
+	root, _, ok := coverage_root(t, &owner, &token, "csb")
+	if !ok {return}
+	defer close(&owner, token)
+	defer posix.unlinkat(root, "owner.lock", {})
+	defer posix.unlinkat(root, "0000000000000007/pending", {})
+	defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
+	defer posix.close(root)
+	plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+	if !testing.expect(t, code == .None && plan != nil) {return}
+	defer fr.plan_release(&plan)
+	h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
+	binding := Binding{plan = plan, identity = h.identity}
+	a, b := new(rs.Workspace), new(rs.Workspace)
+	defer free(a); defer free(b)
+	failed, failed_stamp := create_internal(&owner, token, h, binding, a, nil, nil, fault_select)
+	testing.expect(t, failed.status.reason == .Unknown_Commit && failed.revision == 1 && failed.digest != {} && failed_stamp == (Stamp{}) && owner.poisoned)
+	testing.expect(t, close(&owner, token).reason == .None)
+	owner = {}
+	root_meta, meta_ok := fd_metadata(i32(root))
+	testing.expect(t, meta_ok)
+	token2, acquired := acquire(&owner, i32(root), root_meta.device, root_meta.inode)
+	if !testing.expect(t, acquired.reason == .None) {return}
+	defer close(&owner, token2)
+	outcome, status := resolve_initial(&owner, token2, h.identity, failed.digest)
+	testing.expect(t, outcome == .Unresolved && status.reason == .Incomplete)
+	head, _, rebuilt := rebuild(&owner, token2, h, binding, 0, {}, nil, nil, a, b)
+	testing.expect(t, rebuilt.reason == .Incomplete && head == nil)
+	// The reserved ID stays fenced: a fresh create of the same ID fails.
+	again, again_stamp := create(&owner, token2, h, binding, a)
+	testing.expect(t, again.status.reason != .None && again_stamp == (Stamp{}))
+}
+
+@(test)
+create_selection_failure_after_rename_resolves_initial_selected :: proc(t: ^testing.T) {
+	owner: Owner
+	token: u64
+	root, _, ok := coverage_root(t, &owner, &token, "csa")
+	if !ok {return}
+	defer posix.unlinkat(root, "owner.lock", {})
+	defer posix.unlinkat(root, "0000000000000007/journal", {})
+	defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
+	defer posix.close(root)
+	plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+	if !testing.expect(t, code == .None && plan != nil) {return}
+	defer fr.plan_release(&plan)
+	h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
+	binding := Binding{plan = plan, identity = h.identity}
+	a, b := new(rs.Workspace), new(rs.Workspace)
+	defer free(a); defer free(b)
+	failed, failed_stamp := create_internal(&owner, token, h, binding, a, nil, nil, fault_select_after_rename)
+	testing.expect(t, failed.status.reason == .Unknown_Commit && failed.revision == 1 && failed.digest != {} && failed_stamp == (Stamp{}) && owner.poisoned && owner.workspace == nil)
+	testing.expect(t, close(&owner, token).reason == .None)
+	owner = {}
+	root_meta, meta_ok := fd_metadata(i32(root))
+	testing.expect(t, meta_ok)
+	token2, acquired := acquire(&owner, i32(root), root_meta.device, root_meta.inode)
+	if !testing.expect(t, acquired.reason == .None) {return}
+	defer close(&owner, token2)
+	outcome, status := resolve_initial(&owner, token2, h.identity, failed.digest)
+	testing.expect(t, outcome == .Selected && status.reason == .None && status.revision == 1)
+	head, rstamp, rebuilt := rebuild(&owner, token2, h, binding, 0, {}, nil, nil, a, b)
+	testing.expect(t, rebuilt.reason == .None && head != nil && head.revision == 1 && rstamp.revision == 1 && rstamp.digest == failed.digest)
+	summary, inspected := inspect(&owner, token2, h.identity, 0, {})
+	testing.expect(t, inspected.reason == .None && summary.revision == 1 && summary.digest == failed.digest)
 }

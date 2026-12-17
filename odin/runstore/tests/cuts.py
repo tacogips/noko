@@ -100,7 +100,12 @@ def complete(binary, evidence):
 if __name__ == "__main__":
     binary = Path(sys.argv[1])
     evidence = Path(sys.argv[2])
-    for kill_after in (3, 9):
+    # Deterministic ack-boundary kills spanning create (1), the seed
+    # Reserve/Dispatch/Complete wave (3, 9), and the final pre-terminal
+    # revision (30). Each reopen must land in [last_ack, last_ack+1]:
+    # never below an acknowledged revision, never more than the single
+    # in-flight successor past it.
+    for kill_after in (1, 3, 9, 30):
         last, rev, term, ok = check(binary, evidence, kill_after)
         print(f"cut kill_after={kill_after} last_ack={last} reopened={rev} terminal={term}")
         if not ok:

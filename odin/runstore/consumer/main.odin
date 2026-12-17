@@ -44,7 +44,7 @@ run_allocfail :: proc(src: string) {
 	bad := len(tracking.bad_free_array)
 	check(first_ok > 0, "allocfail-never-succeeds")
 	check(leaks == 0 && bad == 0, "allocfail-leaks")
-	fmt.println("allocfail first_ok", first_ok, "leaks=0")
+	fmt.println("allocfail first_ok", first_ok, "leaks=", leaks, "bad=", bad)
 }
 
 check :: proc(ok: bool, name: string) {
@@ -68,6 +68,14 @@ vectors :: proc() {
 		size, ok := store.image_size(i)
 		fmt.println(i,ok,size)
 	}
+}
+
+// Fires at the sixth cancel sample of a revision-1 append (the Select
+// sample, after staging and post-sync validation), mirroring replay.
+cancel_at_select :: proc "contextless" (ctx: rawptr) -> bool {
+	c := cast(^int)ctx
+	c^ += 1
+	return c^ >= 6
 }
 
 loop_reader :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (int, store.Reason) {
@@ -186,19 +194,19 @@ main :: proc() {
 		return
 	}
 	if mode == "pubstage" {
-		// Stage and sync a candidate, then die before rename: the selected
-		// head must remain revision 1 with the candidate unpromoted.
+		// Interrupt a real store.append after staging+sync and before
+		// renameat (public cancellation at the Select phase): a genuine
+		// sealed candidate for revision 2 remains as pending, unpromoted,
+		// and the selected head stays revision 1.
 		result, stamp := store.create(&owner,token,h,bind,a)
 		check(result.status.reason == .None && stamp.revision == 1,"pubstage-create")
-		dirfd := posix.openat(fd,"0000000000000007",{.DIRECTORY,.NOFOLLOW})
-		check(dirfd >= 0,"pubstage-dir")
-		pend := posix.openat(dirfd,"pending",{.CREAT,.EXCL,.RDWR,.CLOEXEC},transmute(posix.mode_t)u16(0o600))
-		check(pend >= 0,"pubstage-pending")
-		junk := transmute([]u8)string("staged-candidate")
-		check(posix.pwrite(pend,&junk[0],len(junk),0) == len(junk),"pubstage-write")
-		check(posix.fsync(pend) == .OK,"pubstage-sync")
-		check(posix.fsync(dirfd) == .OK,"pubstage-dirsync")
-		check(posix.close(pend) == .OK && posix.close(dirfd) == .OK,"pubstage-close")
+		cmd := rs.Command{event={op=.Reserve}}
+		d := rs.prepare(a,plan,h.identity,1,{now_ms=1},cmd,b)
+		check(d.status == .Prepared,"pubstage-prepare")
+		cancel_count := 0
+		stopped, next := store.append(&owner,token,stamp,a,bind,{now_ms=1},cmd,d.record,nil,nil,b,cancel_at_select,&cancel_count)
+		check(stopped.status.reason == .Cancelled && stopped.status.phase == .Select && next == {},"pubstage-append")
+		check(stopped.revision == 2 && stopped.digest != {},"pubstage-proposed")
 		fmt.println("staged 1")
 		posix._exit(0)
 	}
@@ -212,6 +220,8 @@ main :: proc() {
 		defer posix.close(dirfd)
 		pinfo: posix.stat_t
 		pending := 1 if posix.fstatat(dirfd,"pending",&pinfo,{.SYMLINK_NOFOLLOW}) == .OK else 0
+		expected_size, size_ok := store.image_size(2)
+		check(pending == 1 && size_ok && u64(pinfo.st_size) == expected_size,"pubcheck-pending-size")
 		fmt.println("head 1 pending",pending)
 		return
 	}

@@ -3,8 +3,10 @@ package runstore
 import rs "../runstate"
 import "core:sys/posix"
 
-// One candidate synchronization: file flush plus volume flush. Tests inject
-// failures through this seam; production always uses native_pre_sync.
+// One candidate synchronization: file flush plus volume flush. Package
+// tests inject failures through this seam; production always uses
+// native_pre_sync. Private so external importers cannot skip the barriers.
+@(private)
 Sync_Fn :: #type proc "contextless" (fd: i32) -> Reason
 
 @(private)

@@ -4,8 +4,10 @@ import rs "../runstate"
 import "core:mem"
 import "core:sys/posix"
 
-// Selection is rename plus both post-rename barriers. Tests inject failures
-// through this seam; production always uses native_select.
+// Selection is rename plus both post-rename barriers. Package tests inject
+// failures through this seam; production always uses native_select. The type
+// is private so no external importer can substitute a no-op selection.
+@(private)
 Select_Fn :: #type proc "contextless" (dir, pinned: i32) -> Reason
 
 @(private)
@@ -25,8 +27,11 @@ append :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, 
  return append_internal(owner, token, stamp, current, binding, sample, command, record, reader, ctx, scratch, false, cancel, cancel_ctx)
 }
 
-// Exported only so the replay harness can inject selection failures;
-// production callers must use append.
+// Private publication core shared by append and recover. Package tests
+// inject selection failures through select_fn; external callers can only
+// reach it through append/recover, which enforce the Recover/Exhausted
+// guards and the takeover recovery fence.
+@(private)
 append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding, sample: rs.Sample, command: rs.Command, record: rs.Record, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Workspace, recovery: bool, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil) -> (result: Commit_Result, successor: Stamp) {
  result.status.phase = .Validate
  active: ^rs.Workspace
