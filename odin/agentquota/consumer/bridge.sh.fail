@@ -1,0 +1,11 @@
+#!/bin/sh
+# Emit plausible quota data before failing: no failed process may publish it.
+printf '%s' '{"five_hour":{"utilization":1}}'
+case "$2" in
+ claude) exit 10 ;;
+ codex) exit 11 ;;
+ gemini) exit 12 ;;
+ antigravity) exit 13 ;;
+ muse) exit 42 ;;
+ *) exit 1 ;;
+esac
