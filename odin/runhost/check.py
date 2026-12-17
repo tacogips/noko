@@ -106,7 +106,8 @@ def stage_quint_test():
     found = sorted(out.glob("*_run.itf.json"))
     want = {"happy_run", "noack_run", "crash_after_start_run", "crash_reserved_run",
             "stale_reply_run", "refuse_start_run", "double_consume_run", "cancel_run",
-            "lost_reply_run", "fanout_run", "expiry_run", "takeover_run"}
+            "lost_reply_run", "fanout_run", "fanout_overlap_run", "expiry_run",
+            "takeover_run"}
     names = {p.name[: -len(".itf.json")] for p in found}
     state["directed"] = found
     return note("quint-test-traces", names == want,
@@ -365,9 +366,18 @@ def stage_external_visibility():
                  ["odin", "build", ok_dir, "-vet", "-o:none", f"-out:{WORK}/probe-ok-bin"])
     leak_dir = WORK / "probe-leak"
     leak_dir.mkdir(parents=True, exist_ok=True)
+    leak_names = ["advance", "deliver", "do_append", "dispatch_one", "drive",
+                  "Session", "stage_result", "place_cancel_marker", "walk_root",
+                  "open_named_dir", "make_host_dir", "write_immutable",
+                  "read_private_file", "EINTR", "ENOENT", "EEXIST", "EBADF",
+                  "ENOTDIR", "ELOOP", "Fullsync_Cmd", "native_write",
+                  "native_snapshot", "native_arm", "native_disarm",
+                  "native_signalled", "native_wait", "native_now", "native_boot",
+                  "native_platform", "driver_barrier_value", "RUNHOST_DRIVER"]
+    refs = "\n".join(f"\t_ = runhost.{n}" for n in leak_names)
     (leak_dir / "main.odin").write_text(
         'package main\nimport runhost "' + probe_rel + '"\n'
-        'main :: proc() { _ = runhost.advance; _ = runhost.walk_root; _ = runhost.Session }\n')
+        'main :: proc() {\n' + refs + '\n}\n')
     leak_log = WORK / "visibility-leak-probe.log"
     print(f"== visibility-leak-probe: odin build {leak_dir}", flush=True)
     with leak_log.open("w") as fh:
@@ -378,7 +388,7 @@ def stage_external_visibility():
     results.append(("visibility-leak-probe", not leaked, r.returncode, str(leak_log)))
     print(f"   exit={r.returncode} log={leak_log} {'ok' if not leaked else 'FAILED'}", flush=True)
     return note("visibility-probe", good and not leaked,
-                "public probe compiles; advance/walk_root/Session probe refused") and good
+                "public probe compiles; internal-helper probe refused") and good
 
 
 def stage_semantic_controls():
@@ -402,37 +412,52 @@ def stage_semantic_controls():
         raise KeyError(pred)
 
     def mutate_ack_missing(t):
-        i = first_state(t, lambda s: s["inp"]["op"] == "dispatch" and s["acc"])
-        t["states"][i]["st"]["acks"] = {"#bigint": "1"}
-        return i, "acks", "1", "0"
+        # noack_run step 2: the start after an unacknowledged dispatch
+        # must be refused by consume_start (no right was minted).
+        i = first_state(t, lambda s: s["inp"]["op"] == "start" and not s["acc"])
+        t["states"][i]["acc"] = True
+        t["states"][i]["st"]["launches"] = {"#bigint": "1"}
+        return i, "acc", "true", "false"
 
     def mutate_stale(t):
-        i = first_state(t, lambda s: s["inp"]["op"] == "reply" and not s["acc"])
+        # crash_reserved_run: the reply carrying the pre-recovery
+        # attempt (envAttempt 1 vs live attempt 2) must be fenced by
+        # matches_reply.
+        i = first_state(t, lambda s: s["inp"]["op"] == "reply" and not s["acc"]
+                        and itf_value(s["inp"]["envAttempt"]) == 1)
         t["states"][i]["acc"] = True
         return i, "acc", "true", "false"
 
     def mutate_double_consume(t):
-        i = first_state(t, lambda s: s["inp"]["op"] == "start" and s["acc"])
+        # double_consume_run step 3: the second start of the same
+        # spent right must be refused by consume_start.
+        starts = [j for j, s in enumerate(t["states"])
+                  if itf_value(s)["inp"]["op"] == "start"]
+        i = starts[1]
         real = itf_value(t["states"][i]["st"]["launches"])
+        t["states"][i]["acc"] = True
         t["states"][i]["st"]["launches"] = {"#bigint": str(real + 1)}
-        return i, "launches", str(real + 1), str(real)
+        return i, "acc", "true", "false"
 
     def mutate_join(t):
-        # fanout_run: claim the join landed before both items settled.
+        # fanout_overlap_run: at the accepted join, claim the swapped
+        # output; production rs join assembly emits authored order.
         i = first_state(t, lambda s: s["inp"]["op"] == "join" and s["acc"])
-        t["states"][i - 1]["st"]["joined"] = True
-        return i - 1, "joined", "true", "false"
+        t["states"][i]["st"]["joinOut"] = "right,left"
+        return i, "joinOut", "right,left", "left,right"
 
     def mutate_expiry(t):
+        # expiry_run step 2: now == deadline must refuse via the
+        # production fr.remaining_ms equality boundary.
         i = first_state(t, lambda s: s["inp"]["op"] == "start" and s["inp"]["now"] >= s["st"]["deadline"] and not s["acc"])
         t["states"][i]["acc"] = True
         return i, "acc", "true", "false"
 
     cases = [
         ("missing-ack", "noack_run", mutate_ack_missing),
-        ("stale-attempt", "stale_reply_run", mutate_stale),
+        ("stale-attempt", "crash_reserved_run", mutate_stale),
         ("double-consume", "double_consume_run", mutate_double_consume),
-        ("reordered-join", "fanout_run", mutate_join),
+        ("reordered-join", "fanout_overlap_run", mutate_join),
         ("expiry-equality", "expiry_run", mutate_expiry),
     ]
     ok = True

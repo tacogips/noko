@@ -3,10 +3,13 @@ package main
 // ITF replay runner for odin/runhost/model.qnt (design.md, "Review and
 // executable obligations"). Each trace row decodes the operation and its
 // inputs once and the expected observables once. Start attempts run
-// through the production runhost.consume_start and replies through the
-// production runhost.matches_reply on values this runner owns; dispatch
-// minting, crash and recovery replicate the coordinator's state updates
-// in coordinator.odin (dispatch_one, drive) around those pure decisions.
+// through the production runhost.consume_start with remaining time
+// computed by the production fr.remaining_ms, replies through the
+// production runhost.matches_reply, and a successful join through the
+// production runstate ordered join assembly (rs.prepare over a real
+// fanout plan, settling item 1 before item 0). Dispatch minting, crash
+// and recovery replicate the coordinator's state updates in
+// coordinator.odin (dispatch_one, drive) around those pure decisions.
 // Actual observables are read only from this runner's state; no expected
 // field is ever copied into it. Malformed traces, unknown operations,
 // missing or surplus fields, out-of-alphabet integers and empty traces
@@ -16,6 +19,7 @@ package main
 import "core:mem"
 import "core:os"
 import q "../../../vendor/raven/quint-odin"
+import fr "../../flowrun"
 import rs "../../runstate"
 import runhost ".."
 
@@ -26,12 +30,17 @@ INP_FIELDS := [?]string {
 	"envAttempt", "envGen", "envOwner", "envRev",
 }
 ST_FIELDS := [?]string {
-	"term", "cause", "phase", "attempt", "gen", "owner", "rev",
-	"rightPresent", "rightSpent", "replyOut", "inUse",
-	"launches", "acks", "settled", "uncertain",
-	"item", "settled0", "settled1", "joined", "now", "lastMs", "deadline",
+	"term", "cause", "owner", "revCtr", "genCtr",
+	"ph0", "ph1", "att0", "att1", "gen0", "gen1", "rev0", "rev1",
+	"rp0", "rp1", "rsp0", "rsp1", "ro0", "ro1", "iu0", "iu1",
+	"launches", "acks", "settled0", "settled1",
+	"out0", "out1", "joined", "joinOut", "uncertain",
+	"now", "lastMs", "deadline",
 }
-FZ_FIELDS := [?]string{"set", "cause", "launches", "acks", "settled", "uncertain", "joined"}
+FZ_FIELDS := [?]string {
+	"set", "cause", "launches", "acks",
+	"settled0", "settled1", "joined", "joinOut", "uncertain",
+}
 
 Action_Init :: struct {
 	owner: i64,
@@ -73,39 +82,55 @@ Action :: union {
 }
 
 Expected :: struct {
-	acc, eff_has:                     bool,
-	term, right_present, right_spent: bool,
-	reply_out, in_use, settled:       bool,
-	settled0, settled1, joined:       bool,
-	uncertain:                        bool,
-	cause, phase:                     string,
-	attempt, gen, owner, rev:         i64,
-	item, now, last_ms, deadline:     i64,
-	launches, acks:                   i64,
+	acc, eff_has: bool,
+	term:         bool,
+	cause:        string,
+	owner:        i64,
+	rev_ctr:      i64,
+	gen_ctr:      i64,
+	ph0, ph1:     string,
+	att0, att1:   i64,
+	gen0, gen1:   i64,
+	rev0, rev1:   i64,
+	rp0, rp1:     bool,
+	rsp0, rsp1:   bool,
+	ro0, ro1:     bool,
+	iu0, iu1:     bool,
+	launches:     i64,
+	acks:         i64,
+	settled0:     bool,
+	settled1:     bool,
+	out0, out1:   string,
+	joined:       bool,
+	join_out:     string,
+	uncertain:    bool,
+	now:          i64,
+	last_ms:      i64,
+	deadline:     i64,
 }
 
 State :: struct {
 	term:        bool,
 	cause:       string,
-	phase:       string, // reserved | dispatched | settled
-	attempt:     i64,
-	gen:         i64,
 	owner:       i64,
-	rev:         i64,
-	right:       runhost.Right,
-	reply_out:   bool,
-	in_use:      bool,
+	rev_ctr:     i64,
+	gen_ctr:     i64,
+	ph:          [2]string,
+	att:         [2]i64,
+	gen:         [2]i64,
+	rev:         [2]i64,
+	right:       [2]runhost.Right,
+	in_use:      [2]bool,
 	launches:    i64,
 	acks:        i64,
-	item:        i64,
-	settled0:    bool,
-	settled1:    bool,
+	settled:     [2]bool,
+	out:         [2]string,
 	joined:      bool,
+	join_out:    string,
+	uncertain:   bool,
 	now:         i64,
 	last_ms:     i64,
 	deadline:    i64,
-	settled:     bool,
-	uncertain:   bool,
 	acc:         bool,
 	eff_has:     bool,
 	initialized: bool,
@@ -234,27 +259,122 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
 	q.require_exact_fields(st, ST_FIELDS[:]) or_return
 	e.term = q.expect_bool(q.field_value(st, "term")) or_return
 	e.cause = q.expect_string(q.field_value(st, "cause")) or_return
-	e.phase = q.expect_string(q.field_value(st, "phase")) or_return
-	e.attempt = ranged(q.field_value(st, "attempt"), 0, 4, "attempt outside the model alphabet") or_return
-	e.gen = ranged(q.field_value(st, "gen"), 0, 8, "gen outside the model alphabet") or_return
 	e.owner = ranged(q.field_value(st, "owner"), 0, 9, "owner outside the model alphabet") or_return
-	e.rev = ranged(q.field_value(st, "rev"), 0, 20, "rev outside the model alphabet") or_return
-	e.right_present = q.expect_bool(q.field_value(st, "rightPresent")) or_return
-	e.right_spent = q.expect_bool(q.field_value(st, "rightSpent")) or_return
-	e.reply_out = q.expect_bool(q.field_value(st, "replyOut")) or_return
-	e.in_use = q.expect_bool(q.field_value(st, "inUse")) or_return
+	e.rev_ctr = ranged(q.field_value(st, "revCtr"), 0, 20, "revCtr outside the model alphabet") or_return
+	e.gen_ctr = ranged(q.field_value(st, "genCtr"), 0, 8, "genCtr outside the model alphabet") or_return
+	e.ph0 = q.expect_string(q.field_value(st, "ph0")) or_return
+	e.ph1 = q.expect_string(q.field_value(st, "ph1")) or_return
+	e.att0 = ranged(q.field_value(st, "att0"), 0, 4, "att0 outside the model alphabet") or_return
+	e.att1 = ranged(q.field_value(st, "att1"), 0, 4, "att1 outside the model alphabet") or_return
+	e.gen0 = ranged(q.field_value(st, "gen0"), 0, 8, "gen0 outside the model alphabet") or_return
+	e.gen1 = ranged(q.field_value(st, "gen1"), 0, 8, "gen1 outside the model alphabet") or_return
+	e.rev0 = ranged(q.field_value(st, "rev0"), 0, 20, "rev0 outside the model alphabet") or_return
+	e.rev1 = ranged(q.field_value(st, "rev1"), 0, 20, "rev1 outside the model alphabet") or_return
+	e.rp0 = q.expect_bool(q.field_value(st, "rp0")) or_return
+	e.rp1 = q.expect_bool(q.field_value(st, "rp1")) or_return
+	e.rsp0 = q.expect_bool(q.field_value(st, "rsp0")) or_return
+	e.rsp1 = q.expect_bool(q.field_value(st, "rsp1")) or_return
+	e.ro0 = q.expect_bool(q.field_value(st, "ro0")) or_return
+	e.ro1 = q.expect_bool(q.field_value(st, "ro1")) or_return
+	e.iu0 = q.expect_bool(q.field_value(st, "iu0")) or_return
+	e.iu1 = q.expect_bool(q.field_value(st, "iu1")) or_return
 	e.launches = ranged(q.field_value(st, "launches"), 0, 8, "launches outside the model alphabet") or_return
 	e.acks = ranged(q.field_value(st, "acks"), 0, 8, "acks outside the model alphabet") or_return
-	e.settled = q.expect_bool(q.field_value(st, "settled")) or_return
-	e.uncertain = q.expect_bool(q.field_value(st, "uncertain")) or_return
-	e.item = ranged(q.field_value(st, "item"), 0, 1, "item outside the model alphabet") or_return
 	e.settled0 = q.expect_bool(q.field_value(st, "settled0")) or_return
 	e.settled1 = q.expect_bool(q.field_value(st, "settled1")) or_return
+	e.out0 = q.expect_string(q.field_value(st, "out0")) or_return
+	e.out1 = q.expect_string(q.field_value(st, "out1")) or_return
 	e.joined = q.expect_bool(q.field_value(st, "joined")) or_return
+	e.join_out = q.expect_string(q.field_value(st, "joinOut")) or_return
+	e.uncertain = q.expect_bool(q.field_value(st, "uncertain")) or_return
 	e.now = ranged(q.field_value(st, "now"), 0, 200, "now outside the model alphabet") or_return
 	e.last_ms = ranged(q.field_value(st, "lastMs"), 0, 200, "lastMs outside the model alphabet") or_return
 	e.deadline = ranged(q.field_value(st, "deadline"), 0, 200, "deadline outside the model alphabet") or_return
 	return
+}
+
+// Production ordered-join oracle, computed once per process through the
+// real rs.prepare transitions over a literal fanout plan: seed, reserve
+// both children, dispatch both, settle item 1 before item 0. The join
+// assembly in rs (join_items) must emit authored order regardless of
+// completion order. Returns the joined input bytes, or "" on any
+// production refusal (which then mismatches every joined expectation).
+prod_join_buf: [64]u8
+prod_join_n: int
+prod_join_done: bool
+
+prod_join_out :: proc() -> string {
+	if prod_join_done {
+		return string(prod_join_buf[:prod_join_n])
+	}
+	prod_join_done = true
+	a := context.allocator
+	src := transmute([]u8)string(`{"format":"noko-local-v1","id":"t","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"copy","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"copy"},{"id":"end","nodeId":"copy"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`)
+	plan, pcode := fr.plan_compile(src, a)
+	if pcode != .None || plan == nil {
+		return ""
+	}
+	defer fr.plan_release(&plan)
+	ws_a, ea := new(rs.Workspace, a)
+	ws_b, eb := new(rs.Workspace, a)
+	if ea != nil || eb != nil {
+		return ""
+	}
+	defer free(ws_a, a)
+	defer free(ws_b, a)
+	id: rs.Identity
+	id.run_id = 7
+	id.definition[0] = 1
+	id.policy[0] = 2
+	header := rs.Header{identity = id, limit = 10, start_ms = 0, deadline_ms = 100000}
+	if !rs.create(ws_a, plan, header) {
+		return ""
+	}
+	head, scratch := ws_a, ws_b
+	apply :: proc(head: ^rs.Workspace, scratch: ^rs.Workspace, plan: ^fr.Plan, id: rs.Identity, cmd: rs.Command) -> bool {
+		dec := rs.prepare(head, plan, id, head.revision, {now_ms = 1000}, cmd, scratch)
+		return dec.status == .Prepared
+	}
+	swap :: proc(head: ^rs.Workspace, scratch: ^rs.Workspace) -> (^rs.Workspace, ^rs.Workspace) {
+		return scratch, head
+	}
+	step := rs.Command{event = {op = .Reserve}}
+	if !apply(head, scratch, plan, id, step) { return "" }
+	head, scratch = swap(head, scratch)
+	seed_key := head.active[0].key
+	if !apply(head, scratch, plan, id, {event = {op = .Dispatch, key = seed_key}}) { return "" }
+	head, scratch = swap(head, scratch)
+	if !apply(head, scratch, plan, id, {event = {op = .Complete, key = seed_key, outcome = .Success}}) { return "" }
+	head, scratch = swap(head, scratch)
+	if !apply(head, scratch, plan, id, {event = {op = .Reserve}}) { return "" }
+	head, scratch = swap(head, scratch)
+	if !apply(head, scratch, plan, id, {event = {op = .Reserve}}) { return "" }
+	head, scratch = swap(head, scratch)
+	if head.active_n != 2 {
+		return ""
+	}
+	k0, k1 := head.active[0].key, head.active[1].key
+	if !apply(head, scratch, plan, id, {event = {op = .Dispatch, key = k0}}) { return "" }
+	head, scratch = swap(head, scratch)
+	if !apply(head, scratch, plan, id, {event = {op = .Dispatch, key = k1}}) { return "" }
+	head, scratch = swap(head, scratch)
+	// Settle the later item first: the join must still be authored order.
+	if !apply(head, scratch, plan, id, {event = {op = .Complete, key = k1, outcome = .Success}}) { return "" }
+	head, scratch = swap(head, scratch)
+	if !apply(head, scratch, plan, id, {event = {op = .Complete, key = k0, outcome = .Success}}) { return "" }
+	head, scratch = swap(head, scratch)
+	joined := rs.input_view(head)
+	if len(joined) > len(prod_join_buf) {
+		return ""
+	}
+	prod_join_n = copy(prod_join_buf[:], joined)
+	// The model records the ordered join as the comma-joined authored
+	// item list; map the production JSON array spelling onto it. Any
+	// other production output passes through raw and mismatches.
+	if string(prod_join_buf[:prod_join_n]) == `["left","right"]` {
+		prod_join_n = copy(prod_join_buf[:], "left,right")
+	}
+	return string(prod_join_buf[:prod_join_n])
 }
 
 apply_init :: proc(s: ^State, action: Action) -> bool {
@@ -263,8 +383,9 @@ apply_init :: proc(s: ^State, action: Action) -> bool {
 		return false
 	}
 	s^ = State{
-		cause = "none", phase = "reserved", attempt = 1, gen = 1,
-		owner = act.owner, rev = 10, deadline = 100, acc = true, initialized = true,
+		cause = "none", owner = act.owner, rev_ctr = 10, gen_ctr = 1,
+		ph = {"reserved", "none"}, att = {1, 1}, gen = {1, 1}, rev = {10, 10},
+		deadline = 100, acc = true, initialized = true,
 	}
 	return true
 }
@@ -279,43 +400,51 @@ apply_step :: proc(s: ^State, action: Action) -> bool {
 	case Action_Init:
 		return false
 	case Action_Dispatch:
-		settled_item := act.item == 0 && s.settled0 || act.item != 0 && s.settled1
-		if s.term || (s.phase != "reserved" && s.phase != "settled") || settled_item || s.rev >= 18 {
+		it := int(act.item)
+		if s.term || s.ph[it] == "dispatched" || s.settled[it] || s.rev_ctr >= 18 ||
+		   (it == 0 && s.ph[0] != "reserved") || (it == 1 && s.ph[1] != "none") {
 			return true
 		}
-		s.phase = "dispatched"
-		s.item = act.item
-		s.settled = false
-		s.rev += 1
+		s.ph[it] = "dispatched"
+		s.rev_ctr += 1
+		s.rev[it] = s.rev_ctr
 		if act.ack {
 			s.acks += 1
-			s.right = {
-				key               = key_of(s.attempt, act.item),
+			s.right[it] = {
+				key               = key_of(s.att[it], act.item),
 				owner_token       = u64(s.owner),
-				slot_generation   = u64(s.gen),
-				dispatch_revision = u64(s.rev),
+				slot_generation   = u64(s.gen[it]),
+				dispatch_revision = u64(s.rev[it]),
 				present           = true,
 			}
-			s.in_use = true
+			s.in_use[it] = true
+		} else {
+			s.right[it] = {}
+			s.in_use[it] = false
 		}
+		s.right[it].spent = false
 		s.acc = true
 	case Action_Start:
+		it := int(act.item)
+		// Remaining time is the production fr.remaining_ms computation
+		// (start 0, budget deadline) plus the last_ms regression guard,
+		// exactly as rs.decide_priority folds it.
+		_, rem_ok := fr.remaining_ms(0, u64(act.now), u64(s.deadline))
 		obs := runhost.Start_Observation{
 			live_key          = key_of(act.obs_attempt, act.item),
-			has_live          = s.phase == "dispatched",
+			has_live          = s.ph[it] == "dispatched",
 			dispatch_revision = u64(act.obs_rev),
 			owner_ok          = act.owner_ok,
 			has_authority       = act.has_auth,
 			cancelled         = act.cancelled,
 			clock_ok          = act.clock_ok,
-			remaining_ok      = act.rem_ok && act.now >= s.last_ms && act.now < s.deadline && act.item == s.item,
+			remaining_ok      = act.rem_ok && rem_ok && act.now >= s.last_ms && act.now < s.deadline,
 			terminal          = s.term,
 		}
-		right := s.right
+		right := s.right[it]
 		if runhost.consume_start(&right, obs) {
-			s.right = right
+			s.right[it] = right
 			s.launches += 1
-			s.reply_out = true
 			s.now = act.now
 			if act.now > s.last_ms {
 				s.last_ms = act.now
@@ -324,28 +453,32 @@ apply_step :: proc(s: ^State, action: Action) -> bool {
 			s.eff_has = true
 		}
 	case Action_Reply:
+		it := int(act.item)
 		slot := runhost.Slot{
-			generation        = u64(s.gen),
+			generation        = u64(s.gen[it]),
 			owner_token       = u64(s.owner),
-			right             = s.right,
-			reply_outstanding = s.reply_out,
-			in_use            = s.in_use,
+			right             = s.right[it],
+			reply_outstanding = s.right[it].spent,
+			in_use            = s.in_use[it],
 		}
-		active: [1]rs.Active
+		active: [2]rs.Active
 		n := 0
-		// A terminal head holds no Dispatched active entry in
+		// A terminal head holds no Dispatched active entries in
 		// production (rs.active_view), even though the model's
-		// committed phase stays "dispatched" after a freeze.
-		if s.phase == "dispatched" && !s.term {
-			active[0] = {
-				key               = key_of(s.attempt, s.item),
-				phase             = .Dispatched,
-				reservation_revision = u64(s.rev - 1),
-				dispatch_revision = u64(s.rev),
+		// committed phases stay "dispatched" after a freeze.
+		if !s.term {
+			for j in 0 ..< 2 {
+				if s.ph[j] == "dispatched" {
+					active[n] = {
+						key               = key_of(s.att[j], i64(j)),
+						phase             = .Dispatched,
+						reservation_revision = u64(s.rev[j] - 1),
+						dispatch_revision = u64(s.rev[j]),
+					}
+					n += 1
+				}
 			}
-			n = 1
 		}
-		_ = act.item
 		env := runhost.Envelope{
 			slot_generation   = u64(act.env_gen),
 			owner_token       = u64(act.env_owner),
@@ -354,44 +487,40 @@ apply_step :: proc(s: ^State, action: Action) -> bool {
 		}
 		if runhost.matches_reply(slot, active[:n], env) {
 			s.acc = true
-			s.in_use = false
-			s.reply_out = false
+			s.in_use[it] = false
 			if act.outcome == "lost" {
 				s.term = true
 				s.cause = "ambiguous"
 				s.uncertain = true
 			} else {
-				s.phase = "settled"
-				s.settled = true
-				if s.item == 0 {
-					s.settled0 = true
-				} else {
-					s.settled1 = true
-				}
-				s.right = {}
+				s.ph[it] = "settled"
+				s.settled[it] = true
+				s.out[it] = "left" if it == 0 else "right"
+				s.right[it] = {}
 			}
 		}
 	case Action_Crash:
-		if s.term || (s.phase != "dispatched" && s.phase != "reserved") {
+		if s.term || (s.ph[0] != "dispatched" && s.ph[0] != "reserved" && s.ph[1] != "dispatched") {
 			return true
 		}
 		s.right = {}
-		s.in_use = false
-		s.reply_out = false
+		s.in_use = {}
 		s.acc = true
 	case Action_Recover:
 		if s.term {
 			return true
 		}
-		if s.phase == "dispatched" {
+		if s.ph[0] == "dispatched" || s.ph[1] == "dispatched" {
 			s.term = true
 			s.cause = "ambiguous"
 			s.uncertain = true
 			s.acc = true
-		} else if s.phase == "reserved" && s.attempt < 3 {
-			s.attempt += 1
-			s.rev += 1
-			s.gen += 1
+		} else if s.ph[0] == "reserved" && s.att[0] < 3 {
+			s.att[0] += 1
+			s.rev_ctr += 1
+			s.rev[0] = s.rev_ctr
+			s.gen_ctr += 1
+			s.gen[0] = s.gen_ctr
 			s.acc = true
 		}
 	case Action_Stop:
@@ -400,31 +529,33 @@ apply_step :: proc(s: ^State, action: Action) -> bool {
 		}
 		s.term = true
 		s.cause = act.cause
-		if s.phase == "dispatched" {
+		if s.ph[0] == "dispatched" || s.ph[1] == "dispatched" {
 			s.uncertain = true
 		}
-		s.right.present = false
-		s.in_use = false
-		s.reply_out = false
+		s.right[0].present = false
+		s.right[1].present = false
+		s.in_use = {}
 		s.acc = true
 	case Action_Finish:
-		if !s.term && s.phase == "settled" {
+		if !s.term && s.settled[0] && (s.ph[1] == "none" || s.settled[1]) {
 			s.term = true
 			s.cause = "succeeded"
 			s.acc = true
 		}
 	case Action_Join:
-		if !s.term && !s.joined && s.settled0 && s.settled1 {
+		if !s.term && !s.joined && s.settled[0] && s.settled[1] {
 			s.joined = true
+			s.join_out = prod_join_out()
 			s.acc = true
 		}
 	case Action_Takeover:
-		if !s.term && act.owner != s.owner && s.gen < 4 {
+		if !s.term && act.owner != s.owner && s.gen_ctr < 4 {
 			s.owner = act.owner
-			s.gen += 1
+			s.gen_ctr += 1
+			s.gen[0] = s.gen_ctr
+			s.gen[1] = s.gen_ctr
 			s.right = {}
-			s.in_use = false
-			s.reply_out = false
+			s.in_use = {}
 			s.acc = true
 		}
 	}
@@ -436,23 +567,36 @@ compare :: proc(s: ^State, expected: Expected, diffs: ^[dynamic]q.Field_Diff) ->
 	ok = q.check_field(diffs, "effHas", expected.eff_has, s.eff_has) && ok
 	ok = q.check_field(diffs, "term", expected.term, s.term) && ok
 	ok = q.check_field(diffs, "cause", expected.cause, s.cause) && ok
-	ok = q.check_field(diffs, "phase", expected.phase, s.phase) && ok
-	ok = q.check_field(diffs, "attempt", expected.attempt, s.attempt) && ok
-	ok = q.check_field(diffs, "gen", expected.gen, s.gen) && ok
 	ok = q.check_field(diffs, "owner", expected.owner, s.owner) && ok
-	ok = q.check_field(diffs, "rev", expected.rev, s.rev) && ok
-	ok = q.check_field(diffs, "rightPresent", expected.right_present, s.right.present) && ok
-	ok = q.check_field(diffs, "rightSpent", expected.right_spent, s.right.spent) && ok
-	ok = q.check_field(diffs, "replyOut", expected.reply_out, s.reply_out) && ok
-	ok = q.check_field(diffs, "inUse", expected.in_use, s.in_use) && ok
+	ok = q.check_field(diffs, "revCtr", expected.rev_ctr, s.rev_ctr) && ok
+	ok = q.check_field(diffs, "genCtr", expected.gen_ctr, s.gen_ctr) && ok
+	ok = q.check_field(diffs, "ph0", expected.ph0, s.ph[0]) && ok
+	ok = q.check_field(diffs, "ph1", expected.ph1, s.ph[1]) && ok
+	ok = q.check_field(diffs, "att0", expected.att0, s.att[0]) && ok
+	ok = q.check_field(diffs, "att1", expected.att1, s.att[1]) && ok
+	ok = q.check_field(diffs, "gen0", expected.gen0, s.gen[0]) && ok
+	ok = q.check_field(diffs, "gen1", expected.gen1, s.gen[1]) && ok
+	ok = q.check_field(diffs, "rev0", expected.rev0, s.rev[0]) && ok
+	ok = q.check_field(diffs, "rev1", expected.rev1, s.rev[1]) && ok
+	ok = q.check_field(diffs, "rp0", expected.rp0, s.right[0].present) && ok
+	ok = q.check_field(diffs, "rp1", expected.rp1, s.right[1].present) && ok
+	ok = q.check_field(diffs, "rsp0", expected.rsp0, s.right[0].spent) && ok
+	ok = q.check_field(diffs, "rsp1", expected.rsp1, s.right[1].spent) && ok
+	ro0 := s.right[0].spent && s.in_use[0]
+	ro1 := s.right[1].spent && s.in_use[1]
+	ok = q.check_field(diffs, "ro0", expected.ro0, ro0) && ok
+	ok = q.check_field(diffs, "ro1", expected.ro1, ro1) && ok
+	ok = q.check_field(diffs, "iu0", expected.iu0, s.in_use[0]) && ok
+	ok = q.check_field(diffs, "iu1", expected.iu1, s.in_use[1]) && ok
 	ok = q.check_field(diffs, "launches", expected.launches, s.launches) && ok
 	ok = q.check_field(diffs, "acks", expected.acks, s.acks) && ok
-	ok = q.check_field(diffs, "settled", expected.settled, s.settled) && ok
-	ok = q.check_field(diffs, "uncertain", expected.uncertain, s.uncertain) && ok
-	ok = q.check_field(diffs, "item", expected.item, s.item) && ok
-	ok = q.check_field(diffs, "settled0", expected.settled0, s.settled0) && ok
-	ok = q.check_field(diffs, "settled1", expected.settled1, s.settled1) && ok
+	ok = q.check_field(diffs, "settled0", expected.settled0, s.settled[0]) && ok
+	ok = q.check_field(diffs, "settled1", expected.settled1, s.settled[1]) && ok
+	ok = q.check_field(diffs, "out0", expected.out0, s.out[0]) && ok
+	ok = q.check_field(diffs, "out1", expected.out1, s.out[1]) && ok
 	ok = q.check_field(diffs, "joined", expected.joined, s.joined) && ok
+	ok = q.check_field(diffs, "joinOut", expected.join_out, s.join_out) && ok
+	ok = q.check_field(diffs, "uncertain", expected.uncertain, s.uncertain) && ok
 	ok = q.check_field(diffs, "now", expected.now, s.now) && ok
 	ok = q.check_field(diffs, "lastMs", expected.last_ms, s.last_ms) && ok
 	ok = q.check_field(diffs, "deadline", expected.deadline, s.deadline) && ok

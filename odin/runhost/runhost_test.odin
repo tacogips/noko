@@ -638,14 +638,25 @@ deliver_injection_is_stale_and_good_reply_reaches_append :: proc(t: ^testing.T) 
 		env = {slot_generation = 7, owner_token = 5, key = key, dispatch_revision = rev_before},
 		right = right,
 	}
-	// Injected stale envelopes (wrong generation, wrong owner, wrong
-	// attempt) change no head and reach no append.
-	for mutation in 0 ..< 3 {
+	// Injected stale envelopes (every key field, generation, owner
+	// and revision mutated independently) change no head and reach
+	// no append.
+	for mutation in 0 ..< 13 {
 		env := s.slots[0].env
 		switch mutation {
-		case 0: env.slot_generation = 8
-		case 1: env.owner_token = 6
-		case 2: env.key.attempt += 1
+		case 0: env.slot_generation += 1
+		case 1: env.owner_token += 1
+		case 2: env.owner_token = 0
+		case 3: env.key.attempt += 1
+		case 4: env.key.ticket.serial += 1
+		case 5: env.key.ticket.step += 1
+		case 6: env.key.ticket.wave += 1
+		case 7: env.key.ticket.item += 1
+		case 8: env.key.ticket.run_id += 1
+		case 9: env.key.identity.run_id += 1
+		case 10: env.key.identity.definition[0] ~= 1
+		case 11: env.key.identity.policy[0] ~= 1
+		case 12: env.dispatch_revision += 1
 		}
 		testing.expect(t, deliver(&s, env, .Success, nil) == .Stale)
 		testing.expect(t, s.head.revision == rev_before)
@@ -679,4 +690,250 @@ clock_loss_pinning_and_failed_clock :: proc(t: ^testing.T) {
 	s.platform.boot_uuid = fake_boot
 	_, lost2 := current_sample(&s)
 	testing.expect(t, !lost2)
+	// Production expiry arithmetic at the u64 extremes: no wrap, and
+	// the exact expiry instant leaves no remaining time.
+	_, ok_far := fr.remaining_ms(0, max(u64), 1000)
+	testing.expect(t, !ok_far)
+	rem_edge, ok_edge := fr.remaining_ms(max(u64) - 10, max(u64), 1000)
+	testing.expect(t, ok_edge && rem_edge == 990)
+	_, ok_eq := fr.remaining_ms(0, 1000, 1000)
+	testing.expect(t, !ok_eq)
+	// The single sampled (sample, lost) pair drives safety_only: clock
+	// loss alone guarantees the safety-only terminal decision, while a
+	// live unexpired head proceeds (no safety-only guarantee yet).
+	plan1, pcode1 := fr.plan_compile(transmute([]u8)string(`{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`), context.allocator)
+	testing.expect(t, pcode1 == .None && plan1 != nil)
+	if plan1 != nil {
+		defer fr.plan_release(&plan1)
+		ws1, _ := new(rs.Workspace, context.allocator)
+		defer free(ws1, context.allocator)
+		hdr1 := rs.Header{identity = test_key().identity, limit = 10, start_ms = 1000, deadline_ms = 100000}
+		testing.expect(t, rs.create(ws1, plan1, hdr1))
+		s.head = ws1
+		testing.expect(t, safety_only(&s, {now_ms = 1000}, true))
+		testing.expect(t, !safety_only(&s, {now_ms = 1000}, false))
+		// An expired sample also guarantees a terminal decision.
+		testing.expect(t, safety_only(&s, {now_ms = 101000}, false))
+	}
+}
+
+@(test)
+deliver_duplicate_after_settlement_and_slot_reuse :: proc(t: ^testing.T) {
+	a := context.allocator
+	plan, pcode := fr.plan_compile(transmute([]u8)string(`{"format":"noko-local-v1","id":"t","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"copy","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"copy"},{"id":"end","nodeId":"copy"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`), a)
+	testing.expect(t, pcode == .None && plan != nil)
+	if plan == nil {
+		return
+	}
+	defer fr.plan_release(&plan)
+	ws_a, _ := new(rs.Workspace, a)
+	ws_b, _ := new(rs.Workspace, a)
+	defer free(ws_a, a)
+	defer free(ws_b, a)
+	id := test_key().identity
+	header := rs.Header{identity = id, limit = 10, start_ms = 1000, deadline_ms = 100000}
+	testing.expect(t, rs.create(ws_a, plan, header))
+	out: Report
+	s := Session {
+		plan = plan, head = ws_a, scratch = ws_b, identity = id, out = &out,
+		host_fd = -1, token = 5,
+		binding = {plan = plan, identity = id},
+		platform = {now_ms = fake_now, boot_uuid = fake_boot, signalled = fake_signalled},
+	}
+	dec := apply_manual(&s, {event = {op = .Reserve}}, 1000)
+	testing.expect(t, dec.status == .Prepared)
+	seed_key := rs.active_view(s.head)[0].key
+	dec = apply_manual(&s, {event = {op = .Dispatch, key = seed_key}}, 1000)
+	testing.expect(t, dec.status == .Prepared)
+	dec = apply_manual(&s, {event = {op = .Complete, key = seed_key, outcome = .Success}}, 1000)
+	testing.expect(t, dec.status == .Prepared)
+	dec = apply_manual(&s, {event = {op = .Reserve}}, 1000)
+	testing.expect(t, dec.status == .Prepared)
+	dec = apply_manual(&s, {event = {op = .Reserve}}, 1000)
+	testing.expect(t, dec.status == .Prepared)
+	k0, k1: rs.Key
+	for e in rs.active_view(s.head) {
+		if e.key.ticket.item == 0 { k0 = e.key }
+		if e.key.ticket.item == 1 { k1 = e.key }
+	}
+	dec = apply_manual(&s, {event = {op = .Dispatch, key = k0}}, 1000)
+	testing.expect(t, dec.status == .Prepared)
+	rev0 := s.head.revision
+	right0 := Right{key = k0, owner_token = 5, slot_generation = 7, dispatch_revision = rev0, present = true, spent = true}
+	env0 := Envelope{slot_generation = 7, owner_token = 5, key = k0, dispatch_revision = rev0}
+	s.slots[0] = {in_use = true, env = env0, right = right0}
+	// Settle item 0 in the head; a duplicate of its reply afterwards
+	// is stale and changes nothing.
+	dec = apply_manual(&s, {event = {op = .Complete, key = k0, outcome = .Success}}, 1000)
+	testing.expect(t, dec.status == .Prepared)
+	rev_settled := s.head.revision
+	testing.expect(t, deliver(&s, env0, .Success, nil) == .Stale)
+	testing.expect(t, s.head.revision == rev_settled)
+	// Reuse slot 0 for item 1 under a new generation: the old envelope
+	// (even re-labelled with the new generation) stays stale.
+	dec = apply_manual(&s, {event = {op = .Dispatch, key = k1}}, 1000)
+	testing.expect(t, dec.status == .Prepared)
+	rev1 := s.head.revision
+	right1 := Right{key = k1, owner_token = 5, slot_generation = 8, dispatch_revision = rev1, present = true, spent = true}
+	s.slots[0] = {
+		in_use = true,
+		env = {slot_generation = 8, owner_token = 5, key = k1, dispatch_revision = rev1},
+		right = right1,
+	}
+	old_at_new_gen := env0
+	old_at_new_gen.slot_generation = 8
+	testing.expect(t, deliver(&s, old_at_new_gen, .Success, nil) == .Stale)
+	testing.expect(t, deliver(&s, env0, .Success, nil) == .Stale)
+	testing.expect(t, s.head.revision == rev1)
+}
+
+@(test)
+handle_unknown_formatting :: proc(t: ^testing.T) {
+	a := context.allocator
+	out: Report
+	out.verb = "run"
+	out.op = .Run
+	s := Session{out = &out, identity = test_key().identity, root_fd = -1, host_fd = -1}
+	prev: st.Stamp
+	prev.revision = 4
+	prev.digest = arr32(0xaa)
+	res: st.Commit_Result
+	res.status.reason = .Unknown_Commit
+	res.revision = 5
+	res.digest = arr32(0xbb)
+	handle_unknown(&s, prev, res)
+	testing.expect(t, out.has_unknown && out.unknown_id == 7)
+	testing.expect(t, out.unknown_has_prev && out.unknown_prev_rev == 4 && out.unknown_prop_rev == 5)
+	testing.expect(t, report_code(&out) == "unknown_commit")
+	cap: Cap2
+	code := render_report(&out, Platform{ctx = &cap, write = cap2_write}, a)
+	testing.expect(t, code == 1)
+	line := string(cap.err_buf[:cap.err_n])
+	testing.expect(t, strings.contains(line, "noko: workflow run: unknown_commit"))
+	testing.expect(t, strings.contains(line, "id=7"))
+	testing.expect(t, strings.contains(line, "previous=4:aa"))
+	testing.expect(t, strings.contains(line, "proposed=5:bb"))
+	// Create-side unknown commit: no predecessor coordinates.
+	out2: Report
+	out2.verb = "run"
+	out2.op = .Run
+	s2 := Session{out = &out2, identity = test_key().identity, root_fd = -1, host_fd = -1}
+	handle_unknown(&s2, st.Stamp{}, res)
+	testing.expect(t, !out2.unknown_has_prev)
+	cap2: Cap2
+	_ = render_report(&out2, Platform{ctx = &cap2, write = cap2_write}, a)
+	line2 := string(cap2.err_buf[:cap2.err_n])
+	testing.expect(t, strings.contains(line2, "previous=none"))
+	testing.expect(t, strings.contains(line2, "proposed=5:bb"))
+}
+
+@(test)
+effect_pool_begin_started_false :: proc(t: ^testing.T) {
+	a := context.allocator
+	pool, perr := new(fr.Effect_Pool, a)
+	testing.expect(t, perr == nil && pool != nil)
+	if pool == nil {
+		return
+	}
+	defer {
+		fr.effect_pool_destroy(pool)
+		free(pool, a)
+	}
+	testing.expect(t, fr.effect_pool_create(pool, a, 7, 1000, 60000))
+	eff := fr.Effect{
+		ticket = {run_id = 7, serial = 1},
+		kind = .Agent, step_id = "a", node_id = "ag", input = "ask",
+	}
+	// No grant for an agent effect: definite no-start.
+	job, started := fr.effect_pool_begin(pool, eff, nil)
+	testing.expect(t, !started && job == nil)
+	// Pool exhaustion is also a definite no-start (coordinator maps
+	// this to Complete/Internal, never a retry).
+	g := fr.Grant{executable = "/bin/false", working_dir = "/tmp", home = "/tmp"}
+	j1, s1 := fr.effect_pool_begin(pool, eff, &g)
+	eff2 := eff
+	eff2.ticket.serial = 2
+	eff2.ticket.item = 1
+	j2, s2 := fr.effect_pool_begin(pool, eff2, &g)
+	testing.expect(t, s1 && j1 != nil && s2 && j2 != nil)
+	eff3 := eff
+	eff3.ticket.serial = 3
+	j3, s3 := fr.effect_pool_begin(pool, eff3, &g)
+	testing.expect(t, !s3 && j3 == nil)
+	fr.effect_pool_request_stop(pool)
+	fr.effect_pool_drain(pool)
+}
+
+// In-flight allocation failures past provisioning: the run path
+// (snapshot copy, plan compile, pool creation) and the reopen path
+// (inspect buffer, source buffer, plan compile, rebuild workspaces)
+// must all fail cleanly with every block released exactly once.
+@(test)
+allocation_failure_run_and_reopen_paths :: proc(t: ^testing.T) {
+	// Run path against a missing root: allocations before the walk
+	// include the snapshot copy and the compiled plan.
+	req, kind := parse_request("run", {"--store", "/nonexistent-runhost-root-xyz", "--run-id", "9", "wf.json"})
+	testing.expect(t, kind == .Ok)
+	for at in 1 ..= 40 {
+		fa := Fail_Alloc_RH{fail_at = at}
+		a := mem.Allocator{procedure = fail_alloc_rh, data = &fa}
+		bp: Bar_Ctx
+		platform := Platform{
+			ctx = &bp, write = bar_write, snapshot = bar_snapshot,
+			arm = fake_arm, disarm = fake_disarm, signalled = fake_signalled,
+			wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+		}
+		out: Report
+		code := execute(req, platform, a, &out)
+		testing.expect(t, code == 1 && out.kind == .Error)
+		testing.expect(t, fa.live == 0)
+	}
+	// Reopen path against a real completed run in a temp store.
+	tmpl: [512]u8
+	if posix.getcwd(raw_data(tmpl[:]), len(tmpl)) == nil {
+		testing.expect(t, false)
+		return
+	}
+	n := 0
+	for n < len(tmpl) && tmpl[n] != 0 {
+		n += 1
+	}
+	n += copy(tmpl[n:], "/.raven/rh-alloc-XXXXXX")
+	if posix.mkdtemp(raw_data(tmpl[:])) == nil {
+		testing.expect(t, false)
+		return
+	}
+	root_len := 0
+	for root_len < len(tmpl) && tmpl[root_len] != 0 {
+		root_len += 1
+	}
+	root := string(tmpl[:root_len])
+	bp: Bar_Ctx
+	platform := Platform{
+		ctx = &bp, write = bar_write, snapshot = bar_snapshot,
+		arm = fake_arm, disarm = fake_disarm, signalled = fake_signalled,
+		wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+	}
+	runreq, rkind := parse_request("run", {"--store", root, "--run-id", "78", "wf.json"})
+	testing.expect(t, rkind == .Ok)
+	out: Report
+	code := execute(runreq, platform, context.allocator, &out)
+	testing.expect(t, code == 0 && out.kind == .View_Report)
+	sreq, skind := parse_request("status", {"--store", root, "--run-id", "78"})
+	testing.expect(t, skind == .Ok)
+	for at in 1 ..= 40 {
+		fa := Fail_Alloc_RH{fail_at = at}
+		a := mem.Allocator{procedure = fail_alloc_rh, data = &fa}
+		bp2: Bar_Ctx
+		p2 := Platform{
+			ctx = &bp2, write = bar_write, snapshot = bar_snapshot,
+			arm = fake_arm, disarm = fake_disarm, signalled = fake_signalled,
+			wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+		}
+		out2: Report
+		code2 := execute(sreq, p2, a, &out2)
+		testing.expect(t, fa.live == 0)
+		testing.expect(t, code2 == 0 ||
+			out2.kind == .Error || out2.kind == .Structural_Report)
+	}
 }
