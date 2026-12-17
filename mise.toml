@@ -353,6 +353,7 @@ for mode in none speed; do
 done
 RAVEN_RUNNER=odin/runhost/replay .raven/raven quint test odin/runhost/model.qnt safe 1000 60 12345
 # Includes design proof, dependency checks, negative controls, and both CLI builds.
+python -B tests/runhost_visibility.py
 python -B odin/runhost/check.py
 sh scripts/verify-design.sh runhost check
 '''

@@ -356,14 +356,16 @@ def stage_external_visibility():
     the two pure decisions): a probe naming process_main compiles,
     while probes naming internal helpers (advance, Session, walk_root)
     must fail compilation."""
-    probe_rel = "../../../../odin/runhost"
+    # Generated packages may live outside the checkout through Raven home.
+    collection = f"-collection:noko={ROOT / 'odin'}"
+    probe_import = 'package main\nimport runhost "noko:runhost"\n'
     ok_dir = WORK / "probe-ok"
     ok_dir.mkdir(parents=True, exist_ok=True)
     (ok_dir / "main.odin").write_text(
-        'package main\nimport runhost "' + probe_rel + '"\n'
-        'main :: proc() { _ = runhost.process_main; _ = runhost.consume_start; _ = runhost.matches_reply }\n')
+        probe_import
+        + 'main :: proc() { _ = runhost.process_main; _ = runhost.consume_start; _ = runhost.matches_reply }\n')
     good = stage("visibility-public-probe",
-                 ["odin", "build", ok_dir, "-vet", "-o:none", f"-out:{WORK}/probe-ok-bin"])
+                 ["odin", "build", ok_dir, collection, "-vet", "-o:none", f"-out:{WORK}/probe-ok-bin"])
     leak_dir = WORK / "probe-leak"
     leak_dir.mkdir(parents=True, exist_ok=True)
     leak_names = ["advance", "deliver", "do_append", "dispatch_one", "drive",
@@ -376,19 +378,29 @@ def stage_external_visibility():
                   "native_platform", "driver_barrier_value", "RUNHOST_DRIVER"]
     refs = "\n".join(f"\t_ = runhost.{n}" for n in leak_names)
     (leak_dir / "main.odin").write_text(
-        'package main\nimport runhost "' + probe_rel + '"\n'
-        'main :: proc() {\n' + refs + '\n}\n')
+        probe_import
+        + 'main :: proc() {\n' + refs + '\n}\n')
     leak_log = WORK / "visibility-leak-probe.log"
     print(f"== visibility-leak-probe: odin build {leak_dir}", flush=True)
     with leak_log.open("w") as fh:
-        r = subprocess.run(["odin", "build", str(leak_dir), "-vet", "-o:none",
+        r = subprocess.run(["odin", "build", str(leak_dir), collection, "-vet", "-o:none",
+                            f"-max-error-count:{len(leak_names) + 1}",
                             f"-out:{WORK}/probe-leak-bin"],
                            stdout=fh, stderr=subprocess.STDOUT, env=ENV, cwd=ROOT)
-    leaked = r.returncode == 0
-    results.append(("visibility-leak-probe", not leaked, r.returncode, str(leak_log)))
-    print(f"   exit={r.returncode} log={leak_log} {'ok' if not leaked else 'FAILED'}", flush=True)
-    return note("visibility-probe", good and not leaked,
-                "public probe compiles; internal-helper probe refused") and good
+    refused = private_refusals(r.returncode, leak_log.read_text(), leak_names)
+    results.append(("visibility-leak-probe", refused, r.returncode, str(leak_log)))
+    print(f"   exit={r.returncode} log={leak_log} {'ok' if refused else 'FAILED'}", flush=True)
+    return note("visibility-probe", good and refused,
+                f"public probe compiles; all {len(leak_names)} internal names refused")
+
+
+def private_refusals(code, text, names):
+    """A missing import or one hidden symbol cannot mask a public helper."""
+    if code != 1 or not names:
+        return False
+    errors = [line for line in text.splitlines() if "Error:" in line]
+    rejected = re.findall(r" Error: '([a-zA-Z_0-9]+)' is not exported by 'runhost' *$", text, re.M)
+    return len(errors) == len(names) and sorted(rejected) == sorted(names)
 
 
 def stage_semantic_controls():
