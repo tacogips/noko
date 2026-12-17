@@ -285,6 +285,11 @@ def run_cases():
           "literal receipts all success")
     r2 = run(["workflow", "status", "--store", str(c.store), "--run-id", "7"])
     check(r2.returncode == 0 and r2.stdout == r.stdout, "status returns the identical frozen view")
+    # Cancel after success: the frozen succeeded view is returned
+    # unchanged (exit 1, never a confirmed cancellation).
+    rcx = run(["workflow", "cancel", "--store", str(c.store), "--run-id", "7"])
+    check(rcx.returncode == 1 and rcx.stdout == r.stdout and rcx.stderr == "",
+          f"cancel after success returns the identical succeeded view: {rcx.returncode} {rcx.stderr!r}")
     # Edit the original file: resume still uses the pinned definition.
     orig_hash = sha(f.read_bytes())
     f.write_text(json.dumps(CHAIN))
@@ -315,6 +320,31 @@ def run_cases():
     check((r.returncode, r.stderr) == (1, err("run", "invalid_json")),
           f"malformed durable input: {r.returncode} {r.stderr!r}")
     check(c2.launches() == [], "admission failures launch nothing")
+    # Malformed untaken edge and unsupported question node are refused
+    # at admission, before any reservation or launch.
+    wf_bad_edge = wf(
+        [lit("askn", "ask"), node("ag", "agent"), node("cp", "pass")],
+        [step("start", "askn"), step("a", "ag"), step("end", "cp")],
+        [local("start", "a"), local("a", "end", equals="green"),
+         local("a", "nowhere", otherwise=True)],
+    )
+    fb = c2.write_wf(wf_bad_edge, "badedge.json")
+    r = run(["workflow", "run", "--store", str(c2.store), "--run-id", "4", *c2.grant(), str(fb)])
+    check((r.returncode, r.stderr) == (1, err("run", "invalid_plan")),
+          f"malformed untaken edge refused: {r.returncode} {r.stderr!r}")
+    check(c2.launches() == [] and not (c2.store / ("h-%016x" % 4)).exists(),
+          "malformed untaken edge reserves and launches nothing")
+    wf_question = wf(
+        [lit("seed", "go"), node("qq", "question"), node("cp", "pass")],
+        [step("start", "seed"), step("q", "qq"), step("end", "cp")],
+        [local("start", "q"), local("q", "end")],
+    )
+    fq = c2.write_wf(wf_question, "question.json")
+    r = run(["workflow", "run", "--store", str(c2.store), "--run-id", "5", str(fq)])
+    check((r.returncode, r.stderr) == (1, err("run", "invalid_plan")),
+          f"unsupported question node refused: {r.returncode} {r.stderr!r}")
+    check(c2.launches() == [] and not (c2.store / ("h-%016x" % 5)).exists(),
+          "unsupported question reserves and launches nothing")
 
     # ---- A: both agent branch arms through the durable journal ----------
     for run_id, reply, sink in ((11, "green", b"green"), (12, "blue", b"stop")):
@@ -457,6 +487,60 @@ def run_cases():
     v = c6.view(out) if out.startswith("{") else {}
     check(v.get("terminal", {}).get("cause") == "cancelled", "SIGINT freezes cancelled terminal")
 
+    # ---- E: deterministic pending cancel while the owner cannot ----
+    # observe the marker (SIGSTOP freezes the owner process, so the
+    # 50x20ms retry window expires with the lock still held).
+    c6b = Case()
+    c6b.script([{"prompt": "ask", "action": "gate", "key": "P", "text": "green"}])
+    ff6b = c6b.write_wf(CHAIN)
+    p = spawn(["workflow", "run", "--store", str(c6b.store), "--run-id", "9", *c6b.grant(), str(ff6b)])
+    check(wait_for(c6b.home / "launch-P"), "pending-cancel case reaches the gated agent")
+    p.send_signal(signal.SIGSTOP)
+    r = run(["workflow", "cancel", "--store", str(c6b.store), "--run-id", "9"], timeout=30)
+    check((r.returncode, r.stdout, r.stderr) == (1, '{"cancel":"requested"}\n', ""),
+          f"pending cancel times out unconfirmed: {r.returncode} {r.stdout!r} {r.stderr!r}")
+    p.send_signal(signal.SIGCONT)
+    (c6b.home / "release-P").touch()
+    code, out, serr = finish(p)
+    v = c6b.view(out) if out.startswith("{") else {}
+    check(code == 130 and v.get("terminal", {}).get("cause") == "cancelled"
+          and len(v.get("terminal", {}).get("uncertain", [])) == 1,
+          f"stopped owner observes the marker after resume: {code} {v.get('terminal')} {serr!r}")
+
+    # ---- E/F2: busy-cancel marker alias/ACL bypass attempts ------------
+    # With the owner stopped, a case-aliased or ACL-carrying marker
+    # must be refused with policy_stage, never accepted as requested.
+    c6c = Case()
+    c6c.script([{"prompt": "ask", "action": "gate", "key": "A", "text": "green"}])
+    ff6c = c6c.write_wf(CHAIN)
+    p = spawn(["workflow", "run", "--store", str(c6c.store), "--run-id", "13", *c6c.grant(), str(ff6c)])
+    check(wait_for(c6c.home / "launch-A"), "marker-policy case reaches the gated agent")
+    p.send_signal(signal.SIGSTOP)
+    h13 = c6c.store / ("h-%016x" % 13)
+    alias = h13 / "CANCEL"
+    alias.write_bytes(b"")
+    os.chmod(str(alias), 0o600)
+    if (h13 / "cancel").exists():
+        r = run(["workflow", "cancel", "--store", str(c6c.store), "--run-id", "13"], timeout=30)
+        check(r.returncode == 1 and r.stdout == "" and "policy_stage" in r.stderr,
+              f"case-aliased cancel marker refused: {r.returncode} {r.stdout[:80]!r} {r.stderr!r}")
+    alias.unlink()
+    r = run(["workflow", "cancel", "--store", str(c6c.store), "--run-id", "13"], timeout=30)
+    check((r.returncode, r.stdout) == (1, '{"cancel":"requested"}\n'),
+          f"genuine marker placed while owner stopped: {r.returncode} {r.stdout[:80]!r} {r.stderr!r}")
+    marker13 = h13 / "cancel"
+    acl = subprocess.run(["/bin/chmod", "+a", "everyone deny read", str(marker13)],
+                         capture_output=True, text=True)
+    if acl.returncode == 0:
+        r = run(["workflow", "cancel", "--store", str(c6c.store), "--run-id", "13"], timeout=30)
+        check(r.returncode == 1 and r.stdout == "" and "policy_stage" in r.stderr,
+              f"ACL-carrying cancel marker refused: {r.returncode} {r.stdout[:80]!r} {r.stderr!r}")
+        subprocess.run(["/bin/chmod", "-a", "everyone deny read", str(marker13)], capture_output=True)
+    p.send_signal(signal.SIGCONT)
+    (c6c.home / "release-A").touch()
+    code, out, serr = finish(p)
+    check(code == 130, f"marker-policy run still cancels after resume: {code} {serr!r}")
+
     # ---- F: nonrenewable deadline ---------------------------------------
     c7 = Case()
     c7.script([{"prompt": "ask", "action": "gate", "key": "T", "text": "green"}])
@@ -552,12 +636,23 @@ def run_cases():
     check(len(recs) == 1, "launch-record case launched exactly once")
     if recs:
         rec = recs[0]
-        check(rec.get("cwd") == str(c10.wd), f"launch cwd is the grant workdir: {rec.get('cwd')!r}")
-        check(rec.get("env", {}).get("HOME") == str(c10.home),
-              f"launch HOME is the scoped grant home: {rec.get('env', {}).get('HOME')!r}")
-        check("ask" in rec.get("stdin", ""), "launch stdin carries the exact step input")
-        check(isinstance(rec.get("argv"), list) and len(rec.get("argv", [])) > 0,
-              f"launch argv recorded: {rec.get('argv')!r}")
+        want_argv = ["-p", "--input-format", "stream-json", "--output-format", "stream-json",
+                     "--verbose", "--include-partial-messages", "--tools", "",
+                     "--permission-mode", "dontAsk", "--disable-slash-commands",
+                     "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                     "--no-session-persistence"]
+        check(rec.get("argv") == want_argv, f"launch argv is the exact pinned argv: {rec.get('argv')!r}")
+        extras = {"LC_CTYPE", "__CF_USER_TEXT_ENCODING", "__PYVENV_LAUNCHER__",
+                  "PYTHONUTF8", "PYTHONCOERCELOCALE"}
+        env = {k: v for k, v in rec.get("env", {}).items() if k not in extras}
+        check(env == {"HOME": str(c10.home), "PATH": "/usr/bin:/bin"},
+              f"launch env is exactly the scoped HOME/PATH: {env!r}")
+        check(os.path.realpath(rec.get("cwd", "")) == os.path.realpath(str(c10.wd)),
+              f"launch cwd is the grant workdir: {rec.get('cwd')!r}")
+        want_stdin = ('{"type":"user","message":{"role":"user","content":[{"type":"text","text":'
+                      + json.dumps("ask", ensure_ascii=False) + "}]}}\n")
+        check(rec.get("stdin") == want_stdin, f"launch stdin is the exact pinned frame: {rec.get('stdin')!r}")
+        check(rec.get("prompt") == "ask", f"launch prompt is the exact step input: {rec.get('prompt')!r}")
         check(isinstance(rec.get("pid"), int) and rec.get("pid") > 0, "launch pid recorded")
 
     # ---- C: lost and bad-protocol agent replies freeze uncertain ----------
@@ -741,6 +836,32 @@ def run_cases():
     check(r.returncode == 1 and not (c17.store / ("h-%016x" % 61)).exists(),
           f"ninth fanout item refused before any durable reservation: {r.returncode} {r.stderr!r}")
 
+    # ---- F/RC1: a third launch reads no prior run's payloads ----------
+    # Corrupting run 41's pinned source must not affect a fresh run in
+    # the same store (zero prior payload reads), and a retained
+    # reservation whose journal was removed still refuses ID reuse.
+    src41 = c9.store / ("h-%016x" % 41) / "source"
+    src41_bytes = src41.read_bytes()
+    bad41 = bytearray(src41_bytes)
+    bad41[min(40, len(bad41) - 1)] ^= 0xFF
+    src41.write_bytes(bytes(bad41))
+    r = run(["workflow", "run", "--store", str(c9.store), "--run-id", "86", str(f9)])
+    check(r.returncode == 0 and c9.view(r.stdout).get("terminal", {}).get("cause") == "succeeded",
+          f"third launch unaffected by corrupt prior source: {r.returncode} {r.stderr!r}")
+    r = run(["workflow", "status", "--store", str(c9.store), "--run-id", "41"])
+    check(r.returncode == 1 and "structural" in r.stdout,
+          f"corrupt prior source itself reports structural: {r.returncode} {r.stdout[:120]!r}")
+    src41.write_bytes(src41_bytes)
+    r = run(["workflow", "run", "--store", str(c9.store), "--run-id", "88", str(f9)])
+    check(r.returncode == 0, f"retention fixture run succeeds: {r.returncode} {r.stderr!r}")
+    import shutil as _shutil
+    _shutil.rmtree(str(c9.store / ("%016x" % 88)))
+    r = run(["workflow", "run", "--store", str(c9.store), "--run-id", "88", str(f9)])
+    check(r.returncode == 1 and "stale" in r.stderr,
+          f"retained reservation refuses ID reuse after journal removal: {r.returncode} {r.stderr!r}")
+    r = run(["workflow", "status", "--store", str(c9.store), "--run-id", "86"])
+    check(r.returncode == 0, f"neighbouring run still reopens clean: {r.returncode} {r.stderr!r}")
+
     # ---- F: storage negatives on reopen ------------------------------------
     # (a) corrupt selected frame -> structural evidence, restore -> frozen view
     store_journal = c9.store / ("%016x" % 41) / "journal"
@@ -777,6 +898,45 @@ def run_cases():
             blobs[1].write_bytes(b1)
             r = run(["workflow", "status", "--store", str(c18.store), "--run-id", "62"])
             check(r.returncode == 0, f"restored blobs reopen clean: {r.returncode} {r.stderr!r}")
+            # Missing blob: structural fallback over the terminal summary.
+            blobs[0].rename(str(blobs[0]) + ".saved")
+            r = run(["workflow", "status", "--store", str(c18.store), "--run-id", "62"])
+            sv = c18.view(r.stdout) if r.stdout.startswith("{") else {}
+            check(r.returncode == 1 and sv.get("verification") == "structural"
+                  and (sv.get("terminal") or {}).get("cause") == "succeeded"
+                  and "missing_result" in r.stderr,
+                  f"missing result blob reports terminal structural fallback: {r.returncode} {r.stdout[:160]!r} {r.stderr!r}")
+            (str(blobs[0]) + ".saved") and Path(str(blobs[0]) + ".saved").rename(str(blobs[0]))
+            r = run(["workflow", "status", "--store", str(c18.store), "--run-id", "62"])
+            check(r.returncode == 0, f"restored missing blob reopens clean: {r.returncode} {r.stderr!r}")
+    # (b2) non-terminal structural fallback: corrupt pinned source on a
+    # live dispatched run reports terminal:null, never a zeroed object.
+    c18b = Case()
+    c18b.script([{"prompt": "ask", "action": "gate", "key": "N", "text": "green"}])
+    ff18b = c18b.write_wf(CHAIN)
+    p = spawn(["workflow", "run", "--store", str(c18b.store), "--run-id", "67", *c18b.grant(), str(ff18b)])
+    check(wait_for(c18b.home / "launch-N"), "nonterminal-structural case reaches the gated agent")
+    child_pid = launch_pid(c18b.home, "N")
+    p.send_signal(signal.SIGKILL)
+    p.wait(timeout=10)
+    (c18b.home / "release-N").touch()
+    check(pid_gone(child_pid), "nonterminal-structural orphan exits after release")
+    src67 = c18b.store / ("h-%016x" % 67) / "source"
+    src67_bytes = src67.read_bytes()
+    bad67 = bytearray(src67_bytes)
+    bad67[min(60, len(bad67) - 1)] ^= 0xFF
+    src67.write_bytes(bytes(bad67))
+    r = run(["workflow", "status", "--store", str(c18b.store), "--run-id", "67"])
+    sv = c18b.view(r.stdout) if r.stdout.startswith("{") else {}
+    check(r.returncode == 1 and sv.get("verification") == "structural"
+          and sv.get("terminal") is None and '"terminal":null' in r.stdout,
+          f"nonterminal structural fallback emits null terminal: {r.returncode} {r.stdout[:200]!r} {r.stderr!r}")
+    src67.write_bytes(src67_bytes)
+    r = run(["workflow", "status", "--store", str(c18b.store), "--run-id", "67"])
+    v67 = c18b.view(r.stdout) if r.stdout.startswith("{") else {}
+    check(r.returncode == 0 and len(v67.get("active", [])) == 1
+          and v67["active"][0]["phase"] == "dispatched",
+          f"restored source reopens the live dispatched run: {r.returncode} {v67.get('active')} {r.stderr!r}")
     # (c) symlinked host directory name refused
     link_store = c.store
     target = c.dir / "elsewhere"
@@ -784,7 +944,8 @@ def run_cases():
     try:
         os.symlink(str(target), str(link_store / ("h-%016x" % 777)))
         r = run(["workflow", "status", "--store", str(link_store), "--run-id", "777"])
-        check(r.returncode == 1, f"symlinked host directory refused: {r.returncode} {r.stderr!r}")
+        check(r.returncode == 1 and "policy" in r.stderr,
+              f"symlinked host directory refused with policy: {r.returncode} {r.stderr!r}")
     finally:
         linkp = link_store / ("h-%016x" % 777)
         if linkp.is_symlink():
@@ -944,6 +1105,55 @@ def run_cases():
               f"resume after receipt-commit crash finishes without relaunch: {r.returncode} {r.stderr!r}")
         check(any(x["disposition"] == "success" for x in v.get("receipts", [])),
               "agent receipt survives the crash at receipt commit")
+
+        # width-1 crash after child 0 commits and child 1 reserves:
+        # resume executes only child 1 and completes the ordered join.
+        wf_w1_agent = wf([lit("seed", "go"), node("ag", "agent"), node("cp", "pass")],
+                         [step("start", "seed"), step("each", "ag"), step("end", "cp")],
+                         [fanout("start", "each", "end", ["left", "right"], 1)])
+        cc = crash_case("after_reserve:3", 83, wf_w1_agent,
+                        [{"prompt": "left", "action": "reply", "text": "left-out"},
+                         {"prompt": "right", "action": "reply", "text": "right-out"}],
+                        use_grant=True)
+        check([x.get("prompt") for x in cc.launches()] == ["left"],
+              f"width-1 crash after child 0 commits launched only child 0: {cc.launches()}")
+        r, v = status_view(cc, 83)
+        act = v.get("active", [])
+        check(len(act) == 1 and act[0]["phase"] == "reserved" and act[0]["key"][-2] == "1",
+              f"width-1 crash leaves child 1 reserved: {act}")
+        check(any(x["disposition"] == "success" and x["key"][-2] == "0" for x in v.get("receipts", [])),
+              f"width-1 child 0 receipt retained at crash: {v.get('receipts')}")
+        r = run(["workflow", "resume", "--store", str(cc.store), "--run-id", "83", *cc.grant()])
+        v = cc.view(r.stdout) if r.stdout.startswith("{") else {}
+        check(r.returncode == 0 and v.get("terminal", {}).get("cause") == "succeeded"
+              and v.get("terminal", {}).get("sink", {}).get("hash") == sha(b'["left-out","right-out"]'),
+              f"width-1 resume completes the ordered join: {r.returncode} {v.get('terminal')} {r.stderr!r}")
+        check([x.get("prompt") for x in cc.launches()] == ["left", "right"],
+              f"width-1 resume launched only child 1 (child 0 never relaunched): {cc.launches()}")
+
+        # restart with stale/duplicate reply injection into deliver():
+        # crash after Reserve, then resume under the driver with every
+        # envelope field mutated before the genuine delivery.
+        cc = crash_case("after_reserve", 84, CHAIN,
+                        [{"prompt": "ask", "action": "reply", "text": "green"}], use_grant=True)
+        check(len(cc.launches()) == 0, "inject-after-reserve crash launched nothing yet")
+        r = run_bin(DRIVER, ["resume", "--store", str(cc.store), "--run-id", "84", *cc.grant()],
+                    {"RH_INJECT_REPLY": "1"})
+        v = cc.view(r.stdout) if r.stdout.startswith("{") else {}
+        check(r.returncode == 0 and v.get("terminal", {}).get("cause") == "succeeded"
+              and len(cc.launches()) == 1,
+              f"restart resume with injected stale replies settles genuine reply: {r.returncode} {r.stderr!r}")
+
+        # cancel before Dispatch: the reserved ticket is Unlaunched,
+        # never Uncertain, with no uncertain keys.
+        cc = crash_case("after_reserve", 85, LITERAL_FANOUT)
+        r = run(["workflow", "cancel", "--store", str(cc.store), "--run-id", "85"])
+        v = cc.view(r.stdout) if r.stdout.startswith("{") else {}
+        term = v.get("terminal", {})
+        check(r.returncode == 0 and term.get("cause") == "cancelled"
+              and term.get("uncertain", []) == []
+              and any(x["disposition"] == "unlaunched" for x in v.get("receipts", [])),
+              f"cancel before Dispatch freezes Unlaunched with no uncertain keys: {r.returncode} {term} {v.get('receipts')} {r.stderr!r}")
 
         # ---- F: boot change, clock regression, exact expiry on takeover ----
         def takeover_case(env_extra, label, want_cause, want_rc):

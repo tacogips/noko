@@ -22,19 +22,19 @@ test stage and recorded in `implementation.md`).
 | driver-*-build | crash-driver binary (`odin/runhost/tests/driver`, `-define:RUNHOST_DRIVER=true`): test-only barriers stop at After_Create/After_Reserve/After_Dispatch/After_Result_Sync/After_Receipt_Commit (optional `:N` occurrence) and fake boot/clock on takeover |
 | tools | standalone Mach-O quint 0.35.0 on PATH (ahead of any Node shim) and pinned `.raven/raven`; missing tools fail |
 | quint-check | `raven quint check odin/runhost/model.qnt` |
-| quint-test | `quint test --match _run$ --backend rust --seed=12345`: exactly 12 directed traces (happy, noack, crash_after_start, crash_reserved, stale_reply, refuse_start, double_consume, cancel, lost_reply, fanout, expiry, takeover) |
+| quint-test | `quint test --match _run$ --backend rust --seed=12345`: exactly 13 directed traces (happy, noack, crash_after_start, crash_reserved, stale_reply, refuse_start, double_consume, cancel, lost_reply, fanout, fanout_overlap, expiry, takeover) |
 | quint-run | `quint run --invariant=safe --max-samples=1000 --max-steps=40 --seed=12345 --backend rust` |
 | random-traces | `raven quint simulate model.qnt safe 120 40 12345`: 120 nonempty ITF traces |
 | replay-build / replay-speed-build | `odin build odin/runhost/replay -vet` in debug and speed |
-| replay-directed-{debug,speed} | ITF replay of the 12 directed traces through production `runhost.consume_start` / `runhost.matches_reply`; oracle `Replayed 12 traces (runhost) leaks=0 bad_frees=0` |
+| replay-directed-{debug,speed} | ITF replay of the 13 directed traces through production `runhost.consume_start` / `runhost.matches_reply`; oracle `Replayed 13 traces (runhost) leaks=0 bad_frees=0` |
 | replay-random-{debug,speed} | same oracle for the 120 random traces |
 | replay-coverage | positive hits for every op accepted/refused, all four terminal causes (succeeded, cancelled, ambiguous, timeout), uncertain and launched states |
 | replay-negative* | pristine-before-mutant controls: each semantic mutant (launches, cause, acc, uncertain, recover-launches) first replays its exact pristine trace clean, then is rejected at the predicted step with the predicted field diff; malformed traces (missing observation, surplus variable, unknown operation, out-of-alphabet integer, empty run, trailing junk) rejected with their decode kind. Every replay keeps its command, exit and complete log under `replay-logs/` |
 | differential | Python recomputation of the grant-fingerprint, policy-digest and result-name SHA-256 preimages from `design.md`, compared against the goldens asserted by the Odin `differential_golden_hashes` test; either side drifting fails |
 | alloc-failure | `odin test odin/runhost` with `ODIN_TEST_FAIL_ON_BAD_MEMORY=true`; the suite includes `allocation_failure_is_clean`, which injects a failure at each provisioning allocation inside `execute` and requires a clean `out_of_memory` (or plain missing-root) report with all blocks released, plus a no-injection control |
-| native-debug / native-speed | full native suite (13 tests) in both modes, `-vet`, tracking allocator |
+| native-debug / native-speed | full native suite (17 tests) in both modes, `-vet`, tracking allocator |
 | build-debug / build-speed | production `odin/cmd/noko` linked in both modes |
-| cli-debug / cli-speed | `odin/runhost/tests/check.py`: 166 real-CLI process checks per mode (admission + exact launch record, crash-after-dispatch ambiguity, reverse-order fanout, busy/duplicate/crash-after-marker cancel, two-agent cancel-at-settlement, SIGINT/SIGTERM/SIGHUP, lost/bad-protocol/cleanup-failure replies, width-1 crash-after-child-0, faster-failure race, repeated equal items, 8 admitted / 9 refused items, deadline, ID reuse, host privacy, corrupt-frame/swapped-blob/symlink/FIFO/hardlink storage negatives) |
+| cli-debug / cli-speed | `odin/runhost/tests/check.py`: 202 real-CLI process checks per mode (admission + exact launch record, crash-after-dispatch ambiguity, reverse-order fanout, busy/duplicate/crash-after-marker cancel, two-agent cancel-at-settlement, SIGINT/SIGTERM/SIGHUP, lost/bad-protocol/cleanup-failure replies, width-1 crash-after-child-0, faster-failure race, repeated equal items, 8 admitted / 9 refused items, deadline, ID reuse, host privacy, corrupt-frame/swapped-blob/symlink/FIFO/hardlink storage negatives) |
 | flowrun-cli-debug | standalone `odin/flowrun/tests/check.py` against the same debug binary (standalone behavior preserved) |
 
 ## Model scope

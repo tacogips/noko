@@ -527,8 +527,16 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	}
 	// Grant gate for resume, before any recovery mutation, with the
 	// safety-only exception guaranteeing a terminal decision with no launch.
+	// The sample that authorizes safety-only recovery is the same sample
+	// later handed to st.recover: a transient clock loss cannot clear
+	// between the check and the mutation (no TOCTOU re-sample).
+	sample: rs.Sample
+	lost := false
+	have_sample := false
 	if req.op == .Resume {
-		safety := safety_only(s)
+		sample, lost = current_sample(s)
+		have_sample = true
+		safety := safety_only(s, sample, lost)
 		fp_now := grant_fingerprint(true, req.grant)
 		grant_matches := req.has_grant && fr.grant_valid(&req.grant) && fp_now == fp
 		if plan.agents == 0 && req.has_grant {
@@ -556,7 +564,9 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		report_error(out, "out_of_memory")
 		return
 	}
-	sample, lost := current_sample(s)
+	if !have_sample {
+		sample, lost = current_sample(s)
+	}
 	if lost {
 		adv := advance(s, sample, {event = {op = .Stop, reason = .Clock_Lost}}, true)
 		if adv == .Error || adv == .Unknown {
@@ -598,8 +608,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 }
 
 @(private)
-safety_only :: proc(s: ^Session) -> bool {
-	sample, lost := current_sample(s)
+safety_only :: proc(s: ^Session, sample: rs.Sample, lost: bool) -> bool {
 	if lost {
 		return true
 	}

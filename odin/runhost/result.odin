@@ -134,9 +134,14 @@ place_cancel_marker :: proc(host_fd: i32, device: u64) -> st.Reason {
 	if !ok {
 		return .Invalid
 	}
-	_, _, links, size, uid, mode, mok, found := named_meta(host_fd, cname)
+	dev, _, links, size, uid, mode, mok, found := named_meta(host_fd, cname)
 	if found {
-		if mok && mode == 0o100600 && links == 1 && size == 0 && uid == u32(posix.geteuid()) {
+		// An existing marker is accepted only when it is the identical
+		// valid private marker: same device, 0600 single-link empty
+		// same-owner, no extended ACL and exact F_GETPATH spelling
+		// (marker_name_ok rechecks binding on a fresh descriptor).
+		if mok && dev == device && mode == 0o100600 && links == 1 && size == 0 &&
+		   uid == u32(posix.geteuid()) && marker_name_ok(host_fd, "cancel", device) {
 			return .None
 		}
 		return .Policy

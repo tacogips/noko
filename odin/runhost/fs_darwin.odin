@@ -17,19 +17,26 @@ foreign import rh_libc "system:c"
 foreign rh_libc {
 	@(private, link_name = "__error")
 	rh_errno :: proc() -> ^i32 ---
-	@(link_name = "acl_get_fd_np")
+	@(private, link_name = "acl_get_fd_np")
 	rh_acl_get_fd :: proc(fd: i32, kind: i32) -> rawptr ---
-	@(link_name = "acl_free")
+	@(private, link_name = "acl_free")
 	rh_acl_free :: proc(acl: rawptr) -> i32 ---
 }
 
+@(private)
 EINTR :: 4
+@(private)
 ENOENT :: 2
+@(private)
 EEXIST :: 17
+@(private)
 EBADF :: 9
+@(private)
 ENOTDIR :: 20
-ELOOP :: 40
+@(private)
+ELOOP :: 62 // Darwin ELOOP (40 is Linux ELOOP / Darwin EMSGSIZE)
 
+@(private)
 Fullsync_Cmd :: 51
 
 @(private)
@@ -560,7 +567,7 @@ read_private_file :: proc(
 		if err == ENOENT {
 			return 0, .Missing
 		}
-		if err == 62 || err == 20 || err == 13 {
+		if err == ELOOP || err == ENOTDIR || err == 13 {
 			return 0, .Policy
 		}
 		return 0, .IO

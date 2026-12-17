@@ -6,9 +6,11 @@ package runhost
 // -define:RUNHOST_DRIVER=true. Production builds exclude every
 // declaration in this file: no runtime switch exists in release.
 
+@(private)
 RUNHOST_DRIVER :: #config(RUNHOST_DRIVER, false)
 
 import fr "../flowrun"
+import rs "../runstate"
 import "core:os"
 	import "core:strings"
 import "core:sys/posix"
@@ -16,6 +18,7 @@ import "core:sys/posix"
 @(private)
 driver_import_anchor :: proc() {
 	_ = fr.native_now_ms
+	_ = rs.Outcome.Success
 	_ = os.get_env_alloc
 	_ = posix.getpid
 	_ = strings.index
@@ -27,10 +30,11 @@ when RUNHOST_DRIVER {
 
 	@(default_calling_convention = "c")
 	foreign driver_libc {
-		@(link_name = "_exit")
+		@(private, link_name = "_exit")
 		driver__exit :: proc(code: i32) ---
 	}
 
+	@(private)
 	driver_point_name :: proc(point: Barrier_Point) -> string {
 		switch point {
 		case .After_Create: return "after_create"
@@ -42,8 +46,10 @@ when RUNHOST_DRIVER {
 		return ""
 	}
 
+	@(private)
 	driver_hit_count: [8]int
 
+	@(private)
 	driver_barrier :: proc(ctx: rawptr, point: Barrier_Point) {
 		_ = ctx
 		want := os.get_env_alloc("RH_CRASH_POINT", context.allocator)
@@ -76,6 +82,7 @@ when RUNHOST_DRIVER {
 		}
 	}
 
+	@(private)
 	parse_small_uint :: proc(s: string) -> (int, bool) {
 		if len(s) == 0 || len(s) > 3 {
 			return 0, false
@@ -90,6 +97,7 @@ when RUNHOST_DRIVER {
 		return v, v > 0
 	}
 
+	@(private)
 	driver_header :: proc() -> (start_ms: u64, deadline_ms: u64, ok: bool) {
 		root := os.get_env_alloc("RH_STORE", context.allocator)
 		id_s := os.get_env_alloc("RH_RUN_ID", context.allocator)
@@ -127,6 +135,7 @@ when RUNHOST_DRIVER {
 		return header.start_ms, header.deadline_ms, true
 	}
 
+	@(private)
 	driver_now_ms :: proc(ctx: rawptr) -> (u64, bool) {
 		_ = ctx
 		mode := os.get_env_alloc("RH_FAKE_NOW", context.allocator)
@@ -152,6 +161,7 @@ when RUNHOST_DRIVER {
 		return fr.native_now_ms(), ok
 	}
 
+	@(private)
 	driver_boot_uuid :: proc(ctx: rawptr) -> ([16]u8, bool) {
 		_ = ctx
 		uuid, ok := fr.native_boot_uuid()
@@ -159,5 +169,45 @@ when RUNHOST_DRIVER {
 			uuid[0] ~= 0xff
 		}
 		return uuid, ok
+	}
+
+	@(private)
+	driver_injected: bool
+
+	// Compile-time deliver() injection (driver builds only): before the
+	// genuine envelope is fenced, deliver one mutated duplicate per key
+	// field, generation and revision. Every mutation must be Stale; an
+	// accepted mutation stops the driver process with exit 43. The
+	// genuine delivery then proceeds on the same call.
+	@(private)
+	driver_inject_replies :: proc(s: ^Session, env: Envelope, outcome: rs.Outcome, data: []u8) {
+		if driver_injected {
+			return
+		}
+		if os.get_env_alloc("RH_INJECT_REPLY", context.allocator) != "1" {
+			return
+		}
+		driver_injected = true
+		for m in 0 ..< 13 {
+			mut := env
+			switch m {
+			case 0: mut.slot_generation += 1
+			case 1: mut.owner_token += 1
+			case 2: mut.owner_token = 0
+			case 3: mut.key.attempt += 1
+			case 4: mut.key.ticket.serial += 1
+			case 5: mut.key.ticket.step += 1
+			case 6: mut.key.ticket.wave += 1
+			case 7: mut.key.ticket.item += 1
+			case 8: mut.key.ticket.run_id += 1
+			case 9: mut.key.identity.run_id += 1
+			case 10: mut.key.identity.definition[0] ~= 1
+			case 11: mut.key.identity.policy[0] ~= 1
+			case 12: mut.dispatch_revision += 1
+			}
+			if deliver(s, mut, outcome, data) != .Stale {
+				driver__exit(43)
+			}
+		}
 	}
 }

@@ -8,30 +8,37 @@ package runhost
 import fr "../flowrun"
 import "core:mem"
 
+@(private)
 native_write :: proc(ctx: rawptr, stream: fr.Stream, data: string) -> bool {
 	return fr.native_write(stream, data)
 }
 
+@(private)
 native_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot {
 	return fr.native_snapshot(path, a)
 }
 
+@(private)
 native_arm :: proc(ctx: rawptr) -> bool {
 	return fr.native_arm()
 }
 
+@(private)
 native_disarm :: proc(ctx: rawptr) {
 	fr.native_disarm()
 }
 
+@(private)
 native_signalled :: proc(ctx: rawptr) -> bool {
 	return fr.native_signalled()
 }
 
+@(private)
 native_wait :: proc(ctx: rawptr, ms: u64) {
 	fr.native_wait_ms(ms)
 }
 
+@(private)
 native_now :: proc(ctx: rawptr) -> (u64, bool) {
 	when RUNHOST_DRIVER {
 		return driver_now_ms(ctx)
@@ -42,6 +49,7 @@ native_now :: proc(ctx: rawptr) -> (u64, bool) {
 	}
 }
 
+@(private)
 native_boot :: proc(ctx: rawptr) -> ([16]u8, bool) {
 	when RUNHOST_DRIVER {
 		return driver_boot_uuid(ctx)
@@ -50,6 +58,7 @@ native_boot :: proc(ctx: rawptr) -> ([16]u8, bool) {
 	}
 }
 
+@(private)
 native_platform :: proc() -> Platform {
 	return {
 		snapshot = native_snapshot,
@@ -64,6 +73,7 @@ native_platform :: proc() -> Platform {
 	}
 }
 
+@(private)
 driver_barrier_value :: proc() -> proc(ctx: rawptr, point: Barrier_Point) {
 	when RUNHOST_DRIVER {
 		return driver_barrier

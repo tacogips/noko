@@ -255,6 +255,12 @@ advance :: proc(s: ^Session, sample: rs.Sample, command_in: rs.Command, clock_lo
 		}
 		hit_barrier(s, .After_Result_Sync)
 		sample2, lost2 := current_sample(s)
+		if lost2 {
+			// Pin before any proposal: with cancellation also sampled,
+			// rs.prepare's Cancelled guard would otherwise record the
+			// untrusted now_ms instead of the last committed time.
+			sample2 = pin_clock_sample(sample2, s.head.last_ms)
+		}
 		if stop_wins(s, sample2, lost2) {
 			cmd2: rs.Command
 			if lost2 {
@@ -283,6 +289,9 @@ advance :: proc(s: ^Session, sample: rs.Sample, command_in: rs.Command, clock_lo
 // a still-Dispatched entry is stale and changes nothing.
 @(private)
 deliver :: proc(s: ^Session, env: Envelope, outcome: rs.Outcome, data: []u8) -> Adv {
+	when RUNHOST_DRIVER {
+		driver_inject_replies(s, env, outcome, data)
+	}
 	for slot in &s.slots {
 		if !slot.in_use || slot.env.slot_generation != env.slot_generation {
 			continue
@@ -628,6 +637,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	binding_ok := recheck_binding(s)
 	sample2, lost2 := current_sample(s)
 	_, rem_ok := fr.remaining_ms(s.head.header.start_ms, sample2.now_ms, s.head.header.deadline_ms)
+	rem_ok = rem_ok && sample2.now_ms >= s.head.last_ms
 	has_auth := kind != .Agent || (s.has_grant && fr.grant_valid(&s.grant))
 	obs := Start_Observation {
 		live_key = key,
@@ -646,18 +656,23 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 			return false
 		}
 		// Withheld (design.md coordinator step 5): commit Poll, or
-		// Stop(Clock_Lost) on clock loss, through the sampled path
-		// before any further Reserve. Returning without committing
-		// would spin or reserve ahead of a stop that already applies.
-		sample_w, lost_w := current_sample(s)
+		// Stop(Clock_Lost) on clock loss, from the exact refusing
+		// sample (never a re-sample, which could clear a transient
+		// clock loss) before any further Reserve. If that sampled
+		// proposal does not freeze a terminal decision, fail closed
+		// instead of spinning or reserving ahead of the stop.
 		cmd_w: rs.Command
-		if lost_w {
+		if lost2 {
 			cmd_w = {event = {op = .Stop, reason = .Clock_Lost}}
 		} else {
 			cmd_w = {event = {op = .Poll}}
 		}
-		adv_w := advance(s, sample_w, cmd_w, lost_w)
+		adv_w := advance(s, sample2, cmd_w, lost2)
 		if adv_w == .Error || adv_w == .Unknown {
+			return false
+		}
+		if !is_terminal(s) {
+			report_error(out, "internal")
 			return false
 		}
 		return true
