@@ -21,6 +21,11 @@ def verify(folder, trace):
     odin = folder / "odin"
     odin.mkdir()
     (folder / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
+    # runstore -> runstate -> flowrun -> flowgraph -> flowplan. Odin
+    # resolves #load relative to the staged path, including linked packages.
+    fixture = Path("examples/workflows/fanout.json")
+    (folder / fixture).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / fixture, folder / fixture)
     for child in (ROOT / "odin").iterdir():
         if child.is_dir() and child != PACKAGE:
             (odin / child.name).symlink_to(child, target_is_directory=True)

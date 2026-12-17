@@ -60,6 +60,11 @@ def verify():
     stage = out/"odin/runstate"
     stage.mkdir(parents=True)
     (out/"vendor").symlink_to(ROOT/"vendor", target_is_directory=True)
+    # Odin resolves flowplan's #load from the staged package path even
+    # when the package is linked and the executable is not a test.
+    fixture = Path("examples/workflows/fanout.json")
+    (out/fixture).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT/fixture, out/fixture)
     for p in (ROOT/"odin").iterdir():
         if p.is_dir() and p != HERE:
             (stage.parent/p.name).symlink_to(p, target_is_directory=True)
