@@ -39,7 +39,7 @@ def verify(folder, trace):
                 subprocess.run(["odin", "build", pkg / "replay", "-vet", f"-out:{exe}"],
                                check=True, timeout=180)
                 cmd = [exe, trace]
-                expected = "step 5 action takeover kind STATE_MISMATCH"
+                expected = "step 5 action takeover kind ACTION_REJECTED"
                 success = "Replayed 1 trace"
             else:
                 cmd = ["odin", "test", pkg, "-vet", "-define:ODIN_TEST_THREADS=1",

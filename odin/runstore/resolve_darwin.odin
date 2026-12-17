@@ -10,7 +10,7 @@ Resolution :: enum u8 {Unresolved, Not_Selected, Selected, Conflict}
 // Resolve an uncertain initial selection without treating an empty reserved
 // directory as reusable. A missing journal remains Incomplete and confers no
 // authority. Later committed frames retain the initial digest as a prefix.
-resolve_initial :: proc(owner: ^Owner, token: u64, identity: rs.Identity, proposed: Digest) -> (outcome: Resolution, status: Status) {
+resolve_initial :: proc(owner: ^Owner, token: u64, identity: rs.Identity, proposed: Digest, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (outcome: Resolution, status: Status) {
  status.phase = .Validate
  dir, opened := open_run_directory(owner, token, identity.run_id)
  if opened.reason != .None {return .Unresolved, opened}
@@ -19,7 +19,7 @@ resolve_initial :: proc(owner: ^Owner, token: u64, identity: rs.Identity, propos
  fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
  if reason != .None {status.reason = reason; return}
  defer posix.close(posix.FD(fd))
- header, selected, valid := validate_selected(dir, fd, owner.root_device, owner.root_uid, 0, {})
+ header, selected, valid := validate_selected(dir, fd, owner.root_device, owner.root_uid, 0, {}, cancel, cancel_ctx)
  if valid != .None {status.reason = valid; return}
  if header.identity != identity {status.reason = .Identity_Mismatch; return}
  meta, ok := fd_metadata(fd)
@@ -38,7 +38,7 @@ resolve_initial :: proc(owner: ^Owner, token: u64, identity: rs.Identity, propos
  return .Selected, status
 }
 
-resolve :: proc(owner: ^Owner, token: u64, identity: rs.Identity, previous_revision: u64, previous: Digest, proposed_revision: u64, proposed: Digest) -> (outcome: Resolution, status: Status) {
+resolve :: proc(owner: ^Owner, token: u64, identity: rs.Identity, previous_revision: u64, previous: Digest, proposed_revision: u64, proposed: Digest, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (outcome: Resolution, status: Status) {
  status.phase = .Validate
  if previous_revision == 0 || previous_revision >= rs.MAX_REVISION || proposed_revision != previous_revision+1 {status.reason = .Invalid; return}
  dir, opened := open_run_directory(owner, token, identity.run_id)
@@ -48,7 +48,7 @@ resolve :: proc(owner: ^Owner, token: u64, identity: rs.Identity, previous_revis
  fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
  if reason != .None {status.reason = reason; return}
  defer posix.close(posix.FD(fd))
- header, selected, valid := validate_selected(dir, fd, owner.root_device, owner.root_uid, 0, {})
+ header, selected, valid := validate_selected(dir, fd, owner.root_device, owner.root_uid, 0, {}, cancel, cancel_ctx)
  if valid != .None {status.reason = valid; return}
  if header.identity != identity {status.reason = .Identity_Mismatch; return}
  if selected.revision < previous_revision {status.reason = .Corrupt; return}

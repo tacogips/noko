@@ -4,8 +4,8 @@ import "core:testing"
 import rs "../runstate"
 import fr "../flowrun"
 
-@(private) stream_fixture: [HEADER_BYTES+SEAL_BYTES]u8
-@(private) stream_cut: int
+@(private, thread_local) stream_fixture: [HEADER_BYTES+SEAL_BYTES]u8
+@(private, thread_local) stream_cut: int
 @(private)
 stream_read_fixture :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  if write || offset < 0 || offset >= i64(stream_cut) {return 0, false}
@@ -14,7 +14,7 @@ stream_read_fixture :: proc "contextless" (fd: i32, data: []u8, offset: i64, wri
  return n, false
 }
 
-@(private) replay_seal_reads: int
+@(private, thread_local) replay_seal_reads: int
 @(private)
 stream_changed_seal :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  if write || offset < 0 || int(offset)+len(data) > len(stream_fixture) {return 0, false}
@@ -52,8 +52,8 @@ stream_replay_rejects_seal_changed_after_validation :: proc(t: ^testing.T) {
  testing.expect(t, reason == .None && head == a && summary.revision == 1)
 }
 
-@(private) stream_chain: [HEADER_BYTES+2*FRAME_BYTES+SEAL_BYTES]u8
-@(private) stream_chain_cut: int
+@(private, thread_local) stream_chain: [HEADER_BYTES+2*FRAME_BYTES+SEAL_BYTES]u8
+@(private, thread_local) stream_chain_cut: int
 @(private)
 stream_chain_cut_read :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  if write || offset < 0 || offset >= i64(stream_chain_cut) {return 0, false}
@@ -288,6 +288,42 @@ stream_replay_requires_valid_transitions :: proc(t: ^testing.T) {
 
 // Checksums alone must not admit an inconsistent terminal or records after it.
 @(test)
+stream_envelope_rejects_rehashed_terminal_bounds :: proc(t: ^testing.T) {
+ h := rs.Header{identity = {run_id = 9, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
+ header, _ := encode_header(h)
+ prior: Digest
+ copy(prior[:], header[112:])
+ first := rs.Record{identity = h.identity, expected = 1, revision = 2}
+ copy(stream_chain[:HEADER_BYTES], header[:])
+ for variant in 0..<9 {
+  last := rs.Record{identity = h.identity, expected = 2, revision = 3, terminal = {identity = h.identity, revision = 3, cause = .Failed}}
+  switch variant {
+  case 1: last.terminal.used = 2
+  case 2: last.terminal.highest_attempt = 5
+  case 3: last.terminal.sink.size = 196634
+  case 4: last.terminal.sink.hash[0] = 1
+  case 5: last.terminal.sink.size = 1
+  case 6: last.terminal.cause = .Succeeded
+  case 7: last.terminal.decisive.attempt = 1
+  case 8: last.terminal.uncertain_count = 1
+  }
+  body_a, body_b := write_record_body(first), write_record_body(last)
+  frame_a, digest_a, _ := encode_frame_envelope(body_a[:], prior)
+  frame_b, digest_b, _ := encode_frame_envelope(body_b[:], digest_a)
+  seal, _ := encode_seal(3, digest_b)
+  copy(stream_chain[HEADER_BYTES:HEADER_BYTES+FRAME_BYTES], frame_a[:])
+  copy(stream_chain[HEADER_BYTES+FRAME_BYTES:HEADER_BYTES+2*FRAME_BYTES], frame_b[:])
+  copy(stream_chain[HEADER_BYTES+2*FRAME_BYTES:], seal[:])
+  got, summary, ok := validate_stream_envelope(0, u64(len(stream_chain)), 3, digest_b, stream_chain_read)
+  if variant == 0 {
+   testing.expect(t, ok && got == h && summary.terminal == last.terminal && summary.digest == digest_b)
+  } else {
+   testing.expect(t, !ok && got == (rs.Header{}) && summary == (Summary{}))
+  }
+ }
+}
+
+@(test)
 stream_terminal_metadata_requires_complete_canonical_chain :: proc(t: ^testing.T) {
  h := rs.Header{identity = {run_id = 9, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
  header, _ := encode_header(h)
@@ -337,9 +373,9 @@ stream_distinguishes_io_failure_from_truncation :: proc(t: ^testing.T) {
 
 // A transient read failure must not be diagnosed as damaged durable history.
 // Exercise both the envelope read and the second header read after validation.
-@(private) replay_read_calls: int
-@(private) replay_fail_call: int
-@(private) replay_fail_eof: bool
+@(private, thread_local) replay_read_calls: int
+@(private, thread_local) replay_fail_call: int
+@(private, thread_local) replay_fail_eof: bool
 @(private)
 replay_injected_read :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  replay_read_calls += 1
@@ -386,9 +422,9 @@ stream_replay_distinguishes_read_failure_from_eof :: proc(t: ^testing.T) {
  }
 }
 
-@(private) replay_chain_calls: int
-@(private) replay_chain_failure: int
-@(private) replay_chain_eof: bool
+@(private, thread_local) replay_chain_calls: int
+@(private, thread_local) replay_chain_failure: int
+@(private, thread_local) replay_chain_eof: bool
 @(private)
 replay_chain_injected_read :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  replay_chain_calls += 1

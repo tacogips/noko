@@ -19,6 +19,7 @@ foreign libc {
  @(link_name="pread") io_pread :: proc "c" (fd: i32, buf: rawptr, count: int, offset: i64) -> int ---
  @(link_name="pwrite") io_pwrite :: proc "c" (fd: i32, buf: rawptr, count: int, offset: i64) -> int ---
  @(link_name="__error") io_errno :: proc "c" () -> ^i32 ---
+ @(link_name="fstatfs") io_fstatfs :: proc "c" (fd: i32, buf: rawptr) -> i32 ---
 }
 
 @(private)

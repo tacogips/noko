@@ -6,9 +6,7 @@ import "core:sys/posix"
 // staging entry is disposable only after the selected image has passed the
 // reopen barrier; it is never used as a recovery source.
 @(private)
-cleanup_pending :: proc(dir, selected: i32, device: u64, uid: u32, owner: ^Owner = nil, token: u64 = 0, run_id: u64 = 0) -> Reason {
- _, _, selected_reason := validate_selected(dir, selected, device, uid, 0, {})
- if selected_reason != .None {return selected_reason}
+cleanup_pending :: proc(dir, selected: i32, device: u64, uid: u32, owner: ^Owner = nil, token: u64 = 0, run_id: u64 = 0, selected_validated := false) -> Reason {
  before: Metadata
  found := false
  for attempt in 0..=16 {
@@ -23,12 +21,20 @@ cleanup_pending :: proc(dir, selected: i32, device: u64, uid: u32, owner: ^Owner
   if err != 4 || attempt == 16 {return .IO}
  }
  if !found {return .IO}
+ // A caller that already validated the pinned selected image in this
+ // operation need not pay for a second full validation before unlinking.
+ if !selected_validated {
+  _, _, selected_reason := validate_selected(dir, selected, device, uid, 0, {})
+  if selected_reason != .None {return selected_reason}
+ }
  if !private_metadata(before, .Image, device, uid, true) {return .Policy}
  fd := posix.openat(posix.FD(dir), "pending", {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
  if fd < 0 {return checked_open_error(io_errno()^, false)}
  defer posix.close(fd)
  opened, ok := fd_metadata(i32(fd))
- if !ok || !same_inode(before, opened) || !private_named_binding(dir, i32(fd), "pending", .Image, device, uid) {return .Ownership_Lost}
+ if !ok {return .IO}
+ if !same_inode(before, opened) {return .Ownership_Lost}
+ if binding_reason := named_binding_reason(dir, i32(fd), "pending", .Image, device, uid); binding_reason != .None {return binding_reason}
  if owner != nil {
   if reason := validate_owner_binding(owner, token); reason != .None {return reason}
   name, valid := run_name(run_id)

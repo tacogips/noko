@@ -16,6 +16,7 @@ View :: struct {
 	receipt: string,
 	receiptRev, launches, uncertain, acknowledged: int,
 	lost: bool,
+	proposed: int,
 }
 
 Input :: struct { op: string, actor, expected: int }
@@ -23,7 +24,7 @@ Expected :: struct { prev, cur: View, outcome: string }
 
 decode_view :: proc(v: q.Value) -> (x: View, err: q.Decode_Error) {
 	r := q.expect_record(v) or_return
-	q.require_exact_fields(r, {"owner","head","phase","attempt","receipt","receiptRev","launches","uncertain","acknowledged","lost"}) or_return
+	q.require_exact_fields(r, {"owner","head","phase","attempt","receipt","receiptRev","launches","uncertain","acknowledged","lost","proposed"}) or_return
 	x.owner = q.expect_int(q.field_value(r,"owner"),int) or_return
 	x.head = q.expect_int(q.field_value(r,"head"),int) or_return
 	x.phase = q.expect_string(q.field_value(r,"phase")) or_return
@@ -34,6 +35,7 @@ decode_view :: proc(v: q.Value) -> (x: View, err: q.Decode_Error) {
 	x.uncertain = q.expect_int(q.field_value(r,"uncertain"),int) or_return
 	x.acknowledged = q.expect_int(q.field_value(r,"acknowledged"),int) or_return
 	x.lost = q.expect_bool(q.field_value(r,"lost")) or_return
+	x.proposed = q.expect_int(q.field_value(r,"proposed"),int) or_return
 	return
 }
 
@@ -63,7 +65,7 @@ State :: struct {
 	plan: ^fr.Plan,
 	header: rs.Header,
 	a, b: ^rs.Workspace,
-	stamp, predecessor: store.Stamp,
+	stamp, predecessor, proposed_stamp: store.Stamp,
 	prev, cur: View,
 	outcome: string,
 }
@@ -125,6 +127,7 @@ observe :: proc(s: ^State) -> bool {
 	if st.reason != .None || summary.revision != w.revision || summary.digest != s.stamp.digest ||
 	   summary.terminal != w.terminal || summary.identity != w.header.identity { return false }
 	s.cur.head = int(summary.revision)
+	s.cur.proposed = int(s.proposed_stamp.revision) if s.cur.lost else 0
 	s.cur.attempt = int(w.highest_attempt)
 	s.cur.uncertain = int(w.terminal.uncertain_count)
 	r := w.receipts[0]
@@ -133,11 +136,13 @@ observe :: proc(s: ^State) -> bool {
 	case .Absent: s.cur.receipt = "Absent"
 	case .Failure: s.cur.receipt = "Failure"
 	case .Uncertain: s.cur.receipt = "Uncertain"
+	case .Success: s.cur.receipt = "Success"
 	case: return false
 	}
 	if r.disposition != .Absent && (r.attempt != w.highest_attempt || r.ticket.serial != 1 || r.revision != w.revision) { return false }
 	#partial switch w.terminal.cause {
 	case .Failed: s.cur.phase = "Failed"
+	case .Succeeded: s.cur.phase = "Succeeded"
 	case .Ambiguous: s.cur.phase = "Ambiguous"
 	case .None:
 		if w.active_n == 0 { s.cur.phase = "Ready" }
@@ -164,9 +169,22 @@ takeover :: proc(s: ^State) -> bool {
 	if head == s.b { s.a,s.b = s.b,s.a }
 	s.stamp = stamp
 	if !observe(s) || s.cur.phase != s.prev.phase || s.cur.attempt != s.prev.attempt { return false }
-	if s.owner.recovery_required {
-		result, next := store.recover(&s.owner,s.token,s.stamp,s.a,binding(s),{now_ms=1},s.b)
-		if result.status.reason != .None || s.owner.recovery_required { return false }
+	if head.terminal.cause == .None {
+		// The recovery fence is observable only through public calls: a
+		// correctly prepared ordinary append must be rejected until recover
+		// commits (or idles). Never branch on the owner's internal flag.
+		probe := rs.Command{event={op=.Reserve}}
+		if head.active_n != 0 {
+			probe.key = head.active[0].key
+			if head.active[0].phase == .Reserved { probe.op = .Dispatch } else { probe.op, probe.outcome = .Complete, .Failed }
+		}
+		decision := rs.prepare(head,s.plan,s.header.identity,head.revision,{now_ms=1},probe,s.b)
+		if decision.status == .Prepared {
+			probe_result, probe_next := store.append(&s.owner,s.token,s.stamp,head,binding(s),{now_ms=1},probe,decision.record,nil,nil,s.b)
+			if probe_result.status.reason == .None || probe_next != {} { return false }
+		}
+		result, next := store.recover(&s.owner,s.token,s.stamp,head,binding(s),{now_ms=1},s.b)
+		if result.status.reason != .None { return false }
 		if result.outcome == .Committed {
 			s.a,s.b = s.b,s.a
 		} else if result.outcome != .Idle { return false }
@@ -191,6 +209,8 @@ damage :: proc(s: ^State) -> bool {
 	return observe(s)
 }
 
+fault_select :: proc "contextless" (dir, pinned: i32) -> store.Reason { return .IO }
+
 apply_step :: proc(s: ^State, x: Input) -> bool {
 	s.prev = s.cur
 	s.outcome = "Ok"
@@ -202,10 +222,18 @@ apply_step :: proc(s: ^State, x: Input) -> bool {
 		if x.op == "acquire" { return s.cur.head == 0 }
 		if x.op == "takeover" { return takeover(s) }
 		old := s.predecessor
-		res, status := store.resolve(&s.owner,s.token,s.header.identity,old.revision,old.digest,s.stamp.revision,s.stamp.digest)
-		if status.reason != .None || res != .Selected { return false }
-		s.outcome = "Selected"
+		prop := s.stamp
+		want := store.Resolution.Selected
+		if s.proposed_stamp.revision != 0 && s.proposed_stamp.digest != s.stamp.digest {
+			prop = s.proposed_stamp
+			want = .Not_Selected
+		}
+		res, status := store.resolve(&s.owner,s.token,s.header.identity,old.revision,old.digest,prop.revision,prop.digest)
+		if status.reason != .None || res != want { return false }
+		s.outcome = "Selected" if want == .Selected else "Not_Selected"
 		s.cur.lost = false
+		s.cur.proposed = 0
+		s.proposed_stamp = {}
 		s.cur.acknowledged = int(status.revision)
 		return release(s)
 	case "contend":
@@ -238,36 +266,62 @@ apply_step :: proc(s: ^State, x: Input) -> bool {
 
 	cmd: rs.Command
 	switch x.op {
-	case "reserve", "loseAck": cmd.op = .Reserve
+	case "reserve", "loseAck", "loseAckMiss": cmd.op = .Reserve
 	case "dispatch", "stale": cmd.op = .Dispatch; cmd.key = s.a.active[0].key
-	case "complete", "late":
+	case "complete", "late", "completeOk":
 		cmd.op = .Complete
 		cmd.key = s.a.active[0].key
-		cmd.outcome = .Failed
+		cmd.outcome = .Success if x.op == "completeOk" else .Failed
 		if x.op == "late" { cmd.key.attempt = cmd.key.attempt - 1 if cmd.key.attempt > 1 else 2 }
 	case: return false
 	}
 	decision := rs.prepare(s.a,s.plan,s.header.identity,s.a.revision,{now_ms=1},cmd,s.b)
 	if x.op == "late" {
 		if decision.status != .Stale { return false }
+		// A late reply must also be rejected by the public append boundary,
+		// not only by the pure prepare decision.
+		late_result, late_next := store.append(&s.owner,s.token,s.stamp,s.a,binding(s),{now_ms=1},cmd,decision.record,nil,nil,s.b)
+		if late_result.status.reason == .None || late_next != {} { return false }
 		s.outcome = "Stale"
 		return observe(s)
 	}
 	if decision.status != .Prepared { return false }
 	cursor := s.stamp
 	cursor.revision = u64(x.expected)
-	result, next := store.append(&s.owner,s.token,cursor,s.a,binding(s),{now_ms=1},cmd,decision.record,nil,nil,s.b)
+	result: store.Commit_Result
+	next: store.Stamp
+	if x.op == "loseAckMiss" {
+		result, next = store.append_internal(&s.owner,s.token,cursor,s.a,binding(s),{now_ms=1},cmd,decision.record,nil,nil,s.b,false,nil,nil,fault_select)
+	} else {
+		result, next = store.append(&s.owner,s.token,cursor,s.a,binding(s),{now_ms=1},cmd,decision.record,nil,nil,s.b)
+	}
 	if x.op == "stale" {
 		if result.status.reason != .Stale || next != {} { return false }
 		s.outcome = "Stale"
 		return observe(s)
+	}
+	if x.op == "loseAckMiss" {
+		if result.status.reason != .Unknown_Commit || result.revision != s.stamp.revision+1 { return false }
+		s.predecessor = s.stamp
+		s.proposed_stamp = {}
+		s.proposed_stamp.revision = result.revision
+		s.proposed_stamp.digest = result.digest
+		s.proposed_stamp.identity = s.header.identity
+		// The poisoned owner has no live workspace to observe; the model
+		// view is the unchanged predecessor plus the proposed revision.
+		s.cur.lost = true
+		s.cur.proposed = int(result.revision)
+		s.outcome = "Lost"
+		return release(s)
 	}
 	if result.status.reason != .None || result.revision != next.revision || result.digest != next.digest { return false }
 	s.predecessor,s.stamp = s.stamp,next
 	s.a,s.b = s.b,s.a
 	if !observe(s) { return false }
 	if x.op == "loseAck" {
+		s.proposed_stamp = next
 		s.cur.lost = true
+		s.cur.proposed = int(next.revision)
 		s.outcome = "Lost"
 		return release(s)
 	}

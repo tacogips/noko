@@ -17,6 +17,11 @@ acquire :: proc(out: ^Owner, trusted_root_fd: i32, device, inode: u64) -> (token
  if meta.inode != inode || !private_metadata(meta, .Directory, device, uid, fd_acl_private(i32(root))) {
   status.reason = .Policy; return
  }
+ // Reject non-local storage before taking the lock: only a local volume can
+ // be expected to honor rename, fsync and F_FULLFSYNC barriers.
+ local, statfs_ok := statfs_local(i32(root))
+ if !statfs_ok {status.reason = .IO; return}
+ if !local {status.reason = .Unsupported; return}
  lock, created, reason := open_lock_entry(i32(root), device, uid)
  if reason != .None {status.reason = reason; return}
  keep_lock := false

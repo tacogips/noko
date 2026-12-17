@@ -18,13 +18,9 @@ selected_barrier_requires_live_descriptors :: proc(t: ^testing.T) {
  testing.expect_value(t, sync_selected(-1, i32(dir)), Reason.Invalid)
  testing.expect_value(t, sync_selected(i32(file), -1), Reason.Invalid)
  testing.expect_value(t, sync_selected(i32(file), i32(dir)), Reason.None)
- stale_file := posix.openat(dir, "journal", {.RDWR})
- if !testing.expect(t, stale_file >= 0) {return}
- posix.close(stale_file)
- testing.expect_value(t, sync_selected(i32(stale_file), i32(dir)), Reason.IO)
- stale_dir := posix.open(cstring(&path[0]), {.DIRECTORY})
- if !testing.expect(t, stale_dir >= 0) {return}
- posix.close(stale_dir)
- testing.expect_value(t, sync_selected(i32(file), i32(stale_dir)), Reason.IO)
+ // A recently closed descriptor can be reused by another test thread.
+ invalid_fd := max(i32)
+ testing.expect_value(t, sync_selected(invalid_fd, i32(dir)), Reason.IO)
+ testing.expect_value(t, sync_selected(i32(file), invalid_fd), Reason.IO)
  testing.expect_value(t, sync_selected(i32(file), i32(dir)), Reason.None)
 }

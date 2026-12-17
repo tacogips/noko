@@ -10,6 +10,43 @@ import "core:mem"
 Result_Reader :: #type proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (n: int, status: Reason)
 
 @(private)
+Replay_Image_Ctx :: struct {
+	data: []u8,
+	plan: ^fr.Plan,
+	header: rs.Header,
+	final_revision: u64,
+	next_rev: u64,
+	reader: Result_Reader,
+	rctx: rawptr,
+	reason: Reason,
+	buffer: [fr.MAX_TEXT_BYTES]u8,
+}
+
+@(private)
+replay_image_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, status: rs.Read_Status) {
+	c := cast(^Replay_Image_Ctx)ctx
+	if c.reason != .None {return {}, nil, .Failed}
+	if c.next_rev > c.final_revision {return {}, nil, .End}
+	offset := HEADER_BYTES + int(c.next_rev-2)*FRAME_BYTES
+	if offset+FRAME_BYTES > len(c.data) {c.reason = .Corrupt; return {}, nil, .Failed}
+	rec, decoded := read_record_body(c.data[offset+14:offset+1056])
+	if !decoded {c.reason = .Corrupt; return {}, nil, .Failed}
+	c.next_rev += 1
+	if rec.event.op == .Complete && rec.event.outcome == .Success && fr.plan_node_kind(c.plan, rec.event.key.ticket.step) == .Agent {
+		if rec.closed_count != 1 || rec.closed[0].ticket != rec.event.key.ticket || rec.closed[0].attempt != rec.event.key.attempt || rec.closed[0].disposition != .Success || rec.closed[0].output.size > len(c.buffer) {c.reason = .Corrupt; return {}, nil, .Failed}
+		if c.reader == nil {c.reason = .Missing_Result; return {}, nil, .Failed}
+		// Never expose bytes from an earlier result to a subsequent reader.
+		mem.zero_explicit(raw_data(c.buffer[:]), len(c.buffer))
+		n, rstatus := c.reader(c.rctx, rec.event.key, rec.closed[0].output, c.buffer[:])
+		if rstatus != .None {c.reason = rstatus; return {}, nil, .Failed}
+		if n < 0 || n != int(rec.closed[0].output.size) || n > len(c.buffer) {c.reason = .Bad_Result; return {}, nil, .Failed}
+		payload = c.buffer[:n]
+		if !fr.text_valid(payload) || hash_bytes(payload) != rec.closed[0].output.hash {c.reason = .Bad_Result; return {}, nil, .Failed}
+	}
+	return rec, payload, .Next
+}
+
+@(private)
 replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, read_result: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace) -> (head: ^rs.Workspace, summary: Summary, reason: Reason) {
  if a == nil || b == nil || a == b {return nil, {}, .Invalid}
  defer if reason != .None {
@@ -19,33 +56,17 @@ replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fr.Plan, checkpoint
  header, info, valid := validate_image_envelope(data, checkpoint_revision, checkpoint)
  if !valid {return nil, {}, .Corrupt}
  if header != expected {return nil, {}, .Identity_Mismatch}
- if !rs.create(a, plan, header) {return nil, {}, .Invalid}
- current, scratch := a, b
- buffer: [fr.MAX_TEXT_BYTES]u8
- defer mem.zero_explicit(raw_data(buffer[:]), len(buffer))
- for rev in u64(2)..=info.revision {
-  offset := HEADER_BYTES + int(rev-2)*FRAME_BYTES
-  record, decoded := read_record_body(data[offset+14:offset+1056])
-  if !decoded {return nil, {}, .Corrupt}
-  payload: []u8
-  if record.event.op == .Complete && record.event.outcome == .Success {
-   key := record.event.key
-   _, live := rs.worker_slot(current.header, &current.scheduler, current.active[:current.active_n], key, .Dispatched)
-   if !live {return nil, {}, .Corrupt}
-   if fr.plan_node_kind(plan, key.ticket.step) == .Agent {
-    if record.closed_count != 1 || record.closed[0].ticket != key.ticket || record.closed[0].attempt != key.attempt || record.closed[0].disposition != .Success || record.closed[0].output.size > len(buffer) {return nil, {}, .Corrupt}
-    if read_result == nil {return nil, {}, .Missing_Result}
-    // Never expose bytes from an earlier result to a subsequent reader.
-    mem.zero_explicit(raw_data(buffer[:]), len(buffer))
-    n, status := read_result(ctx, key, record.closed[0].output, buffer[:])
-    if status != .None {return nil, {}, status}
-    if n < 0 || n != int(record.closed[0].output.size) || n > len(buffer) {return nil, {}, .Bad_Result}
-    payload = buffer[:n]
-   }
-  }
-  if !rs.apply_record(current, plan, record, payload, scratch) {return nil, {}, .Corrupt}
-  current, scratch = scratch, current
+ stream := Replay_Image_Ctx{
+	data = data, plan = plan, header = header, final_revision = info.revision,
+	next_rev = 2, reader = read_result, rctx = ctx,
  }
- mem.zero_explicit(scratch, size_of(rs.Workspace))
- return current, info, .None
+ defer mem.zero_explicit(raw_data(stream.buffer[:]), len(stream.buffer))
+ candidate, replay_ok := rs.rebuild(a, b, plan, header, expected.identity, info.revision, replay_image_read, &stream)
+ if !replay_ok {
+  if stream.reason != .None {return nil, {}, stream.reason}
+  return nil, {}, .Corrupt
+ }
+ other := b if candidate == a else a
+ mem.zero_explicit(other, size_of(rs.Workspace))
+ return candidate, info, .None
 }

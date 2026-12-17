@@ -6,7 +6,7 @@ import "core:sys/posix"
 
 // Create permanently reserves the ID before selecting its first sealed image.
 // Any failure after rename is indeterminate and revokes the owner and cursor.
-create :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, out: ^rs.Workspace) -> (result: Commit_Result, stamp: Stamp) {
+create :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, out: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, stamp: Stamp) {
  result.status.phase = .Validate
  active: ^rs.Workspace
  if owner != nil {active = owner.workspace}
@@ -36,7 +36,7 @@ create :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, o
  if staged != .None {result.status.reason = staged; return}
  result.revision, result.digest = summary.revision, summary.digest
  result.status.phase = .Sync
- if reason = prepare_pending(dir, fd, owner.root_device, owner.root_uid, header, summary); reason != .None {
+ if reason = prepare_pending(dir, fd, owner.root_device, owner.root_uid, header, summary, cancel, cancel_ctx); reason != .None {
   if reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
   result.status.reason = reason; return
  }
@@ -65,14 +65,18 @@ create :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, o
     !private_named_binding(dir, i32(pinned), "pending", .Image, owner.root_device, owner.root_uid) {
   owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Ownership_Lost; return
  }
- s: posix.stat_t
- if posix.fstatat(posix.FD(dir), "journal", &s, {.SYMLINK_NOFOLLOW}) == .OK {result.status.reason = .Stale; return}
- if io_errno()^ != 2 {result.status.reason = .IO; return}
- result.status.phase = .Select
- if posix.renameat(posix.FD(dir), "pending", posix.FD(dir), "journal") != .OK {
-  owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return
+ journal_absent := false
+ for attempt in 0..=16 {
+  js: posix.stat_t
+  if posix.fstatat(posix.FD(dir), "journal", &js, {.SYMLINK_NOFOLLOW}) == .OK {result.status.reason = .Stale; return}
+  err := io_errno()^
+  if err == 2 {journal_absent = true; break}
+  if err != 4 || attempt == 16 {result.status.reason = .IO; return}
  }
- if posix.fsync(posix.FD(dir)) != .OK || posix.fcntl(posix.FD(pinned), transmute(posix.FCNTL_Cmd)i32(51)) != 0 {
+ if !journal_absent {result.status.reason = .IO; return}
+ if cancel != nil && cancel(cancel_ctx) {result.status.phase = .Select; result.status.reason = .Cancelled; return}
+ result.status.phase = .Select
+ if native_select(dir, i32(pinned)) != .None {
   owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return
  }
  result.status.phase = .Acknowledge

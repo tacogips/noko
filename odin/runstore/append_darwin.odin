@@ -4,18 +4,30 @@ import rs "../runstate"
 import "core:mem"
 import "core:sys/posix"
 
+// Selection is rename plus both post-rename barriers. Tests inject failures
+// through this seam; production always uses native_select.
+Select_Fn :: #type proc "contextless" (dir, pinned: i32) -> Reason
+
+@(private)
+native_select :: proc "contextless" (dir, pinned: i32) -> Reason {
+ if posix.renameat(posix.FD(dir), "pending", posix.FD(dir), "journal") != .OK {return .IO}
+ if posix.fsync(posix.FD(dir)) != .OK || fullsync(pinned) != .None {return .IO}
+ return .None
+}
+
 // Append publishes only the exact transition recomputed from the live cursor.
 // On an indeterminate selection the owner is poisoned; reopening is required.
-append :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding, sample: rs.Sample, command: rs.Command, record: rs.Record, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Workspace) -> (result: Commit_Result, successor: Stamp) {
+append :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding, sample: rs.Sample, command: rs.Command, record: rs.Record, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, successor: Stamp) {
  active: ^rs.Workspace
  if owner != nil {active = owner.workspace}
  defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {mem.zero_explicit(scratch, size_of(rs.Workspace))}
  if command.event.op == .Recover || command.event.reason == .Exhausted {result.status = {reason = .Invalid, phase = .Validate}; return}
- return append_internal(owner, token, stamp, current, binding, sample, command, record, reader, ctx, scratch, false)
+ return append_internal(owner, token, stamp, current, binding, sample, command, record, reader, ctx, scratch, false, cancel, cancel_ctx)
 }
 
-@(private)
-append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding, sample: rs.Sample, command: rs.Command, record: rs.Record, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Workspace, recovery: bool) -> (result: Commit_Result, successor: Stamp) {
+// Exported only so the replay harness can inject selection failures;
+// production callers must use append.
+append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding, sample: rs.Sample, command: rs.Command, record: rs.Record, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Workspace, recovery: bool, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil) -> (result: Commit_Result, successor: Stamp) {
  result.status.phase = .Validate
  active: ^rs.Workspace
  if owner != nil {active = owner.workspace}
@@ -37,14 +49,14 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  source, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
  if reason != .None {result.status.reason = reason; return}
  defer posix.close(posix.FD(source))
- header, selected, valid := validate_selected(dir, source, owner.root_device, owner.root_uid, 0, {})
+ header, selected, valid := validate_selected_once(dir, source, owner.root_device, owner.root_uid, cancel, cancel_ctx)
  if valid != .None {result.status.reason = valid; return}
  if header != current.header {result.status.reason = .Identity_Mismatch; return}
  if reason = compare_head(stamp, selected); reason != .None {result.status.reason = reason; return}
  if reason = validate_append_transition(current, binding, sample, command, record, reader, ctx, scratch); reason != .None {result.status.reason = reason; return}
  meta, ok := fd_metadata(source)
  if !ok {result.status.reason = .IO; return}
- if reason = cleanup_pending(dir, source, owner.root_device, owner.root_uid, owner, token, stamp.identity.run_id); reason != .None {
+ if reason = cleanup_pending(dir, source, owner.root_device, owner.root_uid, owner, token, stamp.identity.run_id, true); reason != .None {
   if reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
   result.status.reason = reason; return
  }
@@ -53,11 +65,11 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  if created != .None {result.status.reason = created; return}
  writer_open := true
  defer if writer_open {posix.close(posix.FD(fd))}
- summary, staged := stage_append(source, fd, meta.size, selected, record, native_transfer)
+ summary, staged := stage_append(source, fd, meta.size, selected, record, native_transfer, cancel, cancel_ctx)
  if staged != .None {result.status.reason = staged; return}
  result.revision, result.digest = summary.revision, summary.digest
  result.status.phase = .Sync
- if reason = prepare_pending(dir, fd, owner.root_device, owner.root_uid, header, summary); reason != .None {
+ if reason = prepare_pending(dir, fd, owner.root_device, owner.root_uid, header, summary, cancel, cancel_ctx); reason != .None {
   if reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
   result.status.reason = reason; return
  }
@@ -85,11 +97,15 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
     !private_named_binding(dir, i32(pinned), "pending", .Image, owner.root_device, owner.root_uid) {
   owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Ownership_Lost; return
  }
+ // Cancellation is sampled until publication starts; once renameat is
+ // attempted the commit outcome must be determined, never abandoned.
+ if cancel != nil && cancel(cancel_ctx) {result.status.phase = .Select; result.status.reason = .Cancelled; return}
  result.status.phase = .Select
- if posix.renameat(posix.FD(dir), "pending", posix.FD(dir), "journal") != .OK {
-  owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return
- }
- if posix.fsync(posix.FD(dir)) != .OK || posix.fcntl(posix.FD(pinned), transmute(posix.FCNTL_Cmd)i32(51)) != 0 {
+ if select_fn != nil {
+  if select_fn(dir, i32(pinned)) != .None {
+   owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return
+  }
+ } else if native_select(dir, i32(pinned)) != .None {
   owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return
  }
  result.status.phase = .Acknowledge

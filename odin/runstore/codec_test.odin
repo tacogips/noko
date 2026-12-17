@@ -264,6 +264,76 @@ image_envelope_rejects_truncation_splice_and_stale_checkpoint :: proc(t: ^testin
 }
 
 @(test)
+image_envelope_rejects_rehashed_terminal_bounds :: proc(t: ^testing.T) {
+ h := rs.Header{identity = {run_id = 7}, limit = 1, deadline_ms = 10}
+ h.identity.definition[0], h.identity.policy[0] = 1, 2
+ header, _ := encode_header(h)
+ prior: Digest
+ copy(prior[:], header[112:])
+ for variant in 0..<8 {
+  record := rs.Record{identity = h.identity, expected = 1, revision = 2,
+   terminal = {identity = h.identity, revision = 2, cause = .Failed}}
+  switch variant {
+  case 0: record.terminal.used = 2
+  case 1: record.terminal.highest_attempt = 3
+  case 2: record.terminal.sink.size = 196634
+  case 3: record.terminal.sink.hash[0] = 1
+  case 4: record.terminal.sink.size = 1
+  case 5: record.terminal.cause = .Succeeded
+  case 6: record.terminal.decisive.attempt = 1
+  case 7: record.terminal.uncertain_count = 1
+  }
+  body := write_record_body(record)
+  frame, digest, _ := encode_frame_envelope(body[:], prior)
+  seal, _ := encode_seal(2, digest)
+  image: [HEADER_BYTES+FRAME_BYTES+SEAL_BYTES]u8
+  copy(image[:HEADER_BYTES], header[:])
+  copy(image[HEADER_BYTES:HEADER_BYTES+FRAME_BYTES], frame[:])
+  copy(image[HEADER_BYTES+FRAME_BYTES:], seal[:])
+  _, _, ok := validate_image_envelope(image[:], 0, {})
+  testing.expect(t, !ok)
+ }
+}
+
+@(test)
+image_envelope_rejects_inconsistent_terminal_keys :: proc(t: ^testing.T) {
+ h := rs.Header{identity = {run_id = 7}, limit = 2, deadline_ms = 10}
+ h.identity.definition[0], h.identity.policy[0] = 1, 2
+ header, _ := encode_header(h)
+ prior: Digest
+ copy(prior[:], header[112:])
+ key := rs.Key{identity = h.identity, ticket = {run_id = 7, serial = 1}, attempt = 1}
+ for variant in 0..<7 {
+  record := rs.Record{identity = h.identity, expected = 1, revision = 2,
+   terminal = {identity = h.identity, revision = 2, cause = .Succeeded,
+               used = 1, highest_attempt = 1, decisive = key, sink = {size = 1}}}
+  record.terminal.sink.hash[0] = 1
+  switch variant {
+  case 0: // Valid control.
+  case 1: record.terminal.decisive = {}
+  case 2: record.terminal.highest_attempt = 0
+  case 3: record.terminal.used = 0
+  case 4: record.terminal.uncertain_count = 1; record.terminal.uncertain[0] = key
+  case 5:
+   record.terminal.cause = .Ambiguous; record.terminal.sink = {}; record.terminal.decisive = {}
+   record.terminal.uncertain_count = 1; record.terminal.uncertain[0] = key; record.terminal.highest_attempt = 0
+  case 6:
+   record.terminal.cause = .Ambiguous; record.terminal.sink = {}; record.terminal.decisive = {}
+   record.terminal.uncertain_count = 1; record.terminal.uncertain[0] = key; record.terminal.used = 0
+  }
+  body := write_record_body(record)
+  frame, digest, _ := encode_frame_envelope(body[:], prior)
+  seal, _ := encode_seal(2, digest)
+  image: [HEADER_BYTES+FRAME_BYTES+SEAL_BYTES]u8
+  copy(image[:HEADER_BYTES], header[:])
+  copy(image[HEADER_BYTES:HEADER_BYTES+FRAME_BYTES], frame[:])
+  copy(image[HEADER_BYTES+FRAME_BYTES:], seal[:])
+  _, _, ok := validate_image_envelope(image[:], 0, {})
+  testing.expect_value(t, ok, variant == 0)
+ }
+}
+
+@(test)
 image_envelope_rejects_rehashed_revision_and_identity :: proc(t: ^testing.T) {
  h := rs.Header{identity = {run_id = 7}, limit = 1, deadline_ms = 10}
  h.identity.definition[0], h.identity.policy[0] = 1, 2

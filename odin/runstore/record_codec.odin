@@ -3,6 +3,16 @@ package runstore
 import rs "../runstate"
 import fr "../flowrun"
 
+
+// Wire tags are fixed by design.md independent of Odin enum ordering. Fail
+// compilation if a runstate/flowrun enum is ever reordered.
+#assert(u8(rs.Operation.Reserve) == 0 && u8(rs.Operation.Dispatch) == 1 && u8(rs.Operation.Progress) == 2 && u8(rs.Operation.Complete) == 3 && u8(rs.Operation.Stop) == 4 && u8(rs.Operation.Poll) == 5 && u8(rs.Operation.Recover) == 6)
+#assert(u8(rs.Outcome.None) == 0 && u8(rs.Outcome.Success) == 1 && u8(rs.Outcome.Failed) == 2 && u8(rs.Outcome.Internal) == 3 && u8(rs.Outcome.Out_Of_Memory) == 4 && u8(rs.Outcome.Cancelled) == 5 && u8(rs.Outcome.Timeout) == 6 && u8(rs.Outcome.Lost) == 7)
+#assert(u8(rs.Stop_Reason.None) == 0 && u8(rs.Stop_Reason.Cancel) == 1 && u8(rs.Stop_Reason.Clock_Lost) == 2 && u8(rs.Stop_Reason.Internal) == 3 && u8(rs.Stop_Reason.Out_Of_Memory) == 4 && u8(rs.Stop_Reason.Exhausted) == 5)
+#assert(u8(rs.Cause.None) == 0 && u8(rs.Cause.Succeeded) == 1 && u8(rs.Cause.Failed) == 2 && u8(rs.Cause.Step_Limit) == 3 && u8(rs.Cause.Timeout) == 4 && u8(rs.Cause.Cancelled) == 5 && u8(rs.Cause.Stalled) == 6 && u8(rs.Cause.Ambiguous) == 7 && u8(rs.Cause.Exhausted) == 8 && u8(rs.Cause.Internal) == 9 && u8(rs.Cause.Out_Of_Memory) == 10)
+#assert(u8(rs.Disposition.Absent) == 0 && u8(rs.Disposition.Success) == 1 && u8(rs.Disposition.Failure) == 2 && u8(rs.Disposition.Unlaunched) == 3 && u8(rs.Disposition.Uncertain) == 4)
+#assert(u8(fr.Route_Kind.Sink) == 0 && u8(fr.Route_Kind.Local) == 1 && u8(fr.Route_Kind.Fanout) == 2)
+
 // Fixed-width components of the v1 record body. These functions only map
 // bytes; callers must validate all record semantics through runstate replay.
 @(private)

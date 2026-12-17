@@ -3,9 +3,9 @@ package runstore
 import "core:testing"
 import rs "../runstate"
 
-@(private) initial_data: [HEADER_BYTES+SEAL_BYTES]u8
-@(private) initial_limit: int
-@(private) initial_corrupt: bool
+@(private, thread_local) initial_data: [HEADER_BYTES+SEAL_BYTES]u8
+@(private, thread_local) initial_limit: int
+@(private, thread_local) initial_corrupt: bool
 @(private)
 initial_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  if offset < 0 || offset >= i64(initial_limit) {return 0, false}

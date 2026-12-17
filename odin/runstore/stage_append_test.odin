@@ -3,7 +3,7 @@ package runstore
 import "core:testing"
 import rs "../runstate"
 
-@(private) append_buffers: [2][HEADER_BYTES+FRAME_BYTES+SEAL_BYTES]u8
+@(private, thread_local) append_buffers: [2][HEADER_BYTES+FRAME_BYTES+SEAL_BYTES]u8
 @(private)
 append_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  if fd < 0 || fd > 1 || offset < 0 || offset >= len(append_buffers[0]) {return 0, false}
@@ -31,8 +31,8 @@ stage_append_copies_and_checks_predecessor :: proc(t: ^testing.T) {
  testing.expect_value(t, result, Reason.Corrupt)
 }
 
-@(private) append_fail_at: i64
-@(private) append_corrupt_read: bool
+@(private, thread_local) append_fail_at: i64
+@(private, thread_local) append_corrupt_read: bool
 @(private)
 append_fault_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  if fd == 1 && write && offset >= append_fail_at {return 0, false}
@@ -64,16 +64,17 @@ stage_append_failures_preserve_selected_image :: proc(t: ^testing.T) {
  append_fail_at = max(i64)
  append_corrupt_read = true
  result, status := stage_append(0, 1, HEADER_BYTES+SEAL_BYTES, first, record, append_fault_transfer)
- testing.expect_value(t, status, Reason.Corrupt)
- testing.expect_value(t, result, Summary{})
- testing.expect(t, append_buffers[0] == original)
+ testing.expect_value(t, status, Reason.None)
+ testing.expect(t, result.revision == 2 && append_buffers[0] == original)
+ _, staged_actual, staged_valid := validate_image_envelope(append_buffers[1][:], 2, result.digest)
+ testing.expect(t, staged_valid && staged_actual == result)
  append_corrupt_read = false
  result, status = stage_append(0, 1, HEADER_BYTES+SEAL_BYTES, first, record, append_fault_transfer)
  testing.expect(t, status == .None && result.revision == 2)
  testing.expect(t, append_buffers[0] == original)
 }
 
-@(private) append_cut: i64
+@(private, thread_local) append_cut: i64
 @(private)
 append_cut_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  if fd == 1 && write {
@@ -107,7 +108,7 @@ stage_append_rejects_every_short_write_cut :: proc(t: ^testing.T) {
  }
 }
 
-@(private) append_read_cut: i64
+@(private, thread_local) append_read_cut: i64
 @(private)
 append_read_cut_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  if fd == 1 && !write {
@@ -117,7 +118,7 @@ append_read_cut_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64
  return append_transfer(fd, data, offset, write)
 }
 
-// A complete candidate is not authorized when its readback is incomplete.
+// Staging reads only the source; candidate readback is prepare_pending's single post-sync pass.
 @(test)
 stage_append_rejects_every_candidate_read_cut :: proc(t: ^testing.T) {
  append_buffers = {}
@@ -129,9 +130,10 @@ stage_append_rejects_every_candidate_read_cut :: proc(t: ^testing.T) {
  for cut in 0..<len(append_buffers[1]) {
   append_buffers[1] = {}; append_read_cut = i64(cut)
   summary, status := stage_append(0, 1, HEADER_BYTES+SEAL_BYTES, first, record, append_read_cut_transfer)
-  if status != .Corrupt || summary != (Summary{}) || append_buffers[0] != original {
-   testing.expect_value(t, status, Reason.Corrupt)
-   testing.expect(t, summary == (Summary{}) && append_buffers[0] == original)
+  _, cut_actual, cut_valid := validate_image_envelope(append_buffers[1][:], 2, summary.digest)
+  if status != .None || summary.revision != 2 || !cut_valid || cut_actual != summary || append_buffers[0] != original {
+   testing.expect_value(t, status, Reason.None)
+   testing.expect(t, summary.revision == 2 && cut_valid && append_buffers[0] == original)
    return
   }
  }
@@ -140,7 +142,7 @@ stage_append_rejects_every_candidate_read_cut :: proc(t: ^testing.T) {
  testing.expect(t, status == .None && summary.revision == 2 && append_buffers[0] == original)
 }
 
-@(private) stage_read_fail_fd: i32
+@(private, thread_local) stage_read_fail_fd: i32
 @(private)
 stage_read_failure :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  if !write && fd == stage_read_fail_fd {return -1, false}
@@ -160,7 +162,12 @@ stage_append_reports_read_io_without_publishing :: proc(t: ^testing.T) {
   append_buffers[1] = {}
   stage_read_fail_fd = fd
   summary, status := stage_append(0, 1, HEADER_BYTES+SEAL_BYTES, first, record, stage_read_failure)
-  testing.expect_value(t, status, Reason.IO)
-  testing.expect(t, summary == (Summary{}) && append_buffers[0] == original)
+  if fd == 0 {
+   testing.expect_value(t, status, Reason.IO)
+   testing.expect(t, summary == (Summary{}) && append_buffers[0] == original)
+  } else {
+   testing.expect_value(t, status, Reason.None)
+   testing.expect(t, summary.revision == 2 && append_buffers[0] == original)
+  }
  }
 }

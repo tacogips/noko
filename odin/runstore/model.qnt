@@ -2,14 +2,14 @@
 // publication.qnt explores the internal sync, rename and acknowledgement cuts.
 module model {
   type View = { owner:int, head:int, phase:str, attempt:int, receipt:str,
-    receiptRev:int, launches:int, uncertain:int, acknowledged:int, lost:bool }
+    receiptRev:int, launches:int, uncertain:int, acknowledged:int, lost:bool, proposed:int }
   type Input = { op:str, actor:int, expected:int }
   var prev: View
   var cur: View
   var inp: Input
   var outcome: str
   pure val empty = { owner:0, head:0, phase:"Missing", attempt:0, receipt:"Absent",
-    receiptRev:0, launches:0, uncertain:0, acknowledged:0, lost:false }
+    receiptRev:0, launches:0, uncertain:0, acknowledged:0, lost:false, proposed:0 }
   action init = all {
     prev'=empty, cur'=empty, inp'={op:"init",actor:0,expected:0}, outcome'="Init"
   }
@@ -17,12 +17,14 @@ module model {
     val rev = v.head + 1
     if (op == "acquire") { ...v, owner:actor }
     else if (op == "close") { ...v, owner:0 }
-    else if (op == "create") { ...v, head:1, phase:"Ready", acknowledged:1 }
-    else if (op == "reserve") { ...v, head:rev, phase:"Reserved", attempt:1, acknowledged:rev }
-    else if (op == "loseAck") { ...v, head:rev, phase:"Reserved", attempt:1, owner:0, lost:true }
-    else if (op == "resolve") { ...v, owner:0, acknowledged:v.head, lost:false }
-    else if (op == "dispatch") { ...v, head:rev, phase:"Dispatched", launches:v.launches+1, acknowledged:rev }
-    else if (op == "complete") { ...v, head:rev, phase:"Failed", receipt:"Failure", receiptRev:rev, acknowledged:rev }
+    else if (op == "create") { ...v, head:1, phase:"Ready", acknowledged:1, proposed:0 }
+    else if (op == "reserve") { ...v, head:rev, phase:"Reserved", attempt:1, acknowledged:rev, proposed:0 }
+    else if (op == "loseAck") { ...v, head:rev, phase:"Reserved", attempt:1, owner:0, lost:true, proposed:rev }
+    else if (op == "loseAckMiss") { ...v, owner:0, lost:true, proposed:rev }
+    else if (op == "resolve") { ...v, owner:0, acknowledged:v.head, lost:false, proposed:0 }
+    else if (op == "dispatch") { ...v, head:rev, phase:"Dispatched", launches:v.launches+1, acknowledged:rev, proposed:0 }
+    else if (op == "complete") { ...v, head:rev, phase:"Failed", receipt:"Failure", receiptRev:rev, acknowledged:rev, proposed:0 }
+    else if (op == "completeOk") { ...v, head:rev, phase:"Succeeded", receipt:"Success", receiptRev:rev, acknowledged:rev, proposed:0 }
     else if (op == "takeover")
         if (v.phase == "Reserved")
           { ...v, owner:actor, head:rev, attempt:v.attempt+1, acknowledged:rev }
@@ -37,7 +39,8 @@ module model {
       prev'=cur, inp'={op:op,actor:actor,expected:expected}, cur'=newState,
       outcome'=if (op == "contend") "Busy" else if (op == "stale" or op == "late") "Stale"
         else if (op == "damage") "Corrupt" else if (op == "beforeSelect") "Not_Selected"
-        else if (op == "resolve") "Selected" else if (op == "loseAck") "Lost"
+        else if (op == "resolve") (if (cur.proposed > cur.head) "Not_Selected" else "Selected")
+        else if (op == "loseAck" or op == "loseAckMiss") "Lost"
         else "Ok"
     }
   }
@@ -64,6 +67,7 @@ module model {
     } else if (cur.phase == "Dispatched") {
       if (k < 5) go("close",cur.owner,cur.head)
       else if (k < 7) go("late",cur.owner,cur.head)
+      else if (k == 7) go("completeOk",cur.owner,cur.head)
       else go("complete",cur.owner,cur.head)
     } else if (k == 3) go("close",cur.owner,cur.head)
     else go("inspect",cur.owner,cur.head)
@@ -71,12 +75,14 @@ module model {
   val safe = and {
     cur.owner >= 0, cur.owner <= 2,
     cur.head >= prev.head, cur.head <= prev.head+1,
-    cur.acknowledged <= cur.head, cur.lost == (cur.head > cur.acknowledged),
+    cur.acknowledged <= cur.head,
+    cur.lost == (cur.proposed > cur.acknowledged),
+    cur.proposed == 0 or cur.proposed == cur.head or cur.proposed == cur.head+1,
     not(cur.lost) or (cur.owner == 0 and cur.phase == "Reserved"),
     cur.attempt >= prev.attempt, cur.attempt <= 4,
     cur.launches <= 1, cur.launches == prev.launches or
       (inp.op == "dispatch" and prev.phase == "Reserved" and inp.expected == prev.head),
-    (cur.receipt != "Absent") == (cur.phase == "Failed" or cur.phase == "Ambiguous"),
+    (cur.receipt != "Absent") == (cur.phase == "Failed" or cur.phase == "Ambiguous" or cur.phase == "Succeeded"),
     (cur.uncertain == 1) == (cur.phase == "Ambiguous"),
     cur.receiptRev == 0 or cur.receiptRev == cur.head,
     prev.receipt == "Absent" or (prev.receipt == cur.receipt and cur.head == prev.head),
@@ -114,6 +120,25 @@ module model {
     .then(go("takeover",1,4))
     .then(go("inspect",1,5))
     .expect(safe and cur.head == 5 and cur.phase == "Ambiguous")
+  run missed_run = init
+    .then(go("acquire",1,0))
+    .then(go("create",1,0))
+    .then(go("loseAckMiss",1,1))
+    .then(go("resolve",2,1))
+    .then(go("takeover",1,1))
+    .then(go("reserve",1,1))
+    .then(go("dispatch",1,2))
+    .then(go("completeOk",1,3))
+    .then(go("inspect",1,4))
+    .expect(safe and cur.head == 4 and cur.phase == "Succeeded" and cur.proposed == 0)
+  run succeeded_run = init
+    .then(go("acquire",1,0))
+    .then(go("create",1,0))
+    .then(go("reserve",1,1))
+    .then(go("dispatch",1,2))
+    .then(go("completeOk",1,3))
+    .then(go("inspect",1,4))
+    .expect(safe and cur.head == 4 and cur.phase == "Succeeded")
   run terminal_run = init
     .then(go("acquire",1,0))
     .then(go("create",1,0))

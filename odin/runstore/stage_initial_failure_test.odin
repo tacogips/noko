@@ -3,9 +3,9 @@ package runstore
 import "core:testing"
 import rs "../runstate"
 
-@(private) stage_fail_phase: int
-@(private) stage_failed: bool
-@(private) stage_after_failure: bool
+@(private, thread_local) stage_fail_phase: int
+@(private, thread_local) stage_failed: bool
+@(private, thread_local) stage_after_failure: bool
 
 @(private)
 stage_fault_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
@@ -53,7 +53,7 @@ stage_initial_distinguishes_readback_eof :: proc(t: ^testing.T) {
  stage_fail_phase = 0
 }
 
-@(private) initial_cut: i64
+@(private, thread_local) initial_cut: i64
 @(private)
 initial_cut_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  if write {

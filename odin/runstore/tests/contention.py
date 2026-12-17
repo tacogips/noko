@@ -7,13 +7,23 @@ import sys
 import tempfile
 
 
+_buffers = {}
+
+
 def read(proc):
-    ready, _, _ = select.select([proc.stdout], [], [], 15)
-    if not ready:
-        raise TimeoutError("no child response")
-    line = proc.stdout.readline()
-    if not line.endswith(b"\n"):
-        raise ValueError("missing barrier response")
+    # Read from the raw descriptor: select() on a buffered file object misses
+    # lines the interpreter already buffered past the first readline.
+    buf = _buffers.setdefault(proc.pid, b"")
+    while b"\n" not in buf:
+        ready, _, _ = select.select([proc.stdout], [], [], 15)
+        if not ready:
+            raise TimeoutError("no child response")
+        chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.raw.read(4096)
+        if not chunk:
+            raise ValueError("missing barrier response")
+        buf += chunk
+    line, buf = buf.split(b"\n", 1)
+    _buffers[proc.pid] = buf
     return line.decode().rstrip()
 
 
@@ -33,6 +43,7 @@ def check(binary, root, kill):
         if result.stdout.strip() != expected or result.stderr:
             raise ValueError(f"{mode} response mismatch")
 
+    once("fork-owner", "fork owner busy released")
     once("seed", "created 7 1")
     children = []
     try:
@@ -45,9 +56,12 @@ def check(binary, root, kill):
         for proc in children:
             proceed(proc)
         results = [read(proc) for proc in children]
-        if sorted(results) != ["ack 7 2 1 launches=0", "busy launches=0"]:
+        if sorted(results) != ["busy launches=0", "resolved 7 2 launches=0"]:
             raise ValueError(f"contention {results}")
-        winner, loser = sorted(children, key=lambda proc: results[children.index(proc)])
+        winner = children[results.index("resolved 7 2 launches=0")]
+        loser = children[results.index("busy launches=0")]
+        if read(winner) != "ack 7 2 1 launches=0":
+            raise ValueError("winner acknowledgement missing")
         if kill:
             winner.kill()
             wait(winner, -signal.SIGKILL)

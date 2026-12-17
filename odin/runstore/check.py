@@ -13,7 +13,9 @@ DIRECTED = {
     "finish": "acquire contend create beforeSelect reserve stale dispatch late complete inspect",
     "interrupted": "acquire create loseAck resolve takeover dispatch complete",
     "replace": "acquire create reserve close takeover dispatch close takeover inspect",
-    "terminal": "acquire create reserve dispatch complete close takeover damage inspect"
+    "terminal": "acquire create reserve dispatch complete close takeover damage inspect",
+    "missed": "acquire create loseAckMiss resolve takeover reserve dispatch completeOk inspect",
+    "succeeded": "acquire create reserve dispatch completeOk inspect"
 }
 
 
@@ -81,9 +83,13 @@ def main():
         raced = run("contention-" + mode, sys.executable, "-B", TESTS / "contention.py", consumer, evidence)
         require(raced.splitlines() == [kind + " busy=1 committed=1 stale=1 reopens=2"
                                       for kind in ("release", "kill")], "missing contention evidence")
+        cut = run("cuts-" + mode, sys.executable, "-B", TESTS / "cuts.py", consumer, evidence)
+        require("cuts passed" in cut.splitlines() and "terminal rev=31" in cut, "missing cut evidence")
+        linked = run("publication-link-" + mode, sys.executable, "-B", TESTS / "publication_link.py", consumer, evidence)
+        require("publication linked" in linked.splitlines(), "missing publication linkage")
         runner = build("replay")
         replayed = run("directed-" + mode, runner, *traces.values())
-        require("Replayed 4 traces (runstore) leaks=0 bad_frees=0" in replayed.splitlines(), "missing replay")
+        require("Replayed 6 traces (runstore) leaks=0 bad_frees=0" in replayed.splitlines(), "missing replay")
         controls = run("controls-" + mode, sys.executable, "-B", PACKAGE / "replay_control.py",
                        runner, traces["finish"], evidence / ("controls-" + mode))
         require(controls.count("exit 1") == 4 and controls.count("exit 0") == 2, "missing control")

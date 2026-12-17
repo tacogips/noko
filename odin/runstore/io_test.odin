@@ -14,8 +14,8 @@ checked_open_distinguishes_lost_binding_from_io :: proc(t: ^testing.T) {
  testing.expect_value(t, checked_open_error(5, true), Reason.IO)
 }
 
-@(private) io_calls: int
-@(private) io_mode: int
+@(private, thread_local) io_calls: int
+@(private, thread_local) io_mode: int
 @(private)
 fixture_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  io_calls += 1

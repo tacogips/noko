@@ -3,6 +3,34 @@ package runstore
 import "core:sys/posix"
 import "core:testing"
 
+// A named pipe must be rejected without waiting for a writer or consuming it.
+@(test)
+open_reservation_rejects_fifo_and_preserves_owner :: proc(t: ^testing.T) {
+ path := [18]u8{'.','r','a','v','e','n','/','r','s','f','-','X','X','X','X','X','X',0}
+ if posix.mkdtemp(&path[0]) == nil {testing.expect(t, false); return}
+ defer posix.rmdir(cstring(&path[0]))
+ dir := posix.open(cstring(&path[0]), {.DIRECTORY})
+ if dir < 0 {testing.expect(t, false); return}
+ defer posix.close(dir)
+ defer posix.unlinkat(dir, "owner.lock", {})
+ defer posix.unlinkat(dir, "000000000000002a", {})
+ meta, ok := fd_metadata(i32(dir))
+ if !ok {testing.expect(t, false); return}
+ owner: Owner
+ token, acquired := acquire(&owner, i32(dir), meta.device, meta.inode)
+ if !testing.expect(t, acquired.reason == .None) {return}
+ defer close(&owner, token)
+ if !testing.expect(t, posix.mkfifoat(dir, "000000000000002a", transmute(posix.mode_t)u16(0o600)) == .OK) {return}
+ before, exists := named_metadata(i32(dir), "000000000000002a")
+ if !testing.expect(t, exists) {return}
+ fd, result := open_run_directory(&owner, token, 42)
+ if fd >= 0 {posix.close(posix.FD(fd))}
+ testing.expect(t, fd == -1 && result.reason == .Policy)
+ after, retained := named_metadata(i32(dir), "000000000000002a")
+ testing.expect(t, retained && same_inode(before, after))
+ testing.expect(t, validate_owner_binding(&owner, token) == .None)
+}
+
 @(test)
 reservation_fences_existing_and_requires_owner :: proc(t: ^testing.T) {
  path := [18]u8{'.','r','a','v','e','n','/','r','s','v','-','X','X','X','X','X','X',0}

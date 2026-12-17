@@ -38,10 +38,19 @@ open_run_directory :: proc(owner: ^Owner, token, id: u64) -> (fd: i32, status: S
  keep := false
  defer if !keep {posix.close(dir)}
  opened, valid := fd_metadata(i32(dir))
- if !valid || !same_inode(before, opened) || !private_named_binding(owner.root_fd, i32(dir), path, .Directory, owner.root_device, owner.root_uid) {
+ // An unavailable descriptor snapshot is an I/O failure, not evidence that
+ // the pinned name changed. Keep the owner usable for a later retry.
+ if !valid {status.reason = .IO; return}
+ if !same_inode(before, opened) {
   owner.poisoned = true
   invalidate_cursor(owner)
   status.reason = .Ownership_Lost; return
+ }
+ if binding_reason := named_binding_reason(owner.root_fd, i32(dir), path, .Directory, owner.root_device, owner.root_uid); binding_reason != .None {
+  // A pre-existing ACL/mode/case violation or a transient descriptor
+  // failure rejects this open without revoking a live owner.
+  if binding_reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+  status.reason = binding_reason; return
  }
  if reason := validate_owner_binding(owner, token); reason != .None {status.reason = reason; return}
  fd = i32(dir)

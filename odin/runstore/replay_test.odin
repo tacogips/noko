@@ -136,6 +136,7 @@ replay_result_fixture :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) 
  case 2: return -1, .None
  case 3: return len(dst)+1, .None
  case 4: copy(dst, transmute([]u8)string("bad")); return 3, .None
+ case 5: dst[0] = 0xff; dst[1] = 'e'; dst[2] = 's'; return 3, .None
  case: copy(dst, transmute([]u8)string("yes")); return 3, .None
  }
 }
@@ -178,14 +179,13 @@ replay_agent_result_failures_do_not_publish :: proc(t: ^testing.T) {
  }
  seal, _ := encode_seal(7, prior)
  copy(image[HEADER_BYTES+6*FRAME_BYTES:], seal[:])
- for mode in 0..=4 {
+ for mode in 0..=5 {
   fixture := Replay_Result_Fixture{mode = mode}
   head, _, reason := replay_image(image[:], h, plan, 0, {}, replay_result_fixture, &fixture, a, b)
   testing.expect_value(t, fixture.calls, 1)
   if mode == 0 {testing.expect(t, reason == .None && head != nil && head.revision == 7)} else {
    expected := Reason.Bad_Result
    if mode == 1 {expected = .Missing_Result}
-   if mode == 4 {expected = .Corrupt}
    testing.expect_value(t, reason, expected)
    testing.expect(t, head == nil && a.revision == 0 && b.revision == 0)
   }

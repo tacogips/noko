@@ -42,6 +42,15 @@ inspect_checks_identity_checkpoint_and_reservation :: proc(t: ^testing.T) {
  if !testing.expect(t, ok) {return}
  summary, result := inspect(&owner, token, h.identity, 1, digest)
  testing.expect(t, result.reason == .None && summary.identity == h.identity && summary.revision == 1 && summary.digest == digest)
+ probe := Cancel_Fixture{stop_at = 100}
+ _, result = inspect(&owner, token, h.identity, 1, digest, cancel_fixture, &probe)
+ if !testing.expect(t, result.reason == .None && probe.calls > 0) {return}
+ for stop in 1..=probe.calls {
+  cancellation := Cancel_Fixture{stop_at = stop}
+  summary, result = inspect(&owner, token, h.identity, 1, digest, cancel_fixture, &cancellation)
+  testing.expect(t, result.reason == .Cancelled && summary == (Summary{}) && cancellation.calls == stop)
+  testing.expect(t, !owner.poisoned)
+ }
  testing.expect(t, owner.workspace == nil && owner.active_stamp == (Stamp{}))
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
  plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
@@ -51,6 +60,17 @@ inspect_checks_identity_checkpoint_and_reservation :: proc(t: ^testing.T) {
  defer free(a); defer free(b)
  head, stamp, rebuilt := rebuild(&owner, token, h, {plan = plan, identity = h.identity}, 1, digest, nil, nil, a, b)
  testing.expect(t, rebuilt.reason == .None && head == a && stamp.revision == 1 && owner.workspace == head)
+ // Cancellation of read-only inspection must not revoke a live cursor.
+ live_probe := Cancel_Fixture{stop_at = 100}
+ _, result = inspect(&owner, token, h.identity, 1, digest, cancel_fixture, &live_probe)
+ if !testing.expect(t, result.reason == .None && live_probe.calls > 0) {return}
+ for stop in 1..=live_probe.calls {
+  cancellation := Cancel_Fixture{stop_at = stop}
+  summary, result = inspect(&owner, token, h.identity, 1, digest, cancel_fixture, &cancellation)
+  testing.expect(t, result.reason == .Cancelled && summary == (Summary{}))
+  testing.expect(t, !owner.poisoned && owner.workspace == head && owner.active_stamp == stamp)
+  testing.expect(t, head.revision == 1 && cursor_valid(&owner, token, i32(posix.getpid()), stamp, head))
+ }
  _, _, rebuilt = rebuild(&owner, token, h, {plan = plan, identity = h.identity}, 1, {}, nil, nil, a, b)
  testing.expect(t, rebuilt.reason == .Corrupt && owner.workspace == nil && owner.active_stamp == (Stamp{}))
  testing.expect(t, a.revision == 0 && b.revision == 0)
@@ -141,4 +161,187 @@ inspect_revokes_cursor_after_lock_name_replacement :: proc(t: ^testing.T) {
  testing.expect(t, scratch.revision == 0 && scratch.text[0] == 0)
  _, again := inspect(&owner, token, head.header.identity, 0, {})
  testing.expect(t, again.reason == .Ownership_Lost)
+}
+
+// A valid checksum must not make malformed terminal metadata observable.
+@(test)
+inspect_rejects_rehashed_terminal_metadata :: proc(t: ^testing.T) {
+ path := [18]u8{'.','r','a','v','e','n','/','i','t','m','-','X','X','X','X','X','X',0}
+ if posix.mkdtemp(&path[0]) == nil {testing.expect(t, false); return}
+ defer posix.rmdir(cstring(&path[0]))
+ root := posix.open(cstring(&path[0]), {.DIRECTORY})
+ if root < 0 {testing.expect(t, false); return}
+ defer posix.close(root)
+ defer posix.unlinkat(root, "owner.lock", {})
+ meta, ok := fd_metadata(i32(root))
+ if !testing.expect(t, ok) {return}
+ owner: Owner
+ token, status := acquire(&owner, i32(root), meta.device, meta.inode)
+ if !testing.expect(t, status.reason == .None) {return}
+ defer close(&owner, token)
+ dir, reserved := reserve_directory(&owner, token, 9)
+ if !testing.expect(t, reserved.reason == .None) {return}
+ defer posix.close(posix.FD(dir))
+ defer posix.unlinkat(root, "0000000000000009", {.REMOVEDIR})
+ file := posix.openat(posix.FD(dir), "journal", {.CREAT, .EXCL, .RDWR}, transmute(posix.mode_t)u16(0o600))
+ if !testing.expect(t, file >= 0) {return}
+ defer posix.close(file)
+ defer posix.unlinkat(posix.FD(dir), "journal", {})
+ h := rs.Header{identity = {run_id = 9, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
+ header, _ := encode_header(h)
+ prior: Digest
+ copy(prior[:], header[112:])
+ first := rs.Record{identity = h.identity, expected = 1, revision = 2}
+ body_a := write_record_body(first)
+ frame_a, digest_a, _ := encode_frame_envelope(body_a[:], prior)
+ _, ok = transfer_all(i32(file), header[:], 0, true, native_transfer)
+ if !testing.expect(t, ok) {return}
+ _, ok = transfer_all(i32(file), frame_a[:], HEADER_BYTES, true, native_transfer)
+ if !testing.expect(t, ok) {return}
+ for variant in 0..<16 {
+  last := rs.Record{identity = h.identity, expected = 2, revision = 3, terminal = {identity = h.identity, revision = 3, cause = .Failed}}
+  if variant >= 9 {
+   key := rs.Key{identity = h.identity, ticket = {run_id = 9, serial = 1}, attempt = 1}
+   last.terminal = {identity = h.identity, revision = 3, cause = .Succeeded,
+                    used = 1, highest_attempt = 1, decisive = key, sink = {size = 1}}
+   last.terminal.sink.hash[0] = 1
+  }
+  switch variant {
+  case 1: last.terminal.used = 2
+  case 2: last.terminal.highest_attempt = 5
+  case 3: last.terminal.sink.size = 196634
+  case 4: last.terminal.sink.hash[0] = 1
+  case 5: last.terminal.sink.size = 1
+  case 6: last.terminal.cause = .Succeeded
+  case 7: last.terminal.decisive.attempt = 1
+  case 8: last.terminal.uncertain_count = 1
+  case 10: last.terminal.decisive = {}
+  case 11: last.terminal.highest_attempt = 0
+  case 12: last.terminal.used = 0
+  case 13: last.terminal.uncertain_count = 1; last.terminal.uncertain[0] = last.terminal.decisive
+  case 14:
+   last.terminal.cause = .Ambiguous; last.terminal.sink = {}
+   last.terminal.uncertain_count = 1; last.terminal.uncertain[0] = last.terminal.decisive
+   last.terminal.decisive = {}; last.terminal.highest_attempt = 0
+  case 15:
+   last.terminal.cause = .Ambiguous; last.terminal.sink = {}
+   last.terminal.uncertain_count = 1; last.terminal.uncertain[0] = last.terminal.decisive
+   last.terminal.decisive = {}; last.terminal.used = 0
+  }
+  body := write_record_body(last)
+  frame, digest, _ := encode_frame_envelope(body[:], digest_a)
+  seal, _ := encode_seal(3, digest)
+  _, ok = transfer_all(i32(file), frame[:], HEADER_BYTES+FRAME_BYTES, true, native_transfer)
+  if !testing.expect(t, ok) {return}
+  _, ok = transfer_all(i32(file), seal[:], HEADER_BYTES+2*FRAME_BYTES, true, native_transfer)
+  if !testing.expect(t, ok) {return}
+  summary, result := inspect(&owner, token, h.identity, 3, digest)
+  if variant == 0 || variant == 9 {
+   testing.expect(t, result.reason == .None && summary.terminal == last.terminal && summary.digest == digest)
+  } else {
+   testing.expect(t, result.reason == .Corrupt && summary == (Summary{}))
+  }
+  testing.expect(t, !owner.poisoned && owner.workspace == nil && owner.active_stamp == (Stamp{}))
+ }
+}
+
+// Rehashed non-terminal fields remain untrusted at the public inspection boundary.
+@(test)
+inspect_rejects_rehashed_active_fields :: proc(t: ^testing.T) {
+ path := [18]u8{'.','r','a','v','e','n','/','i','a','m','-','X','X','X','X','X','X',0}
+ if posix.mkdtemp(&path[0]) == nil {testing.expect(t, false); return}
+ defer posix.rmdir(cstring(&path[0]))
+ root := posix.open(cstring(&path[0]), {.DIRECTORY})
+ if root < 0 {testing.expect(t, false); return}
+ defer posix.close(root)
+ defer posix.unlinkat(root, "owner.lock", {})
+ meta, ok := fd_metadata(i32(root))
+ if !testing.expect(t, ok) {return}
+ owner: Owner
+ token, status := acquire(&owner, i32(root), meta.device, meta.inode)
+ if !testing.expect(t, status.reason == .None) {return}
+ defer close(&owner, token)
+ dir, reserved := reserve_directory(&owner, token, 9)
+ if !testing.expect(t, reserved.reason == .None) {return}
+ defer posix.close(posix.FD(dir))
+ defer posix.unlinkat(root, "0000000000000009", {.REMOVEDIR})
+ file := posix.openat(posix.FD(dir), "journal", {.CREAT, .EXCL, .RDWR}, transmute(posix.mode_t)u16(0o600))
+ if !testing.expect(t, file >= 0) {return}
+ defer posix.close(file)
+ defer posix.unlinkat(posix.FD(dir), "journal", {})
+ h := rs.Header{identity = {run_id = 9, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
+ header, _ := encode_header(h)
+ prior: Digest
+ copy(prior[:], header[112:])
+ first := rs.Record{identity = h.identity, expected = 1, revision = 2}
+ body_a := write_record_body(first)
+ frame_a, digest_a, _ := encode_frame_envelope(body_a[:], prior)
+ _, ok = transfer_all(i32(file), header[:], 0, true, native_transfer)
+ if !testing.expect(t, ok) {return}
+ _, ok = transfer_all(i32(file), frame_a[:], HEADER_BYTES, true, native_transfer)
+ if !testing.expect(t, ok) {return}
+ for variant in 0..<13 {
+  key := rs.Key{identity = h.identity, ticket = {run_id = 9, serial = 1}, attempt = 1}
+  last := rs.Record{identity = h.identity, expected = 2, revision = 3}
+  switch variant {
+  case 1: last.issued_count = 1; last.issued[0] = key; last.issued[0].ticket.run_id = 10
+  case 2: last.issued_count = 1; last.issued[0] = key; last.issued[0].attempt = 0
+  case 3: last.closed_count = 1; last.closed[0] = {ticket = key.ticket, attempt = 1, revision = 2, disposition = .Unlaunched}
+  case 4: last.closed_count = 1; last.closed[0] = {ticket = key.ticket, attempt = 1, revision = 3, disposition = .Unlaunched}; last.closed[0].output.hash[0] = 1
+  case 5: last.closed_count = 1; last.closed[0] = {ticket = key.ticket, attempt = 1, revision = 3, disposition = .Failure}
+  case 6: last.event.key = key
+  case 7: last.event = {op = .Complete, key = key}
+  case 8: last.event = {op = .Stop, reason = .Exhausted}
+  case 9: last.has_route = true
+  case 10: last.event = {op = .Complete, key = key, outcome = .Success}; last.has_route = true; last.route = {kind = .Sink, next = 1}
+  case 11: last.event = {op = .Complete, key = key, outcome = .Success}; last.has_route = true; last.route = {kind = .Fanout, n = 1, c = 2}
+  case 12: last.event = {op = .Dispatch, key = key}; last.event.key.ticket.serial = 2
+  }
+  encoded := write_record_body(last)
+  frame, digest, _ := encode_frame_envelope(encoded[:], digest_a)
+  seal, _ := encode_seal(3, digest)
+  _, ok = transfer_all(i32(file), frame[:], HEADER_BYTES+FRAME_BYTES, true, native_transfer)
+  if !testing.expect(t, ok) {return}
+  _, ok = transfer_all(i32(file), seal[:], HEADER_BYTES+2*FRAME_BYTES, true, native_transfer)
+  if !testing.expect(t, ok) {return}
+  summary, result := inspect(&owner, token, h.identity, 3, digest)
+  if variant == 0 {
+   testing.expect(t, result.reason == .None && summary.digest == digest)
+  } else {
+   testing.expect(t, result.reason == .Corrupt && summary == (Summary{}))
+  }
+  testing.expect(t, !owner.poisoned)
+ }
+}
+
+// A special file at the public inspection boundary must remain untouched.
+@(test)
+inspect_rejects_fifo_journal_without_revoking_owner :: proc(t: ^testing.T) {
+ path := [18]u8{'.','r','a','v','e','n','/','i','f','o','-','X','X','X','X','X','X',0}
+ if posix.mkdtemp(&path[0]) == nil {testing.expect(t, false); return}
+ defer posix.rmdir(cstring(&path[0]))
+ root := posix.open(cstring(&path[0]), {.DIRECTORY})
+ if root < 0 {testing.expect(t, false); return}
+ defer posix.close(root)
+ defer posix.unlinkat(root, "owner.lock", {})
+ meta, ok := fd_metadata(i32(root))
+ if !testing.expect(t, ok) {return}
+ owner: Owner
+ token, status := acquire(&owner, i32(root), meta.device, meta.inode)
+ if !testing.expect(t, status.reason == .None) {return}
+ defer close(&owner, token)
+ dir, reserved := reserve_directory(&owner, token, 7)
+ if !testing.expect(t, reserved.reason == .None && dir >= 0) {return}
+ defer posix.close(posix.FD(dir))
+ defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
+ if !testing.expect(t, posix.mkfifoat(posix.FD(dir), "journal", transmute(posix.mode_t)u16(0o600)) == .OK) {return}
+ defer posix.unlinkat(posix.FD(dir), "journal", {})
+ before, exists := named_metadata(dir, "journal")
+ if !testing.expect(t, exists) {return}
+ identity := rs.Identity{run_id = 7, definition = {0 = 1}, policy = {0 = 2}}
+ summary, result := inspect(&owner, token, identity, 0, {})
+ testing.expect(t, result.reason == .Policy && summary == (Summary{}))
+ after, retained := named_metadata(dir, "journal")
+ testing.expect(t, retained && same_inode(before, after))
+ testing.expect(t, !owner.poisoned && validate_owner_binding(&owner, token) == .None)
 }

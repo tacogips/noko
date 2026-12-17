@@ -3,8 +3,8 @@ package runstore
 import "core:testing"
 import "core:sys/posix"
 
-@(private) lock_calls: int
-@(private) lock_error: i32
+@(private, thread_local) lock_calls: int
+@(private, thread_local) lock_error: i32
 @(private)
 fixture_lock :: proc "contextless" (fd: i32) -> (i32, i32) {
  lock_calls += 1

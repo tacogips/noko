@@ -43,9 +43,9 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
   next, good := verify_frame_envelope(frame[:], digest)
   if !good {return {}, {}, .Corrupt}
   record, decoded := read_record_body(frame[14:1056])
-  if !decoded || record.identity != h.identity || record.expected != rev-1 || record.revision != rev || terminal || !canonical_record_slots(record) {return {}, {}, .Corrupt}
+  if !decoded || record.identity != h.identity || record.expected != rev-1 || record.revision != rev || terminal || !canonical_record_slots(record, h, rev) {return {}, {}, .Corrupt}
   if record.terminal.cause != .None {
-   if record.terminal.identity != h.identity || record.terminal.revision != rev {return {}, {}, .Corrupt}
+   if !canonical_terminal(record.terminal, h, rev) {return {}, {}, .Corrupt}
    terminal = true
    terminal_metadata = record.terminal
   }

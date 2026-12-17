@@ -5,16 +5,29 @@ package runstore
 // No caller may treat this helper alone as ownership or commit authority.
 @(private)
 private_named_binding :: proc "contextless" (dir, fd: i32, name: cstring, kind: Entry_Kind, device: u64, uid: u32) -> bool {
- if dir < 0 || fd < 0 || name == nil {return false}
+ return named_binding_reason(dir, fd, name, kind, device, uid) == .None
+}
+
+// Distinguish a pre-existing policy violation (extended ACL, wrong mode or
+// case-spelling) and a transient descriptor failure from an actual loss of
+// the pinned name binding. Only the last revokes a live owner; callers at
+// initial open boundaries must act on this reason instead of a bare bool.
+@(private)
+named_binding_reason :: proc "contextless" (dir, fd: i32, name: cstring, kind: Entry_Kind, device: u64, uid: u32) -> Reason {
+ if dir < 0 || fd < 0 || name == nil {return .Invalid}
  expected := string(name)
- if len(expected) == 0 || !verified_basename(fd, expected) {return false}
+ if len(expected) == 0 {return .Invalid}
+ if !verified_basename(fd, expected) {return .Policy}
  opened, ok := fd_metadata(fd)
- if !ok || !private_metadata(opened, kind, device, uid, fd_acl_private(fd)) {return false}
+ if !ok {return .IO}
+ if !private_metadata(opened, kind, device, uid, fd_acl_private(fd)) {return .Policy}
  named, found := named_metadata(dir, name)
- if !found || !same_inode(named, opened) {return false}
+ if !found {return .Ownership_Lost}
+ if !same_inode(named, opened) {return .Ownership_Lost}
  // The ACL belongs to the matching inode. Check both metadata snapshots so a
  // mode, link-count or size change between the two observations fails closed.
- return private_metadata(named, kind, device, uid, true)
+ if !private_metadata(named, kind, device, uid, true) {return .Policy}
+ return .None
 }
 
 // The caller owns both descriptors and must close the lock descriptor on every
