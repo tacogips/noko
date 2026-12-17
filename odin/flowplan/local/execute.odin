@@ -38,10 +38,10 @@ complete :: proc(slot: ^Slot, disposition: Disposition, data: []u8) {
  serial := slot.effect.ticket.serial
  if serial == 0 || serial > fr.MAX_BUDGET {fr.job_complete(slot.job, .Internal, nil); return}
  if b.observations != nil {b.observations.dispositions[serial-1] = disposition}
- status: fr.Status
- payload := data
+ status := fr.Status.Internal
+ payload: []u8
  switch disposition {
- case .Ok: status = .Ok
+ case .Ok: status = .Ok; payload = data
  case .Recoverable:
   recovery, d := fp.recover(b.plan, fp.Step_Index(slot.effect.ticket.step), .Recoverable)
   if d.code == .None && recovery.recovered {status = .Ok; payload = transmute([]u8)recovery.text} else {status = .Failed; payload = nil}
@@ -108,6 +108,7 @@ execute :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, driver: 
  if driver.join != nil {check.join = bridge_join}
  d := preflight(p, caps, cfg, check)
  if d.code != .None {return {}, d}
+ if a.procedure == nil {return {}, {code=.Out_Of_Memory, phase=.Execution}}
  v, code := make_view(p, a)
  if code != .None {return {}, {code=code, phase=.Execution}}
  defer release_view(&v)

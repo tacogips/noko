@@ -78,3 +78,16 @@ closed_schema :: proc(t: ^testing.T) {
 		testing.expect_value(t,s.err.code,c.code)
 	}
 }
+
+// The root occupies one definition slot. An overflowing malformed base must
+// report the dimension limit before inspecting that base's fields.
+@(test)
+definition_limit_precedes_overflowing_base_fields :: proc(t: ^testing.T) {
+ s: Schema
+ pool: [4096]u8
+ tape: [512]Token
+ source :: `{"format":"noko-plan-1","id":"root","bases":[{"id":"b0"},{"id":"b1"},{"id":"b2"},{"id":"b3"},{"id":"b4"},{"id":"b5"},{"id":"b6"},{"id":"b7"},{"id":"b8"},{"id":"b9"},{"id":"b10"},{"id":"b11"},{"id":"b12"},{"id":"b13"},{"id":"b14"},{"unknown":true}]}`
+ testing.expect(t, !schema_fixture(t, source, &s, pool[:], tape[:]))
+ testing.expect_value(t, s.err.code, .Count_Limit)
+ testing.expect_value(t, s.tape[s.err.token].kind, .Object)
+}

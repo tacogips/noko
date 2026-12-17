@@ -151,7 +151,7 @@ export_source :: proc(p: ^Plan, dst: []u8) -> (int,bool) {
 
 admit :: proc(p: ^Plan, caps: Capabilities) -> Diagnostic {
 	b := backing(p)
-	if b == nil {return {code=.Internal,phase=.Admission}}
+	if b == nil {return {code=.Internal,phase=.Admission,at=invalid_plan_location()}}
 	if len(caps.dependencies) > 64 {
 		return {code=.Count_Limit,phase=.Admission,at=external_location(.Caps,-1,false)}
 	}

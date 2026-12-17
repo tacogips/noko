@@ -299,6 +299,7 @@ schema_check :: proc(s: ^Schema) -> bool {
 	if bases != 0 {
 		if s.tape[bases].kind != .Array {return reject(s,bases,.Wrong_Type)}
 		for j := bases+1; j < s.tape[bases].next; j = s.tape[j].next {
+			if s.definitions == len(s.layers) {return reject(s,j,.Count_Limit)}
 			if !fields(s,j,root[1:9],1,&def) || !schema_definition(s,j,&def) {return false}
 		}
 	}

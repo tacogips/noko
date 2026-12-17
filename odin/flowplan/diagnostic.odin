@@ -1,5 +1,7 @@
 package flowplan
 
+import "core:fmt"
+
 Code :: enum u8 {
 	None, Limit, Invalid_Json, Out_Of_Memory, Unsupported, Wrong_Type,
 	Duplicate_Key, Missing_Field, Invalid_Id, Invalid_Text, Invalid_Value,
@@ -33,6 +35,13 @@ Diagnostic :: struct {
 	phase: Phase,
 	at, related: Location,
 	has_related: bool,
+}
+
+@(private)
+invalid_plan_location :: proc() -> (loc: Location) {
+	loc.root = .Config
+	push_segment(&loc, "plan")
+	return
 }
 
 @(private)
@@ -157,4 +166,59 @@ prepare_diagnostic :: proc(p: ^Preparation, e: Prepare_Error) -> (d: Diagnostic)
 		d.phase,d.code,d.at = .Resolution,.Missing_Parameter,locate(s,e.offset)
 	}
 	return
+}
+
+// Format only trusted enum names and schema field spellings. The staging
+// buffer makes short destinations and invalid externally-constructed values
+// fail without modifying the destination or allocating.
+format_diagnostic :: proc(d: Diagnostic, dst: []u8) -> (int, bool) {
+ if int(d.code) > int(Code.Denied) || int(d.phase) > int(Phase.Execution) || int(d.denial) > int(Denial.Agent) {return 0, false}
+ buf: [8192]u8
+ n := len(fmt.bprintf(buf[:], "%v %v %v ", d.phase, d.code, d.denial))
+ ok: bool
+ n, ok = format_location(d.at, buf[:], n)
+ if !ok {return 0, false}
+ if d.has_related {
+  if n + 9 > len(buf) {return 0, false}
+  n += copy(buf[n:], transmute([]u8)string(" related="))
+  n, ok = format_location(d.related, buf[:], n)
+  if !ok {return 0, false}
+ }
+ if len(dst) < n {return 0, false}
+ copy(dst, buf[:n])
+ return n, true
+}
+
+@(private)
+format_location :: proc(loc: Location, buf: []u8, start: int) -> (int, bool) {
+ n := start
+ if int(loc.root) > int(Root.Config) || loc.count > len(loc.segments) {return 0, false}
+ roots := [?]string{"$", "bindings", "caps", "config"}
+ root := roots[loc.root]
+ if len(buf)-n < len(root) {return 0, false}
+ n += copy(buf[n:], transmute([]u8)root)
+ for i in 0..<loc.count {
+  segment := loc.segments[i]
+  if segment.field == "" {
+   number: [16]u8
+   text := fmt.bprintf(number[:], "[%d]", segment.index)
+   if len(buf)-n < len(text) {return 0, false}
+   n += copy(buf[n:], transmute([]u8)text)
+  } else {
+   field := safe_field(segment.field)
+   if field == "" {
+    for allowed in ([?]string{"member", "dependencies", "roles", "plan", "driver", "start", "join", "now_ms", "run_id", "deadline_ms", "max_steps", "grant"}) {
+     if segment.field == allowed {field = allowed; break}
+    }
+   }
+   if field == "" || len(buf)-n < 1+len(field) {return 0, false}
+   buf[n] = '.'; n += 1
+   n += copy(buf[n:], transmute([]u8)field)
+  }
+ }
+ number: [32]u8
+ text := fmt.bprintf(number[:], "@%d", loc.offset)
+ if len(buf)-n < len(text) {return 0, false}
+ n += copy(buf[n:], transmute([]u8)text)
+ return n, true
 }

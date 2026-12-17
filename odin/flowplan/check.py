@@ -60,6 +60,11 @@ def verify(work):
 
     for mode in ("none", "speed"):
         flags = ["-vet", "-o:" + mode]
+        output = run("package-" + mode, "odin", "test", PKG, *flags,
+                     "-define:ODIN_TEST_TRACK_MEMORY=true", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                     "-out:" + str(work / ("package-" + mode)))
+        if not re.search(r"Finished [1-9]\d* tests in .*All tests were successful\.", output):
+            raise ValueError("missing package tests")
         output = run("local-" + mode, "odin", "test", PKG / "local", *flags,
                      "-define:ODIN_TEST_TRACK_MEMORY=true", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                      "-out:" + str(work / ("local-" + mode)))
@@ -75,7 +80,8 @@ def verify(work):
                 expected = f"Replayed {len(traces)} traces (flowplan) leaks=0 bad_frees=0"
             else:
                 output = run(binary.name, binary)
-                expected = "eighteen runner comparisons and seven compiler rejections passed"
+                expected = ("runner comparisons including finite issue boundaries, five byte oracles and seven compiler rejections passed\n"
+                            "consumer memory: leaks=0 bad_frees=0")
             if output.strip() != expected:
                 raise ValueError(f"unexpected {binary.name} evidence")
     run("mutations", sys.executable, "-B", PKG / "tests/replay_controls.py", directed)

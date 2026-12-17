@@ -2,6 +2,52 @@
 package flowplan
 
 import "core:testing"
+import "core:strings"
+
+// Binding diagnostics identify positions, never caller-supplied material.
+@(test)
+binding_diagnostic_redacts_caller_data :: proc(t: ^testing.T) {
+ secret :: "private-sentinel-7391"
+ cases := [?]struct {binding: Binding, expected: Code}{
+  {{"private-sentinel-7391 invalid", "value"}, .Invalid_Id},
+  {{secret, "value"}, .Unknown_Binding},
+  {{"p", "private-sentinel-7391\x00"}, .Invalid_Text},
+ }
+ buffer: [4096]u8
+ for c in cases {
+  p, d := compile(transmute([]u8)string(ALLOC_SOURCE), {c.binding}, context.allocator)
+  testing.expect(t, p == nil)
+  testing.expect_value(t, d.code, c.expected)
+  n, ok := format_diagnostic(d, buffer[:])
+  testing.expect(t, ok && !strings.contains(string(buffer[:n]), secret))
+  release(&p)
+ }
+}
+
+// Both failures are produced by public compile before any plan is published.
+@(test)
+binding_limit_and_duplicate_diagnostics_redact :: proc(t: ^testing.T) {
+ secret :: "private-sentinel-7391"
+ buffer: [4096]u8
+ duplicate := [2]Binding{{"p", secret}, {"p", secret}}
+ p, d := compile(transmute([]u8)string(ALLOC_SOURCE), duplicate[:], context.allocator)
+ testing.expect(t, p == nil)
+ testing.expect_value(t, d.code, .Duplicate_Binding)
+ n, ok := format_diagnostic(d, buffer[:])
+ testing.expect(t, ok && !strings.contains(string(buffer[:n]), secret))
+ release(&p)
+
+ oversized := make([]u8, 270337)
+ defer delete(oversized)
+ for &b in oversized {b = 'x'}
+ copy(oversized[:], secret)
+ p, d = compile(transmute([]u8)string(ALLOC_SOURCE), {{"p", string(oversized)}}, context.allocator)
+ testing.expect(t, p == nil)
+ testing.expect_value(t, d.code, .Limit)
+ n, ok = format_diagnostic(d, buffer[:])
+ testing.expect(t, ok && !strings.contains(string(buffer[:n]), secret))
+ release(&p)
+}
 
 @(test)
 test_binding_identity :: proc(t: ^testing.T) {
@@ -69,4 +115,19 @@ test_missing_binding_does_not_publish_partial_resolution :: proc(t: ^testing.T) 
 	err := resolve_bindings(pool[:], &used, rows[:], bindings[:], values[:])
 	testing.expect(t, err.code == .Missing_Binding && err.index == 1)
 	testing.expect(t, used == 2 && pool == before && values == prior)
+}
+
+@(test)
+lean_span_sequence_boundaries :: proc(t: ^testing.T) {
+	used := u32(11)
+	_, ok := reserve_span(10, &used, 0)
+	testing.expect(t, !ok && used == 11)
+	used = 0
+	first, first_ok := reserve_span(10, &used, 3)
+	second, second_ok := reserve_span(10, &used, 7)
+	testing.expect(t, first_ok && second_ok && first.offset == 0 && first.size == 3 && second.offset == 3 && second.size == 7 && used == 10)
+	used = 0
+	_, first_ok = reserve_span(10, &used, 3)
+	_, second_ok = reserve_span(10, &used, 8)
+	testing.expect(t, first_ok && !second_ok && used == 3)
 }

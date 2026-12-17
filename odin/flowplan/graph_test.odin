@@ -104,3 +104,36 @@ graph_budget_cycle_and_limits :: proc(t: ^testing.T) {
 	"steps":[{"id":"s","nodeId":"n","input":{"kind":"incoming"}}],
 	"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"s"}}]}`,.Unsupported,&g)
 }
+
+// Cross-check the reviewed Lean branch vectors through compile and route.
+@(test)
+lean_branch_public_vectors :: proc(t: ^testing.T) {
+ eq :: `{"fromStepId":"a","target":{"kind":"local","toStepId":"b","equals":"green"}}`
+ other :: `{"fromStepId":"a","target":{"kind":"local","toStepId":"c","otherwise":true}}`
+ for reverse in ([]bool{false, true}) {
+  source := fmt.aprintf("%s\"transitions\":[%s,%s]}", BRANCH_ROOT, eq if !reverse else other, other if !reverse else eq)
+  p, d := compile(transmute([]u8)source, nil, context.allocator)
+  delete(source)
+  if !testing.expect_value(t, d.code, .None) {return}
+  for c in ([]struct{value: string, target: Step_Index}{{"green",1},{"red",2}}) {
+   result, diagnostic := route(&p, 0, c.value)
+   testing.expect_value(t, diagnostic.code, .None)
+   next, ok := result.(Next)
+   testing.expect(t, ok)
+   if ok {testing.expect_value(t, next.step, c.target)}
+  }
+  release(&p)
+ }
+ for edges in ([]string{
+  eq+`,{"fromStepId":"a","target":{"kind":"local","toStepId":"c","equals":"red"}}`,
+  other+`,{"fromStepId":"a","target":{"kind":"local","toStepId":"b","otherwise":true}}`,
+  eq+`,{"fromStepId":"a","target":{"kind":"local","toStepId":"b","otherwise":true}}`,
+ }) {
+  source := fmt.aprintf("%s\"transitions\":[%s]}", BRANCH_ROOT, edges)
+  p, d := compile(transmute([]u8)source, nil, context.allocator)
+  delete(source)
+  testing.expect_value(t, d.code, .Invalid_Guard)
+  testing.expect(t, p == nil)
+  release(&p)
+ }
+}
