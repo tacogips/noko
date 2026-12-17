@@ -46,9 +46,12 @@ def check():
             nodes = {n["id"]: json.loads((base / n["nodeFile"]).read_text()) for n in graph["nodes"]}
             steps = {s["id"]: s for s in graph["steps"]}
             for key, model in {"design": "gpt-6.3-astra", "design-review": "gemini-4-neon",
-                               "implement": "gpt-6.1-terra", "test": "gpt-6.1-terra",
+                               "implement": "muse-ember-1.1", "test": "muse-ember-1.1",
                                "review": "gemini-4-neon"}.items():
                 assert nodes[key]["model"] == model
+                if key in ("implement", "test"):
+                    assert nodes[key]["executionBackend"] == "muse-agent"
+                    assert nodes[key]["effort"] == "high"
                 prompt = (base / nodes[key]["promptTemplateFile"]).read_text()
                 assert ".raven/example/noko/" in prompt and ".raven/example/riela/" in prompt
                 assert "assignments.md" in prompt and "assignments.tsv" in prompt
