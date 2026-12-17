@@ -1,68 +1,128 @@
-// Partial publication-boundary model. This does not model runstate decisions,
-// checksums, file-system durability, or constitute the required replay model.
-// Invariant: an acknowledgement names the selected synchronized successor;
-// an interrupted candidate is never selected before the rename boundary.
+// One literal step, one ticket, two contending clients. The companion
+// publication.qnt explores the internal sync, rename and acknowledgement cuts.
 module model {
-  type State = {owner:int, head:int, pending:int, synced:bool, selected:bool, ack:int}
-  type Input = {op:str, actor:int, expected:int}
-  pure val empty = {owner:0, head:0, pending:0, synced:false, selected:false, ack:0}
-  var cur: State
-  var prev: State
+  type View = { owner:int, head:int, phase:str, attempt:int, receipt:str,
+    receiptRev:int, launches:int, uncertain:int, acknowledged:int, lost:bool }
+  type Input = { op:str, actor:int, expected:int }
+  var prev: View
+  var cur: View
   var inp: Input
   var outcome: str
-
+  pure val empty = { owner:0, head:0, phase:"Missing", attempt:0, receipt:"Absent",
+    receiptRev:0, launches:0, uncertain:0, acknowledged:0, lost:false }
   action init = all {
-    cur' = empty, prev' = empty,
-    inp' = {op:"init", actor:0, expected:0}, outcome' = "Init"
+    prev'=empty, cur'=empty, inp'={op:"init",actor:0,expected:0}, outcome'="Init"
   }
-  action apply(a) = {
-    val own = cur.owner == a.actor and a.actor != 0
-    val canStage = own and cur.pending == 0 and a.expected == cur.head and cur.head < 3
-    val successor = if (a.op == "acquire" and cur.owner == 0 and a.actor != 0)
-      { ...cur, owner:a.actor }
-    else if (a.op == "stage" and canStage)
-      { ...cur, pending:cur.head+1, synced:false, selected:false }
-    else if (a.op == "sync" and own and cur.pending != 0 and not(cur.selected))
-      { ...cur, synced:true }
-    else if (a.op == "rename" and own and cur.pending != 0 and cur.synced and not(cur.selected))
-      { ...cur, head:cur.pending, selected:true }
-    else if (a.op == "ack" and own and cur.selected)
-      { ...cur, ack:cur.head, pending:0, synced:false, selected:false }
-    else if (a.op == "crash" and own)
-      { ...cur, owner:0, pending:0, synced:false, selected:false }
-    else cur
-    all {prev'=cur, cur'=successor, inp'=a, outcome'=if (successor == cur) "Rejected" else "Applied"}
+  pure def advance(v: View, op: str, actor: int): View = {
+    val rev = v.head + 1
+    if (op == "acquire") { ...v, owner:actor }
+    else if (op == "close") { ...v, owner:0 }
+    else if (op == "create") { ...v, head:1, phase:"Ready", acknowledged:1 }
+    else if (op == "reserve") { ...v, head:rev, phase:"Reserved", attempt:1, acknowledged:rev }
+    else if (op == "loseAck") { ...v, head:rev, phase:"Reserved", attempt:1, owner:0, lost:true }
+    else if (op == "resolve") { ...v, owner:0, acknowledged:v.head, lost:false }
+    else if (op == "dispatch") { ...v, head:rev, phase:"Dispatched", launches:v.launches+1, acknowledged:rev }
+    else if (op == "complete") { ...v, head:rev, phase:"Failed", receipt:"Failure", receiptRev:rev, acknowledged:rev }
+    else if (op == "takeover")
+        if (v.phase == "Reserved")
+          { ...v, owner:actor, head:rev, attempt:v.attempt+1, acknowledged:rev }
+        else if (v.phase == "Dispatched")
+          { ...v, owner:actor, head:rev, phase:"Ambiguous", receipt:"Uncertain", uncertain:1, receiptRev:rev, acknowledged:rev }
+        else { ...v, owner:actor }
+    else v
   }
-  action go(op, actor, expected) = apply({op:op,actor:actor,expected:expected})
+  action go(op, actor, expected) = {
+    val newState = advance(cur,op,actor)
+    all {
+      prev'=cur, inp'={op:op,actor:actor,expected:expected}, cur'=newState,
+      outcome'=if (op == "contend") "Busy" else if (op == "stale" or op == "late") "Stale"
+        else if (op == "damage") "Corrupt" else if (op == "beforeSelect") "Not_Selected"
+        else if (op == "resolve") "Selected" else if (op == "loseAck") "Lost"
+        else "Ok"
+    }
+  }
   action step = {
-    nondet op = Set("acquire","stage","sync","rename","ack","crash").oneOf()
-    nondet actor = 1.to(2).oneOf()
-    nondet expected = 0.to(3).oneOf()
-    go(op,actor,expected)
+    nondet actor = Set(1,2).oneOf()
+    nondet k = 0.to(9).oneOf()
+    val other = 3-cur.owner
+    if (cur.owner == 0) {
+      if (cur.lost) go("resolve",actor,cur.head)
+      else if (cur.head == 0) go("acquire",actor,0)
+      else go("takeover",actor,cur.head)
+    } else if (k == 0) go("contend",other,cur.head)
+    else if (cur.head == 0) go("create",cur.owner,0)
+    else if (k == 1) go("damage",cur.owner,cur.head)
+    else if (k == 2) go("inspect",cur.owner,cur.head)
+    else if (cur.phase == "Ready") {
+      if (k < 5) go("beforeSelect",cur.owner,cur.head)
+      else if (k < 7) go("loseAck",cur.owner,cur.head)
+      else go("reserve",cur.owner,cur.head)
+    } else if (cur.phase == "Reserved") {
+      if (k < 6 and cur.attempt < 4) go("close",cur.owner,cur.head)
+      else if (k == 6) go("stale",cur.owner,cur.head-1)
+      else go("dispatch",cur.owner,cur.head)
+    } else if (cur.phase == "Dispatched") {
+      if (k < 5) go("close",cur.owner,cur.head)
+      else if (k < 7) go("late",cur.owner,cur.head)
+      else go("complete",cur.owner,cur.head)
+    } else if (k == 3) go("close",cur.owner,cur.head)
+    else go("inspect",cur.owner,cur.head)
   }
   val safe = and {
-    cur.head >= cur.ack, cur.head <= 3, cur.owner >= 0, cur.owner <= 2,
-    cur.pending == 0 or cur.pending == cur.head + 1 or (cur.selected and cur.pending == cur.head),
-    not(cur.selected) or (cur.synced and cur.pending == cur.head),
-    cur.head == prev.head or (inp.op == "rename" and prev.synced and cur.head == prev.head + 1),
-    cur.ack == prev.ack or (inp.op == "ack" and prev.selected and cur.ack == cur.head)
+    cur.owner >= 0, cur.owner <= 2,
+    cur.head >= prev.head, cur.head <= prev.head+1,
+    cur.acknowledged <= cur.head, cur.lost == (cur.head > cur.acknowledged),
+    not(cur.lost) or (cur.owner == 0 and cur.phase == "Reserved"),
+    cur.attempt >= prev.attempt, cur.attempt <= 4,
+    cur.launches <= 1, cur.launches == prev.launches or
+      (inp.op == "dispatch" and prev.phase == "Reserved" and inp.expected == prev.head),
+    (cur.receipt != "Absent") == (cur.phase == "Failed" or cur.phase == "Ambiguous"),
+    (cur.uncertain == 1) == (cur.phase == "Ambiguous"),
+    cur.receiptRev == 0 or cur.receiptRev == cur.head,
+    prev.receipt == "Absent" or (prev.receipt == cur.receipt and cur.head == prev.head),
+    not(Set("Stale","Corrupt","Busy","Not_Selected").contains(outcome)) or cur == prev
   }
-  run before_rename_run = init.then(go("acquire",1,0)).then(go("stage",1,0))
-    .then(go("sync",1,0)).then(go("crash",1,0)).expect(safe and cur.head == 0 and cur.ack == 0)
-  run after_rename_run = init.then(go("acquire",1,0)).then(go("stage",1,0))
-    .then(go("sync",1,0)).then(go("rename",1,0)).then(go("crash",1,0))
-    .expect(safe and cur.head == 1 and cur.ack == 0)
-  run stale_owner_run = init.then(go("acquire",1,0)).then(go("acquire",2,0))
-    .then(go("stage",2,0)).expect(safe and outcome == "Rejected" and cur.head == 0)
-  run acknowledged_run = init.then(go("acquire",1,0)).then(go("stage",1,0))
-    .then(go("sync",1,0)).then(go("rename",1,0)).then(go("ack",1,0))
-    .then(go("crash",1,0)).expect(safe and cur.head == 1 and cur.ack == 1)
-  run stale_revision_run = init.then(go("acquire",1,0)).then(go("stage",1,0))
-    .then(go("sync",1,0)).then(go("rename",1,0)).then(go("ack",1,0))
-    .then(go("stage",1,0)).expect(safe and outcome == "Rejected" and cur.head == 1)
-  run three_revisions_run = init.then(go("acquire",1,0))
-    .then(go("stage",1,0)).then(go("sync",1,0)).then(go("rename",1,0)).then(go("ack",1,0))
-    .then(go("stage",1,1)).then(go("sync",1,1)).then(go("rename",1,1)).then(go("ack",1,1))
-    .then(go("stage",1,2)).then(go("sync",1,2)).then(go("rename",1,2)).then(go("ack",1,2))
-    .expect(safe and cur.head == 3 and cur.ack == 3)
+  run finish_run = init
+    .then(go("acquire",1,0))
+    .then(go("contend",2,0))
+    .then(go("create",1,0))
+    .then(go("beforeSelect",1,1))
+    .then(go("reserve",1,1))
+    .then(go("stale",1,1))
+    .then(go("dispatch",1,2))
+    .then(go("late",1,3))
+    .then(go("complete",1,3))
+    .then(go("inspect",1,4))
+    .expect(safe and cur.head == 4 and cur.phase == "Failed")
+  run interrupted_run = init
+    .then(go("acquire",1,0))
+    .then(go("create",1,0))
+    .then(go("loseAck",1,1))
+    .then(go("resolve",2,2))
+    .then(go("takeover",1,2))
+    .then(go("dispatch",1,3))
+    .then(go("complete",1,4))
+    .expect(safe and cur.head == 5 and cur.phase == "Failed")
+  run replace_run = init
+    .then(go("acquire",1,0))
+    .then(go("create",1,0))
+    .then(go("reserve",1,1))
+    .then(go("close",1,2))
+    .then(go("takeover",2,2))
+    .then(go("dispatch",2,3))
+    .then(go("close",2,4))
+    .then(go("takeover",1,4))
+    .then(go("inspect",1,5))
+    .expect(safe and cur.head == 5 and cur.phase == "Ambiguous")
+  run terminal_run = init
+    .then(go("acquire",1,0))
+    .then(go("create",1,0))
+    .then(go("reserve",1,1))
+    .then(go("dispatch",1,2))
+    .then(go("complete",1,3))
+    .then(go("close",1,4))
+    .then(go("takeover",2,4))
+    .then(go("damage",2,4))
+    .then(go("inspect",2,4))
+    .expect(safe and cur.head == 4 and cur.phase == "Failed")
 }
