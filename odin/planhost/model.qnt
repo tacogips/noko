@@ -89,9 +89,9 @@ module model {
   // (fanout/revbranch) plan dispatches zero agents with an empty
   // prompt; the admitted agent plan dispatches exactly once with the
   // projected prompt "hi" (the literal predecessor's text).
-  action runStep(s: str): bool = all {
+  action runStep = all {
     plan != "",
-    op' = "run", surf' = s, fix' = fix, prof' = prof,
+    op' = "run", surf' = "run", fix' = fix, prof' = prof,
     plan' = plan, published' = published, diag' = diag,
     hasRelated' = hasRelated, entry' = entry, edges' = edges,
     stepNodes' = stepNodes, nodeUses' = nodeUses, maxIssues' = maxIssues,
@@ -107,15 +107,10 @@ module model {
     open(s, f, p)
   }
 
-  action stepRun: bool = {
-    nondet s = Set("validate", "inspect", "serve", "run").oneOf()
-    runStep(s)
-  }
-
-  action step = any { stepOpen, stepRun, project, releasePlan }
+  action step = any { stepOpen, runStep, project, releasePlan }
 
   val safe = and {
-    (dispatches != 0) implies (fix == "agent" and dispatches == 1 and prompt == "hi"),
+    (dispatches != 0) implies (surf == "run" and fix == "agent" and dispatches == 1 and prompt == "hi"),
     Set("", "fanout", "agent", "revbranch").contains(plan),
     published == (plan != ""),
     (plan == "fanout") implies (entry == 0 and edges == "0>1,1>2"
@@ -171,16 +166,16 @@ module model {
   run run_boundary_run = init.then(open("run", "fanout", "check"))
     .expect(published and dispatches == 0 and prompt == "")
     .then(project).expect(edges == "0>1,1>2" and dispatches == 0)
-    .then(runStep("run"))
+    .then(runStep)
     .expect(dispatches == 0 and prompt == "" and edges == "0>1,1>2")
     .then(releasePlan).expect(plan == "" and not(published) and prompt == "")
     .then(open("run", "agent", "check"))
     .expect(published and plan == "agent" and dispatches == 0)
-    .then(runStep("run"))
+    .then(runStep)
     .expect(dispatches == 1 and prompt == "hi" and edges == "0>1")
     .then(releasePlan)
     .then(open("inspect", "revbranch", "nocheck"))
     .expect(published and edges == "0>2,0>1" and stepNodes == "0,1,1")
     .then(project).expect(edges == "0>2,0>1")
-    .then(runStep("run")).expect(dispatches == 0 and prompt == "")
+    .then(runStep).expect(dispatches == 0 and prompt == "")
 }

@@ -349,7 +349,8 @@ def main():
     f3 = {"format": "noko-plan-1", "id": "r", "entryStepId": "s",
           "parameters": [{"name": "p", "type": "text", "default": "\u732b\U0001f642"}],
           "nodes": [{"id": "n", "kind": "literal", "text": "seed"}, {"id": "a", "kind": "agent"},
-                    {"id": "b", "kind": "pass"}, {"id": "c", "kind": "pass"}],
+                    {"id": "b", "kind": "literal", "text": "matched"},
+                    {"id": "c", "kind": "literal", "text": "fallback"}],
           "steps": [{"id": "s", "nodeId": "n"},
                     {"id": "work", "nodeId": "a", "input": {"kind": "prefix", "value": {"param": "p"}}},
                     {"id": "greenStep", "nodeId": "b"}, {"id": "redStep", "nodeId": "c"}],
@@ -380,7 +381,7 @@ def main():
         b'","maxIssues":256,"entryStep":0,"nodeCount":4,"stepCount":4,"dependencyCount":3,"diagnosticCount":0}\n', b"")
     cli(binp, "f3-inspect-plain-denied", ["workflow", "inspect", f3_path], 1, b"", b"noko: workflow: denied\n")
     c, o, e = run_logged("f3-run-synthetic", [binp, "workflow", "run", *grant, f3_path])
-    record("f3-run-synthetic green via equality branch", c == 0 and o == b"green\n" and e == b"" and launches() == 3,
+    record("f3-run-synthetic green via equality branch", c == 0 and o == b"matched\n" and e == b"" and launches() == 3,
            f"{c} {o!r} {e!r} launches={launches()}")
 
     # Thirteen remaining strict run tokens (six option/value pairs and

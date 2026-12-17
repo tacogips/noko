@@ -221,10 +221,8 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 		return fill_from_view(s, &view, a.fix)
 	case "run":
 		if s.owner == nil { return false }
-		switch a.surf {
-		case "validate", "inspect", "serve", "run":
-		case: return false
-		}
+		// Reject inconsistent ITF actions before calling the local driver.
+		if a.surf != "run" { return false }
 		keep := v^
 		s.rc = {}
 		grant := fr.Grant{executable = "/bin/test", working_dir = "/tmp", home = "/tmp"}

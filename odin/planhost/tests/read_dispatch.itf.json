@@ -1,0 +1,108 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "source": "odin/planhost/model.qnt",
+    "description": "Invalid inspect dispatch after admission. Replay must reject step 2."
+  },
+  "vars": [
+    "diag",
+    "dispatches",
+    "edges",
+    "entry",
+    "fix",
+    "hasRelated",
+    "maxIssues",
+    "nodeUses",
+    "op",
+    "plan",
+    "prof",
+    "prompt",
+    "published",
+    "revTag",
+    "stepNodes",
+    "surf"
+  ],
+  "states": [
+    {
+      "#meta": {
+        "index": 0
+      },
+      "diag": "",
+      "dispatches": {
+        "#bigint": "0"
+      },
+      "edges": "",
+      "entry": {
+        "#bigint": "-1"
+      },
+      "fix": "",
+      "hasRelated": false,
+      "maxIssues": {
+        "#bigint": "0"
+      },
+      "nodeUses": "",
+      "op": "init",
+      "plan": "",
+      "prof": "",
+      "prompt": "",
+      "published": false,
+      "revTag": "",
+      "stepNodes": "",
+      "surf": ""
+    },
+    {
+      "#meta": {
+        "index": 1
+      },
+      "diag": "",
+      "dispatches": {
+        "#bigint": "0"
+      },
+      "edges": "0>1",
+      "entry": {
+        "#bigint": "0"
+      },
+      "fix": "agent",
+      "hasRelated": false,
+      "maxIssues": {
+        "#bigint": "256"
+      },
+      "nodeUses": "1,1",
+      "op": "open",
+      "plan": "agent",
+      "prof": "check",
+      "prompt": "",
+      "published": true,
+      "revTag": "agent",
+      "stepNodes": "0,1",
+      "surf": "run"
+    },
+    {
+      "#meta": {
+        "index": 2
+      },
+      "diag": "",
+      "dispatches": {
+        "#bigint": "1"
+      },
+      "edges": "0>1",
+      "entry": {
+        "#bigint": "0"
+      },
+      "fix": "agent",
+      "hasRelated": false,
+      "maxIssues": {
+        "#bigint": "256"
+      },
+      "nodeUses": "1,1",
+      "op": "run",
+      "plan": "agent",
+      "prof": "check",
+      "prompt": "hi",
+      "published": true,
+      "revTag": "agent",
+      "stepNodes": "0,1",
+      "surf": "inspect"
+    }
+  ]
+}

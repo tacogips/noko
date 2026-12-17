@@ -245,6 +245,22 @@ class Check:
                 self.note("replay", f"clean {kind} replay in {mode}: {expected}",
                           status == 0 and output.splitlines().count(expected) == 1)
 
+            # Same admitted owner and projected effect in every case. Only
+            # the final operation's surface changes. A mismatch after dispatch
+            # is too late and must not count as rejection.
+            witness = json.loads((PKG / "tests" / "read_dispatch.itf.json").read_text())
+            for label in ("baseline", "validate", "inspect", "serve", "restored"):
+                surface = "run" if label in ("baseline", "restored") else label
+                witness["states"][2]["surf"] = surface
+                path = self.work / f"{mode}-{label}.itf.json"
+                path.write_text(json.dumps(witness))
+                accepted = surface == "run"
+                code, output = self.cmd("replay", f"{mode}-{label}", [exe, path], expect=0 if accepted else 1)
+                marker = ("Replayed 1 traces (planhost) leaks=0 bad_frees=0" if accepted
+                          else f"{path} step 2 action run kind ACTION_REJECTED")
+                self.note("replay", f"{mode} {label} dispatch boundary",
+                          code == (0 if accepted else 1) and output.splitlines().count(marker) == 1)
+
     def stage_mutants(self):
         """Isolated pristine/mutant/restored replay controls (design.md).
 
