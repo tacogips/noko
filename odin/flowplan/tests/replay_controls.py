@@ -27,7 +27,14 @@ def witnesses(directory):
     for file in sorted(directory.glob("*.itf.json")):
         trace = json.loads(file.read_text())
         require(trace["#meta"]["source"] == "odin/flowplan/model.qnt", "wrong model")
+        routed = False
         for index, row in enumerate(trace["states"]):
+            # A flipped arm diverges on the first route. A later matching
+            # output in that trace cannot isolate its own expected mismatch.
+            if row["op"] == "route":
+                if routed:
+                    continue
+                routed = True
             case = (row["result"], row["arg"])
             if case not in chosen:
                 chosen[case] = dict(trace, states=trace["states"][:index+1])
@@ -78,8 +85,13 @@ def main(directory):
             code, output = run([str(runner), str(witness)], work / (prefix + ".log"))
             if stage == "mutant":
                 marker = f"step {index} action {action} kind STATE_MISMATCH"
-                match = f"field {field}: expected {expected} actual {actual}"
-                require(code == 1 and output.count(marker) == 1 and match in output.splitlines()[4].strip()
+                fields = [f"field {field}: expected {expected} actual {actual}"]
+                if name == "requirement":
+                    fields.append("field allowed: expected false actual true")
+                require(code == 1 and output.count("STATE_MISMATCH") == 1
+                        and output.splitlines()[0] == f"{witness} {marker}"
+                        and [line.strip() for line in output.splitlines()
+                             if line.strip().startswith("field ")] == fields
                         and not re.search(r"(?i)panic|signal|bad.free|leak|assertion", output), prefix)
             else:
                 require(code == 0 and output.strip() == "Replayed 1 traces (flowplan) leaks=0 bad_frees=0", prefix)
