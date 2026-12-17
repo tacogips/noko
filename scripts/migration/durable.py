@@ -111,6 +111,9 @@ and capability parity. No old schema or wire compatibility required. Scope odin/
 only unless explicitly granted below. No git writes, vendor changes, live providers,
 network, credentials, source tree deletion or changes to gates. No extra dependencies.
 Use only checkout-hashed scratch, .raven evidence and the pinned toolchain.
+Read the pinned agent skill with `.raven/raven skill prompt`. Resolve
+`output=$(.raven/raven home)` before changing HOME. Never hardcode a volume
+path or a checkout hash in commands, tests or reports.
 Read prior design, review, tests and .raven/noko-PACKAGE-check.log on retries.
 Work through failures within your assigned role. Only the command and review gates can accept a stage.
 """
