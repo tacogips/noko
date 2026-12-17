@@ -9,12 +9,14 @@ claim :: proc(r: ^Reader, ticket: Ticket) -> (int, Code) {
  sync.atomic_mutex_lock(&r.mutex)
  defer sync.atomic_mutex_unlock(&r.mutex)
  if r.phase == .Empty || r.ticket != ticket { return -1, .Superseded }
+ if r.claimed { return -1, .Already_Claimed }
  if r.cause == .Cancelled { return -1, .Cancelled }
  if r.phase != .Pending { return -1, .Already_Claimed }
  for i in 0..<len(r.slots) {
   if !r.slots[i].active {
    r.slots[i] = Slot{active = true, ticket = ticket, grant = r.grant, request = r.request, clock = r.clock, start_ms = r.start_ms, last_ms = r.last_ms}
    r.phase = .Running
+   r.claimed = true
    return i, .Ok
   }
  }
@@ -74,4 +76,24 @@ finish :: proc(r: ^Reader, index: int, ticket: Ticket, candidate: Outcome) -> Ou
  r.cause = result.code
  r.outcome = result
  return result
+}
+
+// Latch a detected transport failure before potentially lengthy cleanup.
+@(private)
+latch_failure :: proc(r: ^Reader, index: int, ticket: Ticket, code: Code) {
+ sync.atomic_mutex_lock(&r.mutex)
+ defer sync.atomic_mutex_unlock(&r.mutex)
+ if index >= 0 && index < len(r.slots) && r.slots[index].active && r.slots[index].ticket == ticket && r.ticket == ticket && r.cause == .In_Progress {
+  r.cause = code
+ }
+}
+
+@(private)
+remaining_wait :: proc(r: ^Reader, index: int, ticket: Ticket) -> u64 {
+ sync.atomic_mutex_lock(&r.mutex)
+ defer sync.atomic_mutex_unlock(&r.mutex)
+ if index < 0 || index >= len(r.slots) || !r.slots[index].active || r.slots[index].ticket != ticket || r.ticket != ticket || r.cause != .In_Progress { return 0 }
+ s := &r.slots[index]
+ if s.last_ms < s.start_ms || s.last_ms >= s.grant.expiry_ms || s.last_ms - s.start_ms >= s.request.budget_ms { return 0 }
+ return min(u64(10), min(s.grant.expiry_ms - s.last_ms, s.request.budget_ms - (s.last_ms - s.start_ms)))
 }

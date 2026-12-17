@@ -35,30 +35,40 @@ acquire :: proc(r: ^Reader, ticket: Ticket, input: Input) -> Outcome {
     case .Ok:
      // Sample receipt at complete input, before parsing. Settlement samples
      // again and fences cancellation, expiry and supersession.
-     slot := &r.slots[index]
-     received, receipt_code := receipt_checkpoint(r, index, ticket)
-     if receipt_code != .In_Progress { result.code = receipt_code
-     } else {
-      observed, valid := observation(received, input.reply.observed_ms, {}, false)
-      if !valid { result.code = .Malformed
-      } else if ticket.key.route == .Claude {
-       result = claude_decode(input.reply.bytes, ticket.key, observed, received, slot.request.max_age_ms)
-      } else if ticket.key.route == .Codex {
-       result = codex_decode(input.reply.bytes, ticket.key, input.reply.observed_ms, received, slot.request.max_age_ms)
-      } else if ticket.key.route == .Gemini || ticket.key.route == .Antigravity {
-       result = gemini_decode(input.reply.bytes, ticket.key, observed, received, slot.request.max_age_ms)
-      } else if ticket.key.route == .Muse {
-       result = muse_decode(input.reply.bytes, ticket.key, input.reply.observed_ms, received, slot.request.max_age_ms)
-      } else if ticket.key.route == .Kiro {
-       result = kiro_decode(input.reply.bytes, ticket.key, observed, received, slot.request.max_age_ms)
-      } else { result.code = .Malformed }
-     }
+     result = decode_reply(r, index, ticket, input.reply.bytes, input.reply.observed_ms)
     }
    }
   } else if input.transport == .Process {
-   // Process bridge remains unavailable until owned launch and cleanup exist.
-   result.code = .Unavailable
+   result = acquire_process(r, index, ticket)
   }
  }
+ // Preserve a detected failure across the final clock sample. Supersession
+ // and an already latched stop still take precedence in latch_failure.
+ if result.code != .Ok && result.code != .Superseded {
+  latch_failure(r, index, ticket, result.code)
+ }
  return finish(r, index, ticket, result)
+}
+
+
+@(private)
+decode_reply :: proc(r: ^Reader, index: int, ticket: Ticket, bytes: []u8, supplied: Optional_U64) -> Outcome {
+ received, code := receipt_checkpoint(r, index, ticket)
+ if code != .In_Progress { return Outcome{code = code} }
+ return decode_at(r, index, ticket, bytes, supplied, received)
+}
+
+@(private)
+decode_at :: proc(r: ^Reader, index: int, ticket: Ticket, bytes: []u8, supplied: Optional_U64, received: u64) -> Outcome {
+ slot := &r.slots[index]
+ observed, valid := observation(received, supplied, {}, false)
+ if !valid { return Outcome{code = .Malformed} }
+ #partial switch ticket.key.route {
+ case .Claude: return claude_decode(bytes, ticket.key, observed, received, slot.request.max_age_ms)
+ case .Codex: return codex_decode(bytes, ticket.key, supplied, received, slot.request.max_age_ms)
+ case .Gemini, .Antigravity: return gemini_decode(bytes, ticket.key, observed, received, slot.request.max_age_ms)
+ case .Muse: return muse_decode(bytes, ticket.key, supplied, received, slot.request.max_age_ms)
+ case .Kiro: return kiro_decode(bytes, ticket.key, observed, received, slot.request.max_age_ms)
+ }
+ return Outcome{code = .Malformed}
 }
