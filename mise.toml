@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:runstate", "test:runstore", "test:agentquota", "test:agentpolicy"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:runstate", "test:runstore", "test:runhost", "test:agentquota", "test:agentpolicy"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -340,3 +340,19 @@ sh scripts/verify-design.sh runstore check
 description = "Check CLI and GraphQL plan admission, including loopback and zero-launch rejection cases"
 depends = ["noko:raven", "verify:packages"]
 run = "python -B odin/planhost/check.py"
+
+[tasks."test:runhost"]
+description = "Check durable CLI execution, crash recovery, cancellation and worker settlement"
+depends = ["noko:raven", "verify:packages"]
+run = '''
+set -eu
+home=$(.raven/raven home)
+work=$(mktemp -d "$home/runhost-native.XXXXXXXX")
+for mode in none speed; do
+  odin test odin/runhost -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode"
+done
+RAVEN_RUNNER=odin/runhost/replay .raven/raven quint test odin/runhost/model.qnt safe 1000 60 12345
+# Includes design proof, dependency checks, negative controls, and both CLI builds.
+python -B odin/runhost/check.py
+sh scripts/verify-design.sh runhost check
+'''
