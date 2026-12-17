@@ -2,6 +2,31 @@ package agentquota
 
 import "core:testing"
 
+Receipt_Clock :: struct { calls: int }
+receipt_regression_clock :: proc(ctx: rawptr) -> (u64, u64, bool) {
+ clock := (^Receipt_Clock)(ctx)
+ clock.calls += 1
+ if clock.calls == 3 { return 0, 1000, true }
+ return 1, 1000, true
+}
+
+@(test)
+test_receipt_clock_regression_is_latched :: proc(t: ^testing.T) {
+ r: Reader
+ testing.expect(t, init(&r, 56))
+ key := Key{route = .Claude, source = .OAuth, transport = .Response, account = 1, generation = 1}
+ req := Request{key = key, grant_id = 1, budget_ms = 100}
+ grant := Grant{key = key, id = 1, expiry_ms = 200}
+ clock: Receipt_Clock
+ ticket, admitted := begin(&r, req, grant, Clock{ctx = &clock, sample = receipt_regression_clock})
+ testing.expect(t, admitted == .Ok)
+ document: string = `{"five_hour":{"utilization":0}}`
+ data := transmute([]u8)document
+ result := acquire(&r, ticket, Input{transport = .Response, reply = {ticket = ticket, status = .Ok, bytes = data}})
+ testing.expect(t, result.code == .Clock_Error && result.snapshot.window_count == 0)
+ testing.expect(t, read(&r, ticket).code == .Clock_Error)
+}
+
 @(test)
 test_response_acquisition_failure_boundaries :: proc(t: ^testing.T) {
  r: Reader

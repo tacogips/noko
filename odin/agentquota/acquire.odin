@@ -36,8 +36,8 @@ acquire :: proc(r: ^Reader, ticket: Ticket, input: Input) -> Outcome {
      // Sample receipt at complete input, before parsing. Settlement samples
      // again and fences cancellation, expiry and supersession.
      slot := &r.slots[index]
-     _, received, ok := slot.clock.sample(slot.clock.ctx)
-     if !ok { result.code = .Clock_Error
+     received, receipt_code := receipt_checkpoint(r, index, ticket)
+     if receipt_code != .In_Progress { result.code = receipt_code
      } else {
       observed, valid := observation(received, input.reply.observed_ms, {}, false)
       if !valid { result.code = .Malformed
@@ -49,6 +49,8 @@ acquire :: proc(r: ^Reader, ticket: Ticket, input: Input) -> Outcome {
        result = gemini_decode(input.reply.bytes, ticket.key, observed, received, slot.request.max_age_ms)
       } else if ticket.key.route == .Muse {
        result = muse_decode(input.reply.bytes, ticket.key, input.reply.observed_ms, received, slot.request.max_age_ms)
+      } else if ticket.key.route == .Kiro {
+       result = kiro_decode(input.reply.bytes, ticket.key, observed, received, slot.request.max_age_ms)
       } else { result.code = .Malformed }
      }
     }

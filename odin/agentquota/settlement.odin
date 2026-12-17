@@ -23,17 +23,29 @@ claim :: proc(r: ^Reader, ticket: Ticket) -> (int, Code) {
 
 // Sample while locked. The first stop reason wins until physical return.
 @(private)
-checkpoint_locked :: proc(r: ^Reader, slot: ^Slot) -> Code {
+checkpoint_locked :: proc(r: ^Reader, slot: ^Slot, receipt: ^u64 = nil) -> Code {
  if r.phase == .Empty || r.ticket != slot.ticket { return .Superseded }
  if r.cause != .In_Progress { return r.cause }
- now, _, ok := slot.clock.sample(slot.clock.ctx)
+ now, utc, ok := slot.clock.sample(slot.clock.ctx)
  code := Code.In_Progress
  if !ok || now < slot.last_ms || now < slot.start_ms { code = .Clock_Error
  } else if now >= slot.grant.expiry_ms { code = .Expired_Grant
  } else if now - slot.start_ms >= slot.request.budget_ms { code = .Timeout }
  if ok && now >= slot.last_ms { slot.last_ms = now }
  if code != .In_Progress { r.cause = code }
+ if code == .In_Progress && receipt != nil { receipt^ = utc }
  return code
+}
+
+// Receipt and admission are sampled together under the same reader lock.
+@(private)
+receipt_checkpoint :: proc(r: ^Reader, index: int, ticket: Ticket) -> (u64, Code) {
+ sync.atomic_mutex_lock(&r.mutex)
+ defer sync.atomic_mutex_unlock(&r.mutex)
+ if index < 0 || index >= len(r.slots) || !r.slots[index].active || r.slots[index].ticket != ticket { return 0, .Superseded }
+ receipt: u64
+ code := checkpoint_locked(r, &r.slots[index], &receipt)
+ return receipt, code
 }
 
 @(private)
