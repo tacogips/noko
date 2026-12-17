@@ -11,7 +11,7 @@ sh scripts/migration/start.sh
 
 The queue holds a checkout lock and records one JSONL log per session
 under .raven/durable. A rejected design goes back to Astra.
-Terra revises failed implementations. Neon reviews the resulting code.
+Muse Ember 1.1 revises failed implementations. Neon reviews the resulting code.
 Only a completed session with a positive acceptance result advances.
 An explicitly failed session is retried after a minute. Cancellation
 or a missing final event requires inspection of the existing session.
