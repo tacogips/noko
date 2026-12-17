@@ -119,6 +119,7 @@ acquire_process :: proc(r: ^Reader, index: int, ticket: Ticket) -> Outcome {
    }
    if failure != .In_Progress { break }
   }
+  if eof && known == .Exited { continue }
   wait_ms := remaining_wait(r, index, ticket)
   if wait_ms == 0 { continue }
   ready := process.wait_ready(&child, false, !eof, wait_ms)
@@ -149,3 +150,5 @@ acquire_process :: proc(r: ^Reader, index: int, ticket: Ticket) -> Outcome {
  result.cleanup = cleanup
  return result
 }
+
+#assert(size_of(Process_Scratch) <= 262144)

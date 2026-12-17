@@ -22,7 +22,9 @@ kiro_decode :: proc(data: []u8, key: Key, observed, received, max_age: u64) -> O
   lines += 1; if lines > 128 { return Outcome{code = .Malformed} }
   line: [1024]u8; lower: [1024]u8; n, raw := 0, 0
   for pos < len(data) && data[pos] != '\n' {
-   c := data[pos]; pos += 1; raw += 1
+   c := data[pos]; pos += 1
+   if c == '\r' { if pos >= len(data) || data[pos] != '\n' { return Outcome{code = .Malformed} }; continue }
+   raw += 1
    if raw > 1024 { return Outcome{code = .Malformed} }
    if c == 27 {
     if pos >= len(data) || data[pos] != '[' { return Outcome{code = .Malformed} }
@@ -31,7 +33,6 @@ kiro_decode :: proc(data: []u8, key: Key, observed, received, max_age: u64) -> O
     if pos >= len(data) || data[pos] != 'm' || count+1 > 32 { return Outcome{code = .Malformed} }
     pos += 1; raw += 1; if raw > 1024 { return Outcome{code = .Malformed} }; continue
    }
-   if c == '\r' { if pos >= len(data) || data[pos] != '\n' { return Outcome{code = .Malformed} }; continue }
    if (c < 32 && c != '\t') || c == 127 { return Outcome{code = .Malformed} }
    // UTF-8 encodes the C1 control range as C2 80..9F. These are controls
    // too, not printable provider metadata or valid terminal formatting.
@@ -44,7 +45,13 @@ kiro_decode :: proc(data: []u8, key: Key, observed, received, max_age: u64) -> O
    if header { return Outcome{code = .Malformed} }; header = true
    at := kiro_find(l, "resets on ")
    if at >= 0 {
-    start := at+len("resets on "); if start+10 != len(s) { return Outcome{code = .Malformed} }
+    start := at+len("resets on "); if start+10 > len(s) { return Outcome{code = .Malformed} }
+    rest := s[start+10:]
+    if rest != "" {
+     if rest[0] != ' ' && rest[0] != '\t' { return Outcome{code = .Malformed} }
+     rest = strings.trim_space(rest)
+     if len(rest) == 0 || rest[0] != '|' { return Outcome{code = .Malformed} }
+    }
     date: [20]u8; copy(date[:10], transmute([]u8)s[start:start+10]); tail: string = "T00:00:00Z"; copy(date[10:], transmute([]u8)tail)
     v, ok := rfc3339_ms(string(date[:])); if !ok { return Outcome{code = .Malformed} }; reset = {true, v}
    }

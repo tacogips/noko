@@ -58,7 +58,7 @@ muse_decode :: proc(data: []u8, key: Key, supplied: Optional_U64, received, max_
   pct, parsed := decimal_micros(string(raw)); if !parsed { return Outcome{code = .Malformed} }
   kind := Window_Name.Five_Hour; minutes: u64 = 300; if i == 1 { kind = .Seven_Day; minutes = 10080 }
   raw, found, good = muse_alias(row, []string{"windowDurationMins", "window_duration_mins"}); if !good { return Outcome{code = .Malformed} }
-  if found { minutes, parsed = json_uint(raw); if !parsed || minutes == 0 || minutes > u64(max(u32))/60 { return Outcome{code = .Malformed} } }
+  if found && string(raw) != "null" { minutes, parsed = json_uint(raw); if !parsed || minutes == 0 || minutes > u64(max(u32))/60 { return Outcome{code = .Malformed} } }
   w := percent_window(kind, pct); w.duration_seconds = {true, minutes*60}
   raw, found, good = muse_alias(row, []string{"resetsAtMs", "resets_at_ms", "resetsAt", "resets_at"}); if !good { return Outcome{code = .Malformed} }
   if found && string(raw) != "null" {

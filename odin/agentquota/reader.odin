@@ -76,7 +76,7 @@ begin :: proc(r: ^Reader, request: Request, grant: Grant, clock: Clock) -> (Tick
 	sync.atomic_mutex_lock(&r.mutex)
 	defer sync.atomic_mutex_unlock(&r.mutex)
 	k := request.key
-	if r.owner == 0 || k.route == .Invalid || k.source == .Invalid || (k.transport != .Response && k.transport != .Process) || k.account == 0 || k.generation == 0 || request.grant_id == 0 || request.budget_ms == 0 || request.budget_ms > 30000 || request.max_age_ms > 86400000 {
+	if r.owner == 0 || (k.route <= .Invalid || k.route > .Kiro) || (k.source <= .Invalid || k.source > .Text) || (k.transport != .Response && k.transport != .Process) || k.account == 0 || k.generation == 0 || request.grant_id == 0 || request.budget_ms == 0 || request.budget_ms > 30000 || request.max_age_ms > 86400000 {
 		return {}, .Invalid
 	}
 	if !supported(k) { return {}, .Unsupported }
@@ -128,3 +128,6 @@ revoke :: proc(r: ^Reader) -> bool {
 	r.cause = .Superseded
 	return true
 }
+
+#assert(size_of(Reader) <= 32768)
+#assert(size_of(Outcome) <= 4096)

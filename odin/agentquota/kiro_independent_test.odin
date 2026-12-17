@@ -13,6 +13,8 @@ test_kiro_public_fixture_matrix :: proc(t: ^testing.T) {
   {"Estimated usage Resets on 2023-02-29\nTrial credits: 1/2", .Malformed, 0, 0, false, false},
   {"Trial credits: 1/2\x1b[31", .Malformed, 0, 0, false, false},
   {"Trial credits: NaN/100", .Malformed, 0, 0, false, false},
+  {"Trial credits: 1/2\nmetadata: \xc2\x85", .Malformed, 0, 0, false, false},
+  {"Trial credits: 1/2\nmetadata: \xc2\x9f", .Malformed, 0, 0, false, false},
   {"Credits (1 of 2 covered in plan)\nCredits (1 of 2 covered in plan)", .Malformed, 0, 0, false, false},
  }
  for c, i in cases {

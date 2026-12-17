@@ -54,6 +54,12 @@ def main():
             if result.strip() != "seven route/source pairs passed both public transports; five process failures rejected output":
                 raise ValueError("consumer did not finish")
 
+        race = build("race", PACKAGE / "consumer/race")
+        races = run(f"race-{mode}", sys.executable, "-B", TESTS / "races.py", race, evidence)
+        records = races.splitlines()
+        if len(set(records)) != 18 or len(records) != 18 or any(not r.endswith(" ok") for r in records):
+            raise ValueError("missing real process or supersession evidence")
+
         test = run(f"allocation-{mode}", "odin", "test", PACKAGE, "-vet", f"-o:{mode}",
                    "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                    "-define:ODIN_TEST_NAMES=agentquota.test_process_allocation_failure_and_pre_setup_expiry",
@@ -61,7 +67,7 @@ def main():
         if "Finished 1 test in " not in test or "The test was successful" not in test:
             raise ValueError("allocation failure test did not execute")
 
-    for entry in (PACKAGE, PACKAGE / "consumer"):
+    for entry in (PACKAGE, PACKAGE / "consumer", PACKAGE / "consumer/race"):
         run("dependencies-" + entry.name, sys.executable, "-B", DEPS, entry,
             "--require", PACKAGE, "--require", "vendor/miko/process",
             "--forbid", "vendor/miko/agent", "--forbid", "vendor/raven",

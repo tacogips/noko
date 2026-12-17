@@ -14,6 +14,9 @@ json_uint :: proc(data: []u8) -> (u64, bool) {
 @(private)
 codex_window :: proc(data: []u8, name: Window_Name, session: bool, observed: u64) -> (Window, bool) {
  if len(data) == 0 || data[0] != '{' { return {}, false }
+ other := [3]string{"window_minutes", "resets_at", "resets_in_seconds"}
+ if session { other = {"limit_window_seconds", "reset_at", "reset_after_seconds"} }
+ for name in other { _, exists := json_member(data, name); if exists { return {}, false } }
  raw, found := json_member(data, "used_percent"); if !found { return {}, false }
  pct, ok := decimal_micros(string(raw)); if !ok { return {}, false }
  duration_name := "limit_window_seconds"; absolute := "reset_at"; relative := "reset_after_seconds"
@@ -35,7 +38,7 @@ codex_window :: proc(data: []u8, name: Window_Name, session: bool, observed: u64
 
 @(private)
 codex_decode :: proc(data: []u8, key: Key, supplied: Optional_U64, received, max_age: u64) -> Outcome {
- if !json_document(data) || len(data) == 0 || data[0] != '{' { return Outcome{code = .Malformed} }
+ if !json_document(data) { return Outcome{code = .Malformed} }
  provider: Optional_U64
  raw, found := json_member(data, "observed_ms")
  if found && string(raw) != "null" { n, ok := json_uint(raw); if !ok { return Outcome{code = .Malformed} }; provider = {true, n} }
@@ -43,6 +46,12 @@ codex_decode :: proc(data: []u8, key: Key, supplied: Optional_U64, received, max
  if !observation_ok { return Outcome{code = .Malformed} }
  s := Snapshot{key = key, observed_ms = observed, received_ms = received}
  session := key.source == .Session
+ if session {
+  _, exists := json_member(data, "rate_limit"); if exists { return Outcome{code = .Malformed} }
+ } else {
+  forbidden := [2]string{"primary", "secondary"}
+  for name in forbidden { _, exists := json_member(data, name); if exists { return Outcome{code = .Malformed} } }
+ }
  limits := data
  if !session { limits, found = json_member(data, "rate_limit"); if !found || string(limits) == "null" { limits = nil } else if len(limits) == 0 || limits[0] != '{' { return Outcome{code = .Malformed} } }
  names := [2]string{"primary_window", "secondary_window"}; if session { names = {"primary", "secondary"} }
