@@ -33,3 +33,21 @@ test_review_invalid_enum_bounds :: proc(t: ^testing.T) {
   testing.expect_value(t, code, Code.Invalid)
  }
 }
+
+@(test)
+test_codex_mixed_window_names_with_credits :: proc(t: ^testing.T) {
+ wham := Key{route = .Codex, source = .Wham}
+ session := Key{route = .Codex, source = .Session}
+ for s in ([?]string{
+  `{"rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":60},"primary":{"used_percent":50,"window_minutes":1}},"credits":{"has_credits":true}}`,
+  `{"rate_limit":{"secondary":null},"credits":{"has_credits":true}}`,
+ }) {
+  testing.expect_value(t, codex_decode(transmute([]u8)s, wham, {}, 1000, 100).code, Code.Malformed)
+ }
+ for s in ([?]string{
+  `{"primary_window":{"used_percent":25,"limit_window_seconds":60},"credits":{"has_credits":true}}`,
+  `{"secondary_window":null,"credits":{"has_credits":true}}`,
+ }) {
+  testing.expect_value(t, codex_decode(transmute([]u8)s, session, {true, 1000}, 1000, 100).code, Code.Malformed)
+ }
+}

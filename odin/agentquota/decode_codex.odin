@@ -46,15 +46,28 @@ codex_decode :: proc(data: []u8, key: Key, supplied: Optional_U64, received, max
  if !observation_ok { return Outcome{code = .Malformed} }
  s := Snapshot{key = key, observed_ms = observed, received_ms = received}
  session := key.source == .Session
- if session {
-  _, exists := json_member(data, "rate_limit"); if exists { return Outcome{code = .Malformed} }
- } else {
-  forbidden := [2]string{"primary", "secondary"}
-  for name in forbidden { _, exists := json_member(data, name); if exists { return Outcome{code = .Malformed} } }
- }
  limits := data
- if !session { limits, found = json_member(data, "rate_limit"); if !found || string(limits) == "null" { limits = nil } else if len(limits) == 0 || limits[0] != '{' { return Outcome{code = .Malformed} } }
- names := [2]string{"primary_window", "secondary_window"}; if session { names = {"primary", "secondary"} }
+ wham_names := [2]string{"primary_window", "secondary_window"}
+ session_names := [2]string{"primary", "secondary"}
+ names := wham_names
+ if session {
+  names = session_names
+  _, exists := json_member(data, "rate_limit"); if exists { return Outcome{code = .Malformed} }
+  for name in wham_names {
+   if _, mixed := json_member(data, name); mixed { return Outcome{code = .Malformed} }
+  }
+ } else {
+  limits, found = json_member(data, "rate_limit")
+  if !found || string(limits) == "null" {
+   limits = nil
+  } else if len(limits) == 0 || limits[0] != '{' {
+   return Outcome{code = .Malformed}
+  }
+  for name in session_names {
+   if _, mixed := json_member(data, name); mixed { return Outcome{code = .Malformed} }
+   if _, mixed := json_member(limits, name); mixed { return Outcome{code = .Malformed} }
+  }
+ }
  kinds := [2]Window_Name{.Primary, .Secondary}
  for i in 0..<2 {
   row, exists := json_member(limits, names[i]); if !exists || string(row) == "null" { continue }
