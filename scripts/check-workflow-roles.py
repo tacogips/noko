@@ -17,8 +17,8 @@ def check(pkg):
     agents = [
         ("design", "claude-code-agent", "claude-fable-5-2"),
         ("design-review", "claude-code-agent", "claude-opus-5-5"),
-        ("implement", "codex-agent", "gpt-6.1-terra"),
-        ("test", "codex-agent", "gpt-6.1-terra"),
+        ("implement", "muse-agent", "muse-ember-1.1"),
+        ("test", "muse-agent", "muse-ember-1.1"),
         ("review", "antigravity-agent", "gemini-4-neon"),
     ]
     if pkg == "flowgraph":
@@ -44,6 +44,8 @@ def check(pkg):
                     f"{pkg} missing blocking audit at {current}")
             path.append(mode)
         else:
+            if current in ("implement", "test"):
+                require(node.get("effort") == "high", f"{pkg} missing high effort at {current}")
             path.append((current, node["executionBackend"], node["model"]))
         edges = step.get("transitions", [])
         require(len(edges) <= 1, f"{pkg} extra path at {current}")
