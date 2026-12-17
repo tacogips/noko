@@ -6,6 +6,10 @@ import "core:mem"
 import fp ".."
 import fr "../../flowrun"
 
+#assert(fr.MAX_NODES == 128 && fr.MAX_STEPS == 128 && fr.MAX_ITEMS == 8 &&
+	fr.MAX_CONCURRENCY == 2 && fr.MAX_BUDGET == 256 &&
+	fr.MAX_JOINED_BYTES == 196633 && fr.MAX_TEXT_BYTES == 4096)
+
 @(private)
 POOL_LIMIT :: 2 * 128 * 128 + (128 + 256 + 256 * 8) * 4096
 

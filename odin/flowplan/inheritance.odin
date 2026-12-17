@@ -9,12 +9,18 @@ Declaration :: struct {
 	id_offset, token: u32,
 }
 
+// One authored transition object token and its byte offset, in wire order.
+@(private)
+Transition_Ref :: struct {
+	token, offset: u32,
+}
+
 @(private)
 Layer :: struct {
 	definition: Declaration,
 	parent, entry: Declaration,
 	nodes, steps: []Declaration,
-	transitions: []u32, // object tokens, in wire order
+	transitions: []Transition_Ref,
 }
 
 @(private)
@@ -131,11 +137,11 @@ merge_layers :: proc(layers: []Layer, root_close: u32, out: ^Merged) -> Merge_Er
 		}
 		if err := merge_records(&m.nodes, layer.nodes, index, .Nodes); err.code != .None {return err}
 		if err := merge_records(&m.steps, layer.steps, index, .Steps); err.code != .None {return err}
-		for token, i in layer.transitions {
+		for ref, i in layer.transitions {
 			if m.edge_count == len(m.transitions) {
-				return {code = .Count_Limit, at = {layer = index, ordinal = u32(i), member = .Transitions}}
+				return {code = .Count_Limit, at = {layer = index, ordinal = u32(i), offset = ref.offset, member = .Transitions}}
 			}
-			m.transitions[m.edge_count] = {token, index, u32(i)}
+			m.transitions[m.edge_count] = {ref.token, index, u32(i)}
 			m.edge_count += 1
 		}
 	}

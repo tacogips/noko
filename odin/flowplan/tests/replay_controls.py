@@ -52,8 +52,8 @@ def main(directory):
          "if !found {return {code=.Denied,denial=.Dependency",
          "if !found && b.n_deps == 0 {return {code=.Denied,denial=.Dependency",
          "result", "denyDependency", "admitted"),
-        ("precedence", ("syntax", "badTail"), "diagnostic.odin",
-         "e.syntax.code == .Limit else .Invalid_Json", "e.syntax.code == .Limit else .Missing_Parent",
+        ("precedence", ("syntax", "badTail"), "tape.odin",
+         "if s.depth == 0 {return}", "if s.depth == 0 {s.code = .None; return}",
          "result", "syntax", "missingParent"),
     ]
     traces = witnesses(directory)

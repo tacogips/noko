@@ -8,10 +8,10 @@ inheritance_slots :: proc(t: ^testing.T) {
 	// Match the reviewed Lean vector and deliberately scramble the bases.
 	layers := []Layer{
 		{definition = {id="root"}, parent = {id="mid"}, entry = {id="work"},
-		 nodes = []Declaration{{"work",9,10},{"tail",14,12}}, transitions = []u32{19}},
+		 nodes = []Declaration{{"work",9,10},{"tail",14,12}}, transitions = []Transition_Ref{{19,190}}},
 		{definition = {id="old"}, entry = {id="seed"},
 		 nodes = []Declaration{{"seed",22,20},{"work",24,21}},
-		 steps = []Declaration{{"work",29,26}}, transitions = []u32{30,36}},
+		 steps = []Declaration{{"work",29,26}}, transitions = []Transition_Ref{{30,300},{36,360}}},
 		{definition = {id="mid"}, parent = {id="old"}, steps = []Declaration{{"work",50,46}}},
 	}
 	m: Merged
@@ -87,4 +87,22 @@ inheritance_capacity :: proc(t: ^testing.T) {
 	testing.expect_value(t,merge_layers(layers,100,&m).code,.None)
 	testing.expect_value(t,m.nodes.count,128)
 	testing.expect_value(t,m.nodes.rows[127].decl.token,7)
+}
+
+// The merged transition cap reports the overflowing record's own byte offset,
+// not a zero placeholder (review P2).
+@(test)
+inheritance_transition_capacity_offset :: proc(t: ^testing.T) {
+	refs: [257]Transition_Ref
+	for &ref, i in refs {ref = {u32(i), u32(1000+i)}}
+	layers := []Layer{{definition={id="root"}, transitions=refs[:]}}
+	m: Merged
+	err := merge_layers(layers,100,&m)
+	testing.expect_value(t,err.code,.Count_Limit)
+	testing.expect_value(t,err.at,Origin{0,256,1256,.Transitions})
+	testing.expect_value(t,m.edge_count,0)
+	layers[0].transitions = refs[:256]
+	err = merge_layers(layers,100,&m)
+	testing.expect_value(t,err.code,.Missing_Field)
+	testing.expect_value(t,m.edge_count,0)
 }

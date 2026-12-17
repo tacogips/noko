@@ -16,7 +16,18 @@ view_copies_wave_and_roles :: proc(t: ^testing.T) {
 	if !testing.expect(t, code == .None) {return}
 	defer release_view(&v)
 	testing.expect(t, !v.plan.admitted)
+	testing.expect_value(t, v.plan.n_nodes, 2)
+	testing.expect_value(t, v.plan.n_steps, 3)
+	testing.expect_value(t, v.plan.entry, 0)
+	for expected, i in ([3]struct{id, node: string, kind: fr.Node_Kind}{
+		{"start", "seed", .Literal}, {"each", "copy", .Pass}, {"end", "copy", .Pass},
+	}) {
+		testing.expect_value(t, fr.plan_step_id(v.plan, u32(i)), expected.id)
+		testing.expect_value(t, fr.plan_node_id(v.plan, u32(i)), expected.node)
+		testing.expect_value(t, fr.plan_node_kind(v.plan, u32(i)), expected.kind)
+	}
 	testing.expect_value(t, fr.plan_literal(v.plan, 0), "go")
+	testing.expect_value(t, fr.plan_item(v.plan, 0, 0), "left")
 	testing.expect_value(t, fr.plan_item(v.plan, 0, 1), "right")
 	testing.expect_value(t, v.plan.steps[1].role, .Worker)
 	testing.expect_value(t, v.plan.steps[1].follow, 2)
@@ -24,6 +35,9 @@ view_copies_wave_and_roles :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.kind, .Fanout)
 	testing.expect_value(t, r.worker, 1)
 	testing.expect_value(t, r.join, 2)
+	testing.expect_value(t, r.n, 2)
+	testing.expect_value(t, r.c, 2)
+	testing.expect_value(t, fr.plan_route(v.plan, 2, nil).kind, .Sink)
 }
 
 @(test)
@@ -75,4 +89,24 @@ view_allocation_failures_release_owners :: proc(t: ^testing.T) {
 		release_view(&failed)
 		testing.expect_value(t, audit.live, 0)
 	}
+}
+
+// The adapter preserves unconditional routes and all remaining node kinds.
+@(test)
+view_local_fail_agent_accessors :: proc(t: ^testing.T) {
+ source :: `{"format":"noko-local-v1","id":"r","entryStepId":"a","nodes":[{"id":"l","kind":"literal","text":"go"},{"id":"agent","kind":"agent"},{"id":"f","kind":"fail"}],"steps":[{"id":"a","nodeId":"l"},{"id":"b","nodeId":"agent"},{"id":"c","nodeId":"f"}],"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b"}},{"fromStepId":"b","target":{"kind":"local","toStepId":"c"}}]}`
+ p, d := fp.compile(transmute([]u8)string(source), nil, context.allocator)
+ if !testing.expect(t, d.code == .None) {return}
+ defer fp.release(&p)
+ v, code := make_view(&p, context.allocator)
+ if !testing.expect(t, code == .None) {return}
+ defer release_view(&v)
+ testing.expect_value(t, fr.plan_node_kind(v.plan, 1), .Agent)
+ testing.expect_value(t, fr.plan_node_kind(v.plan, 2), .Fail)
+ testing.expect_value(t, fr.plan_step_id(v.plan, 1), "b")
+ testing.expect_value(t, fr.plan_node_id(v.plan, 1), "agent")
+ testing.expect_value(t, fr.plan_route(v.plan, 0, nil).kind, .Local)
+ testing.expect_value(t, fr.plan_route(v.plan, 0, nil).next, 1)
+ testing.expect_value(t, fr.plan_route(v.plan, 1, nil).next, 2)
+ testing.expect_value(t, fr.plan_route(v.plan, 2, nil).kind, .Sink)
 }

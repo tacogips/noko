@@ -119,7 +119,8 @@ Route :: union {Finish,Next,Wave}
 // A worker must complete through its owning wave. It cannot route itself.
 route :: proc(p: ^Plan, i: Step_Index, output: string) -> (Route,Diagnostic) {
 	b := backing(p)
-	if b == nil || u32(i) >= b.graph.n_steps {return nil,{code=.Internal,phase=.Execution}}
+	if b == nil {return nil,{code=.Internal,phase=.Execution,at=invalid_plan_location()}}
+	if u32(i) >= b.graph.n_steps {return nil,{code=.Internal,phase=.Execution}}
 	st := &b.graph.steps[i]
 	if st.role == .Worker || b.graph.nodes[st.node].kind == .Fail {
 		return nil,{code=.Usage,phase=.Execution,at=b.steps[i].at}

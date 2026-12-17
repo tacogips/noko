@@ -18,7 +18,7 @@ Schema :: struct {
 	layers: [16]Layer,
 	definitions: u32,
 	nodes, steps: [512]Declaration,
-	transitions: [256]u32,
+	transitions: [256]Transition_Ref,
 	node_count, step_count, edge_count, param_count, dependency_count: u32,
 }
 
@@ -225,7 +225,7 @@ schema_array :: proc(s: ^Schema, i: u32, layer: ^Layer, member: Member) -> bool 
 		case .Transitions:
 			if s.edge_count == len(s.transitions) {return reject(s,j,.Count_Limit)}
 			if !schema_edge(s,j) {return false}
-			s.transitions[s.edge_count] = j
+			s.transitions[s.edge_count] = {j, s.tape[j].start}
 			s.edge_count += 1
 		}
 	}
@@ -299,6 +299,7 @@ schema_check :: proc(s: ^Schema) -> bool {
 	if bases != 0 {
 		if s.tape[bases].kind != .Array {return reject(s,bases,.Wrong_Type)}
 		for j := bases+1; j < s.tape[bases].next; j = s.tape[j].next {
+			if s.definitions == len(s.layers) {return reject(s,j,.Count_Limit)}
 			if !fields(s,j,root[1:9],1,&def) || !schema_definition(s,j,&def) {return false}
 		}
 	}

@@ -3,7 +3,8 @@ package flowplan
 // Execution accessors borrow the plan's immutable storage until release.
 literal :: proc(p: ^Plan, i: Node_Index) -> (string, Diagnostic) {
 	b := backing(p)
-	if b == nil || u32(i) >= b.graph.n_nodes {return "", {code=.Internal, phase=.Execution}}
+	if b == nil {return "", {code=.Internal, phase=.Execution, at=invalid_plan_location()}}
+	if u32(i) >= b.graph.n_nodes {return "", {code=.Internal, phase=.Execution}}
 	n := &b.graph.nodes[i]
 	if n.kind != .Literal {return "", {code=.Usage, phase=.Execution, at=b.nodes[i].at}}
 	return material(b.pool,n.text), {}
@@ -11,7 +12,8 @@ literal :: proc(p: ^Plan, i: Node_Index) -> (string, Diagnostic) {
 
 operand :: proc(p: ^Plan, i: Edge_Index) -> (string, Diagnostic) {
 	b := backing(p)
-	if b == nil || u32(i) >= b.graph.n_edges {return "", {code=.Internal, phase=.Execution}}
+	if b == nil {return "", {code=.Internal, phase=.Execution, at=invalid_plan_location()}}
+	if u32(i) >= b.graph.n_edges {return "", {code=.Internal, phase=.Execution}}
 	e := &b.graph.edges[i]
 	if b.graph.steps[e.source].route != .Branch || e.equals.size == 0 {
 		return "", {code=.Usage, phase=.Execution, at=b.steps[e.source].at}
@@ -21,7 +23,8 @@ operand :: proc(p: ^Plan, i: Edge_Index) -> (string, Diagnostic) {
 
 item_text :: proc(p: ^Plan, i: Edge_Index, k: u32) -> (string, Diagnostic) {
 	b := backing(p)
-	if b == nil || u32(i) >= b.graph.n_edges {return "", {code=.Internal, phase=.Execution}}
+	if b == nil {return "", {code=.Internal, phase=.Execution, at=invalid_plan_location()}}
+	if u32(i) >= b.graph.n_edges {return "", {code=.Internal, phase=.Execution}}
 	e := &b.graph.edges[i]
 	if k >= e.count {return "", {code=.Usage, phase=.Execution, at=b.steps[e.source].at}}
 	return material(b.pool,e.items[k]), {}
@@ -32,7 +35,8 @@ item_text :: proc(p: ^Plan, i: Edge_Index, k: u32) -> (string, Diagnostic) {
 Projected_Input :: struct { first, second: string }
 project :: proc(p: ^Plan, i: Step_Index, incoming: string) -> (Projected_Input, Diagnostic) {
 	b := backing(p)
-	if b == nil || u32(i) >= b.graph.n_steps {return {}, {code=.Internal, phase=.Execution}}
+	if b == nil {return {}, {code=.Internal, phase=.Execution, at=invalid_plan_location()}}
+	if u32(i) >= b.graph.n_steps {return {}, {code=.Internal, phase=.Execution}}
 	st := &b.graph.steps[i]
 	if b.graph.nodes[st.node].kind != .Agent {return {}, {code=.Usage, phase=.Execution, at=b.steps[i].at}}
 	if len(incoming) > MAX_PROMPT {return {}, {code=.Projection_Limit, phase=.Execution, at=b.steps[i].at}}
@@ -51,7 +55,8 @@ Recovery_Cause :: enum u8 {Recoverable, Failed, Cancelled, Timed_Out, Out_Of_Mem
 Recovery :: struct { recovered: bool, text: string }
 recover :: proc(p: ^Plan, i: Step_Index, cause: Recovery_Cause) -> (Recovery, Diagnostic) {
 	b := backing(p)
-	if b == nil || u32(i) >= b.graph.n_steps {return {}, {code=.Internal, phase=.Execution}}
+	if b == nil {return {}, {code=.Internal, phase=.Execution, at=invalid_plan_location()}}
+	if u32(i) >= b.graph.n_steps {return {}, {code=.Internal, phase=.Execution}}
 	st := &b.graph.steps[i]
 	if b.graph.nodes[st.node].kind != .Agent {return {}, {code=.Usage, phase=.Execution, at=b.steps[i].at}}
 	if cause == .Recoverable && st.advisory.size != 0 {return {true,material(b.pool,st.advisory)}, {}}
