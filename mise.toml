@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:runstate", "test:runstore", "test:agentquota", "test:agentpolicy"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:runstate", "test:runstore", "test:agentquota", "test:agentpolicy"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -335,3 +335,8 @@ RAVEN_RUNNER=odin/runstore/replay .raven/raven quint test "$model" safe 1000 60 
 python -B odin/runstore/check.py
 sh scripts/verify-design.sh runstore check
 '''
+
+[tasks."test:planhost"]
+description = "Check CLI and GraphQL plan admission, including loopback and zero-launch rejection cases"
+depends = ["noko:raven", "verify:packages"]
+run = "python -B odin/planhost/check.py"

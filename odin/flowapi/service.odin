@@ -49,7 +49,9 @@ Impl :: struct {
 	authority_len:  int,
 	principal:      Principal,
 	snap:           Snapshot,
-	fields_meta:    [5]gql.Field_Def,
+	rev_hex:        [64]u8, // hex digests copied inline; valid only with snap.has_digests
+	inst_hex:       [64]u8,
+	fields_meta:    [8]gql.Field_Def,
 	fields_node:    [2]gql.Field_Def,
 	fields_step:    [2]gql.Field_Def,
 	fields_dep:     [2]gql.Field_Def,
@@ -101,12 +103,15 @@ token_valid :: proc "contextless" (t: []u8) -> bool {
 
 @(private)
 init_schema :: proc(im: ^Impl) {
-	im.fields_meta = [5]gql.Field_Def {
+	im.fields_meta = [8]gql.Field_Def {
 		{name = "nodeCount", type = gql.ty_nn("Int")},
 		{name = "stepCount", type = gql.ty_nn("Int")},
 		{name = "dependencyCount", type = gql.ty_nn("Int")},
 		{name = "diagnosticCount", type = gql.ty_nn("Int")},
 		{name = "entryStep", type = gql.ty_nn("Int")},
+		{name = "revision", type = gql.ty_nn("String")},
+		{name = "instance", type = gql.ty_nn("String")},
+		{name = "maxIssues", type = gql.ty_nn("Int")},
 	}
 	im.fields_node = [2]gql.Field_Def {
 		{name = "index", type = gql.ty_nn("Int")},
@@ -228,13 +233,21 @@ resolve :: proc(
 	snap := &im.snap
 
 	if field == "metadata" {
-		flds, err := make([]gql.Field_Value, 5, arena)
+		flds, err := make([]gql.Field_Value, 8, arena)
 		if err != nil { return {}, .Failed }
 		flds[0] = gql.Field_Value{"nodeCount", gql.v_int(i64(snap.node_count))}
 		flds[1] = gql.Field_Value{"stepCount", gql.v_int(i64(snap.step_count))}
 		flds[2] = gql.Field_Value{"dependencyCount", gql.v_int(i64(snap.edge_count))}
 		flds[3] = gql.Field_Value{"diagnosticCount", gql.v_int(i64(snap.diag_count))}
 		flds[4] = gql.Field_Value{"entryStep", gql.v_int(i64(snap.entry))}
+		rev, inst: string
+		if snap.has_digests {
+			rev = string(im.rev_hex[:])
+			inst = string(im.inst_hex[:])
+		}
+		flds[5] = gql.Field_Value{"revision", gql.v_str(rev)}
+		flds[6] = gql.Field_Value{"instance", gql.v_str(inst)}
+		flds[7] = gql.Field_Value{"maxIssues", gql.v_int(i64(snap.max_issues))}
 		return gql.v_obj(flds), .None
 	}
 
@@ -332,10 +345,29 @@ identify_headers :: proc(ctx: rawptr, headers: []transport.Header, arena: mem.Al
 // Public library API
 // ---------------------------------------------------------------------------
 
-// Validate and freeze `input`, copy `token` and mount the schema. The input
-// and the token are borrowed only for this call. On any failure nothing is
-// published and nothing leaks.
-service_create :: proc(input, token: []u8, a: mem.Allocator) -> (s: Service, err: Create_Error, code: fg.Code) {
+// Creation options for service_create_ex: strict mode always admits
+// through the compiler; check_agent evaluates the hypothetical local
+// agent grant on read surfaces.
+Create_Options :: struct {
+	strict:      bool,
+	check_agent: bool,
+}
+
+@(private)
+hex_into :: proc(out: []u8, v: [32]u8) {
+	digits := "0123456789abcdef"
+	for i in 0 ..< 32 {
+		out[i * 2] = digits[v[i] >> 4]
+		out[i * 2 + 1] = digits[v[i] & 15]
+	}
+}
+
+// Validate and freeze `input`, copy `token` and mount the schema. The token
+// check comes first, then one read_view decision builds the frozen
+// snapshot before mount; `detail` (caller-owned, may be nil) receives the
+// by-value compiler diagnostic. The input and token are borrowed only for
+// this call. On any failure nothing is published and nothing leaks.
+service_create_ex :: proc(input, token: []u8, opts: Create_Options, detail: ^fg.Detail, a: mem.Allocator) -> (s: Service, err: Create_Error, code: fg.Code) {
 	if !token_valid(token) { return nil, .Bad_Token, .None }
 	im, nerr := new(Impl, a)
 	if nerr != nil { return nil, .Out_Of_Memory, .None }
@@ -343,7 +375,8 @@ service_create :: proc(input, token: []u8, a: mem.Allocator) -> (s: Service, err
 	im.limits = service_limits()
 	copy(im.token[:], token)
 
-	berr, fcode := build_snapshot(input, &im.snap, a)
+	mode := fg.Mode.Strict if opts.strict else fg.Mode.Plain
+	berr, fcode := build_snapshot_ex(input, &im.snap, mode, opts.check_agent, detail, a)
 	if berr != .None {
 		mem.zero_explicit(raw_data(im.token[:]), len(im.token))
 		free(im, a)
@@ -355,6 +388,10 @@ service_create :: proc(input, token: []u8, a: mem.Allocator) -> (s: Service, err
 		}
 		return nil, .Mismatch, .None
 	}
+	if im.snap.has_digests {
+		hex_into(im.rev_hex[:], im.snap.revision)
+		hex_into(im.inst_hex[:], im.snap.instance)
+	}
 	init_schema(im)
 	if merr := mount_bound(im); merr != .None {
 		mem.zero_explicit(raw_data(im.token[:]), len(im.token))
@@ -363,6 +400,12 @@ service_create :: proc(input, token: []u8, a: mem.Allocator) -> (s: Service, err
 		return nil, .Mount, .None
 	}
 	return Service(rawptr(im)), .None, .None
+}
+
+// Plain default wrapper: preview for unversioned input, admission for
+// versioned input, exactly as build_snapshot.
+service_create :: proc(input, token: []u8, a: mem.Allocator) -> (s: Service, err: Create_Error, code: fg.Code) {
+	return service_create_ex(input, token, {}, nil, a)
 }
 
 // Authenticated in-memory JSON execution. The credential check is the same as

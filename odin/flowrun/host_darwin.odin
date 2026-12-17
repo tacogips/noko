@@ -39,6 +39,9 @@ foreign import libc "system:c"
 @(private) SIG_DFL    :: uintptr(0)
 @(private) SIG_IGN    :: uintptr(1)
 @(private) POLLOUT    :: 0x0004
+@(private) O_NOFOLLOW :: 0x0100
+@(private) MNT_LOCAL  :: 0x00001000
+@(private) STATFS_BYTES :: 2176
 @(private) CLOCK_MONOTONIC_RAW :: 4
 @(private) STAT_BYTES :: 144 // Darwin 64-bit struct stat; st_mode is a u16 at offset 4
 @(private) CHILD_PATH :: "/usr/bin:/bin"
@@ -84,12 +87,16 @@ when ODIN_ARCH == .arm64 {
 	foreign libc {
 		@(private, link_name = "fstat")
 		c_fstat :: proc(fd: c.int, buf: rawptr) -> c.int ---
+		@(private, link_name = "fstatfs")
+		c_fstatfs :: proc(fd: c.int, buf: rawptr) -> c.int ---
 	}
 } else {
 	@(default_calling_convention = "c")
 	foreign libc {
 		@(private, link_name = "fstat$INODE64")
 		c_fstat :: proc(fd: c.int, buf: rawptr) -> c.int ---
+		@(private, link_name = "fstatfs$INODE64")
+		c_fstatfs :: proc(fd: c.int, buf: rawptr) -> c.int ---
 	}
 }
 
@@ -153,6 +160,11 @@ host_wait :: proc(ctx: rawptr, ms: u64) {
 // bytes, descriptor closed exactly once by defer.
 @(private)
 host_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
+	return host_snapshot_impl(ctx, path, a, false)
+}
+
+@(private)
+host_snapshot_impl :: proc(ctx: rawptr, path: string, a: mem.Allocator, strict: bool) -> Snapshot {
 	if len(path) == 0 || len(path) > MAX_PATH_BYTES {
 		return Snapshot{status = .Io}
 	}
@@ -162,7 +174,9 @@ host_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
 
 	fd: c.int
 	for {
-		fd = c_open(cpath, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC)
+		flags: c.int = O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC
+		if strict { flags |= O_NOFOLLOW }
+		fd = c_open(cpath, flags)
 		if fd >= 0 || c_errno_loc()^ != EINTR {
 			break
 		}
@@ -184,6 +198,14 @@ host_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
 	if u32((st[0] >> 32) & 0xFFFF) & S_IFMT != S_IFREG {
 		return Snapshot{status = .Io}
 	}
+	if strict {
+		fs: [STATFS_BYTES / 8]u64
+		for {
+			if c_fstatfs(fd, raw_data(fs[:])) == 0 { break }
+			if c_errno_loc()^ != EINTR { return Snapshot{status = .Io} }
+		}
+		if u32(fs[8] & 0xFFFFFFFF) & MNT_LOCAL == 0 { return Snapshot{status = .Io} }
+	}
 
 	buf, err := make([]u8, MAX_INPUT_BYTES + 1, a)
 	if err != nil {
@@ -192,10 +214,12 @@ host_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
 	fdv := fd
 	total, read_ok := read_fill(&fdv, fd_read, buf)
 	if !read_ok {
+		mem.zero_explicit(raw_data(buf), len(buf))
 		delete(buf, a)
 		return Snapshot{status = .Io}
 	}
 	if total > MAX_INPUT_BYTES {
+		mem.zero_explicit(raw_data(buf), len(buf))
 		delete(buf, a)
 		return Snapshot{status = .Limit}
 	}
@@ -373,6 +397,153 @@ host_join :: proc(ctx: rawptr, job: ^Job) {
 	thread.join(t)
 	thread.destroy(t)
 	job.handle = nil
+}
+
+// ---------------------------------------------------------------------------
+// Exported Darwin host surface for planhost/cli (planhost design.md
+// "Composition and lifetime" 4 and 6). Caller-owned storage stays with
+// the caller; these wrappers only adapt the private procs above.
+// ---------------------------------------------------------------------------
+
+darwin_snapshot_plain :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
+	return host_snapshot_impl(ctx, path, a, false)
+}
+
+darwin_snapshot_strict :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
+	return host_snapshot_impl(ctx, path, a, true)
+}
+
+darwin_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
+	return host_write(ctx, stream, data)
+}
+
+darwin_arm :: proc(ctx: rawptr) -> bool { return host_arm(ctx) }
+
+darwin_disarm :: proc(ctx: rawptr) { host_disarm(ctx) }
+
+darwin_now_ms :: proc(ctx: rawptr) -> u64 { return host_now_ms(ctx) }
+
+darwin_cancelled :: proc(ctx: rawptr) -> bool { return host_cancelled(ctx) }
+
+darwin_wait :: proc(ctx: rawptr, ms: u64) { host_wait(ctx, ms) }
+
+// One authorized dispatch, decoupled from any concrete bridge: the
+// caller supplies the job, the projected effect, the grant, the
+// allocator and the completion callback. The prompt passed to the
+// adapter is always effect.input (the projected slot input), never a
+// second interpretation of the original job input.
+Agent_Complete :: proc(ctx: rawptr, status: Status, data: []u8)
+
+Agent_Rec :: struct {
+	job:      ^Job,
+	effect:   Effect,
+	grant:    ^Grant,
+	a:        mem.Allocator,
+	complete: Agent_Complete,
+	ctx:      rawptr,
+	handle:   rawptr, // host-owned thread record while running
+}
+
+@(private)
+rec_complete :: proc(rec: ^Agent_Rec, status: Status, data: []u8) {
+	if rec.complete != nil {
+		rec.complete(rec.ctx, status, data)
+		return
+	}
+	job_complete(rec.job, status, data)
+}
+
+// Run one authorized dispatch on the calling (worker) thread. Kept/destroyed
+// thread bookkeeping lives in start_agent_worker/join_agent_worker; the
+// outcome is published exactly once through rec_complete before cleanup.
+agent_job_run :: proc(rec: ^Agent_Rec) {
+	if rec == nil || rec.job == nil {
+		if rec != nil && rec.complete != nil { rec.complete(rec.ctx, .Internal, nil) }
+		return
+	}
+	job := rec.job
+	g := rec.grant
+	if g == nil {
+		rec_complete(rec, .Internal, nil)
+		return
+	}
+	if job_stop_requested(job) || host_cancelled(nil) {
+		rec_complete(rec, .Cancelled, nil)
+		return
+	}
+	remaining, ok := runner_remaining(job.owner)
+	if !ok {
+		rec_complete(rec, .Timed_Out, nil)
+		return
+	}
+	idbuf: [20]u8
+	identity := adapter.Step_Identity {
+		workflow_execution_id = decimal(idbuf[:], job.owner.run_id),
+		step_id               = rec.effect.step_id,
+		node_id               = rec.effect.node_id,
+		execution_index       = rec.effect.ticket.serial,
+	}
+	auth := adapter.authorize(identity, .Claude_Code, .Deny_All)
+	step := adapter.Step {
+		identity   = identity,
+		route      = .Claude_Code,
+		permission = .Deny_All,
+		model      = g.model,
+		prompt     = rec.effect.input,
+		tools      = .NoTools,
+	}
+	env := [2]agent.Env_Entry{{"HOME", g.home}, {"PATH", CHILD_PATH}}
+	launch := adapter.Launch {
+		executable  = g.executable,
+		working_dir = g.working_dir,
+		env         = env[:],
+	}
+	limits := adapter.Limits {
+		deadline_ms      = remaining,
+		max_result_bytes = MAX_TEXT_BYTES,
+		max_stream_bytes = 1_048_576,
+		max_events       = 4096,
+	}
+	cancel := agent.Cancel {
+		ctx       = job,
+		requested = job_cancel_requested,
+	}
+	outcome := adapter.run_claude_step(step, &auth, launch, limits, {}, cancel, rec.a)
+	status := map_outcome(&outcome)
+	if status == .Ok {
+		rec_complete(rec, .Ok, bytes_of(outcome.result_text))
+	} else {
+		rec_complete(rec, status, nil)
+	}
+	adapter.free_step_outcome(&outcome, rec.a)
+}
+
+@(private)
+agent_worker_main :: proc(t: ^thread.Thread) {
+	rec := (^Agent_Rec)(t.data)
+	agent_job_run(rec)
+}
+
+// Begin rec on a fresh joinable worker thread. False means no worker
+// exists and no join will follow.
+start_agent_worker :: proc(rec: ^Agent_Rec) -> bool {
+	if rec == nil { return false }
+	t := thread.create(agent_worker_main)
+	if t == nil { return false }
+	t.data = rec
+	rec.handle = t
+	thread.start(t)
+	return true
+}
+
+// Physically join and destroy rec's worker exactly once. No-op when no
+// worker is running.
+join_agent_worker :: proc(rec: ^Agent_Rec) {
+	if rec == nil || rec.handle == nil { return }
+	t := (^thread.Thread)(rec.handle)
+	thread.join(t)
+	thread.destroy(t)
+	rec.handle = nil
 }
 
 // `tail` is argv after `workflow run`.

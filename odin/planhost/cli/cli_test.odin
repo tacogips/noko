@@ -1,0 +1,216 @@
+package cli
+
+import "core:mem"
+import "core:strings"
+import "core:testing"
+import local "../../flowplan/local"
+import fr "../../flowrun"
+
+FANOUT :: `{"format":"noko-local-v1","id":"demo","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"copy","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"copy"},{"id":"end","nodeId":"copy"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`
+
+AGENT :: `{"format":"noko-local-v1","id":"t","entryStepId":"s","nodes":[{"id":"seed","kind":"literal","text":"hi"},{"id":"a","kind":"agent"}],"steps":[{"id":"s","nodeId":"seed"},{"id":"x","nodeId":"a"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"x"}}]}`
+
+Fake :: struct {
+	data:      []byte,
+	status:    fr.Snapshot_Status,
+	snaps:     int,
+	arms:      int,
+	disarms:   int,
+	starts:    int,
+	joins:     int,
+	now_calls: int,
+	arm_fails:  bool,
+	write_fails: bool,
+	out:       strings.Builder,
+	err:       strings.Builder,
+}
+
+now_fake :: proc(ctx: rawptr) -> u64 {
+	f := (^Fake)(ctx)
+	f.now_calls += 1
+	return 0
+}
+start_fake :: proc(ctx: rawptr, slot: ^local.Slot) -> bool {
+	f := (^Fake)(ctx)
+	f.starts += 1
+	local.complete(slot, .Ok, transmute([]u8)string("green"))
+	return true
+}
+join_fake :: proc(ctx: rawptr, slot: ^local.Slot) {
+	f := (^Fake)(ctx)
+	f.joins += 1
+}
+
+@(private)
+fake_snap :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot {
+	f := (^Fake)(ctx)
+	f.snaps += 1
+	if f.status != .Ok { return {status = f.status} }
+	buf := make([]u8, len(f.data), a)
+	copy(buf, f.data)
+	return {status = .Ok, bytes = buf, backing = buf}
+}
+@(private)
+fake_write :: proc(ctx: rawptr, stream: fr.Stream, data: string) -> bool {
+	f := (^Fake)(ctx)
+	if f.write_fails { return false }
+	switch stream {
+	case .Out: strings.write_string(&f.out, data)
+	case .Err: strings.write_string(&f.err, data)
+	}
+	return true
+}
+@(private)
+fake_arm :: proc(ctx: rawptr) -> bool {
+	f := (^Fake)(ctx)
+	f.arms += 1
+	return !f.arm_fails
+}
+@(private)
+fake_disarm :: proc(ctx: rawptr) {
+	f := (^Fake)(ctx)
+	f.disarms += 1
+}
+@(private)
+fake_driver :: proc(ctx: rawptr, grant: ^fr.Grant) -> local.Driver {
+	return {ctx = ctx, start = start_fake, join = join_fake, now_ms = now_fake}
+}
+
+@(private)
+run_fake :: proc(f: ^Fake, tail: []string) -> int {
+	strings.builder_init(&f.out, context.temp_allocator)
+	strings.builder_init(&f.err, context.temp_allocator)
+	h := Host{ctx = f, snapshot_plain = fake_snap, snapshot_strict = fake_snap, write = fake_write,
+		arm = fake_arm, disarm = fake_disarm, driver = fake_driver}
+	return execute_run(h, tail, context.allocator)
+}
+
+@(private)
+validate_fake :: proc(f: ^Fake, tail: []string) -> int {
+	strings.builder_init(&f.out, context.temp_allocator)
+	strings.builder_init(&f.err, context.temp_allocator)
+	h := Host{ctx = f, snapshot_plain = fake_snap, snapshot_strict = fake_snap, write = fake_write,
+		arm = fake_arm, disarm = fake_disarm, driver = fake_driver}
+	return execute_validate(h, tail, context.allocator)
+}
+
+@(test)
+test_run_pure_fanout_both_forms :: proc(t: ^testing.T) {
+	f := Fake{data = transmute([]u8)string(FANOUT)}
+	testing.expect_value(t, run_fake(&f, {"f"}), 0)
+	testing.expect_value(t, strings.to_string(f.out), "[\"left\",\"right\"]\n")
+
+	f = {data = transmute([]u8)string(FANOUT)}
+	testing.expect_value(t, run_fake(&f, {"--file", "f", "--max-steps", "4"}), 0)
+	testing.expect_value(t, strings.to_string(f.out), "[\"left\",\"right\"]\n")
+
+	f = {data = transmute([]u8)string(FANOUT)}
+	testing.expect_value(t, run_fake(&f, {"--file", "f", "--max-steps", "3"}), 1)
+	testing.expect_value(t, strings.to_string(f.out), "")
+	testing.expect_value(t, strings.to_string(f.err), "noko: workflow run: step_limit\n")
+}
+
+@(test)
+test_run_invalid_never_arms_or_starts :: proc(t: ^testing.T) {
+	bad, _ := strings.replace_all(FANOUT, "\"concurrency\":2", "\"concurrency\":3", context.temp_allocator)
+	f := Fake{data = transmute([]u8)bad}
+	testing.expect_value(t, run_fake(&f, {"--file", "f"}), 1)
+	testing.expect_value(t, strings.to_string(f.err), "noko: workflow: Schema Invalid_Value None $.transitions[0].target.fanoutDecl.concurrency@398\n")
+	testing.expect_value(t, strings.to_string(f.out), "")
+	testing.expect_value(t, f.arms, 0)
+	testing.expect_value(t, f.starts, 0)
+
+	// Plain form of the same bytes: compact code, same zero effects.
+	f2 := Fake{data = transmute([]u8)bad}
+	testing.expect_value(t, run_fake(&f2, {"f"}), 1)
+	testing.expect_value(t, strings.to_string(f2.err), "noko: workflow run: invalid_plan\n")
+	testing.expect_value(t, f2.arms, 0)
+	testing.expect_value(t, f2.starts, 0)
+}
+
+@(test)
+test_run_shape_rejections_before_io :: proc(t: ^testing.T) {
+	f := Fake{data = transmute([]u8)string(FANOUT)}
+	// 14 remaining tokens after --file FILE (13 is the maximum).
+	tail14 := []string{"--file", "f", "--max-steps", "1", "--max-steps", "1", "--max-steps", "1", "--max-steps", "1", "--max-steps", "1", "--max-steps", "1", "--max-steps", "1"}
+	testing.expect_value(t, run_fake(&f, tail14), 2)
+	testing.expect_value(t, strings.to_string(f.err), "noko: workflow run: usage\n")
+	testing.expect_value(t, f.snaps, 0)
+
+	f = {data = transmute([]u8)string(FANOUT)}
+	testing.expect_value(t, run_fake(&f, {"--file", "f", "--help"}), 2)
+	testing.expect_value(t, f.snaps, 0)
+
+	f = {data = transmute([]u8)string(FANOUT)}
+	testing.expect_value(t, run_fake(&f, {"--file", "f", "--file", "g"}), 2)
+	testing.expect_value(t, f.snaps, 0)
+
+	f = {data = transmute([]u8)string(FANOUT)}
+	testing.expect_value(t, run_fake(&f, {"--max-steps", "4", "--file", "f"}), 2)
+	testing.expect_value(t, f.snaps, 0)
+
+	f = {data = transmute([]u8)string(FANOUT)}
+	testing.expect_value(t, run_fake(&f, {"--file", "-dash"}), 2)
+	testing.expect_value(t, f.snaps, 0)
+
+	// Bare `workflow run` (empty tail) is usage, never a slice panic.
+	f = {data = transmute([]u8)string(FANOUT)}
+	testing.expect_value(t, run_fake(&f, {}), 2)
+	testing.expect_value(t, strings.to_string(f.err), "noko: workflow run: usage\n")
+	testing.expect_value(t, f.snaps, 0)
+}
+
+@(test)
+test_run_agent_requires_grant_then_dispatches_once :: proc(t: ^testing.T) {
+	f := Fake{data = transmute([]u8)string(AGENT)}
+	testing.expect_value(t, run_fake(&f, {"f"}), 1)
+	testing.expect_value(t, strings.to_string(f.err), "noko: workflow run: denied\n")
+	testing.expect_value(t, f.arms, 0)
+	testing.expect_value(t, f.starts, 0)
+
+	f = {data = transmute([]u8)string(AGENT)}
+	grant_tail := []string{"--authorize-launch", "--claude", "/bin/claude", "--workdir", "/tmp", "--home", "/tmp", "f"}
+	testing.expect_value(t, run_fake(&f, grant_tail), 0)
+	testing.expect_value(t, strings.to_string(f.out), "green\n")
+	testing.expect_value(t, f.starts, 1)
+	testing.expect_value(t, f.joins, 1)
+	testing.expect_value(t, f.arms, 1)
+	testing.expect_value(t, f.disarms, 1)
+}
+
+@(test)
+test_validate_lines_and_denial :: proc(t: ^testing.T) {
+	f := Fake{data = transmute([]u8)string(FANOUT)}
+	testing.expect_value(t, validate_fake(&f, {"--file", "f"}), 0)
+	out := strings.to_string(f.out)
+	testing.expect(t, strings.has_prefix(out, "{\"revision\":\"92adcf60"))
+	testing.expect(t, strings.has_suffix(out, ",\"maxIssues\":256}\n"))
+
+	f = {data = transmute([]u8)string(AGENT)}
+	testing.expect_value(t, validate_fake(&f, {"--file", "f"}), 1)
+	testing.expect_value(t, strings.to_string(f.out), "")
+	testing.expect_value(t, strings.to_string(f.err), "noko: workflow: Admission Denied Agent $.steps[1].id@174\n")
+
+	f = {data = transmute([]u8)string(AGENT)}
+	testing.expect_value(t, validate_fake(&f, {"--check-agent", "--file", "f"}), 0)
+
+	f = {data = transmute([]u8)string(FANOUT)}
+	testing.expect_value(t, validate_fake(&f, {"f"}), 2)
+	testing.expect_value(t, strings.to_string(f.err), "noko: workflow: usage\n")
+	testing.expect_value(t, f.snaps, 0)
+}
+
+@(test)
+test_normalize_strict_run_bounds :: proc(t: ^testing.T) {
+	buf: [14]string
+	args, ok := normalize_strict_run({"--file", "f"}, buf[:])
+	testing.expect(t, ok)
+	testing.expect_value(t, len(args), 1)
+	testing.expect_value(t, args[0], "f")
+	max_tail := []string{"--file", "f", "a", "1", "b", "2", "c", "3", "d", "4", "e", "5", "g", "6", "-x"}
+	// 13 remaining tokens: the maximum accepted by the shape check.
+	args2, ok2 := normalize_strict_run(max_tail, buf[:])
+	testing.expect(t, ok2)
+	testing.expect_value(t, len(args2), 14)
+	testing.expect_value(t, args2[13], "f")
+}

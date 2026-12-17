@@ -313,10 +313,12 @@ read_input :: proc(path: string, a: mem.Allocator) -> (buf: []u8, n: int, st: In
 		}
 		if got == 0 { break }
 		if c_errno_loc()^ == EINTR { continue }
+		mem.zero_explicit(raw_data(b), len(b))
 		delete(b, a)
 		return nil, 0, .Io
 	}
 	if total > fg.MAX_INPUT_BYTES {
+		mem.zero_explicit(raw_data(b), len(b))
 		delete(b, a)
 		return nil, 0, .Limit
 	}
@@ -408,9 +410,25 @@ readable :: proc(fd: c.int, timeout_ms: int) -> int {
 	return int(got)
 }
 
+@(private)
+fail_workflow_detail :: proc(d: ^fg.Detail) -> int {
+	_ = write_all(2, "noko: workflow: ")
+	_ = write_all(2, string(d.buf[:d.n]))
+	_ = write_all(2, "\n")
+	return 1
+}
+
+@(private)
+fail_workflow_code :: proc(text: string) -> int {
+	_ = write_all(2, "noko: workflow: ")
+	_ = write_all(2, text)
+	_ = write_all(2, "\n")
+	return 1
+}
+
 // Entry for `noko workflow serve ...`; `tail` is argv after `workflow serve`.
 process_main :: proc(tail: []string) -> int {
-	r, path := route(tail)
+	r, path, _, check_agent := route_ex(tail)
 	// Signals and the startup watchdog come before any write, so a closed or
 	// blocked stdout/stderr can neither kill nor hang this process.
 	clock := Clock{origin = time.tick_now()}
@@ -424,15 +442,19 @@ process_main :: proc(tail: []string) -> int {
 		if !write_all(1, HELP_TEXT) { return fail_with("write_failed", 1) }
 		return 0
 	case .Serve:
-		return run_serve(path, false, &clock)
+		return run_serve(path, false, false, false, &clock)
 	case .Serve_Once:
-		return run_serve(path, true, &clock)
+		return run_serve(path, true, false, false, &clock)
+	case .Serve_Strict:
+		return run_serve(path, false, true, check_agent, &clock)
+	case .Serve_Once_Strict:
+		return run_serve(path, true, true, check_agent, &clock)
 	}
 	return fail_with("usage", 2)
 }
 
 @(private)
-run_serve :: proc(path: string, once: bool, clock: ^Clock) -> int {
+run_serve :: proc(path: string, once: bool, strict: bool, check_agent: bool, clock: ^Clock) -> int {
 	run := Run{alloc = context.allocator}
 	session_init(&run.sess, u64(1) if once else u64(MAX_ATTEMPTS))
 	defer run_close(&run)
@@ -452,17 +474,42 @@ run_serve :: proc(path: string, once: bool, clock: ^Clock) -> int {
 		return fail_with("io", 1)
 	case .Limit:
 		_ = session_prepare(&run.sess, false)
+		if strict {
+			detail_lim: fg.Detail
+			_ = fg.strict_limit_detail(&detail_lim)
+			return fail_workflow_detail(&detail_lim)
+		}
 		return fail_with("limit", 1)
 	case .Out_Of_Memory:
 		_ = session_prepare(&run.sess, false)
+		if strict { return fail_workflow_code("out_of_memory") }
 		return fail_with("out_of_memory", 1)
 	}
-	svc, cerr, fcode := service_create(input[:input_len], secret[:], run.alloc)
+	detail: fg.Detail
+	svc, cerr, fcode := service_create_ex(input[:input_len], secret[:], Create_Options{strict = strict, check_agent = check_agent}, &detail, run.alloc)
 	mem.zero_explicit(raw_data(input), input_len)
 	delete(input, run.alloc)
 	mem.zero_explicit(raw_data(secret[:]), len(secret))
 	if cerr != .None {
 		_ = session_prepare(&run.sess, false)
+		if strict {
+			// Host errors (mount, secret/token, mismatch) retain the
+			// serve prefix (design.md strict reporting rule 3); only
+			// admission/OOM failures use the workflow prefix (rule 1-2).
+			switch cerr {
+			case .Mount:    return fail_with("mount", 1)
+			case .Bad_Token: return fail_with("secret", 1)
+			case .Mismatch: return fail_with("mismatch", 1)
+			case .Out_Of_Memory:
+				if detail.n > 0 { return fail_workflow_detail(&detail) }
+				return fail_workflow_code("out_of_memory")
+			case .Rejected:
+				if detail.n > 0 { return fail_workflow_detail(&detail) }
+				return fail_workflow_code(fg.code_text(fcode))
+			case .None:
+			}
+			return fail_workflow_code("internal")
+		}
 		switch cerr {
 		case .Rejected:      return fail_with(fg.code_text(fcode), 1)
 		case .Out_Of_Memory: return fail_with("out_of_memory", 1)
