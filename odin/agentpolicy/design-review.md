@@ -207,3 +207,110 @@ contradictions or safety flaws:
   (`87687cb3…`) and `odin/agentpolicy/proofs/Agentpolicy.lean` (`695c1839…`).
   Any modification to either file invalidates this approval and requires
   re-running `.raven/raven lean prove` and a renewed design review.
+
+## Session 2 re-review and migration ledger cross-checks (`noko-agentpolicy-session-2`)
+
+Following session rotation into `noko-agentpolicy-session-2`, `odin/agentpolicy/design.md`
+(`87687cb355cbce818e7db38d30636bc96c2c4fcb54420fd1fdd86140ac3e578a`) and
+`odin/agentpolicy/proofs/Agentpolicy.lean`
+(`695c1839777b93967caddd8e58a50ada526083deeed5165339ff73887d227df9`) were verified
+unchanged and independently re-audited against the durable evidence trees under
+`.raven/durable/evidence.6pu_ekhj/noko/` and `.raven/durable/evidence.6pu_ekhj/riela/`,
+pinned `vendor/miko/{agent,claude,codex,wire}`, prior logs, and the migration ledger.
+
+### Fresh verification and prior retry logs
+
+- **Lean proof re-verification:** `mise exec -- env TMPDIR="$run_dir" TMP="$run_dir" TEMP="$run_dir" .raven/raven lean prove odin/agentpolicy/proofs/Agentpolicy.lean`
+  (checkout-hashed isolated scratch via `python3 -B scripts/odin_paths.py`, cleaned on exit)
+  exited `0`; complete log: `.raven/agentpolicy-review-s2/prove.log`
+  (`axiom audit ok: odin/agentpolicy/proofs/Agentpolicy.lean (1684 declarations, 687 theorems, only propext/Classical.choice/Quot.sound)`).
+  Zero `sorry`, `admit`, `axiom`, `native_decide`, `implemented_by`, `extern`, `unsafe`,
+  `opaque`, or `partial` tokens exist in `Agentpolicy.lean` (only the header comment at line 41).
+- **Prior `.raven/noko-agentpolicy-record.log`:** Passed (`axiom audit ok`, all three files `OK`);
+  no proof compilation failures.
+- **Prior `.raven/noko-agentpolicy-check.log` and `implementation.md` / `tests.md`:**
+  `verify-design.sh agentpolicy recheck` exited `0`; `odin test odin/agentpolicy` passed 46
+  tests in both `-o:none` and `-o:speed` with `-vet` and `-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true`;
+  `.raven/raven quint check odin/agentpolicy/model.qnt` exited `1` because `model.qnt` does not
+  yet exist. Implementation remains incomplete (`odin/agentpolicy/worker` closed Miko switch,
+  return/output validation, `model.qnt`, external replay, fixture integration, and negative
+  controls are still pending for Terra). Neither `design.md` nor `Agentpolicy.lean` required
+  modification.
+
+### Evidence mapping (`references.tsv` and `riela.tsv`)
+
+| Index / Source path | Inspected durable path | Decision, alternatives & observable outcome |
+|---|---|---|
+| `references.tsv`: `design-docs/specs/design-aiagents-acp.md`, `design-docs/specs/design-muse-acp-and-unified-usage.md`, `impl-plans/active/p6-acp-agents-typed-providers.md`, `impl-plans/active/muse-03..07` | `.raven/durable/evidence.6pu_ekhj/noko/crates/ai-agents/noko-ai-agents/src/{core/vendor.rs,utilities/usage/mod.rs}` and `crates/services/noko-adapter/src/agent_routes.rs` | Retained exact 14-vendor catalog (`Vendor::ALL`) and 6 subscription usage providers (`ClaudeCode`, `Codex`, `KiroAcp`, `MuseAcp`, `Antigravity`, `Gemini`) from final Rust sources rather than earlier 9/13-vendor plan counts. Alternatives: porting Rust `noko-adapter` or duplicating `odin/adapter` (rejected to avoid a parallel Miko copy and keep `odin/adapter` intact). Only `claude-code` (`text`) and `codex` (`text`, `approved`) execute in R4; the other 12 transports, `Decision` (`TypeSafe`/`OpenRouter`), and `Subscription_Fetch` fail closed with typed reasons before launch. |
+| `riela.tsv`: `design-docs/specs/design-open-model-provider-routing.md`, `design-docs/specs/design-agent-prompt-overflow-guard.md`, `impl-plans/completed/prompt-overflow-guard-04-failure-kind-consumers.md` (lines 94–111) | `.raven/durable/evidence.6pu_ekhj/riela/Sources/RielaAdapters/{AgentGatewayNodeAdapter.swift,AgentGatewayACPV2Turn.swift,GatewayTurnLifetime.swift}` | Separated vendor identity from transport choice and rejected unknown routing/feature fields instead of silently defaulting. Preserved `AgentGatewayACPV2Turn` distinction between accepted, progress updates, and explicit terminal stop evidence, and `GatewayTurnLifetime` synchronous drain-through-shutdown semantics inside `vendor/miko` + `worker.execute`. Alternative: exposing open `Session_Config` or generic stdio worker (rejected). |
+
+### Ledger cross-checks (`capabilities.tsv`, `cli-differences.tsv`, `deferred.tsv`, `replacements.tsv`)
+
+- **`capabilities.tsv` (`agents` route, 100 rows: 62 ported, 19 replaced, 19 excluded):**
+  Every row starts unverified in Odin. This design covers only the headless R4 policy,
+  grant/lifecycle/accounting contract, and `odin/agentpolicy/worker` single-turn Miko consumer
+  for `claude-code` and `codex`. Multi-vendor ACP/Pi/HTTP execution, model listing, transcription,
+  typed decisions, and subscription IO remain explicitly blocked and open for later increments.
+- **`cli-differences.tsv` (`agents` / provider leaves):** `noko provider save` (`agents`) and
+  `noko model show` (`triage`) are CLI/catalog surfaces outside `odin/agentpolicy`; they remain
+  pending downstream CLI/service integration.
+- **`deferred.tsv` (`agents`-routed Phase 8 rows):**
+  `vemna-feature:agent-gateway.md:14. CLI (...)` (`control`),
+  `vemna-feature:agent-gateway.md:17. Packaging and release (...)` (`bundle`), and
+  `vemna-feature:app-web.md:S8. Web API projection, route table, console GraphQL provider` (`service`)
+  remain deferred outside this package.
+- **`replacements.tsv` (`provider` gate, 9 excluded IDs — no exclusion inherited):**
+  - `vemna-feature:agent-gateway.md:15. Tests (\`Tests\`)` and `16. Conformance tooling (\`scripts\`)`:
+    consumer is `odin/agentpolicy/worker` + external replay/fixture suite; fixtures are local
+    synthetic Claude/Codex executables plus Quint/ITF replay; **unresolved** until Terra implements
+    `worker`, `model.qnt`, and passing offline fixture/replay checks.
+  - `vemna-feature:delta-53f3a229.md:3.4 RielaCLI and RielaServer: model/provider catalog, pairing, remotes (14 + 5 files)`,
+    `2.4 Model and provider catalog (Models view)`, and `Models view`:
+    consumer is future catalog/CLI/GraphQL/UI surfaces (not `odin/agentpolicy`); **unresolved**
+    pending downstream R1/R6/surface stages.
+  - `vemna-feature:gateways-c.md:1. Package manifest`, `Package manifest`,
+    `Credential environment variables (names only)`, and `Platform notes`:
+    package/platform notes are replaced by explicit `vendor/miko/agent` catalog + host-owned
+    `Launcher`/`Workspace` contracts with no ambient credential/env discovery; consumer verification
+    for HTTP credential env boundaries remains **unresolved** pending future HTTP provider increments.
+
+### Recovery cases (`docs/migration/recovery-cases.md`)
+
+- **Applicable ID: `RC3` (Prompt overflow during stall recovery).**
+  - *Current package checks (design/proof level; native worker still pending):* `design.md` enforces
+    a bounded local prompt cap (`1..65536` bytes, worst-case 6x JSON expansion proven `< 1 MiB`
+    frame in `prompt_worst_case_fits_frame`), rejects oversized prompts at admission before any
+    driver launch (`Invalid_Input`, zero launches/charges), separates local admission rejection,
+    elapsed deadline (`Timeout`), explicit provider failure (`Driver_Failed`/`Refused`/`Truncated`),
+    and uncertain provider effects (`unknown_outcome`/conservative `unresolved`), prohibits prompt
+    echoing in receipts/logs, and accounts each dispatched turn at most once with unreported usage
+    distinct from measured zero.
+  - *Pending consumer tests (outside this package):* `codexturn` redacted handover assembly and
+    provider overflow fixtures, `runstate`/`runhost` heartbeat-only/fenced-attempt/explicit-retry
+    lifecycle tests, and `agentusage` duplicate/out-of-order terminal event replay remain open
+    downstream.
+- **`RC1`, `RC2`, `RC4`:** Owned by `runstore`/`catalog`/`runstate`/`runhost` and future
+  scheduler/remote lanes; kept outside `odin/agentpolicy`.
+
+### P6 service and plugin gates (`docs/migration/service.md` and `service.tsv`)
+
+- **Directly applicable `dispatch` line — `impl-plans/active/p6-plugin-host-catalog.md:325`**
+  (historical `agent host close failed` remained unclassified because the recorded error omitted
+  the underlying close outcome; later closeout reconciliation at `:1221` confirmed the gap stayed
+  open for IMPL-07): `design.md` and `Agentpolicy.lean` (`primary_and_close_both_survive`,
+  `classify_ok_iff`) eliminate this failure mode by recording primary and close `agent.Error_Kind`
+  independently alongside `cleanup_failed`, blocking publication on close failure, and
+  conservatively marking charged non-OK or uncertain outcomes unresolved. *Package tests* will
+  exercise slow/unclean child teardown and dual primary+close error injection in `odin/agentpolicy`;
+  durable reconciliation across restart remains pending downstream.
+- **Boundary-adjacent `dispatch` lines — `impl-plans/active/p6-server-http-graphql.md:594, 649, 814, 825, 903`**
+  (later corrections at `:905` owned catalog Work ingress and `:969` P6C-11 citation corrections)
+  and **`impl-plans/active/p6-plugin-host-catalog.md:1162`** (later corrections at `:1171` Array
+  Gather durable recovery and `:1221` P6C-11e gate reconciliation): `odin/agentpolicy` contributes
+  single-writer final-authority linearization before settlement, single-use grant consumption, and
+  typed route binding (`worker.execute` package tests pending Terra); durable SQLite claims,
+  CLI/GraphQL entry parity, multi-owner contention, and crash-restart reconciliation remain
+  explicitly pending in `runstate`/`runstore`/`runhost` and R6 service stages.
+- **`provider` gate lines (`p6-plugin-host-catalog.md:196, 331–387, 719–742`):** Connector-specific
+  (chat reply, X, Gmail, Notion, index collection, live AI pricing/generation/transcription) and
+  stored-token expiry; outside R4 `odin/agentpolicy` scope and explicitly open downstream.
