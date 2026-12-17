@@ -30,12 +30,18 @@ open_run_directory :: proc(owner: ^Owner, token, id: u64) -> (fd: i32, status: S
  if !found {status.reason = .IO; return}
  if !private_metadata(before, .Directory, owner.root_device, owner.root_uid, true) {status.reason = .Policy; return}
  dir := posix.openat(posix.FD(owner.root_fd), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
- if dir < 0 {status.reason = .IO; return}
+ if dir < 0 {
+  status.reason = checked_open_error(io_errno()^, true)
+  if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+  return
+ }
  keep := false
  defer if !keep {posix.close(dir)}
  opened, valid := fd_metadata(i32(dir))
  if !valid || !same_inode(before, opened) || !private_named_binding(owner.root_fd, i32(dir), path, .Directory, owner.root_device, owner.root_uid) {
-  status.reason = .Policy; return
+  owner.poisoned = true
+  invalidate_cursor(owner)
+  status.reason = .Ownership_Lost; return
  }
  if reason := validate_owner_binding(owner, token); reason != .None {status.reason = reason; return}
  fd = i32(dir)

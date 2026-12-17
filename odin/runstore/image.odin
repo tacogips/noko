@@ -14,6 +14,7 @@ validate_image_envelope :: proc(data: []u8, checkpoint_revision: u64, checkpoint
 	if !seal_valid || checkpoint_revision > revision {return {}, {}, false}
 	digest: Digest
 	terminal := false
+	terminal_metadata: rs.Terminal
 	copy(digest[:], data[112:144])
 	if checkpoint_revision == 1 && digest != checkpoint {return {}, {}, false}
 	for rev in u64(2)..=revision {
@@ -27,13 +28,14 @@ validate_image_envelope :: proc(data: []u8, checkpoint_revision: u64, checkpoint
 		if record.terminal.cause != .None {
 			if record.terminal.identity != h.identity || record.terminal.revision != rev {return {}, {}, false}
 			terminal = true
+			terminal_metadata = record.terminal
 		}
 		digest = next
 		if checkpoint_revision == rev && digest != checkpoint {return {}, {}, false}
 	}
 	if digest != sealed {return {}, {}, false}
 	if revision == rs.MAX_REVISION && !terminal {return {}, {}, false}
-	return h, {identity = h.identity, revision = revision, digest = digest}, true
+	return h, {identity = h.identity, revision = revision, digest = digest, terminal = terminal_metadata}, true
 }
 
 // These checks are necessary for every canonical record, independently of the

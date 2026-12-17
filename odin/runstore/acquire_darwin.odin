@@ -13,7 +13,8 @@ acquire :: proc(out: ^Owner, trusted_root_fd: i32, device, inode: u64) -> (token
  defer if !keep_root {posix.close(root)}
  uid := u32(posix.geteuid())
  meta, ok := fd_metadata(i32(root))
- if !ok || meta.inode != inode || !private_metadata(meta, .Directory, device, uid, fd_acl_private(i32(root))) {
+ if !ok {status.reason = .IO; return}
+ if meta.inode != inode || !private_metadata(meta, .Directory, device, uid, fd_acl_private(i32(root))) {
   status.reason = .Policy; return
  }
  lock, created, reason := open_lock_entry(i32(root), device, uid)

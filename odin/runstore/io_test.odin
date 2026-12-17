@@ -2,6 +2,18 @@ package runstore
 
 import "core:testing"
 
+@(test)
+checked_open_distinguishes_lost_binding_from_io :: proc(t: ^testing.T) {
+ errors := [2]i32{2, 62}
+ for err in errors {
+  testing.expect_value(t, checked_open_error(err, false), Reason.Ownership_Lost)
+  testing.expect_value(t, checked_open_error(err, true), Reason.Ownership_Lost)
+ }
+ testing.expect_value(t, checked_open_error(20, true), Reason.Ownership_Lost)
+ testing.expect_value(t, checked_open_error(20, false), Reason.IO)
+ testing.expect_value(t, checked_open_error(5, true), Reason.IO)
+}
+
 @(private) io_calls: int
 @(private) io_mode: int
 @(private)
@@ -67,4 +79,35 @@ positioned_transfer_bounds :: proc(t: ^testing.T) {
  io_calls = 0
  n, ok = transfer_all(0, data[:], u64(max(i64)), true, fixture_transfer)
  testing.expect(t, !ok && n == 0 && io_calls == 0)
+}
+
+@(test)
+zero_progress_distinguishes_truncation_from_write_failure :: proc(t: ^testing.T) {
+ data: [1]u8
+ io_mode = 2; io_calls = 0
+ n, reason := transfer_all_checked(0, data[:], 0, false, fixture_transfer)
+ testing.expect(t, n == 0 && reason == .Corrupt && io_calls == 1)
+ io_calls = 0
+ n, reason = transfer_all_checked(0, data[:], 0, true, fixture_transfer)
+ testing.expect(t, n == 0 && reason == .IO && io_calls == 1)
+}
+
+@(private)
+partial_zero_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
+ io_calls += 1
+ if fd != 37 {return -1, false}
+ if io_calls == 1 && offset == 91 && len(data) == 3 {return 1, false}
+ if io_calls == 2 && offset == 92 && len(data) == 2 {return 0, false}
+ return -1, false
+}
+
+@(test)
+zero_progress_after_partial_transfer_preserves_count :: proc(t: ^testing.T) {
+ data := [3]u8{7, 9, 11}
+ io_calls = 0
+ n, reason := transfer_all_checked(37, data[:], 91, false, partial_zero_transfer)
+ testing.expect(t, n == 1 && reason == .Corrupt && io_calls == 2)
+ io_calls = 0
+ n, reason = transfer_all_checked(37, data[:], 91, true, partial_zero_transfer)
+ testing.expect(t, n == 1 && reason == .IO && io_calls == 2)
 }
