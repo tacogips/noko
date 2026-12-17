@@ -2,9 +2,23 @@
 package worker
 
 import "core:testing"
+import "core:mem"
 import "core:time"
 import agent "../../../vendor/miko/agent"
 import policy ".."
+
+@(test)
+worker_preserves_uncertainty_from_both_errors :: proc(t: ^testing.T) {
+ result: agent.Outcome
+ testing.expect(t, !outcome_unknown(&result))
+ result.err.unknown_outcome = true
+ testing.expect(t, outcome_unknown(&result))
+ result.err.unknown_outcome = false
+ result.close_error.unknown_outcome = true
+ testing.expect(t, outcome_unknown(&result))
+ result.err.unknown_outcome = true
+ testing.expect(t, outcome_unknown(&result))
+}
 
 fixture :: proc() -> (r: policy.Request, p: policy.Policy, l: policy.Launcher, w: policy.Workspace, limits: policy.Limits) {
  limits = {10000, 4096, 1024, 10}
@@ -13,6 +27,31 @@ fixture :: proc() -> (r: policy.Request, p: policy.Policy, l: policy.Launcher, w
  w = {id = 10, revision = 4, launcher_id = 20, cwd = "/work", home = "/work/home", codex_home = "/work/codex", isolated = true, allow_launch = true, allow_read = true, operations = {.Turn}, outputs = {.Text}, ceilings = limits}
  p = {consent = true, revision = 1, request = r, launcher_id = 20, launcher_revision = 3, workspace_revision = 4, executable = l.executable, cwd = w.cwd, home = w.home, codex_home = w.codex_home, operations = {.Turn}, outputs = {.Text}, ceilings = limits}
  return
+}
+
+// An oversized final prompt must be rejected before reserving authority or
+// sampling the clock, even when the caller's policy contains that same prompt.
+@(test)
+worker_oversized_prompt_does_not_reserve :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect_value(t, why, .None)
+ g: policy.Grant
+ testing.expect(t, policy.grant_issue(&g, route, 42) == .Ok)
+ before_grant := g
+ control := policy.Control{ticket = {r.attempt, 42}}
+ before_control := control
+ prompt: [65537]u8
+ for &b in prompt { b = 'a' }
+ r.prompt = string(prompt[:])
+ p.request = r
+ clock := Test_Clock{first = 100}
+ out := execute_with_clock(r, p, l, w, limits, &g, &control, {}, context.allocator, &clock, test_clock_read)
+ defer release(&out, context.allocator)
+ testing.expect_value(t, out.admission, .Rejected)
+ testing.expect_value(t, out.reason, .Invalid_Input)
+ testing.expect(t, g == before_grant && control == before_control && clock.calls == 0)
+ testing.expect(t, out.receipt.attempts == 0 && !out.receipt.lifecycle.charged && out.text == "")
 }
 
 @(test)
@@ -29,7 +68,7 @@ worker_revocation_spends_without_dispatch :: proc(t: ^testing.T) {
  defer release(&out, context.allocator)
  testing.expect(t, out.admission == .Ok && g.state == .Spent)
  testing.expect(t, out.receipt.lifecycle.phase == .Done && out.receipt.lifecycle.cause == .Revoked)
- testing.expect(t, out.receipt.lifecycle.owner_grant == nil)
+ testing.expect(t, out.receipt.lifecycle.owner_grant == nil && out.receipt.lifecycle.owner_control == nil)
  testing.expect(t, !out.receipt.lifecycle.charged && !out.receipt.lifecycle.published && out.text == "")
  again := execute(r, p, l, w, limits, &g, &control, {}, context.allocator)
  testing.expect(t, again.admission == .Duplicate)
@@ -37,18 +76,22 @@ worker_revocation_spends_without_dispatch :: proc(t: ^testing.T) {
 
 @(test)
 worker_preexisting_revocation_skips_initial_clock :: proc(t: ^testing.T) {
+ for index in 0..<2 {
  r, p, l, w, limits := fixture()
  route, _ := policy.resolve(r, p, l, w, limits)
  g: policy.Grant
  testing.expect(t, policy.grant_issue(&g, route, 42) == .Ok)
  control := policy.Control{ticket = {r.attempt, 42}}
- policy.control_cancel(&control)
+ if index == 1 { policy.control_cancel(&control) }
  policy.control_revoke(&control)
  clock := Test_Clock{first = 100}
  out := execute_with_clock(r, p, l, w, limits, &g, &control, {}, context.allocator, &clock, test_clock_read)
  defer release(&out, context.allocator)
- testing.expect(t, clock.calls == 0 && g.state == .Spent)
- testing.expect(t, out.receipt.lifecycle.cause == .Revoked && !out.receipt.lifecycle.charged)
+ testing.expect(t, out.admission == .Ok && clock.calls == 0 && g.state == .Spent)
+ testing.expect(t, out.receipt.lifecycle.phase == .Done && out.receipt.lifecycle.cause == .Revoked)
+ testing.expect(t, out.receipt.lifecycle.owner_grant == nil && out.receipt.lifecycle.owner_control == nil)
+ testing.expect(t, !out.receipt.lifecycle.charged && !out.receipt.lifecycle.published && out.text == "")
+ }
 }
 
 @(test)
@@ -65,7 +108,7 @@ worker_preexisting_cancellation_skips_initial_clock :: proc(t: ^testing.T) {
  defer release(&out, context.allocator)
  testing.expect(t, out.admission == .Ok && clock.calls == 0 && g.state == .Spent)
  testing.expect(t, out.receipt.lifecycle.phase == .Done && out.receipt.lifecycle.cause == .Cancelled)
- testing.expect(t, out.receipt.lifecycle.owner_grant == nil)
+ testing.expect(t, out.receipt.lifecycle.owner_grant == nil && out.receipt.lifecycle.owner_control == nil)
  testing.expect(t, !out.receipt.lifecycle.charged && !out.receipt.lifecycle.published && out.text == "")
 }
 
@@ -81,6 +124,53 @@ worker_reused_control_preserves_fresh_grant :: proc(t: ^testing.T) {
  defer release(&out, context.allocator)
  testing.expect(t, out.admission == .Duplicate && g.state == .Fresh && control == before)
  testing.expect(t, out.receipt.ticket.serial == 0 && out.text == "")
+}
+
+// A control already used by another attempt is rejected before resolving or
+// inspecting the new request, and cannot consume the fresh grant.
+@(test)
+worker_reused_control_precedes_invalid_request :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect(t, why == .None)
+ g: policy.Grant
+ testing.expect(t, policy.grant_issue(&g, route, 42) == .Ok)
+ control := policy.Control{ticket = {r.attempt, 42}, started = true}
+ before := control
+ r.model = ""
+ clock := Test_Clock{first = 100}
+ out := execute_with_clock(r, p, l, w, limits, &g, &control, {}, context.allocator, &clock, test_clock_read)
+ defer release(&out, context.allocator)
+ testing.expect(t, out.admission == .Duplicate && g.state == .Fresh && control == before)
+ testing.expect(t, clock.calls == 0 && out.receipt.ticket.serial == 0 && out.text == "")
+}
+
+// A used control also wins over a stale ticket. The original grant must still
+// be usable by its owner after the rejected call.
+@(test)
+worker_reused_stale_control_preserves_original_authority :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect_value(t, why, .None)
+ g: policy.Grant
+ testing.expect_value(t, policy.grant_issue(&g, route, 42), .Ok)
+ original := g
+ control := policy.Control{ticket = {r.attempt, 43}, started = true}
+ before := control
+ invalid := r
+ invalid.model = ""
+ clock := Test_Clock{first = 100}
+ out := execute_with_clock(invalid, p, l, w, limits, &g, &control, {}, context.allocator, &clock, test_clock_read)
+ defer release(&out, context.allocator)
+ testing.expect_value(t, out.admission, .Duplicate)
+ testing.expect(t, g == original && control == before && clock.calls == 0)
+ testing.expect(t, out.receipt.attempts == 0 && !out.receipt.lifecycle.charged && !out.receipt.lifecycle.published && out.text == "")
+ fresh := policy.Control{ticket = {r.attempt, 42}}
+ policy.control_cancel(&fresh)
+ owner := execute_with_clock(r, p, l, w, limits, &g, &fresh, {}, context.allocator, &clock, test_clock_read)
+ defer release(&owner, context.allocator)
+ testing.expect(t, owner.admission == .Ok && g.state == .Spent && clock.calls == 0)
+ testing.expect(t, owner.receipt.lifecycle.cause == .Cancelled && !owner.receipt.lifecycle.charged && !owner.receipt.lifecycle.published)
 }
 
 @(test)
@@ -216,7 +306,7 @@ worker_failed_driver_settles_without_output :: proc(t: ^testing.T) {
  out := execute(r, p, l, w, limits, &g, &control, {}, context.allocator)
  defer release(&out, context.allocator)
  testing.expect(t, g.state == .Spent && out.receipt.lifecycle.phase == .Done)
- testing.expect(t, out.receipt.lifecycle.owner_grant == nil)
+ testing.expect(t, out.receipt.lifecycle.owner_grant == nil && out.receipt.lifecycle.owner_control == nil)
  testing.expect(t, out.receipt.lifecycle.charged && !out.receipt.lifecycle.published && out.receipt.lifecycle.unresolved)
  testing.expect(t, out.receipt.lifecycle.verdict != .Ok && out.text == "")
 }
@@ -241,6 +331,40 @@ revoke_during_progress :: proc(ctx: rawptr, record: Progress) -> bool {
  _ = record
  policy.control_revoke(control)
  return true
+}
+
+// A sink can withdraw authority and reject the same delivery. Its rejection
+// is the first accepted stop; later samples must preserve that cause.
+Reject_And_Revoke :: struct { control: ^policy.Control, calls: int }
+reject_and_revoke_progress :: proc(ctx: rawptr, record: Progress) -> bool {
+ _ = record
+ sink := (^Reject_And_Revoke)(ctx)
+ sink.calls += 1
+ policy.control_revoke(sink.control)
+ return false
+}
+
+@(test)
+worker_sink_rejection_latches_before_revocation :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect(t, why == .None)
+ ticket := policy.Ticket{r.attempt, 42}
+ g: policy.Grant
+ state: policy.Lifecycle
+ control := policy.Control{ticket = ticket}
+ testing.expect(t, policy.grant_issue(&g, route, 42) == .Ok)
+ testing.expect(t, policy.controlled_begin(&g, &state, &control, route, 42) == .Ok)
+ testing.expect(t, policy.control_begin(&control, &state, &g, ticket, 0))
+ testing.expect(t, policy.lifecycle_dispatch(&state, ticket))
+ sink := Reject_And_Revoke{control = &control}
+ run := Run{control = &control, lifecycle = &state, ticket = ticket, origin = time.tick_now(), sink = {ctx = &sink, emit = reject_and_revoke_progress}}
+ testing.expect(t, !emit(&run, agent.Event{kind = .TextDelta, text = "ok"}))
+ testing.expect(t, state.phase == .Stopping && state.cause == .Sink_Closed && state.events == 1 && state.bytes == 2)
+ testing.expect(t, !emit(&run, agent.Event{kind = .TextDelta, text = "late"}))
+ testing.expect(t, sink.calls == 1 && state.cause == .Sink_Closed && state.events == 1 && state.bytes == 2)
+ testing.expect(t, policy.grant_finish(&g, &state, ticket, {returned = true, attempts = 1, stop_class = .End_Turn, output_valid = true, usage_valid = true}))
+ testing.expect(t, g.state == .Spent && state.verdict == .Stopped && !state.published && state.unresolved)
 }
 
 @(test)
@@ -281,6 +405,84 @@ worker_progress_resamples_cancellation_after_sink :: proc(t: ^testing.T) {
  run := Run{control = &control, lifecycle = &state, ticket = ticket, origin = time.tick_now(), sink = {ctx = &control, emit = cancel_during_progress}}
  testing.expect(t, !emit(&run, agent.Event{kind = .TextDelta, text = "ok"}))
  testing.expect(t, state.phase == .Stopping && state.cause == .Cancelled && state.events == 1 && state.bytes == 2)
+ testing.expect(t, policy.grant_finish(&g, &state, ticket, {returned = true, attempts = 1, stop_class = .End_Turn, output_valid = true, usage_valid = true}))
+ testing.expect(t, g.state == .Spent && !state.published && state.unresolved)
+}
+
+@(test)
+worker_expired_deadline_suppresses_progress :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect(t, why == .None)
+ ticket := policy.Ticket{r.attempt, 42}
+ g: policy.Grant
+ state: policy.Lifecycle
+ control := policy.Control{ticket = ticket}
+ testing.expect(t, policy.grant_issue(&g, route, 42) == .Ok)
+ testing.expect(t, policy.controlled_begin(&g, &state, &control, route, 42) == .Ok)
+ testing.expect(t, policy.control_begin(&control, &state, &g, ticket, 100))
+ testing.expect(t, policy.lifecycle_dispatch(&state, ticket))
+ clock := Test_Clock{first = 100 + limits.deadline_ms, next = 100 + limits.deadline_ms}
+ recorder := Progress_Recorder{accept = true}
+ run := Run{control = &control, lifecycle = &state, ticket = ticket, clock_ctx = &clock, clock_read = test_clock_read, sink = {ctx = &recorder, emit = record_progress}}
+ testing.expect(t, !emit(&run, agent.Event{kind = .TextDelta, text = "secret"}))
+ testing.expect(t, clock.calls == 1 && recorder.calls == 0 && state.events == 0 && state.bytes == 0)
+ testing.expect(t, state.phase == .Stopping && state.cause == .Timeout)
+ testing.expect(t, !emit(&run, agent.Event{kind = .TextDelta, text = "late"}))
+ testing.expect(t, clock.calls == 1 && recorder.calls == 0 && state.events == 0 && state.bytes == 0)
+ testing.expect(t, policy.grant_finish(&g, &state, ticket, {returned = true, attempts = 1, stop_class = .End_Turn, output_valid = true, usage_valid = true}))
+ testing.expect(t, g.state == .Spent && state.charged && !state.published && state.unresolved)
+}
+
+@(test)
+worker_progress_resamples_deadline_after_sink :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect(t, why == .None)
+ ticket := policy.Ticket{r.attempt, 42}
+ g: policy.Grant
+ state: policy.Lifecycle
+ control := policy.Control{ticket = ticket}
+ testing.expect(t, policy.grant_issue(&g, route, 42) == .Ok)
+ testing.expect(t, policy.controlled_begin(&g, &state, &control, route, 42) == .Ok)
+ testing.expect(t, policy.control_begin(&control, &state, &g, ticket, 100))
+ testing.expect(t, policy.lifecycle_dispatch(&state, ticket))
+ clock := Test_Clock{first = 100, next = 100 + limits.deadline_ms}
+ recorder := Progress_Recorder{accept = true}
+ run := Run{control = &control, lifecycle = &state, ticket = ticket, clock_ctx = &clock, clock_read = test_clock_read, sink = {ctx = &recorder, emit = record_progress}}
+ testing.expect(t, !emit(&run, agent.Event{kind = .TextDelta, text = "ok"}))
+ testing.expect(t, clock.calls == 2 && recorder.calls == 1 && state.events == 1 && state.bytes == 2)
+ testing.expect(t, state.phase == .Stopping && state.cause == .Timeout)
+ testing.expect(t, !emit(&run, agent.Event{kind = .TextDelta, text = "late"}))
+ testing.expect(t, clock.calls == 2 && recorder.calls == 1 && state.events == 1)
+ testing.expect(t, policy.grant_finish(&g, &state, ticket, {returned = true, attempts = 1, stop_class = .End_Turn, output_valid = true, usage_valid = true}))
+ testing.expect(t, g.state == .Spent && state.charged && !state.published && state.unresolved)
+}
+
+@(test)
+worker_reviewed_progress_kinds_are_forwarded :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect(t, why == .None)
+ ticket := policy.Ticket{r.attempt, 42}
+ g: policy.Grant
+ state: policy.Lifecycle
+ control := policy.Control{ticket = ticket}
+ testing.expect(t, policy.grant_issue(&g, route, 42) == .Ok)
+ testing.expect(t, policy.controlled_begin(&g, &state, &control, route, 42) == .Ok)
+ testing.expect(t, policy.control_begin(&control, &state, &g, ticket, 100))
+ testing.expect(t, policy.lifecycle_dispatch(&state, ticket))
+ clock := Test_Clock{first = 100, next = 100}
+ recorder := Progress_Recorder{accept = true}
+ run := Run{control = &control, lifecycle = &state, ticket = ticket, clock_ctx = &clock, clock_read = test_clock_read, sink = {ctx = &recorder, emit = record_progress}}
+ kinds := [?]agent.Event_Kind{.TextDelta, .ThinkingDelta, .ResponseSnapshot, .Warning, .Usage}
+ for kind, i in kinds {
+  testing.expect(t, emit(&run, agent.Event{kind = kind, text = "abc"}))
+  testing.expect(t, recorder.calls == i + 1 && recorder.last.ticket == ticket && recorder.last.ordinal == u32(i + 1) && recorder.last.kind == kind && recorder.last.bytes == 3)
+  testing.expect(t, state.phase == .Running && state.events == u32(i + 1) && state.bytes == u64(3 * (i + 1)))
+ }
+ testing.expect(t, !emit(&run, agent.Event{kind = .PermissionDenied, text = "secret"}))
+ testing.expect(t, recorder.calls == len(kinds) && state.events == u32(len(kinds)) && state.bytes == u64(3 * len(kinds)) && state.cause == .Permission_Denied)
  testing.expect(t, policy.grant_finish(&g, &state, ticket, {returned = true, attempts = 1, stop_class = .End_Turn, output_valid = true, usage_valid = true}))
  testing.expect(t, g.state == .Spent && !state.published && state.unresolved)
 }
@@ -458,7 +660,7 @@ worker_deadline_and_regression_stop_before_dispatch :: proc(t: ^testing.T) {
   defer release(&out, context.allocator)
   testing.expect(t, clock.calls == 2 && g.state == .Spent)
   testing.expect(t, out.receipt.lifecycle.cause == .Timeout && out.receipt.lifecycle.phase == .Done)
-  testing.expect(t, out.receipt.lifecycle.owner_grant == nil)
+  testing.expect(t, out.receipt.lifecycle.owner_grant == nil && out.receipt.lifecycle.owner_control == nil)
   testing.expect(t, !out.receipt.lifecycle.charged && !out.receipt.lifecycle.published)
  }
 }
@@ -508,4 +710,131 @@ worker_clock_reentry_cannot_reuse_reserved_grant :: proc(t: ^testing.T) {
  testing.expect(t, clock.calls >= 1 && g.state == .Spent)
  testing.expect_value(t, out.receipt.lifecycle.cause, .Revoked)
  testing.expect(t, !out.receipt.lifecycle.charged && !out.receipt.lifecycle.published)
+}
+
+// Permission denial has priority over the exhausted progress budget and must
+// never be forwarded, even after earlier progress filled that budget exactly.
+@(test)
+worker_permission_denial_precedes_exhausted_budget :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ limits.events = 1
+ limits.stream_bytes = 1
+ limits.result_bytes = 1
+ p.ceilings = limits; l.ceilings = limits; w.ceilings = limits
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect(t, why == .None)
+ ticket := policy.Ticket{r.attempt, 42}
+ g: policy.Grant
+ state: policy.Lifecycle
+ control := policy.Control{ticket = ticket}
+ testing.expect(t, policy.grant_issue(&g, route, 42) == .Ok)
+ testing.expect(t, policy.controlled_begin(&g, &state, &control, route, 42) == .Ok)
+ testing.expect(t, policy.control_begin(&control, &state, &g, ticket, 0))
+ testing.expect(t, policy.lifecycle_dispatch(&state, ticket))
+ recorder := Progress_Recorder{accept = true}
+ run := Run{control = &control, lifecycle = &state, ticket = ticket, origin = time.tick_now(), sink = {ctx = &recorder, emit = record_progress}}
+ testing.expect(t, emit(&run, agent.Event{kind = .TextDelta, text = "x"}))
+ testing.expect(t, !emit(&run, agent.Event{kind = .PermissionDenied, text = "secret"}))
+ testing.expect(t, state.cause == .Permission_Denied && state.events == 1 && state.bytes == 1 && recorder.calls == 1)
+ testing.expect(t, policy.grant_finish(&g, &state, ticket, policy.Finish_Facts{returned = true, attempts = 1, stop_class = .End_Turn, output_valid = true, usage_valid = true}))
+ testing.expect(t, g.state == .Spent && state.unresolved && !state.published)
+}
+
+// An unknown event is a protocol failure even if the preceding event has
+// exhausted both budgets. Its contents must not reach the progress sink.
+@(test)
+worker_invalid_event_precedes_exhausted_budget :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ limits.events = 1
+ limits.stream_bytes = 1
+ limits.result_bytes = 1
+ p.ceilings = limits; l.ceilings = limits; w.ceilings = limits
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect(t, why == .None)
+ ticket := policy.Ticket{r.attempt, 42}
+ g: policy.Grant
+ state: policy.Lifecycle
+ control := policy.Control{ticket = ticket}
+ testing.expect(t, policy.grant_issue(&g, route, 42) == .Ok)
+ testing.expect(t, policy.controlled_begin(&g, &state, &control, route, 42) == .Ok)
+ testing.expect(t, policy.control_begin(&control, &state, &g, ticket, 0))
+ testing.expect(t, policy.lifecycle_dispatch(&state, ticket))
+ recorder := Progress_Recorder{accept = true}
+ run := Run{control = &control, lifecycle = &state, ticket = ticket, origin = time.tick_now(), sink = {ctx = &recorder, emit = record_progress}}
+ testing.expect(t, emit(&run, agent.Event{kind = .TextDelta, text = "x"}))
+ testing.expect(t, !emit(&run, agent.Event{kind = agent.Event_Kind(255), text = "secret"}))
+ testing.expect(t, state.cause == .Protocol && state.events == 1 && state.bytes == 1 && recorder.calls == 1)
+ // A later permission denial or ordinary progress cannot replace the first
+ // stop cause or leak another event after the protocol failure.
+ testing.expect(t, !emit(&run, agent.Event{kind = .PermissionDenied, text = "secret"}))
+ testing.expect(t, !emit(&run, agent.Event{kind = .TextDelta, text = "later"}))
+ testing.expect(t, state.cause == .Protocol && state.events == 1 && state.bytes == 1 && recorder.calls == 1)
+ testing.expect(t, policy.grant_finish(&g, &state, ticket, policy.Finish_Facts{returned = true, attempts = 1, stop_class = .End_Turn, output_valid = true, usage_valid = true}))
+ testing.expect(t, g.state == .Spent && state.unresolved && !state.published)
+}
+
+// A transient allocation failure must remain visible even if Miko recovers
+// and later allocations succeed; otherwise partial output could be published.
+Probe_Test_Allocator :: struct { backing: mem.Allocator, fail_next: bool, fail_mode: mem.Allocator_Mode }
+probe_test_allocate :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+ state := (^Probe_Test_Allocator)(data)
+ if mode == state.fail_mode && state.fail_next {
+  state.fail_next = false
+  return nil, .Out_Of_Memory
+ }
+ return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(test)
+worker_allocation_probe_remembers_recovered_failure :: proc(t: ^testing.T) {
+ backing := Probe_Test_Allocator{backing = context.allocator, fail_next = true, fail_mode = .Alloc}
+ probe := Allocation_Probe{backing = {probe_test_allocate, &backing}}
+ bytes, err := probe_allocation(&probe, .Alloc, 16, 8, nil, 0)
+ testing.expect(t, err == .Out_Of_Memory && len(bytes) == 0 && probe.failed)
+ bytes, err = probe_allocation(&probe, .Alloc, 16, 8, nil, 0)
+ testing.expect(t, err == .None && len(bytes) == 16 && probe.failed)
+ if err == .None {
+  _, free_err := probe_allocation(&probe, .Free, 0, 8, raw_data(bytes), len(bytes))
+  testing.expect(t, free_err == .None && probe.failed)
+ }
+}
+
+@(test)
+worker_allocation_probe_remembers_failed_resize :: proc(t: ^testing.T) {
+ backing := Probe_Test_Allocator{backing = context.allocator, fail_mode = .Resize}
+ probe := Allocation_Probe{backing = {probe_test_allocate, &backing}}
+ bytes, err := probe_allocation(&probe, .Alloc, 16, 8, nil, 0)
+ testing.expect(t, err == .None && len(bytes) == 16 && !probe.failed)
+ if err != .None { return }
+ backing.fail_next = true
+ _, err = probe_allocation(&probe, .Resize, 32, 8, raw_data(bytes), len(bytes))
+ testing.expect(t, err == .Out_Of_Memory && probe.failed)
+ _, err = probe_allocation(&probe, .Free, 0, 8, raw_data(bytes), len(bytes))
+ testing.expect(t, err == .None && probe.failed)
+}
+
+// Expiry at the final pre-dispatch sample must not launch or charge the grant.
+Final_Sample_Clock :: struct { calls: int, deadline: u64 }
+final_sample_clock_read :: proc(ctx: rawptr) -> u64 {
+ clock := (^Final_Sample_Clock)(ctx)
+ clock.calls += 1
+ return clock.deadline if clock.calls >= 3 else 0
+}
+
+@(test)
+worker_expiry_at_final_pre_dispatch_sample :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect_value(t, why, .None)
+ g: policy.Grant
+ testing.expect_value(t, policy.grant_issue(&g, route, 42), .Ok)
+ control := policy.Control{ticket = {r.attempt, 42}}
+ clock := Final_Sample_Clock{deadline = limits.deadline_ms}
+ out := execute_with_clock(r, p, l, w, limits, &g, &control, {}, context.allocator, &clock, final_sample_clock_read)
+ defer release(&out, context.allocator)
+ testing.expect_value(t, clock.calls, 3)
+ testing.expect(t, out.admission == .Ok && g.state == .Spent)
+ testing.expect(t, out.receipt.lifecycle.phase == .Done && out.receipt.lifecycle.cause == .Timeout)
+ testing.expect(t, !out.receipt.lifecycle.charged && !out.receipt.lifecycle.published && out.receipt.attempts == 0)
+ testing.expect(t, out.receipt.lifecycle.owner_grant == nil && out.receipt.lifecycle.owner_control == nil)
 }

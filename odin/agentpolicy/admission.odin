@@ -58,7 +58,10 @@ within :: proc(x, ceiling: Limits) -> bool {
 @(private)
 valid_model :: proc(s: string) -> bool {
  if len(s) < 1 || len(s) > 128 { return false }
- for c, i in s {
+ // The grammar is byte-defined ASCII. Inspect bytes directly so malformed
+ // UTF-8 and multibyte characters cannot be interpreted as model syntax.
+ for i in 0..<len(s) {
+  c := s[i]
   alnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
   if !alnum && (i == 0 || (c != '.' && c != '_' && c != ':' && c != '-')) { return false }
  }

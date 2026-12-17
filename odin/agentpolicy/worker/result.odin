@@ -8,10 +8,12 @@ import "../../../vendor/miko/wire"
 
 // validate_result stages only validated output. The returned text remains borrowed
 // from the Miko outcome; ownership transfer belongs to the eventual worker.
+@(private)
 Result_Check :: struct {
  valid, approved, approved_present, out_of_memory: bool,
 }
 
+@(private)
 validate_result :: proc(mode: policy.Output_Mode, text: string, limit: u64, a: mem.Allocator) -> Result_Check {
  if u64(len(text)) > limit || len(text) == 0 || !utf8.valid_string(text) || strings.contains(text, "\x00") || len(strings.trim_space(text)) == 0 { return {} }
  if mode == .Text { return {valid = true} }
@@ -27,6 +29,7 @@ validate_result :: proc(mode: policy.Output_Mode, text: string, limit: u64, a: m
 
 // Terminal evidence is explicit; neither output text nor process success is
 // sufficient to infer a completed turn.
+@(private)
 stop_class :: proc(reason: string) -> policy.Stop_Class {
  switch reason {
  case "end_turn": return .End_Turn

@@ -23,7 +23,7 @@ assessment_independent_boundaries :: proc(t: ^testing.T) {
  s.windows[1] = {kind = .Weekly, duration_s = 604800, utilization_bps = 3000}
  s.windows[2] = {kind = .Five_Hour, duration_s = 18000, utilization_bps = 8000, hit = true}
  a := assess(.Codex, .OAuth, &s, 105, 10)
- testing.expect(t, a.status == .Available && a.expired[0] && !a.expired[1] && a.has_remaining && a.remaining_bps == 0)
+ testing.expect(t, a.status == .Limit_Hit && a.expired[0] && !a.expired[1] && a.has_remaining && a.remaining_bps == 0)
  testing.expect(t, a.window_count == 3 && a.windows[0].utilization_bps == 9000 && a.windows[1].duration_s == 604800)
  s.windows[2].hit = false
  a = assess(.Codex, .OAuth, &s, 105, 10)
@@ -79,7 +79,7 @@ assessment_contract_limits :: proc(t: ^testing.T) {
  testing.expect_value(t, assess(.Codex, .OAuth, &s, 0, 1).status, Assessment_Status.Invalid_Usage)
  s.windows[0].utilization_bps = 10000
  a = assess(.Codex, .OAuth, &s, 0, 1)
- testing.expect(t, a.status == .Available && a.has_remaining && a.remaining_bps == 0)
+ testing.expect(t, a.status == .Limit_Hit && a.has_remaining && a.remaining_bps == 0)
  s.vendor = .ClaudeCode
  testing.expect_value(t, assess(.Codex, .OAuth, &s, 0, 1).status, Assessment_Status.Invalid_Usage)
  s.vendor = .Codex
@@ -165,4 +165,124 @@ assessment_limit_hit_without_measurements :: proc(t: ^testing.T) {
  testing.expect(t, a.status == .Limit_Hit && a.has_remaining && a.remaining_bps == 0 && a.expired[0])
  a = assess(.Codex, .OAuth, &s, 15, 5)
  testing.expect(t, a.status == .Expired && !a.has_remaining)
+}
+
+@(test)
+assessment_absent_reset_does_not_publish_storage :: proc(t: ^testing.T) {
+ s := Subscription_Snapshot{vendor = .Codex, source = .OAuth, captured_s = 10, status = .Available, window_count = 1}
+ s.windows[0] = {kind = .Other, duration_s = 1, utilization_bps = 2500, reset_s = 9}
+ a := assess(.Codex, .OAuth, &s, 10, 5)
+ testing.expect(t, a.status == .Available && a.has_remaining && a.remaining_bps == 7500)
+ testing.expect(t, !a.windows[0].has_reset && a.windows[0].reset_s == 0 && !a.expired[0])
+ s.windows[0].has_reset = true
+ a = assess(.Codex, .OAuth, &s, 10, 5)
+ testing.expect(t, a.status == .Expired && a.windows[0].reset_s == 9 && a.expired[0])
+}
+
+@(test)
+assessment_only_active_exhaustion_promotes_limit :: proc(t: ^testing.T) {
+ s := Subscription_Snapshot{vendor = .Codex, source = .OAuth, captured_s = 10, status = .Available, has_credits = true, credits = {unit = .USD, present = {.Balance}, balance = 1}, window_count = 2}
+ s.windows[0] = {kind = .Other, duration_s = 1, utilization_bps = 10000, has_reset = true, reset_s = 11}
+ s.windows[1] = {kind = .Other, duration_s = 1, utilization_bps = 2500}
+ a := assess(.Codex, .OAuth, &s, 10, 5)
+ testing.expect(t, a.status == .Limit_Hit && a.has_remaining && a.remaining_bps == 0 && a.has_credits)
+ a = assess(.Codex, .OAuth, &s, 11, 5)
+ testing.expect(t, a.status == .Available && a.expired[0] && a.has_remaining && a.remaining_bps == 7500)
+ s.windows[0].utilization_bps = 0
+ s.windows[0].hit = true
+ a = assess(.Codex, .OAuth, &s, 10, 5)
+ testing.expect(t, a.status == .Limit_Hit && a.has_remaining && a.remaining_bps == 0)
+ a = assess(.Codex, .OAuth, &s, 11, 5)
+ testing.expect(t, a.status == .Available && a.expired[0] && a.remaining_bps == 7500)
+}
+
+// Exercise the reviewed fresh-assessment table across source status, window
+// state and credit measurement. Expired exhausted windows must not constrain
+// a live window, while an explicit source limit always supplies zero remaining.
+@(test)
+assessment_fresh_table_combinations :: proc(t: ^testing.T) {
+ for source_limit in ([2]bool{false, true}) {
+  for has_credits in ([2]bool{false, true}) {
+  for measured in ([2]bool{false, true}) {
+   if measured && !has_credits { continue }
+   for window_case in 0..<4 {
+    s := Subscription_Snapshot{vendor = .Codex, source = .OAuth, captured_s = 10, status = .Available, has_credits = has_credits, credits = {unit = .USD}}
+    if source_limit { s.status = .Limit_Hit }
+    if measured { s.credits.present = {.Balance} }
+    switch window_case {
+    case 1:
+     s.window_count = 1
+     s.windows[0] = {kind = .Other, duration_s = 1, utilization_bps = 10000, has_reset = true, reset_s = 10}
+    case 2:
+     s.window_count = 2
+     s.windows[0] = {kind = .Other, duration_s = 1, utilization_bps = 10000, has_reset = true, reset_s = 10}
+     s.windows[1] = {kind = .Other, duration_s = 1, utilization_bps = 2500}
+    case 3:
+     s.window_count = 1
+     s.windows[0] = {kind = .Other, duration_s = 1, utilization_bps = 10000}
+    }
+    a := assess(.Codex, .OAuth, &s, 10, 5)
+    testing.expect(t, a.has_credits == has_credits)
+    if has_credits { testing.expect(t, a.credits.present == s.credits.present) } else { testing.expect(t, a.credits == {}) }
+    testing.expect(t, a.window_count == s.window_count)
+    if window_case == 1 || window_case == 2 { testing.expect(t, a.expired[0]) }
+    if source_limit || window_case == 3 {
+     testing.expect(t, a.status == .Limit_Hit && a.has_remaining && a.remaining_bps == 0)
+    } else if window_case == 2 {
+     testing.expect(t, a.status == .Available && a.has_remaining && a.remaining_bps == 7500)
+    } else if measured {
+     testing.expect(t, a.status == .Available && !a.has_remaining)
+    } else if window_case == 1 {
+     testing.expect(t, a.status == .Expired && !a.has_remaining)
+    } else {
+     testing.expect(t, a.status == .Unavailable && !a.has_remaining)
+    }
+   }
+  }
+  }
+ }
+}
+
+// Window order affects the returned observations, but not the minimum live
+// capacity. An expired exhausted window must never dominate a live one.
+@(test)
+assessment_window_permutations :: proc(t: ^testing.T) {
+ windows := [3]Usage_Window{
+  {kind = .Other, duration_s = 1, utilization_bps = 10000, has_reset = true, reset_s = 10},
+  {kind = .Other, duration_s = 2, utilization_bps = 3000},
+  {kind = .Other, duration_s = 3, utilization_bps = 7000},
+ }
+ for first in 0..<3 {
+  for second in 0..<3 {
+   if first == second { continue }
+   third := 3 - first - second
+   s := Subscription_Snapshot{vendor = .Codex, source = .OAuth, captured_s = 10, status = .Available, window_count = 3}
+   s.windows[0], s.windows[1], s.windows[2] = windows[first], windows[second], windows[third]
+   a := assess(.Codex, .OAuth, &s, 10, 5)
+   testing.expect(t, a.status == .Available && a.has_remaining && a.remaining_bps == 3000)
+   for i in 0..<3 {
+    testing.expect_value(t, a.windows[i], s.windows[i])
+    testing.expect_value(t, a.expired[i], s.windows[i].has_reset)
+   }
+  }
+ }
+}
+
+// Every nonempty presence mask is a measurement, even when its values are
+// zero. Storage for absent fields must not leak into the assessment.
+@(test)
+assessment_credit_presence_masks :: proc(t: ^testing.T) {
+ for mask in 0..<16 {
+  fields := transmute(bit_set[Credit_Field; u8])u8(mask)
+  s := Subscription_Snapshot{vendor = .Codex, source = .OAuth, captured_s = 10, status = .Available, has_credits = true}
+  s.credits = {unit = .USD, present = fields, used = 0, limit = 0, balance = 0, unlimited = true}
+  a := assess(.Codex, .OAuth, &s, 10, 5)
+  testing.expect(t, a.has_credits && a.credits.present == fields && !a.has_remaining)
+  testing.expect_value(t, a.credits.unlimited, .Unlimited in fields)
+  if mask == 0 {
+   testing.expect_value(t, a.status, Assessment_Status.Unavailable)
+  } else {
+   testing.expect_value(t, a.status, Assessment_Status.Available)
+  }
+ }
 }

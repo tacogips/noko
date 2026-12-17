@@ -32,16 +32,17 @@ assert thread['config']['web_search'] == 'disabled' and thread['config']['mcp_se
 send({'id': 2, 'result': {'thread': {'id': 'thr-1'}}})
 turn = receive(3, 'turn/start')
 expected = {'threadId': 'thr-1', 'input': [{'type': 'text', 'text': 'hello'}], 'model': 'gpt-test-1'}
-structured = os.path.basename(cwd) in ('codex-approved', 'codex-invalid-approved')
+structured = os.path.basename(cwd) in ('codex-approved', 'codex-invalid-approved', 'codex-duplicate-approved', 'codex-approved-true')
 if structured:
     expected['outputSchema'] = {'type': 'object', 'properties': {'approved': {'type': 'boolean'}}, 'required': ['approved'], 'additionalProperties': False}
 assert turn == expected
 send({'id': 3, 'result': {'turn': {'id': 'turn-1', 'status': 'inProgress'}}})
-send({'method': 'item/completed', 'params': {'threadId': 'thr-1', 'turnId': 'turn-1', 'item': {'type': 'agentMessage', 'id': 'm1', 'text': ('{"approved":false,"extra":true}' if os.path.basename(cwd) == 'codex-invalid-approved' else '{"approved":false}') if structured else 'Hello'}}})
+send({'method': 'item/completed', 'params': {'threadId': 'thr-1', 'turnId': 'turn-1', 'item': {'type': 'agentMessage', 'id': 'm1', 'text': ('{"approved":false,"extra":true}' if os.path.basename(cwd) == 'codex-invalid-approved' else '{"approved":false,"\\u0061pproved":true}' if os.path.basename(cwd) == 'codex-duplicate-approved' else '{"approved":true}' if os.path.basename(cwd) == 'codex-approved-true' else '{"approved":false}') if structured else 'Hello'}}})
 if os.path.basename(cwd) == 'codex-timeout':
     time.sleep(2)
-send({'method': 'thread/tokenUsage/updated', 'params': {'threadId': 'thr-1', 'turnId': 'turn-1', 'tokenUsage': {'total': {'inputTokens': 7, 'outputTokens': 3, 'cachedInputTokens': 0, 'totalTokens': 10, 'reasoningOutputTokens': 0}, 'modelContextWindow': 200000}}})
-status = 'failed' if os.path.basename(cwd) == 'codex-failure' else 'completed'
+input_tokens = -1 if os.path.basename(cwd) == 'codex-invalid-usage' else 7
+send({'method': 'thread/tokenUsage/updated', 'params': {'threadId': 'thr-1', 'turnId': 'turn-1', 'tokenUsage': {'total': {'inputTokens': input_tokens, 'outputTokens': 3, 'cachedInputTokens': 0, 'totalTokens': 10, 'reasoningOutputTokens': 0}, 'modelContextWindow': 200000}}})
+status = {'codex-failure': 'failed', 'codex-unknown-terminal': 'unknown'}.get(os.path.basename(cwd), 'completed')
 send({'method': 'turn/completed', 'params': {'threadId': 'thr-1', 'turn': {'id': 'turn-1', 'status': status}}})
 for _ in sys.stdin:
     pass

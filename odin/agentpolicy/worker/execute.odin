@@ -41,9 +41,11 @@ release :: proc(out: ^Outcome, a: mem.Allocator) {
 receipt_lifecycle :: proc(state: policy.Lifecycle) -> policy.Lifecycle {
  snapshot := state
  snapshot.owner_grant = nil
+ snapshot.owner_control = nil
  return snapshot
 }
 
+@(private)
 Run :: struct {
  control: ^policy.Control,
  lifecycle: ^policy.Lifecycle,
@@ -54,26 +56,36 @@ Run :: struct {
  clock_read: proc(ctx: rawptr) -> u64,
 }
 
+@(private)
 now_ms :: proc(r: ^Run) -> u64 {
  if r.clock_read != nil { return r.clock_read(r.clock_ctx) }
  return u64(time.duration_milliseconds(time.tick_since(r.origin)))
 }
+@(private)
 sample :: proc(r: ^Run) -> (u64, bool) {
  cause, accepted := policy.control_sample_flags(r.control, r.lifecycle, r.ticket)
  if !accepted || cause != .None { return 0, false }
  remaining, sampled_cause, ok := policy.control_sample(r.control, r.lifecycle, r.ticket, now_ms(r))
  return remaining, ok && sampled_cause == .None
 }
+@(private)
 cancel_requested :: proc(ctx: rawptr) -> bool {
  r := (^Run)(ctx)
  _, ok := sample(r)
  return !ok
 }
+@(private)
 emit :: proc(ctx: rawptr, event: agent.Event) -> bool {
  r := (^Run)(ctx)
  _, ok := sample(r)
  if !ok { return false }
- invalid := event.kind > .PermissionDenied
+ // Keep the accepted event set closed if Miko adds another event kind.
+ // New kinds need an explicit policy decision before reaching the sink.
+ invalid := true
+ #partial switch event.kind {
+ case .TextDelta, .ThinkingDelta, .ResponseSnapshot, .Warning, .Usage, .PermissionDenied:
+  invalid = false
+ }
  denied := event.kind == .PermissionDenied
  if !policy.lifecycle_observe(r.lifecycle, r.ticket, u64(len(event.text)), denied, invalid, false) { return false }
  if r.lifecycle.phase != .Running { return false }
@@ -88,12 +100,19 @@ emit :: proc(ctx: rawptr, event: agent.Event) -> bool {
  return ok
 }
 
+@(private)
 should_validate :: proc(cause: policy.Stop_Cause, attempts: u32, primary, close: agent.Error_Kind, terminal: policy.Stop_Class) -> bool {
  return cause == .None && attempts == 1 && primary == .None && close == .None && terminal == .End_Turn
 }
 
+@(private)
+outcome_unknown :: proc(result: ^agent.Outcome) -> bool {
+ return result.err.unknown_outcome || result.close_error.unknown_outcome
+}
+
 // Miko may recover internally from a failed allocation. Publication still requires
 // a complete turn, so retain any allocation failure observed at this boundary.
+@(private)
 Allocation_Probe :: struct { backing: mem.Allocator, failed: bool }
 @(private)
 probe_allocation :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
@@ -115,7 +134,7 @@ execute :: proc(request: policy.Request, authority: policy.Policy, launcher: pol
 @(private)
 execute_with_clock :: proc(request: policy.Request, authority: policy.Policy, launcher: policy.Launcher, workspace: policy.Workspace, limits: policy.Limits, grant: ^policy.Grant, control: ^policy.Control, progress: Progress_Sink, a: mem.Allocator, clock_ctx: rawptr, clock_read: proc(ctx: rawptr) -> u64) -> (out: Outcome) {
  if grant == nil || control == nil { out.admission = .Missing_Authority; return }
- if grant.state != .Fresh { out.admission = .Duplicate; return }
+ if grant.state != .Fresh || control.started { out.admission = .Duplicate; return }
  ticket := policy.Ticket{request.attempt, control.ticket.serial}
  if ticket != control.ticket || grant.serial != ticket.serial || grant.route.request.attempt != ticket.attempt { out.admission = .Stale; return }
  route, why := policy.resolve(request, authority, launcher, workspace, limits)
@@ -128,18 +147,22 @@ execute_with_clock :: proc(request: policy.Request, authority: policy.Policy, la
  }
  out.receipt.ticket = ticket
  out.receipt.vendor = route.vendor
- r := Run{control = control, lifecycle = &state, ticket = ticket, origin = time.tick_now(), sink = progress, clock_ctx = clock_ctx, clock_read = clock_read}
+ r := Run{control = control, lifecycle = &state, ticket = ticket, sink = progress, clock_ctx = clock_ctx, clock_read = clock_read}
  cause, accepted := policy.control_sample_flags(control, &state, ticket)
  assert(accepted)
  if cause != .None {
-  assert(policy.grant_finish(grant, &state, ticket, {}))
+  finished := policy.grant_finish(grant, &state, ticket, {})
+  assert(finished)
   out.receipt.lifecycle = receipt_lifecycle(state)
   return
  }
- assert(policy.control_begin(control, &state, grant, ticket, now_ms(&r)))
+ r.origin = time.tick_now()
+ started := policy.control_begin(control, &state, grant, ticket, now_ms(&r))
+ assert(started)
  remaining, ok := sample(&r)
  if !ok {
-  assert(policy.grant_finish(grant, &state, ticket, {}))
+  finished := policy.grant_finish(grant, &state, ticket, {})
+  assert(finished)
   out.receipt.lifecycle = receipt_lifecycle(state)
   return
  }
@@ -155,7 +178,8 @@ execute_with_clock :: proc(request: policy.Request, authority: policy.Policy, la
   driver = codex.driver(&co); env = {{"HOME", workspace.home}, {"CODEX_HOME", workspace.codex_home}}
  case:
   _ = policy.lifecycle_stop(&state, ticket, .Protocol)
-  assert(policy.grant_finish(grant, &state, ticket, {}))
+  finished := policy.grant_finish(grant, &state, ticket, {})
+  assert(finished)
   out.receipt.lifecycle = receipt_lifecycle(state)
   return
  }
@@ -164,14 +188,16 @@ execute_with_clock :: proc(request: policy.Request, authority: policy.Policy, la
  if request.output == .Approved { input.output_schema_json = `{"type":"object","properties":{"approved":{"type":"boolean"}},"required":["approved"],"additionalProperties":false}` }
  remaining, ok = sample(&r)
  if !ok {
-  assert(policy.grant_finish(grant, &state, ticket, {}))
+  finished := policy.grant_finish(grant, &state, ticket, {})
+  assert(finished)
   out.receipt.lifecycle = receipt_lifecycle(state)
   return
  }
  co.startup_ms = remaining + 1000
  co.turn_ms = remaining + 1000
  cl.timeout_ms = remaining + 1000
- assert(policy.lifecycle_dispatch(&state, ticket))
+ dispatched := policy.lifecycle_dispatch(&state, ticket)
+ assert(dispatched)
  probe := Allocation_Probe{backing = a}
  checked_allocator := mem.Allocator{probe_allocation, &probe}
  result := agent.run_turn(driver, config, input, {ctx = &r, emit = emit}, {ctx = &r, requested = cancel_requested}, checked_allocator)
@@ -186,12 +212,13 @@ execute_with_clock :: proc(request: policy.Request, authority: policy.Policy, la
  }
  if probe.failed { checked.out_of_memory = true }
  usage, usage_ok := policy.normalize_usage(result.result.usage)
- facts := policy.Finish_Facts{returned = true, attempts = result.attempts, primary = result.err.kind, close = result.close_error.kind, unknown_outcome = result.err.unknown_outcome, stop_class = terminal, output_valid = checked.valid, result_out_of_memory = checked.out_of_memory, usage_valid = usage_ok, usage_present = card(usage.present) > 0}
+ facts := policy.Finish_Facts{returned = true, attempts = result.attempts, primary = result.err.kind, close = result.close_error.kind, unknown_outcome = outcome_unknown(&result), stop_class = terminal, output_valid = checked.valid, result_out_of_memory = checked.out_of_memory, usage_valid = usage_ok, usage_present = card(usage.present) > 0}
  _, _ = sample(&r)
- assert(policy.grant_finish(grant, &state, ticket, facts))
+ finished := policy.grant_finish(grant, &state, ticket, facts)
+ assert(finished)
  out.receipt.lifecycle = receipt_lifecycle(state)
  out.receipt.attempts = result.attempts
- out.receipt.unknown_outcome = result.err.unknown_outcome
+ out.receipt.unknown_outcome = facts.unknown_outcome
  out.receipt.stop_class = facts.stop_class
  out.receipt.output_valid = checked.valid
  out.receipt.usage_valid = usage_ok

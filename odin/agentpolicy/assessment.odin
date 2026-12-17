@@ -92,6 +92,9 @@ assess :: proc(vendor: agent.Vendor, source: Source, snapshot: ^Subscription_Sna
  for i in 0..<int(s.window_count) {
   w := s.windows[i]
   out.windows[i] = w
+  // An absent reset has no value; do not expose unused caller storage as
+  // an observed reset in the returned snapshot.
+  if !w.has_reset { out.windows[i].reset_s = 0 }
   if w.has_reset && w.reset_s <= now_s { out.expired[i] = true; any_expired = true; continue }
   remaining: u16 = 10000 - w.utilization_bps
   if w.hit { remaining = 0 }
@@ -99,6 +102,7 @@ assess :: proc(vendor: agent.Vendor, source: Source, snapshot: ^Subscription_Sna
   out.has_remaining = true
  }
  if s.status == .Limit_Hit { out.status = .Limit_Hit; out.has_remaining = true; out.remaining_bps = 0; return }
+ if out.has_remaining && out.remaining_bps == 0 { out.status = .Limit_Hit; return }
  // An explicitly supplied credits object with no present fields carries no
  // measurement. Preserve it in the result, but do not report availability
  // solely on the strength of an empty object.

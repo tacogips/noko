@@ -71,6 +71,8 @@ grant_and_lifecycle_settle_together :: proc(t: ^testing.T) {
  testing.expect(t, g.state == .Fresh && s.phase == .Idle)
  testing.expect_value(t, grant_begin(&g, &s, route, 42), Grant_Result.Ok)
  ticket := Ticket{r.attempt, 42}
+ control := Control{ticket = ticket}
+ testing.expect(t, control_begin(&control, &s, &g, ticket, 0))
  testing.expect(t, lifecycle_dispatch(&s, ticket))
  before_g, before_s := g, s
  testing.expect(t, !grant_finish(&g, &s, ticket, Finish_Facts{}))
@@ -78,12 +80,28 @@ grant_and_lifecycle_settle_together :: proc(t: ^testing.T) {
  other := ticket; other.attempt.owner += 1
  testing.expect(t, !grant_finish(&g, &s, other, Finish_Facts{returned = true}))
  testing.expect(t, g == before_g && s == before_s)
+ // Every component of the ticket fences settlement, including serial.
+ for field in 0..<7 {
+  stale := ticket
+  switch field {
+  case 0: stale.attempt.run += 1
+  case 1: stale.attempt.generation += 1
+  case 2: stale.attempt.owner += 1
+  case 3: stale.attempt.execution += 1
+  case 4: stale.attempt.step += 1
+  case 5: stale.attempt.node += 1
+  case 6: stale.serial += 1
+  }
+  testing.expect(t, !grant_finish(&g, &s, stale, Finish_Facts{returned = true, attempts = 1, stop_class = .End_Turn, output_valid = true, usage_valid = true}))
+  testing.expect(t, g == before_g && s == before_s)
+ }
  invalid_stop := Finish_Facts{returned = true, final_stop = Stop_Cause(255)}
  testing.expect(t, !grant_finish(&g, &s, ticket, invalid_stop))
  testing.expect(t, g == before_g && s == before_s)
  facts := Finish_Facts{returned = true, attempts = 1, stop_class = .End_Turn, output_valid = true, usage_valid = true}
  testing.expect(t, grant_finish(&g, &s, ticket, facts))
  testing.expect(t, g.state == .Spent && s.phase == .Done && s.published)
+ testing.expect(t, s.owner_grant == nil && s.owner_control == nil)
  before_g, before_s = g, s
  testing.expect(t, !grant_finish(&g, &s, ticket, facts) && g == before_g && s == before_s)
 }
@@ -100,11 +118,21 @@ grant_prelaunch_stop_spends_without_dispatch :: proc(t: ^testing.T) {
  g: Grant
  s: Lifecycle
  testing.expect_value(t, grant_issue(&g, route, 42), Grant_Result.Ok)
- testing.expect_value(t, grant_begin(&g, &s, route, 42), Grant_Result.Ok)
  ticket := Ticket{r.attempt, 42}
- testing.expect(t, lifecycle_stop(&s, ticket, .Cancelled))
+ control := Control{ticket = ticket}
+ testing.expect_value(t, controlled_begin(&g, &s, &control, route, 42), Grant_Result.Ok)
+ // Cancellation may be observed before the clock or driver is started.
+ control_cancel(&control)
+ cause, accepted := control_sample_flags(&control, &s, ticket)
+ testing.expect(t, accepted && cause == .Cancelled && !control.started)
+ testing.expect(t, s.owner_grant == &g && s.owner_control == &control)
+ stale := ticket; stale.serial += 1
+ before_grant, before_run := g, s
+ testing.expect(t, !grant_finish(&g, &s, stale, Finish_Facts{}))
+ testing.expect(t, g == before_grant && s == before_run)
  testing.expect(t, !lifecycle_dispatch(&s, ticket))
  testing.expect(t, grant_finish(&g, &s, ticket, Finish_Facts{}))
+ testing.expect(t, s.owner_grant == nil && s.owner_control == nil)
  testing.expect(t, g.state == .Spent && s.phase == .Done && s.cause == .Cancelled && s.verdict == .Stopped)
  testing.expect(t, !s.charged && !s.published && !s.usage_committed && !s.unresolved)
  before_g, before_s := g, s
@@ -190,6 +218,21 @@ controlled_reservation_fences_control_identity :: proc(t: ^testing.T) {
  before_g, before_s, before_c := g, s, bad
  testing.expect_value(t, controlled_begin(&g, &s, &bad, route, 42), Grant_Result.Stale)
  testing.expect(t, g == before_g && s == before_s && bad == before_c)
+ // An otherwise matching ticket does not authorize a substituted route.
+ // Each refusal must leave the original grant usable by its real owner.
+ for field in 0..<5 {
+  changed := route
+  switch field {
+  case 0: changed.request.prompt = "other"
+  case 1: changed.policy.revision += 1
+  case 2: changed.launcher.revision += 1
+  case 3: changed.workspace.revision += 1
+  case 4: changed.limits.deadline_ms -= 1
+  }
+  before_g, before_s, before_c = g, s, c
+  testing.expect_value(t, controlled_begin(&g, &s, &c, changed, 42), Grant_Result.Stale)
+  testing.expect(t, g == before_g && s == before_s && c == before_c)
+ }
  testing.expect_value(t, controlled_begin(&g, &s, &c, route, 42), Grant_Result.Ok)
  testing.expect(t, g.state == .Held && s.phase == .Held && s.ticket == ticket)
  testing.expect(t, control_begin(&c, &s, &g, ticket, 100))

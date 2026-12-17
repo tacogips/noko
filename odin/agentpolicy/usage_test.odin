@@ -54,3 +54,44 @@ usage_nonfinite_cost :: proc(t: ^testing.T) {
   testing.expect_value(t, out, agent.Usage{})
  }
 }
+
+@(test)
+usage_maximum_counters_preserve_presence :: proc(t: ^testing.T) {
+ max := ~u64(0)
+ input := agent.Usage{
+  present = {.Input, .Output, .Cached_Input, .Total, .Reasoning_Output, .Context_Used, .Context_Window},
+  input_tokens = max, output_tokens = max, cached_input_tokens = max, total_tokens = max,
+  reasoning_output_tokens = max, context_used = max, context_window = max,
+ }
+ out, ok := normalize_usage(input)
+ testing.expect(t, ok)
+ testing.expect_value(t, out, input)
+ input.present = {.Input}
+ out, ok = normalize_usage(input)
+ testing.expect(t, ok)
+ testing.expect_value(t, out, agent.Usage{present = {.Input}, input_tokens = max})
+}
+
+// Every presence combination preserves measured zero and removes values in
+// absent fields. This checks the value returned by the production normalizer.
+@(test)
+usage_all_presence_masks :: proc(t: ^testing.T) {
+ for mask in 0..<256 {
+  fields: bit_set[agent.Usage_Field]
+  for field in ([8]agent.Usage_Field{.Input, .Output, .Cached_Input, .Total, .Reasoning_Output, .Context_Used, .Context_Window, .Cost_USD}) {
+   if mask & (1 << u32(field)) != 0 { fields += {field} }
+  }
+  input := agent.Usage{present = fields, input_tokens = 11, output_tokens = 0, cached_input_tokens = 33, total_tokens = 44, reasoning_output_tokens = 55, context_used = 66, context_window = 77, cost_usd = 1.25}
+  out, ok := normalize_usage(input)
+  expected := agent.Usage{present = fields}
+  if mask & 1 != 0 { expected.input_tokens = 11 }
+  if mask & 4 != 0 { expected.cached_input_tokens = 33 }
+  if mask & 8 != 0 { expected.total_tokens = 44 }
+  if mask & 16 != 0 { expected.reasoning_output_tokens = 55 }
+  if mask & 32 != 0 { expected.context_used = 66 }
+  if mask & 64 != 0 { expected.context_window = 77 }
+  if mask & 128 != 0 { expected.cost_usd = 1.25 }
+  testing.expect(t, ok)
+  testing.expect_value(t, out, expected)
+ }
+}
