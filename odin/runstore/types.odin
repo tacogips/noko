@@ -1,6 +1,7 @@
 package runstore
 
 import rs "../runstate"
+import fr "../flowrun"
 
 // Fixed wire limits. The journal never stores runstate workspaces or payloads.
 HEADER_BYTES :: 144
@@ -31,10 +32,18 @@ Commit_Result :: struct {
 	digest: Digest,
 }
 
+// Recovery tells the caller which workspace remains authoritative.
+Recovery_Outcome :: enum u8 {Unresolved, Idle, Committed}
+Recovery_Result :: struct {
+	using commit: Commit_Result,
+	outcome: Recovery_Outcome,
+}
+
 Summary :: struct {
 	identity: rs.Identity,
 	revision: u64,
 	digest: Digest,
+	terminal: rs.Terminal,
 }
 
 // The coordinator serializes all use. Tokens and cursors never cross processes.
@@ -45,9 +54,10 @@ Owner :: struct {
 	root_fd, lock_fd: i32,
 	root_device, root_inode: u64,
 	root_uid: u32,
-	live, poisoned: bool,
+	live, poisoned, recovery_required: bool,
 	active_stamp: Stamp,
 	workspace: ^rs.Workspace,
+	plan: ^fr.Plan,
 }
 
 Stamp :: struct {

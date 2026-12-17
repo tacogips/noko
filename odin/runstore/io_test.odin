@@ -2,6 +2,18 @@ package runstore
 
 import "core:testing"
 
+@(test)
+checked_open_distinguishes_lost_binding_from_io :: proc(t: ^testing.T) {
+ errors := [2]i32{2, 62}
+ for err in errors {
+  testing.expect_value(t, checked_open_error(err, false), Reason.Ownership_Lost)
+  testing.expect_value(t, checked_open_error(err, true), Reason.Ownership_Lost)
+ }
+ testing.expect_value(t, checked_open_error(20, true), Reason.Ownership_Lost)
+ testing.expect_value(t, checked_open_error(20, false), Reason.IO)
+ testing.expect_value(t, checked_open_error(5, true), Reason.IO)
+}
+
 @(private) io_calls: int
 @(private) io_mode: int
 @(private)

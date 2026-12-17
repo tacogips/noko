@@ -1,0 +1,71 @@
+package runstore
+
+import rs "../runstate"
+import fr "../flowrun"
+import "core:mem"
+import "core:sys/posix"
+
+// Binding is supplied by the trusted host after independently hashing the
+// frozen definition and policy associated with the admitted plan.
+Binding :: struct {
+ plan: ^fr.Plan,
+ identity: rs.Identity,
+}
+
+// Rebuild exposes a cursor only after the selected image, replay, owner and
+// directory bindings have all been checked. The host retains the plan and both
+// workspaces unchanged for the cursor lifetime.
+rebuild :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace) -> (head: ^rs.Workspace, stamp: Stamp, status: Status) {
+ status.phase = .Read
+ active: ^rs.Workspace
+ if owner != nil {active = owner.workspace}
+ retired := false
+ defer if status.reason != .None {
+  if a != nil && (retired || a != active) {mem.zero_explicit(a, size_of(rs.Workspace))}
+  if b != nil && b != a && (retired || b != active) {mem.zero_explicit(b, size_of(rs.Workspace))}
+  head = nil
+  stamp = {}
+ }
+ if reason := validate_owner_binding(owner, token); reason != .None {status.reason = reason; return}
+ invalidate_cursor(owner)
+ retired = true
+ if a == nil || b == nil || a == b || binding.plan == nil || binding.identity != expected.identity {
+  status.reason = .Invalid; return
+ }
+ dir, opened := open_run_directory(owner, token, expected.identity.run_id)
+ if opened.reason != .None {status = opened; return}
+ defer if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+ defer posix.close(posix.FD(dir))
+ fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
+ if reason != .None {status.reason = reason; return}
+ defer posix.close(posix.FD(fd))
+ status.phase = .Validate
+ header, selected, valid := validate_selected(dir, fd, owner.root_device, owner.root_uid, checkpoint_revision, checkpoint)
+ if valid != .None {status.reason = valid; return}
+ if header != expected {status.reason = .Identity_Mismatch; return}
+ // No cursor can be installed once the sequence is exhausted. Avoid calling
+ // the result reader or replaying a journal whose head cannot be exposed.
+ if owner.cursor == max(u64) {status.reason = .Limit; return}
+ meta, ok := fd_metadata(fd)
+ if !ok {status.reason = .IO; return}
+ candidate, summary, replayed := replay_stream(fd, meta.size, expected, binding.plan, checkpoint_revision, checkpoint, native_transfer, reader, ctx, a, b)
+ if replayed != .None {status.reason = replayed; return}
+ if summary != selected {status.reason = .Corrupt; return}
+ if reason = validate_owner_binding(owner, token); reason != .None {status.reason = reason; return}
+ name, _ := run_name(expected.identity.run_id)
+ raw: [17]u8
+ copy(raw[:16], name[:])
+ if !private_named_binding(owner.root_fd, dir, cstring(&raw[0]), .Directory, owner.root_device, owner.root_uid) ||
+    !private_named_binding(dir, fd, "journal", .Image, owner.root_device, owner.root_uid) {
+  status.reason = .Ownership_Lost; return
+ }
+ after, found := fd_metadata(fd)
+ if !found || !same_inode(meta, after) || meta.size != after.size {status.reason = .Ownership_Lost; return}
+ stamp, reason = install_cursor(owner, token, i32(posix.getpid()), candidate, summary)
+ if reason != .None {status.reason = reason; return}
+ owner.plan = binding.plan
+ owner.recovery_required = candidate.terminal.cause == .None
+ head = candidate
+ status.revision = summary.revision
+ return
+}

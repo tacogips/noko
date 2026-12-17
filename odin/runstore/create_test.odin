@@ -1,0 +1,316 @@
+package runstore
+
+import rs "../runstate"
+import fr "../flowrun"
+import "core:sys/posix"
+import "core:testing"
+
+@(test)
+create_early_failure_clears_only_provisional_output :: proc(t: ^testing.T) {
+ out := new(rs.Workspace)
+ defer free(out)
+ out.revision = 42
+ out.header.identity.run_id = 9
+ result, stamp := create(nil, 0, {}, {}, out)
+ testing.expect(t, result.status.reason != .None && stamp == (Stamp{}))
+ testing.expect(t, out.revision == 0 && out.header.identity.run_id == 0)
+ owner := Owner{workspace = out}
+ out.revision = 42
+ result, stamp = create(&owner, 0, {}, {}, out)
+ testing.expect(t, result.status.reason != .None && stamp == (Stamp{}) && out.revision == 42)
+}
+
+@(test)
+create_selects_initial_image_and_fences_reuse :: proc(t: ^testing.T) {
+ path := [18]u8{'.','r','a','v','e','n','/','c','r','t','-','X','X','X','X','X','X',0}
+ if posix.mkdtemp(&path[0]) == nil {testing.expect(t, false); return}
+ defer posix.rmdir(cstring(&path[0]))
+ root := posix.open(cstring(&path[0]), {.DIRECTORY})
+ if root < 0 {testing.expect(t, false); return}
+ defer posix.close(root)
+ defer posix.unlinkat(root, "owner.lock", {})
+ meta, ok := fd_metadata(i32(root))
+ if !ok {testing.expect(t, false); return}
+ owner: Owner
+ token, status := acquire(&owner, i32(root), meta.device, meta.inode)
+ if !testing.expect(t, status.reason == .None) {return}
+ defer close(&owner, token)
+ json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
+ plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ if !testing.expect(t, code == .None && plan != nil) {return}
+ defer fr.plan_release(&plan)
+ h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
+ reserved_dir, reserved_status := reserve_directory(&owner, token, 9)
+ if !testing.expect(t, reserved_status.reason == .None) {return}
+ posix.close(posix.FD(reserved_dir))
+ defer posix.unlinkat(root, "0000000000000009", {.REMOVEDIR})
+ reserved_identity := h.identity
+ reserved_identity.run_id = 9
+ unresolved, incomplete := resolve_initial(&owner, token, reserved_identity, {})
+ testing.expect(t, unresolved == .Unresolved && incomplete.reason == .Incomplete)
+ a, b := new(rs.Workspace), new(rs.Workspace)
+ defer free(a); defer free(b)
+ // Rejected input must not consume the ID: the following valid create uses it.
+ invalid := h
+ invalid.deadline_ms = 0
+ a.revision = 42
+ a.header.identity.run_id = 99
+ a.active_n = 1
+ a.highest_attempt = 17
+ a.text[0] = 0x61
+ a.text[len(a.text)-1] = 0x62
+ a.items[0][0] = 0x63
+ a.items[len(a.items)-1][len(a.items[0])-1] = 0x64
+ rejected, rejected_stamp := create(&owner, token, invalid, {plan = plan, identity = h.identity}, a)
+ testing.expect(t, rejected.status.reason == .Invalid && rejected_stamp.revision == 0 && a.revision == 0 && a.header.identity.run_id == 0)
+ testing.expect(t, rejected.status.phase == .Validate && !owner.poisoned && owner.workspace == nil)
+ testing.expect(t, a.active_n == 0 && a.highest_attempt == 0 && a.text[0] == 0 && a.text[len(a.text)-1] == 0)
+ testing.expect(t, a.items[0][0] == 0 && a.items[len(a.items)-1][len(a.items[0])-1] == 0)
+ info: posix.stat_t
+ testing.expect(t, posix.fstatat(root, "0000000000000007", &info, {.SYMLINK_NOFOLLOW}) != .OK)
+ mismatch := h.identity
+ mismatch.run_id = 8
+ rejected, rejected_stamp = create(&owner, token, h, {plan = plan, identity = mismatch}, a)
+ testing.expect(t, rejected.status.reason == .Invalid && rejected_stamp.revision == 0)
+ testing.expect(t, posix.fstatat(root, "0000000000000007", &info, {.SYMLINK_NOFOLLOW}) != .OK)
+ owner.cursor = max(u64)
+ a.revision = 42
+ exhausted, exhausted_stamp := create(&owner, token, h, {plan = plan, identity = h.identity}, a)
+ testing.expect(t, exhausted.status.reason == .Limit && exhausted_stamp.revision == 0 && !owner.poisoned)
+ testing.expect(t, exhausted.status.phase == .Validate && exhausted.revision == 0 && a.revision == 0 && owner.cursor == max(u64))
+ testing.expect(t, posix.fstatat(root, "0000000000000007", &info, {.SYMLINK_NOFOLLOW}) != .OK)
+ exhausted, exhausted_stamp = create(&owner, token, h, {plan = plan, identity = h.identity}, a)
+ testing.expect(t, exhausted.status.reason == .Limit && exhausted_stamp.revision == 0 && a.revision == 0 && owner.cursor == max(u64))
+ testing.expect(t, posix.fstatat(root, "0000000000000007", &info, {.SYMLINK_NOFOLLOW}) != .OK)
+ a.revision = 0
+ owner.cursor = 0
+ result, stamp := create(&owner, token, h, {plan = plan, identity = h.identity}, a)
+ if !testing.expect(t, result.status.reason == .None) {return}
+ defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
+ defer posix.unlinkat(root, "0000000000000007/journal", {})
+ testing.expect(t, result.revision == 1 && stamp.revision == 1 && owner.workspace == a)
+ initial_resolution, initial_status := resolve_initial(&owner, token, h.identity, result.digest)
+ testing.expect(t, initial_status.reason == .None && initial_resolution == .Selected && initial_status.revision == 1)
+ bad_initial := result.digest
+ bad_initial[0] ~= 1
+ initial_resolution, initial_status = resolve_initial(&owner, token, h.identity, bad_initial)
+ testing.expect(t, initial_status.reason == .None && initial_resolution == .Conflict)
+ binding := Binding{plan = plan, identity = h.identity}
+ owner.cursor = max(u64)
+ a.revision, b.revision = 42, 43
+ exhausted_head, exhausted_rebuild_stamp, exhausted_rebuild := rebuild(&owner, token, h, binding, 1, result.digest, nil, nil, a, b)
+ testing.expect(t, exhausted_rebuild.reason == .Limit && exhausted_head == nil && exhausted_rebuild_stamp == (Stamp{}))
+ testing.expect(t, a.revision == 0 && b.revision == 0 && owner.workspace == nil && !owner.poisoned)
+ // Validation precedes the exhaustion guard, even when both faults exist.
+ wrong_checkpoint := result.digest
+ wrong_checkpoint[0] ~= 1
+ a.revision, b.revision = 42, 43
+ _, _, checkpoint_failure := rebuild(&owner, token, h, binding, 1, wrong_checkpoint, nil, nil, a, b)
+ testing.expect(t, checkpoint_failure.reason == .Corrupt && a.revision == 0 && b.revision == 0 && owner.workspace == nil)
+ exhausted_file := posix.openat(root, "0000000000000007/journal", {.RDWR})
+ if !testing.expect(t, exhausted_file >= 0) {return}
+ exhaustion_original: [1]u8
+ if !testing.expect(t, io_pread(i32(exhausted_file), &exhaustion_original[0], 1, 0) == 1) {posix.close(exhausted_file); return}
+ exhaustion_damaged := exhaustion_original
+ exhaustion_damaged[0] ~= 1
+ if !testing.expect(t, io_pwrite(i32(exhausted_file), &exhaustion_damaged[0], 1, 0) == 1) {posix.close(exhausted_file); return}
+ _, _, corrupt_failure := rebuild(&owner, token, h, binding, 1, result.digest, nil, nil, a, b)
+ exhaustion_restored := io_pwrite(i32(exhausted_file), &exhaustion_original[0], 1, 0)
+ posix.close(exhausted_file)
+ if !testing.expect(t, exhaustion_restored == 1) {return}
+ testing.expect(t, corrupt_failure.reason == .Corrupt && owner.workspace == nil && !owner.poisoned)
+ owner.cursor = 1
+ other_plan, other_code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ if !testing.expect(t, other_code == .None && other_plan != nil) {return}
+ defer fr.plan_release(&other_plan)
+ idle_head, idle_stamp, idle_rebuild := rebuild(&owner, token, h, binding, 1, result.digest, nil, nil, a, b)
+ if !testing.expect(t, idle_rebuild.reason == .None && idle_head != nil && owner.recovery_required) {return}
+ idle_scratch := a
+ if idle_head == a {idle_scratch = b}
+ substitute := Binding{plan = other_plan, identity = h.identity}
+ substituted_recovery, _ := recover(&owner, token, idle_stamp, idle_head, substitute, {now_ms = 1}, idle_scratch)
+ testing.expect(t, substituted_recovery.status.reason == .Invalid && owner.recovery_required && owner.workspace == idle_head)
+ // A previously valid cursor cannot authorize recovery after the selected
+ // name disappears. Restore it before continuing so cleanup is reliable.
+ if !testing.expect(t, posix.renameat(root, "0000000000000007/journal", root, "0000000000000007/held") == .OK) {return}
+ missing_result, missing_stamp := recover(&owner, token, idle_stamp, idle_head, binding, {now_ms = 1}, idle_scratch)
+ restored_name := posix.renameat(root, "0000000000000007/held", root, "0000000000000007/journal")
+ if !testing.expect(t, restored_name == .OK) {return}
+ testing.expect(t, missing_result.status.reason == .Incomplete && missing_result.outcome == .Unresolved && missing_stamp.revision == 0)
+ testing.expect(t, owner.recovery_required && owner.workspace == idle_head && idle_head.revision == idle_stamp.revision)
+ // An idle takeover must not release its fence on a damaged selected image.
+ idle_file := posix.openat(root, "0000000000000007/journal", {.RDWR})
+ if !testing.expect(t, idle_file >= 0) {return}
+ idle_byte: [1]u8
+ if !testing.expect(t, io_pread(i32(idle_file), &idle_byte[0], 1, 0) == 1) {posix.close(idle_file); return}
+ damaged_idle := idle_byte
+ damaged_idle[0] ~= 1
+ if !testing.expect(t, io_pwrite(i32(idle_file), &damaged_idle[0], 1, 0) == 1) {posix.close(idle_file); return}
+ idle_denied, idle_denied_stamp := recover(&owner, token, idle_stamp, idle_head, binding, {now_ms = 1}, idle_scratch)
+ testing.expect(t, idle_denied.status.reason == .Corrupt && idle_denied_stamp.revision == 0 && owner.recovery_required)
+ if !testing.expect(t, io_pwrite(i32(idle_file), &idle_byte[0], 1, 0) == 1) {posix.close(idle_file); return}
+ posix.close(idle_file)
+ idle_result, idle_next := recover(&owner, token, idle_stamp, idle_head, binding, {now_ms = 1}, idle_scratch)
+ testing.expect(t, idle_result.status.reason == .None && idle_result.outcome == .Idle && idle_next == idle_stamp && !owner.recovery_required)
+ a = idle_head
+ b = idle_scratch
+ stamp = idle_next
+ command := rs.Command{event = {op = .Reserve}}
+ decision := rs.prepare(a, plan, h.identity, 1, {now_ms = 1}, command, b)
+ testing.expect(t, decision.status == .Prepared)
+ substituted_append, _ := append(&owner, token, stamp, a, substitute, {now_ms = 1}, command, decision.record, nil, nil, b)
+ testing.expect(t, substituted_append.status.reason == .Invalid && owner.workspace == a && a.revision == 1)
+ testing.expect(t, validate_append_transition(a, binding, {now_ms = 1}, command, decision.record, nil, nil, b) == .None && b.revision == 2 && a.revision == 1)
+ altered := decision.record
+ altered.now_ms += 1
+ testing.expect(t, validate_append_transition(a, binding, {now_ms = 1}, command, altered, nil, nil, b) == .Invalid && b.revision == 0 && a.revision == 1)
+ // A damaged selected head takes precedence over a forged transition.
+ precedence_file := posix.openat(root, "0000000000000007/journal", {.RDWR})
+ if !testing.expect(t, precedence_file >= 0) {return}
+ precedence_byte: [1]u8
+ if !testing.expect(t, io_pread(i32(precedence_file), &precedence_byte[0], 1, 0) == 1) {posix.close(precedence_file); return}
+ precedence_bad := precedence_byte
+ precedence_bad[0] ~= 1
+ if !testing.expect(t, io_pwrite(i32(precedence_file), &precedence_bad[0], 1, 0) == 1) {posix.close(precedence_file); return}
+ precedence_result, precedence_stamp := append(&owner, token, stamp, a, binding, {now_ms = 1}, command, altered, nil, nil, b)
+ restored_precedence := io_pwrite(i32(precedence_file), &precedence_byte[0], 1, 0)
+ posix.close(precedence_file)
+ if !testing.expect(t, restored_precedence == 1) {return}
+ testing.expect(t, precedence_result.status.reason == .Corrupt && precedence_stamp == (Stamp{}))
+ testing.expect(t, owner.workspace == a && a.revision == 1 && b.revision == 0 && !owner.poisoned)
+ summary, inspected := inspect(&owner, token, h.identity, 1, result.digest)
+ testing.expect(t, inspected.reason == .None && summary.digest == result.digest)
+ // A missing selected head also wins over a forged transition. Seed scratch
+ // with a valid provisional result to verify rejection revokes it.
+ testing.expect(t, validate_append_transition(a, binding, {now_ms = 1}, command, decision.record, nil, nil, b) == .None && b.revision == 2)
+ if !testing.expect(t, posix.renameat(root, "0000000000000007/journal", root, "0000000000000007/held") == .OK) {return}
+ missing_append, missing_append_stamp := append(&owner, token, stamp, a, binding, {now_ms = 1}, command, altered, nil, nil, b)
+ restored_append := posix.renameat(root, "0000000000000007/held", root, "0000000000000007/journal")
+ if !testing.expect(t, restored_append == .OK) {return}
+ testing.expect(t, missing_append.status.reason == .Incomplete && missing_append_stamp == (Stamp{}))
+ testing.expect(t, owner.workspace == a && a.revision == 1 && b.revision == 0 && !owner.poisoned)
+ summary, inspected = inspect(&owner, token, h.identity, 1, result.digest)
+ testing.expect(t, inspected.reason == .None && summary.revision == 1 && summary.digest == result.digest)
+ // Exercise the public append boundary, not only its transition helper: a
+ // forged decision must leave the selected image and live cursor unchanged.
+ denied_append, denied_next := append(&owner, token, stamp, a, binding, {now_ms = 1}, command, altered, nil, nil, b)
+ testing.expect(t, denied_append.status.reason == .Invalid && denied_next.revision == 0)
+ testing.expect(t, !owner.poisoned && owner.workspace == a && a.revision == 1 && b.revision == 0)
+ summary, inspected = inspect(&owner, token, h.identity, 1, result.digest)
+ testing.expect(t, inspected.reason == .None && summary.revision == 1 && summary.digest == result.digest)
+ committed, next := append(&owner, token, stamp, a, binding, {now_ms = 1}, command, decision.record, nil, nil, b)
+ testing.expect(t, committed.status.reason == .None && next.revision == 2 && b.revision == 2 && owner.workspace == b)
+ alias_result, alias_stamp := create(&owner, token, h, binding, b)
+ testing.expect(t, alias_result.status.reason == .Invalid && alias_stamp == (Stamp{}))
+ testing.expect(t, owner.workspace == b && owner.active_stamp == next && b.revision == 2)
+ // A fresh ID distinguishes alias rejection from the existing-ID fence.
+ fresh := h
+ fresh.identity.run_id = 10
+ fresh_binding := Binding{plan = plan, identity = fresh.identity}
+ alias_result, alias_stamp = create(&owner, token, fresh, fresh_binding, b)
+ testing.expect(t, alias_result.status.reason == .Invalid && alias_stamp == (Stamp{}))
+ testing.expect(t, owner.workspace == b && owner.active_stamp == next && b.revision == 2 && !owner.poisoned)
+ testing.expect(t, posix.fstatat(root, "000000000000000a", &info, {.SYMLINK_NOFOLLOW}) != .OK)
+ initial_resolution, initial_status = resolve_initial(&owner, token, h.identity, result.digest)
+ testing.expect(t, initial_status.reason == .None && initial_resolution == .Selected && initial_status.revision == 2)
+ resolution, resolved := resolve(&owner, token, h.identity, 1, result.digest, 2, committed.digest)
+ testing.expect(t, resolved.reason == .None && resolution == .Selected)
+ wrong_digest := committed.digest
+ wrong_digest[0] ~= 1
+ resolution, resolved = resolve(&owner, token, h.identity, 1, result.digest, 2, wrong_digest)
+ testing.expect(t, resolved.reason == .None && resolution == .Conflict)
+ resolution, resolved = resolve(&owner, token, h.identity, 2, committed.digest, 3, wrong_digest)
+ testing.expect(t, resolved.reason == .None && resolution == .Not_Selected)
+
+ // A stale caller must be rejected before abandoned-candidate cleanup.
+ run_dir := posix.openat(root, "0000000000000007", {.DIRECTORY})
+ if !testing.expect(t, run_dir >= 0) {return}
+ defer posix.close(run_dir)
+ defer posix.unlinkat(run_dir, "pending", {})
+ pending, pending_reason := create_pending(i32(run_dir), meta.device, meta.uid)
+ if !testing.expect(t, pending_reason == .None) {return}
+ posix.close(posix.FD(pending))
+ stale, _ := append(&owner, token, stamp, a, binding, {now_ms = 1}, command, decision.record, nil, nil, b)
+ testing.expect(t, stale.status.reason == .Stale && b.revision == 2)
+ _, pending_exists := named_metadata(i32(run_dir), "pending")
+ testing.expect(t, pending_exists && owner.workspace == b && !owner.poisoned)
+ summary, inspected = inspect(&owner, token, h.identity, 2, committed.digest)
+ testing.expect(t, inspected.reason == .None && summary.revision == 2 && summary.digest == committed.digest)
+ if !testing.expect(t, posix.unlinkat(run_dir, "pending", {}) == .OK) {return}
+ duplicate, _ := create(&owner, token, h, {plan = plan, identity = h.identity}, a)
+ testing.expect(t, duplicate.status.reason == .Stale && a.revision == 0 && b.revision == 2)
+ head, rebuilt_stamp, rebuilt := rebuild(&owner, token, h, {plan = plan, identity = h.identity}, 1, result.digest, nil, nil, a, b)
+ testing.expect(t, rebuilt.reason == .None && head != nil && rebuilt_stamp.revision == 2 && owner.recovery_required)
+ if head == nil {return}
+ scratch := a
+ if head == a {scratch = b}
+ fenced, fenced_stamp := append(&owner, token, rebuilt_stamp, head, binding, {now_ms = 1}, command, decision.record, nil, nil, scratch)
+ testing.expect(t, fenced.status.reason == .Invalid && fenced_stamp.revision == 0 && head.revision == 2)
+ summary, inspected = inspect(&owner, token, h.identity, 2, committed.digest)
+ testing.expect(t, inspected.reason == .None && summary.revision == 2 && summary.digest == committed.digest)
+ old_attempt := head.active[0].key.attempt
+ // Recovery prepares scratch before append checks cursor exhaustion.
+ // The early rejection must wipe that provisional state and keep the fence.
+ saved_cursor := owner.cursor
+ owner.cursor = max(u64)
+ exhausted_recovery, exhausted_recovery_stamp := recover(&owner, token, rebuilt_stamp, head, binding, {now_ms = 2}, scratch)
+ testing.expect(t, exhausted_recovery.status.reason == .Limit && exhausted_recovery.outcome == .Unresolved && exhausted_recovery_stamp == (Stamp{}))
+ testing.expect(t, scratch.revision == 0 && scratch.header.identity.run_id == 0 && scratch.active_n == 0)
+ testing.expect(t, owner.recovery_required && owner.workspace == head && head.revision == 2 && head.active[0].key.attempt == old_attempt)
+ owner.cursor = saved_cursor
+ summary, inspected = inspect(&owner, token, h.identity, 2, committed.digest)
+ testing.expect(t, inspected.reason == .None && summary.revision == 2 && summary.digest == committed.digest)
+ bad_binding := binding
+ bad_binding.identity.run_id += 1
+ denied, denied_stamp := recover(&owner, token, rebuilt_stamp, head, bad_binding, {now_ms = 2}, scratch)
+ testing.expect(t, denied.status.reason != .None && denied_stamp.revision == 0)
+ testing.expect(t, owner.recovery_required && owner.workspace == head && head.revision == 2 && head.active[0].key.attempt == old_attempt)
+ summary, inspected = inspect(&owner, token, h.identity, 2, committed.digest)
+ testing.expect(t, inspected.reason == .None && summary.revision == 2 && summary.digest == committed.digest)
+ // A prepared takeover is still unresolved if its predecessor disappears
+ // before publication; it must not select scratch or release the fence.
+ if !testing.expect(t, posix.renameat(root, "0000000000000007/journal", root, "0000000000000007/held") == .OK) {return}
+ missing_takeover, missing_takeover_stamp := recover(&owner, token, rebuilt_stamp, head, binding, {now_ms = 2}, scratch)
+ restored_takeover := posix.renameat(root, "0000000000000007/held", root, "0000000000000007/journal")
+ if !testing.expect(t, restored_takeover == .OK) {return}
+ testing.expect(t, missing_takeover.status.reason == .Incomplete && missing_takeover.outcome == .Unresolved && missing_takeover_stamp.revision == 0)
+ testing.expect(t, owner.recovery_required && owner.workspace == head && head.revision == 2 && head.active[0].key.attempt == old_attempt && scratch.revision == 0)
+ recovered, recovery_stamp := recover(&owner, token, rebuilt_stamp, head, binding, {now_ms = 2}, scratch)
+ testing.expect(t, recovered.status.reason == .None && recovered.outcome == .Committed && recovery_stamp.revision == 3 && !owner.recovery_required)
+ testing.expect(t, owner.workspace == scratch && scratch.active_n == 1 && scratch.active[0].key.attempt > old_attempt)
+ resolution, resolved = resolve(&owner, token, h.identity, 1, result.digest, 2, committed.digest)
+ testing.expect(t, resolved.reason == .None && resolution == .Selected && resolved.revision == 3)
+ wrong_digest = result.digest
+ wrong_digest[0] ~= 1
+ resolution, resolved = resolve(&owner, token, h.identity, 1, wrong_digest, 2, committed.digest)
+ testing.expect(t, resolved.reason == .None && resolution == .Conflict)
+ resolution, resolved = resolve(&owner, token, h.identity, 3, recovered.digest, 5, committed.digest)
+ testing.expect(t, resolved.reason == .Invalid && resolution == .Unresolved)
+
+ head, rebuilt_stamp, rebuilt = rebuild(&owner, token, h, binding, 3, recovered.digest, nil, nil, a, b)
+ testing.expect(t, rebuilt.reason == .None && head != nil && rebuilt_stamp.revision == 3 && owner.recovery_required)
+
+ // Resolution is metadata only and must fail closed on a damaged selected
+ // image, even when the caller presents the formerly valid initial digest.
+ wrong_identity := h.identity
+ wrong_identity.policy[0] ~= 1
+ initial_resolution, initial_status = resolve_initial(&owner, token, wrong_identity, result.digest)
+ testing.expect(t, initial_resolution == .Unresolved && initial_status.reason == .Identity_Mismatch)
+ initial_resolution, initial_status = resolve_initial(&owner, token + 1, h.identity, result.digest)
+ testing.expect(t, initial_resolution == .Unresolved && initial_status.reason == .Ownership_Lost)
+ file := posix.openat(root, "0000000000000007/journal", {.RDWR})
+ if !testing.expect(t, file >= 0) {return}
+ defer posix.close(file)
+ original: [1]u8
+ if !testing.expect(t, io_pread(i32(file), &original[0], 1, HEADER_BYTES) == 1) {return}
+ damaged := original
+ damaged[0] ~= 1
+ if !testing.expect(t, io_pwrite(i32(file), &damaged[0], 1, HEADER_BYTES) == 1) {return}
+ initial_resolution, initial_status = resolve_initial(&owner, token, h.identity, result.digest)
+ testing.expect(t, initial_resolution == .Unresolved && initial_status.reason == .Corrupt)
+ resolution, resolved = resolve(&owner, token, h.identity, 1, result.digest, 2, committed.digest)
+ testing.expect(t, resolution == .Unresolved && resolved.reason == .Corrupt)
+ if !testing.expect(t, io_pwrite(i32(file), &original[0], 1, HEADER_BYTES) == 1) {return}
+ initial_resolution, initial_status = resolve_initial(&owner, token, h.identity, result.digest)
+ testing.expect(t, initial_resolution == .Selected && initial_status.reason == .None && initial_status.revision == 3)
+}

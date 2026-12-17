@@ -7,7 +7,6 @@ import "core:mem"
 // Private replay primitive. The caller supplies a verified immutable binding and
 // two unpublished, distinct workspaces. A result reader fills a bounded buffer;
 // neither its contents nor a partially replayed workspace confer launch rights.
-@(private)
 Result_Reader :: #type proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (n: int, status: Reason)
 
 @(private)

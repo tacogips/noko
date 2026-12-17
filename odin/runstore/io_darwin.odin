@@ -1,5 +1,14 @@
 package runstore
 
+// A name already checked with no-follow stat lost its binding if it vanishes
+// or becomes a symlink. A directory open also reports ENOTDIR for a substituted
+// non-directory. Other errors do not establish a namespace change.
+@(private)
+checked_open_error :: proc "contextless" (err: i32, directory: bool) -> Reason {
+ if err == 2 || err == 62 || (directory && err == 20) {return .Ownership_Lost}
+ return .IO
+}
+
 // Positioned transfers are private building blocks; they confer no authority to
 // read or publish a journal. The caller owns and validates the descriptor.
 @(private)

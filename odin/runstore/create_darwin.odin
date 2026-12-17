@@ -1,0 +1,85 @@
+package runstore
+
+import rs "../runstate"
+import "core:mem"
+import "core:sys/posix"
+
+// Create permanently reserves the ID before selecting its first sealed image.
+// Any failure after rename is indeterminate and revokes the owner and cursor.
+create :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, out: ^rs.Workspace) -> (result: Commit_Result, stamp: Stamp) {
+ result.status.phase = .Validate
+ active: ^rs.Workspace
+ if owner != nil {active = owner.workspace}
+ // A rejected create must not expose stale provisional output. Preserve the
+ // live head if a caller mistakenly supplies it as the output buffer.
+ defer if result.status.reason != .None && out != nil && out != active {
+  mem.zero_explicit(out, size_of(rs.Workspace))
+  stamp = {}
+ }
+ if reason := validate_owner_binding(owner, token); reason != .None {result.status.reason = reason; return}
+ if out != nil && out == active {result.status.reason = .Invalid; return}
+ invalidate_cursor(owner)
+ if out == nil || binding.plan == nil || binding.identity != header.identity {result.status.reason = .Invalid; return}
+ // A successful selection must be installable. Refuse before reserving the
+ // identifier or publishing an image when no fresh cursor can be issued.
+ if owner.cursor == max(u64) {result.status.reason = .Limit; return}
+ if !rs.create(out, binding.plan, header) {result.status.reason = .Invalid; return}
+ dir, reserved := reserve_directory(owner, token, header.identity.run_id)
+ if reserved.reason != .None {result.status = reserved; return}
+ defer posix.close(posix.FD(dir))
+ result.status.phase = .Stage
+ fd, reason := create_pending(dir, owner.root_device, owner.root_uid)
+ if reason != .None {result.status.reason = reason; return}
+ open := true
+ defer if open {posix.close(posix.FD(fd))}
+ summary, staged := stage_initial(fd, header, native_transfer)
+ if staged != .None {result.status.reason = staged; return}
+ result.revision, result.digest = summary.revision, summary.digest
+ result.status.phase = .Sync
+ if reason = prepare_pending(dir, fd, owner.root_device, owner.root_uid, header, summary); reason != .None {
+  if reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+  result.status.reason = reason; return
+ }
+ meta, ok := fd_metadata(fd)
+ if !ok {result.status.reason = .IO; return}
+ // Close the writer exactly once; reopen and pin the same staged inode for
+ // name validation and the post-selection volume flush.
+ close_result := posix.close(posix.FD(fd))
+ open = false
+ if close_result != .OK {result.status.reason = .IO; return}
+ pinned, pin_reason := reopen_pending(dir)
+ if pin_reason != .None {
+  if pin_reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+  result.status.reason = pin_reason; return
+ }
+ defer posix.close(posix.FD(pinned))
+ current, found := fd_metadata(i32(pinned))
+ name, _ := run_name(header.identity.run_id)
+ raw: [17]u8
+ copy(raw[:16], name[:])
+ if reason = validate_owner_binding(owner, token); reason != .None {
+  owner.poisoned = true; invalidate_cursor(owner); result.status.reason = reason; return
+ }
+ if !found || !same_inode(meta, current) || meta.size != current.size ||
+    !private_named_binding(owner.root_fd, dir, cstring(&raw[0]), .Directory, owner.root_device, owner.root_uid) ||
+    !private_named_binding(dir, i32(pinned), "pending", .Image, owner.root_device, owner.root_uid) {
+  owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Ownership_Lost; return
+ }
+ s: posix.stat_t
+ if posix.fstatat(posix.FD(dir), "journal", &s, {.SYMLINK_NOFOLLOW}) == .OK {result.status.reason = .Stale; return}
+ if io_errno()^ != 2 {result.status.reason = .IO; return}
+ result.status.phase = .Select
+ if posix.renameat(posix.FD(dir), "pending", posix.FD(dir), "journal") != .OK {
+  owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return
+ }
+ if posix.fsync(posix.FD(dir)) != .OK || posix.fcntl(posix.FD(pinned), transmute(posix.FCNTL_Cmd)i32(51)) != 0 {
+  owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return
+ }
+ result.status.phase = .Acknowledge
+ stamp, reason = install_cursor(owner, token, i32(posix.getpid()), out, summary)
+ if reason != .None {owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return}
+ owner.plan = binding.plan
+ owner.recovery_required = false
+ result.status.revision = summary.revision
+ return
+}

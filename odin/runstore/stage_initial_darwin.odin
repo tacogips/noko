@@ -1,0 +1,25 @@
+package runstore
+
+import rs "../runstate"
+
+// Write and reread a revision-one candidate through the pinned descriptor.
+// The caller must create an empty, exclusive private file and verify its size,
+// binding and durability before publishing. This helper grants no authority.
+@(private)
+stage_initial :: proc(fd: i32, header: rs.Header, transfer: Transfer) -> (summary: Summary, reason: Reason) {
+ if fd < 0 || transfer == nil {return {}, .Invalid}
+ bytes, ok := encode_header(header)
+ if !ok {return {}, .Invalid}
+ digest: Digest
+ copy(digest[:], bytes[112:144])
+ seal, valid := encode_seal(1, digest)
+ if !valid {return {}, .Invalid}
+ if _, written := transfer_all(fd, bytes[:], 0, true, transfer); !written {return {}, .IO}
+ if _, written := transfer_all(fd, seal[:], HEADER_BYTES, true, transfer); !written {return {}, .IO}
+ read_header: [HEADER_BYTES]u8
+ read_seal: [SEAL_BYTES]u8
+ if _, read := transfer_all(fd, read_header[:], 0, false, transfer); !read {return {}, .IO}
+ if _, read := transfer_all(fd, read_seal[:], HEADER_BYTES, false, transfer); !read {return {}, .IO}
+ if read_header != bytes || read_seal != seal {return {}, .Corrupt}
+ return {identity = header.identity, revision = 1, digest = digest}, .None
+}
