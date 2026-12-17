@@ -1,0 +1,163 @@
+#+build darwin
+package runhost
+
+// Test-only crash/clock driver support, compiled only into the
+// fixture driver under odin/runhost/tests/driver with
+// -define:RUNHOST_DRIVER=true. Production builds exclude every
+// declaration in this file: no runtime switch exists in release.
+
+RUNHOST_DRIVER :: #config(RUNHOST_DRIVER, false)
+
+import fr "../flowrun"
+import "core:os"
+	import "core:strings"
+import "core:sys/posix"
+
+@(private)
+driver_import_anchor :: proc() {
+	_ = fr.native_now_ms
+	_ = os.get_env_alloc
+	_ = posix.getpid
+	_ = strings.index
+}
+
+when RUNHOST_DRIVER {
+
+	foreign import driver_libc "system:c"
+
+	@(default_calling_convention = "c")
+	foreign driver_libc {
+		@(link_name = "_exit")
+		driver__exit :: proc(code: i32) ---
+	}
+
+	driver_point_name :: proc(point: Barrier_Point) -> string {
+		switch point {
+		case .After_Create: return "after_create"
+		case .After_Reserve: return "after_reserve"
+		case .After_Dispatch: return "after_dispatch"
+		case .After_Result_Sync: return "after_result_sync"
+		case .After_Receipt_Commit: return "after_receipt_commit"
+		}
+		return ""
+	}
+
+	driver_hit_count: [8]int
+
+	driver_barrier :: proc(ctx: rawptr, point: Barrier_Point) {
+		_ = ctx
+		want := os.get_env_alloc("RH_CRASH_POINT", context.allocator)
+		if want == "" {
+			return
+		}
+		// Optional ":N" suffix stops at the Nth hit of this point
+		// (1-based), so a crash can target e.g. the agent receipt
+		// rather than an earlier literal receipt.
+		base := want
+		occur := 1
+		if colon := strings.index(want, ":"); colon >= 0 {
+			base = want[:colon]
+			n, ok := parse_small_uint(want[colon + 1:])
+			if !ok {
+				return
+			}
+			occur = n
+		}
+		if base != driver_point_name(point) {
+			return
+		}
+		idx := int(point)
+		if idx < 0 || idx >= len(driver_hit_count) {
+			return
+		}
+		driver_hit_count[idx] += 1
+		if driver_hit_count[idx] == occur {
+			driver__exit(42)
+		}
+	}
+
+	parse_small_uint :: proc(s: string) -> (int, bool) {
+		if len(s) == 0 || len(s) > 3 {
+			return 0, false
+		}
+		v := 0
+		for i in 0 ..< len(s) {
+			if s[i] < '0' || s[i] > '9' {
+				return 0, false
+			}
+			v = v * 10 + int(s[i] - '0')
+		}
+		return v, v > 0
+	}
+
+	driver_header :: proc() -> (start_ms: u64, deadline_ms: u64, ok: bool) {
+		root := os.get_env_alloc("RH_STORE", context.allocator)
+		id_s := os.get_env_alloc("RH_RUN_ID", context.allocator)
+		if root == "" || id_s == "" {
+			return 0, 0, false
+		}
+		id, id_ok := canonical_run_id(id_s)
+		if !id_ok {
+			return 0, 0, false
+		}
+		idname := id_hex(id)
+		hname_arr: [18]u8
+		copy(hname_arr[:2], "h-")
+		copy(hname_arr[2:], idname[:])
+		buf: [512]u8
+		n := copy(buf[:], root)
+		if n + 1 + 18 + 8 >= len(buf) {
+			return 0, 0, false
+		}
+		buf[n] = '/'
+		n += 1
+		n += copy(buf[n:], string(hname_arr[:]))
+		buf[n] = '/'
+		n += 1
+		n += copy(buf[n:], "binding")
+		data, err := os.read_entire_file(string(buf[:n]), context.allocator)
+		if err != nil || len(data) != BINDING_BYTES {
+			return 0, 0, false
+		}
+		defer delete(data, context.allocator)
+		header, _, _, dok := decode_binding(data)
+		if !dok {
+			return 0, 0, false
+		}
+		return header.start_ms, header.deadline_ms, true
+	}
+
+	driver_now_ms :: proc(ctx: rawptr) -> (u64, bool) {
+		_ = ctx
+		mode := os.get_env_alloc("RH_FAKE_NOW", context.allocator)
+		if mode == "exact" || mode == "regress" {
+			// The exact expiry instant must not overflow the
+			// addition: deadline is bounded by MAX_DEADLINE_MS
+			// and start is a real monotonic reading; fall back
+			// to the native clock if the sum would wrap.
+			start, deadline, ok := driver_header()
+			if ok {
+				if mode == "exact" {
+					if start <= max(u64) - deadline {
+						return start + deadline, true
+					}
+				} else if start > 0 {
+					return start - 1, true
+				}
+			}
+			return fr.native_now_ms(), true
+		}
+		uuid, ok := fr.native_boot_uuid()
+		_ = uuid
+		return fr.native_now_ms(), ok
+	}
+
+	driver_boot_uuid :: proc(ctx: rawptr) -> ([16]u8, bool) {
+		_ = ctx
+		uuid, ok := fr.native_boot_uuid()
+		if ok && os.get_env_alloc("RH_FAKE_BOOT", context.allocator) == "1" {
+			uuid[0] ~= 0xff
+		}
+		return uuid, ok
+	}
+}

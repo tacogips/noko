@@ -58,11 +58,13 @@ Completion :: struct {
 // `out`, `n` and `status` and then publish them with job_complete; nothing else.
 Job :: struct {
 	owner:  ^Runner,
+	grant:  ^Grant, // per-job authority when set (effect pool); nil falls back to Runner.grant
 	used:   bool, // coordinator only
 	eff:    Effect,
 	done:   u32, // atomic: 0 running, 1 published
 	status: Status,
 	n:      int,
+	verified: bool, // durable evidence: set only by job_complete on Ok within bounds
 	out:    [MAX_TEXT_BYTES]u8,
 	handle: rawptr, // host owned (thread record)
 }
@@ -146,7 +148,25 @@ job_complete :: proc(job: ^Job, status: Status, data: []u8) {
 	}
 	job.n = n
 	job.status = st
+	job.verified = st == .Ok
 	intrinsics.atomic_store_explicit(&job.done, 1, .Release)
+}
+
+// Verified adapter evidence: the worker published Ok within bounds. Callers
+// must still check text validity before treating bytes as successful text.
+job_verified :: proc(job: ^Job) -> bool {
+	return job != nil && job.verified && job.status == .Ok && job.n >= 0 && job.n <= MAX_TEXT_BYTES
+}
+
+// Full caller-authority validation used by every host before any effect.
+grant_valid :: proc(g: ^Grant) -> bool {
+	if g == nil {
+		return false
+	}
+	return abs_path_ok(g.executable, MAX_PATH_BYTES) &&
+	       abs_path_ok(g.working_dir, MAX_WORKDIR_BYTES) &&
+	       abs_path_ok(g.home, MAX_HOME_BYTES) &&
+	       (len(g.model) == 0 || model_ok(g.model))
 }
 
 job_stop_requested :: proc(job: ^Job) -> bool {

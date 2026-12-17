@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""Focused checks for odin/runhost (durable workflow commands).
+
+Run from anywhere inside the pinned mise environment, foreground, to exit:
+
+    mise exec -- python odin/runhost/check.py
+
+Every stage runs to terminal exit with its complete log under
+.raven/runhost/check.XXXX; a failed stage exits 1 and no stage is skipped
+silently. Offline: the scripted Claude fixture only, no provider, network
+or credential. Scratch lives under .raven; ODIN_BUILD_ROOT is pointed at a
+private subdirectory of the check work dir so the flowrun CLI suite's
+scratch stays inside it. Approved inputs (design.md, design-review.md,
+proofs/Runhost.lean) are only hashed/audited, never written.
+"""
+import copy
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PKG = ROOT / "odin" / "runhost"
+(ROOT / ".raven" / "runhost").mkdir(parents=True, exist_ok=True)
+WORK = Path(tempfile.mkdtemp(prefix="check-", dir=ROOT / ".raven" / "runhost"))
+(WORK / "builds").mkdir(parents=True, exist_ok=True)
+ENV = {**os.environ, "ODIN_BUILD_ROOT": str(WORK / "builds")}
+
+results = []
+SEED = 12345
+SPEC = PKG / "model.qnt"
+state = {}
+
+
+def stage(name, argv, log_name=None):
+    log = WORK / f"{log_name or name}.log"
+    print(f"== {name}: {' '.join(str(a) for a in argv)}", flush=True)
+    with log.open("w") as fh:
+        r = subprocess.run([str(a) for a in argv], stdout=fh,
+                           stderr=subprocess.STDOUT, env=ENV, cwd=ROOT)
+    ok = r.returncode == 0
+    results.append((name, ok, r.returncode, str(log)))
+    print(f"   exit={r.returncode} log={log} {'ok' if ok else 'FAILED'}", flush=True)
+    return ok
+
+
+def note(stage_name, ok, what):
+    log = WORK / f"{stage_name}.note-{len(results):03d}.log"
+    log.write_text(what + "\n")
+    results.append((stage_name, ok, 0 if ok else 1, str(log)))
+    print(f"   {'ok' if ok else 'FAILED'}: {what}", flush=True)
+    return ok
+
+
+def find_quint():
+    """A standalone Mach-O quint 0.35.0 ahead of any Node shim."""
+    magics = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
+    for entry in ENV.get("PATH", "").split(os.pathsep):
+        path = Path(entry) / "quint"
+        if not (path.is_file() and os.access(path, os.X_OK)):
+            continue
+        real = path.resolve()
+        try:
+            with open(real, "rb") as handle:
+                head = handle.read(4)
+        except OSError:
+            continue
+        if head not in magics:
+            continue
+        try:
+            out = subprocess.run([str(real), "--version"], capture_output=True,
+                                 text=True, timeout=60).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if "0.35.0" in out:
+            return real
+    return None
+
+
+def stage_tools():
+    quint = find_quint()
+    if quint is None:
+        return note("tools", False, "no standalone Mach-O quint 0.35.0 on PATH")
+    ENV["PATH"] = str(quint.parent) + os.pathsep + ENV.get("PATH", "")
+    state["quint"] = quint
+    ok = note("tools", True, f"quint {quint}")
+    raven = ROOT / ".raven" / "raven"
+    ok = note("tools-raven", raven.is_file() and os.access(raven, os.X_OK),
+              f"pinned raven {raven}") and ok
+    return ok
+
+
+def stage_quint_test():
+    out = WORK / "directed"
+    out.mkdir(exist_ok=True)
+    quint = state.get("quint")
+    if quint is None:
+        return note("quint-test", False, "quint binary missing (tools stage failed)")
+    ok = stage("quint-test", [quint, "test", SPEC, "--match", "_run$", "--backend", "rust",
+                              f"--seed={SEED}", "--out-itf", f"{out}/{{test}}.itf.json"])
+    found = sorted(out.glob("*_run.itf.json"))
+    want = {"happy_run", "noack_run", "crash_after_start_run", "crash_reserved_run",
+            "stale_reply_run", "refuse_start_run", "double_consume_run", "cancel_run",
+            "lost_reply_run", "fanout_run", "expiry_run", "takeover_run"}
+    names = {p.name[: -len(".itf.json")] for p in found}
+    state["directed"] = found
+    return note("quint-test-traces", names == want,
+                f"directed traces {sorted(names)}") and ok
+
+
+def stage_random_traces():
+    ok = stage("random-traces", [ROOT / ".raven" / "raven", "quint", "simulate", SPEC,
+                                 "safe", "120", "40", str(SEED)])
+    log = WORK / "random-traces.log"
+    m = re.search(r"^ITF directory (\S+)", log.read_text(), re.M)
+    if not ok or not m:
+        return note("random-traces-count", False, "no ITF directory reported")
+    directory = ROOT / m.group(1)
+    traces = sorted(directory.glob("*.itf.json"))
+    nonempty = []
+    for path in traces:
+        try:
+            states = json.loads(path.read_text())["states"]
+        except (ValueError, KeyError):
+            continue
+        if len(states) >= 2:
+            nonempty.append(path)
+    state["random"] = nonempty
+    return note("random-traces-count", len(traces) == 120 and len(nonempty) == 120,
+                f"{len(nonempty)} nonempty of {len(traces)} traces, seed {SEED}")
+
+
+def itf_value(v):
+    if isinstance(v, dict) and "#bigint" in v:
+        return int(v["#bigint"])
+    if isinstance(v, dict):
+        return {k: itf_value(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [itf_value(x) for x in v]
+    return v
+
+
+def stage_replay():
+    binary = state.get("replay")
+    directed, random = state.get("directed", []), state.get("random", [])
+    if not binary or not directed or not random:
+        return note("replay", False, "replay binary, directed and random traces required")
+    speed = WORK / "replay-speed"
+    if not stage("replay-speed-build", ["odin", "build", PKG / "replay", "-vet",
+                                        "-vet-packages:main,runhost", "-o:speed",
+                                        f"-out:{speed}"]):
+        return False
+    ok = True
+    for mode, exe in (("debug", binary), ("speed", speed)):
+        for kind, traces in (("directed", directed), ("random", random)):
+            good = stage(f"replay-{kind}-{mode}", [exe, *traces])
+            log = WORK / f"replay-{kind}-{mode}.log"
+            want = f"Replayed {len(traces)} traces (runhost) leaks=0 bad_frees=0"
+            good = good and want in log.read_text()
+            ok = note(f"replay-{kind}-{mode}-oracle", good, want) and ok
+    counts = {}
+
+    def hit(name):
+        counts[name] = counts.get(name, 0) + 1
+
+    for path in [*directed, *random]:
+        for s in [itf_value(x) for x in json.loads(path.read_text())["states"]]:
+            hit(f"op:{s['inp']['op']}:{'accepted' if s['acc'] else 'refused'}")
+            if s["st"]["term"]:
+                hit(f"terminal:{s['st']['cause']}")
+            if s["st"]["uncertain"]:
+                hit("uncertain")
+            if s["st"]["launches"] >= 1:
+                hit("launched")
+            if s["st"].get("joined"):
+                hit("joined")
+    (WORK / "coverage.json").write_text(json.dumps(counts, indent=1, sort_keys=True))
+    required = ["op:init:accepted", "op:dispatch:accepted", "op:dispatch:refused",
+                "op:start:accepted", "op:start:refused", "op:reply:accepted",
+                "op:reply:refused", "op:crash:accepted", "op:recover:accepted",
+                "op:stop:accepted", "op:finish:accepted", "op:join:accepted",
+                "op:takeover:accepted", "terminal:succeeded",
+                "terminal:cancelled", "terminal:ambiguous", "terminal:timeout",
+                "uncertain", "launched", "joined"]
+    missing = [n for n in required if counts.get(n, 0) < 1]
+    return note("replay-coverage", not missing,
+                f"coverage missing {missing}" if missing else "all coverage cases hit") and ok
+
+
+def replay_once(name, doc=None, raw=None):
+    binary = state["replay"]
+    path = WORK / "mutants" / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(raw if raw is not None else json.dumps(doc).encode())
+    proc = subprocess.run([str(binary), str(path)], capture_output=True, text=True,
+                          timeout=120, env=ENV)
+    output = proc.stdout + proc.stderr
+    logs = WORK / "replay-logs"
+    logs.mkdir(exist_ok=True)
+    log = logs / f"{name}.log"
+    log.write_text(f"$ {binary} {path}\n{output}\nexit {proc.returncode}\n")
+    return proc.returncode, output
+
+
+def stage_replay_negative():
+    directed = {p.name[: -len(".itf.json")]: p for p in state.get("directed", [])}
+    if "replay" not in state or len(directed) < 9:
+        return note("replay-negative", False, "replay binary and directed traces required")
+
+    def load(name):
+        return json.loads(directed[name].read_text())
+
+    def first_state(trace, pred):
+        for i, s in enumerate(trace["states"]):
+            if pred(itf_value(s)):
+                return i
+        raise KeyError(pred)
+
+    cases = []
+    t = load("happy_run")
+    i = first_state(t, lambda s: s["inp"]["op"] == "start" and s["acc"])
+    real = itf_value(t["states"][i]["st"]["launches"])
+    m = copy.deepcopy(t)
+    m["states"][i]["st"]["launches"] = {"#bigint": str(real + 1)}
+    cases.append(("launches", "happy_run", m, i, "launches", str(real + 1), str(real)))
+
+    i = first_state(t, lambda s: s["inp"]["op"] == "finish" and s["st"]["cause"] == "succeeded")
+    m = copy.deepcopy(t)
+    m["states"][i]["st"]["cause"] = "failed"
+    cases.append(("cause", "happy_run", m, i, "cause", "failed", "succeeded"))
+
+    t = load("stale_reply_run")
+    i = first_state(t, lambda s: s["inp"]["op"] == "reply" and not s["acc"])
+    m = copy.deepcopy(t)
+    m["states"][i]["acc"] = True
+    cases.append(("acc", "stale_reply_run", m, i, "acc", "true", "false"))
+
+    t = load("cancel_run")
+    i = first_state(t, lambda s: s["inp"]["op"] == "stop" and s["acc"])
+    m = copy.deepcopy(t)
+    m["states"][i]["st"]["uncertain"] = False
+    cases.append(("uncertain", "cancel_run", m, i, "uncertain", "false", "true"))
+
+    t = load("crash_after_start_run")
+    i = first_state(t, lambda s: s["inp"]["op"] == "recover" and s["acc"])
+    m = copy.deepcopy(t)
+    m["states"][i]["st"]["launches"] = {"#bigint": "0"}
+    cases.append(("recover-launches", "crash_after_start_run", m, i, "launches", "0", "1"))
+
+    ok = True
+    for field, name, mutated, step, key, want, got in cases:
+        status, out = replay_once(f"{name}.{field}.clean.itf.json", doc=load(name))
+        pristine_ok = status == 0 and "Replayed 1 traces (runhost) leaks=0 bad_frees=0" in out
+        ok = note("replay-negative-pristine", pristine_ok,
+                  f"pristine {name} before {field} control replayed clean") and ok
+        if not pristine_ok:
+            continue
+        status, out = replay_once(f"{name}.{field}.mutant.itf.json", doc=mutated)
+        first = out.splitlines()[0] if out.splitlines() else ""
+        wanted = f"field {key}: expected {want} actual {got}"
+        good = (status == 1 and re.search(rf" step {step} action \w+ kind STATE_MISMATCH", first)
+                and any(line.strip() == wanted for line in out.splitlines()))
+        ok = note("replay-negative", good,
+                  f"{name} mutating {field} at step {step} rejected: {wanted}") and ok
+
+    base = load("happy_run")
+    missing = copy.deepcopy(base)
+    del missing["states"][2]["acc"]
+    extra = copy.deepcopy(base)
+    extra["states"][2]["surplus"] = True
+    unknown = copy.deepcopy(base)
+    unknown["states"][2]["inp"]["op"] = "frobnicate"
+    empty = copy.deepcopy(base)
+    empty["states"] = []
+    outside = copy.deepcopy(base)
+    outside["states"][2]["inp"]["envAttempt"] = {"#bigint": "999"}
+    junk = json.dumps(base).encode() + b" x"
+    for name, kwargs, kind in (
+            ("missing-observation", {"doc": missing}, "DECODE"),
+            ("surplus-variable", {"doc": extra}, "DECODE"),
+            ("unknown-operation", {"doc": unknown}, "DECODE"),
+            ("out-of-alphabet", {"doc": outside}, "DECODE"),
+            ("empty-run", {"doc": empty}, "BAD_TRACE"),
+            ("trailing-junk", {"raw": junk}, "PARSE")):
+        status, out = replay_once(f"happy.{name}.clean.itf.json", doc=base)
+        clean_ok = status == 0 and "Replayed 1 traces (runhost) leaks=0 bad_frees=0" in out
+        ok = note("replay-negative-pristine", clean_ok,
+                  f"clean happy_run before '{name}' control replayed") and ok
+        if not clean_ok:
+            continue
+        status, out = replay_once(f"happy.{name}.mutant.itf.json", **kwargs)
+        good = status == 1 and kind in out
+        ok = note("replay-negative-malformed", good,
+                  f"malformed '{name}' rejected exit 1 kind {kind}") and ok
+    return ok
+
+
+def stage_differential():
+    """Python recomputation of the Lean-spec hash preimages, compared
+    against the goldens asserted by the Odin differential test."""
+    def sha(b):
+        return hashlib.sha256(b).hexdigest()
+
+    def arr32(first):
+        b = bytearray(32)
+        b[0] = first
+        return bytes(b)
+
+    absent = sha(b"\x00")
+    grant = ["/bin/claude", "/tmp", "/tmp", "m-1"]
+    pre = b"\x01" + b"".join(struct.pack("<I", len(f.encode())) + f.encode() for f in grant)
+    fp = hashlib.sha256(pre).digest()
+    tag = b"noko-local-v1/runhost-1/claude-code/deny-all/no-tools"
+    assert len(tag) == 53
+    policy = hashlib.sha256(tag + fp + bytes(16) + struct.pack("<I", 10)
+                            + struct.pack("<Q", 100) + struct.pack("<Q", 1000)
+                            + struct.pack("<Q", 0)).hexdigest()
+    inp = (struct.pack("<Q", 7) + arr32(1) + arr32(2) + struct.pack("<Q", 7)
+           + struct.pack("<I", 3) + struct.pack("<I", 1) + struct.pack("<I", 0)
+           + struct.pack("<I", 0) + struct.pack("<Q", 1) + struct.pack("<I", 5) + arr32(9))
+    assert len(inp) == 140
+    result_name = "r-" + hashlib.sha256(inp).hexdigest()
+    goldens = {
+        "absent": (absent, "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"),
+        "fingerprint": (fp.hex(), "ea379fb853d7fa3058891618e27cf5e8ab5ef6d4c5d2044cce83d6200c6d7f3c"),
+        "policy": (policy, "236c8ac4442eeb3086ae75932c909526856f0870433ae4ef08f8d0cea9034bed"),
+        "result_name": (result_name, "r-338fa33ec0ae097e7da3db366be79890671eb8ab29133fd0a3c04d32c62577db"),
+    }
+    src = (PKG / "runhost_test.odin").read_text()
+    ok = True
+    for name, (got, want) in goldens.items():
+        ok = note("differential", got == want and want in src,
+                  f"{name} python={got} odin-golden={'present' if want in src else 'MISSING'}") and ok
+    return ok
+
+
+def stage_alloc_failure():
+    ok = stage("alloc-failure", ["odin", "test", PKG, "-vet", "-o:none",
+                                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                                 "-define:ODIN_TEST_THREADS=1",
+                                 f"-out:{WORK}/native-alloc"])
+    m = re.search(r"Finished (\d+) tests", (WORK / "alloc-failure.log").read_text())
+    good = ok and m is not None and int(m.group(1)) >= 9
+    return note("alloc-failure-count", good,
+                f"native tests incl. allocation_failure_is_clean: {m.group(1) if m else '?'}")
+
+
+def stage_external_visibility():
+    """External packages see only the public surface (process_main and
+    the two pure decisions): a probe naming process_main compiles,
+    while probes naming internal helpers (advance, Session, walk_root)
+    must fail compilation."""
+    probe_rel = "../../../../odin/runhost"
+    ok_dir = WORK / "probe-ok"
+    ok_dir.mkdir(parents=True, exist_ok=True)
+    (ok_dir / "main.odin").write_text(
+        'package main\nimport runhost "' + probe_rel + '"\n'
+        'main :: proc() { _ = runhost.process_main; _ = runhost.consume_start; _ = runhost.matches_reply }\n')
+    good = stage("visibility-public-probe",
+                 ["odin", "build", ok_dir, "-vet", "-o:none", f"-out:{WORK}/probe-ok-bin"])
+    leak_dir = WORK / "probe-leak"
+    leak_dir.mkdir(parents=True, exist_ok=True)
+    (leak_dir / "main.odin").write_text(
+        'package main\nimport runhost "' + probe_rel + '"\n'
+        'main :: proc() { _ = runhost.advance; _ = runhost.walk_root; _ = runhost.Session }\n')
+    leak_log = WORK / "visibility-leak-probe.log"
+    print(f"== visibility-leak-probe: odin build {leak_dir}", flush=True)
+    with leak_log.open("w") as fh:
+        r = subprocess.run(["odin", "build", str(leak_dir), "-vet", "-o:none",
+                            f"-out:{WORK}/probe-leak-bin"],
+                           stdout=fh, stderr=subprocess.STDOUT, env=ENV, cwd=ROOT)
+    leaked = r.returncode == 0
+    results.append(("visibility-leak-probe", not leaked, r.returncode, str(leak_log)))
+    print(f"   exit={r.returncode} log={leak_log} {'ok' if not leaked else 'FAILED'}", flush=True)
+    return note("visibility-probe", good and not leaked,
+                "public probe compiles; advance/walk_root/Session probe refused") and good
+
+
+def stage_semantic_controls():
+    """Pristine -> single-mutant -> restored controls for the five
+    required semantic mutations (design.md review obligations):
+    missing acknowledgement, stale attempt, double consume, reordered
+    join, and expiry equality. Each mutant must be rejected by replay
+    with a STATE_MISMATCH naming the mutated field; the restored
+    trace must replay clean again."""
+    directed = {p.name[: -len(".itf.json")]: p for p in state.get("directed", [])}
+    if "replay" not in state or len(directed) < 9:
+        return note("semantic-controls", False, "replay binary and directed traces required")
+
+    def load(name):
+        return json.loads(directed[name].read_text())
+
+    def first_state(trace, pred):
+        for i, s in enumerate(trace["states"]):
+            if pred(itf_value(s)):
+                return i
+        raise KeyError(pred)
+
+    def mutate_ack_missing(t):
+        i = first_state(t, lambda s: s["inp"]["op"] == "dispatch" and s["acc"])
+        t["states"][i]["st"]["acks"] = {"#bigint": "1"}
+        return i, "acks", "1", "0"
+
+    def mutate_stale(t):
+        i = first_state(t, lambda s: s["inp"]["op"] == "reply" and not s["acc"])
+        t["states"][i]["acc"] = True
+        return i, "acc", "true", "false"
+
+    def mutate_double_consume(t):
+        i = first_state(t, lambda s: s["inp"]["op"] == "start" and s["acc"])
+        real = itf_value(t["states"][i]["st"]["launches"])
+        t["states"][i]["st"]["launches"] = {"#bigint": str(real + 1)}
+        return i, "launches", str(real + 1), str(real)
+
+    def mutate_join(t):
+        # fanout_run: claim the join landed before both items settled.
+        i = first_state(t, lambda s: s["inp"]["op"] == "join" and s["acc"])
+        t["states"][i - 1]["st"]["joined"] = True
+        return i - 1, "joined", "true", "false"
+
+    def mutate_expiry(t):
+        i = first_state(t, lambda s: s["inp"]["op"] == "start" and s["inp"]["now"] >= s["st"]["deadline"] and not s["acc"])
+        t["states"][i]["acc"] = True
+        return i, "acc", "true", "false"
+
+    cases = [
+        ("missing-ack", "noack_run", mutate_ack_missing),
+        ("stale-attempt", "stale_reply_run", mutate_stale),
+        ("double-consume", "double_consume_run", mutate_double_consume),
+        ("reordered-join", "fanout_run", mutate_join),
+        ("expiry-equality", "expiry_run", mutate_expiry),
+    ]
+    ok = True
+    for label, name, mutate in cases:
+        if name not in directed:
+            ok = note("semantic-controls", False, f"{label}: trace {name} missing") and ok
+            continue
+        base = load(name)
+        status, out = replay_once(f"{name}.semantic.clean.itf.json", doc=base)
+        clean_ok = status == 0 and "Replayed 1 traces (runhost) leaks=0 bad_frees=0" in out
+        ok = note("semantic-pristine", clean_ok, f"{label}: pristine {name} replayed clean") and ok
+        if not clean_ok:
+            continue
+        m = copy.deepcopy(base)
+        step, key, want, got = mutate(m)
+        status, out = replay_once(f"{name}.semantic.{label}.itf.json", doc=m)
+        first = out.splitlines()[0] if out.splitlines() else ""
+        wanted = f"field {key}: expected {want} actual {got}"
+        good = (status == 1 and re.search(rf" step {step} action \w+ kind STATE_MISMATCH", first)
+                and any(line.strip() == wanted for line in out.splitlines()))
+        ok = note("semantic-mutant", good,
+                  f"{label}: mutant {name} at step {step} rejected: {wanted}") and ok
+        if not good:
+            continue
+        status, out = replay_once(f"{name}.semantic.restored.itf.json", doc=base)
+        restored_ok = status == 0 and "Replayed 1 traces (runhost) leaks=0 bad_frees=0" in out
+        ok = note("semantic-restored", restored_ok,
+                  f"{label}: restored {name} replayed clean") and ok
+    return ok
+
+
+def main():
+    WORK.mkdir(parents=True, exist_ok=True)
+    stage("design-proof", ["sh", "scripts/verify-design.sh", "runhost", "check"])
+    stage("deps-runhost", [sys.executable, "-B",
+                           ".agents/skills/odin-package-design/scripts/deps.py",
+                           "odin/runhost", "--require", "odin/flowrun",
+                           "--require", "odin/runstate", "--require", "odin/runstore",
+                           "--forbid", "odin/flowapi", "--forbid", "odin/cmd"])
+    stage("deps-noko", [sys.executable, "-B",
+                        ".agents/skills/odin-package-design/scripts/deps.py",
+                        "odin/cmd/noko", "--require", "odin/runhost",
+                        "--require", "odin/flowrun", "--require", "odin/flowgraph",
+                        "--require", "odin/pdfcli", "--require", "odin/aicli",
+                        "--require", "odin/flowapi"])
+    stage_external_visibility()
+    stage_tools()
+    stage("quint-check", [ROOT / ".raven" / "raven", "quint", "check", SPEC])
+    stage_quint_test()
+    stage("quint-run", [state.get("quint", "quint"), "run", SPEC, "--invariant=safe",
+                        "--max-samples=1000", "--max-steps=40", f"--seed={SEED}",
+                        "--backend", "rust", "--verbosity=1"])
+    stage_random_traces()
+    ok_replay_build = stage("replay-build", ["odin", "build", PKG / "replay", "-vet",
+                                             "-vet-packages:main,runhost",
+                                             f"-out:{WORK}/replay"])
+    if ok_replay_build:
+        state["replay"] = WORK / "replay"
+        stage_replay()
+        stage_replay_negative()
+        stage_semantic_controls()
+    else:
+        note("replay", False, "replay build failed; replay stages cannot run")
+        note("replay-negative", False, "replay build failed; negative controls cannot run")
+    stage_differential()
+    stage_alloc_failure()
+    stage("runstore-native", ["odin", "test", ROOT / "odin/runstore", "-vet", "-o:none",
+                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                              "-define:ODIN_TEST_THREADS=1",
+                              f"-out:{WORK}/runstore-native"])
+    stage("flowrun-native", ["odin", "test", ROOT / "odin/flowrun", "-vet", "-o:none",
+                             "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                             "-define:ODIN_TEST_THREADS=1",
+                             "-custom-attribute:raven_checked,raven_wrap",
+                             f"-out:{WORK}/flowrun-native"])
+    stage("native-debug", ["odin", "test", PKG, "-vet", "-o:none",
+                           "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                           "-define:ODIN_TEST_THREADS=1",
+                           f"-out:{WORK}/native-debug"])
+    stage("native-speed", ["odin", "test", PKG, "-vet", "-o:speed",
+                           "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                           "-define:ODIN_TEST_THREADS=1",
+                           f"-out:{WORK}/native-speed"])
+    ok_debug = stage("build-debug", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
+                                     "-o:none", f"-out:{WORK}/noko-debug"])
+    ok_speed = stage("build-speed", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
+                                     "-o:speed", f"-out:{WORK}/noko-speed"])
+    ok_driver_debug = stage("driver-debug-build",
+                            ["odin", "build", PKG / "tests/driver", "-vet", "-o:none",
+                             "-define:RUNHOST_DRIVER=true", f"-out:{WORK}/driver-debug"])
+    ok_driver_speed = stage("driver-speed-build",
+                            ["odin", "build", PKG / "tests/driver", "-vet", "-o:speed",
+                             "-define:RUNHOST_DRIVER=true", f"-out:{WORK}/driver-speed"])
+    if ok_debug and ok_driver_debug:
+        stage("cli-debug", [sys.executable, "-B", PKG / "tests/check.py",
+                            str(WORK / "noko-debug"), str(WORK / "driver-debug")])
+        stage("flowrun-cli-debug", [sys.executable, "-B",
+                                    ROOT / "odin/flowrun/tests/check.py",
+                                    str(WORK / "noko-debug")])
+    if ok_speed and ok_driver_speed:
+        stage("cli-speed", [sys.executable, "-B", PKG / "tests/check.py",
+                            str(WORK / "noko-speed"), str(WORK / "driver-speed")])
+    failed = [r for r in results if not r[1]]
+    summary = WORK / "summary.log"
+    with summary.open("w") as fh:
+        for name, ok, code, log in results:
+            fh.write(f"{name}: exit={code} log={log} {'ok' if ok else 'FAILED'}\n")
+        fh.write(f"work={WORK}\n")
+    print(f"summary: {summary}")
+    for name, ok, code, log in results:
+        print(f"{name}: exit={code} {'ok' if ok else 'FAILED'} ({log})")
+    if failed:
+        print(f"FAILED stages: {[r[0] for r in failed]}")
+        return 1
+    print("all stages passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

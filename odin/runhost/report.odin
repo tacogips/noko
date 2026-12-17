@@ -1,0 +1,391 @@
+package runhost
+
+// Compact LF-terminated JSON views on stdout (design.md "Command boundary").
+// Fixed field order; unsigned values as decimal strings; hashes lowercase
+// hex; enum names lowercase snake case. No payloads, paths or secrets.
+
+import rs "../runstate"
+import st "../runstore"
+import "core:mem"
+
+@(private)
+cause_name :: proc "contextless" (c: rs.Cause) -> string {
+	switch c {
+	case .None: return "none"
+	case .Succeeded: return "succeeded"
+	case .Failed: return "failed"
+	case .Step_Limit: return "step_limit"
+	case .Timeout: return "timeout"
+	case .Cancelled: return "cancelled"
+	case .Stalled: return "stalled"
+	case .Ambiguous: return "ambiguous"
+	case .Exhausted: return "exhausted"
+	case .Internal: return "internal"
+	case .Out_Of_Memory: return "out_of_memory"
+	}
+	return "none"
+}
+
+@(private)
+disposition_name :: proc "contextless" (d: rs.Disposition) -> string {
+	switch d {
+	case .Absent: return "absent"
+	case .Success: return "success"
+	case .Failure: return "failure"
+	case .Unlaunched: return "unlaunched"
+	case .Uncertain: return "uncertain"
+	}
+	return "absent"
+}
+
+@(private)
+phase_name :: proc "contextless" (p: rs.Active_Phase) -> string {
+	switch p {
+	case .Reserved: return "reserved"
+	case .Dispatched: return "dispatched"
+	}
+	return "reserved"
+}
+
+@(private)
+resolution_name :: proc "contextless" (r: st.Resolution) -> string {
+	switch r {
+	case .Unresolved: return "unresolved"
+	case .Not_Selected: return "not_selected"
+	case .Selected: return "selected"
+	case .Conflict: return "conflict"
+	}
+	return "unresolved"
+}
+
+@(private)
+Builder :: struct {
+	buf: []u8,
+	n:   int,
+	ok:  bool,
+}
+
+@(private)
+bput :: proc(b: ^Builder, s: string) {
+	if !b.ok {
+		return
+	}
+	if b.n + len(s) > len(b.buf) {
+		b.ok = false
+		return
+	}
+	copy(b.buf[b.n:], s)
+	b.n += len(s)
+}
+
+@(private)
+bput_u64 :: proc(b: ^Builder, v: u64) {
+	tmp: [20]u8
+	i := len(tmp)
+	x := v
+	for {
+		i -= 1
+		tmp[i] = u8('0' + x % 10)
+		x /= 10
+		if x == 0 {
+			break
+		}
+	}
+	bput(b, string(tmp[i:]))
+}
+
+@(private)
+bput_qstr :: proc(b: ^Builder, s: string) {
+	bput(b, "\"")
+	bput(b, s)
+	bput(b, "\"")
+}
+
+@(private)
+bput_hex32 :: proc(b: ^Builder, digest: [32]u8) {
+	tmp: [64]u8
+	d := digest
+	n := hex_lower(tmp[:], d[:])
+	bput(b, string(tmp[:n]))
+}
+
+@(private)
+bput_key :: proc(b: ^Builder, key: rs.Key) {
+	// [serial, step, wave, item, attempt] as decimal strings.
+	bput(b, "[\"")
+	bput_u64(b, u64(key.ticket.serial))
+	bput(b, "\",\"")
+	bput_u64(b, u64(key.ticket.step))
+	bput(b, "\",\"")
+	bput_u64(b, u64(key.ticket.wave))
+	bput(b, "\",\"")
+	bput_u64(b, u64(key.ticket.item))
+	bput(b, "\",\"")
+	bput_u64(b, key.attempt)
+	bput(b, "\"]")
+}
+
+@(private)
+bput_key_or_null :: proc(b: ^Builder, key: rs.Key) {
+	if key.ticket.serial == 0 && key.attempt == 0 {
+		bput(b, "null")
+		return
+	}
+	bput_key(b, key)
+}
+
+@(private)
+bput_ref_or_null :: proc(b: ^Builder, ref: rs.Ref) {
+	if ref.size == 0 {
+		bput(b, "null")
+		return
+	}
+	bput(b, "{\"size\":\"")
+	bput_u64(b, u64(ref.size))
+	bput(b, "\",\"hash\":\"")
+	bput_hex32(b, ref.hash)
+	bput(b, "\"}")
+}
+
+@(private)
+bput_terminal :: proc(b: ^Builder, t: rs.Terminal, structural: bool) {
+	bput(b, "{")
+	if structural {
+		bput(b, "\"id\":\"")
+		bput_u64(b, t.identity.run_id)
+		bput(b, "\",\"definition\":\"")
+		bput_hex32(b, t.identity.definition)
+		bput(b, "\",\"policy\":\"")
+		bput_hex32(b, t.identity.policy)
+		bput(b, "\",\"revision\":\"")
+		bput_u64(b, t.revision)
+		bput(b, "\",\"used\":\"")
+		bput_u64(b, u64(t.used))
+		bput(b, "\",\"highest_attempt\":\"")
+		bput_u64(b, t.highest_attempt)
+		bput(b, "\",")
+	}
+	bput(b, "\"cause\":\"")
+	bput(b, cause_name(t.cause))
+	bput(b, "\",\"decisive\":")
+	bput_key_or_null(b, t.decisive)
+	bput(b, ",\"sink\":")
+	bput_ref_or_null(b, t.sink)
+	bput(b, ",\"uncertain\":[")
+	for i in 0 ..< int(t.uncertain_count) {
+		if i > 0 {
+			bput(b, ",")
+		}
+		if i < len(t.uncertain) {
+			bput_key(b, t.uncertain[i])
+		}
+	}
+	bput(b, "]}")
+}
+
+@(private)
+render_view_json :: proc(b: ^Builder, v: View) {
+	bput(b, "{\"id\":\"")
+	bput_u64(b, v.identity.run_id)
+	bput(b, "\",\"definition\":\"")
+	bput_hex32(b, v.identity.definition)
+	bput(b, "\",\"policy\":\"")
+	bput_hex32(b, v.identity.policy)
+	bput(b, "\",\"revision\":\"")
+	bput_u64(b, v.revision)
+	bput(b, "\",\"digest\":\"")
+	bput_hex32(b, v.digest)
+	bput(b, "\",\"used\":\"")
+	bput_u64(b, u64(v.used))
+	bput(b, "\",\"highest_attempt\":\"")
+	bput_u64(b, v.highest_attempt)
+	bput(b, "\",\"active\":[")
+	for i in 0 ..< v.active_count {
+		if i > 0 {
+			bput(b, ",")
+		}
+		a := v.active[i]
+		bput(b, "{\"key\":")
+		bput_key(b, a.key)
+		bput(b, ",\"phase\":\"")
+		bput(b, phase_name(a.phase))
+		bput(b, "\",\"reservation_revision\":\"")
+		bput_u64(b, a.reservation_revision)
+		bput(b, "\",\"dispatch_revision\":\"")
+		bput_u64(b, a.dispatch_revision)
+		bput(b, "\",\"last_progress_ms\":\"")
+		bput_u64(b, a.last_progress_ms)
+		bput(b, "\"}")
+	}
+	bput(b, "],\"receipts\":[")
+	for i in 0 ..< v.receipt_count {
+		if i > 0 {
+			bput(b, ",")
+		}
+		r := v.receipts[i]
+		bput(b, "{\"key\":")
+		// Receipt rows carry ticket plus its final attempt as the key.
+		bput_key(b, rs.Key{identity = v.identity, ticket = r.ticket, attempt = r.attempt})
+		bput(b, ",\"revision\":\"")
+		bput_u64(b, r.revision)
+		bput(b, "\",\"disposition\":\"")
+		bput(b, disposition_name(r.disposition))
+		bput(b, "\",\"failure\":\"")
+		bput(b, cause_name(r.failure))
+		bput(b, "\",\"output\":")
+		if r.disposition == .Success {
+			bput_ref_or_null(b, r.output)
+		} else {
+			bput(b, "null")
+		}
+		bput(b, "}")
+	}
+	bput(b, "],\"terminal\":")
+	if v.has_terminal {
+		bput_terminal(b, v.terminal, false)
+	} else {
+		bput(b, "null")
+	}
+	bput(b, "}\n")
+}
+
+@(private)
+render_structural_json :: proc(b: ^Builder, s: st.Summary) {
+	bput(b, "{\"id\":\"")
+	bput_u64(b, s.identity.run_id)
+	bput(b, "\",\"revision\":\"")
+	bput_u64(b, s.revision)
+	bput(b, "\",\"digest\":\"")
+	bput_hex32(b, s.digest)
+	bput(b, "\",\"terminal\":")
+	if s.terminal.cause == .None {
+		// Non-terminal structural fallback: there is no terminal
+		// object to describe. Emit null, never a zeroed shell.
+		bput(b, "null")
+	} else {
+		bput_terminal(b, s.terminal, true)
+	}
+	bput(b, ",\"verification\":\"structural\"}\n")
+}
+
+@(private)
+exit_for_report :: proc(out: ^Report) -> int {
+	switch out.kind {
+	case .Error:
+		if report_code(out) == "usage" {
+			return 2
+		}
+		return 1
+	case .Pending_Cancel:
+		return 1
+	case .Structural_Report:
+		return 1
+	case .View_Report:
+		if out.op == .Status {
+			return 0
+		}
+		cause := rs.Cause.None
+		if out.view.has_terminal {
+			cause = out.view.terminal.cause
+		}
+		if out.op == .Cancel {
+			return 0 if cause == .Cancelled else 1
+		}
+		#partial switch cause {
+		case .Succeeded: return 0
+		case .Cancelled: return 130
+		case .Timeout: return 124
+		case:
+			return 1
+		}
+	case .None:
+		return 1
+	}
+	return 1
+}
+
+@(private)
+write_error_line :: proc(out: ^Report, platform: Platform) -> bool {
+	// `noko: workflow VERB: CODE` plus LF; unknown commits append the exact
+	// predecessor and proposed coordinates on the same line.
+	b: Builder
+	buf: [256]u8
+	b.buf = buf[:]
+	b.ok = true
+	bput(&b, "noko: workflow ")
+	bput(&b, out.verb)
+	bput(&b, ": ")
+	bput(&b, report_code(out))
+	if out.has_unknown {
+		bput(&b, " id=")
+		bput_u64(&b, out.unknown_id)
+		bput(&b, " previous=")
+		if out.unknown_has_prev {
+			bput_u64(&b, out.unknown_prev_rev)
+			bput(&b, ":")
+			bput_hex32(&b, out.unknown_prev_digest)
+		} else {
+			bput(&b, "none")
+		}
+		bput(&b, " proposed=")
+		bput_u64(&b, out.unknown_prop_rev)
+		bput(&b, ":")
+		bput_hex32(&b, out.unknown_prop_digest)
+		if out.has_resolution {
+			bput(&b, " resolution=")
+			bput(&b, resolution_name(out.unknown_resolution))
+		}
+	}
+	bput(&b, "\n")
+	if !b.ok {
+		return false
+	}
+	return platform.write(platform.ctx, .Err, string(b.buf[:b.n]))
+}
+
+// Render a report and return the process exit code. Reporting never reruns
+// work and never mutates the journal.
+@(private)
+render_report :: proc(out: ^Report, platform: Platform, a: mem.Allocator) -> int {
+	code := exit_for_report(out)
+	switch out.kind {
+	case .Error:
+		_ = write_error_line(out, platform)
+		return code
+	case .Pending_Cancel:
+		if !platform.write(platform.ctx, .Out, "{\"cancel\":\"requested\"}\n") {
+			err := out^
+			report_error(&err, "write_failed")
+			_ = write_error_line(&err, platform)
+			return 1
+		}
+		return code
+	case .Structural_Report, .View_Report:
+		buf, err := make([]u8, 1 << 17, a)
+		if err != nil {
+			_ = write_error_line(out, platform)
+			return 1
+		}
+		defer delete(buf, a)
+		b := Builder{buf = buf, ok = true}
+		if out.kind == .View_Report {
+			render_view_json(&b, out.view)
+		} else {
+			render_structural_json(&b, out.summary)
+		}
+		if !b.ok || !platform.write(platform.ctx, .Out, string(buf[:b.n])) {
+			err2 := out^
+			err2.kind = .Error
+			report_error(&err2, "write_failed")
+			_ = write_error_line(&err2, platform)
+			return 1
+		}
+		if out.kind == .Structural_Report {
+			_ = write_error_line(out, platform)
+		}
+		return code
+	case .None:
+		return 1
+	}
+	return 1
+}

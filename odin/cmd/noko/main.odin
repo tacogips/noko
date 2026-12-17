@@ -13,6 +13,7 @@ import flowapi "../../flowapi"
 import flowgraph "../../flowgraph"
 import flowrun "../../flowrun"
 import pdfcli "../../pdfcli"
+import runhost "../../runhost"
 
 DISCOVERY :: "\nmore commands:\n  noko pdf --help    read-only local PDF inspection (info, pages, text)\n"
 
@@ -22,6 +23,17 @@ main :: proc() {
 	// stays with flowgraph. Cleanup runs inside process_main before os.exit.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "serve" {
 		os.exit(flowapi.process_main(args[3:]))
+	}
+	// Durable verbs branch before the workflow fallback: status/cancel/
+	// resume always, and run only with a leading --store. Every other
+	// `workflow run` tail (including `run --help` and malformed standalone
+	// tails) stays on the existing standalone runner below.
+	if len(args) >= 3 && args[1] == "workflow" &&
+	   (args[2] == "status" || args[2] == "cancel" || args[2] == "resume") {
+		os.exit(runhost.process_main(args[2], args[3:]))
+	}
+	if len(args) >= 4 && args[1] == "workflow" && args[2] == "run" && args[3] == "--store" {
+		os.exit(runhost.process_main(args[2], args[3:]))
 	}
 	// Exactly `noko workflow run ...` is the local runner.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "run" {
