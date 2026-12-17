@@ -313,10 +313,12 @@ read_input :: proc(path: string, a: mem.Allocator) -> (buf: []u8, n: int, st: In
 		}
 		if got == 0 { break }
 		if c_errno_loc()^ == EINTR { continue }
+		mem.zero_explicit(raw_data(b), len(b))
 		delete(b, a)
 		return nil, 0, .Io
 	}
 	if total > fg.MAX_INPUT_BYTES {
+		mem.zero_explicit(raw_data(b), len(b))
 		delete(b, a)
 		return nil, 0, .Limit
 	}
@@ -480,6 +482,7 @@ run_serve :: proc(path: string, once: bool, strict: bool, check_agent: bool, clo
 		return fail_with("limit", 1)
 	case .Out_Of_Memory:
 		_ = session_prepare(&run.sess, false)
+		if strict { return fail_workflow_code("out_of_memory") }
 		return fail_with("out_of_memory", 1)
 	}
 	detail: fg.Detail
@@ -490,9 +493,21 @@ run_serve :: proc(path: string, once: bool, strict: bool, check_agent: bool, clo
 	if cerr != .None {
 		_ = session_prepare(&run.sess, false)
 		if strict {
-			if detail.n > 0 { return fail_workflow_detail(&detail) }
-			if cerr == .Out_Of_Memory { return fail_workflow_code("out_of_memory") }
-			if cerr == .Rejected { return fail_workflow_code(fg.code_text(fcode)) }
+			// Host errors (mount, secret/token, mismatch) retain the
+			// serve prefix (design.md strict reporting rule 3); only
+			// admission/OOM failures use the workflow prefix (rule 1-2).
+			switch cerr {
+			case .Mount:    return fail_with("mount", 1)
+			case .Bad_Token: return fail_with("secret", 1)
+			case .Mismatch: return fail_with("mismatch", 1)
+			case .Out_Of_Memory:
+				if detail.n > 0 { return fail_workflow_detail(&detail) }
+				return fail_workflow_code("out_of_memory")
+			case .Rejected:
+				if detail.n > 0 { return fail_workflow_detail(&detail) }
+				return fail_workflow_code(fg.code_text(fcode))
+			case .None:
+			}
 			return fail_workflow_code("internal")
 		}
 		switch cerr {

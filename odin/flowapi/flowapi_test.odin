@@ -795,6 +795,28 @@ strict_service_metadata_and_pages :: proc(t: ^testing.T) {
 	deps, st2 := query(t, s, `{"query":"{ dependencies(offset:0,limit:32){fromStep toStep} }"}`)
 	testing.expect_value(t, st2, Exec_Status.Ok)
 	testing.expect_value(t, deps, `{"data":{"dependencies":[{"fromStep":0,"toStep":1},{"fromStep":1,"toStep":2}]}}`)
+	nodes, st3 := query(t, s, `{"query":"{ nodes(offset:0,limit:32){index stepCount} }"}`)
+	testing.expect_value(t, st3, Exec_Status.Ok)
+	testing.expect_value(t, nodes, `{"data":{"nodes":[{"index":0,"stepCount":1},{"index":1,"stepCount":2}]}}`)
+	steps, st4 := query(t, s, `{"query":"{ steps(offset:0,limit:32){index nodeIndex} }"}`)
+	testing.expect_value(t, st4, Exec_Status.Ok)
+	testing.expect_value(t, steps, `{"data":{"steps":[{"index":0,"nodeIndex":0},{"index":1,"nodeIndex":1},{"index":2,"nodeIndex":1}]}}`)
+	// Pagination slices are exact pages of the same frozen rows, and
+	// the step-node association above (step 2 -> node 1) is the row
+	// the node_count copy loop used to truncate to node 0.
+	page, st5 := query(t, s, `{"query":"{ steps(offset:2,limit:1){index nodeIndex} nodes(offset:1,limit:1){index stepCount} }"}`)
+	testing.expect_value(t, st5, Exec_Status.Ok)
+	testing.expect_value(t, page, `{"data":{"steps":[{"index":2,"nodeIndex":1}],"nodes":[{"index":1,"stepCount":2}]}}`)
+	diags, st6 := query(t, s, `{"query":"{ diagnostics(offset:0,limit:32){code stepIndex} }"}`)
+	testing.expect_value(t, st6, Exec_Status.Ok)
+	testing.expect_value(t, diags, `{"data":{"diagnostics":[]}}`)
+	// A conflicting duplicate response name (same alias for two
+	// different root fields) is refused with errors and no data,
+	// while identical-field aliases merge (alias expansion above
+	// in the CLI differential).
+	conflict, st7 := query(t, s, `{"query":"{ x: metadata{nodeCount} x: nodes{index} }"}`)
+	testing.expect_value(t, st7, Exec_Status.Ok)
+	testing.expect_value(t, conflict, `{"errors":[{"message":"Value coercion failed","extensions":{"code":"COERCION"}}]}`)
 }
 
 @(test)

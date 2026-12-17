@@ -93,7 +93,7 @@ inspect_bytes :: proc(data: []u8, a: mem.Allocator) -> (out: []u8, n: int, code:
 		len_out, ok := render_summary(&res, buf, true)
 		if !ok {
 			delete(buf, a)
-			return nil, 0, .Limit
+			return nil, 0, .Internal
 		}
 		return buf, len_out, .None
 	}

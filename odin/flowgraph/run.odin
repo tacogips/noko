@@ -159,7 +159,7 @@ execute :: proc(h: Host, tail: []string, a: mem.Allocator) -> int {
 		}
 		buf: [512]u8
 		n, ok := render_summary(&res, buf[:], r == .Inspect_Strict)
-		if !ok { return fail(h, .Limit) }
+		if !ok { return fail(h, .Internal) }
 		if !h.write(h.ctx, .Out, string(buf[:n])) { return fail(h, .Write_Failed) }
 		return 0
 	}

@@ -214,10 +214,12 @@ host_snapshot_impl :: proc(ctx: rawptr, path: string, a: mem.Allocator, strict: 
 	fdv := fd
 	total, read_ok := read_fill(&fdv, fd_read, buf)
 	if !read_ok {
+		mem.zero_explicit(raw_data(buf), len(buf))
 		delete(buf, a)
 		return Snapshot{status = .Io}
 	}
 	if total > MAX_INPUT_BYTES {
+		mem.zero_explicit(raw_data(buf), len(buf))
 		delete(buf, a)
 		return Snapshot{status = .Limit}
 	}

@@ -57,6 +57,8 @@ snapshot_from_result :: proc(res: ^fg.Read_Result, out: ^Snapshot) {
 	out.max_issues = res.max_issues
 	for i in 0 ..< res.node_count {
 		out.node_steps[i] = res.node_steps[i]
+	}
+	for i in 0 ..< res.step_count {
 		out.step_node[i] = res.step_node[i]
 	}
 	for i in 0 ..< res.edge_count {

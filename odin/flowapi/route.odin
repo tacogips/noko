@@ -57,7 +57,7 @@ route_ex :: proc(tail: []string) -> (r: Route, path: string, strict: bool, check
 route :: proc(tail: []string) -> (r: Route, path: string) {
 	r2, p2, strict, _ := route_ex(tail)
 	if strict {
-		return (.Serve_Once_Strict if r2 == .Serve_Once_Strict else .Serve), p2
+		return (.Serve_Once if r2 == .Serve_Once_Strict else .Serve), p2
 	}
 	return r2, p2
 }

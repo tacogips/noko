@@ -1,12 +1,20 @@
 // Bounded model of the single planhost admission decision
-// (odin/planhost/design.md). One production operation is modeled: open
+// (odin/planhost/design.md). Production operations modeled: open
 // compiles once and admits once under a trusted profile; project then
-// derives the checked numeric view from the admitted owner; release
-// drops it. Four surfaces (validate, inspect, serve, run) and two
-// profiles (agent permission present or absent) observe the same
-// decision for the same fixture bytes. Replay consumes only the decoded
-// inputs (op, surf, fix, prof), drives production ph.open/ph.project,
-// and compares every observable; expected fields never enter the state.
+// derives the checked numeric view from the admitted owner; run drives
+// local.execute once through the run boundary (dispatch count and the
+// projected prompt are observables, derived from the fixture, never
+// assumed: the surface label is recorded and the effect count follows
+// the admitted plan's agent steps); release drops the owner. Four
+// surfaces (validate, inspect, serve, run) and two profiles (agent
+// permission present or absent) observe the same decision for the same
+// fixture bytes. A fifth fixture, revbranch, declares the otherwise
+// (fallback) branch before the equality branch, pinning authored
+// ordinal order in the projection. Replay consumes only the decoded
+// inputs (op, surf, fix, prof), drives production ph.open/ph.project
+// and local.execute, checks both revision and instance digests
+// against independent SHA-256 framing, and compares every observable;
+// expected fields never enter the state.
 module model {
   var op: str
   var surf: str
@@ -23,12 +31,13 @@ module model {
   var maxIssues: int
   var revTag: str
   var dispatches: int
+  var prompt: str
 
   action init = all {
     op' = "init", surf' = "", fix' = "", prof' = "", plan' = "",
     published' = false, diag' = "", hasRelated' = false, entry' = -1,
     edges' = "", stepNodes' = "", nodeUses' = "", maxIssues' = 0,
-    revTag' = "", dispatches' = 0
+    revTag' = "", dispatches' = 0, prompt' = ""
   }
 
   // Fixtures: fanout admits under both profiles; agent admits only with
@@ -37,23 +46,26 @@ module model {
   action open(s: str, f: str, p: str): bool = all {
     plan == "",
     op' = "open", surf' = s, fix' = f, prof' = p,
-    plan' = if (f == "fanout" or (f == "agent" and p == "check")) f else "",
-    published' = (f == "fanout" or (f == "agent" and p == "check")),
+    plan' = if (f == "fanout" or f == "revbranch" or (f == "agent" and p == "check")) f else "",
+    published' = (f == "fanout" or f == "revbranch" or (f == "agent" and p == "check")),
     diag' = if (f == "bad") "schemaInvalidValue"
       else if (f == "dup") "duplicateKey"
       else if (f == "agent" and p == "nocheck") "deniedAgent"
       else "",
     hasRelated' = (f == "dup"),
-    entry' = if (f == "fanout" or (f == "agent" and p == "check")) 0 else -1,
+    entry' = if (f == "fanout" or f == "revbranch" or (f == "agent" and p == "check")) 0 else -1,
     edges' = if (f == "fanout") "0>1,1>2"
+      else if (f == "revbranch") "0>2,0>1"
       else if (f == "agent" and p == "check") "0>1" else "",
     stepNodes' = if (f == "fanout") "0,1,1"
+      else if (f == "revbranch") "0,1,1"
       else if (f == "agent" and p == "check") "0,1" else "",
     nodeUses' = if (f == "fanout") "1,2"
+      else if (f == "revbranch") "1,2"
       else if (f == "agent" and p == "check") "1,1" else "",
-    maxIssues' = if (f == "fanout" or (f == "agent" and p == "check")) 256 else 0,
-    revTag' = if (f == "fanout" or (f == "agent" and p == "check")) f else "",
-    dispatches' = 0
+    maxIssues' = if (f == "fanout" or f == "revbranch" or (f == "agent" and p == "check")) 256 else 0,
+    revTag' = if (f == "fanout" or f == "revbranch" or (f == "agent" and p == "check")) f else "",
+    dispatches' = 0, prompt' = ""
   }
 
   action project = all {
@@ -62,7 +74,7 @@ module model {
     plan' = plan, published' = published, diag' = diag,
     hasRelated' = hasRelated, entry' = entry, edges' = edges,
     stepNodes' = stepNodes, nodeUses' = nodeUses, maxIssues' = maxIssues,
-    revTag' = revTag, dispatches' = 0
+    revTag' = revTag, dispatches' = dispatches, prompt' = prompt
   }
 
   action releasePlan = all {
@@ -70,21 +82,41 @@ module model {
     op' = "release", surf' = "", fix' = "", prof' = "", plan' = "",
     published' = false, diag' = "", hasRelated' = false, entry' = -1,
     edges' = "", stepNodes' = "", nodeUses' = "", maxIssues' = 0,
-    revTag' = "", dispatches' = 0
+    revTag' = "", dispatches' = 0, prompt' = ""
+  }
+
+  // The run boundary: local.execute over the admitted owner. A pure
+  // (fanout/revbranch) plan dispatches zero agents with an empty
+  // prompt; the admitted agent plan dispatches exactly once with the
+  // projected prompt "hi" (the literal predecessor's text).
+  action runStep(s: str): bool = all {
+    plan != "",
+    op' = "run", surf' = s, fix' = fix, prof' = prof,
+    plan' = plan, published' = published, diag' = diag,
+    hasRelated' = hasRelated, entry' = entry, edges' = edges,
+    stepNodes' = stepNodes, nodeUses' = nodeUses, maxIssues' = maxIssues,
+    revTag' = revTag,
+    dispatches' = if (fix == "agent") 1 else 0,
+    prompt' = if (fix == "agent") "hi" else ""
   }
 
   action stepOpen: bool = {
     nondet s = Set("validate", "inspect", "serve", "run").oneOf()
-    nondet f = Set("fanout", "agent", "bad", "dup").oneOf()
+    nondet f = Set("fanout", "agent", "bad", "dup", "revbranch").oneOf()
     nondet p = Set("check", "nocheck").oneOf()
     open(s, f, p)
   }
 
-  action step = any { stepOpen, project, releasePlan }
+  action stepRun: bool = {
+    nondet s = Set("validate", "inspect", "serve", "run").oneOf()
+    runStep(s)
+  }
+
+  action step = any { stepOpen, stepRun, project, releasePlan }
 
   val safe = and {
-    dispatches == 0,
-    Set("", "fanout", "agent").contains(plan),
+    (dispatches != 0) implies (fix == "agent" and dispatches == 1 and prompt == "hi"),
+    Set("", "fanout", "agent", "revbranch").contains(plan),
     published == (plan != ""),
     (plan == "fanout") implies (entry == 0 and edges == "0>1,1>2"
       and stepNodes == "0,1,1" and nodeUses == "1,2" and maxIssues == 256
@@ -102,7 +134,13 @@ module model {
     (op == "init" or op == "release") implies (plan == "" and surf == ""
       and fix == "" and prof == "" and diag == "" and not(hasRelated)
       and entry == -1 and edges == "" and stepNodes == "" and nodeUses == ""
-      and maxIssues == 0 and revTag == ""),
+      and maxIssues == 0 and revTag == "" and prompt == "" and dispatches == 0),
+    (plan == "revbranch") implies (entry == 0 and edges == "0>2,0>1"
+      and stepNodes == "0,1,1" and nodeUses == "1,2" and maxIssues == 256
+      and revTag == "revbranch" and diag == "" and not(hasRelated)),
+    (op == "run" and fix == "agent") implies (dispatches == 1 and prompt == "hi"),
+    (op == "run" and fix != "agent") implies (dispatches == 0 and prompt == ""),
+    (op == "open") implies (prompt == "" and dispatches == 0),
     (op == "project") implies (plan != "" and published)
   }
 
@@ -129,4 +167,20 @@ module model {
     .then(releasePlan)
     .then(open("run", "agent", "nocheck"))
     .expect(not(published) and diag == "deniedAgent" and dispatches == 0)
+
+  run run_boundary_run = init.then(open("run", "fanout", "check"))
+    .expect(published and dispatches == 0 and prompt == "")
+    .then(project).expect(edges == "0>1,1>2" and dispatches == 0)
+    .then(runStep("run"))
+    .expect(dispatches == 0 and prompt == "" and edges == "0>1,1>2")
+    .then(releasePlan).expect(plan == "" and not(published) and prompt == "")
+    .then(open("run", "agent", "check"))
+    .expect(published and plan == "agent" and dispatches == 0)
+    .then(runStep("run"))
+    .expect(dispatches == 1 and prompt == "hi" and edges == "0>1")
+    .then(releasePlan)
+    .then(open("inspect", "revbranch", "nocheck"))
+    .expect(published and edges == "0>2,0>1" and stepNodes == "0,1,1")
+    .then(project).expect(edges == "0>2,0>1")
+    .then(runStep("run")).expect(dispatches == 0 and prompt == "")
 }

@@ -146,10 +146,12 @@ host_snapshot_impl :: proc(ctx: rawptr, path: string, a: mem.Allocator, strict: 
 		}
 		if got == 0 { break }
 		if c_errno_loc()^ == EINTR { continue }
+		mem.zero_explicit(raw_data(buf), len(buf))
 		delete(buf, a)
 		return Snapshot{status = .Io}
 	}
 	if total > MAX_INPUT_BYTES {
+		mem.zero_explicit(raw_data(buf), len(buf))
 		delete(buf, a)
 		return Snapshot{status = .Limit}
 	}

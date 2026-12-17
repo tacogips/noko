@@ -53,7 +53,9 @@ CLAUDE = WORK / "claude"
 CLAUDE.write_text(f"#!{sys.executable}\n" + (ROOT / "odin/flowrun/tests/claude_fixture.py").read_text())
 CLAUDE.chmod(0o755)
 (CLAUDE_HOME / "script.json").write_text(json.dumps(
-    {"rules": [{"prompt": "hi", "action": "reply", "text": "green"}]}))
+    {"rules": [{"prompt": "hi", "action": "reply", "text": "green"},
+               {"prompt": "\u732b\U0001f642seed", "action": "reply", "text": "green"}]},
+    ensure_ascii=False), encoding="utf-8")
 
 failures = []
 checked = [0]
@@ -148,8 +150,65 @@ def serve_once(binpath, label, serve_args, path, query=None, auth=True):
         p.kill()
         rc = p.wait(timeout=10)
     err = p.stderr.read().decode("latin-1")
-    record(label + " exit", rc in (0, 1), f"rc={rc} line={line!r} err={err!r}")
+    # A valid --once serve that announced its URL exits 0 after its
+    # one request; a startup rejection exits 1 with no URL. Accepting
+    # either for either case hid real failures.
+    want_rc = 0 if line else 1
+    record(label + " exit", rc == want_rc, f"rc={rc} want={want_rc} line={line!r} err={err!r}")
     return rc, line, err, status, body
+
+
+def serve_multi(binpath, label, serve_args, path, queries):
+    """One non---once serve instance: announce, run every query against
+    the same frozen snapshot, then terminate the owned process.
+    queries: list of (qlabel, query, auth). Returns {qlabel: (status, body)}."""
+    token = secrets.token_hex(32)
+    proc = subprocess.Popen([str(binpath), "workflow", "serve", *serve_args, path],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, cwd=ROOT, env=ENV)
+    try:
+        proc.stdin.write((token + "\n").encode())
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+    line = proc.stdout.readline().decode("latin-1").strip()
+    results = {}
+    if not line:
+        try:
+            rc = proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            rc = proc.wait(timeout=10)
+        err = proc.stderr.read().decode("latin-1")
+        record(label + " announce", False, f"no URL rc={rc} err={err!r}")
+        return results
+    for qlabel, query, auth in queries:
+        if qlabel == "__replace__":
+            Path(path).write_bytes(query.encode() if isinstance(query, str) else query)
+            results[qlabel] = (None, b"")
+            continue
+        headers = {"Content-Type": "application/json"}
+        if auth:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(line, data=json.dumps({"query": query}).encode(),
+                                     headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                results[qlabel] = (r.status, r.read())
+        except urllib.error.HTTPError as e:
+            results[qlabel] = (e.code, e.read())
+        except Exception as e:
+            results[qlabel] = (None, str(e).encode())
+    proc.terminate()
+    try:
+        rc = proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = proc.wait(timeout=10)
+    err = proc.stderr.read().decode("latin-1")
+    # SIGTERM handler _exit(143); -15 if terminated before install.
+    record(label + " terminate", rc in (-15, 0, 1, 143) and err == "", f"rc={rc} err={err!r}")
+    return results
 
 
 def main():
@@ -239,6 +298,114 @@ def main():
     record("agent-bogus-zero-launch", c == 1 and o == b"" and e.startswith(b"noko: workflow: Schema Unsupported") and launches() == 2,
            f"{c} {o!r} {e!r} launches={launches()}")
 
+    # F2 Role_Conflict: joinStepId collides with the worker step.
+    # The diagnostic must carry the join reference as the primary
+    # location and the worker declaration as the related location,
+    # byte offsets computed from the fixture text here.
+    role_text = fanout.decode().replace('"joinStepId": "end"', '"joinStepId": "each"')
+    role_path = write("f2-role.json", role_text)
+    join_off = role_text.index('"each"', role_text.index('"joinStepId"'))
+    worker_off = role_text.rfind("{", 0, role_text.index('"id": "each"'))
+    role_diag = (f"noko: workflow: Graph Role_Conflict None "
+                 f"$.transitions[0].target.joinStepId@{join_off} related=$.steps[1]@{worker_off}\n").encode()
+    cli(binp, "f2-role-validate", ["workflow", "validate", "--file", role_path], 1, b"", role_diag)
+    cli(binp, "f2-role-inspect-plain", ["workflow", "inspect", role_path], 1, b"", b"noko: workflow: invalid_plan\n")
+    cli(binp, "f2-role-run-grant", ["workflow", "run", "--file", role_path, *grant], 1, b"", role_diag)
+    record("f2-role-zero-launch", launches() == 2, f"launches={launches()}")
+
+    # F2 after a valid early agent step: the whole plan is rejected at
+    # compile time, so even a complete grant launches zero times.
+    early = {"format": "noko-local-v1", "id": "demo", "entryStepId": "pre",
+             "nodes": [{"id": "seed", "kind": "literal", "text": "go"},
+                       {"id": "copy", "kind": "pass"}, {"id": "a", "kind": "agent"}],
+             "steps": [{"id": "pre", "nodeId": "a"}, {"id": "start", "nodeId": "seed"},
+                       {"id": "each", "nodeId": "copy"}, {"id": "end", "nodeId": "copy"}],
+             "transitions": [{"fromStepId": "pre", "target": {"kind": "local", "toStepId": "start"}},
+                             {"fromStepId": "start", "target": {"kind": "fanout", "targetStepId": "each",
+                              "joinStepId": "end", "fanoutDecl": {"items": ["left", "right"], "concurrency": 3}}}]}
+    early_text = json.dumps(early)
+    early_path = write("f2-early-agent.json", early_text)
+    early_off = early_text.index('"concurrency": 3') + len('"concurrency": ')
+    early_diag = f"noko: workflow: Schema Invalid_Value None $.transitions[1].target.fanoutDecl.concurrency@{early_off}\n".encode()
+    cli(binp, "f2-early-validate-check", ["workflow", "validate", "--check-agent", "--file", early_path], 1, b"", early_diag)
+    cli(binp, "f2-early-run-grant", ["workflow", "run", "--file", early_path, *grant], 1, b"", early_diag)
+    cli(binp, "f2-early-run-plain-grant", ["workflow", "run", *grant, early_path], 1, b"", b"noko: workflow run: invalid_plan\n")
+    record("f2-early-zero-launch", launches() == 2, f"launches={launches()}")
+
+    # --check-agent is a read-surface profile; run must reject it as
+    # usage before any snapshot or launch.
+    cli(binp, "run-check-agent-plain-reject", ["workflow", "run", "--check-agent", agent_path], 2, b"", b"noko: workflow run: usage\n")
+    cli(binp, "run-check-agent-strict-reject", ["workflow", "run", "--file", agent_path, "--check-agent"], 2, b"", b"noko: workflow run: usage\n")
+    record("check-agent-run-zero-launch", launches() == 2, f"launches={launches()}")
+
+    # Strict serve without --check-agent rejects the agent fixture at
+    # startup with the full diagnostic (never an HTTP response).
+    rc, line, err, _, _ = serve_once(binp, "agent-serve-strict-nocheck", ["--once", "--file"], agent_path)
+    record("agent-serve-strict-nocheck diag", rc == 1 and line == "" and err.encode() == agent_diag,
+           f"rc={rc} line={line!r} err={err!r}")
+
+    # F3: inherited noko-plan-1, multibyte parameter default used as a
+    # prefix, reversed branch declaration order (otherwise first).
+    f3 = {"format": "noko-plan-1", "id": "r", "entryStepId": "s",
+          "parameters": [{"name": "p", "type": "text", "default": "\u732b\U0001f642"}],
+          "nodes": [{"id": "n", "kind": "literal", "text": "seed"}, {"id": "a", "kind": "agent"},
+                    {"id": "b", "kind": "pass"}, {"id": "c", "kind": "pass"}],
+          "steps": [{"id": "s", "nodeId": "n"},
+                    {"id": "work", "nodeId": "a", "input": {"kind": "prefix", "value": {"param": "p"}}},
+                    {"id": "greenStep", "nodeId": "b"}, {"id": "redStep", "nodeId": "c"}],
+          "transitions": [{"fromStepId": "s", "target": {"kind": "local", "toStepId": "work"}},
+                          {"fromStepId": "work", "target": {"kind": "local", "toStepId": "redStep", "otherwise": True}},
+                          {"fromStepId": "work", "target": {"kind": "local", "toStepId": "greenStep", "equals": "green"}}]}
+    f3_text = json.dumps(f3, ensure_ascii=False)
+    f3_path = write("f3.json", f3_text.encode("utf-8"))
+    f3_rev = hashlib.sha256(f3_text.encode("utf-8")).digest()
+    # Instance framing with one parameter row (bindings.odin
+    # plan_hashes): "noko-instance-1" || revision || be32(count)
+    # then per row be32(len(name))||name || be32(len(value))||value.
+    def _be(n):
+        return struct.pack(">I", n)
+    _h = hashlib.sha256()
+    _h.update(b"noko-instance-1")
+    _h.update(f3_rev)
+    _h.update(_be(1))
+    for _part in ("p", "\u732b\U0001f642"):
+        _b = _part.encode("utf-8")
+        _h.update(_be(len(_b)))
+        _h.update(_b)
+    f3_inst = _h.digest()
+    cli(binp, "f3-validate-check", ["workflow", "validate", "--check-agent", "--file", f3_path], 0,
+        b'{"revision":"' + f3_rev.hex().encode() + b'","instance":"' + f3_inst.hex().encode() + b'","maxIssues":256}\n', b"")
+    cli(binp, "f3-inspect-check", ["workflow", "inspect", "--check-agent", "--file", f3_path], 0,
+        b'{"revision":"' + f3_rev.hex().encode() + b'","instance":"' + f3_inst.hex().encode() +
+        b'","maxIssues":256,"entryStep":0,"nodeCount":4,"stepCount":4,"dependencyCount":3,"diagnosticCount":0}\n', b"")
+    cli(binp, "f3-inspect-plain-denied", ["workflow", "inspect", f3_path], 1, b"", b"noko: workflow: denied\n")
+    c, o, e = run_logged("f3-run-synthetic", [binp, "workflow", "run", *grant, f3_path])
+    record("f3-run-synthetic green via equality branch", c == 0 and o == b"green\n" and e == b"" and launches() == 3,
+           f"{c} {o!r} {e!r} launches={launches()}")
+
+    # Thirteen remaining strict run tokens (six option/value pairs and
+    # the authorization flag) succeed; the plain equivalent agrees.
+    full_opts = [*grant, "--model", "claude-test-1", "--max-steps", "4", "--deadline-ms", "300000"]
+    c, o, e = run_logged("run-strict-13-tokens", [binp, "workflow", "run", "--file", agent_path, *full_opts])
+    record("run-strict-13-tokens", c == 0 and o == b"green\n" and e == b"" and launches() == 4,
+           f"{c} {o!r} {e!r} launches={launches()}")
+    c, o, e = run_logged("run-plain-13-tokens", [binp, "workflow", "run", *full_opts, agent_path])
+    record("run-plain-13-tokens", c == 0 and o == b"green\n" and e == b"" and launches() == 5,
+           f"{c} {o!r} {e!r} launches={launches()}")
+
+    # Canary scan: source-carried secrets never reach diagnostics,
+    # summaries or errors on any surface.
+    canary = dict(agent)
+    canary["bogus"] = "CANARY-SECRET-9173"
+    canary_path = write("canary.json", json.dumps(canary))
+    for label, args in (("canary-validate", ["workflow", "validate", "--file", canary_path]),
+                        ("canary-inspect-plain", ["workflow", "inspect", canary_path]),
+                        ("canary-run-strict", ["workflow", "run", "--file", canary_path])):
+        c, o, e = run_logged(label, [binp, *args])
+        record(label + " no-canary", c == 1 and o == b"" and b"CANARY-SECRET-9173" not in e and b"CANARY" not in o,
+               f"{c} {o!r} {e!r}")
+    record("canary-zero-launch", launches() == 5, f"launches={launches()}")
+
     # Strict argv shapes fail before IO (no snapshot, no launch).
     before = launches()
     cli(binp, "run-strict-help-tail", ["workflow", "run", "--file", fan, "--help"], 2, b"", b"noko: workflow run: usage\n")
@@ -319,6 +486,84 @@ def main():
                f"status={status} body={body!r} err={err!r}")
         rc, line, err, status, body = serve_once(binp, "serve-strict-unauth", ["--once", "--file"], fan, q, auth=False)
         record("serve-strict unauthenticated", status == 401, f"status={status} body={body!r} err={err!r}")
+        # --check-agent on strict serve admits the agent fixture with
+        # digests computed independently from its captured bytes.
+        agent_bytes = Path(agent_path).read_bytes()
+        agent_rev = hashlib.sha256(agent_bytes).digest()
+        rc, line, err, status, body = serve_once(
+            binp, "serve-strict-check-agent", ["--once", "--check-agent", "--file"], agent_path, q)
+        data = json.loads(body)["data"]["metadata"] if body else {}
+        record("serve-strict-check-agent metadata",
+               status == 200 and data.get("revision") == agent_rev.hex()
+               and data.get("instance") == instance_digest(agent_rev).hex() and data.get("nodeCount") == 2,
+               f"status={status} body={body!r} err={err!r}")
+
+        # Full page surface on one frozen instance, including the
+        # post-capture file replacement (F6): after the snapshot is
+        # announced the file is overwritten with a rejected document;
+        # metadata and pages must stay pinned to the captured bytes.
+        frozen = write("frozen.json", fanout)
+        results = serve_multi(binp, "serve-pages", ["--file"], frozen, [
+            ("meta1", q, True),
+            ("nodes1", "{ nodes(offset:0,limit:1){index stepCount} }", True),
+            ("nodes2", "{ nodes(offset:1,limit:1){index stepCount} }", True),
+            ("steps", "{ steps(offset:0,limit:32){index nodeIndex} }", True),
+            ("deps", "{ dependencies(offset:0,limit:32){fromStep toStep} }", True),
+            ("diags", "{ diagnostics(offset:0,limit:32){code stepIndex} }", True),
+            ("alias", "{ a: metadata{nodeCount} b: metadata{stepCount} }", True),
+            ("mutation", "mutation { metadata { nodeCount } }", True),
+            ("badpage", "{ nodes(offset:99,limit:1){index} }", True),
+            ("dupalias", "{ x: metadata{nodeCount} x: nodes{index} }", True),
+            ("__replace__", f2_text, False),
+            ("meta2", q, True),
+            ("steps2", "{ steps(offset:0,limit:32){index nodeIndex} }", True),
+        ])
+        def jdata(key):
+            st, bd = results.get(key, (None, b""))
+            try:
+                return st, json.loads(bd)
+            except Exception:
+                return st, {}
+        st, d = jdata("meta1")
+        record("pages metadata", st == 200 and d["data"]["metadata"]["revision"] == rev.hex()
+               and d["data"]["metadata"]["nodeCount"] == 2 and d["data"]["metadata"]["stepCount"] == 3,
+               f"{st} {d!r}")
+        st, d1 = jdata("nodes1")
+        _, d2 = jdata("nodes2")
+        record("pages nodes paginated", st == 200
+               and d1["data"]["nodes"] == [{"index": 0, "stepCount": 1}]
+               and d2["data"]["nodes"] == [{"index": 1, "stepCount": 2}],
+               f"{d1!r} {d2!r}")
+        st, d = jdata("steps")
+        record("pages steps nodeIndex", st == 200 and d["data"]["steps"] == [
+            {"index": 0, "nodeIndex": 0}, {"index": 1, "nodeIndex": 1}, {"index": 2, "nodeIndex": 1}],
+               f"{st} {d!r}")
+        st, d = jdata("deps")
+        record("pages dependencies", st == 200 and d["data"]["dependencies"] == [
+            {"fromStep": 0, "toStep": 1}, {"fromStep": 1, "toStep": 2}], f"{st} {d!r}")
+        st, d = jdata("diags")
+        record("pages diagnostics empty", st == 200 and d["data"]["diagnostics"] == [], f"{st} {d!r}")
+        st, d = jdata("alias")
+        record("pages aliases expand", st == 200 and d["data"] == {"a": {"nodeCount": 2}, "b": {"stepCount": 3}},
+               f"{st} {d!r}")
+        st, d = jdata("mutation")
+        record("pages mutation refused", "errors" in d and "data" not in d, f"{st} {d!r}")
+        st, d = jdata("badpage")
+        record("pages bad page refused", "errors" in d, f"{st} {d!r}")
+        st, d = jdata("dupalias")
+        record("pages duplicate alias refused", "errors" in d, f"{st} {d!r}")
+        st, d = jdata("meta2")
+        record("pages frozen after file replacement",
+               st == 200 and d["data"]["metadata"]["revision"] == rev.hex(), f"{st} {d!r}")
+        st, d = jdata("steps2")
+        record("pages steps frozen after replacement", st == 200 and d["data"]["steps"] == [
+            {"index": 0, "nodeIndex": 0}, {"index": 1, "nodeIndex": 1}, {"index": 2, "nodeIndex": 1}],
+               f"{st} {d!r}")
+        all_bodies = b"".join(bd for _, bd in results.values())
+        record("pages no canary or source leak", b"CANARY" not in all_bodies
+               and b"fanoutDecl" not in all_bodies and b"left" not in all_bodies, f"{all_bodies[:200]!r}")
+        # A fresh invocation observes the replaced bytes.
+        cli(binp, "frozen-fresh-invocation", ["workflow", "inspect", frozen], 1, b"", b"noko: workflow: invalid_plan\n")
     else:
         say("  SKIP loopback GraphQL: bind(127.0.0.1) is not permitted in this sandbox")
 

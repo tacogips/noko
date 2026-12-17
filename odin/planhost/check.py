@@ -233,9 +233,9 @@ class Check:
             return
         seen = self.coverage([*directed, *random])
         need = {"surf": {"validate", "inspect", "serve", "run"},
-                "fix": {"fanout", "agent", "bad", "dup"},
+                "fix": {"fanout", "agent", "bad", "dup", "revbranch"},
                 "prof": {"check", "nocheck"},
-                "op": {"init", "open", "project", "release"}}
+                "op": {"init", "open", "project", "release", "run"}}
         missing = {k: sorted(v - seen[k]) for k, v in need.items() if v - seen[k]}
         self.note("replay", f"positive coverage over directed+random (missing: {missing})", not missing)
         for mode, exe in binaries.items():
@@ -258,7 +258,7 @@ class Check:
         cases = [
             ("admission-bypass", "denial_run",
              lambda s: s.get("op") == "open" and s.get("fix") == "agent" and s.get("prof") == "nocheck",
-             "planhost.odin",
+             "planhost/planhost.odin",
              "if d = fp.admit(&plan, caps); d.code != .None {",
              "if d = fp.admit(&plan, caps); false {",
              [("plan", "", "agent"), ("published", "false", "true"), ("diag", "deniedAgent", ""),
@@ -266,38 +266,41 @@ class Check:
               ("nodeUses", "", "1,1"), ("maxIssues", "0", "256"), ("revTag", "", "agent")]),
             ("swapped-wave-endpoint", "wave_run",
              lambda s: s.get("op") == "open" and s.get("fix") == "fanout",
-             "view.odin",
+             "planhost/view.odin",
              "dst.edge_to[dst.edge_count] = u32(e.join)",
              "dst.edge_to[dst.edge_count] = u32(e.source)",
              [("edges", "0>1,1>2", "0>1,1>0")]),
             ("lost-related-location", "rejection_run",
              lambda s: s.get("op") == "open" and s.get("fix") == "dup",
-             "planhost.odin",
+             "planhost/planhost.odin",
              "\tif d.code != .None {\n\t\treturn nil, d\n\t}",
              "\tif d.code != .None {\n\t\td.has_related = false\n\t\treturn nil, d\n\t}",
              [("hasRelated", "true", "false")]),
-            ("wrong-projected-node", "denial_run",
-             lambda s: s.get("op") == "open" and s.get("fix") == "agent" and s.get("prof") == "check",
-             "view.odin",
-             "dst.step_node[i] = u32(st.node)",
-             "dst.step_node[i] = 0",
-             [("stepNodes", "0,1", "0,0")]),
+            ("wrong-projected-prompt", "run_boundary_run",
+             lambda s: s.get("op") == "run" and s.get("fix") == "agent",
+             "flowplan/execution.odin",
+             'case .Incoming: return {incoming,""}, {}',
+             'case .Incoming: return {"wrong-prompt",""}, {}',
+             [("prompt", "hi", "wrong-prompt")]),
         ]
         work = self.work / "mutants"
         base = work / "odin" / "planhost"
-        (base / "replay").mkdir(parents=True)
-        (work / "odin" / "flowplan").mkdir(parents=True)
+        work.mkdir(parents=True, exist_ok=True)
         (work / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
-        files = [p for p in PKG.glob("*.odin") if not p.name.endswith("_test.odin")]
-        files.append(PKG / "replay" / "main.odin")
+        # Copy the full replay closure (replay now drives
+        # flowplan/local.execute through flowrun): planhost, flowplan
+        # (incl. local), flowrun, flowgraph and adapter, non-test
+        # sources only, preserving directory shape.
         originals = {}
-        for path in files:
-            rel = path.relative_to(PKG)
-            (base / rel).write_bytes(path.read_bytes())
-            originals[rel] = path.read_bytes()
-        for path in (ROOT / "odin" / "flowplan").glob("*.odin"):
-            if not path.name.endswith("_test.odin"):
-                (work / "odin" / "flowplan" / path.name).write_bytes(path.read_bytes())
+        for sub in ("planhost", "flowplan", "flowrun", "flowgraph", "adapter"):
+            for path in sorted((ROOT / "odin" / sub).rglob("*.odin")):
+                if path.name.endswith("_test.odin"):
+                    continue
+                rel = Path(sub) / path.relative_to(ROOT / "odin" / sub)
+                dest = work / "odin" / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(path.read_bytes())
+                originals[rel] = path.read_bytes()
 
         def run_replay(label, runner, witness):
             log = self.work / f"mutants.{label}.log"
@@ -320,7 +323,7 @@ class Check:
             witness = work / f"{name}.itf.json"
             witness.write_text(json.dumps(witness_doc))
             action = witness_doc["states"][-1]["op"]
-            target = base / rel_name
+            target = work / "odin" / rel_name
             original = originals[Path(rel_name)].decode()
             if original.count(old) != 1:
                 self.note("mutants", f"{name}: mutation anchor not unique in {rel_name}", False)
@@ -377,6 +380,35 @@ class Check:
                                       "--forbid", "odin/flowrun", "--forbid", "odin/flowapi",
                                       "--forbid", "odin/adapter", "--forbid", "vendor/miko",
                                       "--forbid", "odin/cmd"])
+        self.cmd("deps", "planhost-cli", [sys.executable, deps, "odin/planhost/cli",
+                                          "--require", "odin/planhost",
+                                          "--require", "odin/flowplan",
+                                          "--require", "odin/flowplan/local",
+                                          "--require", "odin/flowrun"])
+        self.cmd("deps", "flowgraph", [sys.executable, deps, "odin/flowgraph",
+                                       "--require", "odin/planhost",
+                                       "--require", "odin/flowplan",
+                                       "--forbid", "odin/flowapi", "--forbid", "odin/adapter",
+                                       "--forbid", "vendor/miko"])
+        self.cmd("deps", "flowapi", [sys.executable, deps, "odin/flowapi",
+                                     "--require", "odin/flowgraph",
+                                     "--forbid", "odin/adapter", "--forbid", "vendor/miko"])
+        self.cmd("deps", "cmd-noko", [sys.executable, deps, "odin/cmd/noko",
+                                      "--require", "odin/planhost/cli",
+                                      "--require", "odin/flowapi",
+                                      "--require", "odin/flowgraph",
+                                      "--require", "odin/flowplan"])
+        # Linked-binary surface: record native libraries (otool -L) and
+        # confirm planhost admission symbols are reachable in the debug
+        # binary (design.md: check linked symbols in a debug build).
+        binary = self.work / "noko-debug"
+        status, _ = self.cmd("deps", "build-debug", ["odin", "build", "odin/cmd/noko",
+                                                     "-vet", "-debug", f"-out:{binary}"])
+        if status == 0:
+            self.cmd("deps", "otool", ["otool", "-L", binary], expect=0)
+            _, nm_out = self.cmd("deps", "nm", ["nm", binary], expect=0)
+            self.note("deps", "debug binary reaches planhost.open and cli execute_run",
+                      "_planhost::open" in nm_out and "_cli::execute_run" in nm_out)
 
     def stage_cli(self):
         # Existing differential script builds both modes and covers
@@ -418,6 +450,8 @@ class Check:
             self.stage_native()
             self.stage_deps()
             self.stage_cli()
+        except Exception as exc:  # never let a harness crash read as a pass
+            self.note("harness", f"exception aborted remaining stages: {exc!r}", False)
         finally:
             failures = [r for r in self.records if not r[4]]
             summary = self.work / "summary.log"
@@ -432,7 +466,7 @@ class Check:
             print("\n".join(lines[-3:]), flush=True)
             print(f"summary log: {summary}", flush=True)
             self.cleanup()
-            return code
+        return code
 
 
 if __name__ == "__main__":

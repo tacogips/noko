@@ -156,6 +156,8 @@ read_executable :: proc(data: []u8, mode: Mode, check_agent: bool, res: ^Read_Re
 	res.edge_count = int(view.edge_count)
 	for i in 0 ..< view.node_count {
 		res.node_steps[i] = int(view.node_steps[i])
+	}
+	for i in 0 ..< view.step_count {
 		res.step_node[i] = int(view.step_node[i])
 	}
 	edges: [ph.MAX_PAIRS]Edge
@@ -166,12 +168,26 @@ read_executable :: proc(data: []u8, mode: Mode, check_agent: bool, res: ^Read_Re
 	}
 	unreachable_arr, cyclic_arr: [MAX_STEPS]int
 	_, _, code := run_analysis(res, a, res.entry, res.step_count, edges[:res.edge_count], unreachable_arr[:], cyclic_arr[:])
-	if code == .Out_Of_Memory { return code }
+	if code == .Out_Of_Memory {
+		clear_result(res)
+		detail.diag = {code = .Out_Of_Memory, phase = .Execution}
+		return finish_detail(detail, mode)
+	}
 	if code != .None {
+		clear_result(res)
 		detail.diag = {code = .Internal, phase = .Execution}
 		return finish_detail(detail, mode)
 	}
 	return .None
+}
+
+// Fail closed: no partially populated rows may escape a failed read
+// (design.md "Projection and bounds" / strict reporting rule 1).
+// The caller-owned preview buffer pointer is preserved.
+clear_result :: proc "contextless" (res: ^Read_Result) {
+	pb := res.preview_buf
+	res^ = {}
+	res.preview_buf = pb
 }
 
 @(private)
@@ -236,9 +252,13 @@ read_view :: proc(data: []u8, mode: Mode, check_agent: bool, res: ^Read_Result, 
 		}
 	}
 	if executable {
-		return read_executable(data, mode, check_agent, res, detail, a)
+		code := read_executable(data, mode, check_agent, res, detail, a)
+		if code != .None { clear_result(res) }
+		return code
 	}
-	return read_preview(data, res, a)
+	code := read_preview(data, res, a)
+	if code != .None { clear_result(res) }
+	return code
 }
 
 @(private)
