@@ -122,7 +122,7 @@ ROLES = {
     general theorems and no postulates or sorry. Check .raven/noko-PACKAGE-record.log
     for compilation failures. Return when.approved and payload.findings. Never edit
     correct previously accepted files on a retry.""",
-    "implement": """Terra: implement all production code per approved design. Preserve
+    "implement": """Muse Ember 1.1: implement all production code per approved design. Preserve
     design, review and proofs. Include implementation.md. Address every prior issue.
     A package containing only a design and proofs is the expected starting state.
     Create missing Odin source files directly. Start by writing the production
@@ -136,7 +136,7 @@ ROLES = {
     checkout-hashed build root for scratch, with verification outputs in .raven.
     If interrupted, document exact remaining gaps and leave acceptance false.
     No placeholder or isolated demo can pass.""",
-    "test": """Terra: independently test the actual production code and failure paths.
+    "test": """Muse Ember 1.1: independently test the actual production code and failure paths.
     Add Odin tests, model.qnt (init, step, safe, and named _run tests), replay/ using production decisions, and check.py with
     strict exit status and tests.md. check.py must run Lean/Odin differential cases,
     allocation failures and pristine-mutant-restored controls. Keep proofs fixed.
