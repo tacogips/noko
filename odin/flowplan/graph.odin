@@ -1,0 +1,372 @@
+package flowplan
+
+Node_Index :: distinct u32
+Step_Index :: distinct u32
+Edge_Index :: distinct u32
+Node_Kind :: enum u8 {Literal, Pass, Fail, Agent}
+Step_Role :: enum u8 {Ordinary, Worker, Join}
+Route_Kind :: enum u8 {Finish, Local, Branch, Fanout}
+Projection :: enum u8 {Incoming, Prefix, Constant}
+
+@(private)
+Graph_Code :: enum u8 {
+	None, Missing_Entry, Missing_Node, Unused_Node, Missing_Source, Ambiguous_Route,
+	Invalid_Guard, Missing_Target, Role_Conflict, Invalid_Entry, Unsupported,
+	Cycle, Unreachable, Projection_Limit, Invalid_Policy,
+}
+
+@(private)
+Graph_Error :: struct {
+	code: Graph_Code,
+	offset, related: u32,
+	has_related: bool,
+}
+
+@(private)
+Graph_Node :: struct {
+	kind: Node_Kind,
+	text: Span,
+}
+
+@(private)
+Graph_Step :: struct {
+	node: Node_Index,
+	role: Step_Role,
+	owner: Step_Index, // valid for worker and join
+	route: Route_Kind,
+	first: Edge_Index,
+	projection: Projection,
+	value, advisory: Span,
+	incoming: u32,
+}
+
+@(private)
+Graph_Edge :: struct {
+	source, destination: Step_Index, // destination is the worker for a wave
+	ordinal: u32, // authored order before grouping
+	equals: Span, // nonempty on first branch arm only
+	join: Step_Index,
+	items: [8]Span,
+	count, concurrency: u32,
+}
+
+@(private)
+Graph :: struct {
+	entry: Step_Index,
+	nodes: [128]Graph_Node,
+	steps: [128]Graph_Step,
+	edges: [256]Graph_Edge,
+	n_nodes, n_steps, n_edges: u32,
+	max_issues: u32, // zero means no authored limit and cycles forbidden
+}
+
+#assert(size_of(Graph) <= 64*1024)
+
+@(private)
+Source_Group :: struct {
+	count: u32,
+	ordinals: [2]u32,
+}
+
+@(private)
+resolved_text :: proc(p: ^Preparation, i: u32) -> Span {
+	if p.tokens[i].kind == .Object {return p.references[i]}
+	return token_span(p.tokens[i])
+}
+
+// Only called for decimal tokens already bounded by positive in phase 2.
+@(private)
+validated_uint :: proc(s: ^Schema, i: u32) -> u32 {
+	t := s.tape[i]
+	n: u32
+	for b in s.source[t.start:t.end] {n = 10*n + u32(b-'0')}
+	return n
+}
+
+@(private)
+graph_fault :: proc(s: ^Schema, code: Graph_Code, token: u32, related: u32 = 0) -> Graph_Error {
+	return {code,s.tape[token].start,s.tape[related].start,related != 0}
+}
+
+@(private)
+node_kind :: proc(s: ^Schema, token: u32) -> Node_Kind {
+	switch decoded(s,lookup_member(s,token,"kind")) {
+	case "literal": return .Literal
+	case "pass": return .Pass
+	case "agent": return .Agent
+	case "fail": return .Fail
+	}
+	unreachable()
+}
+
+// Keep both arms until normalizeBranch has established an exclusive pair.
+// Report malformed pairs in authored order, resolve valid pairs equality first.
+@(private)
+group_edges :: proc(p: ^Preparation, g: ^Graph, src: Step_Index, group: Source_Group) -> Graph_Error {
+	if group.count == 0 {return {}}
+	m, s := &p.merged, &p.schema
+	st := &g.steps[src]
+	ord := group.ordinals
+	targets, equal, other: [2]u32
+	wave: [2]bool
+	for i in 0..<group.count {
+		targets[i] = lookup_member(s,m.transitions[ord[i]].token,"target")
+		wave[i] = decoded(s,lookup_member(s,targets[i],"kind")) == "fanout"
+		equal[i] = lookup_member(s,targets[i],"equals")
+		other[i] = lookup_member(s,targets[i],"otherwise")
+	}
+	if g.nodes[st.node].kind == .Fail {
+		return graph_fault(s,.Ambiguous_Route,targets[0],m.nodes.rows[st.node].decl.token)
+	}
+	if group.count == 2 {
+		if wave[0] || wave[1] {return graph_fault(s,.Ambiguous_Route,targets[1],targets[0])}
+		if !(equal[0] != 0 && other[1] != 0 || other[0] != 0 && equal[1] != 0) {
+			return graph_fault(s,.Invalid_Guard,targets[1],targets[0])
+		}
+		if other[0] != 0 {
+			ord[0],ord[1] = ord[1],ord[0]
+			targets[0],targets[1] = targets[1],targets[0]
+			equal[0],equal[1] = equal[1],equal[0]
+		}
+		st.route = .Branch
+	} else if wave[0] {
+		st.route = .Fanout
+	} else {
+		if equal[0] != 0 || other[0] != 0 {return graph_fault(s,.Invalid_Guard,targets[0])}
+		st.route = .Local
+	}
+	st.first = Edge_Index(g.n_edges)
+	for i in 0..<group.count {
+		target := targets[i]
+		dest := lookup_member(s,target,"targetStepId" if wave[i] else "toStepId")
+		idx, found := resolve_record(&m.steps,decoded(s,dest))
+		if !found {return graph_fault(s,.Missing_Target,dest)}
+		edge := &g.edges[g.n_edges]
+		g.n_edges += 1
+		edge.source, edge.destination, edge.ordinal = src, Step_Index(idx), ord[i]
+		if equal[i] != 0 {edge.equals = resolved_text(p,equal[i])}
+		if i == 1 && g.edges[st.first].destination == edge.destination {
+			return graph_fault(s,.Invalid_Guard,dest,lookup_member(s,targets[0],"toStepId"))
+		}
+		if !wave[i] {continue}
+		join := lookup_member(s,target,"joinStepId")
+		j, ok := resolve_record(&m.steps,decoded(s,join))
+		if !ok {return graph_fault(s,.Missing_Target,join)}
+		edge.join = Step_Index(j)
+		if edge.destination == src {return graph_fault(s,.Role_Conflict,dest,m.steps.rows[src].decl.token)}
+		if edge.join == src || edge.join == edge.destination {
+			return graph_fault(s,.Role_Conflict,join,m.steps.rows[edge.join].decl.token)
+		}
+		for step, k in ([2]Step_Index{edge.destination,edge.join}) {
+			row := &g.steps[step]
+			if row.role != .Ordinary {
+				return graph_fault(s,.Role_Conflict,dest if k == 0 else join,m.steps.rows[row.owner].decl.token)
+			}
+			row.role, row.owner = .Worker if k == 0 else .Join, src
+		}
+		decl := lookup_member(s,target,"fanoutDecl")
+		items := lookup_member(s,decl,"items")
+		for item := items+1; item < s.tape[items].next; item = s.tape[item].next {
+			edge.items[edge.count] = resolved_text(p,item)
+			edge.count += 1
+		}
+		edge.concurrency = validated_uint(s,lookup_member(s,decl,"concurrency"))
+	}
+	return {}
+}
+
+// Static arcs include the synthetic worker return. They are used only for
+// analysis. A worker completion is not a second dispatch of the join.
+@(private)
+successors :: proc(g: ^Graph, index: Step_Index, out: ^[2]Step_Index) -> int {
+	st := &g.steps[index]
+	if st.role == .Worker {
+		out[0] = g.edges[g.steps[st.owner].first].join
+		return 1
+	}
+	if st.route == .Finish {return 0}
+	out[0] = g.edges[st.first].destination
+	if st.route == .Branch {
+		out[1] = g.edges[st.first+1].destination
+		return 2
+	}
+	return 1
+}
+
+@(private)
+topology :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
+	queue: [128]Step_Index
+	arcs: [2]Step_Index
+	steps := p.merged.steps.rows[:g.n_steps]
+	if g.max_issues == 0 {
+		degree: [128]u32
+		for _,i in steps {
+			n := successors(g,Step_Index(i),&arcs)
+			for target in arcs[:n] {degree[target] += 1}
+		}
+		tail := 0
+		for _,i in steps {
+			if degree[i] == 0 {queue[tail] = Step_Index(i); tail += 1}
+		}
+		for head := 0; head < tail; head += 1 {
+			n := successors(g,queue[head],&arcs)
+			for target in arcs[:n] {
+				degree[target] -= 1
+				if degree[target] == 0 {queue[tail] = target; tail += 1}
+			}
+		}
+		for row,i in steps {
+			if degree[i] != 0 {return graph_fault(&p.schema,.Cycle,row.decl.token)}
+		}
+	}
+	seen: [128]bool
+	seen[g.entry],queue[0] = true,g.entry
+	tail := 1
+	for head := 0; head < tail; head += 1 {
+		n := successors(g,queue[head],&arcs)
+		for target in arcs[:n] {
+			if seen[target] {continue}
+			seen[target],queue[tail] = true,target
+			tail += 1
+		}
+	}
+	for row,i in steps {
+		if !seen[i] {return graph_fault(&p.schema,.Unreachable,row.decl.token)}
+	}
+	return {}
+}
+
+@(private)
+MAX_PROMPT :: 196633
+
+@(private)
+check_policy :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
+	s := &p.schema
+	steps := g.steps[:g.n_steps]
+	for &st in steps {
+		if st.role == .Worker {st.incoming = 4096}
+		if st.role == .Join {st.incoming = MAX_PROMPT}
+	}
+	// Synchronous monotone max propagation. Every agent resets its output
+	// bound, so even an authorized cycle cannot accumulate a growing prefix.
+	for _ in 0..<g.n_steps {
+		next: [128]u32
+		for st,i in steps {next[i] = st.incoming}
+		for st in steps {
+			if st.route != .Local && st.route != .Branch {continue}
+			node := g.nodes[st.node]
+			bound: u32
+			switch node.kind {
+			case .Literal: bound = node.text.size
+			case .Pass: bound = st.incoming
+			case .Agent: bound = 4096
+			case .Fail: continue
+			}
+			for j in 0..<(2 if st.route == .Branch else 1) {
+				dest := g.edges[st.first+Edge_Index(j)].destination
+				next[dest] = max(next[dest],bound)
+			}
+		}
+		changed := false
+		for &st,i in steps {
+			if next[i] != st.incoming {st.incoming,changed = next[i],true}
+		}
+		if !changed {break}
+	}
+	for st,i in steps {
+		if st.projection == .Prefix && st.value.size > MAX_PROMPT-st.incoming {
+			return graph_fault(s,.Projection_Limit,lookup_member(s,p.merged.steps.rows[i].decl.token,"input"))
+		}
+	}
+	for st,i in steps {
+		if st.advisory.size != 0 && (st.role != .Ordinary || g.nodes[st.node].kind != .Agent || st.route != .Local) {
+			return graph_fault(s,.Invalid_Policy,lookup_member(s,p.merged.steps.rows[i].decl.token,"failurePolicy"))
+		}
+	}
+	return {}
+}
+
+// Phase 4. The graph is private scratch until every pass succeeds.
+@(private)
+resolve_graph :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
+	g^ = {}
+	m, s := &p.merged, &p.schema
+	g.n_nodes,g.n_steps = m.nodes.count,m.steps.count
+	if limit := lookup_member(s,0,"maxIssues"); limit != 0 {g.max_issues = validated_uint(s,limit)}
+	entry, ok := resolve_record(&m.steps,m.entry.decl.id)
+	if !ok {return graph_fault(s,.Missing_Entry,m.entry.decl.token)}
+	g.entry = Step_Index(entry)
+	steps := m.steps.rows[:m.steps.count]
+	used: [128]bool
+	for row,i in steps {
+		token := lookup_member(s,row.decl.token,"nodeId")
+		idx, found := resolve_record(&m.nodes,decoded(s,token))
+		if !found {return graph_fault(s,.Missing_Node,token)}
+		g.steps[i].node = Node_Index(idx)
+		used[idx] = true
+	}
+	for row,i in m.nodes.rows[:m.nodes.count] {
+		if !used[i] {return graph_fault(s,.Unused_Node,lookup_member(s,row.decl.token,"id"))}
+		g.nodes[i].kind = node_kind(s,row.decl.token)
+		if g.nodes[i].kind == .Literal {
+			g.nodes[i].text = resolved_text(p,lookup_member(s,row.decl.token,"text"))
+		}
+	}
+	sources: [256]u32
+	groups: [128]Source_Group
+	for edge,i in m.transitions[:m.edge_count] {
+		token := lookup_member(s,edge.token,"fromStepId")
+		idx, found := resolve_record(&m.steps,decoded(s,token))
+		if !found {return graph_fault(s,.Missing_Source,token)}
+		sources[i] = idx
+	}
+	for idx,i in sources[:m.edge_count] {
+		group := &groups[idx]
+		if group.count == 2 {
+			return graph_fault(s,.Ambiguous_Route,m.transitions[i].token,m.transitions[group.ordinals[0]].token)
+		}
+		group.ordinals[group.count] = u32(i)
+		group.count += 1
+	}
+	for _,i in steps {
+		if err := group_edges(p,g,Step_Index(i),groups[i]); err.code != .None {return err}
+	}
+	for row,i in steps {
+		st := &g.steps[i]
+		if st.route == .Local || st.route == .Branch {
+			for j in 0..<groups[i].count {
+				e := &g.edges[st.first+Edge_Index(j)]
+				if g.steps[e.destination].role != .Ordinary {
+					target := lookup_member(s,m.transitions[e.ordinal].token,"target")
+					return graph_fault(s,.Role_Conflict,lookup_member(s,target,"toStepId"),steps[e.destination].decl.token)
+				}
+			}
+		}
+		kind := g.nodes[st.node].kind
+		if st.role == .Worker && st.route != .Finish ||
+		   st.role == .Join && kind != .Pass && kind != .Agent {
+			return graph_fault(s,.Role_Conflict,row.decl.token,steps[st.owner].decl.token)
+		}
+	}
+	start := g.steps[g.entry]
+	kind := g.nodes[start.node].kind
+	if start.role != .Ordinary || kind != .Literal && kind != .Fail {
+		return graph_fault(s,.Invalid_Entry,m.entry.decl.token,steps[g.entry].decl.token)
+	}
+	for row,i in steps {
+		st := &g.steps[i]
+		if input := lookup_member(s,row.decl.token,"input"); input != 0 {
+			if g.nodes[st.node].kind != .Agent {return graph_fault(s,.Unsupported,input)}
+			tag := decoded(s,lookup_member(s,input,"kind"))
+			if tag != "incoming" {
+				st.projection = .Prefix if tag == "prefix" else .Constant
+				st.value = resolved_text(p,lookup_member(s,input,"value"))
+			}
+		}
+		if policy := lookup_member(s,row.decl.token,"failurePolicy"); policy != 0 {
+			if text := lookup_member(s,policy,"text"); text != 0 {st.advisory = resolved_text(p,text)}
+		}
+	}
+	if err := topology(p,g); err.code != .None {return err}
+	return check_policy(p,g)
+}

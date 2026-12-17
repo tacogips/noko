@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:runstate", "test:agentquota"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:runstate", "test:agentquota"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -255,6 +255,24 @@ python -B odin/flowapi/check.py
 description = "Check local execution, authorization, ticket settlement and ordered joins"
 depends = ["noko:raven", "verify:packages"]
 run = "python -B odin/flowrun/check.py --no-write-tests-md"
+
+[tasks."test:flowplan"]
+description = "Verify compiled plans, local execution and replay against the independent workflow runner"
+depends = ["noko:raven", "verify:packages"]
+run = '''
+set -eu
+sh scripts/verify-design.sh flowplan check
+home=$(.raven/raven home)
+work=$(mktemp -d "$home/flowplan-native.XXXXXXXX")
+for mode in none speed; do
+  odin test odin/flowplan -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode"
+done
+model=odin/flowplan/model.qnt
+.raven/raven quint check "$model"
+RAVEN_RUNNER=odin/flowplan/replay .raven/raven quint test "$model" safe 1000 60 12345
+python -B odin/flowplan/check.py
+sh scripts/verify-design.sh flowplan check
+'''
 
 [tasks."test:agentquota"]
 description = "Verify quota admission, isolated provider adapters and process cleanup"

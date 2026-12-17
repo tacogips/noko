@@ -1,0 +1,188 @@
+package flowplan
+
+import "core:mem"
+
+Plan :: distinct rawptr
+Param_Index :: distinct u32
+Role :: enum u8 {Compute, Assistant, Reviewer}
+Roles :: bit_set[Role;u8]
+Capabilities :: struct {
+	roles: Roles,
+	dependencies: []string,
+	agent: bool,
+}
+
+@(private)
+Stored_Id :: struct {
+	span: Span,
+	at: Location,
+}
+
+@(private)
+Backing :: struct {
+	allocator: mem.Allocator,
+	source, pool: []u8,
+	revision, instance: [32]u8,
+	graph: Graph,
+	workflow: Span,
+	nodes, steps: [128]Stored_Id,
+	roles: [128]Role,
+	deps: [64]Stored_Id,
+	params: [64]Stored_Id,
+	param_sizes: [64]u32,
+	n_deps, n_params: u32,
+}
+
+#assert(size_of(Backing) <= 2*1024*1024)
+
+@(private)
+backing :: proc(p: ^Plan) -> ^Backing {
+	if p == nil {return nil}
+	return (^Backing)(rawptr(p^))
+}
+
+// Borrow the sole owner until all readers and physical jobs have joined.
+release :: proc(p: ^Plan) {
+	b := backing(p)
+	if b == nil {return}
+	p^ = nil
+	a := b.allocator
+	source,pool := b.source,b.pool
+	mem.zero_item(b)
+	free(b,a)
+	mem.zero_slice(pool)
+	delete(pool,a)
+	mem.zero_slice(source)
+	delete(source,a)
+}
+
+@(private)
+store_id :: proc(s: ^Schema, token: u32) -> Stored_Id {
+	return {token_span(s.tape[token]),locate(s,s.tape[token].start)}
+}
+
+@(private)
+add_requirements :: proc(p: ^Preparation, b: ^Backing, obj: u32) -> Diagnostic {
+	s := &p.schema
+	array := lookup_member(s,obj,"requires")
+	if array == 0 {return {}}
+	for i := array+1; i < s.tape[array].next; i = s.tape[i].next {
+		known := false
+		for dep in b.deps[:b.n_deps] {
+			if material(p.pool,dep.span) == decoded(s,i) {known = true; break}
+		}
+		if known {continue}
+		if b.n_deps == len(b.deps) {
+			return {code=.Count_Limit,phase=.Resolution,at=locate(s,s.tape[i].start)}
+		}
+		b.deps[b.n_deps] = store_id(s,i)
+		b.n_deps += 1
+	}
+	return {}
+}
+
+@(private)
+lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
+	s, m := &p.schema, &p.merged
+	b.workflow = token_span(s.tape[lookup_member(s,0,"id")])
+	b.revision, b.instance = p.revision, p.instance
+	b.n_params = s.param_count
+	for i in 0..<b.n_params {
+		b.params[i] = store_id(s,p.param_tokens[i])
+		b.param_sizes[i] = p.values[i].size
+	}
+	for layer in m.order[:m.depth] {
+		if d := add_requirements(p,b,s.layers[layer].definition.token); d.code != .None {return d}
+	}
+	for row,i in m.nodes.rows[:m.nodes.count] {
+		obj := row.decl.token
+		b.nodes[i] = store_id(s,lookup_member(s,obj,"id"))
+		if node_kind(s,obj) == .Agent {
+			role := lookup_member(s,obj,"role")
+			b.roles[i] = .Reviewer if role != 0 && decoded(s,role) == "reviewer" else .Assistant
+		}
+		if d := add_requirements(p,b,obj); d.code != .None {return d}
+	}
+	for row,i in m.steps.rows[:m.steps.count] {
+		b.steps[i] = store_id(s,lookup_member(s,row.decl.token,"id"))
+	}
+	if err := resolve_graph(p,&b.graph); err.code != .None {
+		codes := [?]Code{.None,.Missing_Entry,.Missing_Node,.Unused_Node,.Missing_Source,.Ambiguous_Route,
+		                 .Invalid_Guard,.Missing_Target,.Role_Conflict,.Invalid_Entry,.Unsupported,
+		                 .Cycle,.Unreachable,.Projection_Limit,.Invalid_Policy}
+		d := Diagnostic{code=codes[err.code],phase=.Graph,at=locate(s,err.offset),has_related=err.has_related}
+		if err.has_related {d.related = locate(s,err.related)}
+		return d
+	}
+	return {}
+}
+
+// Publish only after complete validation. The tape and all temporary borrowed
+// strings die here. The retained graph uses dense indices and byte spans only.
+compile :: proc(source: []u8, bindings: []Binding, a: mem.Allocator) -> (Plan,Diagnostic) {
+	if len(source) > 1048576 {return nil,{code=.Limit,phase=.Syntax}}
+	if len(source) == 0 {return nil,{code=.Invalid_Json,phase=.Syntax}}
+	if a.procedure == nil {return nil,{code=.Out_Of_Memory,phase=.Syntax}}
+	d: Diagnostic
+	p, err := prepare(source,bindings,a,&d)
+	if p == nil {
+		if err.phase == .Out_Of_Memory {return nil,{code=.Out_Of_Memory,phase=.Resolution}}
+		return nil,d
+	}
+	defer discard(&p)
+	b, alloc_err := new(Backing,a)
+	if alloc_err != nil {return nil,{code=.Out_Of_Memory,phase=.Resolution}}
+	if problem := lower(p,b); problem.code != .None {
+		mem.zero_item(b)
+		free(b,a)
+		return nil,problem
+	}
+	b.allocator,b.source,b.pool = a,p.schema.source,p.pool
+	p.schema.source,p.pool = nil,nil
+	return Plan(rawptr(b)),{}
+}
+
+export_source :: proc(p: ^Plan, dst: []u8) -> (int,bool) {
+	b := backing(p)
+	if b == nil {return 0,false}
+	if len(dst) < len(b.source) {return len(b.source),false}
+	return copy(dst,b.source),true
+}
+
+admit :: proc(p: ^Plan, caps: Capabilities) -> Diagnostic {
+	b := backing(p)
+	if b == nil {return {code=.Internal,phase=.Admission,at=invalid_plan_location()}}
+	if len(caps.dependencies) > 64 {
+		return {code=.Count_Limit,phase=.Admission,at=external_location(.Caps,-1,false)}
+	}
+	for id,i in caps.dependencies {
+		if !valid_id(id) {return {code=.Invalid_Id,phase=.Admission,at=external_location(.Caps,i,false)}}
+		for prior,j in caps.dependencies[:i] {
+			if prior == id {
+				return {code=.Duplicate_Id,phase=.Admission,at=external_location(.Caps,i,false),
+				        related=external_location(.Caps,j,false),has_related=true}
+			}
+		}
+	}
+	if transmute(u8)caps.roles & ~u8(7) != 0 {
+		loc := Location{root=.Caps}
+		push_segment(&loc,"roles")
+		return {code=.Usage,phase=.Admission,at=loc}
+	}
+	for st,i in b.graph.steps[:b.graph.n_steps] {
+		if b.roles[st.node] not_in caps.roles {return {code=.Denied,denial=.Role,phase=.Admission,at=b.steps[i].at}}
+	}
+	for dep in b.deps[:b.n_deps] {
+		found := false
+		for id in caps.dependencies {
+			if material(b.pool,dep.span) == id {found = true; break}
+		}
+		if !found {return {code=.Denied,denial=.Dependency,phase=.Admission,at=dep.at}}
+	}
+	if !caps.agent {
+		for st,i in b.graph.steps[:b.graph.n_steps] {
+			if b.graph.nodes[st.node].kind == .Agent {return {code=.Denied,denial=.Agent,phase=.Admission,at=b.steps[i].at}}
+		}
+	}
+	return {}
+}
