@@ -8,4 +8,5 @@ trap 'python3 -B -c "import shutil,sys;shutil.rmtree(sys.argv[1])" "$scratch"' E
 mkdir -p .raven
 mise run noko:raven
 mise exec -- python -B scripts/migration/test_queue.py
+mise exec -- python -B scripts/migration/test_verify.py
 mise exec -- python -B scripts/migration/durable.py
