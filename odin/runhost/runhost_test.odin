@@ -551,27 +551,23 @@ bar_index :: proc(bp: ^Bar_Ctx, point: Barrier_Point) -> int {
 	return -1
 }
 
+// Only the trusted fixture parent may be a Raven build-directory link.
+// Store requests themselves still reject symlinks in every component.
+fixture_store :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8, suffix: string) -> string {
+	parent := posix.realpath(".raven", raw_data(buf[:]))
+	if parent == nil {testing.fail_now(t, "cannot resolve Raven fixture directory")}
+	n := len(string(parent))
+	if n + len(suffix) >= len(buf^) {testing.fail_now(t, "fixture path too long")}
+	copy(buf[n:], suffix)
+	buf[n + len(suffix)] = 0
+	if posix.mkdtemp(raw_data(buf[:])) == nil {testing.fail_now(t, "cannot create fixture store")}
+	return string(buf[:n + len(suffix)])
+}
+
 @(test)
 barrier_ordering_literal_run :: proc(t: ^testing.T) {
-	tmpl: [512]u8
-	if posix.getcwd(raw_data(tmpl[:]), len(tmpl)) == nil {
-		testing.expect(t, false)
-		return
-	}
-	n := 0
-	for n < len(tmpl) && tmpl[n] != 0 {
-		n += 1
-	}
-	n += copy(tmpl[n:], "/.raven/rh-barrier-XXXXXX")
-	if posix.mkdtemp(raw_data(tmpl[:])) == nil {
-		testing.expect(t, false)
-		return
-	}
-	root_len := 0
-	for root_len < len(tmpl) && tmpl[root_len] != 0 {
-		root_len += 1
-	}
-	root := string(tmpl[:root_len])
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-barrier-XXXXXX")
 	bp: Bar_Ctx
 	platform := Platform{
 		ctx = &bp, write = bar_write, snapshot = bar_snapshot,
@@ -889,25 +885,8 @@ allocation_failure_run_and_reopen_paths :: proc(t: ^testing.T) {
 		testing.expect(t, fa.live == 0)
 	}
 	// Reopen path against a real completed run in a temp store.
-	tmpl: [512]u8
-	if posix.getcwd(raw_data(tmpl[:]), len(tmpl)) == nil {
-		testing.expect(t, false)
-		return
-	}
-	n := 0
-	for n < len(tmpl) && tmpl[n] != 0 {
-		n += 1
-	}
-	n += copy(tmpl[n:], "/.raven/rh-alloc-XXXXXX")
-	if posix.mkdtemp(raw_data(tmpl[:])) == nil {
-		testing.expect(t, false)
-		return
-	}
-	root_len := 0
-	for root_len < len(tmpl) && tmpl[root_len] != 0 {
-		root_len += 1
-	}
-	root := string(tmpl[:root_len])
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-alloc-XXXXXX")
 	bp: Bar_Ctx
 	platform := Platform{
 		ctx = &bp, write = bar_write, snapshot = bar_snapshot,

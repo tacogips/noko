@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "runhost"
 (ROOT / ".raven" / "runhost").mkdir(parents=True, exist_ok=True)
-WORK = Path(tempfile.mkdtemp(prefix="check-", dir=ROOT / ".raven" / "runhost"))
+WORK = Path(tempfile.mkdtemp(prefix="check-", dir=(ROOT / ".raven" / "runhost").resolve(strict=True)))
 (WORK / "builds").mkdir(parents=True, exist_ok=True)
 ENV = {**os.environ, "ODIN_BUILD_ROOT": str(WORK / "builds")}
 

@@ -26,7 +26,7 @@ if len(sys.argv) not in (2, 3) or not os.path.isabs(sys.argv[1]):
 BIN = sys.argv[1]
 DRIVER = sys.argv[2] if len(sys.argv) == 3 else ""
 ROOT = Path(__file__).resolve().parents[3]
-WORK = Path(tempfile.mkdtemp(prefix="runhost-check-", dir=ROOT / ".raven"))
+WORK = Path(tempfile.mkdtemp(prefix="runhost-check-", dir=(ROOT / ".raven").resolve(strict=True)))
 ENV = {"PATH": "/usr/bin:/bin"}
 
 failures = []
