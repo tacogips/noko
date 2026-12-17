@@ -21,7 +21,8 @@ control_cancel :: proc(c: ^Control) {
 // Called after successful reservation, before invoking a clock or other callback.
 // The owner supplies the first clock reading only after this transition.
 control_begin :: proc(c: ^Control, s: ^Lifecycle, g: ^Grant, ticket: Ticket, now_ms: u64) -> bool {
- if c == nil || s == nil || g == nil || c.started || c.ticket != ticket || s.ticket != ticket || s.owner_grant != g || s.phase != .Held || g.state != .Held || g.serial != ticket.serial || g.route.request.attempt != ticket.attempt || g.route.limits.deadline_ms == 0 { return false }
+ if c == nil || s == nil || g == nil || c.started || c.ticket != ticket || s.ticket != ticket || s.owner_grant != g || (s.owner_control != nil && s.owner_control != c) || s.phase != .Held || g.state != .Held || g.serial != ticket.serial || g.route.request.attempt != ticket.attempt || g.route.limits.deadline_ms == 0 { return false }
+ s.owner_control = c
  c.deadline = deadline_begin(now_ms, g.route.limits.deadline_ms)
  c.started = true
  return true
@@ -30,7 +31,7 @@ control_begin :: proc(c: ^Control, s: ^Lifecycle, g: ^Grant, ticket: Ticket, now
 // Samples flags in the specified priority before checking the clock. A latched
 // stop is sticky, even if later samples would otherwise permit publication.
 control_sample_flags :: proc(c: ^Control, s: ^Lifecycle, ticket: Ticket) -> (cause: Stop_Cause, accepted: bool) {
- if c == nil || s == nil || c.ticket != ticket || s.ticket != ticket || (s.phase != .Held && s.phase != .Running && s.phase != .Stopping) || (!c.started && s.phase != .Held && s.phase != .Stopping) { return .None, false }
+ if c == nil || s == nil || s.owner_control != c || c.ticket != ticket || s.ticket != ticket || (s.phase != .Held && s.phase != .Running && s.phase != .Stopping) || (!c.started && s.phase != .Held && s.phase != .Stopping) { return .None, false }
  if s.phase == .Stopping { return s.cause, true }
  if intrinsics.atomic_load_explicit(&c.revoked, .Acquire) != 0 { cause = .Revoked
  } else if intrinsics.atomic_load_explicit(&c.cancelled, .Acquire) != 0 { cause = .Cancelled }
@@ -59,5 +60,7 @@ controlled_begin :: proc(g: ^Grant, s: ^Lifecycle, c: ^Control, route: Route, se
  if g.state != .Fresh || s.phase != .Idle || c.started { return .Duplicate }
  ticket := Ticket{route.request.attempt, serial}
  if serial == 0 || c.ticket != ticket || g.serial != serial || g.route.request.attempt != ticket.attempt { return .Stale }
- return grant_begin(g, s, route, serial)
+ result := grant_begin(g, s, route, serial)
+ if result == .Ok { s.owner_control = c }
+ return result
 }

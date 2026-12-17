@@ -60,5 +60,9 @@ grant_finish :: proc(g: ^Grant, s: ^Lifecycle, ticket: Ticket, facts: Finish_Fac
  finished := lifecycle_finish(s, ticket, facts)
  spent := grant_spend(g, ticket.serial)
  assert(finished && spent == .Ok)
+ // The borrow ends at settlement. Do not leave dangling owner addresses in
+ // a terminal lifecycle that the caller may retain after destroying them.
+ s.owner_grant = nil
+ s.owner_control = nil
  return true
 }

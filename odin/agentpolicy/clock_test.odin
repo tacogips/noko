@@ -80,3 +80,21 @@ deadline_small_domain_exhaustive :: proc(t: ^testing.T) {
   }
  }
 }
+
+// Subtraction must remain safe when a monotonic clock approaches u64's limit.
+@(test)
+deadline_near_maximum :: proc(t: ^testing.T) {
+ max := ~u64(0)
+ for offset in u64(0)..<4 {
+  start := max - offset
+  for budget in u64(1)..<5 {
+   for delta in u64(0)..=offset {
+    c := deadline_begin(start, budget)
+    remaining, ok := deadline_remaining(&c, start + delta)
+    expected := delta < budget
+    testing.expect(t, ok == expected)
+    if expected { testing.expect(t, remaining == budget - delta) } else { testing.expect(t, remaining == 0 && c.expired) }
+   }
+  }
+ }
+}

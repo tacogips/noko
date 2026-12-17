@@ -25,6 +25,7 @@ Lifecycle :: struct {
  // The issuer keeps grants at stable addresses until settlement. Ticket
  // equality alone does not distinguish two independently issued grants.
  owner_grant: ^Grant,
+ owner_control: ^Control,
  phase: Phase,
  max_events: u32,
  max_bytes: u64,

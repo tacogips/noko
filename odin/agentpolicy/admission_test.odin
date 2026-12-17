@@ -4,6 +4,37 @@ import "core:testing"
 import agent "../../vendor/miko/agent"
 
 @(test)
+admission_model_ascii_grammar :: proc(t: ^testing.T) {
+ for model in ([3]string{"a", "Z09._:-", "model-1"}) {
+  testing.expect(t, valid_model(model))
+ }
+ for model in ([7]string{"", "-model", ".model", "model/name", "model\x00x", "modelé", "model\xff"}) {
+  testing.expect(t, !valid_model(model))
+ }
+}
+
+// The reviewed grammar defines the first and subsequent bytes separately.
+// Check the complete byte alphabet, including invalid UTF-8, at both positions.
+@(test)
+admission_model_all_byte_positions :: proc(t: ^testing.T) {
+ for n in 0..<256 {
+  c := byte(n)
+  alnum := (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+  suffix := alnum || n == 46 || n == 95 || n == 58 || n == 45
+  first := [1]byte{c}
+  later := [2]byte{'a', c}
+  testing.expect(t, valid_model(string(first[:])) == alnum)
+  testing.expect(t, valid_model(string(later[:])) == suffix)
+ }
+ at_limit: [128]byte
+ for &c in at_limit { c = 'a' }
+ over_limit: [129]byte
+ for &c in over_limit { c = 'a' }
+ testing.expect(t, valid_model(string(at_limit[:])))
+ testing.expect(t, !valid_model(string(over_limit[:])))
+}
+
+@(test)
 admission_rejects_missing_fields_and_unknown_tags_first :: proc(t: ^testing.T) {
  base := Request{attempt = {1, 2, 3, 4, 5, 6}, vendor = "codex", model = "m", prompt = "p", workspace_id = 1, operation = .Turn, output = .Text, permission = .Deny_All}
  // Empty authorities deliberately make a later admission stage fail. Each

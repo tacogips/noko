@@ -44,6 +44,13 @@ def main():
         stop = dict(base, phase='Stopping', stopped=True, op='stop')
         final_stop = dict(dispatch, phase='Done', spent=True, stopped=True,
                           op='finish_stopped', returned=True, valid=True)
+        full_base = dict(base, events=0, bytes=0, usage=False, unresolved=False)
+        full_dispatch = dict(full_base, phase='Running', charged=True, op='dispatch')
+        event = dict(full_dispatch, op='event', events=1, bytes=1048576)
+        usage = dict(full_dispatch, phase='Done', spent=True, published=True,
+                     usage=True, op='finish_usage', returned=True, valid=True)
+        unknown = dict(full_dispatch, phase='Done', spent=True, published=True,
+                       unresolved=True, op='finish_unknown', returned=True, valid=True)
         cases = [
             ('phase', [base, dispatch], 'phase', 'Held', 'Held', 'Running'),
             ('charged', [base, dispatch], 'charged', False, 'false', 'true'),
@@ -52,6 +59,10 @@ def main():
             ('stopped', [base, stop], 'stopped', False, 'false', 'true'),
             ('final-stop-stopped', [base, dispatch, final_stop], 'stopped', False, 'false', 'true'),
             ('final-stop-published', [base, dispatch, final_stop], 'published', True, 'true', 'false'),
+            ('events', [full_base, full_dispatch, event], 'events', 0, '0', '1'),
+            ('bytes', [full_base, full_dispatch, event], 'bytes', 0, '0', '1048576'),
+            ('usage', [full_base, full_dispatch, usage], 'usage', False, 'false', 'true'),
+            ('unresolved', [full_base, full_dispatch, unknown], 'unresolved', False, 'false', 'true'),
         ]
         for name, states, field, wrong, expected, actual in cases:
             trace = {'#meta': {'format': 'ITF', 'source': 'independent control'},

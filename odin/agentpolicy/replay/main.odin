@@ -4,17 +4,22 @@ import "core:mem"
 import "core:os"
 import q "../../../vendor/raven/quint-odin"
 import policy ".."
+import agent "../../../vendor/miko/agent"
 
-FIELDS := [?]string{"phase", "charged", "published", "spent", "stopped", "op", "owner", "returned", "valid"}
+FIELDS := [?]string{"usage", "unresolved", "phase", "charged", "published", "spent", "stopped", "events", "bytes", "op", "owner", "returned", "valid"}
+EVENT_FIELDS := [?]string{"phase", "charged", "published", "spent", "stopped", "events", "bytes", "op", "owner", "returned", "valid"}
+LEGACY_FIELDS := [?]string{"phase", "charged", "published", "spent", "stopped", "op", "owner", "returned", "valid"}
 VARS := [?]string{"s"}
 Action :: struct { op: string, owner, returned, valid: bool }
-Expected :: struct { phase: string, charged, published, spent, stopped: bool }
+Expected :: struct { phase: string, charged, published, spent, stopped: bool, events, bytes: i64, usage, unresolved, has_accounting: bool }
 State :: struct { grant: policy.Grant, run: policy.Lifecycle, ticket: policy.Ticket }
 
 record :: proc(row: q.Record) -> (out: q.Record, err: q.Decode_Error) {
  q.require_exact_fields(row, VARS[:]) or_return
  rec := q.expect_record(q.field_value(row, "s")) or_return
- q.require_exact_fields(rec, FIELDS[:]) or_return
+ if q.require_exact_fields(rec, FIELDS[:]) != nil {
+  if q.require_exact_fields(rec, EVENT_FIELDS[:]) != nil { q.require_exact_fields(rec, LEGACY_FIELDS[:]) or_return }
+ }
  return rec, nil
 }
 decode_action :: proc(row: q.Record, a: mem.Allocator) -> (act: Action, err: q.Decode_Error) {
@@ -24,7 +29,7 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (act: Action, err: q.D
  act.owner = q.expect_bool(q.field_value(rec, "owner")) or_return
  act.returned = q.expect_bool(q.field_value(rec, "returned")) or_return
  act.valid = q.expect_bool(q.field_value(rec, "valid")) or_return
- if act.op != "init" && act.op != "dispatch" && act.op != "stop" && act.op != "finish" && act.op != "finish_stopped" { return {}, q.Decode_Fault{.Type_Mismatch, "unknown operation", 0} }
+ if act.op != "init" && act.op != "dispatch" && act.op != "stop" && act.op != "invalid_event" && act.op != "permission" && act.op != "sink_closed" && act.op != "event" && act.op != "finish" && act.op != "finish_stopped" && act.op != "finish_usage" && act.op != "finish_unknown" && act.op != "finish_invalid_usage" && act.op != "finish_cleanup" && act.op != "finish_refusal" && act.op != "finish_truncated" && act.op != "finish_unverified" && act.op != "finish_tool" { return {}, q.Decode_Fault{.Type_Mismatch, "unknown operation", 0} }
  return
 }
 decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q.Decode_Error) {
@@ -35,6 +40,15 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
  e.published = q.expect_bool(q.field_value(rec, "published")) or_return
  e.spent = q.expect_bool(q.field_value(rec, "spent")) or_return
  e.stopped = q.expect_bool(q.field_value(rec, "stopped")) or_return
+ if q.require_exact_fields(rec, FIELDS[:]) == nil {
+  e.has_accounting = true
+  e.usage = q.expect_bool(q.field_value(rec, "usage")) or_return
+  e.unresolved = q.expect_bool(q.field_value(rec, "unresolved")) or_return
+ }
+ if e.has_accounting || q.require_exact_fields(rec, EVENT_FIELDS[:]) == nil {
+  e.events = q.expect_int(q.field_value(rec, "events"), i64) or_return
+  e.bytes = q.expect_int(q.field_value(rec, "bytes"), i64) or_return
+ }
  return
 }
 apply_init :: proc(s: ^State, act: Action) -> bool {
@@ -55,7 +69,19 @@ apply_step :: proc(s: ^State, act: Action) -> bool {
  switch act.op {
  case "dispatch": _ = policy.lifecycle_dispatch(&s.run, ticket)
  case "stop": _ = policy.lifecycle_stop(&s.run, ticket, .Cancelled)
+ case "event": _ = policy.lifecycle_observe(&s.run, ticket, 1048576, false, false, false)
+ case "permission": _ = policy.lifecycle_observe(&s.run, ticket, 0, true, false, false)
+ case "sink_closed": _ = policy.lifecycle_observe(&s.run, ticket, 0, false, false, true)
+ case "invalid_event": _ = policy.lifecycle_observe(&s.run, ticket, 0, false, true, false)
  case "finish": _ = policy.grant_finish(&s.grant, &s.run, ticket, {returned = act.returned, attempts = 1, stop_class = .End_Turn, output_valid = act.valid, usage_valid = true})
+ case "finish_usage": _ = policy.grant_finish(&s.grant, &s.run, ticket, {returned = act.returned, attempts = 1, stop_class = .End_Turn, output_valid = act.valid, usage_valid = true, usage_present = true})
+ case "finish_unknown": _ = policy.grant_finish(&s.grant, &s.run, ticket, {returned = act.returned, attempts = 1, stop_class = .End_Turn, output_valid = act.valid, usage_valid = true, unknown_outcome = true})
+ case "finish_invalid_usage": _ = policy.grant_finish(&s.grant, &s.run, ticket, {returned = act.returned, attempts = 1, stop_class = .End_Turn, output_valid = act.valid, usage_valid = false})
+ case "finish_cleanup": _ = policy.grant_finish(&s.grant, &s.run, ticket, {returned = act.returned, attempts = 1, stop_class = .End_Turn, output_valid = act.valid, usage_valid = true, close = agent.Error_Kind.Process})
+ case "finish_refusal": _ = policy.grant_finish(&s.grant, &s.run, ticket, {returned = act.returned, attempts = 1, stop_class = .Refusal, output_valid = act.valid, usage_valid = true})
+ case "finish_truncated": _ = policy.grant_finish(&s.grant, &s.run, ticket, {returned = act.returned, attempts = 1, stop_class = .Max_Tokens, output_valid = act.valid, usage_valid = true})
+ case "finish_unverified": _ = policy.grant_finish(&s.grant, &s.run, ticket, {returned = act.returned, attempts = 1, stop_class = .Unknown, output_valid = act.valid, usage_valid = true})
+ case "finish_tool": _ = policy.grant_finish(&s.grant, &s.run, ticket, {returned = act.returned, attempts = 1, stop_class = .Tool_Use, output_valid = act.valid, usage_valid = true})
  case "finish_stopped": _ = policy.grant_finish(&s.grant, &s.run, ticket, {returned = act.returned, attempts = 1, stop_class = .End_Turn, output_valid = act.valid, usage_valid = true, final_stop = .Timeout})
  case: return false
  }
@@ -69,6 +95,12 @@ compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
  ok = q.check_field(diffs, "published", e.published, s.run.published) && ok
  ok = q.check_field(diffs, "spent", e.spent, s.grant.state == .Spent) && ok
  ok = q.check_field(diffs, "stopped", e.stopped, s.run.cause != .None) && ok
+ ok = q.check_field(diffs, "events", e.events, i64(s.run.events)) && ok
+ ok = q.check_field(diffs, "bytes", e.bytes, i64(s.run.bytes)) && ok
+ if e.has_accounting {
+  ok = q.check_field(diffs, "usage", e.usage, s.run.usage_committed) && ok
+  ok = q.check_field(diffs, "unresolved", e.unresolved, s.run.unresolved) && ok
+ }
  return ok
 }
 action_name :: proc(a: Action) -> string { return a.op }

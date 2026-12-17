@@ -19,21 +19,28 @@
 --      regression/expiry/remaining/backstop safety (including at `2^64 - 1`).
 --   3. Grant & Run lifecycle machine and publication conjunction (Invariants 2-5):
 --      models `begin`, `dispatch`, `observe`, `stop`, and `finish` with full
---      Attempt+serial tickets, exact settlement classification order, and
---      independent primary/close error retention. Proves inductive invariant
---      preservation across arbitrary finite action traces: one-use grant
---      monotonicity (`fresh -> held -> spent`), at-most-once dispatch and charge,
---      prelaunch stop zero charge, exact identity under wrong tickets, return
---      requirement after dispatch, absorbing `done` state, exact iff publication
---      conjunction (`end_turn`, valid output, clean close, continued authority,
+--      Attempt+serial tickets, exact 10-row settlement classification order
+--      (including `resultOutOfMemory` at row 7 between non-`endTurn` and
+--      `invalidResult`/`invalidUsage`), and independent primary/close error
+--      retention. Proves inductive invariant preservation across arbitrary
+--      finite action traces: one-use grant monotonicity (`fresh -> held -> spent`),
+--      at-most-once dispatch and charge, prelaunch stop zero charge, exact
+--      identity under wrong tickets, return requirement after dispatch,
+--      absorbing `done` state, exact iff publication conjunction (`end_turn`,
+--      no `resultOutOfMemory`, valid output, clean close, continued authority,
 --      valid accounting), zero output/usage publication on failure, and
 --      preservation of concurrent primary + close errors.
 --   4. Subscription usage freshness & window arithmetic (`assess`, Invariant 5):
---      proves UInt64 age/TTL subtraction safety, distinct preservation of
---      Unsupported / Unavailable / Unauthorized / Token_Expired / Stale /
---      Expired / Invalid_Usage vs measured zero (10,000 bps remaining), window
---      reset exclusion, missing-reset retention, active-window minimum remaining
---      bounds, source Limit_Hit priority, and credits-only no-percentage rule.
+--      proves UInt64 age/TTL subtraction safety, validation-before-status,
+--      unused credit storage immunity when `hasCredits = false`, distinct
+--      preservation of Unsupported / Unavailable / Unauthorized / Token_Expired /
+--      Stale / Expired / Invalid_Usage with pre-fresh zeroing vs measured zero
+--      (10,000 bps remaining), valid-but-unmeasured empty credits (`present = {}`),
+--      fresh explicit source `Limit_Hit` always yielding `Limit_Hit` with
+--      `some 0`, active-window zero promoting `Available` to `Limit_Hit`,
+--      credits-only no-percentage rule, window reset exclusion, missing-reset
+--      retention, and active-window minimum remaining bounds across all 9
+--      fresh assessment table rows.
 --
 -- Out of scope: Odin compilation, native pointer stability, atomics, allocator
 -- internals, UTF-8/JSON decoding, Darwin syscalls/process groups, and pinned
@@ -996,16 +1003,18 @@ structure FinishFacts where
   closeErr : ErrorKind
   driverUnknown : Bool
   stopClass : StopClass
+  resultOutOfMemory : Bool
   outputValid : Bool
   usageValid : Bool
   usagePresent : Bool
   finalStop : Option StopCause
   deriving DecidableEq, Repr
 
-/-- Exact settlement classification from `design.md` (Run and settlement steps 1-4):
-earlier latched stop wins first; final sampled stop wins over a staged verdict;
-then contract violation, primary error, close error, positive `end_turn` stop
-evidence, output validation, and accounting validation. -/
+/-- Exact 10-row settlement classification from `design.md` (Run and settlement):
+1. earlier latched stop; 2. final sampled stop; 3. contract violation;
+4. non-None primary error; 5. non-None close error; 6. non-`end_turn` stop class;
+7. `resultOutOfMemory` (parse Memory or allocator probe); 8. invalid output;
+9. invalid usage; 10. `ok`. -/
 def classifyFacts (latched : Option StopCause) (f : FinishFacts) : FinalReason :=
   match latched with
   | some c => .stop c
@@ -1034,7 +1043,9 @@ def classifyFacts (latched : Option StopCause) (f : FinishFacts) : FinalReason :
             | .toolUse => .toolStop
             | .absentOrUnknown => .unverified
             | .endTurn =>
-              if !f.outputValid then
+              if f.resultOutOfMemory then
+                .outOfMemory
+              else if !f.outputValid then
                 .invalidResult
               else if !f.usageValid then
                 .invalidUsage
@@ -1050,6 +1061,7 @@ theorem classify_ok_iff (latched : Option StopCause) (f : FinishFacts) :
       f.primaryErr = .none ∧
       f.closeErr = .none ∧
       f.stopClass = .endTurn ∧
+      f.resultOutOfMemory = false ∧
       f.outputValid = true ∧
       f.usageValid = true := by
   constructor
@@ -1070,15 +1082,17 @@ theorem classify_ok_iff (latched : Option StopCause) (f : FinishFacts) :
           · dsimp only at h
             cases hce : f.closeErr <;> rw [hce] at h
             · cases hsc : f.stopClass <;> rw [hsc] at h
-              · cases hov : f.outputValid <;> rw [hov] at h
-                · simp at h
-                · cases huv : f.usageValid <;> rw [huv] at h
+              · cases hoom : f.resultOutOfMemory <;> rw [hoom] at h
+                · cases hov : f.outputValid <;> rw [hov] at h
                   · simp at h
-                  · have ha1 : f.attempts = 1 := by
-                      simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq,
-                                 beq_self_eq_true, true_and, bne_iff_ne, not_or] at hncv
-                      exact Classical.byContradiction hncv.2
-                    exact ⟨rfl, rfl, ha1, rfl, rfl, rfl, rfl, rfl⟩
+                  · cases huv : f.usageValid <;> rw [huv] at h
+                    · simp at h
+                    · have ha1 : f.attempts = 1 := by
+                        simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq,
+                                   beq_self_eq_true, true_and, bne_iff_ne, not_or] at hncv
+                        exact Classical.byContradiction hncv.2
+                      exact ⟨rfl, rfl, ha1, rfl, rfl, rfl, rfl, rfl, rfl⟩
+                · simp at h
               · simp at h
               · simp at h
               · simp at h
@@ -1086,8 +1100,79 @@ theorem classify_ok_iff (latched : Option StopCause) (f : FinishFacts) :
             all_goals simp at h
           all_goals cases h
   · intro h
-    rcases h with ⟨hl, hfs, ha, hp, hce, hsc, hov, huv⟩
-    simp [classifyFacts, hl, hfs, ha, hp, hce, hsc, hov, huv]
+    rcases h with ⟨hl, hfs, ha, hp, hce, hsc, hoom, hov, huv⟩
+    simp [classifyFacts, hl, hfs, ha, hp, hce, hsc, hoom, hov, huv]
+
+/-- F4 precedence (rows 1-6 beat row 7): earlier latched stop, final sampled
+stop, contract violation, primary error, close error, and non-`endTurn` stop
+class each take strict precedence over `resultOutOfMemory = true`. -/
+theorem classify_latched_stop_beats_result_oom (c : StopCause) (f : FinishFacts) :
+    classifyFacts (some c) f = .stop c := rfl
+
+theorem classify_final_stop_beats_result_oom (c : StopCause) (f : FinishFacts)
+    (hfs : f.finalStop = some c) :
+    classifyFacts none f = .stop c := by
+  simp [classifyFacts, hfs]
+
+theorem classify_contract_violation_beats_result_oom (f : FinishFacts)
+    (hfs : f.finalStop = none)
+    (hcv : f.attempts > 1 ∨ (f.primaryErr = .none ∧ f.attempts ≠ 1)) :
+    classifyFacts none f = .contractViolation := by
+  unfold classifyFacts
+  rw [hfs]
+  dsimp only
+  have hcond : (f.attempts > 1 || (f.primaryErr == .none && f.attempts != 1)) = true := by
+    rcases hcv with h1 | ⟨h2, h3⟩
+    · simp [h1]
+    · simp [h2, h3]
+  simp [hcond]
+
+theorem classify_primary_err_beats_result_oom (f : FinishFacts)
+    (hfs : f.finalStop = none) (ha : f.attempts ≤ 1) (hp : f.primaryErr ≠ .none) :
+    classifyFacts none f =
+      match f.primaryErr with
+      | .outOfMemory => .outOfMemory
+      | .cancelled => .cancelled
+      | .emptyResponse => .emptyResponse
+      | .protocol => .protocol
+      | .process => .process
+      | .transport => .transport
+      | .other => .driverFailed
+      | .none => .ok := by
+  have hngt : ¬ (f.attempts > 1) := by omega
+  have hpeq : (f.primaryErr == .none) = false := beq_false_of_ne hp
+  cases hpr : f.primaryErr <;> simp_all [classifyFacts]
+
+theorem classify_close_err_beats_result_oom (f : FinishFacts)
+    (hfs : f.finalStop = none) (ha : f.attempts = 1)
+    (hp : f.primaryErr = .none) (hc : f.closeErr ≠ .none) :
+    classifyFacts none f = .cleanupFailed := by
+  have hcb : (f.closeErr != .none) = true := by
+    cases hce : f.closeErr <;> simp_all
+  simp [classifyFacts, hfs, ha, hp, hcb]
+
+theorem classify_non_end_turn_beats_result_oom (f : FinishFacts)
+    (hfs : f.finalStop = none) (ha : f.attempts = 1)
+    (hp : f.primaryErr = .none) (hc : f.closeErr = .none)
+    (hsc : f.stopClass ≠ .endTurn) :
+    classifyFacts none f =
+      match f.stopClass with
+      | .maxTokens => .truncated
+      | .refusal => .refused
+      | .toolUse => .toolStop
+      | .absentOrUnknown => .unverified
+      | .endTurn => .ok := by
+  cases hscv : f.stopClass <;> simp_all [classifyFacts]
+
+/-- F4 precedence (row 7 beats rows 8-9): once rows 1-6 are clear,
+`resultOutOfMemory = true` yields `.outOfMemory` regardless of `outputValid`
+and `usageValid`. -/
+theorem classify_result_oom_beats_output_and_usage (f : FinishFacts)
+    (hfs : f.finalStop = none) (ha : f.attempts = 1)
+    (hp : f.primaryErr = .none) (hc : f.closeErr = .none)
+    (hsc : f.stopClass = .endTurn) (hoom : f.resultOutOfMemory = true) :
+    classifyFacts none f = .outOfMemory := by
+  simp [classifyFacts, hfs, ha, hp, hc, hsc, hoom]
 
 /-- Unresolved dispatch flag: conservatively true whenever a charged call lacks
 definitive verified completion or the driver reported `unknown_outcome`. -/
@@ -1689,6 +1774,45 @@ theorem primary_and_close_both_survive (s : MachineState) (t : Ticket) (facts : 
     cases hce : facts.closeErr <;> simp_all
   simp [step, hph, ht, hret, hcls_b, hce_b]
 
+/-- F4 lifecycle settlement: `resultOutOfMemory = true` spends the grant, blocks
+output and usage publication even when `outputValid`, `usageValid`, and
+`usagePresent` are true, retains primary/close errors, and marks a charged call
+unresolved. -/
+theorem finish_result_oom_blocks_publication (s : MachineState) (t : Ticket) (facts : FinishFacts)
+    (h : MachineInv s)
+    (hrun : s.phase = .running ∨ s.phase = .stopping)
+    (ht : t = s.runTicket)
+    (hch : s.charge = 1)
+    (hret : facts.returned = true)
+    (hoom : facts.resultOutOfMemory = true) :
+    let s' := step s (.finish t facts)
+    s'.phase = .done ∧
+    s'.grant = .spent ∧
+    s'.published = false ∧
+    s'.usageCommitted = false ∧
+    s'.usageCount = 0 ∧
+    s'.unresolved = true ∧
+    s'.primaryErr = facts.primaryErr ∧
+    s'.closeErr = facts.closeErr := by
+  have hph : (s.phase == .running || s.phase == .stopping) = true := by
+    rcases hrun with h1 | h2
+    · simp [h1]
+    · simp [h2]
+  have hne_done : s.phase ≠ .done := by
+    rcases hrun with h1 | h2
+    · simp [h1]
+    · simp [h2]
+  have huc0 : s.usageCount = 0 := (h.settledShape.1 hne_done).2.2.2.1
+  have hcls_ne : classifyFacts s.latchedStop facts ≠ .ok := by
+    intro hok
+    have hoomf := (classify_ok_iff s.latchedStop facts).1 hok
+    rw [hoom] at hoomf
+    cases hoomf.2.2.2.2.2.2.1
+  have hcls_eq_false : (classifyFacts s.latchedStop facts == .ok) = false := beq_false_of_ne hcls_ne
+  have hcls_ne_true : (classifyFacts s.latchedStop facts != .ok) = true := by
+    simp [bne, hcls_eq_false]
+  simp [step, hph, ht, hch, hret, huc0, hcls_eq_false, hcls_ne_true, isUnresolved]
+
 /-- Combined reachable safety theorem (Invariants 2–5) from initialization through
 any arbitrary finite trace of actions. -/
 theorem reachable_safety (gt : Ticket) (admitted : Bool) (maxEv maxBytes : Nat)
@@ -1899,6 +2023,9 @@ structure SubSnapshot where
   status : SubStatus
   hasCredits : Bool
   creditsValid : Bool
+  /-- Whether `credits.present` is nonempty (`true` = measured credits,
+  `false` = empty `credits.present = {}`, valid-but-unmeasured when `hasCredits = true`). -/
+  creditsMeasured : Bool
   windows : List SubWindow
   deriving DecidableEq, Repr
 
@@ -1917,79 +2044,111 @@ inductive AssessStatus where
 structure Assessment where
   status : AssessStatus
   minRemainingBps : Option Nat
+  hasCredits : Bool
   activeCount : Nat
   elapsedCount : Nat
   deriving DecidableEq, Repr
 
-/-- Pure zero-IO subscription usage assessment matching `design.md` (Accounting without IO). -/
+/-- Pure zero-IO subscription usage assessment matching `design.md` (Accounting without IO),
+including all 9 rows of the fresh decision table (F1–F3). -/
 def assess (vendor : Vendor) (source : UsageSource) (snap : Option SubSnapshot)
     (nowS ttlS : UInt64) : Assessment :=
   if ttlS.toNat == 0 then
-    { status := .invalidUsage, minRemainingBps := none, activeCount := 0, elapsedCount := 0 }
+    { status := .invalidUsage, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 }
   else if !usageSourceEligible vendor source then
-    { status := .unsupported, minRemainingBps := none, activeCount := 0, elapsedCount := 0 }
+    { status := .unsupported, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 }
   else
     match snap with
     | none =>
-      { status := .unavailable, minRemainingBps := none, activeCount := 0, elapsedCount := 0 }
+      { status := .unavailable, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 }
     | some s =>
       if s.vendor != vendor || s.source != source ||
          nowS < s.capturedS ||
          s.windows.length > MAX_SUB_WINDOWS ||
          !s.windows.all SubWindow.valid ||
          (s.hasCredits && !s.creditsValid) then
-        { status := .invalidUsage, minRemainingBps := none, activeCount := 0, elapsedCount := 0 }
+        { status := .invalidUsage, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 }
       else
         match s.status with
         | .unauthorized =>
-          { status := .unauthorized, minRemainingBps := none, activeCount := 0, elapsedCount := 0 }
+          { status := .unauthorized, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 }
         | .tokenExpired =>
-          { status := .tokenExpired, minRemainingBps := none, activeCount := 0, elapsedCount := 0 }
+          { status := .tokenExpired, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 }
         | .unavailable =>
-          { status := .unavailable, minRemainingBps := none, activeCount := 0, elapsedCount := 0 }
+          { status := .unavailable, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 }
         | .stale =>
-          { status := .stale, minRemainingBps := none, activeCount := 0, elapsedCount := 0 }
-        | .available | .limitHit =>
+          { status := .stale, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 }
+        | .limitHit =>
           if !isFreshU64 s.capturedS nowS ttlS then
-            { status := .expired, minRemainingBps := none, activeCount := 0, elapsedCount := 0 }
+            { status := .expired, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 }
           else
             let active := s.windows.filter (fun w => windowActive w nowS)
             let elapsed := s.windows.length - active.length
+            { status := .limitHit
+              minRemainingBps := some 0
+              hasCredits := s.hasCredits
+              activeCount := active.length
+              elapsedCount := elapsed }
+        | .available =>
+          if !isFreshU64 s.capturedS nowS ttlS then
+            { status := .expired, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 }
+          else
+            let active := s.windows.filter (fun w => windowActive w nowS)
+            let elapsed := s.windows.length - active.length
+            let measuredCredits := s.hasCredits && s.creditsMeasured
             match minRemainingList active with
-            | none =>
-              if s.hasCredits then
-                let st := if s.status == .limitHit then AssessStatus.limitHit else .available
-                { status := st, minRemainingBps := none, activeCount := 0, elapsedCount := elapsed }
-              else if elapsed > 0 then
-                { status := .expired, minRemainingBps := none, activeCount := 0, elapsedCount := elapsed }
-              else
-                { status := .unavailable, minRemainingBps := none, activeCount := 0, elapsedCount := 0 }
             | some m =>
-              let eff := if s.status == .limitHit then 0 else m
-              let st := if s.status == .limitHit || eff == 0 then AssessStatus.limitHit else .available
-              { status := st, minRemainingBps := some eff, activeCount := active.length, elapsedCount := elapsed }
+              let st := if m == 0 then AssessStatus.limitHit else .available
+              { status := st
+                minRemainingBps := some m
+                hasCredits := s.hasCredits
+                activeCount := active.length
+                elapsedCount := elapsed }
+            | none =>
+              if measuredCredits then
+                { status := .available
+                  minRemainingBps := none
+                  hasCredits := s.hasCredits
+                  activeCount := 0
+                  elapsedCount := elapsed }
+              else if elapsed > 0 then
+                { status := .expired
+                  minRemainingBps := none
+                  hasCredits := s.hasCredits
+                  activeCount := 0
+                  elapsedCount := elapsed }
+              else
+                { status := .unavailable
+                  minRemainingBps := none
+                  hasCredits := s.hasCredits
+                  activeCount := 0
+                  elapsedCount := 0 }
 
 theorem assess_zero_ttl_invalid (v : Vendor) (src : UsageSource) (snap : Option SubSnapshot)
     (nowS : UInt64) :
-    (assess v src snap nowS 0).status = .invalidUsage := by
+    assess v src snap nowS 0 =
+      { status := .invalidUsage, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 } := by
   simp [assess]
 
 theorem assess_unsupported_pair (v : Vendor) (src : UsageSource) (snap : Option SubSnapshot)
     (nowS ttlS : UInt64) (ht : ttlS.toNat > 0) (hu : usageSourceEligible v src = false) :
-    (assess v src snap nowS ttlS).status = .unsupported := by
+    assess v src snap nowS ttlS =
+      { status := .unsupported, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 } := by
   have ht0 : (ttlS.toNat == 0) = false := beq_false_of_ne (by omega)
   simp [assess, ht0, hu]
 
 theorem assess_absent_unavailable (v : Vendor) (src : UsageSource) (nowS ttlS : UInt64)
     (ht : ttlS.toNat > 0) (he : usageSourceEligible v src = true) :
-    (assess v src none nowS ttlS).status = .unavailable := by
+    assess v src none nowS ttlS =
+      { status := .unavailable, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 } := by
   have ht0 : (ttlS.toNat == 0) = false := beq_false_of_ne (by omega)
   simp [assess, ht0, he]
 
 theorem assess_future_capture_invalid (v : Vendor) (src : UsageSource) (s : SubSnapshot)
     (nowS ttlS : UInt64) (ht : ttlS.toNat > 0) (he : usageSourceEligible v src = true)
     (hf : nowS < s.capturedS) :
-    (assess v src (some s) nowS ttlS).status = .invalidUsage := by
+    assess v src (some s) nowS ttlS =
+      { status := .invalidUsage, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 } := by
   have ht0 : (ttlS.toNat == 0) = false := beq_false_of_ne (by omega)
   have hfb : decide (nowS < s.capturedS) = true := decide_eq_true hf
   simp [assess, ht0, he, hfb]
@@ -1997,13 +2156,75 @@ theorem assess_future_capture_invalid (v : Vendor) (src : UsageSource) (s : SubS
 theorem assess_window_overflow_invalid (v : Vendor) (src : UsageSource) (s : SubSnapshot)
     (nowS ttlS : UInt64) (ht : ttlS.toNat > 0) (he : usageSourceEligible v src = true)
     (ho : s.windows.length > MAX_SUB_WINDOWS) :
-    (assess v src (some s) nowS ttlS).status = .invalidUsage := by
+    assess v src (some s) nowS ttlS =
+      { status := .invalidUsage, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 } := by
   have ht0 : (ttlS.toNat == 0) = false := beq_false_of_ne (by omega)
   have hob : decide (s.windows.length > MAX_SUB_WINDOWS) = true := decide_eq_true ho
   simp [assess, ht0, he, hob]
 
+/-- Invalid credit data or an invalid window yields `Invalid_Usage` (zeroed)
+before interpreting any `SubStatus` (including `unauthorized`, `tokenExpired`,
+`unavailable`, and `stale`). -/
+theorem assess_invalid_snapshot_before_status (v : Vendor) (src : UsageSource) (s : SubSnapshot)
+    (nowS ttlS : UInt64) (ht : ttlS.toNat > 0) (he : usageSourceEligible v src = true)
+    (hbad : s.windows.all SubWindow.valid = false ∨ (s.hasCredits = true ∧ s.creditsValid = false)) :
+    assess v src (some s) nowS ttlS =
+      { status := .invalidUsage, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 } := by
+  have ht0 : (ttlS.toNat == 0) = false := beq_false_of_ne (by omega)
+  rcases hbad with hw | ⟨hhc, hcv⟩
+  · simp [assess, ht0, he, hw]
+  · simp [assess, ht0, he, hhc, hcv]
+
+/-- When `hasCredits = false`, credit storage (`creditsValid`, `creditsMeasured`)
+is completely ignored by `assess`. -/
+theorem assess_no_credits_ignores_credit_storage (v : Vendor) (src : UsageSource)
+    (s : SubSnapshot) (cv1 cv2 cm1 cm2 : Bool) (nowS ttlS : UInt64)
+    (hnc : s.hasCredits = false) :
+    assess v src (some { s with creditsValid := cv1, creditsMeasured := cm1 }) nowS ttlS =
+    assess v src (some { s with creditsValid := cv2, creditsMeasured := cm2 }) nowS ttlS := by
+  simp [assess, hnc]
+
+/-- Pre-fresh explicit statuses (`unauthorized`, `tokenExpired`, `unavailable`,
+`stale`) preserve their exact status with all non-status fields zeroed. -/
+theorem assess_explicit_nonfresh_zeroed (v : Vendor) (src : UsageSource) (s : SubSnapshot)
+    (nowS ttlS : UInt64)
+    (ht : ttlS.toNat > 0)
+    (he : usageSourceEligible v src = true)
+    (hpair : s.vendor = v ∧ s.source = src)
+    (hord : s.capturedS ≤ nowS)
+    (hwlen : s.windows.length ≤ MAX_SUB_WINDOWS)
+    (hwall : s.windows.all SubWindow.valid = true)
+    (hcred : s.hasCredits = true → s.creditsValid = true)
+    (hst : s.status = .unauthorized ∨ s.status = .tokenExpired ∨
+           s.status = .unavailable ∨ s.status = .stale) :
+    let expected :=
+      match s.status with
+      | .unauthorized => AssessStatus.unauthorized
+      | .tokenExpired => .tokenExpired
+      | .unavailable => .unavailable
+      | .stale => .stale
+      | _ => .invalidUsage
+    assess v src (some s) nowS ttlS =
+      { status := expected, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 } := by
+  have ht0 : (ttlS.toNat == 0) = false := beq_false_of_ne (by omega)
+  have hnf : ¬ (nowS < s.capturedS) := by
+    intro hlt
+    have h1 : s.capturedS.toNat ≤ nowS.toNat := hord
+    have h2 : nowS.toNat < s.capturedS.toNat := hlt
+    omega
+  have hcbad : (s.hasCredits && !s.creditsValid) = false := by
+    cases hhc : s.hasCredits
+    · rfl
+    · simp [hcred hhc]
+  have hwover : ¬ (s.windows.length > MAX_SUB_WINDOWS) := by omega
+  rcases hst with h1 | h2 | h3 | h4
+  · simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwover, hwall, hcbad, h1]
+  · simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwover, hwall, hcbad, h2]
+  · simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwover, hwall, hcbad, h3]
+  · simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwover, hwall, hcbad, h4]
+
 /-- For valid observations, explicit `Available`/`LimitHit` at `age >= ttlS`
-always reports `Expired`. -/
+always reports `Expired` with all non-status fields zeroed. -/
 theorem assess_ttl_expired (v : Vendor) (src : UsageSource) (s : SubSnapshot)
     (nowS ttlS : UInt64)
     (ht : ttlS.toNat > 0)
@@ -2015,7 +2236,8 @@ theorem assess_ttl_expired (v : Vendor) (src : UsageSource) (s : SubSnapshot)
     (hcred : s.hasCredits = true → s.creditsValid = true)
     (hst : s.status = .available ∨ s.status = .limitHit)
     (hage : nowS.toNat - s.capturedS.toNat ≥ ttlS.toNat) :
-    (assess v src (some s) nowS ttlS).status = .expired := by
+    assess v src (some s) nowS ttlS =
+      { status := .expired, minRemainingBps := none, hasCredits := false, activeCount := 0, elapsedCount := 0 } := by
   have ht0 : (ttlS.toNat == 0) = false := beq_false_of_ne (by omega)
   have hnf : ¬ (nowS < s.capturedS) := by
     intro hlt
@@ -2036,11 +2258,13 @@ theorem assess_ttl_expired (v : Vendor) (src : UsageSource) (s : SubSnapshot)
   · simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwover, hwall, hcbad, h1, hfresh]
   · simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwover, hwall, hcbad, h2, hfresh]
 
-/-- A fresh explicit source `limitHit` with active windows forces status `limitHit`
-and `minRemainingBps = some 0`, overriding window availability. -/
-theorem assess_fresh_source_limit_hit_forces_zero
+/-- F2 (Rows 1–4 of the fresh table): EVERY valid fresh explicit source
+`Limit_Hit` yields `status = .limitHit` and `minRemainingBps = some 0` while
+retaining `hasCredits`, regardless of whether windows are active, all elapsed,
+or absent, and regardless of whether credits are measured, empty, or absent. -/
+theorem assess_fresh_limit_hit_always_zero
     (v : Vendor) (src : UsageSource) (s : SubSnapshot)
-    (nowS ttlS : UInt64) (m : Nat)
+    (nowS ttlS : UInt64)
     (ht : ttlS.toNat > 0)
     (he : usageSourceEligible v src = true)
     (hpair : s.vendor = v ∧ s.source = src)
@@ -2049,10 +2273,10 @@ theorem assess_fresh_source_limit_hit_forces_zero
     (hwall : s.windows.all SubWindow.valid = true)
     (hcred : s.hasCredits = true → s.creditsValid = true)
     (hst : s.status = .limitHit)
-    (hage : nowS.toNat - s.capturedS.toNat < ttlS.toNat)
-    (hact : minRemainingList (s.windows.filter (fun w => windowActive w nowS)) = some m) :
+    (hage : nowS.toNat - s.capturedS.toNat < ttlS.toNat) :
     (assess v src (some s) nowS ttlS).status = .limitHit ∧
-    (assess v src (some s) nowS ttlS).minRemainingBps = some 0 := by
+    (assess v src (some s) nowS ttlS).minRemainingBps = some 0 ∧
+    (assess v src (some s) nowS ttlS).hasCredits = s.hasCredits := by
   have ht0 : (ttlS.toNat == 0) = false := beq_false_of_ne (by omega)
   have hnf : ¬ (nowS < s.capturedS) := by
     intro hlt
@@ -2066,10 +2290,126 @@ theorem assess_fresh_source_limit_hit_forces_zero
     · rfl
     · simp [hcred hhc]
   have hwover : ¬ (s.windows.length > MAX_SUB_WINDOWS) := by omega
-  simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwover, hwall, hcbad, hst, hfresh, hact]
+  simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwover, hwall, hcbad, hst, hfresh]
 
-/-- Credits-only fresh observation (no active windows) preserves `available` and
-reports `minRemainingBps = none` (no invented percentage). -/
+/-- Corollary of F2 with active windows present (Row 1). -/
+theorem assess_fresh_source_limit_hit_forces_zero
+    (v : Vendor) (src : UsageSource) (s : SubSnapshot)
+    (nowS ttlS : UInt64) (m : Nat)
+    (ht : ttlS.toNat > 0)
+    (he : usageSourceEligible v src = true)
+    (hpair : s.vendor = v ∧ s.source = src)
+    (hord : s.capturedS ≤ nowS)
+    (hwlen : s.windows.length ≤ MAX_SUB_WINDOWS)
+    (hwall : s.windows.all SubWindow.valid = true)
+    (hcred : s.hasCredits = true → s.creditsValid = true)
+    (hst : s.status = .limitHit)
+    (hage : nowS.toNat - s.capturedS.toNat < ttlS.toNat)
+    (_hact : minRemainingList (s.windows.filter (fun w => windowActive w nowS)) = some m) :
+    (assess v src (some s) nowS ttlS).status = .limitHit ∧
+    (assess v src (some s) nowS ttlS).minRemainingBps = some 0 := by
+  have h := assess_fresh_limit_hit_always_zero v src s nowS ttlS ht he hpair hord hwlen hwall hcred hst hage
+  exact ⟨h.1, h.2.1⟩
+
+/-- F3 (Row 5 of the fresh table): For a valid fresh `Available` snapshot,
+if ANY active window has `hit = true` or `utilizationBps = 10000`, `assess`
+promotes `status` to `.limitHit` and reports `minRemainingBps = some 0`,
+even when other active windows have positive remaining capacity or credits exist. -/
+theorem assess_fresh_available_active_zero_promotes_limit_hit
+    (v : Vendor) (src : UsageSource) (s : SubSnapshot) (w : SubWindow)
+    (nowS ttlS : UInt64)
+    (ht : ttlS.toNat > 0)
+    (he : usageSourceEligible v src = true)
+    (hpair : s.vendor = v ∧ s.source = src)
+    (hord : s.capturedS ≤ nowS)
+    (hwlen : s.windows.length ≤ MAX_SUB_WINDOWS)
+    (hwall : s.windows.all SubWindow.valid = true)
+    (hcred : s.hasCredits = true → s.creditsValid = true)
+    (hst : s.status = .available)
+    (hage : nowS.toNat - s.capturedS.toNat < ttlS.toNat)
+    (hwmem : w ∈ s.windows)
+    (hwact : windowActive w nowS = true)
+    (hwzero : w.hit = true ∨ w.utilizationBps = MAX_BPS) :
+    (assess v src (some s) nowS ttlS).status = .limitHit ∧
+    (assess v src (some s) nowS ttlS).minRemainingBps = some 0 ∧
+    (assess v src (some s) nowS ttlS).hasCredits = s.hasCredits := by
+  have ht0 : (ttlS.toNat == 0) = false := beq_false_of_ne (by omega)
+  have hnf : ¬ (nowS < s.capturedS) := by
+    intro hlt
+    have h1 : s.capturedS.toNat ≤ nowS.toNat := hord
+    have h2 : nowS.toNat < s.capturedS.toNat := hlt
+    omega
+  have hfresh : isFreshU64 s.capturedS nowS ttlS = true :=
+    (isFreshU64_iff s.capturedS nowS ttlS hord).2 hage
+  have hcbad : (s.hasCredits && !s.creditsValid) = false := by
+    cases hhc : s.hasCredits
+    · rfl
+    · simp [hcred hhc]
+  have hwover : ¬ (s.windows.length > MAX_SUB_WINDOWS) := by omega
+  have hmem_act : w ∈ s.windows.filter (fun u => windowActive u nowS) :=
+    List.mem_filter.2 ⟨hwmem, hwact⟩
+  have hne_nil : s.windows.filter (fun u => windowActive u nowS) ≠ [] := by
+    intro hnil
+    rw [hnil] at hmem_act
+    cases hmem_act
+  cases hmin : minRemainingList (s.windows.filter (fun u => windowActive u nowS)) with
+  | none =>
+    exact absurd ((minRemainingList_none_iff _).1 hmin) hne_nil
+  | some m =>
+    have hm0 : m = 0 := minRemainingList_zero_of_hit _ m w hmem_act hwzero hmin
+    subst hm0
+    simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwover, hwall, hcbad, hst, hfresh, hmin]
+
+/-- Row 6 of the fresh table: fresh `Available` with active windows and
+`minRemainingList active = some m` where `m > 0` returns `status = .available`,
+`minRemainingBps = some m`, `1 ≤ m ≤ MAX_BPS`, and retains `hasCredits`. -/
+theorem assess_fresh_available_active_positive
+    (v : Vendor) (src : UsageSource) (s : SubSnapshot)
+    (nowS ttlS : UInt64) (m : Nat)
+    (ht : ttlS.toNat > 0)
+    (he : usageSourceEligible v src = true)
+    (hpair : s.vendor = v ∧ s.source = src)
+    (hord : s.capturedS ≤ nowS)
+    (hwlen : s.windows.length ≤ MAX_SUB_WINDOWS)
+    (hwall : s.windows.all SubWindow.valid = true)
+    (hcred : s.hasCredits = true → s.creditsValid = true)
+    (hst : s.status = .available)
+    (hage : nowS.toNat - s.capturedS.toNat < ttlS.toNat)
+    (hact : minRemainingList (s.windows.filter (fun w => windowActive w nowS)) = some m)
+    (hmpos : m > 0) :
+    (assess v src (some s) nowS ttlS).status = .available ∧
+    (assess v src (some s) nowS ttlS).minRemainingBps = some m ∧
+    (assess v src (some s) nowS ttlS).hasCredits = s.hasCredits ∧
+    1 ≤ m ∧ m ≤ MAX_BPS := by
+  have ht0 : (ttlS.toNat == 0) = false := beq_false_of_ne (by omega)
+  have hnf : ¬ (nowS < s.capturedS) := by
+    intro hlt
+    have h1 : s.capturedS.toNat ≤ nowS.toNat := hord
+    have h2 : nowS.toNat < s.capturedS.toNat := hlt
+    omega
+  have hfresh : isFreshU64 s.capturedS nowS ttlS = true :=
+    (isFreshU64_iff s.capturedS nowS ttlS hord).2 hage
+  have hcbad : (s.hasCredits && !s.creditsValid) = false := by
+    cases hhc : s.hasCredits
+    · rfl
+    · simp [hcred hhc]
+  have hwover : ¬ (s.windows.length > MAX_SUB_WINDOWS) := by omega
+  have hm0 : (m == 0) = false := beq_false_of_ne (by omega)
+  have hval_act : ∀ w ∈ s.windows.filter (fun u => windowActive u nowS), w.utilizationBps ≤ MAX_BPS := by
+    intro w hw
+    have hmem := (List.mem_filter.1 hw).1
+    have hwv := List.all_eq_true.1 hwall w hmem
+    unfold SubWindow.valid at hwv
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hwv
+    exact hwv.1.2
+  have hmle : m ≤ MAX_BPS := minRemainingList_le_max _ m hval_act hact
+  simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwover, hwall, hcbad, hst, hfresh, hact, hm0]
+  omega
+
+/-- Row 7 of the fresh table: measured-credits-only fresh `Available`
+observation (no active windows, `hasCredits = true`, `creditsMeasured = true`)
+preserves `available`, retains `hasCredits = true`, and reports
+`minRemainingBps = none` (credits alone never yield a percentage). -/
 theorem assess_credits_only_no_percentage
     (v : Vendor) (src : UsageSource) (s : SubSnapshot)
     (nowS ttlS : UInt64)
@@ -2080,11 +2420,13 @@ theorem assess_credits_only_no_percentage
     (hwlen : s.windows.length ≤ MAX_SUB_WINDOWS)
     (hwall : s.windows.all SubWindow.valid = true)
     (hhas : s.hasCredits = true) (hcv : s.creditsValid = true)
+    (hcm : s.creditsMeasured = true)
     (hst : s.status = .available)
     (hage : nowS.toNat - s.capturedS.toNat < ttlS.toNat)
     (hnoact : minRemainingList (s.windows.filter (fun w => windowActive w nowS)) = none) :
     (assess v src (some s) nowS ttlS).status = .available ∧
-    (assess v src (some s) nowS ttlS).minRemainingBps = none := by
+    (assess v src (some s) nowS ttlS).minRemainingBps = none ∧
+    (assess v src (some s) nowS ttlS).hasCredits = true := by
   have ht0 : (ttlS.toNat == 0) = false := beq_false_of_ne (by omega)
   have hnf : ¬ (nowS < s.capturedS) := by
     intro hlt
@@ -2094,7 +2436,93 @@ theorem assess_credits_only_no_percentage
   have hfresh : isFreshU64 s.capturedS nowS ttlS = true :=
     (isFreshU64_iff s.capturedS nowS ttlS hord).2 hage
   have hwover : ¬ (s.windows.length > MAX_SUB_WINDOWS) := by omega
-  simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwover, hwall, hhas, hcv, hst, hfresh, hnoact]
+  simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwover, hwall, hhas, hcv, hcm, hst, hfresh, hnoact]
+
+/-- F1 (Row 8): unmeasured credits (either `hasCredits = false`, or valid empty
+`hasCredits = true, creditsMeasured = false`) with zero windows on a fresh
+`Available` snapshot yields `status = .unavailable`, `minRemainingBps = none`,
+and retains `hasCredits = s.hasCredits` (never `Invalid_Usage`). -/
+theorem assess_unmeasured_no_windows_unavailable
+    (v : Vendor) (src : UsageSource) (s : SubSnapshot)
+    (nowS ttlS : UInt64)
+    (ht : ttlS.toNat > 0)
+    (he : usageSourceEligible v src = true)
+    (hpair : s.vendor = v ∧ s.source = src)
+    (hord : s.capturedS ≤ nowS)
+    (hcred : s.hasCredits = true → s.creditsValid = true)
+    (hunmeas : s.hasCredits = false ∨ s.creditsMeasured = false)
+    (hst : s.status = .available)
+    (hage : nowS.toNat - s.capturedS.toNat < ttlS.toNat)
+    (hwnil : s.windows = []) :
+    (assess v src (some s) nowS ttlS).status = .unavailable ∧
+    (assess v src (some s) nowS ttlS).minRemainingBps = none ∧
+    (assess v src (some s) nowS ttlS).hasCredits = s.hasCredits := by
+  have ht0 : (ttlS.toNat == 0) = false := beq_false_of_ne (by omega)
+  have hnf : ¬ (nowS < s.capturedS) := by
+    intro hlt
+    have h1 : s.capturedS.toNat ≤ nowS.toNat := hord
+    have h2 : nowS.toNat < s.capturedS.toNat := hlt
+    omega
+  have hfresh : isFreshU64 s.capturedS nowS ttlS = true :=
+    (isFreshU64_iff s.capturedS nowS ttlS hord).2 hage
+  have hcbad : (s.hasCredits && !s.creditsValid) = false := by
+    cases hhc : s.hasCredits
+    · rfl
+    · simp [hcred hhc]
+  have hmc : (s.hasCredits && s.creditsMeasured) = false := by
+    rcases hunmeas with h1 | h2
+    · simp [h1]
+    · simp [h2]
+  simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwnil, hcbad, hst, hfresh,
+        minRemainingList, hmc, MAX_SUB_WINDOWS]
+
+/-- F1 (Row 9): unmeasured credits (either `hasCredits = false`, or valid empty
+`hasCredits = true, creditsMeasured = false`) with nonempty all-elapsed windows
+on a fresh `Available` snapshot yields `status = .expired`,
+`minRemainingBps = none`, and retains `hasCredits = s.hasCredits`. -/
+theorem assess_unmeasured_all_elapsed_expired
+    (v : Vendor) (src : UsageSource) (s : SubSnapshot)
+    (nowS ttlS : UInt64)
+    (ht : ttlS.toNat > 0)
+    (he : usageSourceEligible v src = true)
+    (hpair : s.vendor = v ∧ s.source = src)
+    (hord : s.capturedS ≤ nowS)
+    (hwlen : s.windows.length ≤ MAX_SUB_WINDOWS)
+    (hwall : s.windows.all SubWindow.valid = true)
+    (hcred : s.hasCredits = true → s.creditsValid = true)
+    (hunmeas : s.hasCredits = false ∨ s.creditsMeasured = false)
+    (hst : s.status = .available)
+    (hage : nowS.toNat - s.capturedS.toNat < ttlS.toNat)
+    (hwne : s.windows.length > 0)
+    (hnoact : minRemainingList (s.windows.filter (fun w => windowActive w nowS)) = none) :
+    (assess v src (some s) nowS ttlS).status = .expired ∧
+    (assess v src (some s) nowS ttlS).minRemainingBps = none ∧
+    (assess v src (some s) nowS ttlS).hasCredits = s.hasCredits := by
+  have ht0 : (ttlS.toNat == 0) = false := beq_false_of_ne (by omega)
+  have hnf : ¬ (nowS < s.capturedS) := by
+    intro hlt
+    have h1 : s.capturedS.toNat ≤ nowS.toNat := hord
+    have h2 : nowS.toNat < s.capturedS.toNat := hlt
+    omega
+  have hfresh : isFreshU64 s.capturedS nowS ttlS = true :=
+    (isFreshU64_iff s.capturedS nowS ttlS hord).2 hage
+  have hcbad : (s.hasCredits && !s.creditsValid) = false := by
+    cases hhc : s.hasCredits
+    · rfl
+    · simp [hcred hhc]
+  have hwover : ¬ (s.windows.length > MAX_SUB_WINDOWS) := by omega
+  have hmc : (s.hasCredits && s.creditsMeasured) = false := by
+    rcases hunmeas with h1 | h2
+    · simp [h1]
+    · simp [h2]
+  have hact_nil : s.windows.filter (fun w => windowActive w nowS) = [] :=
+    (minRemainingList_none_iff _).1 hnoact
+  have hact_len : (s.windows.filter (fun w => windowActive w nowS)).length = 0 := by
+    rw [hact_nil]; rfl
+  have helap : s.windows.length - (s.windows.filter (fun w => windowActive w nowS)).length > 0 := by
+    omega
+  simp [assess, ht0, he, hpair.1, hpair.2, hnf, hwover, hwall, hcbad, hst, hfresh,
+        hnoact, hmc, helap]
 
 /-- Measured zero utilization (`0 bps`, `!hit`) on a single fresh active window
 gives `status = .available` and `minRemainingBps = some 10000`, strictly distinct
@@ -2113,7 +2541,7 @@ theorem assess_measured_zero_gives_10000
     let s : SubSnapshot := {
       vendor := v, source := src, capturedS := capturedS,
       status := .available, hasCredits := false, creditsValid := false,
-      windows := [w]
+      creditsMeasured := false, windows := [w]
     }
     (assess v src (some s) nowS ttlS).status = .available ∧
     (assess v src (some s) nowS ttlS).minRemainingBps = some 10000 := by

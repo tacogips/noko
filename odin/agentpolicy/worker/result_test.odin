@@ -2,6 +2,7 @@ package worker
 
 import "core:testing"
 import "core:mem"
+import policy ".."
 
 @(test)
 result_validation :: proc(t: ^testing.T) {
@@ -17,6 +18,14 @@ result_validation :: proc(t: ^testing.T) {
  no := validate_result(.Approved, `{"approved":false}`, 100, context.allocator)
  testing.expect(t, yes.valid && yes.approved_present && yes.approved)
  testing.expect(t, no.valid && no.approved_present && !no.approved)
+}
+
+@(test)
+result_limit_counts_utf8_bytes :: proc(t: ^testing.T) {
+ // A multibyte result must fit the byte budget, not merely its rune count.
+ text := "日a"
+ testing.expect(t, validate_result(.Text, text, 4, context.allocator).valid)
+ testing.expect(t, !validate_result(.Text, text, 3, context.allocator).valid)
 }
 
 @(test)
@@ -41,18 +50,49 @@ fail_allocator :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: 
 }
 
 @(test)
+result_preflight_rejects_without_allocating :: proc(t: ^testing.T) {
+ // Invalid bytes, empty content and the byte limit are checked before parsing.
+ for input in ([]string{"", " ", "\x00", "\xff", `{"approved":true}`}) {
+  f := Fail_Allocator{backing = context.allocator, fail_at = 0}
+  result := validate_result(.Approved, input, 0, mem.Allocator{fail_allocator, &f})
+  testing.expect(t, !result.valid && !result.approved_present && !result.out_of_memory)
+  testing.expect(t, f.count == 0)
+ }
+ for input in ([]string{"", " ", "\x00", "\xff"}) {
+  f := Fail_Allocator{backing = context.allocator, fail_at = 0}
+  result := validate_result(.Approved, input, 100, mem.Allocator{fail_allocator, &f})
+  testing.expect(t, !result.valid && !result.approved_present && !result.out_of_memory)
+  testing.expect(t, f.count == 0)
+ }
+}
+
+@(test)
+text_and_unsupported_mode_do_not_parse :: proc(t: ^testing.T) {
+ // Text is borrowed and unsupported modes must be rejected before JSON parsing.
+ // A failing allocator makes an accidental parser call observable.
+ for mode in ([2]policy.Output_Mode{.Text, policy.Output_Mode(255)}) {
+  f := Fail_Allocator{backing = context.allocator, fail_at = 0}
+  result := validate_result(mode, `{"approved":true}`, 100, mem.Allocator{fail_allocator, &f})
+  testing.expect(t, result.valid == (mode == .Text))
+  testing.expect(t, !result.approved_present && !result.out_of_memory)
+  testing.expect(t, f.count == 0)
+ }
+}
+
+@(test)
 approved_allocation_failures :: proc(t: ^testing.T) {
  // Count actual allocations first, then fail each site independently. The
  // testing allocator detects leaks in the wiping arena on every exit.
- baseline := Fail_Allocator{backing = context.allocator, fail_at = -1}
- a := mem.Allocator{fail_allocator, &baseline}
- result := validate_result(.Approved, `{"approved":false}`, 18, a)
- testing.expect(t, result.valid && result.approved_present && !result.approved)
- testing.expect(t, baseline.count > 0)
- for at in 0 ..< baseline.count {
-  f := Fail_Allocator{backing = context.allocator, fail_at = at}
-  result = validate_result(.Approved, `{"approved":false}`, 18, mem.Allocator{fail_allocator, &f})
-  testing.expect(t, result.out_of_memory && !result.valid && !result.approved_present)
+ for example in ([2]struct{input: string, expected: bool}{{`{"approved":false}`, false}, {`{"approved":true}`, true}}) {
+  baseline := Fail_Allocator{backing = context.allocator, fail_at = -1}
+  result := validate_result(.Approved, example.input, 18, mem.Allocator{fail_allocator, &baseline})
+  testing.expect(t, result.valid && result.approved_present && result.approved == example.expected)
+  testing.expect(t, baseline.count > 0)
+  for at in 0 ..< baseline.count {
+   f := Fail_Allocator{backing = context.allocator, fail_at = at}
+   result = validate_result(.Approved, example.input, 18, mem.Allocator{fail_allocator, &f})
+   testing.expect(t, result.out_of_memory && !result.valid && !result.approved_present)
+  }
  }
 }
 
@@ -60,6 +100,22 @@ approved_allocation_failures :: proc(t: ^testing.T) {
 invalid_approved_allocation_failures :: proc(t: ^testing.T) {
  // An invalid object must not mask an earlier parser allocation failure.
  input := `{"approved":false,"extra":true}`
+ baseline := Fail_Allocator{backing = context.allocator, fail_at = -1}
+ result := validate_result(.Approved, input, 100, mem.Allocator{fail_allocator, &baseline})
+ testing.expect(t, !result.valid && !result.approved_present && !result.out_of_memory)
+ testing.expect(t, baseline.count > 0)
+ for at in 0 ..< baseline.count {
+  f := Fail_Allocator{backing = context.allocator, fail_at = at}
+  result = validate_result(.Approved, input, 100, mem.Allocator{fail_allocator, &f})
+  testing.expect(t, result.out_of_memory && !result.valid && !result.approved_present)
+ }
+}
+
+@(test)
+escaped_duplicate_approved_allocation_failures :: proc(t: ^testing.T) {
+ // Duplicate decoded keys must never publish a decision, including when any
+ // allocation used to decode the escaped spelling fails.
+ input := `{"approved":true,"\u0061pproved":false}`
  baseline := Fail_Allocator{backing = context.allocator, fail_at = -1}
  result := validate_result(.Approved, input, 100, mem.Allocator{fail_allocator, &baseline})
  testing.expect(t, !result.valid && !result.approved_present && !result.out_of_memory)

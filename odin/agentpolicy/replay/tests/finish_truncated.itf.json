@@ -1,0 +1,111 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "source": "independent terminal evidence control"
+  },
+  "vars": [
+    "s"
+  ],
+  "states": [
+    {
+      "#meta": {
+        "index": 0
+      },
+      "s": {
+        "phase": "Held",
+        "charged": false,
+        "published": false,
+        "spent": false,
+        "stopped": false,
+        "events": 0,
+        "bytes": 0,
+        "usage": false,
+        "unresolved": false,
+        "op": "init",
+        "owner": true,
+        "returned": false,
+        "valid": false
+      }
+    },
+    {
+      "#meta": {
+        "index": 1
+      },
+      "s": {
+        "phase": "Running",
+        "charged": true,
+        "published": false,
+        "spent": false,
+        "stopped": false,
+        "events": 0,
+        "bytes": 0,
+        "usage": false,
+        "unresolved": false,
+        "op": "dispatch",
+        "owner": true,
+        "returned": false,
+        "valid": false
+      }
+    },
+    {
+      "#meta": {
+        "index": 2
+      },
+      "s": {
+        "phase": "Running",
+        "charged": true,
+        "published": false,
+        "spent": false,
+        "stopped": false,
+        "events": 0,
+        "bytes": 0,
+        "usage": false,
+        "unresolved": false,
+        "op": "finish_truncated",
+        "owner": false,
+        "returned": true,
+        "valid": true
+      }
+    },
+    {
+      "#meta": {
+        "index": 3
+      },
+      "s": {
+        "phase": "Done",
+        "charged": true,
+        "published": false,
+        "spent": true,
+        "stopped": false,
+        "events": 0,
+        "bytes": 0,
+        "usage": false,
+        "unresolved": true,
+        "op": "finish_truncated",
+        "owner": true,
+        "returned": true,
+        "valid": true
+      }
+    },
+    {
+      "#meta": {
+        "index": 4
+      },
+      "s": {
+        "phase": "Done",
+        "charged": true,
+        "published": false,
+        "spent": true,
+        "stopped": false,
+        "events": 0,
+        "bytes": 0,
+        "usage": false,
+        "unresolved": true,
+        "op": "finish",
+        "owner": true,
+        "returned": true,
+        "valid": true
+      }
+    }
+  ]
+}
