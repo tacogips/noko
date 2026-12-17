@@ -152,3 +152,17 @@ assessment_empty_credits_preserve_live_window_and_status :: proc(t: ^testing.T) 
  a = assess(.Codex, .OAuth, &s, 11, 5)
  testing.expect(t, a.status == .Unauthorized && !a.has_credits && !a.has_remaining)
 }
+
+// A fresh explicit source limit takes precedence even without a measurement.
+@(test)
+assessment_limit_hit_without_measurements :: proc(t: ^testing.T) {
+ s := Subscription_Snapshot{vendor = .Codex, source = .OAuth, captured_s = 10, status = .Limit_Hit}
+ a := assess(.Codex, .OAuth, &s, 10, 5)
+ testing.expect(t, a.status == .Limit_Hit && a.has_remaining && a.remaining_bps == 0 && !a.has_credits)
+ s.window_count = 1
+ s.windows[0] = {kind = .Other, duration_s = 1, has_reset = true, reset_s = 10}
+ a = assess(.Codex, .OAuth, &s, 10, 5)
+ testing.expect(t, a.status == .Limit_Hit && a.has_remaining && a.remaining_bps == 0 && a.expired[0])
+ a = assess(.Codex, .OAuth, &s, 15, 5)
+ testing.expect(t, a.status == .Expired && !a.has_remaining)
+}

@@ -121,10 +121,21 @@ execute_with_clock :: proc(request: policy.Request, authority: policy.Policy, la
  route, why := policy.resolve(request, authority, launcher, workspace, limits)
  if why != .None { out.admission = .Rejected; out.reason = why; return }
  state: policy.Lifecycle
- if policy.controlled_begin(grant, &state, control, route, ticket.serial) != .Ok { out.admission = .Stale; return }
+ reservation := policy.controlled_begin(grant, &state, control, route, ticket.serial)
+ if reservation != .Ok {
+  out.admission = .Duplicate if reservation == .Duplicate else .Stale
+  return
+ }
  out.receipt.ticket = ticket
  out.receipt.vendor = route.vendor
  r := Run{control = control, lifecycle = &state, ticket = ticket, origin = time.tick_now(), sink = progress, clock_ctx = clock_ctx, clock_read = clock_read}
+ cause, accepted := policy.control_sample_flags(control, &state, ticket)
+ assert(accepted)
+ if cause != .None {
+  assert(policy.grant_finish(grant, &state, ticket, {}))
+  out.receipt.lifecycle = receipt_lifecycle(state)
+  return
+ }
  assert(policy.control_begin(control, &state, grant, ticket, now_ms(&r)))
  remaining, ok := sample(&r)
  if !ok {

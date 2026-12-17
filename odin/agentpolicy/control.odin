@@ -30,7 +30,7 @@ control_begin :: proc(c: ^Control, s: ^Lifecycle, g: ^Grant, ticket: Ticket, now
 // Samples flags in the specified priority before checking the clock. A latched
 // stop is sticky, even if later samples would otherwise permit publication.
 control_sample_flags :: proc(c: ^Control, s: ^Lifecycle, ticket: Ticket) -> (cause: Stop_Cause, accepted: bool) {
- if c == nil || s == nil || !c.started || c.ticket != ticket || s.ticket != ticket || (s.phase != .Held && s.phase != .Running && s.phase != .Stopping) { return .None, false }
+ if c == nil || s == nil || c.ticket != ticket || s.ticket != ticket || (s.phase != .Held && s.phase != .Running && s.phase != .Stopping) || (!c.started && s.phase != .Held && s.phase != .Stopping) { return .None, false }
  if s.phase == .Stopping { return s.cause, true }
  if intrinsics.atomic_load_explicit(&c.revoked, .Acquire) != 0 { cause = .Revoked
  } else if intrinsics.atomic_load_explicit(&c.cancelled, .Acquire) != 0 { cause = .Cancelled }
@@ -39,6 +39,7 @@ control_sample_flags :: proc(c: ^Control, s: ^Lifecycle, ticket: Ticket) -> (cau
 }
 
 control_sample :: proc(c: ^Control, s: ^Lifecycle, ticket: Ticket, now_ms: u64) -> (remaining: u64, cause: Stop_Cause, accepted: bool) {
+ if c == nil || !c.started { return 0, .None, false }
  cause, accepted = control_sample_flags(c, s, ticket)
  if !accepted || cause != .None { return 0, cause, accepted }
  {
