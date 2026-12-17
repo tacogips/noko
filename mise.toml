@@ -103,7 +103,7 @@ run = "python cli/build_paths.py --migrate"
 [tasks."build:cli"]
 depends = ["builds:prepare"]
 description = "Build bin/raven and its alias links from cli/ (clean-checkout bootstrap)"
-sources = ["cli/*.odin"]
+sources = ["cli/*.odin", "cli/build_paths.py"]
 outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint"]
 run = [
   "odin build cli -out:cli/raven-boot",
@@ -118,6 +118,7 @@ run = "bin/raven ir build-worker"
 # Noko native gates. Build the verifier in scratch storage before using it.
 # Select ../raven with NOKO_RAVEN_DIR for local Raven development.
 [tasks."noko:raven"]
+depends = ["builds:prepare"]
 run = '''
 set -eu
 mkdir -p .raven
@@ -128,7 +129,7 @@ mv -f "$work/raven" .raven/raven
 '''
 
 [tasks."test:miko"]
-depends = ["verify:packages"]
+depends = ["builds:prepare", "verify:packages"]
 description = "Verify the pinned Miko process boundary offline without provider credentials"
 run = '''
 set -eu
@@ -158,6 +159,7 @@ description = "Reject unapproved designs, vacuous proof files and unsound Lean d
 run = "sh scripts/test-design-gate.sh"
 
 [tasks."noko:references"]
+depends = ["builds:prepare"]
 description = "Prepare read-only examples for local Riela migration work"
 run = '''
 set -eu
@@ -176,6 +178,7 @@ fi
 '''
 
 [tasks."test:adapter-consumer"]
+depends = ["builds:prepare"]
 description = "Check CLI parsing, authorization and Miko process effects together"
 run = '''
 set -eu
@@ -188,6 +191,7 @@ done
 '''
 
 [tasks."verify:packages"]
+depends = ["builds:prepare"]
 run = [
   "python .agents/skills/odin-package-design/scripts/deps.py vendor/miko/agent --forbid vendor/miko/claude --forbid vendor/miko/codex",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/cliargs --forbid vendor/miko --forbid odin/adapter",
@@ -195,6 +199,7 @@ run = [
 ]
 
 [tasks."build:noko"]
+depends = ["builds:prepare"]
 description = "Build the macOS Noko command"
 run = '''
 set -eu
