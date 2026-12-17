@@ -1,0 +1,55 @@
+package local
+
+// Validate the caller's original limits and all authority before allocating a
+// runner view. The host is borrowed and no callback is invoked here.
+import "core:unicode/utf8"
+import fp ".."
+import fr "../../flowrun"
+
+@(private)
+config_error :: proc(code: fp.Code, field: string, child: string = "") -> (d: fp.Diagnostic) {
+ d.code, d.phase, d.at.root = code, .Execution, .Config
+ d.at.segments[0] = {field, 0}
+ d.at.count = 1
+ if child != "" {d.at.segments[1] = {child, 0}; d.at.count = 2}
+ return
+}
+
+@(private)
+absolute_path :: proc(s: string, limit: int) -> bool {
+ if len(s) == 0 || len(s) > limit || s[0] != '/' || !utf8.valid_string(s) {return false}
+ for b in transmute([]u8)s {if b == 0 {return false}}
+ return true
+}
+
+@(private)
+model_valid :: proc(s: string) -> bool {
+ if len(s) == 0 || len(s) > fr.MAX_MODEL_BYTES {return false}
+ for b, i in transmute([]u8)s {
+  alnum := b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+  if !alnum && (i == 0 || b != '.' && b != '_' && b != ':' && b != '-') {return false}
+ }
+ return true
+}
+
+@(private)
+preflight :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, host: fr.Host) -> fp.Diagnostic {
+ s, ok := fp.summary(p)
+ if !ok {return config_error(.Internal, "plan")}
+ if cfg.run_id == 0 {return config_error(.Internal, "run_id")}
+ if host.now_ms == nil {return config_error(.Internal, "driver", "now_ms")}
+ if cfg.deadline_ms < 1 || cfg.deadline_ms > fr.MAX_DEADLINE_MS {return config_error(.Usage, "deadline_ms")}
+ if cfg.max_steps < 1 || cfg.max_steps > fr.MAX_BUDGET {return config_error(.Usage, "max_steps")}
+ d := fp.admit(p, caps)
+ if d.code != .None {return d}
+ if s.agents > 0 && cfg.grant == nil {return config_error(.Denied, "grant")}
+ if g := cfg.grant; g != nil {
+  if !absolute_path(g.executable, fr.MAX_PATH_BYTES) || !absolute_path(g.working_dir, fr.MAX_WORKDIR_BYTES) ||
+     !absolute_path(g.home, fr.MAX_HOME_BYTES) || (len(g.model) > 0 && !model_valid(g.model)) {
+   return config_error(.Usage, "grant")
+  }
+ }
+ if s.agents > 0 && host.start == nil {return config_error(.Internal, "driver", "start")}
+ if s.agents > 0 && host.join == nil {return config_error(.Internal, "driver", "join")}
+ return {}
+}

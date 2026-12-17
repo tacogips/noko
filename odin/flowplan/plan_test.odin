@@ -2,6 +2,46 @@ package flowplan
 
 import "core:mem"
 import "core:testing"
+import "base:runtime"
+
+@(private)
+Compile_Allocation_Audit :: struct { attempts, fail_at, live: int }
+
+@(private)
+compile_audit_allocator :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+                                old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	a := (^Compile_Allocation_Audit)(data)
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+		a.attempts += 1
+		if a.attempts == a.fail_at {return nil, .Out_Of_Memory}
+	}
+	result, err := runtime.heap_allocator_proc(nil, mode, size, alignment, old_memory, old_size, loc)
+	if err == nil {
+		if mode == .Alloc || mode == .Alloc_Non_Zeroed {a.live += 1}
+		if mode == .Free && old_memory != nil {a.live -= 1}
+	}
+	return result, err
+}
+
+@(test)
+compile_allocation_failures_leave_no_owner :: proc(t: ^testing.T) {
+	baseline := Compile_Allocation_Audit{}
+	a := mem.Allocator{procedure=compile_audit_allocator, data=&baseline}
+	p, d := compile(transmute([]u8)string(ALLOC_SOURCE), nil, a)
+	if !testing.expect(t, p != nil && d.code == .None) {return}
+	release(&p)
+	testing.expect_value(t, baseline.live, 0)
+	testing.expect(t, baseline.attempts > 0)
+	for fail_at in 1..=baseline.attempts {
+		state := Compile_Allocation_Audit{fail_at=fail_at}
+		allocator := mem.Allocator{procedure=compile_audit_allocator, data=&state}
+		failed, diagnostic := compile(transmute([]u8)string(ALLOC_SOURCE), nil, allocator)
+		testing.expect(t, failed == nil)
+		testing.expect_value(t, diagnostic.code, .Out_Of_Memory)
+		release(&failed)
+		testing.expect_value(t, state.live, 0)
+	}
+}
 
 @(test)
 plan_ownership :: proc(t: ^testing.T) {

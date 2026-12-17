@@ -85,7 +85,7 @@ text_field :: proc(s: ^Schema, i: u32) -> bool {
 }
 
 @(private)
-operand :: proc(s: ^Schema, i: u32) -> bool {
+schema_operand :: proc(s: ^Schema, i: u32) -> bool {
 	if !s.extended || s.tape[i].kind != .Object {return text_field(s,i)}
 	f: Fields
 	return fields(s,i,{"param"},1,&f) && id_field(s,f.values[0])
@@ -136,7 +136,7 @@ schema_node :: proc(s: ^Schema, i: u32, row: ^Declaration) -> bool {
 	id, kind, text, placement, role, deps := f.values[0], f.values[1], f.values[2], f.values[3], f.values[4], f.values[5]
 	if !id_field(s,id) || !choice(s,kind,{"literal","pass","fail","agent"}) {return false}
 	if decoded(s,kind) == "literal" {
-		if !required(s,i,text,"text") || !operand(s,text) {return false}
+		if !required(s,i,text,"text") || !schema_operand(s,text) {return false}
 	} else if text != 0 {return reject(s,text-1,.Unsupported)}
 	if placement != 0 && !choice(s,placement,{"local"}) {return false}
 	if role != 0 {
@@ -161,14 +161,14 @@ schema_step :: proc(s: ^Schema, i: u32, row: ^Declaration) -> bool {
 		v := f.values[1]
 		if decoded(s,f.values[0]) == "incoming" {
 			if v != 0 {return reject(s,v-1,.Unsupported)}
-		} else if !required(s,input,v,"value") || !operand(s,v) {return false}
+		} else if !required(s,input,v,"value") || !schema_operand(s,v) {return false}
 	}
 	if policy != 0 {
 		if !fields(s,policy,{"kind","text"},1,&f) || !choice(s,f.values[0],{"fail","advisory"}) {return false}
 		v := f.values[1]
 		if decoded(s,f.values[0]) == "fail" {
 			if v != 0 {return reject(s,v-1,.Unsupported)}
-		} else if !required(s,policy,v,"text") || !operand(s,v) {return false}
+		} else if !required(s,policy,v,"text") || !schema_operand(s,v) {return false}
 	}
 	row^ = {decoded(s,id),s.tape[id].start,i}
 	return true
@@ -184,7 +184,7 @@ schema_edge :: proc(s: ^Schema, i: u32) -> bool {
 	if decoded(s,f.values[0]) == "local" {
 		if !fields(s,target,{"kind","toStepId","equals","otherwise"},2,&f) || !id_field(s,f.values[1]) {return false}
 		eq, other := f.values[2], f.values[3]
-		if eq != 0 && !operand(s,eq) {return false}
+		if eq != 0 && !schema_operand(s,eq) {return false}
 		if other != 0 {
 			if eq != 0 {return reject(s,max(eq,other),.Invalid_Value)}
 			if s.tape[other].kind == .False {return reject(s,other,.Invalid_Value)}
@@ -201,7 +201,7 @@ schema_edge :: proc(s: ^Schema, i: u32) -> bool {
 	count: u32
 	for j := items+1; j < s.tape[items].next; j = s.tape[j].next {
 		if count == 8 {return reject(s,j,.Count_Limit)}
-		if !operand(s,j) {return false}
+		if !schema_operand(s,j) {return false}
 		count += 1
 	}
 	if count == 0 {return reject(s,items,.Count_Limit)}
