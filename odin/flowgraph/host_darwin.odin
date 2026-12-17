@@ -28,6 +28,9 @@ foreign import libc "system:c"
 @(private) SIGPIPE    :: 13
 @(private) SIG_IGN    :: uintptr(1)
 @(private) POLLOUT    :: 0x0004
+@(private) O_NOFOLLOW :: 0x0100
+@(private) MNT_LOCAL :: 0x00001000
+@(private) STATFS_BYTES :: 2176
 
 // Darwin 64-bit `struct stat` is 144 bytes; st_mode is a u16 at offset 4.
 @(private) STAT_BYTES :: 144
@@ -71,17 +74,31 @@ when ODIN_ARCH == .arm64 {
 	foreign libc {
 		@(private, link_name = "fstat")
 		c_fstat :: proc(fd: c.int, buf: rawptr) -> c.int ---
+		@(private, link_name = "fstatfs")
+		c_fstatfs :: proc(fd: c.int, buf: rawptr) -> c.int ---
 	}
 } else {
 	@(default_calling_convention = "c")
 	foreign libc {
 		@(private, link_name = "fstat$INODE64")
 		c_fstat :: proc(fd: c.int, buf: rawptr) -> c.int ---
+		@(private, link_name = "fstatfs$INODE64")
+		c_fstatfs :: proc(fd: c.int, buf: rawptr) -> c.int ---
 	}
 }
 
 @(private)
 host_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
+	return host_snapshot_impl(ctx, path, a, false)
+}
+
+@(private)
+host_snapshot_strict :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
+	return host_snapshot_impl(ctx, path, a, true)
+}
+
+@(private)
+host_snapshot_impl :: proc(ctx: rawptr, path: string, a: mem.Allocator, strict: bool) -> Snapshot {
 	if len(path) == 0 || len(path) > MAX_PATH_BYTES {
 		return Snapshot{status = .Io}
 	}
@@ -91,7 +108,9 @@ host_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
 
 	fd: c.int
 	for {
-		fd = c_open(cpath, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC)
+		flags: c.int = O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC
+		if strict { flags |= O_NOFOLLOW }
+		fd = c_open(cpath, flags)
 		if fd >= 0 || c_errno_loc()^ != EINTR { break }
 	}
 	if fd < 0 { return Snapshot{status = .Io} }
@@ -105,6 +124,14 @@ host_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> Snapshot {
 	}
 	if u32((st[0] >> 32) & 0xFFFF) & S_IFMT != S_IFREG {
 		return Snapshot{status = .Io}
+	}
+	if strict {
+		fs: [STATFS_BYTES / 8]u64 // f_flags is the u32 at byte offset 64
+		for {
+			if c_fstatfs(fd, raw_data(fs[:])) == 0 { break }
+			if c_errno_loc()^ != EINTR { return Snapshot{status = .Io} }
+		}
+		if u32(fs[8] & 0xFFFFFFFF) & MNT_LOCAL == 0 { return Snapshot{status = .Io} }
 	}
 
 	buf, err := make([]u8, MAX_INPUT_BYTES + 1, a)
@@ -160,6 +187,6 @@ host_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
 process_main :: proc(tail: []string) -> int {
 	act := Sigaction{handler = SIG_IGN}
 	_ = c_sigaction(SIGPIPE, &act, nil)
-	host := Host{snapshot = host_snapshot, write = host_write}
+	host := Host{snapshot = host_snapshot, snapshot_strict = host_snapshot_strict, write = host_write}
 	return execute(host, tail, context.allocator)
 }

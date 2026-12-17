@@ -33,6 +33,9 @@ Code :: enum u8 {
 	Missing_Target,
 	Invalid_Entry,
 	Write_Failed,
+	Invalid_Plan,
+	Denied,
+	Internal,
 }
 
 // The literal lowercase text of a code. Fixed strings only: no path, ID,
@@ -56,6 +59,9 @@ code_text :: proc "contextless" (c: Code) -> string {
 	case .Missing_Target: return "missing_target"
 	case .Invalid_Entry:  return "invalid_entry"
 	case .Write_Failed:   return "write_failed"
+	case .Invalid_Plan:   return "invalid_plan"
+	case .Denied:          return "denied"
+	case .Internal:        return "internal"
 	}
 	return ""
 }
@@ -70,6 +76,8 @@ exit_code :: proc "contextless" (c: Code) -> int {
 }
 
 HELP_TEXT :: "usage: noko workflow inspect FILE\nInspect local JSON topology only. Does not validate executability.\n"
+
+VALIDATE_HELP_TEXT :: "usage: noko workflow validate [--check-agent] --file FILE\nValidate one versioned local workflow file at FILE. On success prints one compact line with revision, instance and maxIssues. Admission is the same decision used by inspect, run and serve.\n"
 
 // Valid ID grammar: ASCII [A-Za-z0-9][A-Za-z0-9._-]{0,127}, no "..".
 // Every valid ID is JSON-safe without escaping.

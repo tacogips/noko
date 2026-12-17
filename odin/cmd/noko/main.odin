@@ -11,7 +11,7 @@ import aicli "../../aicli"
 import cliargs "../../cliargs"
 import flowapi "../../flowapi"
 import flowgraph "../../flowgraph"
-import flowrun "../../flowrun"
+import phcli "../../planhost/cli"
 import pdfcli "../../pdfcli"
 
 DISCOVERY :: "\nmore commands:\n  noko pdf --help    read-only local PDF inspection (info, pages, text)\n"
@@ -23,9 +23,14 @@ main :: proc() {
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "serve" {
 		os.exit(flowapi.process_main(args[3:]))
 	}
-	// Exactly `noko workflow run ...` is the local runner.
+	// Exactly `noko workflow run ...` is the local runner, composed in
+	// planhost/cli over the single flowplan admission decision.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "run" {
-		os.exit(flowrun.process_main(args[3:]))
+		os.exit(phcli.run_main(args[3:]))
+	}
+	// Exactly `noko workflow validate ...` reports the admitted digests.
+	if len(args) >= 3 && args[1] == "workflow" && args[2] == "validate" {
+		os.exit(phcli.validate_main(args[3:]))
 	}
 	if len(args) >= 2 && args[1] == "workflow" {
 		os.exit(flowgraph.process_main(args[2:]))

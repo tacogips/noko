@@ -774,3 +774,47 @@ service_execute_unwinds_on_allocation_failure :: proc(t: ^testing.T) {
 	testing.expect(t, succeeded)
 	testing.expect(t, saw_oom)
 }
+
+// ---------------------------------------------------------------------------
+// Planhost integration: strict creation, digests, detail propagation
+// ---------------------------------------------------------------------------
+
+VERSIONED_FANOUT :: `{"format":"noko-local-v1","id":"demo","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"copy","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"copy"},{"id":"end","nodeId":"copy"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`
+
+@(test)
+strict_service_metadata_and_pages :: proc(t: ^testing.T) {
+	detail: fg.Detail
+	s, err, code := service_create_ex(transmute([]u8)string(VERSIONED_FANOUT), transmute([]u8)string(TOKEN), Create_Options{strict = true}, &detail, context.allocator)
+	testing.expect_value(t, err, Create_Error.None)
+	testing.expect_value(t, code, fg.Code.None)
+	defer service_destroy(&s)
+	text, st := query(t, s, `{"query":"{ metadata { nodeCount stepCount dependencyCount diagnosticCount entryStep revision instance maxIssues } }"}`)
+	testing.expect_value(t, st, Exec_Status.Ok)
+	testing.expect_value(t, text,
+		`{"data":{"metadata":{"nodeCount":2,"stepCount":3,"dependencyCount":2,"diagnosticCount":0,"entryStep":0,"revision":"92adcf60b69a683b5297e90afec2a1f282a84e9e194e731266ea1086b939ef45","instance":"0500ce6108b734086e9afc10c29f0fee91d881beb0781371c84644bbdab0608b","maxIssues":256}}}`)
+	deps, st2 := query(t, s, `{"query":"{ dependencies(offset:0,limit:32){fromStep toStep} }"}`)
+	testing.expect_value(t, st2, Exec_Status.Ok)
+	testing.expect_value(t, deps, `{"data":{"dependencies":[{"fromStep":0,"toStep":1},{"fromStep":1,"toStep":2}]}}`)
+}
+
+@(test)
+strict_service_rejection_carries_detail :: proc(t: ^testing.T) {
+	bad, _ := strings.replace_all(VERSIONED_FANOUT, "\"concurrency\":2", "\"concurrency\":3", context.temp_allocator)
+	detail: fg.Detail
+	s, err, code := service_create_ex(transmute([]u8)bad, transmute([]u8)string(TOKEN), Create_Options{strict = true}, &detail, context.allocator)
+	testing.expect(t, s == nil)
+	testing.expect_value(t, err, Create_Error.Rejected)
+	testing.expect_value(t, code, fg.Code.Invalid_Plan)
+	testing.expect_value(t, string(detail.buf[:detail.n]),
+		"Schema Invalid_Value None $.transitions[0].target.fanoutDecl.concurrency@398")
+}
+
+@(test)
+plain_service_preview_metadata_empty_digests :: proc(t: ^testing.T) {
+	s, ok := make_service(t, A2)
+	if !ok { return }
+	defer service_destroy(&s)
+	text, st := query(t, s, `{"query":"{ metadata { revision instance maxIssues } }"}`)
+	testing.expect_value(t, st, Exec_Status.Ok)
+	testing.expect_value(t, text, `{"data":{"metadata":{"revision":"","instance":"","maxIssues":0}}}`)
+}

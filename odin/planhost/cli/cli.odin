@@ -1,0 +1,221 @@
+package cli
+
+// Effectful composition for `workflow validate` and `workflow run`
+// (planhost design.md "Composition and lifetime" 4-5). Every effect goes
+// through Host so tests inject snapshot, signal, driver and write
+// failures. Order for run: argv shape -> read once -> planhost.open
+// (compile+admit exactly once) -> wipe input -> driver -> arm ->
+// local.execute once -> disarm -> release -> report. Until admission
+// succeeds there is no arm, grant use, worker start or output.
+
+import "core:mem"
+import fp "../../flowplan"
+import local "../../flowplan/local"
+import ph ".."
+import fr "../../flowrun"
+
+Host :: struct {
+	ctx:             rawptr,
+	snapshot_plain:  proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot,
+	snapshot_strict: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot,
+	write:           proc(ctx: rawptr, stream: fr.Stream, data: string) -> bool,
+	arm:             proc(ctx: rawptr) -> bool,
+	disarm:          proc(ctx: rawptr),
+	// Build the complete driver for one admitted run. Called only after
+	// successful admission, before arming; never launches anything.
+	driver:          proc(ctx: rawptr, grant: ^fr.Grant) -> local.Driver,
+}
+
+@(private)
+write_all :: proc(h: Host, stream: fr.Stream, data: string) -> bool {
+	return h.write(h.ctx, stream, data)
+}
+
+@(private)
+run_line :: proc(h: Host, text: string) -> int {
+	buf: [96]u8
+	n := copy(buf[:], "noko: workflow run: ")
+	n += copy(buf[n:], text)
+	buf[n] = '\n'
+	_ = write_all(h, .Err, string(buf[:n + 1]))
+	return 1
+}
+
+@(private)
+report_run_code :: proc(h: Host, c: fr.Code) -> int {
+	if c == .Usage {
+		_ = run_line(h, "usage")
+		return 2
+	}
+	_ = run_line(h, fr.code_text(c))
+	return fr.exit_code(c)
+}
+
+// `noko: workflow: <text>\n` on stderr with the given exit status;
+// staging makes a short buffer fail closed to the internal line.
+@(private)
+workflow_line :: proc(h: Host, text: string, code: int) -> int {
+	buf: [8256]u8
+	n := copy(buf[:], "noko: workflow: ")
+	if n + len(text) + 1 > len(buf) {
+		n = copy(buf[:], "noko: workflow: internal")
+	} else {
+		n += copy(buf[n:], text)
+	}
+	buf[n] = '\n'
+	_ = write_all(h, .Err, string(buf[:n + 1]))
+	return code
+}
+
+@(private)
+strict_line :: proc(h: Host, d: fp.Diagnostic) -> int {
+	if c, is_static := ph.static_code(d); is_static {
+		return workflow_line(h, "out_of_memory" if c == .Out_Of_Memory else "internal", 1)
+	}
+	buf: [8192]u8
+	n, ok := ph.describe(d, buf[:])
+	if !ok { return workflow_line(h, "internal", 1) }
+	return workflow_line(h, string(buf[:n]), 1)
+}
+
+@(private)
+wipe_snapshot :: proc(snap: fr.Snapshot, a: mem.Allocator) {
+	if snap.backing != nil {
+		mem.zero_explicit(raw_data(snap.backing), len(snap.backing))
+		delete(snap.backing, a)
+	}
+}
+
+// Snapshot failure line for run. Strict excess bytes synthesize the
+// compiler's Syntax Limit; other strict failures use the workflow
+// prefix. Plain run keeps the run prefix and flowrun exits.
+@(private)
+snap_fail_run :: proc(h: Host, st: fr.Snapshot_Status, strict: bool) -> int {
+	switch st {
+	case .Io:
+		return report_run_code(h, .Io)
+	case .Out_Of_Memory:
+		if strict { return workflow_line(h, "out_of_memory", 1) }
+		return report_run_code(h, .Out_Of_Memory)
+	case .Limit:
+		if strict { return strict_line(h, ph.limit_diagnostic()) }
+		return report_run_code(h, .Limit)
+	case .Ok:
+	}
+	return 0
+}
+
+@(private)
+diag_fail_run :: proc(h: Host, d: fp.Diagnostic, strict: bool) -> int {
+	if d.phase == .Execution && d.code == .Usage {
+		return report_run_code(h, .Usage)
+	}
+	if strict { return strict_line(h, d) }
+	return report_run_code(h, compact_fr_code(d))
+}
+
+// `tail` is argv after `workflow run`.
+execute_run :: proc(h: Host, tail: []string, a: mem.Allocator) -> int {
+	strict := len(tail) >= 1 && tail[0] == "--file"
+	owned: [14]string
+	args: []string
+	if strict {
+		normalized, ok := normalize_strict_run(tail, owned[:])
+		if !ok { return report_run_code(h, .Usage) }
+		args = normalized
+	} else {
+		if len(tail) > 1 {
+			for t in tail[1:] {
+				if t == "--file" { return report_run_code(h, .Usage) }
+			}
+		}
+		args = tail
+	}
+
+	req, code := fr.decide(args)
+	if code != .None { return report_run_code(h, code) }
+	if req.help {
+		if !write_all(h, .Out, fr.HELP_TEXT) { return report_run_code(h, .Write_Failed) }
+		return 0
+	}
+	if len(req.path) > fr.MAX_PATH_BYTES { return report_run_code(h, .Io) }
+
+	snap_fn := h.snapshot_strict if strict else h.snapshot_plain
+	snap := snap_fn(h.ctx, req.path, a)
+	if snap.status != .Ok { return snap_fail_run(h, snap.status, strict) }
+
+	caps := ph.local_caps(req.has_grant)
+	plan, diag := ph.open(snap.bytes, nil, caps, a)
+	wipe_snapshot(snap, a)
+	if diag.code != .None { return diag_fail_run(h, diag, strict) }
+	defer fp.release(&plan)
+
+	gp: ^fr.Grant
+	if req.has_grant { gp = &req.grant }
+	driver := h.driver(h.ctx, gp)
+	if !h.arm(h.ctx) { return report_run_code(h, .Io) }
+	cfg := fr.Run_Config{run_id = 1, max_steps = req.max_steps, deadline_ms = req.deadline_ms, grant = gp}
+	observations: local.Observations
+	res, ediag := local.execute(&plan, caps, cfg, driver, &observations, a)
+	h.disarm(h.ctx)
+	if ediag.code != .None { return diag_fail_run(h, ediag, strict) }
+
+	if res.code != .None {
+		c := res.code
+		fr.run_result_release(&res)
+		return report_run_code(h, c)
+	}
+	out_ok := write_all(h, .Out, string(fr.result_bytes(&res))) && write_all(h, .Out, "\n")
+	fr.run_result_release(&res)
+	if !out_ok { return report_run_code(h, .Write_Failed) }
+	return 0
+}
+
+// `tail` is argv after `workflow validate`.
+execute_validate :: proc(h: Host, tail: []string, a: mem.Allocator) -> int {
+	if len(tail) == 1 && tail[0] == "--help" {
+		if !write_all(h, .Out, VALIDATE_HELP_TEXT) { return workflow_line(h, "write_failed", 1) }
+		return 0
+	}
+	file, check_agent, ok := parse_validate_tail(tail)
+	if !ok { return workflow_line(h, "usage", 2) }
+	if len(file) > fr.MAX_PATH_BYTES { return workflow_line(h, "io", 1) }
+
+	snap := h.snapshot_strict(h.ctx, file, a)
+	switch snap.status {
+	case .Ok:
+	case .Io:            return workflow_line(h, "io", 1)
+	case .Out_Of_Memory: return workflow_line(h, "out_of_memory", 1)
+	case .Limit:         return strict_line(h, ph.limit_diagnostic())
+	}
+	plan, diag := ph.open(snap.bytes, nil, ph.local_caps(check_agent), a)
+	wipe_snapshot(snap, a)
+	if diag.code != .None { return strict_line(h, diag) }
+
+	s, sok := fp.summary(&plan)
+	fp.release(&plan)
+	if !sok { return workflow_line(h, "internal", 1) }
+	buf: [512]u8
+	n := copy(buf[:], "{\"revision\":\"")
+	rev: [64]u8
+	inst: [64]u8
+	_ = ph.hex32(rev[:], s.revision)
+	_ = ph.hex32(inst[:], s.instance)
+	n += copy(buf[n:], rev[:])
+	n += copy(buf[n:], "\",\"instance\":\"")
+	n += copy(buf[n:], inst[:])
+	n += copy(buf[n:], "\",\"maxIssues\":")
+	tmp: [20]u8
+	ti := len(tmp)
+	v := int(s.max_issues)
+	for {
+		ti -= 1
+		tmp[ti] = u8('0' + v % 10)
+		v /= 10
+		if v == 0 { break }
+	}
+	n += copy(buf[n:], tmp[ti:])
+	n += copy(buf[n:], "}\n")
+	if !write_all(h, .Out, string(buf[:n])) { return workflow_line(h, "write_failed", 1) }
+	return 0
+}

@@ -3,6 +3,7 @@ package flowgraph
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import fp "../flowplan"
 
 // Package tests: pure pipeline, analyzer guards, limits, injected allocation,
 // read and write failures, and cleanup (the test runner runs with
@@ -596,5 +597,86 @@ test_code_table :: proc(t: ^testing.T) {
 		testing.expect(t, len(code_text(c)) > 0)
 		if c != .Usage { testing.expect_value(t, exit_code(c), 1) }
 	}
-	testing.expect_value(t, count, 16)
+	testing.expect_value(t, count, 19) // 16 legacy + invalid_plan, denied, internal
+}
+
+// ---------------------------------------------------------------------------
+// Planhost integration: versioned admission, compact mapping, strict reads
+// ---------------------------------------------------------------------------
+
+VERSIONED_FANOUT :: `{"format":"noko-local-v1","id":"demo","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"copy","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"copy"},{"id":"end","nodeId":"copy"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`
+
+VERSIONED_LINE :: "{\"revision\":\"92adcf60b69a683b5297e90afec2a1f282a84e9e194e731266ea1086b939ef45\",\"instance\":\"0500ce6108b734086e9afc10c29f0fee91d881beb0781371c84644bbdab0608b\",\"maxIssues\":256,\"entryStep\":0,\"nodeCount\":2,\"stepCount\":3,\"dependencyCount\":2,\"diagnosticCount\":0}\n"
+
+@(test)
+test_versioned_inspect_bytes_numeric_summary :: proc(t: ^testing.T) {
+	expect_line(t, VERSIONED_FANOUT, VERSIONED_LINE)
+	// Unversioned preview is unchanged.
+	expect_line(t, `{"id":"w","nodes":[{"id":"A"}]}`,
+		"{\"entry\":\"A\",\"steps\":1,\"transitions\":0,\"unreachable\":[],\"cyclic\":[]}\n")
+}
+
+@(test)
+test_has_format_key_routing :: proc(t: ^testing.T) {
+	testing.expect(t, has_format_key(transmute([]u8)string(`{"format":"noko-local-v1"}`)))
+	testing.expect(t, has_format_key(transmute([]u8)string(`{"x":1,"format":null}`)))
+	testing.expect(t, has_format_key(transmute([]u8)string(`{"format":1,"format":2}`)))
+	testing.expect(t, has_format_key(transmute([]u8)string("{\"\\u0066ormat\":\"x\"}")))
+	testing.expect(t, !has_format_key(transmute([]u8)string(`{"x":{"format":1}}`)))
+	testing.expect(t, !has_format_key(transmute([]u8)string(`{"x":"format"}`)))
+	testing.expect(t, !has_format_key(transmute([]u8)string(`{"id":"w"}`)))
+	testing.expect(t, !has_format_key(transmute([]u8)string(`[1,2]`)))
+}
+
+@(test)
+test_strict_execute_surfaces :: proc(t: ^testing.T) {
+	f := Fake{data = VERSIONED_FANOUT}
+	testing.expect_value(t, run_fake(&f, {"inspect", "--file", "f"}), 0)
+	testing.expect_value(t, strings.to_string(f.out), VERSIONED_LINE)
+	testing.expect_value(t, strings.to_string(f.err), "")
+
+	f = {data = VERSIONED_FANOUT}
+	testing.expect_value(t, run_fake(&f, {"validate", "--file", "f"}), 0)
+	testing.expect_value(t, strings.to_string(f.out),
+		"{\"revision\":\"92adcf60b69a683b5297e90afec2a1f282a84e9e194e731266ea1086b939ef45\",\"instance\":\"0500ce6108b734086e9afc10c29f0fee91d881beb0781371c84644bbdab0608b\",\"maxIssues\":256}\n")
+
+	bad, _ := strings.replace_all(VERSIONED_FANOUT, "\"concurrency\":2", "\"concurrency\":3", context.temp_allocator)
+	f = {data = bad}
+	testing.expect_value(t, run_fake(&f, {"inspect", "--file", "f"}), 1)
+	testing.expect_value(t, strings.to_string(f.out), "")
+	testing.expect_value(t, strings.to_string(f.err),
+		"noko: workflow: Schema Invalid_Value None $.transitions[0].target.fanoutDecl.concurrency@398\n")
+
+	// Plain inspect of the same bytes is compact and never describes.
+	f = {data = bad}
+	testing.expect_value(t, run_fake(&f, {"inspect", "f"}), 1)
+	testing.expect_value(t, strings.to_string(f.err), "noko: workflow: invalid_plan\n")
+
+	// Strict inspect of unversioned bytes rejects in the compiler.
+	f = {data = `{"id":"w","nodes":[{"id":"A"}]}`}
+	testing.expect_value(t, run_fake(&f, {"inspect", "--file", "f"}), 1)
+	testing.expect(t, strings.has_prefix(strings.to_string(f.err), "noko: workflow: Schema Missing_Field None $.format@"))
+}
+
+@(test)
+test_compact_code_table :: proc(t: ^testing.T) {
+	cases := [?]struct{d: fp.Diagnostic, want: Code} {
+		{{}, .None},
+		{{code = .Out_Of_Memory, phase = .Syntax}, .Out_Of_Memory},
+		{{code = .Internal, phase = .Graph}, .Internal},
+		{{code = .Invalid_Json, phase = .Syntax}, .Invalid_Json},
+		{{code = .Limit, phase = .Syntax}, .Limit},
+		{{code = .Denied, denial = .Agent, phase = .Admission}, .Denied},
+		{{code = .Denied, denial = .Role, phase = .Admission}, .Denied},
+		{{code = .Invalid_Value, phase = .Schema}, .Invalid_Plan},
+		{{code = .Count_Limit, phase = .Resolution}, .Invalid_Plan},
+		{{code = .Role_Conflict, phase = .Graph}, .Invalid_Plan},
+		{{code = .Count_Limit, phase = .Admission}, .Internal},
+		{{code = .Invalid_Id, phase = .Admission}, .Internal},
+		{{code = .Duplicate_Id, phase = .Admission}, .Internal},
+		{{code = .Usage, phase = .Admission}, .Internal},
+	}
+	for c in cases {
+		testing.expect_value(t, compact_code(c.d), c.want)
+	}
 }
