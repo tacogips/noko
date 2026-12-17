@@ -10,7 +10,7 @@ test_latched_failure_during_cleanup_and_supersession :: proc(t: ^testing.T) {
  testing.expect(t, init(&r, 31))
  key := Key{route = .Claude, source = .OAuth, transport = .Process, account = 1, generation = 1}
  req := Request{key = key, grant_id = 1, budget_ms = 10}
- grant := Grant{key = key, id = 1, expiry_ms = 20, executable = "/usr/bin/true", cwd = "/private/tmp", home = "/private/tmp"}
+ grant := Grant{key = key, id = 1, expiry_ms = 20, executable = "/usr/bin/true", cwd = fixture_root(), home = fixture_root()}
  now: u64 = 1
  clock := Clock{ctx = &now, sample = sample_test_clock}
  ticket, code := begin(&r, req, grant, clock)

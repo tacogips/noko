@@ -1,5 +1,7 @@
 package agentquota
 
+import "core:os"
+
 import "core:testing"
 
 Failure_Clock :: struct { calls, expire_at: int }
@@ -197,11 +199,14 @@ test_response_ticket_fields_are_independently_fenced :: proc(t: ^testing.T) {
 
 @(test)
 test_process_admission_and_owned_exit :: proc(t: ^testing.T) {
+ root, missing := missing_fixture(t)
+ if root == "" {return}
+ defer os.remove_all(root)
  r: Reader
  testing.expect(t, init(&r, 91))
  key := Key{route = .Claude, source = .OAuth, transport = .Process, account = 1, generation = 1}
  req := Request{key = key, grant_id = 3, budget_ms = 100}
- grant := Grant{key = key, id = 3, expiry_ms = 20, executable = "/nonexistent-noko-quota-bridge", cwd = "/private/tmp", home = "/private/tmp"}
+ grant := Grant{key = key, id = 3, expiry_ms = 20, executable = missing, cwd = fixture_root(), home = fixture_root()}
  now: u64 = 1
  clock := Clock{ctx = &now, sample = sample_test_clock}
  ticket, code := begin(&r, req, grant, clock)

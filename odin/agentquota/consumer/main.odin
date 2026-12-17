@@ -8,7 +8,7 @@ import quota ".."
 clock :: proc(ctx: rawptr) -> (u64, u64, bool) { return 1 + u64(time.duration_milliseconds(time.tick_since((^time.Tick)(ctx)^))), 1000, true }
 
 main :: proc() {
- assert(len(os.args) == 2)
+ assert(len(os.args) == 3)
  fixture := os.args[1]
  cases := [?]struct { route: quota.Route, source: quota.Source, body: string, used: u64 } {
   {.Claude, .OAuth, `{"five_hour":{"utilization":0,"resets_at":null},"seven_day":{"utilization":125,"resets_at":"1970-01-01T00:00:02Z"}}`, 0},
@@ -26,7 +26,7 @@ main :: proc() {
    assert(quota.init(&r, u64(i+1)))
    key := quota.Key{route = c.route, source = c.source, transport = transport, account = u64(i+10), generation = 9}
    req := quota.Request{key = key, grant_id = 7, budget_ms = 1000, max_age_ms = 1000}
-   grant := quota.Grant{key = key, id = 7, expiry_ms = 10000, executable = fixture, cwd = "/private/tmp", home = "/private/tmp"}
+   grant := quota.Grant{key = key, id = 7, expiry_ms = 10000, executable = fixture, cwd = os.args[2], home = os.args[2]}
    origin := time.tick_now()
    ticket, code := quota.begin(&r, req, grant, quota.Clock{ctx = &origin, sample = clock})
    assert(code == .Ok)
@@ -59,7 +59,7 @@ main :: proc() {
   assert(quota.init(&r, u64(100+i)))
   key := quota.Key{route = c.route, source = c.source, transport = .Process, account = 42, generation = 1}
   req := quota.Request{key = key, grant_id = 7, budget_ms = 1000, max_age_ms = 1000}
-  grant := quota.Grant{key = key, id = 7, expiry_ms = 10000, executable = failure_fixture, cwd = "/private/tmp", home = "/private/tmp"}
+  grant := quota.Grant{key = key, id = 7, expiry_ms = 10000, executable = failure_fixture, cwd = os.args[2], home = os.args[2]}
   origin := time.tick_now()
   ticket, code := quota.begin(&r, req, grant, quota.Clock{ctx = &origin, sample = clock})
   assert(code == .Ok)
