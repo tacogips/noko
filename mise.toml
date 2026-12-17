@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:runstate", "test:agentquota", "test:agentpolicy"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:runstate", "test:runstore", "test:agentquota", "test:agentpolicy"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -314,4 +314,24 @@ done
 python -B odin/runstate/trace_coverage.py
 python -B odin/runstate/check.py
 sh scripts/verify-design.sh runstate check
+'''
+
+[tasks."test:runstore"]
+description = "Verify durable journal ownership, interruption recovery and replay against real files"
+depends = ["noko:raven", "verify:packages"]
+run = '''
+set -eu
+sh scripts/verify-design.sh runstore check
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/runstore --require odin/runstate --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstore/replay --require odin/runstore --require vendor/raven/quint-odin
+work=$(mktemp -d .raven/runstore-native.XXXXXXXX)
+for mode in none speed; do
+  odin test odin/runstore -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode"
+done
+model=odin/runstore/model.qnt
+.raven/raven quint check "$model"
+RAVEN_RUNNER=odin/runstore/replay .raven/raven quint test "$model" safe 1000 60 12345
+python -B odin/runstore/check.py
+sh scripts/verify-design.sh runstore check
 '''

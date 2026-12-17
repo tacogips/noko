@@ -24,7 +24,14 @@ handlers consume the same plan and reject malformed input before launch.
 
 At `fd59054` the [runstate kernel](../../odin/runstate/review.md) passed
 independent review. Its public consumer exercises replay and restart cuts
-in memory. R2 and R3 remain open until the durable writer and the real CLI
+in memory.
+
+At `a022432` the [Darwin journal](../../odin/runstore/review.md) passed
+independent package review. Run `mise run test:runstore` to check the Lean
+proof, dependency boundaries, both Odin builds, 1,000 seeded traces and
+six directed replays. These exercise journal ownership, interrupted writes
+and recovery after a lost acknowledgement. The public consumer also checks
+contention across processes. R2 and R3 remain open until the writer and CLI
 recover the same workflow across a process boundary. The queue below uses
 the package names in [durable.py](../../scripts/migration/durable.py).
 Each row may progress independently up to its first shared caller.
