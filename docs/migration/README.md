@@ -14,6 +14,14 @@ Use them when designing, testing and reviewing each contributing package.
 
 ## Integration checkpoints
 
+At `ef36ed0` the [workflow compiler and local bridge](../../odin/flowplan/review.md)
+passed the full Noko suite. Reproduce the package checks with
+`mise run test:flowplan`. The run covered 63 tests in each build mode,
+1,000 replayed traces and an audit of 184 Lean theorems. The public
+[consumer](../../odin/flowplan/consumer/main.odin) compares the bridge
+with the existing local runner. R1 stays open until the CLI and GraphQL
+handlers consume the same plan and reject malformed input before launch.
+
 At `fd59054` the [runstate kernel](../../odin/runstate/review.md) passed
 independent review. Its public consumer exercises replay and restart cuts
 in memory. R2 and R3 remain open until the durable writer and the real CLI
