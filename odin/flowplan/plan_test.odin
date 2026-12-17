@@ -67,6 +67,33 @@ plan_ownership :: proc(t: ^testing.T) {
 }
 
 @(test)
+export_source_is_atomic_at_every_capacity :: proc(t: ^testing.T) {
+	input: [len(ALLOC_SOURCE)]u8
+	copy(input[:], ALLOC_SOURCE)
+	p, d := compile(input[:], {{"p", "private-binding-canary"}}, context.allocator)
+	defer release(&p)
+	if !testing.expect(t, p != nil && d.code == .None) {return}
+	mem.zero_slice(input[:])
+	buffer: [len(ALLOC_SOURCE)+2]u8
+	for capacity in 0..<len(ALLOC_SOURCE) {
+		for &byte in buffer {byte = 0xa5}
+		n, ok := export_source(&p, buffer[:capacity])
+		testing.expect(t, !ok && n == len(ALLOC_SOURCE))
+		for byte in buffer {testing.expect_value(t, byte, 0xa5)}
+	}
+	for &byte in buffer {byte = 0xa5}
+	n, ok := export_source(&p, buffer[:len(ALLOC_SOURCE)])
+	testing.expect(t, ok && n == len(ALLOC_SOURCE))
+	testing.expect_value(t, string(buffer[:n]), ALLOC_SOURCE)
+	testing.expect_value(t, buffer[n], 0xa5)
+	testing.expect_value(t, buffer[n+1], 0xa5)
+	release(&p)
+	n, ok = export_source(&p, buffer[:])
+	testing.expect(t, !ok && n == 0)
+	testing.expect_value(t, string(buffer[:len(ALLOC_SOURCE)]), ALLOC_SOURCE)
+}
+
+@(test)
 plan_admission_order :: proc(t: ^testing.T) {
 	input := `{"format":"noko-plan-1","id":"root","extends":"base","requires":["active","common"],
 	"nodes":[{"id":"w","kind":"agent","role":"reviewer","requires":["read"]}],

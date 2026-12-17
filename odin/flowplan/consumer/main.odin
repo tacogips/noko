@@ -79,7 +79,7 @@ main :: proc() {
  branch :: `{"format":"noko-local-v1","id":"r","entryStepId":"a","nodes":[{"id":"l","kind":"literal","text":"go"},{"id":"p","kind":"pass"}],"steps":[{"id":"a","nodeId":"l"},{"id":"b","nodeId":"p"},{"id":"c","nodeId":"p"}],"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"c","otherwise":true}},{"fromStepId":"a","target":{"kind":"local","toStepId":"b","equals":"go"}}]}`
  fail :: `{"format":"noko-local-v1","id":"r","entryStepId":"a","nodes":[{"id":"n","kind":"fail"}],"steps":[{"id":"a","nodeId":"n"}],"transitions":[]}`
  for source in ([?]string{fanout,branch,fail}) {
-  for budget in ([?]u32{1,2,256}) {
+  for budget in ([?]u32{1,2,3,4,256}) {
    if !compare(transmute([]u8)source,budget) {fmt.eprintln("runner comparison failed"); os.exit(1)}
   }
  }
@@ -101,5 +101,5 @@ main :: proc() {
  for fixture, i in invalid {
   if !compare_rejection(fixture.source, fixture.old, fixture.new) {fmt.eprintln("compiler rejection comparison failed", i); os.exit(1)}
  }
- fmt.println("twelve runner comparisons and seven compiler rejections passed")
+ fmt.println("eighteen runner comparisons and seven compiler rejections passed")
 }
