@@ -43,6 +43,8 @@ Owner :: struct {
 	pid: i32,
 	generation, cursor: u64,
 	root_fd, lock_fd: i32,
+	root_device, root_inode: u64,
+	root_uid: u32,
 	live, poisoned: bool,
 	active_stamp: Stamp,
 	workspace: ^rs.Workspace,
