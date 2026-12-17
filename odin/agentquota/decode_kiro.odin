@@ -33,6 +33,9 @@ kiro_decode :: proc(data: []u8, key: Key, observed, received, max_age: u64) -> O
    }
    if c == '\r' { if pos >= len(data) || data[pos] != '\n' { return Outcome{code = .Malformed} }; continue }
    if (c < 32 && c != '\t') || c == 127 { return Outcome{code = .Malformed} }
+   // UTF-8 encodes the C1 control range as C2 80..9F. These are controls
+   // too, not printable provider metadata or valid terminal formatting.
+   if c == 0xc2 && pos < len(data) && data[pos] >= 0x80 && data[pos] <= 0x9f { return Outcome{code = .Malformed} }
    line[n] = c; if c >= 'A' && c <= 'Z' { c += 32 }; lower[n] = c; n += 1
   }
   if pos < len(data) { pos += 1 }
@@ -41,7 +44,7 @@ kiro_decode :: proc(data: []u8, key: Key, observed, received, max_age: u64) -> O
    if header { return Outcome{code = .Malformed} }; header = true
    at := kiro_find(l, "resets on ")
    if at >= 0 {
-    start := at+len("resets on "); if start+10 > len(s) { return Outcome{code = .Malformed} }
+    start := at+len("resets on "); if start+10 != len(s) { return Outcome{code = .Malformed} }
     date: [20]u8; copy(date[:10], transmute([]u8)s[start:start+10]); tail: string = "T00:00:00Z"; copy(date[10:], transmute([]u8)tail)
     v, ok := rfc3339_ms(string(date[:])); if !ok { return Outcome{code = .Malformed} }; reset = {true, v}
    }
@@ -52,7 +55,15 @@ kiro_decode :: proc(data: []u8, key: Key, observed, received, max_age: u64) -> O
    body = s[9:end]; suffix = strings.trim_space(s[end+len(" covered in plan)"):])
   } else if strings.has_prefix(l, "trial credits:") { index = 1; body = strings.trim_space(s[len("trial credits:"):])
   } else if strings.has_prefix(l, "bonus credits:") { index = 2; body = strings.trim_space(s[len("bonus credits:"):]) }
-  if index < 0 { continue }
+  if index < 0 {
+   // A damaged known label must not be hidden by a valid lower-priority
+   // row. Unrelated metadata remains ignorable.
+   if strings.has_prefix(l, "credits ") || l == "credits" ||
+      strings.has_prefix(l, "trial credits") || strings.has_prefix(l, "bonus credits") {
+    return Outcome{code = .Malformed}
+   }
+   continue
+  }
   if rows[index].found { return Outcome{code = .Malformed} }
   sep := "/"; if index == 0 { sep = " of " }
   body_lower: [1024]u8

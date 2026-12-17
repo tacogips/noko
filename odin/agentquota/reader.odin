@@ -36,6 +36,7 @@ Reader :: struct {
 	clock: Clock,
 	start_ms, last_ms: u64,
 	phase: Phase,
+	claimed: bool,
 	cause: Code,
 	slots: [2]Slot,
 	outcome: Outcome,
@@ -99,6 +100,7 @@ begin :: proc(r: ^Reader, request: Request, grant: Grant, clock: Clock) -> (Tick
 	r.start_ms = now
 	r.last_ms = now
 	r.phase = .Pending
+	r.claimed = false
 	r.cause = .In_Progress
 	r.outcome = {}
 	return r.ticket, .Ok

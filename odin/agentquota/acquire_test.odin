@@ -2,6 +2,43 @@ package agentquota
 
 import "core:testing"
 
+Failure_Clock :: struct { calls, expire_at: int }
+failure_clock :: proc(ctx: rawptr) -> (u64, u64, bool) {
+ c := (^Failure_Clock)(ctx)
+ c.calls += 1
+ if c.calls >= c.expire_at { return 200, 1000, true }
+ return 1, 1000, true
+}
+
+@(test)
+test_response_failure_survives_final_expiry :: proc(t: ^testing.T) {
+ key := Key{route = .Claude, source = .OAuth, transport = .Response, account = 1, generation = 1}
+ req := Request{key = key, grant_id = 1, budget_ms = 100}
+ grant := Grant{key = key, id = 1, expiry_ms = 200}
+ cases := [?]bool{false, true}
+ for malformed in cases {
+  r: Reader
+  testing.expect(t, init(&r, 57))
+  // Malformed input samples receipt; a provider status does not.
+  clock := Failure_Clock{expire_at = 3}
+  if malformed { clock.expire_at = 4 }
+  ticket, admitted := begin(&r, req, grant, Clock{ctx = &clock, sample = failure_clock})
+  testing.expect_value(t, admitted, Code.Ok)
+  reply := Reply{ticket = ticket, status = .Unauthorized}
+  want := Code.Unauthorized
+  if malformed {
+   reply.status = .Ok
+   document: string = "{"
+   reply.bytes = transmute([]u8)document
+   want = .Malformed
+  }
+  result := acquire(&r, ticket, Input{transport = .Response, reply = reply})
+  testing.expect_value(t, result.code, want)
+  testing.expect_value(t, read(&r, ticket).code, want)
+  testing.expect(t, result.snapshot.window_count == 0)
+ }
+}
+
 Receipt_Clock :: struct { calls: int }
 receipt_regression_clock :: proc(ctx: rawptr) -> (u64, u64, bool) {
  clock := (^Receipt_Clock)(ctx)
@@ -156,4 +193,31 @@ test_response_ticket_fields_are_independently_fenced :: proc(t: ^testing.T) {
   testing.expect(t, read(&r, ticket).code == .Mismatched_Response)
   testing.expect(t, result.snapshot.window_count == 0 && !result.snapshot.credits.present)
  }
+}
+
+@(test)
+test_process_admission_and_owned_exit :: proc(t: ^testing.T) {
+ r: Reader
+ testing.expect(t, init(&r, 91))
+ key := Key{route = .Claude, source = .OAuth, transport = .Process, account = 1, generation = 1}
+ req := Request{key = key, grant_id = 3, budget_ms = 100}
+ grant := Grant{key = key, id = 3, expiry_ms = 20, executable = "/nonexistent-noko-quota-bridge", cwd = "/private/tmp", home = "/private/tmp"}
+ now: u64 = 1
+ clock := Clock{ctx = &now, sample = sample_test_clock}
+ ticket, code := begin(&r, req, grant, clock)
+ testing.expect(t, code == .Ok)
+ now = 20
+ testing.expect(t, acquire(&r, ticket, Input{transport = .Process}).code == .Expired_Grant)
+ now = 1
+ ticket, code = begin(&r, req, grant, clock)
+ testing.expect(t, code == .Ok && cancel(&r, ticket))
+ testing.expect(t, acquire(&r, ticket, Input{transport = .Process}).code == .Cancelled)
+ ticket, code = begin(&r, req, grant, clock)
+ testing.expect(t, code == .Ok)
+ testing.expect(t, acquire(&r, ticket, Input{transport = .Process}).code == .Unavailable)
+ grant.executable = "/usr/bin/true"
+ ticket, code = begin(&r, req, grant, clock)
+ testing.expect(t, code == .Ok)
+ result := acquire(&r, ticket, Input{transport = .Process})
+ testing.expect(t, result.code == .Malformed && !result.cleanup.lost && !result.cleanup.reap_failed)
 }

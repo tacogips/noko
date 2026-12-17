@@ -3,6 +3,29 @@ package agentquota
 import "core:testing"
 
 @(test)
+test_duplicate_acquire_after_running_cancellation :: proc(t: ^testing.T) {
+ r: Reader
+ testing.expect(t, init(&r, 11))
+ key := Key{route = .Claude, source = .OAuth, transport = .Response, account = 1, generation = 1}
+ req := Request{key = key, grant_id = 1, budget_ms = 10}
+ grant := Grant{key = key, id = 1, expiry_ms = 100}
+ now: u64 = 1
+ clock := Clock{ctx = &now, sample = sample_test_clock}
+ pending, _ := begin(&r, req, grant, clock)
+ testing.expect(t, cancel(&r, pending))
+ testing.expect(t, acquire(&r, pending, Input{transport = .Response}).code == .Cancelled)
+ running, _ := begin(&r, req, grant, clock)
+ index, code := claim(&r, running)
+ testing.expect(t, code == .Ok)
+ testing.expect(t, cancel(&r, running))
+ testing.expect(t, acquire(&r, running, Input{transport = .Response}).code == .Already_Claimed)
+ testing.expect(t, r.slots[index].active && read(&r, running).code == .In_Progress)
+ testing.expect(t, finish(&r, index, running, Outcome{code = .Ok}).code == .Cancelled)
+ testing.expect(t, acquire(&r, running, Input{transport = .Response}).code == .Already_Claimed)
+ testing.expect(t, read(&r, running).code == .Cancelled)
+}
+
+@(test)
 test_slot_supersession_and_capacity :: proc(t: ^testing.T) {
  r: Reader
  init(&r, 1)
