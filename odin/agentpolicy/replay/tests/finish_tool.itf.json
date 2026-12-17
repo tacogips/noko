@@ -1,0 +1,185 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "source": "independent terminal evidence control"
+  },
+  "vars": [
+    "s"
+  ],
+  "states": [
+    {
+      "#meta": {
+        "index": 0
+      },
+      "s": {
+        "phase": "Idle",
+        "grant_state": "Fresh",
+        "charged": false,
+        "published": false,
+        "spent": false,
+        "usage": false,
+        "unresolved": false,
+        "cleanup_failed": false,
+        "cause": "None",
+        "verdict": "None",
+        "accepted": true,
+        "events": 0,
+        "bytes": 0,
+        "dispatches": 0,
+        "finishes": 0,
+        "stutter_ok": true,
+        "op": "init",
+        "owner": 1,
+        "serial": 42,
+        "returned": false,
+        "valid": false,
+        "nbytes": 0
+      }
+    },
+    {
+      "#meta": {
+        "index": 1
+      },
+      "s": {
+        "phase": "Held",
+        "grant_state": "Held",
+        "charged": false,
+        "published": false,
+        "spent": false,
+        "usage": false,
+        "unresolved": false,
+        "cleanup_failed": false,
+        "cause": "None",
+        "verdict": "None",
+        "accepted": true,
+        "events": 0,
+        "bytes": 0,
+        "dispatches": 0,
+        "finishes": 0,
+        "stutter_ok": true,
+        "op": "begin",
+        "owner": 1,
+        "serial": 42,
+        "returned": false,
+        "valid": false,
+        "nbytes": 0
+      }
+    },
+    {
+      "#meta": {
+        "index": 2
+      },
+      "s": {
+        "phase": "Running",
+        "grant_state": "Held",
+        "charged": true,
+        "published": false,
+        "spent": false,
+        "usage": false,
+        "unresolved": false,
+        "cleanup_failed": false,
+        "cause": "None",
+        "verdict": "None",
+        "accepted": true,
+        "events": 0,
+        "bytes": 0,
+        "dispatches": 1,
+        "finishes": 0,
+        "stutter_ok": true,
+        "op": "dispatch",
+        "owner": 1,
+        "serial": 42,
+        "returned": false,
+        "valid": false,
+        "nbytes": 0
+      }
+    },
+    {
+      "#meta": {
+        "index": 3
+      },
+      "s": {
+        "phase": "Running",
+        "grant_state": "Held",
+        "charged": true,
+        "published": false,
+        "spent": false,
+        "usage": false,
+        "unresolved": false,
+        "cleanup_failed": false,
+        "cause": "None",
+        "verdict": "None",
+        "accepted": false,
+        "events": 0,
+        "bytes": 0,
+        "dispatches": 1,
+        "finishes": 0,
+        "stutter_ok": true,
+        "op": "finish_tool",
+        "owner": 2,
+        "serial": 42,
+        "returned": true,
+        "valid": true,
+        "nbytes": 0
+      }
+    },
+    {
+      "#meta": {
+        "index": 4
+      },
+      "s": {
+        "phase": "Done",
+        "grant_state": "Spent",
+        "charged": true,
+        "published": false,
+        "spent": true,
+        "usage": false,
+        "unresolved": true,
+        "cleanup_failed": false,
+        "cause": "None",
+        "verdict": "Tool_Stop",
+        "accepted": true,
+        "events": 0,
+        "bytes": 0,
+        "dispatches": 1,
+        "finishes": 1,
+        "stutter_ok": true,
+        "op": "finish_tool",
+        "owner": 1,
+        "serial": 42,
+        "returned": true,
+        "valid": true,
+        "nbytes": 0
+      }
+    },
+    {
+      "#meta": {
+        "index": 5
+      },
+      "s": {
+        "phase": "Done",
+        "grant_state": "Spent",
+        "charged": true,
+        "published": false,
+        "spent": true,
+        "usage": false,
+        "unresolved": true,
+        "cleanup_failed": false,
+        "cause": "None",
+        "verdict": "Tool_Stop",
+        "accepted": false,
+        "events": 0,
+        "bytes": 0,
+        "dispatches": 1,
+        "finishes": 1,
+        "stutter_ok": true,
+        "op": "finish",
+        "owner": 1,
+        "serial": 42,
+        "returned": true,
+        "valid": true,
+        "nbytes": 0
+      }
+    }
+  ]
+}

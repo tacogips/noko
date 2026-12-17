@@ -255,7 +255,31 @@ message, arbitrary code, session ID, prompt, raw output, secret, environment
 or path. Keep evidence independent even on failure. Preserve Miko's reported
 uncertainty and conservatively flag unresolved dispatch when a charged call
 lacks definitive completion. No automatic retry even if retryable. Classify
-after drain in this order, retaining any earlier latched cause.
+after drain. The first matching row determines the verdict, independent of
+when the worker collected each fact. Always take the final control sample.
+
+| Priority | Condition | Verdict |
+|---|---|---|
+| 1 | Earlier latched stop | Stopped with original cause |
+| 2 | Final sample requests stop | Stopped with sampled cause |
+| 3 | Invalid attempt count as defined below | Contract_Violation |
+| 4 | Non-None primary error | Mapped primary verdict |
+| 5 | Non-None close error | Cleanup_Failed |
+| 6 | Stop class other than End_Turn | Mapped terminal verdict |
+| 7 | `result_out_of_memory` | Out_Of_Memory |
+| 8 | Invalid output | Invalid_Result |
+| 9 | Invalid usage | Invalid_Usage |
+| 10 | Otherwise | Ok |
+
+The worker sets `result_out_of_memory` on Approved JSON parse Memory or
+any Out_Of_Memory observed by the allocation probe around the turn and
+validation, including Text mode. Keep this fact independent of output and
+usage validity. A primary OutOfMemory still matches row 4. Skip fallible
+parsing after a known stop, driver or cleanup failure, invalid attempt
+count, non-End_Turn class or prior probe failure. Preserve both driver
+errors even when a stop wins.
+
+Collect and commit the evidence as follows.
 
 1. Contract violation (impossible attempts > 1 or error-free return without
    exactly one attempt), then primary error. Map OutOfMemory, Cancelled,
@@ -309,19 +333,46 @@ from duration or merge sources. Reject nonfinite or negative amounts, wrong
 pair, invalid tags, zero TTL, future capture, overflow counts and inconsistent
 fixed durations as Invalid_Usage before publishing any assessment.
 
-For a known vendor without that source return Unsupported. For an eligible
-pair without a sample return Unavailable. Preserve explicit Unauthorized,
-Token_Expired, Unavailable and Stale separately. For Available or Limit_Hit,
-age ≥ that source's TTL gives Expired. A fresh explicit source Limit_Hit
-takes priority over window availability. Exclude windows with a present reset
-≤ now, retaining their expired indication. A missing reset alone does not
-expire a fresh observation. No remaining measurement gives Expired if
-windows elapsed, otherwise Unavailable. For fresh windows report minimum
-remaining basis points across all active windows, zero for any hit or
-10000 utilization. A current source Limit_Hit also forces zero. Credits
-stay separate, with no percentage when only credits exist. A measured
-zero utilization gives 10000 remaining. No reset defaults, implicit
-fallback to another source, admission based on stale data or fetch calls.
+Validate vendor, source tags and positive TTL first. For a known vendor
+without that source return Unsupported. For an eligible pair without a
+sample return Unavailable. Validate the entire supplied sample before
+interpreting status. When `has_credits` is false ignore the credit storage.
+When true require a valid unit and only known presence bits. Validate
+amounts only for present fields. An empty `credits.present = {}` is valid
+but unmeasured. A nonempty mask counts as a measurement even for a zero
+balance or an explicit false Unlimited flag.
+
+Preserve explicit Unauthorized, Token_Expired, Unavailable and Stale
+separately. For Available or Limit_Hit, age ≥ ttl_s gives Expired.
+All returns before the fresh table carry only status, with other fields
+zeroed. Only subtract captured_s from now_s after rejecting future capture.
+
+For fresh samples (age < ttl_s) retain the credit object, including its
+unit and empty mask if supplied, and zero absent fields. Retain all windows
+in order. Mark a window elapsed exactly when it has a reset ≤ now_s.
+Ignore elapsed windows in the minimum. A missing reset leaves the window
+active and its unused reset_s zero. Each active window contributes zero
+if hit, otherwise 10000 − utilization_bps. Let m be the minimum only
+when at least one window is active.
+
+| Source status | Windows | Measured credits | Assessment_Status | has_remaining | remaining_bps |
+|---|---|---|---|---|---|
+| Limit_Hit | Any active | Either | Limit_Hit | true | 0 |
+| Limit_Hit | None or all elapsed | Yes | Limit_Hit | true | 0 |
+| Limit_Hit | None | No | Limit_Hit | true | 0 |
+| Limit_Hit | All elapsed | No | Limit_Hit | true | 0 |
+| Available | Any active, m = 0 | Either | Limit_Hit | true | 0 |
+| Available | Any active, m > 0 | Either | Available | true | m |
+| Available | None or all elapsed | Yes | Available | false | 0 |
+| Available | None | No | Unavailable | false | 0 |
+| Available | All elapsed | No | Expired | false | 0 |
+
+A fresh explicit Limit_Hit is itself evidence of zero remaining capacity.
+Credits alone never yield a percentage. For Available, either an active
+hit or utilization_bps = 10000 promotes the assessment to Limit_Hit, even
+if another window still has capacity. An unhit window at zero utilization
+contributes 10000. Never default resets, switch sources, fetch data or
+authorize work from stale data.
 
 ## Recovery and publication boundary
 
@@ -394,3 +445,115 @@ lineage and serial. This local package provides no durable exactly-once claim.
   Keep repository-wide mise run test with the authorized integration run
   since its flowapi tests require a listener. No gate edits. This document
   records review obligations and makes no implementation or test-pass claim.
+
+## R4 design retry report
+
+This revision addresses F1–F4 for independent review only. Paths below
+resolve under `.raven/durable/evidence.6pu_ekhj/` using `noko/` for
+`docs/migration/references.tsv` and `riela/` for `docs/migration/riela.tsv`.
+
+* Noko `design-docs/specs/design-aiagents-acp.md` and
+  `impl-plans/active/{p6-acp-agents-typed-providers,muse-03-aiagents-muse-acp,muse-04-unified-usage,muse-05-adapter-and-server,muse-06-composition-wiring,muse-07-formal-policy-vectors}.md`
+  inform the inventory above. Use the final `crates/ai-agents/noko-ai-agents/src/core/vendor.rs`
+  and sibling `driver/` for the 14 identities. Keep the bounded IO of
+  `utilities/usage/runner.rs` outside assessment. The two local drivers
+  remain the only executable routes. The other twelve fail before launch.
+* Riela `design-docs/specs/design-open-model-provider-routing.md` and
+  `Sources/RielaAdapters/AgentGatewayNodeAdapter.swift:788–803` separate
+  backend and provider. Compare Noko `crates/services/noko-adapter/src/agent_routes.rs`
+  for the Cursor discrepancy. Explicit route rejection avoids guessing a backend.
+  RielaAdapters `AgentGatewayACPV2Turn.swift:58–64` and `GatewayTurnLifetime.swift`
+  motivate separate acceptance, completion and drain checks. Keep protocol
+  and shutdown in Miko instead of porting either gateway.
+* F1–F2 preserve the native distinctions among an empty object, reported
+  zero and explicit exhaustion. Rejecting a valid empty object would discard
+  usable windows. Dropping a fresh source limit on reset would erase an
+  independent observation. Lean needs separate object and field presence,
+  and `some 0` for every fresh explicit limit. F3 follows Noko
+  `crates/ai-agents/noko-ai-agents/src/utilities/usage/mod.rs:440–449,513–517`
+  on deriving status from hits. Rust defaults a missing hit flag at 100%.
+  Here even an explicit false cannot override zero capacity. Only active
+  windows participate. Keeping Available would hide exhaustion from status
+  consumers. `assessment.odin` and `assessment_test.odin:26,82` still
+  preserve Available and require alignment after review.
+* Compare every fresh table row in Lean and Odin with absent, empty and
+  measured credits where applicable. Include reset equality, TTL equality,
+  mixed elapsed and live windows, a partial hit and full utilization without
+  a hit. Compare status, presence and value, then check native retained fields.
+  F4 requires a separate Lean `resultOutOfMemory` fact matching
+  `worker/execute.odin` and `lifecycle.odin`. Inject it with each earlier
+  failure separately and with both invalid output and usage. Require the
+  first matching verdict, retained evidence, one spent grant, no output
+  and no committed usage. Exercise parse Memory and probe failure separately.
+
+### Recovery and service evidence
+
+* RC3 pairs Noko `design-docs/specs/design-node-stall-recovery.md` and
+  `impl-plans/active/p4-node-stall-recovery.md` with Riela
+  `design-docs/specs/design-agent-prompt-overflow-guard.md` and
+  `impl-plans/completed/prompt-overflow-guard-04-failure-kind-consumers.md:94–111`.
+  Package admission, clock, lifecycle and usage tests distinguish local size
+  rejection, expiry, driver failure, uncertainty and absent usage. Pending
+  consumers must count launches after redacted handover assembly and provider
+  rejection, distinguish inactivity from step exhaustion, fence retries after
+  restart and deduplicate reversed usage events.
+* RC5–RC7 use local deadline, stale ticket and Approved validation checks.
+  Partial-write reconciliation, rerun provenance and revision-bound review
+  convergence remain host tests. RC1, RC2 and RC4 need durable identity,
+  suspended answer and timer transfer fixtures outside this worker.
+* For `service.md` and `service.tsv` dispatch, Noko `impl-plans/active/p6-plugin-host-catalog.md:325`
+  lost close evidence. The reconciliation at 1221 leaves underlying gaps
+  open. Package dual-error tests preserve both kinds. Physical teardown
+  and durable reconciliation still need independent verification. Read
+  mixed-route line 1162 with Array Gather recovery at 1171 and
+  `p6-server-http-graphql.md:903` with owned ingress at 905 and corrections
+  at 969. CLI and GraphQL must still agree under competing claims and
+  restart. Provider connector and credential renewal gates remain separate.
+
+### Open replacement fixtures
+
+The table covers excluded agents rows of `capabilities.tsv` and all provider
+rows of `replacements.tsv`, using `replacements.md` and `deferred.tsv`.
+Every outcome remains open. No historical disposition grants approval.
+The `cli-differences.tsv` cases `noko provider save` and `noko model show`
+still need catalog reachability and unavailable-choice checks. The provider
+journey also requires model and cost discovery through Miko, a recorded
+stream, cancellation and one charge.
+
+| Exact legacy ID | Gate | Consumer and required fixture |
+|---|---|---|
+| ``vemna-feature:agent-gateway.md:17. Packaging and release (`scripts`, `packaging`, root)`` | bundle | Packaged CLI runs an isolated offline executable with no ambient discovery |
+| ``vemna-feature:agent-gateway.md:14. CLI (`Sources/AgentGatewayAppCore`, `Sources/AgentGatewayCLI`, root)`` | control | CLI compares advertised routes with actual denial before launch |
+| ``vemna-feature:agent-gateway.md:18. Documentation and project meta (not ported as code)`` | evidence | Catalog reviewer compares pinned vendor IDs and denied features with the offline route matrix |
+| ``vemna-feature:agent-gateway.md:Pinned revision versus sibling checkout`` | evidence | Catalog reviewer compares pinned vendor IDs and denied features with the offline route matrix |
+| ``vemna-feature:agent-gateway.md:Risks and hard parts`` | evidence | Catalog reviewer compares pinned vendor IDs and denied features with the offline route matrix |
+| ``vemna-feature:agent-gateway.md:Surprises found while reading`` | evidence | Catalog reviewer compares pinned vendor IDs and denied features with the offline route matrix |
+| ``vemna-feature:delta-53f3a229.md:Files on disk, env vars, SQLite, CLI, MCP/ACP`` | evidence | Catalog reviewer compares pinned vendor IDs and denied features with the offline route matrix |
+| ``vemna-reference:agent-gateway.md`` | evidence | Catalog reviewer compares pinned vendor IDs and denied features with the offline route matrix |
+| ``vemna-feature:agent-gateway.md:15. Tests (`Tests`)`` | provider | Worker runs scripted Claude and Codex turns with cancellation and one charge |
+| ``vemna-feature:agent-gateway.md:16. Conformance tooling (`scripts`)`` | provider | External replay checks seeded ITF and Lean/Odin differential vectors |
+| ``vemna-feature:delta-53f3a229.md:2.4 Model and provider catalog (Models view)`` | provider | Catalog, CLI and model view compare advertised costs and reject unavailable models |
+| ``vemna-feature:delta-53f3a229.md:3.4 RielaCLI and RielaServer: model/provider catalog, pairing, remotes (14 + 5 files)`` | provider | Catalog, CLI and model view compare advertised costs and reject unavailable models |
+| ``vemna-feature:delta-53f3a229.md:Models view`` | provider | Catalog, CLI and model view compare advertised costs and reject unavailable models |
+| ``vemna-feature:gateways-c.md:1. Package manifest`` | provider | Launcher and workspace reject unsupported transport without ambient credentials or fallback |
+| ``vemna-feature:gateways-c.md:Credential environment variables (names only)`` | provider | Launcher and workspace reject unsupported transport without ambient credentials or fallback |
+| ``vemna-feature:gateways-c.md:Package manifest`` | provider | Launcher and workspace reject unsupported transport without ambient credentials or fallback |
+| ``vemna-feature:gateways-c.md:Platform notes`` | provider | Launcher and workspace reject unsupported transport without ambient credentials or fallback |
+| ``vemna-feature:delta-53f3a229.md:BotsGraphQLProvider (GraphQL provider with remote forwarding)`` | remote | Remote client switches endpoints and discards a delayed revoked reply |
+| ``vemna-feature:delta-53f3a229.md:Model/provider catalog CLI, pairing, remotes, serve`` | remote | Remote client switches endpoints and discards a delayed revoked reply |
+| ``vemna-feature:delta-53f3a229.md:Remote forwarding provider and routing glue for bots GraphQL`` | remote | Remote client switches endpoints and discards a delayed revoked reply |
+| ``vemna-feature:app-web.md:S8. Web API projection, route table, console GraphQL provider`` | service | GraphQL compares route denial and zero launches with CLI |
+| ``vemna-feature:delta-53f3a229.md:3.3 RielaCLI: bot commands, BotsService, GraphQL provider, jobs, run-time glue (23 files)`` | topic | Bot service reopens two isolated topics and denies launch from a paused topic |
+| ``vemna-feature:app-web.md:A7. Assistant (in-app agent chat)`` | turn | Conversation client races confirm and dismiss and retains one receipt |
+| ``vemna-feature:delta-53f3a229.md:`riela ask` CLI, GraphQL provider glue, remote provider`` | turn | Conversation client races confirm and dismiss and retains one receipt |
+
+### Verification status
+
+The unchanged package passed 54 tests with memory tracking, exit 0,
+full command and log in `.raven/agentpolicy-design.vn81vqqo/unit.log`.
+This baseline includes the two conflicting F3 assertions. The prior
+`.raven/noko-agentpolicy-check.log` ends at exit 1 with differential,
+allocation, worker, model/replay and negative controls incomplete.
+No new proof, model or consumer pass is claimed. The repository-wide
+`mise run test` includes network listeners outside this offline stage.
+Design review and the command gate remain open.

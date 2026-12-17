@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:runstate", "test:agentquota"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:runstate", "test:agentquota", "test:agentpolicy"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -273,6 +273,11 @@ RAVEN_RUNNER=odin/flowplan/replay .raven/raven quint test "$model" safe 1000 60 
 python -B odin/flowplan/check.py
 sh scripts/verify-design.sh flowplan check
 '''
+
+[tasks."test:agentpolicy"]
+description = "Verify agent admission, worker lifecycle, offline process fixtures and policy replay"
+depends = ["noko:raven", "verify:packages"]
+run = ["python -B tests/agentpolicy_paths.py", "python -B odin/agentpolicy/check.py"]
 
 [tasks."test:agentquota"]
 description = "Verify quota admission, isolated provider adapters and process cleanup"
