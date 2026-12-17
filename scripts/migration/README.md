@@ -60,3 +60,14 @@ the new session before implementation or verification. An interrupted coordinato
 recover the same four terminal records from the newest package log after
 taking the checkout lock. A timeout while reading a live process does not
 qualify. Test with `python3 -B scripts/migration/test_expiration.py`.
+
+## Verification inputs
+
+Each command in the verification step must finish with the same package
+files, modes and SHA-256 digests as at entry. This includes untracked tests
+and fixtures. The first line of the check log identifies the input manifest.
+Keep generated reports under `.raven`. A mutation control must restore its
+inputs within its command. Changes made and reverted inside one command
+are invisible to this check. Compare the manifest again before integrating
+a reviewed result if the checkout has since changed.
+Run `python3 -B scripts/migration/test_verify.py` for the offline controls.
