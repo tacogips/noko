@@ -1,0 +1,679 @@
+package runhost
+
+// Execution entry: provision all memory before creating anything durable,
+// then run the create or reopen path under one store owner for the whole
+// operation. Cleanup drains workers, closes the owner with its token,
+// restores signals and releases every allocation exactly once.
+
+import fr "../flowrun"
+import rs "../runstate"
+import st "../runstore"
+import "core:mem"
+
+@(private)
+Session :: struct {
+	a:           mem.Allocator,
+	platform:    Platform,
+	req:         Request,
+	out:         ^Report,
+	plan:        ^fr.Plan,
+	source:      []u8, // exact create-path snapshot bytes, freed after staging
+	source_backing: []u8,
+	owner:       st.Owner,
+	token:       u64,
+	owner_live:  bool,
+	root_fd:     i32,
+	host_fd:     i32,
+	device:      u64,
+	inode:       u64,
+	identity:    rs.Identity,
+	header:      rs.Header,
+	boot:        [16]u8,
+	binding_fp:  [32]u8,
+	binding_bytes: [BINDING_BYTES]u8,
+	binding:     st.Binding,
+	result_ctx:  Result_Ctx,
+	ws_a:        ^rs.Workspace,
+	ws_b:        ^rs.Workspace,
+	head:        ^rs.Workspace,
+	scratch:     ^rs.Workspace,
+	stamp:       st.Stamp,
+	summary:     st.Summary,
+	pool:        ^fr.Effect_Pool,
+	clock_ctx:   Clock_Ctx,
+	slots:       [2]Slot_State,
+	next_gen:    u64,
+	input_copy:  []u8,
+	has_grant:   bool,
+	grant:       fr.Grant,
+	armed:       bool,
+	force_cancel: bool,
+}
+
+// Typed Request validation for non-argv callers (design.md command
+// boundary): the same invariants argv parsing guarantees, checked
+// before any allocation or store touch.
+@(private)
+validate_request :: proc(req: Request) -> bool {
+	if u8(req.op) > u8(Operation.Resume) {
+		return false
+	}
+	if req.verb != operation_name(req.op) {
+		return false
+	}
+	if !root_spelling_ok(req.root) || req.run_id == 0 {
+		return false
+	}
+	if req.has_grant {
+		g := req.grant
+		if !fr.grant_valid(&g) {
+			return false
+		}
+	}
+	switch req.op {
+	case .Run:
+		if len(req.file) == 0 || !no_nul(req.file) {
+			return false
+		}
+		if req.max_steps == 0 || req.max_steps > fr.MAX_BUDGET {
+			return false
+		}
+		if req.deadline_ms == 0 || req.deadline_ms > fr.MAX_DEADLINE_MS {
+			return false
+		}
+	case .Resume:
+		if len(req.file) != 0 {
+			return false
+		}
+	case .Status, .Cancel:
+		if len(req.file) != 0 || req.has_grant {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+execute :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report) -> int {
+	out^ = {}
+	out.kind = .None
+	out.verb = req.verb
+	out.op = req.op
+	if !validate_request(req) {
+		report_error(out, "usage")
+		return 2
+	}
+	s, serr := new(Session, a)
+	if serr != nil || s == nil {
+		report_error(out, "out_of_memory")
+		return 1
+	}
+	s.a = a
+	s.platform = platform
+	s.req = req
+	s.out = out
+	s.root_fd = -1
+	s.host_fd = -1
+	s.clock_ctx = {platform = platform}
+	defer cleanup_session(s)
+	s.ws_a, serr = new(rs.Workspace, a)
+	if serr != nil {
+		report_error(out, "out_of_memory")
+		return exit_for_report(out)
+	}
+	s.ws_b, serr = new(rs.Workspace, a)
+	if serr != nil {
+		report_error(out, "out_of_memory")
+		return exit_for_report(out)
+	}
+	s.input_copy, serr = make([]u8, fr.MAX_JOINED_BYTES, a)
+	if serr != nil {
+		report_error(out, "out_of_memory")
+		return exit_for_report(out)
+	}
+	s.result_ctx.host_fd = -1
+	switch req.op {
+	case .Run:
+		execute_run(s, out)
+	case .Status, .Cancel, .Resume:
+		execute_reopen(s, out)
+	}
+	return exit_for_report(out)
+}
+
+@(private)
+cleanup_session :: proc(s: ^Session) {
+	a := s.a
+	if s.pool != nil {
+		fr.effect_pool_destroy(s.pool)
+		mem.zero_explicit(s.pool, size_of(fr.Effect_Pool))
+		free(s.pool, a)
+		s.pool = nil
+	}
+	if s.owner_live {
+		_ = st.close(&s.owner, s.token)
+		s.owner_live = false
+	}
+	if s.armed {
+		if s.platform.disarm != nil {
+			s.platform.disarm(s.platform.ctx)
+		}
+		s.armed = false
+	}
+	if s.host_fd >= 0 {
+		close_fd(s.host_fd)
+		s.host_fd = -1
+	}
+	if s.root_fd >= 0 {
+		close_fd(s.root_fd)
+		s.root_fd = -1
+	}
+	if s.plan != nil {
+		fr.plan_release(&s.plan)
+	}
+	if s.source_backing != nil {
+		mem.zero_explicit(raw_data(s.source_backing), len(s.source_backing))
+		delete(s.source_backing, a)
+		s.source_backing = nil
+		s.source = nil
+	}
+	if s.input_copy != nil {
+		mem.zero_explicit(raw_data(s.input_copy), len(s.input_copy))
+		delete(s.input_copy, a)
+		s.input_copy = nil
+	}
+	if s.ws_a != nil {
+		mem.zero_explicit(s.ws_a, size_of(rs.Workspace))
+		free(s.ws_a, a)
+	}
+	if s.ws_b != nil {
+		mem.zero_explicit(s.ws_b, size_of(rs.Workspace))
+		free(s.ws_b, a)
+	}
+	mem.zero_explicit(s, size_of(Session))
+	free(s, a)
+}
+
+@(private)
+acquire_owner :: proc(s: ^Session) -> st.Status {
+	s.owner = {}
+	tok, ist := st.acquire(&s.owner, s.root_fd, s.device, s.inode)
+	if ist.reason == .None {
+		s.token = tok
+		s.owner_live = true
+	}
+	return ist
+}
+
+@(private)
+make_pool :: proc(s: ^Session, start_ms: u64, budget_ms: u64) -> bool {
+	pool, err := new(fr.Effect_Pool, s.a)
+	if err != nil || pool == nil {
+		return false
+	}
+	s.pool = pool
+	if !fr.effect_pool_create(pool, s.a, s.identity.run_id, start_ms, budget_ms, session_clock_now, &s.clock_ctx) {
+		return false
+	}
+	return true
+}
+
+@(private)
+execute_run :: proc(s: ^Session, out: ^Report) {
+	req := s.req
+	if s.platform.snapshot == nil {
+		report_error(out, "internal")
+		return
+	}
+	snap := s.platform.snapshot(s.platform.ctx, req.file, s.a)
+	switch snap.status {
+	case .Ok:
+	case .Io:
+		report_error(out, "io")
+		return
+	case .Limit:
+		report_error(out, "limit")
+		return
+	case .Out_Of_Memory:
+		report_error(out, "out_of_memory")
+		return
+	}
+	s.source = snap.bytes
+	s.source_backing = snap.backing
+	plan, pcode := fr.plan_compile(snap.bytes, s.a)
+	if pcode != .None {
+		report_error(out, fr.code_text(pcode))
+		return
+	}
+	s.plan = plan
+	if plan.agents > 0 && !req.has_grant {
+		report_error(out, "denied")
+		return
+	}
+	if plan.agents == 0 && req.has_grant {
+		report_error(out, "denied")
+		return
+	}
+	if req.has_grant && !fr.grant_valid(&req.grant) {
+		report_error(out, "denied")
+		return
+	}
+	s.has_grant = req.has_grant
+	s.grant = req.grant
+	// Walk the root and arm signals before creating anything durable.
+	root_fd, device, inode, wreason := walk_root(req.root)
+	if wreason != .None {
+		set_store_error(out, wreason, .Acquire)
+		return
+	}
+	s.root_fd = root_fd
+	s.device = device
+	s.inode = inode
+	if s.platform.arm != nil {
+		if !s.platform.arm(s.platform.ctx) {
+			report_error(out, "io")
+			return
+		}
+		s.armed = true
+	}
+	now, ok_now := now_of(s.platform)
+	boot, ok_boot := boot_of(s.platform)
+	if !ok_now || !ok_boot {
+		report_error(out, "clock")
+		return
+	}
+	s.boot = boot
+	s.identity = {run_id = req.run_id}
+	if !make_pool(s, now, req.deadline_ms) {
+		report_error(out, "out_of_memory")
+		return
+	}
+	ist := acquire_owner(s)
+	if ist.reason != .None {
+		set_store_error(out, ist.reason, ist.phase)
+		return
+	}
+	idname := id_hex(req.run_id)
+	hname_arr: [18]u8
+	copy(hname_arr[:2], "h-")
+	copy(hname_arr[2:], idname[:])
+	hname := string(hname_arr[:])
+	idname_s := string(idname[:])
+	if exists, uncertain := entry_exists(s.root_fd, hname); exists || uncertain {
+		set_store_error(out, .Stale, .Reserve)
+		return
+	}
+	if exists, uncertain := entry_exists(s.root_fd, idname_s); exists || uncertain {
+		set_store_error(out, .Stale, .Reserve)
+		return
+	}
+	host_fd, mreason := make_host_dir(s.root_fd, hname)
+	if mreason != .None {
+		set_store_error(out, mreason, .Reserve)
+		return
+	}
+	s.host_fd = host_fd
+	definition := sha256(s.source)
+	fp := grant_fingerprint(req.has_grant, req.grant)
+	policy := policy_digest(fp, boot, req.max_steps, now, req.deadline_ms, 0)
+	s.identity = {run_id = req.run_id, definition = definition, policy = policy}
+	s.binding_fp = fp
+	header := rs.Header {
+		identity = s.identity,
+		limit = req.max_steps,
+		start_ms = now,
+		deadline_ms = req.deadline_ms,
+		stall_ms = 0,
+	}
+	s.header = header
+	if !rs.header_valid(header) {
+		report_error(out, "invalid_validate")
+		return
+	}
+	s.result_ctx = {host_fd = host_fd, device = device, identity = s.identity}
+	binding_bytes, bok := build_binding(header, boot, fp)
+	if !bok {
+		report_error(out, "internal_validate")
+		return
+	}
+	s.binding_bytes = binding_bytes
+	if r := write_immutable(host_fd, "source", s.source, device); r != .None {
+		set_store_error(out, r, .Stage)
+		return
+	}
+	if r := write_immutable(host_fd, "binding", binding_bytes[:], device); r != .None {
+		set_store_error(out, r, .Stage)
+		return
+	}
+	// The frozen source is staged; the snapshot backing is released now.
+	mem.zero_explicit(raw_data(s.source_backing), len(s.source_backing))
+	delete(s.source_backing, s.a)
+	s.source_backing = nil
+	s.source = nil
+	s.binding = {plan = plan, identity = s.identity}
+	result, stamp := st.create(&s.owner, s.token, header, s.binding, s.ws_a)
+	if result.status.reason == .Unknown_Commit {
+		handle_unknown(s, st.Stamp{}, result)
+		return
+	}
+	if result.status.reason != .None {
+		set_store_error(out, result.status.reason, result.status.phase)
+		return
+	}
+	s.stamp = stamp
+	hit_barrier(s, .After_Create)
+	s.head = s.ws_a
+	s.scratch = s.ws_b
+	drive(s, out)
+}
+
+@(private)
+now_of :: proc(platform: Platform) -> (u64, bool) {
+	if platform.now_ms == nil {
+		return fr.native_now_ms(), true
+	}
+	return platform.now_ms(platform.ctx)
+}
+
+@(private)
+boot_of :: proc(platform: Platform) -> ([16]u8, bool) {
+	if platform.boot_uuid == nil {
+		return fr.native_boot_uuid()
+	}
+	return platform.boot_uuid(platform.ctx)
+}
+
+@(private)
+structural :: proc(s: ^Session, out: ^Report, code: string) {
+	out.summary = s.summary
+	report_error(out, code)
+	out.kind = .Structural_Report
+}
+
+@(private)
+execute_reopen :: proc(s: ^Session, out: ^Report) {
+	req := s.req
+	root_fd, device, inode, wreason := walk_root(req.root)
+	if wreason != .None {
+		set_store_error(out, wreason, .Acquire)
+		return
+	}
+	s.root_fd = root_fd
+	s.device = device
+	s.inode = inode
+	ist := acquire_owner(s)
+	if ist.reason == .Busy && req.op == .Cancel {
+		if !cancel_busy(s, out) {
+			return
+		}
+		ist = st.Status{reason = .None}
+		close_fd(s.host_fd)
+		s.host_fd = -1
+	} else if ist.reason != .None {
+		set_store_error(out, ist.reason, ist.phase)
+		return
+	}
+	if req.op != .Status && s.platform.arm != nil {
+		if !s.platform.arm(s.platform.ctx) {
+			report_error(out, "io")
+			return
+		}
+		s.armed = true
+	}
+	idname := id_hex(req.run_id)
+	hname_arr: [18]u8
+	copy(hname_arr[:2], "h-")
+	copy(hname_arr[2:], idname[:])
+	hname := string(hname_arr[:])
+	host_fd, hreason := open_named_dir(s.root_fd, hname)
+	if hreason != .None {
+		set_store_error(out, hreason, .Read)
+		return
+	}
+	s.host_fd = host_fd
+	binding_buf: [BINDING_BYTES]u8
+	n, breason := read_private_file(host_fd, "binding", binding_buf[:], BINDING_BYTES, device)
+	if breason != .None {
+		code := store_reason_name(breason)
+		if breason == .Missing {
+			code = "missing_read"
+		}
+		set_store_error(out, breason, .Read)
+		_ = code
+		return
+	}
+	if n != BINDING_BYTES {
+		set_store_error(out, .Corrupt, .Read)
+		return
+	}
+	header, boot, fp, dok := decode_binding(binding_buf[:])
+	if !dok {
+		set_store_error(out, .Corrupt, .Validate)
+		return
+	}
+	if header.identity.run_id != req.run_id {
+		set_store_error(out, .Identity_Mismatch, .Validate)
+		return
+	}
+	if policy_digest(fp, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms) != header.identity.policy {
+		set_store_error(out, .Policy, .Validate)
+		return
+	}
+	s.boot = boot
+	s.binding_fp = fp
+	s.binding_bytes = binding_buf
+	s.identity = header.identity
+	s.header = header
+	s.result_ctx = {host_fd = host_fd, device = device, identity = s.identity}
+	summary, iist := st.inspect(&s.owner, s.token, s.identity, 0, {})
+	if iist.reason != .None {
+		set_store_error(out, iist.reason, iist.phase)
+		return
+	}
+	if summary.identity != s.identity {
+		set_store_error(out, .Identity_Mismatch, .Validate)
+		return
+	}
+	s.summary = summary
+	source_buf, serr := make([]u8, fr.MAX_INPUT_BYTES, s.a)
+	if serr != nil {
+		structural(s, out, "out_of_memory")
+		return
+	}
+	sn, sreason := read_private_file(host_fd, "source", source_buf, 0, device)
+	if sreason != .None {
+		mem.zero_explicit(raw_data(source_buf), len(source_buf))
+		delete(source_buf, s.a)
+		structural(s, out, store_reason_name(sreason))
+		return
+	}
+	if sha256(source_buf[:sn]) != s.identity.definition {
+		mem.zero_explicit(raw_data(source_buf), len(source_buf))
+		delete(source_buf, s.a)
+		structural(s, out, "corrupt_validate")
+		return
+	}
+	plan, pcode := fr.plan_compile(source_buf[:sn], s.a)
+	mem.zero_explicit(raw_data(source_buf), len(source_buf))
+	delete(source_buf, s.a)
+	if pcode != .None {
+		structural(s, out, fr.code_text(pcode))
+		return
+	}
+	s.plan = plan
+	s.binding = {plan = plan, identity = s.identity}
+	head, stamp, rst := st.rebuild(
+		&s.owner, s.token, header, s.binding, summary.revision, summary.digest,
+		result_reader, &s.result_ctx, s.ws_a, s.ws_b,
+	)
+	if rst.reason != .None {
+		code_s := store_reason_name(rst.reason)
+		structural(s, out, code_s)
+		return
+	}
+	s.head = head
+	s.stamp = stamp
+	s.scratch = s.ws_b if head == s.ws_a else s.ws_a
+	if is_terminal(s) {
+		fill_view(s, out)
+		return
+	}
+	if req.op == .Status {
+		fill_view(s, out)
+		return
+	}
+	if req.op == .Cancel {
+		s.force_cancel = true
+	}
+	// Grant gate for resume, before any recovery mutation, with the
+	// safety-only exception guaranteeing a terminal decision with no launch.
+	if req.op == .Resume {
+		safety := safety_only(s)
+		fp_now := grant_fingerprint(true, req.grant)
+		grant_matches := req.has_grant && fr.grant_valid(&req.grant) && fp_now == fp
+		if plan.agents == 0 && req.has_grant {
+			report_error(out, "denied")
+			return
+		}
+		if plan.agents > 0 && !safety && !grant_matches {
+			report_error(out, "denied")
+			return
+		}
+		if plan.agents > 0 && req.has_grant && !grant_matches {
+			// An explicitly supplied mismatched (or invalid) grant is
+			// denied even when safety-only recovery is available:
+			// grant-free safety-only recovery is the only exception,
+			// and it must not mutate the journal under a wrong grant.
+			report_error(out, "denied")
+			return
+		}
+		if grant_matches && plan.agents > 0 {
+			s.has_grant = true
+			s.grant = req.grant
+		}
+	}
+	if !make_pool(s, header.start_ms, header.deadline_ms) {
+		report_error(out, "out_of_memory")
+		return
+	}
+	sample, lost := current_sample(s)
+	if lost {
+		adv := advance(s, sample, {event = {op = .Stop, reason = .Clock_Lost}}, true)
+		if adv == .Error || adv == .Unknown {
+			return
+		}
+		if is_terminal(s) {
+			fill_view(s, out)
+			return
+		}
+		report_error(out, "internal")
+		return
+	}
+	rec, succ := st.recover(&s.owner, s.token, s.stamp, s.head, s.binding, sample, s.scratch)
+	if rec.status.reason == .Unknown_Commit {
+		handle_unknown(s, s.stamp, rec.commit)
+		return
+	}
+	if rec.status.reason != .None {
+		set_store_error(out, rec.status.reason, rec.status.phase)
+		return
+	}
+	switch rec.outcome {
+	case .Committed:
+		old := s.head
+		s.head = s.scratch
+		s.scratch = old
+		s.stamp = succ
+	case .Idle:
+		s.stamp = succ
+	case .Unresolved:
+		report_error(out, "internal_validate")
+		return
+	}
+	if is_terminal(s) {
+		fill_view(s, out)
+		return
+	}
+	drive(s, out)
+}
+
+@(private)
+safety_only :: proc(s: ^Session) -> bool {
+	sample, lost := current_sample(s)
+	if lost {
+		return true
+	}
+	g := rs.decide_priority(s.head.header, s.head.last_ms, rs.active_view(s.head), sample, false, true)
+	return g.priority != .Proceed
+}
+
+// Busy cancellation: place the monotonic marker under the verified h dir,
+// then retry acquisition. Returns false when the report is already set.
+@(private)
+cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
+	req := s.req
+	idname := id_hex(req.run_id)
+	hname_arr: [18]u8
+	copy(hname_arr[:2], "h-")
+	copy(hname_arr[2:], idname[:])
+	hname := string(hname_arr[:])
+	host_fd, hreason := open_named_dir(s.root_fd, hname)
+	if hreason != .None {
+		set_store_error(out, hreason, .Read)
+		return false
+	}
+	s.host_fd = host_fd
+	binding_buf: [BINDING_BYTES]u8
+	n, breason := read_private_file(host_fd, "binding", binding_buf[:], BINDING_BYTES, s.device)
+	if breason != .None || n != BINDING_BYTES {
+		if breason == .None {
+			breason = .Corrupt
+		}
+		set_store_error(out, breason, .Read)
+		return false
+	}
+	header, boot, fp, dok := decode_binding(binding_buf[:])
+	if !dok || header.identity.run_id != req.run_id {
+		set_store_error(out, .Corrupt, .Validate)
+		return false
+	}
+	s.boot = boot
+	s.binding_fp = fp
+	s.identity = header.identity
+	s.header = header
+	if policy_digest(fp, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms) != header.identity.policy {
+		set_store_error(out, .Policy, .Validate)
+		return false
+	}
+	// The matching journal directory must exist; the marker carries no
+	// authority to write the journal itself.
+	idname_s := string(idname[:])
+	jfd, jreason := open_named_dir(s.root_fd, idname_s)
+	if jreason != .None {
+		set_store_error(out, jreason, .Read)
+		return false
+	}
+	close_fd(jfd)
+	if r := place_cancel_marker(host_fd, s.device); r != .None {
+		set_store_error(out, r, .Stage)
+		return false
+	}
+	// Retry acquisition up to 50 times at 20 ms intervals.
+	for _ in 0 ..< 50 {
+		if s.platform.wait_ms != nil {
+			s.platform.wait_ms(s.platform.ctx, 20)
+		} else {
+			fr.native_wait_ms(20)
+		}
+		ist := acquire_owner(s)
+		if ist.reason == .None {
+			return true
+		}
+		if ist.reason != .Busy {
+			set_store_error(out, ist.reason, ist.phase)
+			return false
+		}
+	}
+	out.kind = .Pending_Cancel
+	return false
+}

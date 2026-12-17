@@ -13,18 +13,28 @@ import flowapi "../../flowapi"
 import flowgraph "../../flowgraph"
 import phcli "../../planhost/cli"
 import pdfcli "../../pdfcli"
+import runhost "../../runhost"
 
 DISCOVERY :: "\nmore commands:\n  noko pdf --help    read-only local PDF inspection (info, pages, text)\n"
 
 main :: proc() {
 	args := os.args
-	// Exactly `noko workflow serve ...` branches; every other workflow tail
-	// stays with flowgraph. Cleanup runs inside process_main before os.exit.
+	// The API server owns its cleanup before returning to os.exit.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "serve" {
 		os.exit(flowapi.process_main(args[3:]))
 	}
-	// Exactly `noko workflow run ...` is the local runner, composed in
-	// planhost/cli over the single flowplan admission decision.
+	// Durable verbs branch before the workflow fallback: status/cancel/
+	// resume always, and run only with a leading --store. Every other
+	// `workflow run` tail (including `run --help` and malformed standalone
+	// tails) stays on the existing standalone runner below.
+	if len(args) >= 3 && args[1] == "workflow" &&
+	   (args[2] == "status" || args[2] == "cancel" || args[2] == "resume") {
+		os.exit(runhost.process_main(args[2], args[3:]))
+	}
+	if len(args) >= 4 && args[1] == "workflow" && args[2] == "run" && args[3] == "--store" {
+		os.exit(runhost.process_main(args[2], args[3:]))
+	}
+	// Standalone runs use the same planhost admission as validate.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "run" {
 		os.exit(phcli.run_main(args[3:]))
 	}

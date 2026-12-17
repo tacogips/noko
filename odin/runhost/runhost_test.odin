@@ -1,0 +1,682 @@
+#+test
+package runhost
+
+// Native package tests: pure parse and fencing decisions, canonical hash
+// formats, and exact report goldens with a capturing platform. Process
+// fixtures against the real CLI live in tests/check.py.
+
+import "base:runtime"
+import "core:mem"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+import fr "../flowrun"
+import rs "../runstate"
+import st "../runstore"
+
+arr32 :: proc(first: u8) -> [32]u8 {
+	a: [32]u8
+	a[0] = first
+	return a
+}
+
+arr16 :: proc(first: u8) -> [16]u8 {
+	a: [16]u8
+	a[0] = first
+	return a
+}
+
+test_key :: proc(attempt: u64 = 1) -> rs.Key {
+	id: rs.Identity
+	id.run_id = 7
+	id.definition = arr32(1)
+	id.policy = arr32(2)
+	return {
+		identity = id,
+		ticket = {run_id = 7, serial = 3, step = 1, wave = 0, item = 0},
+		attempt = attempt,
+	}
+}
+
+@(test)
+canonical_run_id_cases :: proc(t: ^testing.T) {
+	v, ok := canonical_run_id("1")
+	testing.expect(t, ok && v == 1)
+	v, ok = canonical_run_id("18446744073709551615")
+	testing.expect(t, ok && v == max(u64))
+	_, ok = canonical_run_id("18446744073709551616")
+	testing.expect(t, !ok)
+	_, ok = canonical_run_id("01")
+	testing.expect(t, !ok)
+	_, ok = canonical_run_id("0")
+	testing.expect(t, !ok)
+	_, ok = canonical_run_id("")
+	testing.expect(t, !ok)
+	_, ok = canonical_run_id("+7")
+	testing.expect(t, !ok)
+	_, ok = canonical_run_id("7 ")
+	testing.expect(t, !ok)
+}
+
+@(test)
+parse_durable_prefix :: proc(t: ^testing.T) {
+	// status happy path
+	req, kind := parse_request("status", {"--store", "/tmp/store-x", "--run-id", "42"})
+	testing.expect(t, kind == .Ok && req.op == .Status && req.run_id == 42 && req.root == "/tmp/store-x")
+	// sole help for each new verb
+	_, kind = parse_request("status", {"--help"})
+	testing.expect(t, kind == .Help)
+	_, kind = parse_request("cancel", {"--help"})
+	testing.expect(t, kind == .Help)
+	_, kind = parse_request("resume", {"--help"})
+	testing.expect(t, kind == .Help)
+	_, kind = parse_request("run", {"--store", "--help"})
+	testing.expect(t, kind == .Help)
+	// run --help after the durable prefix is usage, not help
+	_, kind = parse_request("run", {"--store", "/tmp/store-x", "--run-id", "1", "--help"})
+	testing.expect(t, kind == .Usage)
+	// leading-zero run id rejected
+	_, kind = parse_request("status", {"--store", "/tmp/store-x", "--run-id", "01"})
+	testing.expect(t, kind == .Usage)
+	// relative root rejected at spelling
+	_, kind = parse_request("status", {"--store", "relative", "--run-id", "1"})
+	testing.expect(t, kind == .Usage)
+	// trailing slash and dot components rejected
+	_, kind = parse_request("status", {"--store", "/tmp/x/", "--run-id", "1"})
+	testing.expect(t, kind == .Usage)
+	_, kind = parse_request("status", {"--store", "/tmp/./x", "--run-id", "1"})
+	testing.expect(t, kind == .Usage)
+	// extra operand on status rejected
+	_, kind = parse_request("status", {"--store", "/tmp/store-x", "--run-id", "1", "extra"})
+	testing.expect(t, kind == .Usage)
+	// resume rejects budget overrides and positionals before grant parsing
+	_, kind = parse_request("resume", {"--store", "/tmp/store-x", "--run-id", "1", "--max-steps", "3"})
+	testing.expect(t, kind == .Usage)
+	_, kind = parse_request("resume", {"--store", "/tmp/store-x", "--run-id", "1", "--deadline-ms", "3"})
+	testing.expect(t, kind == .Usage)
+	_, kind = parse_request("resume", {"--store", "/tmp/store-x", "--run-id", "1", "somefile"})
+	testing.expect(t, kind == .Usage)
+	// resume with a complete grant parses through flowrun.decide
+	req, kind = parse_request("resume", {
+		"--store", "/tmp/store-x", "--run-id", "1",
+		"--authorize-launch", "--claude", "/bin/claude", "--workdir", "/tmp", "--home", "/tmp",
+		"--model", "m-1",
+	})
+	testing.expect(t, kind == .Ok && req.has_grant && req.grant.model == "m-1" && req.grant.executable == "/bin/claude")
+	// partial grant is usage
+	_, kind = parse_request("resume", {"--store", "/tmp/store-x", "--run-id", "1", "--authorize-launch"})
+	testing.expect(t, kind == .Usage)
+	// run suffix through fr.decide keeps defaults and bounds
+	req, kind = parse_request("run", {"--store", "/tmp/store-x", "--run-id", "9", "--max-steps", "12", "wf.json"})
+	testing.expect(t, kind == .Ok && req.run_id == 9 && req.max_steps == 12 && req.file == "wf.json" &&
+		req.deadline_ms == fr.DEFAULT_DEADLINE_MS && !req.has_grant)
+	_, kind = parse_request("run", {"--store", "/tmp/store-x", "--run-id", "9", "--max-steps", "0", "wf.json"})
+	testing.expect(t, kind == .Usage)
+	_, kind = parse_request("run", {"--store", "/tmp/store-x", "--run-id", "9", "wf.json", "extra"})
+	testing.expect(t, kind == .Usage)
+}
+
+@(test)
+consume_start_is_one_use :: proc(t: ^testing.T) {
+	key := test_key()
+	right := Right{key = key, owner_token = 5, slot_generation = 1, dispatch_revision = 11, present = true}
+	obs := Start_Observation {
+		live_key = key, has_live = true, dispatch_revision = 11,
+		owner_ok = true, has_authority = true, clock_ok = true, remaining_ok = true,
+	}
+	testing.expect(t, consume_start(&right, obs))
+	testing.expect(t, right.spent)
+	// A second consume of the same right always fails.
+	testing.expect(t, !consume_start(&right, obs))
+	// Each refusal reason independently fails on a fresh right.
+	bads := [6]Start_Observation{
+		obs, obs, obs, obs, obs, obs,
+	}
+	bads[0].cancelled = true
+	bads[1].clock_ok = false
+	bads[2].remaining_ok = false
+	bads[3].owner_ok = false
+	bads[4].has_authority = false
+	bads[5].terminal = true
+	for bad in bads {
+		r := Right{key = key, owner_token = 5, slot_generation = 1, dispatch_revision = 11, present = true}
+		testing.expect(t, !consume_start(&r, bad))
+	}
+	// Wrong key or revision fails.
+	r := Right{key = key, owner_token = 5, slot_generation = 1, dispatch_revision = 11, present = true}
+	wrong := obs
+	wrong.live_key = test_key(2)
+	testing.expect(t, !consume_start(&r, wrong))
+	wrong = obs
+	wrong.dispatch_revision = 12
+	testing.expect(t, !consume_start(&r, wrong))
+	// Absent right fails.
+	empty: Right
+	testing.expect(t, !consume_start(&empty, obs))
+}
+
+@(test)
+matches_reply_fences_every_field :: proc(t: ^testing.T) {
+	key := test_key()
+	right := Right{key = key, owner_token = 5, slot_generation = 3, dispatch_revision = 11, present = true, spent = true}
+	slot := Slot{generation = 3, owner_token = 5, right = right, reply_outstanding = true, in_use = true}
+	active := [1]rs.Active{{key = key, phase = .Dispatched, reservation_revision = 10, dispatch_revision = 11}}
+	env := Envelope{slot_generation = 3, owner_token = 5, key = key, dispatch_revision = 11}
+	testing.expect(t, matches_reply(slot, active[:], env))
+	// Wrong generation.
+	e := env
+	e.slot_generation = 4
+	testing.expect(t, !matches_reply(slot, active[:], e))
+	// Wrong owner.
+	e = env
+	e.owner_token = 6
+	testing.expect(t, !matches_reply(slot, active[:], e))
+	// Wrong key (stale attempt from a replaced reservation).
+	e = env
+	e.key = test_key(9)
+	testing.expect(t, !matches_reply(slot, active[:], e))
+	// Wrong dispatch revision.
+	e = env
+	e.dispatch_revision = 12
+	testing.expect(t, !matches_reply(slot, active[:], e))
+	// Unspent right (start never consumed) rejects.
+	s2 := slot
+	s2.right.spent = false
+	testing.expect(t, !matches_reply(s2, active[:], env))
+	// No outstanding reply rejects.
+	s2 = slot
+	s2.reply_outstanding = false
+	testing.expect(t, !matches_reply(s2, active[:], env))
+	// Reserved (not dispatched) entry rejects.
+	reserved := [1]rs.Active{{key = key, phase = .Reserved, reservation_revision = 10}}
+	testing.expect(t, !matches_reply(slot, reserved[:], env))
+	// Terminal/absent entry rejects (empty active set invents nothing).
+	testing.expect(t, !matches_reply(slot, nil, env))
+}
+
+@(test)
+canonical_hash_formats :: proc(t: ^testing.T) {
+	// Grant fingerprint: absent hashes only the zero byte; any field binds.
+	absent := grant_fingerprint(false, {})
+	absent2 := grant_fingerprint(false, fr.Grant{executable = "/ignored"})
+	testing.expect(t, absent == absent2)
+	g1 := fr.Grant{executable = "/bin/claude", working_dir = "/tmp", home = "/tmp", model = ""}
+	g2 := g1
+	g2.model = "other"
+	testing.expect(t, grant_fingerprint(true, g1) != grant_fingerprint(true, g2))
+	g3 := g1
+	g3.home = "/elsewhere"
+	testing.expect(t, grant_fingerprint(true, g1) != grant_fingerprint(true, g3))
+	testing.expect(t, grant_fingerprint(true, g1) != absent)
+	// Policy binds every timed field.
+	boot: [16]u8
+	fp := grant_fingerprint(true, g1)
+	p1 := policy_digest(fp, boot, 10, 100, 1000, 0)
+	testing.expect(t, p1 != policy_digest(fp, boot, 11, 100, 1000, 0))
+	testing.expect(t, p1 != policy_digest(fp, boot, 10, 101, 1000, 0))
+	testing.expect(t, p1 != policy_digest(fp, boot, 10, 100, 1001, 0))
+	testing.expect(t, p1 != policy_digest(fp, boot, 10, 100, 1000, 1))
+	boot2 := boot
+	boot2[0] = 1
+	testing.expect(t, p1 != policy_digest(fp, boot2, 10, 100, 1000, 0))
+	// Result preimage is exactly 140 bytes and the name 66 bytes.
+	key := test_key()
+	ref := rs.Ref{size = 5, hash = arr32(9)}
+	input := result_hash_input(key, ref)
+	testing.expect(t, len(input) == 140)
+	name := result_name(key, ref)
+	testing.expect(t, len(name) == 66 && name[0] == 'r' && name[1] == '-')
+	name2 := result_name(test_key(2), ref)
+	testing.expect(t, name != name2)
+	// Binding round-trips and any single-byte damage is rejected.
+	testing.expect(t, len(POLICY_PREFIX) == 53)
+	h := rs.Header{
+		identity = {run_id = 7, definition = arr32(1), policy = p1},
+		limit = 10, start_ms = 100, deadline_ms = 1000, stall_ms = 0,
+	}
+	binding, ok := build_binding(h, boot, fp)
+	testing.expect(t, ok && len(binding) == BINDING_BYTES)
+	dh, db, df, dok := decode_binding(binding[:])
+	testing.expect(t, dok && dh == h && db == boot && df == fp)
+	for i in 0 ..< len(binding) {
+		bad := binding
+		bad[i] ~= 1
+		_, _, _, accepted := decode_binding(bad[:])
+		testing.expect(t, !accepted)
+	}
+}
+
+// Simpler capturing platform: fixed buffers, lengths tracked in fields.
+Cap2 :: struct {
+	out_buf: [65536]u8,
+	out_n:   int,
+	err_buf: [4096]u8,
+	err_n:   int,
+}
+
+cap2_write :: proc(ctx: rawptr, stream: fr.Stream, data: string) -> bool {
+	c := cast(^Cap2)ctx
+	if stream == .Out {
+		if c.out_n + len(data) > len(c.out_buf) {return false}
+		copy(c.out_buf[c.out_n:], data)
+		c.out_n += len(data)
+		return true
+	}
+	if c.err_n + len(data) > len(c.err_buf) {return false}
+	copy(c.err_buf[c.err_n:], data)
+	c.err_n += len(data)
+	return true
+}
+
+@(test)
+report_goldens :: proc(t: ^testing.T) {
+	a := context.allocator
+	key := test_key()
+	out: Report
+	out.kind = .View_Report
+	out.op = .Status
+	out.verb = "status"
+	v := &out.view
+	v.identity = key.identity
+	v.revision = 12
+	v.digest = arr32(0xab)
+	v.used = 1
+	v.highest_attempt = 1
+	v.receipts[0] = {
+		ticket = key.ticket, attempt = 1, revision = 12,
+		disposition = .Success, output = {size = 5, hash = arr32(7)}, failure = .None,
+	}
+	v.receipt_count = 1
+	v.terminal = {
+		identity = key.identity, revision = 12, cause = .Succeeded,
+		decisive = key, used = 1, highest_attempt = 1,
+		sink = {size = 5, hash = arr32(7)},
+	}
+	v.has_terminal = true
+	cap: Cap2
+	platform := Platform{ctx = &cap, write = cap2_write}
+	code := render_report(&out, platform, a)
+	testing.expect(t, code == 0)
+	got := string(cap.out_buf[:cap.out_n])
+	want := "{\"id\":\"7\",\"definition\":\"0100000000000000000000000000000000000000000000000000000000000000\",\"policy\":\"0200000000000000000000000000000000000000000000000000000000000000\",\"revision\":\"12\",\"digest\":\"ab00000000000000000000000000000000000000000000000000000000000000\",\"used\":\"1\",\"highest_attempt\":\"1\",\"active\":[],\"receipts\":[{\"key\":[\"3\",\"1\",\"0\",\"0\",\"1\"],\"revision\":\"12\",\"disposition\":\"success\",\"failure\":\"none\",\"output\":{\"size\":\"5\",\"hash\":\"0700000000000000000000000000000000000000000000000000000000000000\"}}],\"terminal\":{\"cause\":\"succeeded\",\"decisive\":[\"3\",\"1\",\"0\",\"0\",\"1\"],\"sink\":{\"size\":\"5\",\"hash\":\"0700000000000000000000000000000000000000000000000000000000000000\"},\"uncertain\":[]}}\n"
+	testing.expect(t, got == want)
+	if got != want {
+		testing.expect(t, false)
+	}
+	// Non-terminal structural fallback emits a null terminal, never a
+	// zeroed shell object.
+	outn: Report
+	outn.op = .Status
+	outn.verb = "status"
+	outn.summary = st.Summary{identity = key.identity, revision = 4, digest = arr32(3)}
+	report_error(&outn, "corrupt_validate")
+	outn.kind = .Structural_Report
+	capn: Cap2
+	coden := render_report(&outn, Platform{ctx = &capn, write = cap2_write}, a)
+	testing.expect(t, coden == 1)
+	gotn := string(capn.out_buf[:capn.out_n])
+	testing.expect(t, strings.contains(gotn, "\"terminal\":null,\"verification\":\"structural\""))
+	testing.expect(t, !strings.contains(gotn, "\"cause\":\"none\""))
+	// Structural fallback prints only the structural fields.
+	out2: Report
+	out2.op = .Status
+	out2.verb = "status"
+	out2.summary = st.Summary{identity = key.identity, revision = 4, digest = arr32(3), terminal = v.terminal}
+	report_error(&out2, "corrupt_validate")
+	out2.kind = .Structural_Report
+	cap2: Cap2
+	code2 := render_report(&out2, Platform{ctx = &cap2, write = cap2_write}, a)
+	testing.expect(t, code2 == 1)
+	got2 := string(cap2.out_buf[:cap2.out_n])
+	testing.expect(t, strings.contains(got2, "\"verification\":\"structural\""))
+	testing.expect(t, strings.contains(got2, "\"id\":\"7\""))
+	testing.expect(t, !strings.contains(got2, "\"receipts\""))
+	testing.expect(t, string(cap2.err_buf[:cap2.err_n]) == "noko: workflow status: corrupt_validate\n")
+	// Pending cancel shape and exit.
+	out3: Report
+	out3.kind = .Pending_Cancel
+	out3.op = .Cancel
+	cap3: Cap2
+	code3 := render_report(&out3, Platform{ctx = &cap3, write = cap2_write}, a)
+	testing.expect(t, code3 == 1)
+	testing.expect(t, string(cap3.out_buf[:cap3.out_n]) == "{\"cancel\":\"requested\"}\n")
+}
+
+fake_now :: proc(ctx: rawptr) -> (u64, bool) { return 1000, true }
+fake_boot :: proc(ctx: rawptr) -> ([16]u8, bool) { return arr16(1), true }
+fake_signalled :: proc(ctx: rawptr) -> bool { return false }
+fake_wait :: proc(ctx: rawptr, ms: u64) {}
+fake_arm :: proc(ctx: rawptr) -> bool { return true }
+fake_disarm :: proc(ctx: rawptr) {}
+fake_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot {
+	return {status = .Io}
+}
+
+@(test)
+typed_request_validation :: proc(t: ^testing.T) {
+	good, kind := parse_request("status", {"--store", "/tmp/store-x", "--run-id", "5"})
+	testing.expect(t, kind == .Ok && validate_request(good))
+	cap: Cap2
+	platform := Platform{ctx = &cap, write = cap2_write, snapshot = fake_snapshot,
+		arm = fake_arm, disarm = fake_disarm, signalled = fake_signalled,
+		wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot}
+	bads: [8]Request
+	bads[0] = good
+	bads[0].run_id = 0
+	bads[1] = good
+	bads[1].verb = "run"
+	bads[2] = good
+	bads[2].file = "wf.json"
+	bads[3] = good
+	bads[3].has_grant = true
+	bads[3].grant = fr.Grant{executable = "/bin/claude", working_dir = "/tmp", home = "/tmp"}
+	bads[4] = good
+	bads[4].op = Operation(99)
+	bads[5] = good
+	bads[5].op = .Run
+	bads[5].verb = "run"
+	bads[6] = good
+	bads[6].op = .Run
+	bads[6].verb = "run"
+	bads[6].file = "wf.json"
+	bads[6].deadline_ms = 0
+	bads[7] = good
+	bads[7].op = .Run
+	bads[7].verb = "run"
+	bads[7].file = "wf.json"
+	bads[7].max_steps = 0
+	bads[7].deadline_ms = fr.DEFAULT_DEADLINE_MS
+	for bad in bads {
+		testing.expect(t, !validate_request(bad))
+		out: Report
+		code := execute(bad, platform, context.allocator, &out)
+		testing.expect(t, code == 2 && out.kind == .Error && report_code(&out) == "usage")
+	}
+	// A well-formed Run request validates (grant-free literal shape).
+	runreq, rkind := parse_request("run", {"--store", "/tmp/store-x", "--run-id", "9", "wf.json"})
+	testing.expect(t, rkind == .Ok && validate_request(runreq))
+}
+
+@(test)
+execute_status_missing_root_is_error_not_view :: proc(t: ^testing.T) {
+	req, kind := parse_request("status", {"--store", "/nonexistent-runhost-root-xyz", "--run-id", "5"})
+	testing.expect(t, kind == .Ok)
+	cap: Cap2
+	platform := Platform{
+		ctx = &cap, write = cap2_write, snapshot = fake_snapshot,
+		arm = fake_arm, disarm = fake_disarm, signalled = fake_signalled,
+		wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+	}
+	out: Report
+	_ = execute(req, platform, context.allocator, &out)
+	testing.expect(t, out.kind == .Error)
+	testing.expect(t, report_code(&out) == "missing_acquire")
+}
+
+hex32_eq :: proc(digest: [32]u8, want: string) -> bool {
+	d := digest
+	buf: [64]u8
+	n := hex_lower(buf[:], d[:])
+	return string(buf[:n]) == want
+}
+
+// Lean/Odin differential goldens: every digest below is recomputed
+// independently of this code in odin/runhost/check.py (differential
+// stage) from the design preimages. If either side drifts, both fail.
+@(test)
+differential_golden_hashes :: proc(t: ^testing.T) {
+	testing.expect(t, hex32_eq(grant_fingerprint(false, {}),
+		"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"))
+	g := fr.Grant{executable = "/bin/claude", working_dir = "/tmp", home = "/tmp", model = "m-1"}
+	fp := grant_fingerprint(true, g)
+	testing.expect(t, hex32_eq(fp, "ea379fb853d7fa3058891618e27cf5e8ab5ef6d4c5d2044cce83d6200c6d7f3c"))
+	boot: [16]u8
+	testing.expect(t, hex32_eq(policy_digest(fp, boot, 10, 100, 1000, 0),
+		"236c8ac4442eeb3086ae75932c909526856f0870433ae4ef08f8d0cea9034bed"))
+	ref := rs.Ref{size = 5, hash = arr32(9)}
+	name := result_name(test_key(), ref)
+	testing.expect(t, string(name[:]) ==
+		"r-338fa33ec0ae097e7da3db366be79890671eb8ab29133fd0a3c04d32c62577db")
+}
+
+Fail_Alloc_RH :: struct {
+	fail_at: int,
+	count:   int,
+	live:    int,
+}
+
+fail_alloc_rh :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	fa := cast(^Fail_Alloc_RH)data
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		fa.count += 1
+		if fa.count == fa.fail_at {
+			return nil, .Out_Of_Memory
+		}
+		fa.live += 1
+	case .Free:
+		if old_memory != nil {
+			fa.live -= 1
+		}
+	case .Resize, .Resize_Non_Zeroed:
+		fa.count += 1
+		if fa.count == fa.fail_at {
+			return nil, .Out_Of_Memory
+		}
+	}
+	return runtime.heap_allocator_proc(nil, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// Every provisioning allocation failure inside execute is a clean
+// out_of_memory error report (or, past provisioning, the ordinary
+// missing-root error), with every live block released exactly once.
+@(test)
+allocation_failure_is_clean :: proc(t: ^testing.T) {
+	req, kind := parse_request("status", {"--store", "/nonexistent-runhost-root-xyz", "--run-id", "5"})
+	testing.expect(t, kind == .Ok)
+	for at in 1 ..= 6 {
+		fa := Fail_Alloc_RH{fail_at = at}
+		a := mem.Allocator{procedure = fail_alloc_rh, data = &fa}
+		cap: Cap2
+		platform := Platform{
+			ctx = &cap, write = cap2_write, snapshot = fake_snapshot,
+			arm = fake_arm, disarm = fake_disarm, signalled = fake_signalled,
+			wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+		}
+		out: Report
+		code := execute(req, platform, a, &out)
+		testing.expect(t, code == 1 && out.kind == .Error)
+		rc := report_code(&out)
+		testing.expect(t, rc == "out_of_memory" || rc == "missing_acquire")
+		testing.expect(t, fa.live == 0)
+	}
+	// Control: without injection the same operation is the plain
+	// missing-root error and still balances.
+	fa := Fail_Alloc_RH{}
+	a := mem.Allocator{procedure = fail_alloc_rh, data = &fa}
+	cap: Cap2
+	platform := Platform{
+		ctx = &cap, write = cap2_write, snapshot = fake_snapshot,
+		arm = fake_arm, disarm = fake_disarm, signalled = fake_signalled,
+		wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+	}
+	out: Report
+	code := execute(req, platform, a, &out)
+	testing.expect(t, code == 1 && report_code(&out) == "missing_acquire")
+	testing.expect(t, fa.live == 0)
+}
+
+// ---- Barrier ordering, deliver injection, and clock-loss pinning ----------
+
+Bar_Ctx :: struct {
+	cap:    Cap2,
+	points: [32]Barrier_Point,
+	n:      int,
+}
+
+bar_write :: proc(ctx: rawptr, stream: fr.Stream, data: string) -> bool {
+	bp := cast(^Bar_Ctx)ctx
+	return cap2_write(&bp.cap, stream, data)
+}
+
+bar_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot {
+	_ = ctx
+	_ = path
+	src := transmute([]u8)string(`{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`)
+	buf, err := make([]u8, len(src), a)
+	if err != nil {
+		return {status = .Out_Of_Memory}
+	}
+	copy(buf, src)
+	return {status = .Ok, bytes = buf, backing = buf}
+}
+
+bar_hit :: proc(ctx: rawptr, point: Barrier_Point) {
+	bp := cast(^Bar_Ctx)ctx
+	if bp.n < len(bp.points) {
+		bp.points[bp.n] = point
+		bp.n += 1
+	}
+}
+
+bar_index :: proc(bp: ^Bar_Ctx, point: Barrier_Point) -> int {
+	for i in 0 ..< bp.n {
+		if bp.points[i] == point {
+			return i
+		}
+	}
+	return -1
+}
+
+@(test)
+barrier_ordering_literal_run :: proc(t: ^testing.T) {
+	tmpl: [512]u8
+	if posix.getcwd(raw_data(tmpl[:]), len(tmpl)) == nil {
+		testing.expect(t, false)
+		return
+	}
+	n := 0
+	for n < len(tmpl) && tmpl[n] != 0 {
+		n += 1
+	}
+	n += copy(tmpl[n:], "/.raven/rh-barrier-XXXXXX")
+	if posix.mkdtemp(raw_data(tmpl[:])) == nil {
+		testing.expect(t, false)
+		return
+	}
+	root_len := 0
+	for root_len < len(tmpl) && tmpl[root_len] != 0 {
+		root_len += 1
+	}
+	root := string(tmpl[:root_len])
+	bp: Bar_Ctx
+	platform := Platform{
+		ctx = &bp, write = bar_write, snapshot = bar_snapshot,
+		arm = fake_arm, disarm = fake_disarm, signalled = fake_signalled,
+		wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+		barrier = bar_hit,
+	}
+	req, kind := parse_request("run", {"--store", root, "--run-id", "77", "wf.json"})
+	testing.expect(t, kind == .Ok)
+	out: Report
+	code := execute(req, platform, context.allocator, &out)
+	testing.expect(t, code == 0 && out.kind == .View_Report && out.view.has_terminal &&
+		out.view.terminal.cause == .Succeeded)
+	ic := bar_index(&bp, .After_Create)
+	ir := bar_index(&bp, .After_Reserve)
+	id := bar_index(&bp, .After_Dispatch)
+	irc := bar_index(&bp, .After_Receipt_Commit)
+	testing.expect(t, ic >= 0 && ir > ic && id > ir && irc > id)
+	// Literal steps never stage result blobs.
+	testing.expect(t, bar_index(&bp, .After_Result_Sync) < 0)
+}
+
+apply_manual :: proc(s: ^Session, cmd: rs.Command, now: u64) -> rs.Decision {
+	dec := rs.prepare(s.head, s.plan, s.identity, s.head.revision, {now_ms = now}, cmd, s.scratch)
+	if dec.status == .Prepared {
+		old := s.head
+		s.head = s.scratch
+		s.scratch = old
+	}
+	return dec
+}
+
+@(test)
+deliver_injection_is_stale_and_good_reply_reaches_append :: proc(t: ^testing.T) {
+	a := context.allocator
+	plan, pcode := fr.plan_compile(transmute([]u8)string(`{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`), a)
+	if !testing.expect(t, pcode == .None && plan != nil) {
+		return
+	}
+	defer fr.plan_release(&plan)
+	ws_a, _ := new(rs.Workspace, a)
+	ws_b, _ := new(rs.Workspace, a)
+	defer free(ws_a, a)
+	defer free(ws_b, a)
+	id := test_key().identity
+	header := rs.Header{identity = id, limit = 10, start_ms = 1000, deadline_ms = 100000}
+	testing.expect(t, rs.create(ws_a, plan, header))
+	out: Report
+	s := Session {
+		plan = plan, head = ws_a, scratch = ws_b, identity = id, out = &out,
+		host_fd = -1, token = 5,
+		binding = {plan = plan, identity = id},
+		platform = {now_ms = fake_now, boot_uuid = fake_boot, signalled = fake_signalled},
+	}
+	dec := apply_manual(&s, {event = {op = .Reserve}}, 1000)
+	testing.expect(t, dec.status == .Prepared)
+	key := rs.active_view(s.head)[0].key
+	dec = apply_manual(&s, {event = {op = .Dispatch, key = key}}, 1000)
+	testing.expect(t, dec.status == .Prepared && s.head.revision == 3)
+	rev_before := s.head.revision
+	right := Right{key = key, owner_token = 5, slot_generation = 7, dispatch_revision = rev_before, present = true, spent = true}
+	s.slots[0] = {
+		in_use = true,
+		env = {slot_generation = 7, owner_token = 5, key = key, dispatch_revision = rev_before},
+		right = right,
+	}
+	// Injected stale envelopes (wrong generation, wrong owner, wrong
+	// attempt) change no head and reach no append.
+	for mutation in 0 ..< 3 {
+		env := s.slots[0].env
+		switch mutation {
+		case 0: env.slot_generation = 8
+		case 1: env.owner_token = 6
+		case 2: env.key.attempt += 1
+		}
+		testing.expect(t, deliver(&s, env, .Success, nil) == .Stale)
+		testing.expect(t, s.head.revision == rev_before)
+	}
+	// The genuine envelope passes fencing and reaches the append,
+	// which fails only because this manual session owns no store.
+	adv := deliver(&s, s.slots[0].env, .Success, nil)
+	testing.expect(t, adv != .Stale)
+	testing.expect(t, s.head.revision == rev_before)
+}
+
+now_fail_777 :: proc(ctx: rawptr) -> (u64, bool) { return 777, false }
+now_ok_777 :: proc(ctx: rawptr) -> (u64, bool) { return 777, true }
+boot_other :: proc(ctx: rawptr) -> ([16]u8, bool) { return arr16(2), true }
+
+@(test)
+clock_loss_pinning_and_failed_clock :: proc(t: ^testing.T) {
+	pinned := pin_clock_sample({now_ms = 999999, cancel = true}, 4242)
+	testing.expect(t, pinned.now_ms == 4242 && pinned.cancel)
+	cc := Clock_Ctx{platform = {now_ms = now_fail_777}}
+	testing.expect(t, session_clock_now(&cc) == 0)
+	cc2 := Clock_Ctx{platform = {now_ms = now_ok_777}}
+	testing.expect(t, session_clock_now(&cc2) == 777)
+	// A changed boot UUID is clock loss even when both reads succeed.
+	s := Session {
+		boot = arr16(1), host_fd = -1, root_fd = -1,
+		platform = {now_ms = fake_now, boot_uuid = boot_other, signalled = fake_signalled},
+	}
+	_, lost := current_sample(&s)
+	testing.expect(t, lost)
+	s.platform.boot_uuid = fake_boot
+	_, lost2 := current_sample(&s)
+	testing.expect(t, !lost2)
+}

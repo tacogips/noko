@@ -267,6 +267,20 @@ host_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
 @(private)
 Real_Ctx :: struct {
 	a: mem.Allocator, // must be thread safe: at most two workers use it
+	now_fn: proc(ctx: rawptr) -> u64, // nil = native clock; set by Effect_Pool
+	now_ctx: rawptr,
+}
+
+// Clock for a pool whose host context is its Real_Ctx: delegate to the
+// caller-supplied clock when present so workers and coordinator share one
+// timeline, otherwise use the native monotonic clock.
+@(private)
+pool_now :: proc(ctx: rawptr) -> u64 {
+	rc := (^Real_Ctx)(ctx)
+	if rc != nil && rc.now_fn != nil {
+		return rc.now_fn(rc.now_ctx)
+	}
+	return host_now_ms(nil)
 }
 
 @(private)
@@ -312,7 +326,10 @@ map_outcome :: proc(o: ^adapter.Step_Outcome) -> Status {
 @(private)
 agent_job :: proc(job: ^Job, a: mem.Allocator) {
 	rn := job.owner
-	g := rn.grant
+	g := job.grant
+	if g == nil {
+		g = rn.grant
+	}
 	if g == nil {
 		job_complete(job, .Internal, nil) // never launch without caller authority
 		return

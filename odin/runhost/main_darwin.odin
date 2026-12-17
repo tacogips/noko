@@ -1,0 +1,99 @@
+#+build darwin
+package runhost
+
+// CLI entry installed by cmd/noko for the durable verbs. Pure parsing runs
+// first; help and usage touch no store. Production binds the native Darwin
+// operations from flowrun; reporting never reruns work.
+
+import fr "../flowrun"
+import "core:mem"
+
+native_write :: proc(ctx: rawptr, stream: fr.Stream, data: string) -> bool {
+	return fr.native_write(stream, data)
+}
+
+native_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot {
+	return fr.native_snapshot(path, a)
+}
+
+native_arm :: proc(ctx: rawptr) -> bool {
+	return fr.native_arm()
+}
+
+native_disarm :: proc(ctx: rawptr) {
+	fr.native_disarm()
+}
+
+native_signalled :: proc(ctx: rawptr) -> bool {
+	return fr.native_signalled()
+}
+
+native_wait :: proc(ctx: rawptr, ms: u64) {
+	fr.native_wait_ms(ms)
+}
+
+native_now :: proc(ctx: rawptr) -> (u64, bool) {
+	when RUNHOST_DRIVER {
+		return driver_now_ms(ctx)
+	} else {
+		uuid, ok := fr.native_boot_uuid()
+		_ = uuid
+		return fr.native_now_ms(), ok
+	}
+}
+
+native_boot :: proc(ctx: rawptr) -> ([16]u8, bool) {
+	when RUNHOST_DRIVER {
+		return driver_boot_uuid(ctx)
+	} else {
+		return fr.native_boot_uuid()
+	}
+}
+
+native_platform :: proc() -> Platform {
+	return {
+		snapshot = native_snapshot,
+		write = native_write,
+		arm = native_arm,
+		disarm = native_disarm,
+		signalled = native_signalled,
+		wait_ms = native_wait,
+		now_ms = native_now,
+		boot_uuid = native_boot,
+		barrier = driver_barrier_value(),
+	}
+}
+
+driver_barrier_value :: proc() -> proc(ctx: rawptr, point: Barrier_Point) {
+	when RUNHOST_DRIVER {
+		return driver_barrier
+	} else {
+		return nil
+	}
+}
+
+// verb is one of run/status/cancel/resume; tail is argv after the verb.
+process_main :: proc(verb: string, tail: []string) -> int {
+	fr.native_ignore_sigpipe()
+	req, kind := parse_request(verb, tail)
+	platform := native_platform()
+	switch kind {
+	case .Help:
+		if !platform.write(nil, .Out, help_text(req.op)) {
+			out := Report{kind = .Error, verb = verb, op = req.op}
+			report_error(&out, "write_failed")
+			_ = write_error_line(&out, platform)
+			return 1
+		}
+		return 0
+	case .Usage:
+		out := Report{kind = .Error, verb = verb, op = req.op}
+		report_error(&out, "usage")
+		_ = write_error_line(&out, platform)
+		return 2
+	case .Ok:
+	}
+	out: Report
+	_ = execute(req, platform, context.allocator, &out)
+	return render_report(&out, platform, context.allocator)
+}
