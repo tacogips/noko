@@ -28,6 +28,20 @@ result_limit_counts_utf8_bytes :: proc(t: ^testing.T) {
  testing.expect(t, !validate_result(.Text, text, 3, context.allocator).valid)
 }
 
+// Invalid bytes embedded in otherwise valid output must not be hidden by a
+// valid prefix or reach the fallible JSON parser.
+@(test)
+result_embedded_invalid_bytes_do_not_parse :: proc(t: ^testing.T) {
+ for input in ([4]string{"hello\x00world", "hello\xffworld", "{\"approved\":true}\x00", "{\"approved\":true}\xff"}) {
+  for mode in ([2]policy.Output_Mode{.Text, .Approved}) {
+   f := Fail_Allocator{backing = context.allocator, fail_at = 0}
+   result := validate_result(mode, input, u64(len(input)), mem.Allocator{fail_allocator, &f})
+   testing.expect(t, !result.valid && !result.approved_present && !result.out_of_memory)
+   testing.expect(t, f.count == 0)
+  }
+ }
+}
+
 @(test)
 terminal_evidence :: proc(t: ^testing.T) {
  testing.expect(t, stop_class("end_turn") == .End_Turn)
@@ -169,5 +183,38 @@ trailing_value_allocation_failures :: proc(t: ^testing.T) {
   f := Fail_Allocator{backing = context.allocator, fail_at = at}
   result = validate_result(.Approved, input, u64(len(input)), mem.Allocator{fail_allocator, &f})
   testing.expect(t, result.out_of_memory && !result.valid && !result.approved_present && !result.approved)
+ }
+}
+
+@(test)
+nested_invalid_approved_allocation_failures :: proc(t: ^testing.T) {
+ // A nested value cannot satisfy the scalar decision contract. Fail each
+ // allocation made while decoding it, including allocations for its children.
+ input := `{"approved":{"nested":[true,false,"value"]}}`
+ baseline := Fail_Allocator{backing = context.allocator, fail_at = -1}
+ result := validate_result(.Approved, input, u64(len(input)), mem.Allocator{fail_allocator, &baseline})
+ testing.expect(t, !result.valid && !result.approved_present && !result.out_of_memory)
+ testing.expect(t, baseline.count > 0)
+ for at in 0 ..< baseline.count {
+  f := Fail_Allocator{backing = context.allocator, fail_at = at}
+  result = validate_result(.Approved, input, u64(len(input)), mem.Allocator{fail_allocator, &f})
+  testing.expect(t, result.out_of_memory && !result.valid && !result.approved_present && !result.approved)
+ }
+}
+
+@(test)
+truncated_approved_allocation_failures :: proc(t: ^testing.T) {
+ // Parsing an incomplete object may allocate before discovering truncation.
+ // Neither the partial boolean nor an allocation failure may be published.
+ for input in ([2]string{`{"approved":true`, `{"approved":"unfinished`}) {
+  baseline := Fail_Allocator{backing = context.allocator, fail_at = -1}
+  result := validate_result(.Approved, input, u64(len(input)), mem.Allocator{fail_allocator, &baseline})
+  testing.expect(t, !result.valid && !result.approved_present && !result.out_of_memory)
+  testing.expect(t, baseline.count > 0)
+  for at in 0 ..< baseline.count {
+   f := Fail_Allocator{backing = context.allocator, fail_at = at}
+   result = validate_result(.Approved, input, u64(len(input)), mem.Allocator{fail_allocator, &f})
+   testing.expect(t, result.out_of_memory && !result.valid && !result.approved_present && !result.approved)
+  }
  }
 }

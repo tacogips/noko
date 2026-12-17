@@ -1,1 +1,243 @@
-{"#meta": {"format": "ITF", "source": "independent event control"}, "vars": ["s"], "states": [{"#meta": {"index": 0}, "s": {"phase": "Held", "charged": false, "published": false, "spent": false, "stopped": false, "events": 0, "bytes": 0, "op": "init", "owner": true, "returned": false, "valid": false}}, {"#meta": {"index": 1}, "s": {"phase": "Running", "charged": true, "published": false, "spent": false, "stopped": false, "events": 0, "bytes": 0, "op": "dispatch", "owner": true, "returned": false, "valid": false}}, {"#meta": {"index": 2}, "s": {"phase": "Running", "charged": true, "published": false, "spent": false, "stopped": false, "events": 1, "bytes": 1048576, "op": "event", "owner": true, "returned": false, "valid": false}}, {"#meta": {"index": 3}, "s": {"phase": "Running", "charged": true, "published": false, "spent": false, "stopped": false, "events": 1, "bytes": 1048576, "op": "event", "owner": false, "returned": false, "valid": false}}, {"#meta": {"index": 4}, "s": {"phase": "Stopping", "charged": true, "published": false, "spent": false, "stopped": true, "events": 1, "bytes": 1048576, "op": "event", "owner": true, "returned": false, "valid": false}}, {"#meta": {"index": 5}, "s": {"phase": "Done", "charged": true, "published": false, "spent": true, "stopped": true, "events": 1, "bytes": 1048576, "op": "finish", "owner": true, "returned": true, "valid": true}}]}
+{
+  "#meta": {
+    "format": "ITF",
+    "source": "independent terminal evidence control"
+  },
+  "vars": [
+    "s"
+  ],
+  "states": [
+    {
+      "#meta": {
+        "index": 0
+      },
+      "s": {
+        "phase": "Idle",
+        "grant_state": "Fresh",
+        "charged": false,
+        "published": false,
+        "spent": false,
+        "usage": false,
+        "unresolved": false,
+        "cleanup_failed": false,
+        "cause": "None",
+        "verdict": "None",
+        "accepted": true,
+        "events": 0,
+        "bytes": 0,
+        "dispatches": 0,
+        "finishes": 0,
+        "stutter_ok": true,
+        "op": "init",
+        "owner": 1,
+        "serial": 42,
+        "returned": false,
+        "valid": false,
+        "nbytes": 0
+      }
+    },
+    {
+      "#meta": {
+        "index": 1
+      },
+      "s": {
+        "phase": "Held",
+        "grant_state": "Held",
+        "charged": false,
+        "published": false,
+        "spent": false,
+        "usage": false,
+        "unresolved": false,
+        "cleanup_failed": false,
+        "cause": "None",
+        "verdict": "None",
+        "accepted": true,
+        "events": 0,
+        "bytes": 0,
+        "dispatches": 0,
+        "finishes": 0,
+        "stutter_ok": true,
+        "op": "begin",
+        "owner": 1,
+        "serial": 42,
+        "returned": false,
+        "valid": false,
+        "nbytes": 0
+      }
+    },
+    {
+      "#meta": {
+        "index": 2
+      },
+      "s": {
+        "phase": "Running",
+        "grant_state": "Held",
+        "charged": true,
+        "published": false,
+        "spent": false,
+        "usage": false,
+        "unresolved": false,
+        "cleanup_failed": false,
+        "cause": "None",
+        "verdict": "None",
+        "accepted": true,
+        "events": 0,
+        "bytes": 0,
+        "dispatches": 1,
+        "finishes": 0,
+        "stutter_ok": true,
+        "op": "dispatch",
+        "owner": 1,
+        "serial": 42,
+        "returned": false,
+        "valid": false,
+        "nbytes": 0
+      }
+    },
+    {
+      "#meta": {
+        "index": 3
+      },
+      "s": {
+        "phase": "Running",
+        "grant_state": "Held",
+        "charged": true,
+        "published": false,
+        "spent": false,
+        "usage": false,
+        "unresolved": false,
+        "cleanup_failed": false,
+        "cause": "None",
+        "verdict": "None",
+        "accepted": true,
+        "events": 1,
+        "bytes": 1,
+        "dispatches": 1,
+        "finishes": 0,
+        "stutter_ok": true,
+        "op": "event",
+        "owner": 1,
+        "serial": 42,
+        "returned": false,
+        "valid": false,
+        "nbytes": 1
+      }
+    },
+    {
+      "#meta": {
+        "index": 4
+      },
+      "s": {
+        "phase": "Running",
+        "grant_state": "Held",
+        "charged": true,
+        "published": false,
+        "spent": false,
+        "usage": false,
+        "unresolved": false,
+        "cleanup_failed": false,
+        "cause": "None",
+        "verdict": "None",
+        "accepted": false,
+        "events": 1,
+        "bytes": 1,
+        "dispatches": 1,
+        "finishes": 0,
+        "stutter_ok": true,
+        "op": "event",
+        "owner": 2,
+        "serial": 42,
+        "returned": false,
+        "valid": false,
+        "nbytes": 1
+      }
+    },
+    {
+      "#meta": {
+        "index": 5
+      },
+      "s": {
+        "phase": "Running",
+        "grant_state": "Held",
+        "charged": true,
+        "published": false,
+        "spent": false,
+        "usage": false,
+        "unresolved": false,
+        "cleanup_failed": false,
+        "cause": "None",
+        "verdict": "None",
+        "accepted": true,
+        "events": 2,
+        "bytes": 2,
+        "dispatches": 1,
+        "finishes": 0,
+        "stutter_ok": true,
+        "op": "event",
+        "owner": 1,
+        "serial": 42,
+        "returned": false,
+        "valid": false,
+        "nbytes": 1
+      }
+    },
+    {
+      "#meta": {
+        "index": 6
+      },
+      "s": {
+        "phase": "Stopping",
+        "grant_state": "Held",
+        "charged": true,
+        "published": false,
+        "spent": false,
+        "usage": false,
+        "unresolved": false,
+        "cleanup_failed": false,
+        "cause": "Limit",
+        "verdict": "None",
+        "accepted": true,
+        "events": 2,
+        "bytes": 2,
+        "dispatches": 1,
+        "finishes": 0,
+        "stutter_ok": true,
+        "op": "event",
+        "owner": 1,
+        "serial": 42,
+        "returned": false,
+        "valid": false,
+        "nbytes": 1
+      }
+    },
+    {
+      "#meta": {
+        "index": 7
+      },
+      "s": {
+        "phase": "Done",
+        "grant_state": "Spent",
+        "charged": true,
+        "published": false,
+        "spent": true,
+        "usage": false,
+        "unresolved": true,
+        "cleanup_failed": false,
+        "cause": "Limit",
+        "verdict": "Stopped",
+        "accepted": true,
+        "events": 2,
+        "bytes": 2,
+        "dispatches": 1,
+        "finishes": 1,
+        "stutter_ok": true,
+        "op": "finish",
+        "owner": 1,
+        "serial": 42,
+        "returned": true,
+        "valid": true,
+        "nbytes": 0
+      }
+    }
+  ]
+}

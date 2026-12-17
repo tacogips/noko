@@ -59,7 +59,12 @@ Run :: struct {
 @(private)
 now_ms :: proc(r: ^Run) -> u64 {
  if r.clock_read != nil { return r.clock_read(r.clock_ctx) }
- return u64(time.duration_milliseconds(time.tick_since(r.origin)))
+ // Integer nanoseconds only: a negative delta (clock regression before the
+ // origin tick) saturates to the maximum, which deadline_remaining reports
+ // as expiry, instead of the float conversion clamping it to zero.
+ ns := time.duration_nanoseconds(time.tick_since(r.origin))
+ if ns < 0 { return max(u64) }
+ return u64(ns) / 1_000_000
 }
 @(private)
 sample :: proc(r: ^Run) -> (u64, bool) {
@@ -133,7 +138,7 @@ execute :: proc(request: policy.Request, authority: policy.Policy, launcher: pol
 // production monotonic clock or the closed driver selection.
 @(private)
 execute_with_clock :: proc(request: policy.Request, authority: policy.Policy, launcher: policy.Launcher, workspace: policy.Workspace, limits: policy.Limits, grant: ^policy.Grant, control: ^policy.Control, progress: Progress_Sink, a: mem.Allocator, clock_ctx: rawptr, clock_read: proc(ctx: rawptr) -> u64) -> (out: Outcome) {
- if grant == nil || control == nil { out.admission = .Missing_Authority; return }
+ if grant == nil || control == nil || grant.state == .Invalid { out.admission = .Missing_Authority; return }
  if grant.state != .Fresh || control.started { out.admission = .Duplicate; return }
  ticket := policy.Ticket{request.attempt, control.ticket.serial}
  if ticket != control.ticket || grant.serial != ticket.serial || grant.route.request.attempt != ticket.attempt { out.admission = .Stale; return }

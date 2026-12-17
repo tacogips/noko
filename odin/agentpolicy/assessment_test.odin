@@ -1,5 +1,6 @@
 package agentpolicy
 import "core:testing"
+import agent "../../vendor/miko/agent"
 @(test)
 assessment_windows :: proc(t: ^testing.T) {
  s := Subscription_Snapshot{vendor = .Codex, source = .OAuth, captured_s = 100, status = .Available, window_count = 2}
@@ -285,4 +286,63 @@ assessment_credit_presence_masks :: proc(t: ^testing.T) {
    testing.expect_value(t, a.status, Assessment_Status.Available)
   }
  }
+}
+
+// All six eligible usage providers across their source families, plus one
+// unsupported source per provider and vendors with no eligible source.
+@(test)
+assessment_all_eligible_provider_source_pairs :: proc(t: ^testing.T) {
+ pairs := [8]struct{v: agent.Vendor, good, bad: Source}{
+  {.ClaudeCode, .CLI_Stdio, .CLI_Text},
+  {.ClaudeCode, .OAuth, .CLI_JSON},
+  {.Codex, .CLI_Stdio, .CLI_JSON},
+  {.Codex, .Session_Fallback, .CLI_Text},
+  {.KiroAcp, .CLI_Text, .OAuth},
+  {.MuseAcp, .CLI_JSON, .CLI_Text},
+  {.Antigravity, .CLI_JSON, .OAuth},
+  {.Gemini, .CLI_JSON, .CLI_Stdio},
+ }
+ for pair in pairs {
+  testing.expect_value(t, assess(pair.v, pair.good, nil, 10, 5).status, Assessment_Status.Unavailable)
+  testing.expect_value(t, assess(pair.v, pair.bad, nil, 10, 5).status, Assessment_Status.Unsupported)
+  s := Subscription_Snapshot{vendor = pair.v, source = pair.good, captured_s = 10, status = .Available, has_credits = true, credits = {unit = .USD, present = {.Balance}, balance = 3}}
+  a := assess(pair.v, pair.good, &s, 10, 5)
+  testing.expect(t, a.status == .Available && a.has_credits && a.credits.balance == 3)
+  // A mismatched snapshot vendor or source is invalid usage, not a fallback.
+  s.vendor = pair.v
+  s.source = pair.bad
+  testing.expect_value(t, assess(pair.v, pair.good, &s, 10, 5).status, Assessment_Status.Invalid_Usage)
+ }
+ for v in ([4]agent.Vendor{.Cursor, .CursorAcp, .OpenAi, .OpenRouter}) {
+  testing.expect_value(t, assess(v, .OAuth, nil, 10, 5).status, Assessment_Status.Unsupported)
+ }
+}
+
+// Invalid enum ordinals, unknown credit bits, zero-duration windows and
+// Billing_Cycle windows.
+@(test)
+assessment_invalid_tags_and_billing_cycle :: proc(t: ^testing.T) {
+ testing.expect_value(t, assess(agent.Vendor(99), .OAuth, nil, 10, 5).status, Assessment_Status.Invalid_Usage)
+ testing.expect_value(t, assess(.Codex, Source(99), nil, 10, 5).status, Assessment_Status.Invalid_Usage)
+ testing.expect_value(t, assess(.Codex, .Invalid, nil, 10, 5).status, Assessment_Status.Invalid_Usage)
+ s := Subscription_Snapshot{vendor = .Codex, source = .OAuth, captured_s = 10, status = .Available, has_credits = true, credits = {unit = .USD, present = {.Balance}, balance = 1}}
+ s.credits.unit = Credit_Unit(99)
+ testing.expect_value(t, assess(.Codex, .OAuth, &s, 10, 5).status, Assessment_Status.Invalid_Usage)
+ s.credits.unit = .USD
+ s.credits.present = transmute(bit_set[Credit_Field; u8])u8(1 << 4)
+ testing.expect_value(t, assess(.Codex, .OAuth, &s, 10, 5).status, Assessment_Status.Invalid_Usage)
+ s.credits.present = {.Balance}
+ s.window_count = 1
+ s.windows[0] = {kind = Window_Kind(99), duration_s = 60}
+ testing.expect_value(t, assess(.Codex, .OAuth, &s, 10, 5).status, Assessment_Status.Invalid_Usage)
+ s.windows[0] = {kind = .Other, duration_s = 0}
+ testing.expect_value(t, assess(.Codex, .OAuth, &s, 10, 5).status, Assessment_Status.Invalid_Usage)
+ s.windows[0] = {kind = .Billing_Cycle, duration_s = 2592000, utilization_bps = 2500}
+ a := assess(.Codex, .OAuth, &s, 10, 5)
+ testing.expect(t, a.status == .Available && a.has_remaining && a.remaining_bps == 7500 && a.windows[0].kind == .Billing_Cycle)
+ s.windows[0].duration_s = 0
+ testing.expect_value(t, assess(.Codex, .OAuth, &s, 10, 5).status, Assessment_Status.Invalid_Usage)
+ s.windows[0].duration_s = 2592000
+ s.status = Subscription_Status(99)
+ testing.expect_value(t, assess(.Codex, .OAuth, &s, 10, 5).status, Assessment_Status.Invalid_Usage)
 }

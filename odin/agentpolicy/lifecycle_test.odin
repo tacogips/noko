@@ -223,6 +223,31 @@ lifecycle_terminal_states_are_inert :: proc(t: ^testing.T) {
 }
 
 @(test)
+lifecycle_stopping_blocks_actions_until_return :: proc(t: ^testing.T) {
+ ticket := Ticket{Attempt{1, 2, 3, 4, 5, 6}, 7}
+ causes := [7]Stop_Cause{.Revoked, .Cancelled, .Timeout, .Permission_Denied, .Protocol, .Limit, .Sink_Closed}
+ for first in causes {
+  s: Lifecycle
+  testing.expect(t, lifecycle_begin(&s, ticket, 2, 10))
+  testing.expect(t, lifecycle_dispatch(&s, ticket))
+  testing.expect(t, lifecycle_observe(&s, ticket, 3, false, false, false))
+  testing.expect(t, lifecycle_stop(&s, ticket, first))
+  before := s
+  testing.expect(t, !lifecycle_dispatch(&s, ticket) && s == before)
+  testing.expect(t, !lifecycle_observe(&s, ticket, max(u64), true, true, true) && s == before)
+  for second in causes {
+   testing.expect(t, !lifecycle_stop(&s, ticket, second) && s == before)
+  }
+  facts := Finish_Facts{attempts = 1, stop_class = .End_Turn, output_valid = true, usage_valid = true, usage_present = true, final_stop = .Timeout}
+  testing.expect(t, !lifecycle_finish(&s, ticket, facts) && s == before)
+  facts.returned = true
+  testing.expect(t, lifecycle_finish(&s, ticket, facts))
+  testing.expect(t, s.phase == .Done && s.cause == first && s.verdict == .Stopped)
+  testing.expect(t, s.events == 1 && s.bytes == 3 && !s.published && !s.usage_committed && s.unresolved)
+ }
+}
+
+@(test)
 lifecycle_stream_small_domain :: proc(t: ^testing.T) {
  ticket := Ticket{Attempt{1, 2, 3, 4, 5, 6}, 7}
  for event_cap in u32(0)..<4 {
@@ -276,6 +301,47 @@ lifecycle_event_boundary_and_precedence :: proc(t: ^testing.T) {
  testing.expect(t, lifecycle_begin(&r, ticket, 1, 0) && lifecycle_dispatch(&r, ticket))
  testing.expect(t, lifecycle_observe(&r, ticket, 0, false, false, true))
  testing.expect(t, r.cause == .Sink_Closed && r.events == 1 && r.bytes == 0)
+}
+
+// Check all competing event decisions together, including the stale-ticket
+// guard, so a later change cannot count a denied or malformed event.
+@(test)
+lifecycle_event_competing_decisions :: proc(t: ^testing.T) {
+ ticket := Ticket{Attempt{1, 2, 3, 4, 5, 6}, 7}
+ choices := [2]bool{false, true}
+ for stale in choices {
+  for denied in choices {
+   for invalid in choices {
+    for full in choices {
+     for closed in choices {
+      s := Lifecycle{ticket = ticket, phase = .Running, max_events = 1, max_bytes = 1}
+      if full { s.events = 1 }
+      before := s
+      supplied := ticket
+      if stale { supplied.serial += 1 }
+      accepted := lifecycle_observe(&s, supplied, 1, denied, invalid, closed)
+      if stale {
+       testing.expect(t, !accepted && s == before)
+       continue
+      }
+      testing.expect(t, accepted)
+      expected := Stop_Cause.None
+      if denied { expected = .Permission_Denied
+      } else if invalid { expected = .Protocol
+      } else if full { expected = .Limit
+      } else if closed { expected = .Sink_Closed }
+      testing.expect(t, s.cause == expected)
+      if denied || invalid || full {
+       testing.expect(t, s.events == before.events && s.bytes == before.bytes && s.phase == .Stopping)
+      } else {
+       testing.expect(t, s.events == 1 && s.bytes == 1)
+       testing.expect(t, s.phase == (.Running if expected == .None else .Stopping))
+      }
+     }
+    }
+   }
+  }
+ }
 }
 
 @(test)

@@ -1,6 +1,7 @@
 #+build darwin
 package worker
 
+import "core:strings"
 import "core:testing"
 import "core:mem"
 import "core:time"
@@ -837,4 +838,144 @@ worker_expiry_at_final_pre_dispatch_sample :: proc(t: ^testing.T) {
  testing.expect(t, out.receipt.lifecycle.phase == .Done && out.receipt.lifecycle.cause == .Timeout)
  testing.expect(t, !out.receipt.lifecycle.charged && !out.receipt.lifecycle.published && out.receipt.attempts == 0)
  testing.expect(t, out.receipt.lifecycle.owner_grant == nil && out.receipt.lifecycle.owner_control == nil)
+}
+
+// Missing or unissued authority is Missing_Authority, never Duplicate: an
+// unissued zero Grant{} has state Invalid, matching grant_reserve.
+@(test)
+worker_missing_or_unissued_authority :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect_value(t, why, .None)
+ g: policy.Grant
+ testing.expect_value(t, policy.grant_issue(&g, route, 42), .Ok)
+ control := policy.Control{ticket = {r.attempt, 42}}
+ out := execute(r, p, l, w, limits, nil, &control, {}, context.allocator)
+ defer release(&out, context.allocator)
+ testing.expect_value(t, out.admission, .Missing_Authority)
+ testing.expect(t, g.state == .Fresh && !control.started && out.text == "")
+ out = execute(r, p, l, w, limits, &g, nil, {}, context.allocator)
+ testing.expect_value(t, out.admission, .Missing_Authority)
+ testing.expect(t, g.state == .Fresh && out.text == "")
+ zero: policy.Grant
+ out = execute(r, p, l, w, limits, &zero, &control, {}, context.allocator)
+ testing.expect_value(t, out.admission, .Missing_Authority)
+ testing.expect(t, zero.state == .Invalid && g.state == .Fresh && !control.started && out.text == "")
+}
+
+// Reentry from the progress sink must see the held grant as Duplicate and
+// leave the outer run running; the outer turn still settles exactly once.
+Reentry_Sink :: struct {
+ request: policy.Request,
+ authority: policy.Policy,
+ launcher: policy.Launcher,
+ workspace: policy.Workspace,
+ limits: policy.Limits,
+ grant: ^policy.Grant,
+ control: ^policy.Control,
+ admission: Admission,
+ grant_state: policy.Grant_State,
+ calls: int,
+}
+reentry_emit :: proc(ctx: rawptr, record: Progress) -> bool {
+ c := (^Reentry_Sink)(ctx)
+ c.calls += 1
+ nested := execute(c.request, c.authority, c.launcher, c.workspace, c.limits, c.grant, c.control, {}, context.allocator)
+ c.admission = nested.admission
+ c.grant_state = c.grant.state
+ release(&nested, context.allocator)
+ return true
+}
+
+@(test)
+worker_progress_reentry_cannot_reuse_reserved_grant :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect_value(t, why, .None)
+ g: policy.Grant
+ testing.expect_value(t, policy.grant_issue(&g, route, 42), .Ok)
+ control := policy.Control{ticket = {r.attempt, 42}}
+ sink_ctx := Reentry_Sink{request = r, authority = p, launcher = l, workspace = w, limits = limits, grant = &g, control = &control}
+ ticket := policy.Ticket{r.attempt, 42}
+ state: policy.Lifecycle
+ testing.expect_value(t, policy.controlled_begin(&g, &state, &control, route, 42), .Ok)
+ testing.expect(t, policy.control_begin(&control, &state, &g, ticket, 0))
+ testing.expect(t, policy.lifecycle_dispatch(&state, ticket))
+ run := Run{control = &control, lifecycle = &state, ticket = ticket, origin = time.tick_now(), sink = {ctx = &sink_ctx, emit = reentry_emit}}
+ testing.expect(t, emit(&run, agent.Event{kind = .TextDelta, text = "x"}))
+ testing.expect_value(t, sink_ctx.admission, .Duplicate)
+ testing.expect_value(t, sink_ctx.grant_state, .Held)
+ testing.expect(t, sink_ctx.calls == 1 && state.phase == .Running && state.charged && !state.published)
+ testing.expect(t, policy.grant_finish(&g, &state, ticket, policy.Finish_Facts{returned = true, attempts = 1, stop_class = .End_Turn, output_valid = true, usage_valid = true}))
+ testing.expect(t, g.state == .Spent && state.published)
+}
+
+// A revocation landing inside the first clock read after reservation (the
+// startup window, before dispatch) latches Revoked and never launches.
+Revoking_Clock :: struct { control: ^policy.Control, calls: int, revoke_at: int }
+revoking_clock_read :: proc(ctx: rawptr) -> u64 {
+ c := (^Revoking_Clock)(ctx)
+ c.calls += 1
+ if c.calls >= c.revoke_at { policy.control_revoke(c.control) }
+ return 0
+}
+
+@(test)
+worker_startup_withdrawal_prevents_dispatch :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect_value(t, why, .None)
+ g: policy.Grant
+ testing.expect_value(t, policy.grant_issue(&g, route, 42), .Ok)
+ control := policy.Control{ticket = {r.attempt, 42}}
+ clock := Revoking_Clock{control = &control, revoke_at = 1}
+ out := execute_with_clock(r, p, l, w, limits, &g, &control, {}, context.allocator, &clock, revoking_clock_read)
+ defer release(&out, context.allocator)
+ testing.expect_value(t, out.admission, .Ok)
+ testing.expect(t, g.state == .Spent && !out.receipt.lifecycle.charged && !out.receipt.lifecycle.published)
+ testing.expect_value(t, out.receipt.lifecycle.cause, .Revoked)
+ testing.expect(t, out.receipt.attempts == 0 && out.text == "")
+}
+
+// Post-return withdrawal: with the nonexistent-executable fixture the
+// clock reads are 1 begin, 2 post-begin, 3 pre-dispatch, 4-6 driver polls,
+// 7 post-return sample. Revoking inside read 7 (after the driver has
+// returned) must latch at the final pre-commit sample, which then
+// short-circuits before reading the clock again.
+@(test)
+worker_post_return_revocation_blocks_commit :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect_value(t, why, .None)
+ g: policy.Grant
+ testing.expect_value(t, policy.grant_issue(&g, route, 42), .Ok)
+ control := policy.Control{ticket = {r.attempt, 42}}
+ clock := Revoking_Clock{control = &control, revoke_at = 7}
+ out := execute_with_clock(r, p, l, w, limits, &g, &control, {}, context.allocator, &clock, revoking_clock_read)
+ defer release(&out, context.allocator)
+ testing.expect_value(t, out.admission, .Ok)
+ testing.expect_value(t, clock.calls, 7)
+ testing.expect(t, g.state == .Spent && out.receipt.lifecycle.charged && !out.receipt.lifecycle.published)
+ testing.expect_value(t, out.receipt.lifecycle.cause, .Revoked)
+ testing.expect_value(t, out.receipt.lifecycle.verdict, .Stopped)
+ testing.expect(t, out.receipt.attempts == 0 && out.text == "" && !out.receipt.lifecycle.usage_committed)
+}
+
+// Synthetic sentinels in borrowed inputs never reach the receipt or output.
+@(test)
+worker_sentinel_not_disclosed_on_failure :: proc(t: ^testing.T) {
+ r, p, l, w, limits := fixture()
+ sentinel := "SENTINEL-PROMPT-9f27-do-not-disclose"
+ r.prompt = sentinel
+ p.request = r
+ route, why := policy.resolve(r, p, l, w, limits)
+ testing.expect_value(t, why, .None)
+ g: policy.Grant
+ testing.expect_value(t, policy.grant_issue(&g, route, 42), .Ok)
+ control := policy.Control{ticket = {r.attempt, 42}}
+ clock := Test_Clock{first = 100}
+ out := execute_with_clock(r, p, l, w, limits, &g, &control, {}, context.allocator, &clock, test_clock_read)
+ defer release(&out, context.allocator)
+ testing.expect(t, !strings.contains(out.text, sentinel) && out.text == "")
+ testing.expect(t, out.receipt.lifecycle.ticket.serial == 42 && out.receipt.vendor == .Codex)
 }
