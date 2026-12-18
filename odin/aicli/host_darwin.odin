@@ -16,6 +16,7 @@ import "base:intrinsics"
 import "core:c"
 import "core:mem"
 import "../adapter"
+import codexturn "../codexturn"
 import agent "../../vendor/miko/agent"
 
 foreign import libc "system:c"
@@ -195,6 +196,17 @@ host_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
 	return true
 }
 
+@(private)
+host_run_codex :: proc(
+	ctx: rawptr,
+	profile: codexturn.Profile,
+	input: codexturn.Input,
+	hooks: codexturn.Hooks,
+	a: mem.Allocator,
+) -> codexturn.Result {
+	return codexturn.run(profile, input, hooks, a)
+}
+
 // The only production caller of the adapter.
 @(private)
 host_run :: proc(
@@ -226,6 +238,7 @@ process_main :: proc(argv: []string) -> int {
 		read_stdin        = host_read_stdin,
 		write             = host_write,
 		run               = host_run,
+		run_codex         = host_run_codex,
 	}
 	return execute(args, host, context.allocator)
 }

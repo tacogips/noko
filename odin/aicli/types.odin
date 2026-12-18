@@ -18,7 +18,8 @@ VERSION :: #config(NOKO_VERSION, "0.0.0-dev")
 DEFAULT_DEADLINE_MS :: 300_000
 CHILD_PATH :: "/usr/bin:/bin"
 STDIN_SLICE_MS :: 20
-RUN_ITEMS :: 7
+RUN_ITEMS :: 8
+CODEX_RUN_ITEMS :: 10
 MAX_PROMPT_BYTES :: adapter.MAX_PROMPT_BYTES
 
 Consent :: enum u8 {
@@ -42,6 +43,11 @@ Request :: struct {
 	deadline_ms: u64, // 1 ..= adapter.MAX_DEADLINE_MS
 	source:      Prompt_Source,
 	prompt:      string, // Literal only; "" for Stdin until read
+	// Codex route only (route is tagged by Decision.kind == .Codex_Run).
+	codex_home:  string,
+	restricted:  bool,
+	usage:       bool,
+	approved:    bool,
 }
 
 Stop :: enum u8 {
@@ -87,6 +93,8 @@ Decision_Kind :: enum u8 {
 	Help,
 	Version,
 	Run,
+	Codex_Help,
+	Codex_Run,
 }
 
 Decision :: struct {
@@ -95,6 +103,7 @@ Decision :: struct {
 	diag:    cliargs.Diagnostic, // set only for stop == .Syntax
 	offset:  i32, // 0 top level, 2 run tail (for the argument number)
 	request: Request,
+	codex:   bool, // true when the Codex grammar decided (usage renders fixed)
 }
 
 Phase :: enum u8 {

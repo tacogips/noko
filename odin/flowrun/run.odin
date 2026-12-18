@@ -20,6 +20,9 @@ package flowrun
 
 import "base:intrinsics"
 import "core:mem"
+import codexturn "../codexturn"
+import agentusage "../agentusage"
+import agent "../../vendor/miko/agent"
 
 Status :: enum u8 {
 	Ok,
@@ -52,6 +55,11 @@ Completion :: struct {
 	ticket: Ticket,
 	status: Status,
 	data:   []u8, // borrowed; valid through settlement only
+	// Codex route evidence carried from the job (zero for other routes).
+	cx_code:    codexturn.Code,
+	// Final-turn usage carried from the job (both routes; zero otherwise).
+	usage:      agent.Usage,
+	has_usage:  bool,
 }
 
 // A stable per-dispatch record owned by the Runner. The worker may write
@@ -65,6 +73,10 @@ Job :: struct {
 	n:      int,
 	out:    [MAX_TEXT_BYTES]u8,
 	handle: rawptr, // host owned (thread record)
+	// Evidence written by the worker before job_complete.
+	cx_code:    codexturn.Code,
+	usage:      agent.Usage,
+	has_usage:  bool,
 }
 
 Host :: struct {
@@ -84,17 +96,24 @@ Host :: struct {
 Run_Config :: struct {
 	run_id:      u64, // nonzero, fresh across runs sharing a completion channel
 	max_steps:   u32, // 1..256
-	deadline_ms: u64, // 1..86_399_000
+	deadline_ms: u64, // 1..86_399_000 (1..300_000 on the Codex route)
 	grant:       ^Grant, // required when the plan has an agent step
+	codex:       ^codexturn.Profile, // mutually exclusive with grant
 }
 
 Run_Result :: struct {
-	code:   Code,
-	term:   Term,
+	code:    Code,
+	term:    Term,
 	used:   u32,
 	output: []u8, // owned, full capacity; valid prefix is `len`
 	len:    int,
 	a:      mem.Allocator,
+	// Codex route: first frozen failure code.
+	fx_code: Code,
+	// Typed per-turn usage ledger (agentusage design). Sealed rows survive
+	// a later failure; render emits one line per sealed success in order.
+	acct: agentusage.Ledger,
+	acct_max_serial: u32,
 }
 
 result_bytes :: proc(r: ^Run_Result) -> []u8 {
@@ -131,6 +150,85 @@ Runner :: struct {
 	wave_src:  u32, // step whose fanout declares the live wave
 	final:     []u8, // owned by the caller on success
 	final_len: int,
+	codex_profile: ^codexturn.Profile,
+	acct:          agentusage.Ledger,
+	acct_cand:     agentusage.Ledger, // prevalidated candidate, published on acceptance
+	acct_max:      u32,
+	fx_code:       codexturn.Code,
+	fx_has:        bool,
+}
+
+// --- Typed usage accounting (agentusage design, host contract) -------------
+// Coordinator-only. One reservation per accepted agent dispatch, made before
+// launch; one candidate seal prevalidated before settlement and committed
+// only when the scheduler accepts the same ticket. No callback intervenes.
+
+@(private)
+acct_key :: proc(rn: ^Runner, t: Ticket) -> agentusage.Key {
+	provider := agentusage.Provider.Claude_Code
+	transport := agentusage.Transport.Claude_Stream
+	if rn.codex_profile != nil {
+		provider = .Codex
+		transport = .Codex_App_Server
+	}
+	return agentusage.Key {
+		run        = rn.run_id,
+		generation = u64(t.serial), // fresh serial per attempt: generation follows it
+		route_id   = 1, // one pinned route per invocation (grant/profile fixed)
+		serial     = t.serial,
+		step       = t.step,
+		wave       = t.wave,
+		item       = t.item,
+		provider   = provider,
+		transport  = transport,
+	}
+}
+
+// Candidate seal for one agent ticket at the next ordinal. Stores the
+// candidate in rn.acct_cand; the caller commits it only if settlement is
+// accepted. False leaves rn.acct unchanged.
+@(private)
+acct_candidate :: proc(rn: ^Runner, t: Ticket, disp: agentusage.Disposition, final_mode: agentusage.Final_Mode, u: agent.Usage) -> bool {
+	eff_mode := final_mode
+	if disp == .Unknown {
+		eff_mode = .Discard
+	}
+	snap, st := agentusage.snapshot(&rn.acct, t.serial)
+	if st != .Applied || snap.phase != .Open {
+		return false
+	}
+	cand := rn.acct
+	rcpt := agentusage.Receipt{sequence = snap.sequence + 1, epoch = snap.epoch, disposition = disp, mode = eff_mode, usage = u}
+	if agentusage.finish(&cand, acct_key(rn, t), rcpt) != .Applied {
+		return false
+	}
+	rn.acct_cand = cand
+	return true
+}
+
+@(private)
+acct_commit :: proc(rn: ^Runner, t: Ticket) {
+	rn.acct = rn.acct_cand
+	if t.serial > rn.acct_max {
+		rn.acct_max = t.serial
+	}
+}
+
+// Seal every still-open reservation Unknown/Discard (coordinator stop).
+// Workers never touch the ledger, so this is safe before physical drain.
+@(private)
+acct_close_open :: proc(rn: ^Runner) {
+	for serial in u32(1) ..= rn.acct_max {
+		snap, st := agentusage.snapshot(&rn.acct, serial)
+		if st != .Applied || snap.phase != .Open {
+			continue
+		}
+		key := acct_key(rn, Ticket{run_id = rn.run_id, serial = serial, step = snap.key.step, wave = snap.key.wave, item = snap.key.item})
+		_ = agentusage.finish(&rn.acct, key, agentusage.Receipt{
+			sequence = snap.sequence + 1, epoch = snap.epoch,
+			disposition = .Unknown, mode = .Discard,
+		})
+	}
 }
 
 // Worker side: copy the outcome into the job and publish it. A result larger
@@ -252,6 +350,42 @@ settle :: proc(rn: ^Runner, c: Completion) -> bool {
 	if status == .Ok && len(c.data) > limit {
 		status = .Failed
 	}
+	// Prevalidate the usage seal before it can commit. An accounting
+	// failure on an otherwise verified turn withholds the output and
+	// settles as a plain failure (never reissued); unsuccessful turns use
+	// Discard on the present Miko paths.
+	acct_ok := true
+	if kind == .Agent {
+		disp: agentusage.Disposition
+		mode: agentusage.Final_Mode
+		switch status {
+		case .Ok:        disp, mode = .Success, .Replace
+		case .Cancelled: disp, mode = .Cancelled, .Discard
+		case .Timed_Out: disp, mode = .Timed_Out, .Discard
+		case .Out_Of_Memory, .Internal: disp, mode = .Unknown, .Discard
+		case .Failed:    disp, mode = .Failed, .Discard
+		}
+		acct_ok = acct_candidate(rn, t, disp, mode, c.usage)
+		if !acct_ok && status == .Ok {
+			status = .Failed
+			acct_ok = acct_candidate(rn, t, .Failed, .Discard, agent.Usage{})
+		}
+		_ = acct_ok
+	}
+	if kind == .Agent && rn.codex_profile != nil {
+		if status != .Ok && !rn.fx_has {
+			// A validation rejection above (invalid/oversized data) or a
+			// host completion without Codex evidence has cx_code == None;
+			// never latch None, or the final mapping would overwrite a
+			// failed workflow's code to None (exit 0). Map it explicitly.
+			codex_code := c.cx_code
+			if codex_code == .None {
+				codex_code = .Unverified
+			}
+			rn.fx_code = codex_code
+			rn.fx_has = true
+		}
+	}
 	if status != .Ok {
 		cause: Term
 		switch status {
@@ -263,6 +397,9 @@ settle :: proc(rn: ^Runner, c: Completion) -> bool {
 		}
 		accepted := sched_settle_fail(&rn.sched, t, cause)
 		if accepted {
+			if kind == .Agent && acct_ok {
+				acct_commit(rn, t)
+			}
 			signal_stop(rn) // reach every sibling
 		}
 		return accepted
@@ -273,6 +410,9 @@ settle :: proc(rn: ^Runner, c: Completion) -> bool {
 		before := rn.sched.joins
 		if !sched_settle_success(&rn.sched, t, Route{}) {
 			return false
+		}
+		if kind == .Agent && acct_ok {
+			acct_commit(rn, t)
 		}
 		copy(rn.slots[t.item][:len(c.data)], c.data)
 		rn.slot_len[t.item] = len(c.data)
@@ -292,6 +432,9 @@ settle :: proc(rn: ^Runner, c: Completion) -> bool {
 	route := plan_route(rn.plan, t.step, c.data)
 	if !sched_settle_success(&rn.sched, t, route) {
 		return false
+	}
+	if kind == .Agent && acct_ok {
+		acct_commit(rn, t)
 	}
 	switch route.kind {
 	case .Sink:
@@ -357,6 +500,9 @@ dispatch :: proc(rn: ^Runner, t: Ticket) {
 		job.done = 0
 		job.n = 0
 		job.status = .Internal
+		job.cx_code = .None
+		job.usage = {}
+		job.has_usage = false
 		job.eff = Effect {
 			ticket  = t,
 			kind    = kind,
@@ -364,10 +510,25 @@ dispatch :: proc(rn: ^Runner, t: Ticket) {
 			node_id = plan_node_id(p, t.step),
 			input   = input,
 		}
-		if rn.host.start == nil || !rn.host.start(rn.host.ctx, job) {
-			// The ticket is consumed and never retried.
+		// Reserve the usage row before launch (agentusage design). A
+		// reservation refusal consumes the ticket without launching.
+		if rst := agentusage.reserve(&rn.acct, acct_key(rn, t)); rst != .Applied && rst != .Duplicate {
 			job.used = false
 			_ = sched_settle_fail(&rn.sched, t, .Internal)
+			signal_stop(rn)
+			return
+		}
+		if t.serial > rn.acct_max {
+			rn.acct_max = t.serial
+		}
+		if rn.host.start == nil || !rn.host.start(rn.host.ctx, job) {
+			// The ticket is consumed and never retried. Seal the
+			// reservation Unknown/Discard on that same acceptance.
+			job.used = false
+			if acct_candidate(rn, t, .Unknown, .Discard, agent.Usage{}) &&
+			   sched_settle_fail(&rn.sched, t, .Internal) {
+				acct_commit(rn, t)
+			}
 			signal_stop(rn)
 		}
 	}
@@ -424,7 +585,7 @@ reap :: proc(rn: ^Runner) -> bool {
 		}
 		j.used = false
 		any = true
-		_ = settle(rn, Completion{ticket = j.eff.ticket, status = j.status, data = j.out[:j.n]})
+		_ = settle(rn, Completion{ticket = j.eff.ticket, status = j.status, data = j.out[:j.n], cx_code = j.cx_code, usage = j.usage, has_usage = j.has_usage})
 		if terminal(rn) {
 			return any
 		}
@@ -470,9 +631,11 @@ runner_loop :: proc(rn: ^Runner) {
 }
 
 // Revoked jobs are still physically owned: join every one before release.
+// Outstanding usage reservations close Unknown/Discard first.
 @(private)
 drain :: proc(rn: ^Runner) {
 	signal_stop(rn)
+	acct_close_open(rn)
 	for k in 0 ..< len(rn.jobs) {
 		j := &rn.jobs[k]
 		if j.used {
@@ -496,13 +659,32 @@ run :: proc(plan: ^Plan, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res:
 		res.code = .Usage
 		return
 	}
+	if cfg.grant != nil && cfg.codex != nil {
+		res.code = .Usage
+		return
+	}
+	if cfg.codex != nil {
+		if cfg.deadline_ms > 300_000 {
+			res.code = .Usage
+			return
+		}
+		// Full authority (static + Darwin filesystem: canonical paths,
+		// regular executable, private homes, alias identities) is checked
+		// for the whole invocation before any scheduler effect, including
+		// agents on untaken routes and literal-only plans (design.md
+		// failure order item 1). codexturn.run re-checks per dispatch.
+		if codexturn.preflight(cfg.codex^, .Text, codexturn.MAX_RESULT_BYTES_WORKFLOW) != .None {
+			res.code = .Denied
+			return
+		}
+	}
 	sched, admitted := sched_init(plan, cfg.run_id, cfg.max_steps)
 	if !admitted {
 		res.code = .Usage
 		return
 	}
 	// Authority is checked for the whole plan before the first effect.
-	if plan.agents > 0 && cfg.grant == nil {
+	if plan.agents > 0 && cfg.grant == nil && cfg.codex == nil {
 		res.code = .Denied
 		return
 	}
@@ -527,6 +709,8 @@ run :: proc(plan: ^Plan, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res:
 		return
 	}
 	rn.plan, rn.sched, rn.host, rn.grant = plan, sched, host, cfg.grant
+	rn.codex_profile = cfg.codex
+	_ = agentusage.init(&rn.acct, cfg.run_id)
 	rn.run_id, rn.budget_ms, rn.final = cfg.run_id, cfg.deadline_ms, final
 	rn.start_ms = host.now_ms(host.ctx)
 
@@ -536,6 +720,20 @@ run :: proc(plan: ^Plan, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res:
 	res.term = rn.sched.cause
 	res.code = term_code(rn.sched.cause)
 	res.used = rn.sched.used
+	res.acct = rn.acct
+	res.acct_max_serial = rn.acct_max
+	if rn.fx_has && rn.sched.cause != .Succeeded {
+		res.fx_code = map_codex_code(rn.fx_code)
+		// Scheduler boundary causes keep their own codes. A None mapping
+		// must never overwrite a failed workflow's code to None (exit 0).
+		#partial switch rn.sched.cause {
+		case .Cancelled, .Timeout, .Step_Limit:
+		case:
+			if res.fx_code != .None {
+				res.code = res.fx_code
+			}
+		}
+	}
 	if rn.sched.cause == .Succeeded {
 		res.output, res.len = rn.final, rn.final_len
 	} else {
@@ -545,4 +743,29 @@ run :: proc(plan: ^Plan, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res:
 	mem.zero_explicit(rn, size_of(Runner))
 	free(rn, a)
 	return
+}
+
+// Map a frozen Codex turn code to the workflow CLI code (design item 7).
+map_codex_code :: proc "contextless" (c: codexturn.Code) -> Code {
+	switch c {
+	case .None: return .None
+	case .Usage: return .Usage
+	case .Denied, .Denied_Worker: return .Denied
+	case .Invalid_Prompt: return .Invalid_Prompt
+	case .Prompt_Too_Large: return .Prompt_Too_Large
+	case .Io: return .Io
+	case .Cancelled: return .Cancelled
+	case .Timeout: return .Timeout
+	case .Protocol: return .Protocol
+	case .Ambiguous: return .Ambiguous
+	case .Limit: return .Limit
+	case .Unverified: return .Unverified
+	case .Provider_Error: return .Provider_Error
+	case .Cleanup_Failed: return .Cleanup_Failed
+	case .Out_Of_Memory: return .Out_Of_Memory
+	case .Failed: return .Failed
+	case .Internal: return .Internal
+	case .Write_Failed: return .Write_Failed
+	}
+	return .Internal
 }

@@ -22,6 +22,7 @@ import "core:c"
 import "core:mem"
 import "core:thread"
 import "../adapter"
+import codexturn "../codexturn"
 import agent "../../vendor/miko/agent"
 
 foreign import libc "system:c"
@@ -284,12 +285,75 @@ map_outcome :: proc(o: ^adapter.Step_Outcome) -> Status {
 	return .Failed
 }
 
-// One authorized dispatch. The sole caller of the adapter.
+@(private)
+cx_job_cancelled :: proc(ctx: rawptr) -> bool {
+	return host_cancelled(nil)
+}
+
+@(private)
+cx_job_revoked :: proc(ctx: rawptr) -> bool {
+	job := (^Job)(ctx)
+	return job_stop_requested(job)
+}
+
+// One authorized Codex dispatch through codexturn (one monitor, one turn).
+@(private)
+agent_job_codex :: proc(job: ^Job, a: mem.Allocator) {
+	rn := job.owner
+	if job_stop_requested(job) || host_cancelled(nil) {
+		job.cx_code = .Cancelled
+		job_complete(job, .Cancelled, nil)
+		return
+	}
+	remaining, ok := runner_remaining(rn)
+	if !ok {
+		job.cx_code = .Timeout
+		job_complete(job, .Timed_Out, nil)
+		return
+	}
+	ticket := codexturn.workflow_ticket(
+		rn.run_id,
+		job.eff.ticket.serial,
+		job.eff.ticket.step,
+		plan_node_index(rn.plan, job.eff.ticket.step),
+	)
+	input := codexturn.Input {
+		ticket       = ticket,
+		prompt       = job.eff.input,
+		mode         = .Text,
+		result_cap   = codexturn.MAX_RESULT_BYTES_WORKFLOW,
+		remaining_ms = remaining,
+	}
+	hooks := codexturn.Hooks{ctx = job, cancelled = cx_job_cancelled, revoked = cx_job_revoked, now_ms = host_now_ms}
+	res := codexturn.run(rn.codex_profile^, input, hooks, a)
+	job.cx_code = res.code
+	if res.code == .None {
+		job.usage = res.usage
+		job.has_usage = true
+		job_complete(job, .Ok, bytes_of(res.text))
+	} else {
+		status: Status = .Failed
+		#partial switch res.code {
+		case .Cancelled: status = .Cancelled
+		case .Timeout: status = .Timed_Out
+		case .Out_Of_Memory: status = .Out_Of_Memory
+		}
+		job_complete(job, status, nil)
+	}
+	codexturn.release(&res)
+}
+
+// One authorized dispatch. The sole caller of the adapter (Claude route).
 @(private)
 agent_job :: proc(job: ^Job, a: mem.Allocator) {
 	rn := job.owner
+	if rn.codex_profile != nil {
+		agent_job_codex(job, a)
+		return
+	}
 	g := rn.grant
 	if g == nil {
+		job.cx_code = .Internal
 		job_complete(job, .Internal, nil) // never launch without caller authority
 		return
 	}
@@ -338,6 +402,10 @@ agent_job :: proc(job: ^Job, a: mem.Allocator) {
 
 	status := map_outcome(&outcome)
 	if status == .Ok {
+		// Copied final-turn usage alongside the job (adapter copies it
+		// only on reason None); the coordinator seals it on acceptance.
+		job.usage = outcome.usage
+		job.has_usage = true
 		job_complete(job, .Ok, bytes_of(outcome.result_text))
 	} else {
 		job_complete(job, status, nil)

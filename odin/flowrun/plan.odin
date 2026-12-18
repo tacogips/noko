@@ -100,6 +100,10 @@ plan_node_id :: proc(p: ^Plan, step: u32) -> string {
 	return plan_text(p, p.nodes[p.steps[step].node].id)
 }
 
+plan_node_index :: proc(p: ^Plan, step: u32) -> u32 {
+	return p.steps[step].node
+}
+
 plan_node_kind :: proc(p: ^Plan, step: u32) -> Node_Kind {
 	return p.nodes[p.steps[step].node].kind
 }
