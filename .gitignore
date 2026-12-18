@@ -21,3 +21,5 @@ __pycache__/
 
 # Local Riela runtime state
 /.riela/sessions/
+
+/ODIN-HANDOFF-*.md
