@@ -1,8 +1,8 @@
 {
   "id": "test",
-  "executionBackend": "muse-agent",
-  "model": "muse-ember-1.1",
-  "effort": "high",
+  "executionBackend": "codex-agent",
+  "model": "gpt-6.1-terra",
+  "effort": "medium",
   "agentSandbox": "workspace-write",
   "promptTemplateFile": "prompts/test.md",
   "variables": {}

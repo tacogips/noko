@@ -4,5 +4,6 @@
   "executionBackend": "codex-agent",
   "model": "gpt-6.3-astra",
   "promptTemplateFile": "prompts/design.md",
-  "variables": {}
+  "variables": {},
+  "effort": "medium"
 }

@@ -189,6 +189,7 @@ execute_with_clock :: proc(request: policy.Request, authority: policy.Policy, la
   return
  }
  config := agent.Session_Config{vendor = route.vendor, protocol_version = agent.AGENT_PROTOCOL_VERSION, model = request.model, working_dir = workspace.cwd, executable = launcher.executable, env = env[:], tool_policy = .NoTools, permissions = .None, retry = {max_attempts = 1}}
+ if route.vendor == .Codex { config.effort = .Medium }
  input := agent.Turn_Input{prompt = request.prompt}
  if request.output == .Approved { input.output_schema_json = `{"type":"object","properties":{"approved":{"type":"boolean"}},"required":["approved"],"additionalProperties":false}` }
  remaining, ok = sample(&r)

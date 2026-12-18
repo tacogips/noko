@@ -1,8 +1,9 @@
 {
   "id": "design-review",
-  "executionBackend": "claude-code-agent",
-  "model": "claude-opus-5-5",
+  "executionBackend": "codex-agent",
+  "model": "gpt-6.2-sol",
   "agentSandbox": "workspace-write",
   "promptTemplateFile": "prompts/design-review.md",
-  "variables": {}
+  "variables": {},
+  "effort": "medium"
 }

@@ -4,5 +4,6 @@
   "model": "gpt-6.3-astra",
   "agentSandbox": "workspace-write",
   "promptTemplateFile": "prompts/design.md",
-  "variables": {}
+  "variables": {},
+  "effort": "medium"
 }

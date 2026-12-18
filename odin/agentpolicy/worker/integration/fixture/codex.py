@@ -73,7 +73,7 @@ try:
 except Exception:
     sys.exit(0)
 prompt = 'say "hi"\n$(touch SENTINEL_ESCAPED) é' if scenario == 'codex-prompt-escape' else 'hello'
-expected = {'threadId': 'thr-1', 'input': [{'type': 'text', 'text': prompt}], 'model': 'gpt-test-1'}
+expected = {'threadId': 'thr-1', 'input': [{'type': 'text', 'text': prompt}], 'model': 'gpt-test-1', 'effort': 'medium'}
 structured = scenario in ('codex-approved', 'codex-invalid-approved', 'codex-duplicate-approved', 'codex-approved-true')
 if structured:
     expected['outputSchema'] = {'type': 'object', 'properties': {'approved': {'type': 'boolean'}}, 'required': ['approved'], 'additionalProperties': False}

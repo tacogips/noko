@@ -9,9 +9,11 @@ Run from the repository root.
 sh scripts/migration/start.sh
 ```
 
+All Codex steps use medium reasoning effort. Astra 6.3 designs, Sol 6.2 reviews the design and the final changes, and Terra 6.1 implements and tests.
+
 The queue holds a checkout lock and records one JSONL log per session
 under .raven/durable. A rejected design goes back to Astra.
-Muse Ember 1.1 revises failed implementations. Neon reviews the resulting code.
+Terra 6.1 revises failed implementations. Sol 6.2 reviews the resulting code.
 Only a completed session with a positive acceptance result advances.
 An explicitly failed session is retried after a minute. Cancellation
 or a missing final event requires inspection of the existing session.

@@ -1,9 +1,9 @@
 {
   "agentSandbox": "workspace-write",
   "id": "implement",
-  "executionBackend": "muse-agent",
-  "model": "muse-ember-1.1",
-  "effort": "high",
+  "executionBackend": "codex-agent",
+  "model": "gpt-6.1-terra",
+  "effort": "medium",
   "promptTemplateFile": "prompts/implement.md",
   "variables": {}
 }

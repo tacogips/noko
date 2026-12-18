@@ -120,12 +120,12 @@ Work through failures within your assigned role. Only the command and review gat
 ROLES = {
     "design": """Astra: write design.md with concrete interfaces, invariants, failure order,
     resource bounds, ownership and integration tests. Resolve review findings. No code.""",
-    "design-review": """Neon: independently review design, write design-review.md starting
+    "design-review": """Sol 6.2: independently review design, write design-review.md starting
     APPROVED only on acceptance. On approval author proofs/TITLE.lean with meaningful
     general theorems and no postulates or sorry. Check .raven/noko-PACKAGE-record.log
     for compilation failures. Return when.approved and payload.findings. Never edit
     correct previously accepted files on a retry.""",
-    "implement": """Muse Ember 1.1: implement all production code per approved design. Preserve
+    "implement": """Terra 6.1: implement all production code per approved design. Preserve
     design, review and proofs. Include implementation.md. Address every prior issue.
     A package containing only a design and proofs is the expected starting state.
     Create missing Odin source files directly. Start by writing the production
@@ -139,12 +139,12 @@ ROLES = {
     checkout-hashed build root for scratch, with verification outputs in .raven.
     If interrupted, document exact remaining gaps and leave acceptance false.
     No placeholder or isolated demo can pass.""",
-    "test": """Muse Ember 1.1: independently test the actual production code and failure paths.
+    "test": """Terra 6.1: independently test the actual production code and failure paths.
     Add Odin tests, model.qnt (init, step, safe, and named _run tests), replay/ using production decisions, and check.py with
     strict exit status and tests.md. check.py must run Lean/Odin differential cases,
     allocation failures and pristine-mutant-restored controls. Keep proofs fixed.
     Riela command nodes run both Odin modes, Raven, replay and check.py.""",
-    "review": """Neon: inspect full sources, design, reference behavior and fresh
+    "review": """Sol 6.2: inspect full sources, design, reference behavior and fresh
     .raven/noko-PACKAGE-check.log evidence. Reject incomplete behavior, disconnected
     models, no-op checks, missing gates or regressions. Write review.md with findings.
     Return when.approved and payload.findings. No implementation edits.""",

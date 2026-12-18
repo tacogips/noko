@@ -30,3 +30,10 @@ Continue from the first missing production operation or test in your assigned
 role. Create missing files inside the package. Preserve working increments
 when a later check fails. An incomplete contract stays open for the next
 attempt. Keep the reviewed design, proofs and independent gates intact.
+
+## Codex defaults
+
+Use medium reasoning effort for Codex workers. For migration workflows use
+Astra 6.3 for design, Sol 6.2 for both independent reviews and Terra 6.1
+for implementation and tests. Keep the proof and verification commands in
+the workflow. The Noko worker sends medium effort for Codex turns only.

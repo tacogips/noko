@@ -18,14 +18,14 @@ Implementation cannot issue a missing approval. An existing snapshot is
 immutable. If approved files changed, restore them or start a new session
 at design review to assess the new inputs.
 
-Astra designs and Neon reviews the design and writes the proof. The
+Astra designs and Sol 6.2 reviews the design and writes the proof. The
 record and recheck commands in `scripts/verify-design.sh` bind approval to
 the reviewed files for this session. Inspect the record and recheck logs in
 `.raven` on failure. Run `sh scripts/watch-proof.sh flowrun` in a separate
 terminal when the reviewer needs compiler diagnostics.
-Neon can return the design to Astra. Muse Ember 1.1 implements,
+Sol 6.2 can return the design to Astra. Terra 6.1 implements,
 tests, and handles failed checks or review findings. The command node saves
-the latest result in `.raven/noko-flowrun-check.log`. Neon inspects the evidence
+the latest result in `.raven/noko-flowrun-check.log`. Sol 6.2 inspects the evidence
 and the source. Only explicit approval reaches the terminal step. Require
 both a completed run and `rootOutput.accepted == true`. The default execution
 budget is 22 steps including retries with an eight-hour wall clock limit. On exhaustion, inspect the last log and

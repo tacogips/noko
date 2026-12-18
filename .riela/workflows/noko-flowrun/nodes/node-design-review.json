@@ -1,8 +1,8 @@
 {
   "agentSandbox": "workspace-write",
   "id": "design-review",
-  "executionBackend": "antigravity-agent",
-  "model": "gemini-4-neon",
+  "executionBackend": "codex-agent",
+  "model": "gpt-6.2-sol",
   "promptTemplateFile": "prompts/design-review.md",
   "variables": {},
   "output": {
@@ -10,5 +10,6 @@
     "jsonSchema": {
       "type": "object"
     }
-  }
+  },
+  "effort": "medium"
 }

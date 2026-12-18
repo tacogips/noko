@@ -15,17 +15,12 @@ def check(pkg):
              for n in graph["nodes"]}
     steps = {s["id"]: s for s in graph["steps"]}
     agents = [
-        ("design", "claude-code-agent", "claude-fable-5-2"),
-        ("design-review", "claude-code-agent", "claude-opus-5-5"),
-        ("implement", "muse-agent", "muse-ember-1.1"),
-        ("test", "muse-agent", "muse-ember-1.1"),
-        ("review", "antigravity-agent", "gemini-4-neon"),
+        ("design", "codex-agent", "gpt-6.3-astra"),
+        ("design-review", "codex-agent", "gpt-6.2-sol"),
+        ("implement", "codex-agent", "gpt-6.1-terra"),
+        ("test", "codex-agent", "gpt-6.1-terra"),
+        ("review", "codex-agent", "gpt-6.2-sol"),
     ]
-    if pkg == "flowgraph":
-        agents[:2] = [
-            ("design", "codex-agent", "gpt-6.3-astra"),
-            ("design-review", "antigravity-agent", "gemini-4-neon"),
-        ]
     seen = set()
     path = []
     current = graph["entryStepId"]
@@ -44,8 +39,7 @@ def check(pkg):
                     f"{pkg} missing blocking audit at {current}")
             path.append(mode)
         else:
-            if current in ("implement", "test"):
-                require(node.get("effort") == "high", f"{pkg} missing high effort at {current}")
+            require(node.get("effort") == "medium", f"{pkg} expected medium effort at {current}")
             path.append((current, node["executionBackend"], node["model"]))
         edges = step.get("transitions", [])
         require(len(edges) <= 1, f"{pkg} extra path at {current}")
