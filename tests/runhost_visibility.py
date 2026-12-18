@@ -1,10 +1,14 @@
 """Regression cases for public and private Odin probe diagnostics."""
 import sys
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "odin/runhost"))
-from check import private_refusals
+# Importing the diagnostic parser must work before Raven storage is initialized.
+with patch.object(Path, "mkdir", side_effect=AssertionError("mkdir during import")), \
+     patch("tempfile.mkdtemp", side_effect=AssertionError("mkdtemp during import")):
+    from check import private_refusals
 
 
 class Visibility(unittest.TestCase):

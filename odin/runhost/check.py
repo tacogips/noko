@@ -26,10 +26,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "runhost"
-(ROOT / ".raven" / "runhost").mkdir(parents=True, exist_ok=True)
-WORK = Path(tempfile.mkdtemp(prefix="check-", dir=(ROOT / ".raven" / "runhost").resolve(strict=True)))
-(WORK / "builds").mkdir(parents=True, exist_ok=True)
-ENV = {**os.environ, "ODIN_BUILD_ROOT": str(WORK / "builds")}
 
 results = []
 SEED = 12345
@@ -502,7 +498,11 @@ def stage_semantic_controls():
 
 
 def main():
-    WORK.mkdir(parents=True, exist_ok=True)
+    global WORK, ENV
+    (ROOT / ".raven" / "runhost").mkdir(parents=True, exist_ok=True)
+    WORK = Path(tempfile.mkdtemp(prefix="check-", dir=(ROOT / ".raven" / "runhost").resolve(strict=True)))
+    (WORK / "builds").mkdir(parents=True, exist_ok=True)
+    ENV = {**os.environ, "ODIN_BUILD_ROOT": str(WORK / "builds")}
     stage("design-proof", ["sh", "scripts/verify-design.sh", "runhost", "check"])
     stage("deps-runhost", [sys.executable, "-B",
                            ".agents/skills/odin-package-design/scripts/deps.py",
