@@ -17,6 +17,7 @@ import "../cliargs"
 @(private) OPT_MODEL        :: 4
 @(private) OPT_DEADLINE     :: 5
 @(private) OPT_PROMPT_STDIN :: 6
+@(private) OPT_USAGE        :: 7
 
 @(private) OPT_VERSION :: 0
 
@@ -30,6 +31,7 @@ RUN_OPTIONS := [RUN_ITEMS]cliargs.Option_Spec {
 	{long = "model", arity = .Value},
 	{long = "deadline-ms", arity = .Value},
 	{long = "prompt-stdin", arity = .Flag},
+	{long = "usage", arity = .Flag},
 }
 
 @(private, rodata)
@@ -50,12 +52,211 @@ usage_decision :: proc "contextless" (s: Stop) -> Decision {
 	return Decision{kind = .Usage, stop = s}
 }
 
-// Section 3.1. Byte-exact, no trimming. `buf` needs at least RUN_ITEMS items.
+@(private)
+has_prefix_str :: proc(s, prefix: string) -> bool {
+	return len(s) >= len(prefix) && s[:len(prefix)] == prefix
+}
+
+// Section 3.1. Byte-exact, no trimming. `buf` needs at least RUN_ITEMS items
+// for the Claude grammar and CODEX_RUN_ITEMS for the Codex grammar.
 decide :: proc(args: []string, buf: []cliargs.Item) -> Decision {
 	if len(args) >= 2 && args[0] == "ai" && args[1] == "run" {
+		tail := args[2:]
+		if len(tail) == 1 && tail[0] == "--codex-help" {
+			return Decision{kind = .Codex_Help, stop = .Help, codex = true}
+		}
+		if len(tail) >= 1 && tail[0] == "--codex-help" {
+			// Non-sole --codex-help is a Codex-grammar usage error (fixed line).
+			return Decision{kind = .Usage, stop = .Syntax, codex = true}
+		}
+		if len(tail) >= 1 && has_prefix_str(tail[0], "--codex=") {
+			// Equals form of the selector is Codex-grammar usage (fixed line).
+			return Decision{kind = .Usage, stop = .Syntax, codex = true}
+		}
+		if len(tail) >= 1 && tail[0] == "--codex" {
+			return decide_codex_run(tail, buf)
+		}
 		return decide_run(args[2:], buf)
 	}
 	return decide_top(args, buf)
+}
+
+// --- Codex grammar (codexturn design.md operator interface) -----------------
+
+@(private) CX_AUTHORIZE :: 0
+@(private) CX_RESTRICTED :: 1
+@(private) CX_WORKDIR :: 2
+@(private) CX_HOME :: 3
+@(private) CX_CODEX_HOME :: 4
+@(private) CX_MODEL :: 5
+@(private) CX_DEADLINE :: 6
+@(private) CX_USAGE :: 7
+@(private) CX_APPROVED :: 8
+@(private) CX_PROMPT_STDIN :: 9
+
+@(private, rodata)
+CODEX_OPTIONS := [CODEX_RUN_ITEMS]cliargs.Option_Spec {
+	{long = "authorize-launch", arity = .Flag},
+	{long = "restricted-profile", arity = .Flag},
+	{long = "workdir", arity = .Value},
+	{long = "home", arity = .Value},
+	{long = "codex-home", arity = .Value},
+	{long = "model", arity = .Value},
+	{long = "deadline-ms", arity = .Value},
+	{long = "usage", arity = .Flag},
+	{long = "approved-json", arity = .Flag},
+	{long = "prompt-stdin", arity = .Flag},
+}
+
+@(private)
+cx_usage :: proc "contextless" () -> Decision {
+	return Decision{kind = .Usage, stop = .Syntax, codex = true}
+}
+
+@(private)
+has_nul_str :: proc "contextless" (s: string) -> bool {
+	for i in 0 ..< len(s) {
+		if s[i] == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// tail[0] == "--codex". PATH is tail[1]; options follow in any order.
+decide_codex_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
+	if len(buf) < CODEX_RUN_ITEMS || len(tail) < 2 {
+		return cx_usage()
+	}
+	exe := tail[1]
+	if len(exe) == 0 || exe == "-" || exe[0] == '-' || has_nul_str(exe) || !absolute(exe) {
+		return cx_usage()
+	}
+	opts := tail[2:]
+	// Grammar strictness cliargs does not enforce: no equals forms, no NUL in
+	// the options region (design-review note 2).
+	for a in opts {
+		if a == "--" {
+			break
+		}
+		if has_nul_str(a) {
+			return cx_usage()
+		}
+		if len(a) >= 2 && a[0] == '-' && a[1] == '-' {
+			for i in 2 ..< len(a) {
+				if a[i] == '=' {
+					return cx_usage()
+				}
+			}
+		}
+	}
+	spec := cliargs.Command_Spec{options = CODEX_OPTIONS[:], remote = {}, max_positionals = 0}
+	p := cliargs.parse(opts, spec, buf)
+	switch p.outcome {
+	case .Reject:
+		return Decision{kind = .Usage, stop = .Syntax, diag = p.diag, offset = 2, codex = true}
+	case .Help:
+		return cx_usage()
+	case .Dispatch:
+	}
+	if p.target != .Local {
+		return cx_usage()
+	}
+	// Reject empty / "-" option values that cliargs accepts (flaglike needs
+	// len >= 2, so "-" slips through as a value).
+	for it in p.items {
+		if it.kind == .Value && (len(it.value) == 0 || it.value == "-") {
+			return cx_usage()
+		}
+	}
+	_, has_auth := find_item(p.items, CX_AUTHORIZE)
+	if !has_auth {
+		return cx_usage()
+	}
+	_, has_restr := find_item(p.items, CX_RESTRICTED)
+	if !has_restr {
+		return cx_usage()
+	}
+	workdir, has_wd := find_item(p.items, CX_WORKDIR)
+	if !has_wd || !absolute(workdir.value) {
+		return cx_usage()
+	}
+	home, has_home := find_item(p.items, CX_HOME)
+	if !has_home || !absolute(home.value) {
+		return cx_usage()
+	}
+	chome, has_chome := find_item(p.items, CX_CODEX_HOME)
+	if !has_chome || !absolute(chome.value) {
+		return cx_usage()
+	}
+	model, has_model := find_item(p.items, CX_MODEL)
+	if !has_model || len(model.value) == 0 {
+		return cx_usage()
+	}
+	deadline_ms: u64 = 300_000
+	deadline, has_deadline := find_item(p.items, CX_DEADLINE)
+	if has_deadline {
+		ms, ok := parse_codex_deadline(deadline.value)
+		if !ok {
+			return cx_usage()
+		}
+		deadline_ms = ms
+	}
+	_, has_usage := find_item(p.items, CX_USAGE)
+	_, has_approved := find_item(p.items, CX_APPROVED)
+	_, has_stdin := find_item(p.items, CX_PROMPT_STDIN)
+	if has_stdin && p.has_terminator {
+		return cx_usage()
+	}
+	if !has_stdin && !p.has_terminator {
+		return cx_usage()
+	}
+	if p.has_terminator && len(p.rest) != 1 {
+		return cx_usage()
+	}
+	req := Request {
+		consent     = .Granted,
+		executable  = exe,
+		working_dir = workdir.value,
+		home        = home.value,
+		model       = model.value,
+		deadline_ms = deadline_ms,
+		source      = .Stdin,
+		codex_home  = chome.value,
+		restricted  = true,
+		usage       = has_usage,
+		approved    = has_approved,
+	}
+	if p.has_terminator {
+		req.source = .Literal
+		req.prompt = p.rest[0]
+	}
+	return Decision{kind = .Codex_Run, request = req, codex = true}
+}
+
+// 1..300000 unsigned ASCII decimal, no sign, guarded before multiply.
+parse_codex_deadline :: proc "contextless" (s: string) -> (ms: u64, ok: bool) {
+	if len(s) == 0 || len(s) > 6 {
+		return 0, false
+	}
+	v: u64
+	for k in 0 ..< len(s) {
+		c := s[k]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := u64(c - '0')
+		if v > (300_000 - d) / 10 {
+			// Still must validate remaining digits are numeric; overflow of
+			// the bound is a rejection either way.
+			return 0, false
+		}
+		v = v * 10 + d
+	}
+	if v < 1 {
+		return 0, false
+	}
+	return v, true
 }
 
 @(private)
@@ -142,6 +343,7 @@ decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 		}
 		deadline_ms = ms
 	}
+	_, has_usage_flag := find_item(p.items, OPT_USAGE)
 	_, has_stdin := find_item(p.items, OPT_PROMPT_STDIN)
 	if has_stdin && p.has_terminator {
 		return usage_decision(.Prompt_Conflict)
@@ -165,6 +367,7 @@ decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 		model       = model.value, // "" when absent: find_item returned a zero Item
 		deadline_ms = deadline_ms,
 		source      = .Stdin,
+		usage       = has_usage_flag,
 	}
 	if p.has_terminator {
 		req.source = .Literal

@@ -13,7 +13,7 @@ HELP_TEXT :: `noko ai run: one noninteractive, tool-free, local Claude Code turn
 
 usage:
   noko ai run --authorize-launch --claude PATH --workdir DIR --home DIR
-              [--model NAME] [--deadline-ms N] (--prompt-stdin | -- PROMPT)
+              [--model NAME] [--deadline-ms N] [--usage] (--prompt-stdin | -- PROMPT)
   noko --help | -h | ai --help | ai run --help
   noko --version
 
@@ -24,6 +24,7 @@ options:
   --home DIR          absolute HOME of the child (its Claude login lives here)
   --model NAME        model name, optional
   --deadline-ms N     total budget in milliseconds, 1 to 86399000, default 300000
+  --usage             print one usage line to stderr after a verified completion (flag)
   --prompt-stdin      read the prompt from standard input (at most 1048576 bytes)
   -- PROMPT           exactly one prompt argument, taken literally
   --help, -h          show this text; --version prints the version
@@ -37,6 +38,10 @@ exit codes:
   2 usage error or rejected run  3 blocked by policy
   124 deadline expired           130 cancelled by SIGINT, SIGTERM or SIGHUP
 `
+
+// Sole `--codex-help` tail (codexturn design.md). Distinct from HELP_TEXT so
+// cmd/noko appends no discovery suffix for it.
+CODEX_HELP_TEXT :: "usage: noko ai run --codex PATH --authorize-launch --restricted-profile --workdir DIR --home DIR --codex-home DIR --model NAME [--deadline-ms N] [--usage] [--approved-json] (--prompt-stdin | -- PROMPT)\n--restricted-profile asserts a tool-disabled executable and isolated directories.\n"
 
 // "noko <VERSION> (odin)" and LF.
 render_version :: proc(buf: []u8) -> string {

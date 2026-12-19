@@ -53,7 +53,7 @@ FIXED_ARGS = [
     "--disable-slash-commands", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
     "--no-session-persistence",
 ]
-HELP = ("usage: noko workflow run [--max-steps N] [--deadline-ms N] [--authorize-launch --claude PATH "
+HELP = ("usage: noko workflow run [--max-steps N] [--deadline-ms N] [--usage] [--authorize-launch --claude PATH "
         "--workdir DIR --home DIR [--model NAME]] FILE\n")
 CODES = {"usage": 2, "cancelled": 130, "timeout": 124}  # everything else exits 1
 

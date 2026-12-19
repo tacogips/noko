@@ -11,6 +11,8 @@ import "core:mem"
 import "core:strings"
 import "core:testing"
 import "../adapter"
+import agentusage "../agentusage"
+import agent "../../vendor/miko/agent"
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -77,6 +79,7 @@ Fake :: struct {
 	cancel_calls:    int,
 	pend:            [2]^Job,
 	n_pend:          int,
+	usage:           agent.Usage, // carried on every Ok delivery
 }
 
 fake_prompt :: proc(f: ^Fake, k: int) -> string {
@@ -114,6 +117,8 @@ fake_start :: proc(ctx: rawptr, job: ^Job) -> bool {
 fake_deliver :: proc(f: ^Fake, job: ^Job) {
 	input := job.eff.input
 	fake_remove(f, job)
+	job.usage = f.usage
+	job.has_usage = true
 	switch {
 	case f.fail_prompt != "" && input == f.fail_prompt:
 		job_complete(job, .Failed, nil)
@@ -705,6 +710,7 @@ Cli_Fake :: struct {
 	snapshots:   int,
 	arms:        int,
 	fail_write:  bool,
+	fail_err:    bool,
 	file:        string,
 	snap_status: Snapshot_Status,
 	inner:       Fake,
@@ -712,7 +718,7 @@ Cli_Fake :: struct {
 
 cli_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
 	c := (^Cli_Fake)(ctx)
-	if c.fail_write {
+	if c.fail_write || (c.fail_err && stream == .Err) {
 		return false
 	}
 	if stream == .Out {
@@ -810,6 +816,115 @@ test_cli_denies_agent_plan_without_group_before_any_launch :: proc(t: ^testing.T
 	testing.expect_value(t, execute(args, cli_host(&c), context.allocator), 0)
 	testing.expect_value(t, string(c.out[:c.out_n]), "done\n")
 	testing.expect_value(t, c.inner.starts, 2)
+}
+
+@(test)
+test_cli_usage_lines_claude_and_prior_success :: proc(t: ^testing.T) {
+	u := agent.Usage{present = {.Input, .Output, .Cached_Input, .Total, .Reasoning_Output, .Context_Window, .Cost_USD},
+		input_tokens = 9, output_tokens = 3, cached_input_tokens = 2, total_tokens = 42,
+		reasoning_output_tokens = 1, context_window = 200000, cost_usd = 0.25}
+	grp := []string{"--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "f.json"}
+	// CHAIN: serial 2 = agent a (prompt ask), serial 3 = agent b (green).
+	// Serial 1 is the literal seed: no line for it.
+	c := Cli_Fake{file = CHAIN, inner = Fake{first_reply = "green", usage = u}}
+	args := []string{"--usage", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "f.json"}
+	_ = grp
+	testing.expect_value(t, execute(args, cli_host(&c), context.allocator), 0)
+	testing.expect_value(t, string(c.out[:c.out_n]), "done\n")
+	want_err := "noko: claude usage serial=2 input=9 output=3 cached=2 total=42 reasoning=1 window=200000 cost_usd=0.250000000\n" +
+		"noko: claude usage serial=3 input=9 output=3 cached=2 total=42 reasoning=1 window=200000 cost_usd=0.250000000\n"
+	testing.expect_value(t, string(c.err[:c.err_n]), want_err)
+	// Without the flag: no lines, same answer.
+	c2 := Cli_Fake{file = CHAIN, inner = Fake{first_reply = "green", usage = u}}
+	testing.expect_value(t, execute(grp, cli_host(&c2), context.allocator), 0)
+	testing.expect_value(t, string(c2.out[:c2.out_n]), "done\n")
+	testing.expect_value(t, c2.err_n, 0)
+	// Duplicate flag admission denied before any snapshot/open.
+	c3 := Cli_Fake{file = CHAIN, inner = Fake{first_reply = "green", usage = u}}
+	testing.expect_value(t, execute([]string{"--usage", "--usage", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "f.json"}, cli_host(&c3), context.allocator), 2)
+	testing.expect_value(t, c3.snapshots, 0)
+	testing.expect_value(t, c3.inner.starts, 0)
+	// Prior success survives a later failure: a's line stands, b Discards.
+	c4 := Cli_Fake{file = CHAIN, inner = Fake{first_reply = "green", fail_prompt = "green", usage = u}}
+	testing.expect_value(t, execute(args, cli_host(&c4), context.allocator), 1)
+	testing.expect_value(t, c4.out_n, 0)
+	testing.expect_value(t, string(c4.err[:c4.err_n]),
+		"noko: claude usage serial=2 input=9 output=3 cached=2 total=42 reasoning=1 window=200000 cost_usd=0.250000000\n" +
+		"noko: workflow run: failed\n")
+}
+
+@(test)
+test_cli_usage_overlap_reverse_order_and_drain :: proc(t: ^testing.T) {
+	u := agent.Usage{present = {.Input, .Output, .Cached_Input, .Total, .Reasoning_Output, .Context_Window, .Cost_USD},
+		input_tokens = 9, output_tokens = 3, cached_input_tokens = 2, total_tokens = 42,
+		reasoning_output_tokens = 1, context_window = 200000, cost_usd = 0.25}
+	args := []string{"--usage", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "f.json"}
+	l2 := "noko: claude usage serial=2 input=9 output=3 cached=2 total=42 reasoning=1 window=200000 cost_usd=0.250000000\n"
+	l3 := "noko: claude usage serial=3 input=9 output=3 cached=2 total=42 reasoning=1 window=200000 cost_usd=0.250000000\n"
+	l4 := "noko: claude usage serial=4 input=9 output=3 cached=2 total=42 reasoning=1 window=200000 cost_usd=0.250000000\n"
+	want: [512]u8
+	wn := copy(want[:], l2)
+	wn += copy(want[wn:], l3)
+	wn += copy(want[wn:], l4)
+	// Overlapping children complete in reverse (y before x): lines still
+	// emit in serial order 2,3, then the agent join at serial 4.
+	c := Cli_Fake{file = AGENT_WAVE, inner = Fake{reverse_one = true, usage = u}}
+	testing.expect_value(t, execute(args, cli_host(&c), context.allocator), 0)
+	testing.expect_value(t, string(c.out[:c.out_n]), "[\"x\",\"y\"]\n")
+	testing.expect_value(t, string(c.err[:c.err_n]), string(want[:wn]))
+	testing.expect_value(t, c.inner.starts, 3)
+	// Sibling failure under reverse delivery: y (serial 3) is delivered
+	// and accepted first, so its line stands; x then fails with no line
+	// and no join is issued.
+	c2 := Cli_Fake{file = AGENT_WAVE, inner = Fake{reverse_one = true, fail_prompt = "x", usage = u}}
+	testing.expect_value(t, execute(args, cli_host(&c2), context.allocator), 1)
+	testing.expect_value(t, c2.out_n, 0)
+	testing.expect_value(t, string(c2.err[:c2.err_n]),
+		strings.concatenate({l3, "noko: workflow run: failed\n"}, context.temp_allocator))
+	testing.expect_value(t, c2.inner.starts, 2)
+	testing.expect_value(t, c2.inner.joins, 2)
+}
+
+@(test)
+test_cli_usage_start_failure_and_broken_stderr :: proc(t: ^testing.T) {
+	u := agent.Usage{present = {.Input, .Cost_USD}, input_tokens = 9, cost_usd = 0.25}
+	args := []string{"--usage", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "f.json"}
+	// Worker start failure: reservation sealed Unknown/Discard, no line,
+	// ticket consumed exactly once, no retry.
+	c := Cli_Fake{file = CHAIN, inner = Fake{first_reply = "green", fail_start_at = 1, usage = u}}
+	testing.expect_value(t, execute(args, cli_host(&c), context.allocator), 1)
+	testing.expect_value(t, c.out_n, 0)
+	testing.expect_value(t, string(c.err[:c.err_n]), "noko: workflow run: internal\n")
+	testing.expect_value(t, c.inner.starts, 1)
+	// Broken stderr: usage writes stop at the first failure, stdout and
+	// exit status are unchanged (best-effort emitter).
+	c2 := Cli_Fake{file = CHAIN, fail_err = true, inner = Fake{first_reply = "green", usage = u}}
+	testing.expect_value(t, execute(args, cli_host(&c2), context.allocator), 0)
+	testing.expect_value(t, string(c2.out[:c2.out_n]), "done\n")
+	testing.expect_value(t, c2.err_n, 0)
+	testing.expect_value(t, c2.inner.starts, 2)
+}
+
+@(test)
+test_usage_accounting_failure_withholds_output :: proc(t: ^testing.T) {
+	// NaN reported cost: the seal candidate must be refused, the verified
+	// text withheld, the run failed, and no retry issued.
+	nan := transmute(f64)u64(0x7ff8000000000000)
+	u := agent.Usage{present = {.Input, .Cost_USD}, input_tokens = 4, cost_usd = nan}
+	g := grant()
+	f := Fake{first_reply = "green", usage = u}
+	res, code := run_json(CHAIN, &f, 256, 1000, &g)
+	defer run_result_release(&res)
+	testing.expect_value(t, code, Code.Failed)
+	testing.expect(t, res.output == nil, "no output on accounting failure")
+	testing.expect_value(t, f.starts, 1) // agent a only; never reissued
+	row, st := agentusage.read(&res.acct, 2)
+	testing.expect_value(t, st, agentusage.Status.Applied)
+	testing.expect_value(t, row.disposition, agentusage.Disposition.Failed)
+	testing.expect_value(t, row.known[int(agentusage.Add_Field.Cost)], u32(0))
+	buf: [512]u8
+	_, rst := agentusage.render(buf[:], &res.acct, 2)
+	testing.expect_value(t, rst, agentusage.Status.Unpublished)
 }
 
 @(test)
@@ -1050,6 +1165,7 @@ test_completion_bytes_are_copied_before_release :: proc(t: ^testing.T) {
 	defer free(rn)
 	rn.plan, rn.sched, rn.host, rn.grant, rn.final = plan, sched, fake_host(&f), &g, final
 	rn.run_id, rn.budget_ms = 5, 1000
+	testing.expect_value(t, agentusage.init(&rn.acct, 5), agentusage.Status.Applied)
 
 	buf: [16]u8
 	send :: proc(tt: ^testing.T, run_: ^Runner, tk: Ticket, bytes: []u8, text: string, what: string) {
@@ -1064,11 +1180,15 @@ test_completion_bytes_are_copied_before_release :: proc(t: ^testing.T) {
 	c0, ok0 := sched_issue(&rn.sched)
 	c1, ok1 := sched_issue(&rn.sched)
 	testing.expect(t, ok0 && ok1, "two children")
+	// Coordinator reserve-before-launch, as dispatch does in production.
+	testing.expect_value(t, agentusage.reserve(&rn.acct, acct_key(rn, c0)), agentusage.Status.Applied)
+	testing.expect_value(t, agentusage.reserve(&rn.acct, acct_key(rn, c1)), agentusage.Status.Applied)
 	send(t, rn, c1, buf[:], "y", "second child first")
 	send(t, rn, c0, buf[:], "x", "first child")
 	testing.expect_value(t, string(rn.cur[rn.cur_idx][:rn.cur_len]), `["x","y"]`)
 	join_tk, okj := sched_issue(&rn.sched)
 	testing.expect(t, okj, "the join is issued once")
+	testing.expect_value(t, agentusage.reserve(&rn.acct, acct_key(rn, join_tk)), agentusage.Status.Applied)
 	send(t, rn, join_tk, buf[:], "J", "join")
 	testing.expect_value(t, string(rn.final[:rn.final_len]), "J")
 	testing.expect_value(t, rn.sched.cause, Term.Succeeded)

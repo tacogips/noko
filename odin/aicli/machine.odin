@@ -31,6 +31,9 @@ machine_decide :: proc "contextless" (m: ^Machine, d: Decision) -> bool {
 		return refuse(m)
 	}
 	switch d.kind {
+	case .Codex_Help, .Codex_Run:
+		// Handled by the Codex branch in execute; never reaches the machine.
+		to_report(m, .Internal)
 	case .Help:
 		m.phase = .Report
 		m.stop = .Help

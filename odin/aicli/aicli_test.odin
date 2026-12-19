@@ -397,6 +397,8 @@ Probe :: struct {
 	now:           u64,
 	now_step:      u64,
 	fail_stdout:   bool,
+	fail_stderr:   bool,
+	err_writes:    int,
 	read_fails:    bool,
 	out:           [4096]u8,
 	out_n:         int,
@@ -481,6 +483,10 @@ p_read :: proc(ctx: rawptr, buf: []u8, wait_ms: u64) -> (n: int, status: Read_St
 p_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
 	p := (^Probe)(ctx)
 	if stream == .Err {
+		p.err_writes += 1
+		if p.fail_stderr {
+			return false
+		}
 		for k in 0 ..< len(data) {
 			if p.err_n < len(p.err) {
 				p.err[p.err_n] = data[k]
@@ -623,6 +629,83 @@ test_execute_literal_success :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.env0, agent.Env_Entry{"HOME", "/h"})
 	testing.expect_value(t, p.env1, agent.Env_Entry{"PATH", "/usr/bin:/bin"})
 	testing.expect_value(t, p.limits, adapter.Limits{deadline_ms = 1500})
+}
+
+@(test)
+test_decide_usage_flag_and_literal :: proc(t: ^testing.T) {
+	d := dec({"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--usage", "--", "hi"})
+	testing.expect_value(t, d.kind, Decision_Kind.Run)
+	testing.expect(t, d.request.usage, "flag admitted")
+	// A prompt literally --usage after -- is the prompt, not the flag.
+	d2 := dec({"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--", "--usage"})
+	testing.expect_value(t, d2.kind, Decision_Kind.Run)
+	testing.expect_value(t, d2.request.prompt, "--usage")
+	testing.expect(t, !d2.request.usage, "literal prompt is not the flag")
+	d3 := dec({"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--usage", "--", "--usage"})
+	testing.expect(t, d3.request.usage, "flag before -- admitted")
+	testing.expect_value(t, d3.request.prompt, "--usage")
+	expect_stop(t, {"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--usage", "--usage", "--", "hi"}, .Usage, .Syntax)
+}
+
+@(test)
+test_execute_usage_line_and_accounting_failure :: proc(t: ^testing.T) {
+	u := agent.Usage{present = {.Input, .Output, .Cached_Input, .Total, .Reasoning_Output, .Context_Window, .Cost_USD},
+		input_tokens = 9, output_tokens = 3, cached_input_tokens = 2, total_tokens = 42,
+		reasoning_output_tokens = 1, context_window = 200000, cost_usd = 0.25}
+	args := []string{"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--usage", "--", "hi"}
+	p := new_probe()
+	p.outcome.usage = u
+	testing.expect_value(t, execute(args, host_of(&p), context.allocator), 0)
+	testing.expect_value(t, out_of(&p), "answer\n")
+	testing.expect_value(t, err_of(&p), "noko: claude usage serial=1 input=9 output=3 cached=2 total=42 reasoning=1 window=200000 cost_usd=0.250000000\n")
+	testing.expect_value(t, p.runs, 1)
+	// NaN cost: verified turn withheld as Unverified, no line, no retry.
+	p2 := new_probe()
+	bad := u
+	bad.cost_usd = transmute(f64)u64(0x7ff8000000000000)
+	p2.outcome.usage = bad
+	code := execute(args, host_of(&p2), context.allocator)
+	testing.expect_value(t, code, 1)
+	testing.expect_value(t, out_of(&p2), "")
+	testing.expect(t, !contains(err_of(&p2), "usage serial="), "no line on accounting failure")
+	testing.expect_value(t, p2.runs, 1)
+	// Without --usage the same bad sample cannot change settlement.
+	p3 := new_probe()
+	p3.outcome.usage = bad
+	no_flag := []string{"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--", "hi"}
+	testing.expect_value(t, execute(no_flag, host_of(&p3), context.allocator), 0)
+	testing.expect_value(t, out_of(&p3), "answer\n")
+	testing.expect_value(t, err_of(&p3), "")
+	// Duplicate flag: syntax stop, zero launches.
+	p4 := new_probe()
+	dup := []string{"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--usage", "--usage", "--", "hi"}
+	testing.expect_value(t, execute(dup, host_of(&p4), context.allocator), 2)
+	testing.expect_value(t, p4.runs, 0)
+}
+
+@(test)
+test_execute_usage_reserve_before_launch_and_short_write :: proc(t: ^testing.T) {
+	u := agent.Usage{present = {.Input, .Cost_USD}, input_tokens = 9, cost_usd = 0.25}
+	args := []string{"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--usage", "--", "hi"}
+	// Ledger allocation failure under --usage: machine fails before any
+	// launch (no unaccounted turn), no output, no usage line.
+	p := new_probe()
+	p.outcome.usage = u
+	failing := mem.Allocator{procedure = failing_alloc_proc, data = nil}
+	testing.expect_value(t, execute(args, host_of(&p), failing), 1)
+	testing.expect_value(t, p.runs, 0)
+	testing.expect_value(t, out_of(&p), "")
+	testing.expect(t, !contains(err_of(&p), "usage serial="), "no line without a launch")
+	// Short/broken stderr on the usage line: best-effort, settlement and
+	// stdout unchanged, and no second (LF) write is attempted.
+	p2 := new_probe()
+	p2.outcome.usage = u
+	p2.fail_stderr = true
+	testing.expect_value(t, execute(args, host_of(&p2), context.allocator), 0)
+	testing.expect_value(t, p2.runs, 1)
+	testing.expect_value(t, out_of(&p2), "answer\n")
+	testing.expect_value(t, err_of(&p2), "")
+	testing.expect_value(t, p2.err_writes, 1)
 }
 
 @(test)

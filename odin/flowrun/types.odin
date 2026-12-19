@@ -23,7 +23,10 @@ MAX_MODEL_BYTES  :: 128
 POLL_MS          :: 20
 FORMAT           :: "noko-local-v1"
 
-HELP_TEXT :: "usage: noko workflow run [--max-steps N] [--deadline-ms N] [--authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]] FILE\n"
+CODEX_HELP_TEXT :: "usage: noko workflow run --codex PATH --authorize-launch --restricted-profile --workdir DIR --home DIR --codex-home DIR --model NAME [--deadline-ms N] [--max-steps N] [--usage] FILE\n" +
+	"--restricted-profile asserts a tool-disabled executable and isolated directories.\n"
+
+HELP_TEXT :: "usage: noko workflow run [--max-steps N] [--deadline-ms N] [--usage] [--authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]] FILE\n"
 
 // The failure codes of design.md in processing order. `None` is success.
 Code :: enum u8 {
@@ -41,6 +44,14 @@ Code :: enum u8 {
 	Internal,
 	Out_Of_Memory,
 	Write_Failed,
+	// Codex route only (codexturn design.md item 7).
+	Invalid_Prompt,
+	Prompt_Too_Large,
+	Protocol,
+	Ambiguous,
+	Provider_Error,
+	Cleanup_Failed,
+	Unverified,
 }
 
 // Fixed literals only. No payload, path, OS text or child text is ever added.
@@ -60,6 +71,13 @@ code_text :: proc "contextless" (c: Code) -> string {
 	case .Internal:      return "internal"
 	case .Out_Of_Memory: return "out_of_memory"
 	case .Write_Failed:  return "write_failed"
+	case .Invalid_Prompt:    return "invalid_prompt"
+	case .Prompt_Too_Large:  return "prompt_too_large"
+	case .Protocol:          return "protocol"
+	case .Ambiguous:         return "ambiguous"
+	case .Provider_Error:    return "provider_error"
+	case .Cleanup_Failed:    return "cleanup_failed"
+	case .Unverified:        return "unverified"
 	}
 	return ""
 }

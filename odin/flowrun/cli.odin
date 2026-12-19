@@ -9,6 +9,8 @@ package flowrun
 // the whole plan and the caller's authority have been accepted.
 
 import "core:mem"
+import codexturn "../codexturn"
+import agentusage "../agentusage"
 
 Stream :: enum u8 {
 	Out,
@@ -57,7 +59,8 @@ execute :: proc(args: []string, h: Cli_Host, a: mem.Allocator) -> int {
 		return exit_code(code)
 	}
 	if req.help {
-		if !h.write(h.ctx, .Out, HELP_TEXT) {
+		help_text := CODEX_HELP_TEXT if req.codex_help else HELP_TEXT
+		if !h.write(h.ctx, .Out, help_text) {
 			_ = report(h, .Write_Failed)
 			return exit_code(.Write_Failed)
 		}
@@ -90,7 +93,8 @@ execute :: proc(args: []string, h: Cli_Host, a: mem.Allocator) -> int {
 	}
 
 	res: Run_Result
-	if plan.agents > 0 && !req.has_grant {
+	cx_profile: codexturn.Profile
+	if plan.agents > 0 && !req.has_grant && !req.codex {
 		// Missing authority is decided before any signal or worker exists.
 		code = .Denied
 	} else if !h.arm(h.ctx) {
@@ -106,11 +110,38 @@ execute :: proc(args: []string, h: Cli_Host, a: mem.Allocator) -> int {
 			deadline_ms = req.deadline_ms,
 			grant       = gp,
 		}
+		if req.codex {
+			cx_profile = codexturn.Profile {
+				executable         = req.codex_exe,
+				cwd                = req.grant.working_dir,
+				home               = req.grant.home,
+				codex_home         = req.codex_home,
+				model              = req.codex_model,
+				consent            = true,
+				restricted_profile = true,
+			}
+			cfg.codex = &cx_profile
+			cfg.grant = nil
+		}
 		res = run(plan, cfg, h.run, a)
 		h.disarm(h.ctx)
 		code = res.code
 	}
 	plan_release(&plan)
+
+	// One usage line per sealed success, in issue order, before
+	// output/diagnostic (both routes; best-effort stderr, never repeated).
+	if req.usage_flag {
+		for serial in u32(1) ..= res.acct_max_serial {
+			ubuf: [512]u8
+			line, st := agentusage.render(ubuf[:], &res.acct, serial)
+			if st == .Applied {
+				if !h.write(h.ctx, .Err, line) || !h.write(h.ctx, .Err, "\n") {
+					break
+				}
+			}
+		}
+	}
 
 	if code != .None {
 		run_result_release(&res)
