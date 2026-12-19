@@ -669,13 +669,13 @@ test_execute_usage_line_and_accounting_failure :: proc(t: ^testing.T) {
 	testing.expect_value(t, out_of(&p2), "")
 	testing.expect(t, !contains(err_of(&p2), "usage serial="), "no line on accounting failure")
 	testing.expect_value(t, p2.runs, 1)
-	// Without --usage the same bad sample cannot change settlement.
+	// Refusal also withholds the answer when usage display is disabled.
 	p3 := new_probe()
 	p3.outcome.usage = bad
 	no_flag := []string{"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--", "hi"}
-	testing.expect_value(t, execute(no_flag, host_of(&p3), context.allocator), 0)
-	testing.expect_value(t, out_of(&p3), "answer\n")
-	testing.expect_value(t, err_of(&p3), "")
+	testing.expect_value(t, execute(no_flag, host_of(&p3), context.allocator), 1)
+	testing.expect_value(t, out_of(&p3), "")
+	testing.expect(t, !contains(err_of(&p3), "usage serial="))
 	// Duplicate flag: syntax stop, zero launches.
 	p4 := new_probe()
 	dup := []string{"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--usage", "--usage", "--", "hi"}

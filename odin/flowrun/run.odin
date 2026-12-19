@@ -368,7 +368,7 @@ settle :: proc(rn: ^Runner, c: Completion) -> bool {
 		acct_ok = acct_candidate(rn, t, disp, mode, c.usage)
 		if !acct_ok && status == .Ok {
 			status = .Failed
-			acct_ok = acct_candidate(rn, t, .Failed, .Discard, agent.Usage{})
+			acct_ok = acct_candidate(rn, t, .Unknown, .Discard, agent.Usage{})
 		}
 		_ = acct_ok
 	}

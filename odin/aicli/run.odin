@@ -140,7 +140,7 @@ read_prompt :: proc(host: Host, a: mem.Allocator, budget_ms, t0: u64) -> Stdin_R
 
 // --- Typed usage ledger (agentusage design, host contract) -----------------
 // Single-turn private channel: run/serial/generation/route 1, step/wave/item
-// zero. Allocated only under --usage; released with the same allocator.
+// zero. Allocated for every turn; released with the same allocator.
 
 @(private)
 ai_key :: proc "contextless" (p: agentusage.Provider, tr: agentusage.Transport) -> agentusage.Key {
@@ -306,7 +306,7 @@ execute_codex :: proc(d: Decision, host_in: Host, a: mem.Allocator) -> int {
 	// reservation under --usage never launches: no unaccounted turn.
 	ledger: ^agentusage.Ledger
 	lkey := ai_key(.Codex, .Codex_App_Server)
-	if req.usage {
+	{
 		ledger, lkey = make_ai_ledger(a, .Codex, .Codex_App_Server)
 		if ledger == nil {
 			if stdin_data != nil {
@@ -349,7 +349,10 @@ execute_codex :: proc(d: Decision, host_in: Host, a: mem.Allocator) -> int {
 		case:
 			sealed = ai_seal(ledger, lkey, .Failed, .Discard, agent.Usage{})
 		}
-		_ = sealed
+		if !sealed && res.code == .None {
+			_ = ai_seal(ledger, lkey, .Unknown, .Discard, agent.Usage{})
+			res.code = .Unverified
+		}
 	}
 	if res.code != .None {
 		return cx_report(host, res.code)
@@ -428,7 +431,7 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 				// Reserve the usage row before dispatch (agentusage
 				// design): a failed reservation under --usage fails
 				// the machine before any launch, like stdin OOM.
-				if d.request.usage {
+				{
 					acct, acct_key = make_ai_ledger(a, .Claude_Code, .Claude_Stream)
 					if acct == nil {
 						_ = machine_fail(&m)
@@ -490,6 +493,7 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 							sealed = ai_seal(acct, acct_key, .Failed, .Discard, agent.Usage{})
 						}
 						if !sealed && verified {
+							_ = ai_seal(acct, acct_key, .Unknown, .Discard, agent.Usage{})
 							acct_failed = true
 						}
 					}
@@ -513,7 +517,7 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 		vbuf: [128]u8
 		stdout_ok = host.write(host.ctx, .Out, render_version(vbuf[:]))
 	case .Result:
-		if acct != nil {
+		if d.request.usage && acct != nil {
 			ubuf: [512]u8
 			if line, st := agentusage.render(ubuf[:], acct, 1); st == .Applied {
 				// Best-effort stderr: stop usage writes on failure,
