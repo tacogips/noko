@@ -9,10 +9,12 @@ Run from the repository root.
 sh scripts/migration/start.sh
 ```
 
-All Codex steps use medium reasoning effort. Astra 6.3 designs, Sol 6.2 reviews the design and the final changes, and Terra 6.1 implements and tests.
+All Codex steps use medium reasoning effort. Astra 6.3 drafts the initial design, Sol 6.2 reviews the design and the final changes, and Terra 6.1 implements and tests.
 
 The queue holds a checkout lock and records one JSONL log per session
-under .raven/durable. A rejected design goes back to Astra.
+under .raven/durable. Existing designs and rejected drafts go to Sol 6.2
+at `design-revision` before a fresh review. A session retry cannot
+return to Astra.
 Terra 6.1 revises failed implementations. Sol 6.2 reviews the resulting code.
 Only a completed session with a positive acceptance result advances.
 An explicitly failed session is retried after a minute. Cancellation

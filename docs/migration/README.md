@@ -147,9 +147,9 @@ mise exec -- python -B scripts/migration_inventory.py --riela ../riela
 
 ## Approval and integration
 
-Use Astra for design, Neon for design review and proof review, Terra for
-implementation and tests, and Neon for final review. A failed command must
-return to implementation. A rejected design must return to design.
+Use Astra 6.3 only for the initial design. Sol 6.2 revises rejected designs,
+reviews the design and proofs, and performs the final review. Terra 6.1
+implements, tests and corrects rejected implementations. All use medium effort.
 Run Lean against the reviewed inputs, Quint with the Rust backend and
 trace replay against production transitions. Require the pristine program
 to pass, each mutant to fail at its intended check and restored bytes to
