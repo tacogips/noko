@@ -111,6 +111,11 @@ and capability parity. No old schema or wire compatibility required. Scope odin/
 only unless explicitly granted below. No git writes, vendor changes, live providers,
 network, credentials, source tree deletion or changes to gates. No extra dependencies.
 Use only checkout-hashed scratch, .raven evidence and the pinned toolchain.
+Use the private TMPDIR supplied by the queue for disposable probes. Create
+unique files there. Leave cleanup to the queue. Never issue a deletion
+command, including in a shell trap, or delegate a refused operation.
+If cleanup was refused, keep all prior evidence, retry the non-deleting
+work with fresh paths and report the actual verification result.
 Read the pinned agent skill with `.raven/raven skill prompt`. Resolve
 `output=$(.raven/raven home)` before changing HOME. Never hardcode a volume
 path or a checkout hash in commands, tests or reports.
@@ -227,6 +232,48 @@ def restart(name, events):
         return session, "design-review"
 
 
+def scratch_retry(name, events):
+    """Recognize the terminal Codex failure for a rejected scratch EXIT trap.
+
+    Never execute or forward the rejected command. A new session receives
+    fresh scratch and must satisfy the normal design and verification gates.
+    """
+    if len(events) < 3:
+        return
+    stop, end, error = events[-3:]
+    sid = end.get("sessionId")
+    step = end.get("currentStepId")
+    if not isinstance(sid, str) or not re.fullmatch(re.escape(name) + r"-session-[0-9]+", sid):
+        return
+    if (stop.get("type") != "backend_event" or stop.get("backendEventType") != "stop"
+            or stop.get("backendEventChannel") != "lifecycle"
+            or stop.get("currentStepId") != step or step not in ROLES
+            or end.get("type") != "session_completed"
+            or any(e.get("workflowId") != name for e in (stop, end))
+            or any(e.get("sessionId") != sid for e in (stop, error))
+            or any(e.get("status") != "failed" or e.get("exitCode") != 1 for e in (end, error))
+            or error.get("failureKind") != "adapterFailure" or error.get("target") != name
+            or error.get("persistedSession") is not True):
+        return
+    message = error.get("error")
+    if not isinstance(message, str):
+        return
+    # Restrict recovery to the observed temporary-run trap, never a generic
+    # permission error, an unresolved session or a source-tree operation.
+    if ("codex exited with status 1" not in message
+            or "rejected: rm -f style commands are not permitted" not in message):
+        return
+    # The adapter emits a shell-quoted command inside nested JSON. Compare
+    # only this fixed pattern, without decoding or evaluating shell input.
+    lines = re.sub(r"\\+n", "\n", message).translate(str.maketrans("", "", '"\'\\')).splitlines()
+    trap = "trap rm -rf $run EXIT"
+    if (sum("rm -rf " in line for line in lines) != 1 or not any(
+            prev.strip() == "run=$(mktemp -d $root/run.XXXXXXXX)" and line.strip() == trap
+            for prev, line in zip(lines, lines[1:]))):
+        return
+    return sid, "design-revision" if step in ("design", "design-revision") else "design-review"
+
+
 def expired_entry(base, pkg):
     logs = list(base.glob(pkg + ".*/run.jsonl"))
     if not logs:
@@ -246,6 +293,7 @@ def main():
     reference = evidence.prepare(base)
     for pkg in JOBS:
         pending = expired_entry(base, pkg)
+        recovered_scratch = False
         retry = (ROOT / "odin" / pkg / "design.md").is_file() or any(base.glob(pkg + ".*/run.jsonl"))
         while True:
             run = Path(tempfile.mkdtemp(prefix=pkg + ".", dir=base))
@@ -256,7 +304,7 @@ def main():
             subprocess.run(["riela", "workflow", "validate", *args], check=True)
             if pending:
                 old_session, entry = pending
-                print("Continuing expired session", old_session, "at", entry, flush=True)
+                print("Restarting after terminal session", old_session, "at", entry, flush=True)
                 args.extend(["--entry-step", entry])
                 pending = None
             elif retry:
@@ -264,13 +312,25 @@ def main():
             retry = True
             log = run / "run.jsonl"
             print(pkg, log, flush=True)
-            with log.open("x") as out, (run / "err").open("x") as err:
+            # start.sh owns the checkout-hashed parent. The child only
+            # receives this session's private scratch, never a cleanup task.
+            with tempfile.TemporaryDirectory(prefix="run.", dir=os.environ["TMPDIR"],
+                                             ignore_cleanup_errors=True) as scratch, \
+                    log.open("x") as out, (run / "err").open("x") as err:
                 result = subprocess.run(["riela", "workflow", "run", *args, "--max-steps", "800",
                                          "--max-loop-iterations", "200", "--output", "jsonl"],
-                                        stdout=out, stderr=err)
+                                        stdout=out, stderr=err,
+                                        env=dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch))
             with log.open() as records:
                 events = [json.loads(line) for line in deque(records, 4)]
             if result.returncode == 1:
+                if recovery := scratch_retry(wf, events):
+                    if recovered_scratch:
+                        raise SystemExit(f"repeated rejected scratch cleanup, inspect {log}")
+                    recovered_scratch = True
+                    pending = recovery
+                    print("Scratch cleanup refused. Retrying without deletion.", log, flush=True)
+                    continue
                 pending = restart(wf, events)
                 if pending:
                     continue

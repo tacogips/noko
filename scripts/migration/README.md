@@ -17,7 +17,16 @@ at `design-revision` before a fresh review. A session retry cannot
 return to Astra.
 Terra 6.1 revises failed implementations. Sol 6.2 reviews the resulting code.
 Only a completed session with a positive acceptance result advances.
-An explicitly failed session is retried after a minute. Cancellation
+The queue gives each session its own scratch directory under the
+checkout-hashed run directory. Keep probes in TMPDIR and persistent evidence
+in Raven. The queue owns scratch cleanup. A failed Codex session whose final
+events identify a refused temporary-run cleanup trap gets one fresh attempt
+per package per queue invocation. The replacement session never executes the
+refused command. Sol revisits the design and each approval and verification
+gate runs again. A second refusal stops the queue for inspection. Other
+adapter failures, unrelated paths and incomplete logs do not qualify.
+
+An explicitly failed run_result is retried after a minute. Cancellation
 or a missing final event requires inspection of the existing session.
 Check the log and live process before any restart. There is no automatic
 commit, merge or deployment. The coordinator verifies each candidate

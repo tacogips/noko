@@ -58,6 +58,8 @@ def check():
                 assert "replacements.tsv" in prompt and "replacements.md" in prompt
                 assert "docs/migration/recovery-cases.md" in prompt
                 assert "EVIDENCE_ROOT" not in prompt
+                assert "Leave cleanup to the queue" in prompt
+                assert "or delegate a refused operation" in prompt
                 assert "odin/" + pkg in prompt and "PACKAGE" not in prompt
                 if pkg == "agentusage" and key in ("implement", "test"):
                     assert "For agentusage integration only" in prompt
@@ -110,6 +112,64 @@ def check():
                 queue.os.chdir(Path(__file__).resolve().parents[2])
         order = ["noko-" + pkg for pkg in queue.JOBS]
         assert attempts == [order[0], *order]
+        check_scratch_retry(root / "scratch", order[0])
+
+
+def refused(name):
+    common = dict(workflowId=name, currentStepId="review", sessionId=name+"-session-12")
+    diagnostic = ('codex exited with status 1:\nrun=$(mktemp -d "$root/run.XXXXXXXX")\\n'
+                  'trap "rm -rf $run" EXIT\\n'
+                  'rejected: rm -f style commands are not permitted')
+    return [
+        dict(common, type="backend_event", backendEventChannel="lifecycle", backendEventType="stop"),
+        dict(common, type="session_completed", status="failed", exitCode=1),
+        dict(sessionId=common["sessionId"], failureKind="adapterFailure", target=name,
+             persistedSession=True, status="failed", exitCode=1, error=diagnostic),
+    ]
+
+
+def check_scratch_retry(root, name):
+    events = refused(name)
+    assert queue.scratch_retry(name, events) == (name+"-session-12", "design-review")
+    assert queue.scratch_retry(name, events[:-1]) is None
+    for index, field, value in [
+        (1, "status", "cancelled"), (2, "sessionId", "different"),
+        (2, "persistedSession", False), (2, "target", "wrong"),
+        (2, "error", "permission denied"),
+        (2, "error", events[-1]["error"].replace("$run", "odin")),
+        (2, "error", events[-1]["error"].replace("$run", "$run/other")),
+    ]:
+        bad = refused(name)
+        bad[index][field] = value
+        assert queue.scratch_retry(name, bad) is None
+
+    root.mkdir()
+    paths = []
+    def reject(args, **kw):
+        if args[2] != "run":
+            return subprocess.CompletedProcess(args, 0)
+        env = kw["env"]
+        path = Path(env["TMPDIR"])
+        assert path.is_dir() and path not in paths and env["TMP"] == env["TEMP"] == str(path)
+        paths.append(path)
+        if len(paths) == 2:
+            assert args[args.index("--entry-step") + 1] == "design-review"
+        assert len(paths) <= 2
+        for event in events:
+            print(json.dumps(event), file=kw["stdout"])
+        return subprocess.CompletedProcess(args, 1)
+
+    with mock.patch.object(queue.evidence, "prepare", return_value=".raven/example"), \
+            mock.patch.object(queue, "ROOT", root), mock.patch.object(queue, "materialize"), \
+            mock.patch.object(queue.subprocess, "run", reject):
+        try:
+            queue.main()
+            raise AssertionError("refusal accepted")
+        except SystemExit as exc:
+            assert "repeated rejected scratch cleanup" in str(exc)
+        finally:
+            queue.os.chdir(Path(__file__).resolve().parents[2])
+    assert len(paths) == 2 and not any(p.exists() for p in paths)
 
 
 if __name__ == "__main__":
