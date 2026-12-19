@@ -339,7 +339,7 @@ sh scripts/verify-design.sh runstore check
 [tasks."test:planhost"]
 description = "Check CLI and GraphQL plan admission, including loopback and zero-launch rejection cases"
 depends = ["noko:raven", "verify:packages"]
-run = "python -B odin/planhost/check.py"
+run = ["python -B odin/planhost/tests/test_build_gate.py", "python -B odin/planhost/check.py"]
 
 [tasks."test:runhost"]
 description = "Check durable CLI execution, crash recovery, cancellation and worker settlement"

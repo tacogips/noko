@@ -88,6 +88,8 @@ def run_logged(label, cmd, *, env=None, stdin_data=b"", timeout=120):
         code, out, err = p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired as e:
         code, out, err = -9, e.stdout or b"", (e.stderr or b"") + b"\nTIMEOUT\n"
+    except OSError as exc:
+        code, out, err = 127, b"", f"launch failed: {exc}\n".encode()
     log.write_bytes(b"$ " + " ".join(str(c) for c in cmd).encode() + b"\n--stdout--\n" + out +
                     b"\n--stderr--\n" + err + f"\n[exit {code}]\n".encode())
     say(f"  {'ok  ' if code == 0 else 'FAIL'} {label}: exit {code} log: {log}")
@@ -212,13 +214,33 @@ def serve_multi(binpath, label, serve_args, path, queries):
 
 
 def main():
+    try:
+        return differential()
+    finally:
+        shutil.rmtree(PRIVATE, ignore_errors=True)
+
+
+def differential():
     say(f"planhost checks: run directory {RUN}")
     say(f"temporary directory {PRIVATE}")
     binaries = {}
     for mode, flags in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
         b = RUN / f"noko-{mode}"
-        code, _, _ = run_logged(f"build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet", *flags, "-out:" + str(b)])
-        record(f"build-{mode}", code == 0 and b.exists(), f"exit {code}")
+        # Optimizing the full CLI can take longer than a single CLI probe.
+        code, _, err = run_logged(
+            f"build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet", *flags, "-out:" + str(b)],
+            timeout=900,
+        )
+        ready = code == 0 and b.is_file() and os.access(b, os.X_OK)
+        if err.endswith(b"\nTIMEOUT\n"):
+            reason = "timeout after 900s"
+        elif code == 127 and err.startswith(b"launch failed:"):
+            reason = err.decode(errors="replace").strip()
+        else:
+            reason = f"exit {code}" if code else "missing executable"
+        record(f"build-{mode}", ready, reason)
+        if not ready:
+            return summary()
         binaries[mode] = b
     binp = binaries["speed"]
 
@@ -568,6 +590,10 @@ def main():
     else:
         say("  SKIP loopback GraphQL: bind(127.0.0.1) is not permitted in this sandbox")
 
+    return summary()
+
+
+def summary():
     say("summary:")
     say(f"  checks run: {checked[0]}, failures: {len(failures)}")
     for f in failures:
@@ -576,7 +602,6 @@ def main():
     say("result: " + ("all differential cases passed" if code == 0 else
                       "INCOMPLETE (loopback bind blocked by sandbox)" if code == 3 else "FAILED"))
     (RUN / "summary.log").write_text("\n".join(lines) + "\n")
-    shutil.rmtree(PRIVATE, ignore_errors=True)
     return code
 
 
