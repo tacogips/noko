@@ -154,6 +154,15 @@ ROLES = {
 }
 
 
+USAGE_SCOPE = """For agentusage integration only, you may also edit production code and
+regression tests in odin/adapter, odin/aicli, odin/flowrun and odin/codexturn.
+Follow the reviewed contract through both linked CLI paths. Test accounting
+refusal with and without --usage, uncertain provider outcomes, settlement at
+the original ordinal and suppression of unverified answers. Preserve other
+packages' designs, proofs, approval records and verification gates.
+"""
+
+
 def materialize(pkg, definitions, reference):
     base = ROOT / ".riela/workflows/noko-flowrun"
     dest = definitions / ("noko-" + pkg)
@@ -169,6 +178,8 @@ def materialize(pkg, definitions, reference):
         out.write_text(json.dumps(obj, indent=2) + "\n")
     (dest / "prompts").mkdir(exist_ok=True)
     for name, text in ROLES.items():
+        if pkg == "agentusage" and name in ("implement", "test"):
+            text = USAGE_SCOPE + text
         (dest / "prompts" / (name + ".md")).write_text(
             (COMMON + JOBS[pkg] + "\n" + text).replace("PACKAGE", pkg).replace("TITLE", pkg.title())
             .replace("EVIDENCE_ROOT", reference))

@@ -59,6 +59,13 @@ def check():
                 assert "docs/migration/recovery-cases.md" in prompt
                 assert "EVIDENCE_ROOT" not in prompt
                 assert "odin/" + pkg in prompt and "PACKAGE" not in prompt
+                if pkg == "agentusage" and key in ("implement", "test"):
+                    assert "For agentusage integration only" in prompt
+                    for consumer in ("adapter", "aicli", "flowrun", "codexturn"):
+                        assert "odin/" + consumer in prompt
+                    assert "with and without --usage" in prompt
+                else:
+                    assert "For agentusage integration only" not in prompt
                 if pkg == "agentquota":
                     for route in ("Claude", "Codex", "Gemini", "Antigravity", "Muse", "Kiro"):
                         assert route in prompt
