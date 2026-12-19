@@ -768,3 +768,22 @@ refused_terminal_can_be_sealed_unknown_at_same_ordinal :: proc(t: ^testing.T) {
 	testing.expect_value(t, status, .Applied)
 	testing.expect_value(t, row.disposition, Disposition.Unknown)
 }
+
+@(test)
+refused_fractional_cost_preserves_prior_receipt :: proc(t: ^testing.T) {
+	l: Ledger
+	fresh(t, &l)
+	first := key1(1, .Claude_Code)
+	second := key1(2, .Codex)
+	testing.expect_value(t, reserve(&l, first), .Applied)
+	testing.expect_value(t, finish(&l, first, Receipt{sequence = 1, epoch = 1, disposition = .Success, mode = .Replace, usage = u_in(7)}), .Applied)
+	testing.expect_value(t, reserve(&l, second), .Applied)
+	tiny := agent.Usage{present = {.Cost_USD}, cost_usd = 1e-12}
+	testing.expect_value(t, finish(&l, second, Receipt{sequence = 1, epoch = 1, disposition = .Success, mode = .Replace, usage = tiny}), .Range)
+	receipt := Receipt{sequence = 1, epoch = 1, disposition = .Unknown, mode = .Discard}
+	testing.expect_value(t, finish(&l, second, receipt), .Applied)
+	testing.expect_value(t, finish(&l, second, receipt), .Duplicate)
+	row, status := read(&l, 1)
+	testing.expect_value(t, status, .Applied)
+	testing.expect_value(t, row.sums[int(Add_Field.Input)], u128(7))
+}
