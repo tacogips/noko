@@ -20,10 +20,9 @@ Only a completed session with a positive acceptance result advances.
 The queue gives each session its own scratch directory under the
 checkout-hashed run directory. Keep probes in TMPDIR and persistent evidence
 in Raven. The queue owns scratch cleanup. A failed Codex session whose final
-events identify a refused temporary-run cleanup trap gets one fresh attempt
-per package per queue invocation. The replacement session never executes the
+events identify a refused temporary-run cleanup trap gets fresh scratch on each retry. The replacement session never executes the
 refused command. Sol revisits the design and each approval and verification
-gate runs again. A second refusal stops the queue for inspection. Other
+gate runs again. Repeated refusals back off from 15 seconds to five minutes. Other
 adapter failures and unrelated paths do not qualify for that shortcut.
 
 An explicitly failed run_result is retried after a minute. On a missing

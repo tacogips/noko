@@ -309,7 +309,6 @@ def run_queue(base, lock):
 def run_package(base, lock, reference, pkg):
     pending = expired_entry(base, pkg, reconcile=True)
     delay = 15
-    recovered_scratch = False
     retry = (Path("odin") / pkg / "design.md").is_file() or any(base.glob(pkg + ".*/run.jsonl"))
     while True:
         run = Path(tempfile.mkdtemp(prefix=pkg + ".", dir=base))
@@ -341,11 +340,10 @@ def run_package(base, lock, reference, pkg):
         events = recovery.tail(log)
         if result.returncode == 1:
             if scratch_entry := scratch_retry(wf, events):
-                if recovered_scratch:
-                    raise SystemExit(f"repeated rejected scratch cleanup, inspect {log}")
-                recovered_scratch = True
                 pending = scratch_entry
-                print("Scratch cleanup refused. Retrying without deletion.", log, flush=True)
+                print("Scratch cleanup refused. Retrying without deletion in", delay, "seconds", log, flush=True)
+                time.sleep(delay)
+                delay = min(300, delay * 2)
                 continue
             pending = restart(wf, events)
             if pending:

@@ -152,24 +152,28 @@ def check_scratch_retry(root, name):
         path = Path(env["TMPDIR"])
         assert path.is_dir() and path not in paths and env["TMP"] == env["TEMP"] == str(path)
         paths.append(path)
-        if len(paths) == 2:
+        if len(paths) >= 2:
             assert args[args.index("--entry-step") + 1] == "design-review"
-        assert len(paths) <= 2
+        assert len(paths) <= 4
+        if len(paths) == 4:
+            print(json.dumps(dict(type="session_completed", status="cancelled")), file=kw["stdout"])
+            return subprocess.CompletedProcess(args, 1)
         for event in events:
             print(json.dumps(event), file=kw["stdout"])
         return subprocess.CompletedProcess(args, 1)
 
     with mock.patch.object(queue.evidence, "prepare", return_value=".raven/example"), \
             mock.patch.object(queue, "ROOT", root), mock.patch.object(queue, "materialize"), \
-            mock.patch.object(queue.subprocess, "run", reject):
+            mock.patch.object(queue.time, "sleep") as sleep, mock.patch.object(queue.subprocess, "run", reject):
         try:
             queue.main()
             raise AssertionError("refusal accepted")
         except SystemExit as exc:
-            assert "repeated rejected scratch cleanup" in str(exc)
+            assert str(exc) == "cancelled"
+            assert sleep.call_args_list == [mock.call(n) for n in (15, 30, 60)]
         finally:
             queue.os.chdir(Path(__file__).resolve().parents[2])
-    assert len(paths) == 2 and not any(p.exists() for p in paths)
+    assert len(paths) == 4 and not any(p.exists() for p in paths)
 
 
 if __name__ == "__main__":
