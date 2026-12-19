@@ -1,6 +1,5 @@
 """Materialize successive reviewed Riela jobs in the checkout's evidence directory."""
 from pathlib import Path
-from collections import deque
 import re
 import fcntl
 import json
@@ -10,6 +9,7 @@ import tempfile
 import time
 
 import evidence
+import recovery
 
 ROOT = Path(__file__).resolve().parents[2]
 JOBS = {
@@ -274,78 +274,98 @@ def scratch_retry(name, events):
     return sid, "design-revision" if step in ("design", "design-revision") else "design-review"
 
 
-def expired_entry(base, pkg):
+def expired_entry(base, pkg, *, reconcile=False):
     logs = list(base.glob(pkg + ".*/run.jsonl"))
     if not logs:
         return None
     latest = max(logs, key=lambda p: p.stat().st_mtime_ns)
-    with latest.open() as records:
-        tail = [json.loads(line) for line in deque(records, 4)]
-    return restart("noko-" + pkg, tail)
+    tail = recovery.tail(latest)
+    name = "noko-" + pkg
+    pending = restart(name, tail)
+    if not reconcile or pending:
+        return pending
+    last = tail[-1] if tail else {}
+    if last.get("result", {}).get("status") == "cancelled" or last.get("status") == "cancelled":
+        raise SystemExit("cancelled")
+    if last.get("type") != "run_result":
+        return recovery.reconcile(name, latest, reaped=(latest.parent / "reaped").is_file())
 
 
 def main():
     os.chdir(ROOT)
     base = ROOT / ".raven/durable"
     base.mkdir(parents=True, exist_ok=True)
-    lock = (base / "lock").open("a")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with (base / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run_queue(base, lock)
+
+
+def run_queue(base, lock):
     reference = evidence.prepare(base)
     for pkg in JOBS:
-        pending = expired_entry(base, pkg)
-        recovered_scratch = False
-        retry = (ROOT / "odin" / pkg / "design.md").is_file() or any(base.glob(pkg + ".*/run.jsonl"))
-        while True:
-            run = Path(tempfile.mkdtemp(prefix=pkg + ".", dir=base))
-            definitions = run / "definitions"
-            materialize(pkg, definitions, reference)
-            wf = "noko-" + pkg
-            args = [wf, "--workflow-definition-dir", str(definitions)]
-            subprocess.run(["riela", "workflow", "validate", *args], check=True)
+        run_package(base, lock, reference, pkg)
+
+
+def run_package(base, lock, reference, pkg):
+    pending = expired_entry(base, pkg, reconcile=True)
+    delay = 15
+    recovered_scratch = False
+    retry = (Path("odin") / pkg / "design.md").is_file() or any(base.glob(pkg + ".*/run.jsonl"))
+    while True:
+        run = Path(tempfile.mkdtemp(prefix=pkg + ".", dir=base))
+        definitions = run / "definitions"
+        materialize(pkg, definitions, reference)
+        wf = "noko-" + pkg
+        args = [wf, "--workflow-definition-dir", str(definitions)]
+        subprocess.run(["riela", "workflow", "validate", *args], check=True)
+        if pending:
+            old_session, entry = pending
+            print("Restarting after session", old_session, "at", entry, flush=True)
+            args.extend(["--entry-step", entry])
+            pending = None
+        elif retry:
+            args.extend(["--entry-step", "design-revision"])
+        retry = True
+        log = run / "run.jsonl"
+        print(pkg, log, flush=True)
+        # start.sh owns the checkout-hashed parent. The child only
+        # receives this session's private scratch, never a cleanup task.
+        with tempfile.TemporaryDirectory(prefix="run.", dir=os.environ["TMPDIR"],
+                                         ignore_cleanup_errors=True) as scratch, \
+                log.open("x") as out, (run / "err").open("x") as err:
+            result = subprocess.run(["riela", "workflow", "run", *args, "--max-steps", "800",
+                                     "--max-loop-iterations", "200", "--output", "jsonl"],
+                                    stdout=out, stderr=err, pass_fds=(lock.fileno(),),
+                                    env=dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch))
+        (run / "reaped").write_text(str(result.returncode) + "\n")
+        events = recovery.tail(log)
+        if result.returncode == 1:
+            if scratch_entry := scratch_retry(wf, events):
+                if recovered_scratch:
+                    raise SystemExit(f"repeated rejected scratch cleanup, inspect {log}")
+                recovered_scratch = True
+                pending = scratch_entry
+                print("Scratch cleanup refused. Retrying without deletion.", log, flush=True)
+                continue
+            pending = restart(wf, events)
             if pending:
-                old_session, entry = pending
-                print("Restarting after terminal session", old_session, "at", entry, flush=True)
-                args.extend(["--entry-step", entry])
-                pending = None
-            elif retry:
-                args.extend(["--entry-step", "design-revision"])
-            retry = True
-            log = run / "run.jsonl"
-            print(pkg, log, flush=True)
-            # start.sh owns the checkout-hashed parent. The child only
-            # receives this session's private scratch, never a cleanup task.
-            with tempfile.TemporaryDirectory(prefix="run.", dir=os.environ["TMPDIR"],
-                                             ignore_cleanup_errors=True) as scratch, \
-                    log.open("x") as out, (run / "err").open("x") as err:
-                result = subprocess.run(["riela", "workflow", "run", *args, "--max-steps", "800",
-                                         "--max-loop-iterations", "200", "--output", "jsonl"],
-                                        stdout=out, stderr=err,
-                                        env=dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch))
-            with log.open() as records:
-                events = [json.loads(line) for line in deque(records, 4)]
-            if result.returncode == 1:
-                if recovery := scratch_retry(wf, events):
-                    if recovered_scratch:
-                        raise SystemExit(f"repeated rejected scratch cleanup, inspect {log}")
-                    recovered_scratch = True
-                    pending = recovery
-                    print("Scratch cleanup refused. Retrying without deletion.", log, flush=True)
-                    continue
-                pending = restart(wf, events)
-                if pending:
-                    continue
-            last = events[-1] if events else {}
-            info = last.get("result", {})
-            if (result.returncode == 0 and last.get("type") == "run_result" and
-                info.get("workflowId") == wf and info.get("status") == "completed" and
-                info.get("exitCode") == 0 and info.get("rootOutput", {}).get("accepted") is True):
-                print("accepted", pkg, log, flush=True)
-                break
-            if info.get("status") not in ("failed", "cancelled"):
-                raise SystemExit(f"inspect nonterminal session before resuming {log}")
-            if info["status"] == "cancelled":
-                raise SystemExit("cancelled")
-            time.sleep(60)
+                continue
+        last = events[-1] if events else {}
+        info = last.get("result", {})
+        if (result.returncode == 0 and last.get("type") == "run_result" and
+            info.get("workflowId") == wf and info.get("status") == "completed" and
+            info.get("exitCode") == 0 and info.get("rootOutput", {}).get("accepted") is True):
+            print("accepted", pkg, log, flush=True)
+            break
+        if info.get("status") == "cancelled" or last.get("status") == "cancelled":
+            raise SystemExit("cancelled")
+        if last.get("type") != "run_result" or info.get("status") != "failed":
+            pending = recovery.reconcile(wf, log, reaped=True)
+            print("Recovered incomplete result", log, pending, flush=True)
+            time.sleep(delay)
+            delay = min(300, delay * 2)
+            continue
+        time.sleep(60)
 
 
 if __name__ == "__main__":

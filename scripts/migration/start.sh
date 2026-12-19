@@ -10,6 +10,7 @@ mise run noko:raven
 output=$(.raven/raven home)
 test "$output" -ef .raven || exit 1
 mise exec -- python -B scripts/migration/test_expiration.py
+mise exec -- python -B scripts/migration/test_recovery.py
 mise exec -- python -B scripts/migration/test_queue.py
 mise exec -- python -B scripts/migration/test_verify.py
 mise exec -- python -B scripts/migration/durable.py

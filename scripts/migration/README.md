@@ -24,10 +24,17 @@ events identify a refused temporary-run cleanup trap gets one fresh attempt
 per package per queue invocation. The replacement session never executes the
 refused command. Sol revisits the design and each approval and verification
 gate runs again. A second refusal stops the queue for inspection. Other
-adapter failures, unrelated paths and incomplete logs do not qualify.
+adapter failures and unrelated paths do not qualify for that shortcut.
 
-An explicitly failed run_result is retried after a minute. Cancellation
-or a missing final event requires inspection of the existing session.
+An explicitly failed run_result is retried after a minute. On a missing
+result or truncated final record, the queue checks the local Riela session
+and its execution lock. It waits while the lock is held, a status query
+fails or input is suspended. After a crash it confirms an unowned running
+session twice before restarting. A new attempt starts at design revision
+or design review, with increasing delays from 15 seconds to five minutes.
+Cancellation stops the queue. A missing session ID is recoverable only
+after the queue has reaped its own child. An identity mismatch requires
+inspection. A completed status alone never counts as acceptance.
 Check the log and live process before any restart. There is no automatic
 commit, merge or deployment. The coordinator verifies each candidate
 against the current migration branch and integrates it separately.
