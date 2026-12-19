@@ -1,0 +1,9 @@
+{
+  "agentSandbox": "workspace-write",
+  "id": "design-revision",
+  "executionBackend": "codex-agent",
+  "model": "gpt-6.2-sol",
+  "promptTemplateFile": "prompts/design-revision.md",
+  "variables": {},
+  "effort": "medium"
+}

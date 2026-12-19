@@ -45,7 +45,7 @@ def check():
             graph = json.loads((base / "workflow.json").read_text())
             nodes = {n["id"]: json.loads((base / n["nodeFile"]).read_text()) for n in graph["nodes"]}
             steps = {s["id"]: s for s in graph["steps"]}
-            for key, model in {"design": "gpt-6.3-astra", "design-review": "gpt-6.2-sol",
+            for key, model in {"design": "gpt-6.3-astra", "design-revision": "gpt-6.2-sol", "design-review": "gpt-6.2-sol",
                                "implement": "gpt-6.1-terra", "test": "gpt-6.1-terra",
                                "review": "gpt-6.2-sol"}.items():
                 assert nodes[key]["model"] == model
@@ -70,9 +70,11 @@ def check():
                     assert "Create missing Odin source files directly" not in prompt
             assert nodes["verify"]["command"]["arguments"][-1] == pkg
             assert graph["entryStepId"] == "design"
+            assert steps["design-revision"]["transitions"] == [{"toStepId": "design-review"}]
+            assert all(e["toStepId"] != "design" for step in graph["steps"] for e in step.get("transitions", []))
             for node, flag, yes, no in [("verify", "passed", "review", "implement"),
                                          ("review", "approved", "accepted", "implement"),
-                                         ("design-review", "approved", "proof-gate", "design")]:
+                                         ("design-review", "approved", "proof-gate", "design-revision")]:
                 assert [(e["label"], e["toStepId"]) for e in steps[node]["transitions"]] == [
                     (flag, yes), ("!(" + flag + ")", no)]
             print(wf, "valid")
@@ -82,6 +84,10 @@ def check():
         attempts = []
         def fake(args, **kw):
             if args[2] == "run":
+                if len(attempts) == 1:
+                    assert args[args.index("--entry-step") + 1] == "design-revision"
+                else:
+                    assert "--entry-step" not in args
                 attempts.append(args[3])
                 ok = len(attempts) > 1
                 data = dict(status="completed" if ok else "failed", exitCode=0 if ok else 1,

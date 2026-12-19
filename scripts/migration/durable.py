@@ -120,6 +120,9 @@ Work through failures within your assigned role. Only the command and review gat
 ROLES = {
     "design": """Astra: write design.md with concrete interfaces, invariants, failure order,
     resource bounds, ownership and integration tests. Resolve review findings. No code.""",
+    "design-revision": """Sol 6.2: revise the current design.md and its proofs in response
+    to the latest review or verification failures. Retain correct decisions. Do not
+    change production code, tests or approvals. Return a summary of the corrections.""",
     "design-review": """Sol 6.2: independently review design, write design-review.md starting
     APPROVED only on acceptance. On approval author proofs/TITLE.lean with meaningful
     general theorems and no postulates or sorry. Check .raven/noko-PACKAGE-record.log
@@ -203,7 +206,9 @@ def restart(name, events):
     entry = end.get("currentStepId")
     if not entry or any(e.get("currentStepId") != entry for e in (step, budget)):
         return
-    if entry in ("design", "design-review"):
+    if entry == "design":
+        return session, "design-revision"
+    if entry in ("design-revision", "design-review"):
         return session, entry
     # Each Riela session needs its own approved digest. A fresh design
     # review and proof-gate must precede further implementation or checks.
@@ -230,6 +235,7 @@ def main():
     reference = evidence.prepare(base)
     for pkg in JOBS:
         pending = expired_entry(base, pkg)
+        retry = (ROOT / "odin" / pkg / "design.md").is_file() or any(base.glob(pkg + ".*/run.jsonl"))
         while True:
             run = Path(tempfile.mkdtemp(prefix=pkg + ".", dir=base))
             definitions = run / "definitions"
@@ -242,6 +248,9 @@ def main():
                 print("Continuing expired session", old_session, "at", entry, flush=True)
                 args.extend(["--entry-step", entry])
                 pending = None
+            elif retry:
+                args.extend(["--entry-step", "design-revision"])
+            retry = True
             log = run / "run.jsonl"
             print(pkg, log, flush=True)
             with log.open("x") as out, (run / "err").open("x") as err:

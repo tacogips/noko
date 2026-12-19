@@ -23,8 +23,8 @@ def expired(entry):
 
 class Expiration(unittest.TestCase):
     def test_resume(self):
-        for entry in ("implement", "test", "design", "design-review", "proof-gate", "proof-recheck", "verify", "review", "accepted"):
-            expected = "design" if entry == "design" else "design-review"
+        for entry in ("implement", "test", "design", "design-revision", "design-review", "proof-gate", "proof-recheck", "verify", "review", "accepted"):
+            expected = "design-revision" if entry in ("design", "design-revision") else "design-review"
             events = expired(entry)
             self.assertEqual(durable.restart("noko-flowplan", events), ("noko-flowplan-session-2", expected))
             events[-1] = dict(type="session_failure", sessionId=events[0]["sessionId"], exitCode=1,
