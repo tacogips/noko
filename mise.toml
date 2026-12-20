@@ -103,11 +103,11 @@ run = "python cli/build_paths.py --migrate"
 [tasks."build:cli"]
 depends = ["builds:prepare"]
 description = "Build bin/raven and its alias links from cli/ (clean-checkout bootstrap)"
-sources = ["cli/*.odin", "cli/build_paths.py"]
+sources = ["vendor/raven/cli/*.odin", "vendor/raven/ir/args/*.odin", "vendor/raven/cli/run_dir.py", "vendor/raven/cli/raven-builds.md", "cli/build_paths.py"]
 outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint"]
 run = [
-  "odin build cli -out:cli/raven-boot",
-  "cli/raven-boot install bin",
+  "odin build cli -out:.raven/raven-boot",
+  ".raven/raven-boot install bin",
 ]
 
 [tasks."build:ir"]
@@ -130,12 +130,13 @@ rmdir "$work"
 '''
 
 [tasks."test:miko"]
-depends = ["builds:prepare", "verify:packages"]
+depends = ["builds:prepare", "verify:packages", "noko:raven"]
 description = "Verify the pinned Miko process boundary offline without provider credentials"
+shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 mkdir -p .raven
-work=$(mktemp -d "$PWD/.raven/noko-miko.XXXXXXXX")
+work="$RAVEN_RUN_DIR"
 mkdir "$work/ok" "$work/ignore_term"
 odin build vendor/miko/claude/tests/fixture -vet -out:"$work/fake claude"
 for mode in none speed; do
@@ -179,12 +180,13 @@ fi
 '''
 
 [tasks."test:adapter-consumer"]
-depends = ["builds:prepare"]
+depends = ["builds:prepare", "noko:raven"]
 description = "Check CLI parsing, authorization and Miko process effects together"
+shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 mkdir -p .raven
-work=$(mktemp -d "$PWD/.raven/noko-host.XXXXXXXX")
+work="$RAVEN_RUN_DIR"
 for mode in none speed; do
   odin build tests/adapter_consumer -vet -vet-packages:main -o:"$mode" -out:"$work/host"
   python tests/adapter_consumer/check.py "$work/host"
@@ -245,10 +247,11 @@ sh scripts/check-noko.sh flowgraph
 [tasks."test:flowapi"]
 description = "Verify the read-only workflow server, including authenticated loopback and slow clients"
 depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 sh scripts/verify-design.sh flowapi
-work=$(mktemp -d .raven/noko-flowapi-native.XXXXXXXX)
+work="$RAVEN_RUN_DIR"
 odin test odin/flowapi -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -custom-attribute:raven_checked,raven_wrap -out:"$work/native"
 python -B odin/flowapi/check.py
 '''
@@ -261,11 +264,12 @@ run = "python -B odin/flowrun/check.py --no-write-tests-md"
 [tasks."test:flowplan"]
 description = "Verify compiled plans, local execution and replay against the independent workflow runner"
 depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 sh scripts/verify-design.sh flowplan check
 home=$(.raven/raven home)
-work=$(mktemp -d "$home/flowplan-native.XXXXXXXX")
+work="$RAVEN_RUN_DIR"
 for mode in none speed; do
   odin test odin/flowplan -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode"
 done
@@ -284,10 +288,11 @@ run = ["python -B tests/agentpolicy_paths.py", "python -B odin/agentpolicy/check
 [tasks."test:agentquota"]
 description = "Verify quota admission, isolated provider adapters and process cleanup"
 depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 sh scripts/verify-design.sh agentquota check
-work=$(mktemp -d "$(.raven/raven home)/agentquota-native.XXXXXXXX")
+work="$RAVEN_RUN_DIR"
 for mode in none speed; do
   odin test odin/agentquota -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode"
 done
@@ -302,13 +307,14 @@ sh scripts/verify-design.sh agentquota check
 [tasks."test:runstate"]
 description = "Verify durable ticket recovery, interrupted commits and the replay contract"
 depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 sh scripts/verify-design.sh runstate check
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/runstate/replay --require odin/runstate --require vendor/raven/quint-odin
-work=$(mktemp -d .raven/runstate-native.XXXXXXXX)
+work="$RAVEN_RUN_DIR"
 for mode in none speed; do
   odin test odin/runstate -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode"
 done
@@ -321,13 +327,14 @@ sh scripts/verify-design.sh runstate check
 [tasks."test:runstore"]
 description = "Verify durable journal ownership, interruption recovery and replay against real files"
 depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 sh scripts/verify-design.sh runstore check
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/runstore --require odin/runstate --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/runstore/replay --require odin/runstore --require vendor/raven/quint-odin
-work=$(mktemp -d .raven/runstore-native.XXXXXXXX)
+work="$RAVEN_RUN_DIR"
 for mode in none speed; do
   odin test odin/runstore -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode"
 done
@@ -382,10 +389,11 @@ sh scripts/verify-design.sh runhost check
 
 [tasks."test:tui"]
 depends = ["noko:raven"]
+shell = ".raven/raven builds run -- sh -e -c"
 run = """
 set -eu
 home=$(.raven/raven home)
-d=$(mktemp -d "${home:?}/tui.XXXXXXXX")
+d="$RAVEN_RUN_DIR"
 odin build odin/cmd/noko -vet -vet-packages:main,tui -out:"$d/noko"
 python -B tests/tui.py "$d/noko" "$d/store"
 """
