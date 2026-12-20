@@ -5,6 +5,18 @@ import fr "../flowrun"
 import "core:sys/posix"
 import "core:testing"
 
+Committed_Check_Fixture :: struct { root: posix.FD, replaced: bool }
+committed_reject_check :: proc "contextless" (ctx: rawptr) -> bool {return false}
+committed_replace_check :: proc "contextless" (ctx: rawptr) -> bool {
+ fixture := cast(^Committed_Check_Fixture)ctx
+ if posix.renameat(fixture.root, "0000000000000007/journal", fixture.root, "0000000000000007/held") != .OK {return false}
+ fd := posix.openat(fixture.root, "0000000000000007/journal", {.CREAT, .EXCL, .RDWR}, transmute(posix.mode_t)u16(0o600))
+ if fd < 0 {return false}
+ posix.close(fd)
+ fixture.replaced = true
+ return true
+}
+
 @(test)
 create_early_failure_clears_only_provisional_output :: proc(t: ^testing.T) {
  out := new(rs.Workspace)
@@ -89,6 +101,29 @@ create_selects_initial_image_and_fences_reuse :: proc(t: ^testing.T) {
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.unlinkat(root, "0000000000000007/journal", {})
  testing.expect(t, result.revision == 1 && stamp.revision == 1 && owner.workspace == a)
+ read_header, read_summary, read_status := committed(i32(root), 7)
+ testing.expect(t, read_status.reason == .None && read_status.revision == 1 && read_header == h && read_summary.revision == 1 && read_summary.digest == result.digest && read_summary.terminal == (rs.Terminal{}))
+ run_policy_dir := posix.openat(root, "0000000000000007", {.DIRECTORY})
+ if !testing.expect(t, run_policy_dir >= 0) {return}
+ if !testing.expect(t, posix.fchmod(run_policy_dir, transmute(posix.mode_t)u16(0o777)) == .OK) {posix.close(run_policy_dir); return}
+ policy_header, policy_summary, policy_status := committed(i32(root), 7)
+ restored_mode := posix.fchmod(run_policy_dir, transmute(posix.mode_t)u16(0o700))
+ posix.close(run_policy_dir)
+ if !testing.expect(t, restored_mode == .OK) {return}
+ testing.expect(t, policy_status.reason == .Policy && policy_status.revision == 0 && policy_header == (rs.Header{}) && policy_summary == (Summary{}))
+ read_header, read_summary, read_status = committed(i32(root), 7)
+ testing.expect(t, read_status.reason == .None && read_status.revision == 1 && read_header == h && read_summary.revision == 1 && read_summary.digest == result.digest && read_summary.terminal == (rs.Terminal{}))
+ rejected_header, rejected_summary, rejected_status := committed(i32(root), 7, committed_reject_check)
+ testing.expect(t, rejected_status.reason == .Ownership_Lost && rejected_status.revision == 0 && rejected_header == (rs.Header{}) && rejected_summary == (Summary{}))
+ fixture := Committed_Check_Fixture{root = root}
+ replaced_header, replaced_summary, replaced_status := committed(i32(root), 7, committed_replace_check, &fixture)
+ if fixture.replaced {posix.unlinkat(root, "0000000000000007/journal", {}); posix.renameat(root, "0000000000000007/held", root, "0000000000000007/journal")}
+ testing.expect(t, fixture.replaced && replaced_status.reason == .Ownership_Lost && replaced_status.revision == 0 && replaced_header == (rs.Header{}) && replaced_summary == (Summary{}))
+ missing_header, missing_summary, missing_status := committed(i32(root), 8)
+ testing.expect(t, missing_status.reason == .Missing && missing_header == (rs.Header{}) && missing_summary == (Summary{}) && missing_status.revision == 0)
+ incomplete_header, incomplete_summary, incomplete_status := committed(i32(root), 9)
+ testing.expect(t, incomplete_status.reason == .Incomplete && incomplete_status.revision == 0 && incomplete_header == (rs.Header{}) && incomplete_summary == (Summary{}))
+
  initial_resolution, initial_status := resolve_initial(&owner, token, h.identity, result.digest)
  testing.expect(t, initial_status.reason == .None && initial_resolution == .Selected && initial_status.revision == 1)
  bad_initial := result.digest

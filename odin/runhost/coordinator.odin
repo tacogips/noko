@@ -175,7 +175,10 @@ do_append :: proc(
 		s.head = s.scratch
 		s.scratch = old_head
 		s.stamp = successor
-		_ = publish_receipt(s)
+		if reason := publish_receipt(s); reason != .None {
+			set_store_error(s.out, reason, .Acknowledge)
+			return .Error, result
+		}
 		switch record.event.op {
 		case .Reserve: hit_barrier(s, .After_Reserve)
 		case .Dispatch: hit_barrier(s, .After_Dispatch)
@@ -544,7 +547,8 @@ drive :: proc(s: ^Session, out: ^Report) {
 		}
 		if adv == .Idle {
 			sample2, lost2 := current_sample(s)
-			_ = advance(s, sample2, {event = {op = .Stop, reason = .Internal}}, lost2)
+			stop_adv := advance(s, sample2, {event = {op = .Stop, reason = .Internal}}, lost2)
+			if stop_adv == .Error || stop_adv == .Unknown {return}
 			if is_terminal(s) {
 				fill_view(s, out)
 				return

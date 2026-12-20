@@ -20,9 +20,27 @@ committed :: proc(root: i32, id: u64, final_check: Cancel_Check = nil, ctx: rawp
  raw: [17]u8
  copy(raw[:16], name[:])
  path := cstring(&raw[0])
+ before_name: Metadata
+ found_name := false
+ for attempt in 0..=16 {
+  entry: posix.stat_t
+  if posix.fstatat(posix.FD(root), path, &entry, {.SYMLINK_NOFOLLOW}) == .OK {
+   before_name, found_name = stat_metadata(entry)
+   if !found_name {status.reason = .Policy; return}
+   break
+  }
+  err := io_errno()^
+  if err == 2 {status.reason = .Missing; return}
+  if err != 4 || attempt == 16 {status.reason = .IO; return}
+ }
+ if !found_name {status.reason = .IO; return}
+ if !private_metadata(before_name, .Directory, meta.device, uid, true) {status.reason = .Policy; return}
  dir := posix.openat(posix.FD(root), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
  if dir < 0 {status.reason = checked_open_error(io_errno()^, true); return}
  defer posix.close(dir)
+ opened, opened_ok := fd_metadata(i32(dir))
+ if !opened_ok {status.reason = .IO; return}
+ if !same_inode(before_name, opened) {status.reason = .Ownership_Lost; return}
  reason := named_binding_reason(root, i32(dir), path, .Directory, meta.device, uid)
  if reason != .None {status.reason = reason; return}
  fd, image_reason := open_selected_image(i32(dir), meta.device, uid)

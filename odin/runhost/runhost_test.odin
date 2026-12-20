@@ -581,11 +581,12 @@ barrier_ordering_literal_run :: proc(t: ^testing.T) {
 	code := execute(req, platform, context.allocator, &out)
 	testing.expect(t, code == 0 && out.kind == .View_Report && out.view.has_terminal &&
 		out.view.terminal.cause == .Succeeded)
+	ib := bar_index(&bp, .Before_Initial_Receipt)
 	ic := bar_index(&bp, .After_Create)
 	ir := bar_index(&bp, .After_Reserve)
 	id := bar_index(&bp, .After_Dispatch)
 	irc := bar_index(&bp, .After_Receipt_Commit)
-	testing.expect(t, ic >= 0 && ir > ic && id > ir && irc > id)
+	testing.expect(t, ib >= 0 && ic > ib && ir > ic && id > ir && irc > id)
 	// Literal steps never stage result blobs.
 	testing.expect(t, bar_index(&bp, .After_Result_Sync) < 0)
 }
@@ -915,4 +916,65 @@ allocation_failure_run_and_reopen_paths :: proc(t: ^testing.T) {
 		testing.expect(t, code2 == 0 ||
 			out2.kind == .Error || out2.kind == .Structural_Report)
 	}
+}
+
+Receipt_Failure_Ctx :: struct {
+ bar: Bar_Ctx,
+ root: string,
+ obstructed: bool,
+}
+
+receipt_failure_barrier :: proc(ctx: rawptr, point: Barrier_Point) {
+ c := cast(^Receipt_Failure_Ctx)ctx
+ bar_hit(&c.bar, point)
+ if point == .Before_Initial_Receipt {
+  path: [posix.PATH_MAX + 1]u8
+  n := copy(path[:], c.root)
+  n += copy(path[n:], "/h-000000000000004d/receipt")
+  path[n] = 0
+  c.obstructed = posix.mkdir(cast(cstring)raw_data(path[:]), transmute(posix.mode_t)u16(0o700)) == .OK
+ }
+}
+
+@(test)
+initial_receipt_failure_preserves_committed_state :: proc(t: ^testing.T) {
+ tmpl: [posix.PATH_MAX + 1]u8
+ root := fixture_store(t, &tmpl, "/rh-receipt-failure-XXXXXX")
+ c := Receipt_Failure_Ctx{root = root}
+ platform := Platform{ctx = &c, write = bar_write, snapshot = bar_snapshot,
+  arm = fake_arm, disarm = fake_disarm, signalled = fake_signalled,
+  wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+  barrier = receipt_failure_barrier}
+ req, kind := parse_request("run", {"--store", root, "--run-id", "77", "wf.json"})
+ testing.expect(t, kind == .Ok)
+ fa: Fail_Alloc_RH
+ a := mem.Allocator{procedure = fail_alloc_rh, data = &fa}
+ out: Report
+ code := execute(req, platform, a, &out)
+ testing.expect(t, c.obstructed && code == 1 && fa.live == 0)
+ testing.expect(t, out.kind == .Error && report_code(&out) == "io_acknowledge")
+ testing.expect(t, render_report(&out, platform, a) == 1 && fa.live == 0)
+ testing.expect(t, c.bar.cap.out_n == 0 && string(c.bar.cap.err_buf[:c.bar.cap.err_n]) == "noko: workflow run: io_acknowledge\n")
+ status, skind := parse_request("status", {"--store", root, "--run-id", "77"})
+ testing.expect(t, skind == .Ok)
+ view: Report
+ testing.expect(t, execute(status, platform, a, &view) == 0 && fa.live == 0)
+ testing.expect(t, view.kind == .View_Report && view.view.revision == 1 && view.view.used == 0 && view.view.active_count == 0 && view.view.receipt_count == 0)
+ root_fd, _, _, open_reason := walk_root(root)
+ if testing.expect(t, open_reason == .None) {
+  defer close_fd(root_fd)
+  host, host_reason := open_named_dir(root_fd, "h-000000000000004d")
+  if testing.expect(t, host_reason == .None) {
+   defer close_fd(host)
+   name: [18]u8
+   copy(name[:2], "t-")
+   digits := "0123456789abcdef"
+   v := u64(posix.getpid()) << 32
+   for i in 0 ..< 16 {name[17-i] = digits[int(v & 15)]; v >>= 4}
+   exists, uncertain := entry_exists(host, string(name[:]))
+   testing.expect(t, !exists && !uncertain)
+  }
+ }
+ _, reason := session_read(root, 77)
+ testing.expect(t, reason != .None)
 }

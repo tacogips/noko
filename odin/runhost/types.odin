@@ -161,6 +161,7 @@ Barrier_Point :: enum u8 {
 	After_Dispatch,
 	After_Result_Sync,
 	After_Receipt_Commit,
+	Before_Initial_Receipt,
 }
 
 // Borrowed effect context. Production binds the native Darwin operations;

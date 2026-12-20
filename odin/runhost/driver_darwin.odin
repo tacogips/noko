@@ -42,6 +42,7 @@ when RUNHOST_DRIVER {
 		case .After_Dispatch: return "after_dispatch"
 		case .After_Result_Sync: return "after_result_sync"
 		case .After_Receipt_Commit: return "after_receipt_commit"
+		case .Before_Initial_Receipt: return "before_initial_receipt"
 		}
 		return ""
 	}

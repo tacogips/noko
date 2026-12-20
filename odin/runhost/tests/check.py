@@ -397,6 +397,51 @@ def run_cases():
           f"fanout join preserves authored order: {v.get('terminal')}")
     check(len(c3.launches()) == 2, "fanout launched each item once")
 
+    # A committed completion must report publication failure while joining
+    # the still-running sibling, without dispatching any further work.
+    cc = Case()
+    cc.script([
+        {"prompt": "left", "action": "gate", "key": "L", "text": "left-out"},
+        {"prompt": "right", "action": "gate", "key": "R", "text": "right-out"},
+    ])
+    queued_fanout = wf(
+        [lit("seed", "go"), node("ag", "agent"), node("cp", "pass")],
+        [step("start", "seed"), step("each", "ag"), step("end", "cp")],
+        [fanout("start", "each", "end", ["left", "right", "queued"], 2)],
+    )
+    ff = cc.write_wf(queued_fanout)
+    p = spawn(["workflow", "run", "--store", str(cc.store), "--run-id", "172", *cc.grant(), str(ff)])
+    check(wait_for(cc.home / "launch-L") and wait_for(cc.home / "launch-R"),
+          "publication failure fixture launches both siblings")
+    left_pid = launch_pid(cc.home, "L")
+    host = cc.store / ("h-%016x" % 172)
+    receipt = host / "receipt"
+    # The running host holds the journal lock. Its published receipt records
+    # the last committed revision without opening a competing store reader.
+    receipt_bytes = receipt.read_bytes()
+    before_revision = int.from_bytes(receipt_bytes[240:248], "little")
+    check(len(receipt_bytes) >= 248 and before_revision > 0,
+          "read published revision before completion")
+    receipt.unlink()
+    receipt.mkdir()
+    (cc.home / "release-R").touch()
+    code, out, serr = finish(p)
+    check((code, out, serr) == (1, "", err("run", "io_acknowledge")),
+          f"completion publication failure is reported: {code} {out!r} {serr!r}")
+    check(pid_gone(left_pid) and len(cc.launches()) == 2,
+          "publication failure joins live sibling without further launches")
+    status = run(["workflow", "status", "--store", str(cc.store), "--run-id", "172"])
+    view = cc.view(status.stdout) if status.returncode == 0 else {}
+    check(status.returncode == 0 and before_revision > 0
+          and int(view.get("revision", "0")) == before_revision + 1
+          and view.get("used") == "3" and len(view.get("active", [])) == 1
+          and any(x.get("phase") == "dispatched" for x in view.get("active", []))
+          and any(x.get("disposition") == "success" for x in view.get("receipts", [])),
+          f"committed completion and dispatched sibling remain readable: {view} {status.stderr!r}")
+    session = run(["session", "status", "172", "--store", str(cc.store)])
+    check(session.returncode == 1 and session.stdout == "" and "unavailable" in session.stderr
+          and not list(host.glob("t-*")), "failed completion leaves no usable receipt or staging file")
+
     # ---- C/B: crash after dispatch -> ambiguous, never relaunched -------
     c4 = Case()
     c4.script([{"prompt": "ask", "action": "gate", "key": "K", "text": "green"}])
@@ -1042,14 +1087,72 @@ def run_cases():
 
         # after create: revision 1, nothing charged, resume completes
         cc = crash_case("after_create", 70, LITERAL_FANOUT)
+        receipt = cc.store / "h-0000000000000046" / "receipt"
+        earlier_receipt = receipt.read_bytes()
         r, v = status_view(cc, 70)
         check(r.returncode == 0 and v.get("revision") == "1" and v.get("used") == "0"
               and v.get("active") == [] and v.get("terminal") is None,
               f"crash after create leaves bare revision 1: {v} {r.stderr!r}")
+        initial_session = run(["session", "status", "70", "--store", str(cc.store)])
+        check(initial_session.returncode == 0,
+              f"original receipt is accepted at revision 1: {initial_session.stderr!r}")
         r = run(["workflow", "resume", "--store", str(cc.store), "--run-id", "70"])
         v = cc.view(r.stdout) if r.stdout.startswith("{") else {}
         check(r.returncode == 0 and v.get("terminal", {}).get("cause") == "succeeded",
               f"resume after create crash completes: {r.returncode} {r.stderr!r}")
+
+        # The public session view is bound to the committed workflow head.
+        session_args = ["session", "status", "70", "--store", str(cc.store)]
+        status_args = ["workflow", "status", "--store", str(cc.store), "--run-id", "70"]
+        def storage_image():
+            paths = [cc.store, *sorted(cc.store.rglob("*"))]
+            return [(str(p.relative_to(cc.store)), p.lstat().st_mode,
+                     p.lstat().st_ino, p.lstat().st_mtime_ns,
+                     os.readlink(p) if p.is_symlink() else
+                     p.read_bytes() if p.is_file() else None) for p in paths]
+
+        before = storage_image()
+        status = run(status_args)
+        session_json = run(session_args + ["--output", "json"])
+        session_text = run(session_args)
+        view = cc.view(status.stdout) if status.returncode == 0 else {}
+        projection = json.loads(session_json.stdout).get("session", {}) if session_json.returncode == 0 else {}
+        check(status.returncode == session_json.returncode == session_text.returncode == 0
+              and not status.stderr and not session_json.stderr and not session_text.stderr
+              and projection.get("sessionId") == "70"
+              and all(projection.get(k) == view.get(k) for k in ("revision", "digest", "definition", "terminal"))
+              and all(str(projection.get(k)) in session_text.stdout for k in ("sessionId", "revision", "digest"))
+              and storage_image() == before,
+              f"matching session and workflow head are read-only: {projection} {view}")
+        saved_receipt = receipt.read_bytes()
+        valid_target = cc.dir / "valid-receipt"
+        valid_target.write_bytes(saved_receipt)
+        valid_target.chmod(0o600)
+        for case in ("missing", "corrupt", "symlink", "unsafe mode", "earlier"):
+            receipt.unlink()
+            if case == "corrupt":
+                receipt.write_bytes(saved_receipt[:-1] + bytes([saved_receipt[-1] ^ 1]))
+            elif case == "symlink":
+                receipt.symlink_to(valid_target)
+            elif case == "unsafe mode":
+                receipt.write_bytes(saved_receipt)
+                receipt.chmod(0o644)
+            elif case == "earlier":
+                receipt.write_bytes(earlier_receipt)
+                receipt.chmod(0o600)
+            before = storage_image()
+            for output in ([], ["--output", "json"]):
+                rejected = run(session_args + output)
+                check((rejected.returncode, rejected.stdout, rejected.stderr) ==
+                      (1, "", "noko session: error: confirmed receipt unavailable\n"),
+                      f"{case} receipt rejected: {rejected.returncode} {rejected.stderr!r}")
+            current = run(status_args)
+            check(current.returncode == 0 and current.stdout == status.stdout and not current.stderr
+                  and storage_image() == before, f"{case} receipt leaves workflow head and storage unchanged")
+            if receipt.is_symlink() or receipt.exists():
+                receipt.unlink()
+            receipt.write_bytes(saved_receipt)
+            receipt.chmod(0o600)
 
         # after Reserve: reserved entry persisted; resume replaces and completes
         cc = crash_case("after_reserve", 71, LITERAL_FANOUT)
@@ -1063,6 +1166,35 @@ def run_cases():
         check(r.returncode == 0 and v.get("terminal", {}).get("cause") == "succeeded"
               and v.get("used") == "4",
               f"resume after Reserve crash completes without extra charge: {v.get('used')} {r.stderr!r}")
+
+        # A real rename failure during committed recovery retains the new head.
+        cc = crash_case("after_reserve", 171, LITERAL_FANOUT)
+        host = cc.store / ("h-%016x" % 171)
+        receipt = host / "receipt"
+        receipt.unlink()
+        receipt.mkdir()
+        before_r, before = status_view(cc, 171)
+        r = run(["workflow", "resume", "--store", str(cc.store), "--run-id", "171"])
+        check((r.returncode, r.stdout, r.stderr) == (1, "", err("resume", "io_acknowledge")),
+              f"recovery receipt rename failure is reported: {r.returncode} {r.stdout!r} {r.stderr!r}")
+        after_r, after = status_view(cc, 171)
+        check(before_r.returncode == 0 and after_r.returncode == 0
+              and int(after.get("revision", "0")) == int(before.get("revision", "0")) + 1
+              and after.get("used") == before.get("used") == "1"
+              and all(x.get("phase") != "dispatched" for x in after.get("active", [])),
+              f"recovery commits once without dispatch or charge: {before} -> {after}")
+        check(not list(host.glob("t-*")), "failed recovery removes receipt staging file")
+        session = run(["session", "status", "171", "--store", str(cc.store)])
+        check(session.returncode == 1 and session.stdout == "" and "unavailable" in session.stderr,
+              f"obstructed recovery receipt is unavailable: {session.returncode} {session.stderr!r}")
+        receipt.rmdir()
+        r = run(["workflow", "resume", "--store", str(cc.store), "--run-id", "171"])
+        v = cc.view(r.stdout) if r.stdout.startswith("{") else {}
+        check(r.returncode == 0 and v.get("used") == "4"
+              and v.get("terminal", {}).get("cause") == "succeeded",
+              f"recovery resumes without a second charge: {v} {r.stderr!r}")
+        session = run(["session", "status", "171", "--store", str(cc.store)])
+        check(session.returncode == 0, f"resumed recovery publishes receipt: {session.stderr!r}")
 
         # after Dispatch (literal): dispatched freezes ambiguous on resume
         cc = crash_case("after_dispatch", 72, LITERAL_FANOUT)
