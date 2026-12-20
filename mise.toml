@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:agentquota", "test:agentpolicy", "test:tui"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:tui"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -128,6 +128,11 @@ mv -f "$work/raven" .raven/raven
 rmdir "$work"
 .raven/raven self-link .raven
 '''
+
+[tasks."test:agentusage"]
+depends = ["noko:raven"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = "python odin/agentusage/check.py"
 
 [tasks."test:miko"]
 depends = ["builds:prepare", "verify:packages", "noko:raven"]
