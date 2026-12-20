@@ -12,7 +12,8 @@ import time
 from pathlib import Path
 
 exe, store = sys.argv[1:]
-assert b"noko tui --help" in subprocess.check_output([exe, "--help"])
+for level in (["--help"], ["-h"], ["ai", "--help"], ["ai", "run", "--help"]):
+    assert subprocess.check_output([exe, *level]).count(b"noko tui --help") == 1
 assert b"--run-id" in subprocess.check_output([exe, "tui", "--help"])
 Path(store).mkdir(mode=0o700)
 args = ['--store', store, '--run-id', '1']

@@ -10,7 +10,7 @@ import phcli "../../planhost/cli"
 import pdfcli "../../pdfcli"
 import runhost "../../runhost"
 
-DISCOVERY :: "\nmore commands:\n  noko pdf --help    read-only local PDF inspection (info, pages, text)\n"
+DISCOVERY :: "\n  noko tui --help    inspect a saved run in the terminal\n\nmore commands:\n  noko pdf --help    read-only local PDF inspection (info, pages, text)\n"
 
 main :: proc() {
 	args := os.args
@@ -54,11 +54,6 @@ main :: proc() {
 			tail = args[1:] // never slice an empty argv
 		}
 		if aicli.decide(tail, items[:]).kind == .Help {
-			if len(tail) == 1 && tail[0] == "--help" {
-				if !pdfcli.write_all(.Out, "\n  noko tui --help    inspect a saved workflow run\n") {
-					os.exit(1)
-				}
-			}
 			if !pdfcli.write_all(.Out, DISCOVERY) {
 				_ = pdfcli.write_all(.Err, "noko: error: writing the result failed\n")
 				code = 1
