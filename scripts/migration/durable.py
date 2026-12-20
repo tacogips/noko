@@ -154,7 +154,7 @@ ROLES = {
     Riela command nodes run both Odin modes, Raven, replay and check.py.""",
     "review": """Sol 6.2: inspect full sources, design, reference behavior and fresh
     .raven/noko-PACKAGE-check.log evidence. Reject incomplete behavior, disconnected
-    models, no-op checks, missing gates or regressions. Write review.md with findings.
+    models, no-op checks, missing gates or regressions when they meet the policy above. Write review.md with findings.
     Return when.approved and payload.findings. No implementation edits.""",
 }
 
@@ -170,6 +170,20 @@ packages' designs, proofs, approval records and verification gates.
 
 def materialize(pkg, definitions, reference):
     base = ROOT / ".riela/workflows/noko-flowrun"
+    policies = []
+    for role in ("design-review", "review"):
+        path = base / "prompts" / (role + ".md")
+        try:
+            policy = path.read_text().partition("\n\n")[0]
+        except OSError as exc:
+            raise ValueError(f"Cannot read mandatory review policy {path}: {exc}") from exc
+        if not policy.startswith("Review only critical or high-impact issues (P0/P1)") or any(
+            marker not in policy for marker in ("evidence tied to the current change", "mandatory check is absent", "On re-review")
+        ):
+            raise ValueError(f"Incomplete mandatory review policy: {path}")
+        if policies and policy != policies[0]:
+            raise ValueError(f"Inconsistent mandatory review policy: {path}")
+        policies.append(policy)
     dest = definitions / ("noko-" + pkg)
     for src in [base / "workflow.json", *sorted((base / "nodes").glob("*.json"))]:
         out = dest / src.relative_to(base)
@@ -185,9 +199,11 @@ def materialize(pkg, definitions, reference):
     for name, text in ROLES.items():
         if pkg == "agentusage" and name in ("implement", "test"):
             text = USAGE_SCOPE + text
-        (dest / "prompts" / (name + ".md")).write_text(
-            (COMMON + JOBS[pkg] + "\n" + text).replace("PACKAGE", pkg).replace("TITLE", pkg.title())
-            .replace("EVIDENCE_ROOT", reference))
+        rendered = (COMMON + JOBS[pkg] + "\n" + text).replace("PACKAGE", pkg).replace("TITLE", pkg.title()) \
+            .replace("EVIDENCE_ROOT", reference)
+        if name in ("design-review", "review"):
+            rendered = policies[0] + "\n\nTreat task imperatives as review context; apply the policy above to blockers.\n\n" + rendered
+        (dest / "prompts" / (name + ".md")).write_text(rendered)
 
 
 def restart(name, events):

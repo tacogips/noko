@@ -12,7 +12,11 @@ def check_proof_routes(root):
     # an approval. A missing proof must agree with the generated review task.
     raven = root / ".raven/raven"
     raven.parent.mkdir(parents=True)
-    raven.touch(mode=0o700)
+    raven.write_text('#!/bin/sh\nset -eu\n'
+                     'test "$1" = builds && test "$2" = run && test "$3" = --\n'
+                     'shift 3\nRAVEN_RUN_DIR=.raven/fixture-run\n'
+                     'export RAVEN_RUN_DIR\nmkdir -p "$RAVEN_RUN_DIR"\nexec "$@"\n')
+    raven.chmod(0o700)
     for jobs in queue.LANES.values():
         for pkg in jobs:
             folder = root / "odin" / pkg
@@ -31,9 +35,62 @@ def check_proof_routes(root):
                     raise AssertionError((script, pkg, result.returncode, result.stderr))
 
 
+def check_policy(root):
+    base = queue.ROOT / ".riela/workflows/noko-flowrun/prompts"
+    policy = (base / "review.md").read_text().partition("\n\n")[0]
+    original = queue.JOBS
+    try:
+        for jobs in queue.LANES.values():
+            queue.JOBS = jobs
+            for pkg in jobs:
+                queue.materialize(pkg, root / "generated", ".raven/example")
+                prompts = root / "generated" / ("noko-" + pkg) / "prompts"
+                for role, text in queue.ROLES.items():
+                    if pkg == "agentusage" and role in ("implement", "test"):
+                        text = queue.USAGE_SCOPE + text
+                    expected = (queue.COMMON + jobs[pkg] + "\n" + text).replace("PACKAGE", pkg).replace("TITLE", pkg.title()).replace("EVIDENCE_ROOT", ".raven/example")
+                    actual = (prompts / (role + ".md")).read_text()
+                    if role in ("review", "design-review"):
+                        assert actual.startswith(policy + "\n\n") and actual.count(policy) == 1
+                        assert actual.endswith(expected) and "when.approved" in actual and "payload.findings" in actual
+                        assert ("design-review.md" if role == "design-review" else "review.md") in actual
+                        if role == "design-review":
+                            assert "author proofs/" + pkg.title() + ".lean" in actual
+                    else:
+                        assert actual == expected
+        fixture = root / "fixture"
+        templates = fixture / ".riela/workflows/noko-flowrun/prompts"
+        templates.mkdir(parents=True)
+        for role in ("design-review", "review"):
+            (templates / (role + ".md")).write_text(policy + "\n\nbody")
+        queue.JOBS = next(iter(queue.LANES.values()))
+        pkg = next(iter(queue.JOBS))
+        with mock.patch.object(queue, "ROOT", fixture):
+            for case in ("missing", "inconsistent", "truncated", "evidence", "mandatory"):
+                review = templates / "review.md"
+                if case == "missing":
+                    review.unlink()
+                elif case == "inconsistent":
+                    review.write_text(policy + " changed\n\nbody")
+                else:
+                    marker = {"truncated": "On re-review", "evidence": "evidence tied to the current change", "mandatory": "mandatory check is absent"}[case]
+                    invalid = policy.replace(marker, "omitted")
+                    review.write_text(invalid)
+                    (templates / "design-review.md").write_text(invalid)
+                try:
+                    queue.materialize(pkg, root / ("bad-" + case), ".raven/example")
+                    raise AssertionError(case + " accepted")
+                except ValueError as exc:
+                    assert "policy" in str(exc) and ".md" in str(exc)
+                assert not (root / ("bad-" + case)).exists()
+    finally:
+        queue.JOBS = original
+
+
 def check():
     with tempfile.TemporaryDirectory(dir=queue.ROOT / ".raven") as tmp:
         root = Path(tmp)
+        check_policy(root)
         check_proof_routes(root / "selectors")
         definitions = root / "workflows"
         for pkg in queue.JOBS:
