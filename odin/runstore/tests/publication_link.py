@@ -14,8 +14,10 @@ observable outcomes are asserted equal in model terms:
 """
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "runhost"))
+from scratch import fixture_directory
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -37,7 +39,7 @@ def main():
         raise ValueError(f"publication witnesses missing: {witnesses[-300:]!r}")
     print("link witnesses quint-publication-passing")
 
-    with tempfile.TemporaryDirectory(dir=evidence) as work:
+    with fixture_directory(evidence) as work:
         out = run_ok([str(binary), "pubstage", work])
         if out.strip() != "staged 1":
             raise ValueError(f"pubstage mismatch {out!r}")

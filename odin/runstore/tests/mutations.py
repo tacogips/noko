@@ -3,9 +3,12 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path.cwd()
 PACKAGE = ROOT / "odin/runstore"
+sys.path.insert(0, str(ROOT / "odin/runhost"))
+from scratch import active_run, fixture_cwd
 CASES = [
     ("types.odin", "expected.revision != actual.revision || expected.digest != actual.digest",
      "expected.digest != actual.digest", "head_comparison_precedence"),
@@ -31,6 +34,8 @@ def verify(folder, trace):
             (odin / child.name).symlink_to(child, target_is_directory=True)
     pkg = odin / "runstore"
     shutil.copytree(PACKAGE, pkg)
+    scratch = active_run()
+    binaries = Path(tempfile.mkdtemp(prefix="mutations-", dir=scratch)) if scratch else folder
     for filename, before, after, test in CASES:
         src = pkg / filename
         pristine = src.read_text()
@@ -39,7 +44,7 @@ def verify(folder, trace):
         for phase in ("clean", "mutant", "restored"):
             src.write_text(pristine.replace(before, after) if phase == "mutant" else pristine)
             name = f"{test}-{phase}"
-            exe = folder / name
+            exe = binaries / name
             if test == "recovery_fence":
                 subprocess.run(["odin", "build", pkg / "replay", "-vet", f"-out:{exe}"],
                                check=True, timeout=180)
@@ -52,7 +57,7 @@ def verify(folder, trace):
                 expected = f"runstore.{test}"
                 success = "The test was successful"
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  text=True, timeout=240)
+                                  text=True, timeout=240, cwd=fixture_cwd())
             (folder / f"{name}.log").write_text(proc.stdout)
             print(name, proc.returncode, flush=True)
             if phase == "mutant":

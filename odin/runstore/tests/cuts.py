@@ -6,8 +6,10 @@ import select
 import signal
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "runhost"))
+from scratch import fixture_directory
 
 _buffers = {}
 
@@ -39,7 +41,7 @@ def verify(binary, root):
 
 
 def check(binary, evidence, kill_after):
-    with tempfile.TemporaryDirectory(dir=evidence) as work:
+    with fixture_directory(evidence) as work:
         proc = subprocess.Popen([binary, "loop", work], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         acked = []
@@ -83,7 +85,7 @@ def check(binary, evidence, kill_after):
 
 
 def complete(binary, evidence):
-    with tempfile.TemporaryDirectory(dir=evidence) as work:
+    with fixture_directory(evidence) as work:
         proc = subprocess.run([binary, "loop", work], timeout=120, capture_output=True, text=True)
         if proc.returncode or proc.stderr:
             raise ValueError(f"loop completion failed rc={proc.returncode} err={proc.stderr!r}")

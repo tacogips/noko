@@ -9,6 +9,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "odin/runstore"
 TESTS = PACKAGE / "tests"
+sys.path.insert(0, str(ROOT / "odin/runhost"))
+from scratch import active_run, fixture_cwd
 DIRECTED = {
     "finish": "acquire contend create beforeSelect reserve stale dispatch late complete inspect",
     "interrupted": "acquire create loseAck resolve takeover dispatch complete",
@@ -23,12 +25,14 @@ def main():
     os.chdir(ROOT)
     evidence = Path(tempfile.mkdtemp(prefix="runstore-check.", dir=ROOT / ".raven"))
     print(evidence, flush=True)
+    scratch = active_run()
+    binaries = Path(tempfile.mkdtemp(prefix="runstore-bin-", dir=scratch)) if scratch else evidence
 
-    def run(name, *args, **extra):
+    def run(name, *args, cwd=None, **extra):
         log = evidence / (name + ".log")
         with log.open("x") as output:
             result = subprocess.run(args, stdout=output, stderr=subprocess.STDOUT,
-                                    timeout=900, env=dict(os.environ, **extra))
+                                    timeout=900, env=dict(os.environ, **extra), cwd=cwd or ROOT)
         print(name, "exit", result.returncode, flush=True)
         if result.returncode:
             raise RuntimeError(log.read_text()[-1200:])
@@ -72,7 +76,7 @@ def main():
     require(len(sizes) == 4102 and len(set(sizes)) == len(sizes), "size oracle incomplete")
     for mode in ("none", "speed"):
         def build(name):
-            output = evidence / (name + "-" + mode)
+            output = binaries / (name + "-" + mode)
             run("build-" + output.name, "odin", "build", PACKAGE / name,
                 "-vet", "-o:" + mode, "-out:" + str(output))
             return output
@@ -88,7 +92,7 @@ def main():
         linked = run("publication-link-" + mode, sys.executable, "-B", TESTS / "publication_link.py", consumer, evidence)
         require("publication linked" in linked.splitlines(), "missing publication linkage")
         runner = build("replay")
-        replayed = run("directed-" + mode, runner, *traces.values())
+        replayed = run("directed-" + mode, runner, *traces.values(), cwd=fixture_cwd())
         require("Replayed 6 traces (runstore) leaks=0 bad_frees=0" in replayed.splitlines(), "missing replay")
         controls = run("controls-" + mode, sys.executable, "-B", PACKAGE / "replay_control.py",
                        runner, traces["finish"], evidence / ("controls-" + mode))

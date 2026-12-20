@@ -4,8 +4,10 @@ import select
 import signal
 import subprocess
 import sys
-import tempfile
 
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "runhost"))
+from scratch import fixture_directory
 
 _buffers = {}
 
@@ -86,5 +88,5 @@ def check(binary, root, kill):
 
 if __name__ == "__main__":
     for kill in (False, True):
-        with tempfile.TemporaryDirectory(dir=Path(sys.argv[2])) as work:
+        with fixture_directory(Path(sys.argv[2])) as work:
             check(Path(sys.argv[1]), work, kill)

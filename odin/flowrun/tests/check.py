@@ -29,11 +29,14 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir  # noqa: E402
+sys.path.insert(0, str(ROOT / "odin/runhost"))
+from scratch import active_run  # noqa: E402
 
 (ROOT / ".raven" / "noko-flowrun").mkdir(parents=True, exist_ok=True)
-WORK = Path(tempfile.mkdtemp(prefix="check-", dir=ROOT / ".raven" / "noko-flowrun"))
-CHILDREN = tempfile.TemporaryDirectory(prefix="run-check-", dir=build_dir(ROOT))
-CHILD_ROOT = Path(CHILDREN.name)
+RUN = active_run()
+WORK = Path(tempfile.mkdtemp(prefix="check-", dir=RUN or ROOT / ".raven" / "noko-flowrun"))
+CHILDREN = tempfile.TemporaryDirectory(prefix="run-check-", dir=build_dir(ROOT)) if RUN is None else None
+CHILD_ROOT = Path(CHILDREN.name) if CHILDREN else Path(tempfile.mkdtemp(prefix="run-check-", dir=RUN))
 
 CLAUDE = WORK / "claude"
 CLAUDE.write_text(f"#!{sys.executable}\n" + (HERE / "claude_fixture.py").read_text())
@@ -817,5 +820,6 @@ check((proc.returncode, proc.stdout, proc.stderr) == (
 print(f"{checked} checks, {len(failures)} failures")
 for text in failures:
     print(f"  {text}")
-CHILDREN.cleanup()
+if CHILDREN:
+    CHILDREN.cleanup()
 sys.exit(1 if failures else 0)

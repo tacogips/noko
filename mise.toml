@@ -335,8 +335,11 @@ deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/runstore --require odin/runstate --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/runstore/replay --require odin/runstore --require vendor/raven/quint-odin
 work="$RAVEN_RUN_DIR"
+package="$(pwd -P)/odin/runstore"
 for mode in none speed; do
-  odin test odin/runstore -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode"
+  fixture=$(mktemp -d "$work/runstore-fixture.XXXXXXXX")
+  mkdir "$fixture/.raven"
+  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode")
 done
 model=odin/runstore/model.qnt
 .raven/raven quint check "$model"
@@ -372,13 +375,15 @@ run = ["python -B odin/planhost/tests/test_build_gate.py", "python -B odin/planh
 [tasks."test:runhost"]
 description = "Check durable CLI execution, crash recovery, cancellation and worker settlement"
 depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
-home=$(.raven/raven home)
-work=$(mktemp -d "$home/runhost-native.XXXXXXXX")
-trap 'python3 -B -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$work"' EXIT
+work="$RAVEN_RUN_DIR"
+package="$(pwd -P)/odin/runhost"
 for mode in none speed; do
-  odin test odin/runhost -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode"
+  fixture=$(mktemp -d "$work/runhost-fixture.XXXXXXXX")
+  mkdir "$fixture/.raven"
+  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode")
 done
 RAVEN_RUNNER=odin/runhost/replay .raven/raven quint test odin/runhost/model.qnt safe 1000 60 12345
 # Includes design proof, dependency checks, negative controls, and both CLI builds.
