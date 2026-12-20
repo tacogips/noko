@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:runstate", "test:runstore", "test:runhost", "test:agentquota", "test:agentpolicy", "test:tui"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:agentquota", "test:agentpolicy", "test:tui"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -125,6 +125,7 @@ mkdir -p .raven
 work=$(mktemp -d .raven/noko-bootstrap.XXXXXXXX)
 odin build "${NOKO_RAVEN_DIR:-vendor/raven}/cli" -out:"$work/raven"
 mv -f "$work/raven" .raven/raven
+rmdir "$work"
 .raven/raven self-link .raven
 '''
 
@@ -207,6 +208,7 @@ mkdir -p .raven/bin
 work=$(mktemp -d .raven/noko-build.XXXXXXXX)
 odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun -o:speed -out:"$work/noko"
 mv -f "$work/noko" .raven/bin/noko
+rmdir "$work"
 '''
 
 [tasks."test:aicli"]
@@ -334,6 +336,25 @@ model=odin/runstore/model.qnt
 RAVEN_RUNNER=odin/runstore/replay .raven/raven quint test "$model" safe 1000 60 12345
 python -B odin/runstore/check.py
 sh scripts/verify-design.sh runstore check
+'''
+
+[tasks."test:review-gate"]
+description = "Check current review evidence, credit, retries and real controller dispatch"
+depends = ["noko:raven", "verify:packages", "build:noko"]
+run = '''
+set -eu
+home=$(.raven/raven home)
+work=$(mktemp -d "$home/review-gate.XXXXXXXX")
+for suite in flowrun flowplan/local planhost/cli; do
+  odin test "odin/$suite" -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true \
+    -define:ODIN_TEST_THREADS=1 -out:"$work/$(basename "$suite")"
+done
+python -B odin/planhost/tests/review_limits.py .raven/bin/noko
+python -B odin/planhost/tests/review_cli.py .raven/bin/noko
+.raven/raven lean prove odin/flowrun/proofs/ReviewGate.lean
+.raven/raven quint check odin/flowrun/review_gate.qnt
+python -B odin/flowrun/tests/replay_review_gate.py
+python -IB -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$work"
 '''
 
 [tasks."test:planhost"]

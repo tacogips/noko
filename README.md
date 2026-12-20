@@ -16,6 +16,13 @@ The first model check downloads Apalache and TLC through Quint. Use
 `mise run test` also checks failure handling. The native Raven commands under ignored bin/ are on the
 mise PATH. Prefix commands with `mise exec --` outside an activated shell.
 
+## Workflow review
+
+Use [the review gate](odin/planhost/review-gate.md) for plans that require a
+current verification and an explicit review before acceptance. Run
+`mise run test:review-gate` to exercise the controller and the budget limits
+without contacting a provider.
+
 ## Build output
 
 `mise run build:cli` and tasks that depend on it prepare two local links.

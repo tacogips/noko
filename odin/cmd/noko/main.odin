@@ -32,6 +32,9 @@ main :: proc() {
 	if len(args) >= 4 && args[1] == "workflow" && args[2] == "run" && args[3] == "--store" {
 		os.exit(runhost.process_main(args[2], args[3:]))
 	}
+	if len(args) >= 3 && args[1] == "workflow" && args[2] == "review-run" {
+		os.exit(phcli.review_main(args[3:]))
+	}
 	// Standalone runs use the same planhost admission as validate.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "run" {
 		os.exit(phcli.run_main(args[3:]))
