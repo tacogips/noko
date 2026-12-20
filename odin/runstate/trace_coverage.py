@@ -55,7 +55,8 @@ def main():
     existing = set(root.glob("traces.*"))
     run = subprocess.run([".raven/raven", "quint", "test", "odin/runstate/model.qnt",
                           "safe", "1000", "60", "12345"], text=True, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, env=dict(os.environ, RAVEN_RUNNER="odin/runstate/replay"))
+                         stderr=subprocess.STDOUT,
+                         env=dict(os.environ, RAVEN_RUNNER="odin/runstate/replay", RAVEN_QUINT_KEEP_ALL="1"))
     print(run.stdout, end="", flush=True)
     run.check_returncode()
     paths = re.findall(r"^ITF directory (\.raven/traces\.[0-9]+) \(seed 12345\)$", run.stdout, re.M)
@@ -63,7 +64,18 @@ def main():
         raise ValueError("expected one fresh replay directory")
     if "Replayed 1000 traces (runstate) leaks=0 bad_frees=0" not in run.stdout.splitlines():
         raise ValueError("incomplete production replay")
-    coverage(Path(paths[0]))
+    directory = Path(paths[0])
+    identity = directory.stat()
+    coverage(directory)
+    # Successful coverage is the final consumer. A failed check keeps its witnesses.
+    if os.environ.get("RAVEN_QUINT_KEEP_ALL") != "1":
+        expected = {f"{i}.itf.json" for i in range(1000)}
+        if (not os.path.samestat(identity, directory.lstat()) or set(os.listdir(directory)) != expected
+                or any(entry.is_symlink() or not entry.is_file() for entry in directory.iterdir())):
+            raise ValueError("the successful trace set changed during coverage")
+        for name in expected:
+            (directory / name).unlink()
+        directory.rmdir()
 
 
 if __name__ == "__main__":
