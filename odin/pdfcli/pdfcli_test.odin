@@ -1,3 +1,4 @@
+#+test
 package pdfcli
 
 // Package tests (design section 18.1). `execute` is driven through a scripted
@@ -1605,4 +1606,63 @@ test_native_surface_and_dependencies :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(src, "socket"))
 		testing.expect(t, !strings.contains(src, "getenv"))
 	}
+}
+
+@(test)
+test_scalar_boundary_matrix :: proc(t: ^testing.T) {
+ inputs := [4][]u16{{0x41, 0xd83d, 0xde00, 0x65e5, 0x672c}, {0xd800}, {0xdc00}, {0xd800, 0x41}}
+ outputs := [4]string{"\x41\xf0\x9f\x98\x80\xe6\x97\xa5\xe6\x9c\xac", "\xef\xbf\xbd", "\xef\xbf\xbd", "\xef\xbf\xbd\x41"}
+ byte_ends := [4][4]int{{1, 5, 8, 11}, {3, 0, 0, 0}, {3, 0, 0, 0}, {3, 4, 0, 0}}
+ unit_ends := [4][4]int{{1, 3, 4, 5}, {1, 0, 0, 0}, {1, 0, 0, 0}, {1, 2, 0, 0}}
+ counts := [4]int{4, 1, 1, 2}
+ for units, k in inputs {
+  for capacity in 0..=12 {
+   for r in 0..=13 {
+    room := u64(r)
+    if r == 13 { room = max(u64) }
+    buf: [14]u8
+    for &b in buf { b = 0xa5 }
+    n, used, cut := take_utf8(units, room, buf[1:1+capacity])
+    want_n, want_used := 0, 0
+    for j in 0..<counts[k] {
+     if byte_ends[k][j] <= capacity && u64(byte_ends[k][j]) <= room {
+      want_n, want_used = byte_ends[k][j], unit_ends[k][j]
+     }
+    }
+    testing.expect_value(t, n, want_n)
+    testing.expect_value(t, used, want_used)
+    testing.expect_value(t, cut, want_used < len(units))
+    testing.expect_value(t, string(buf[1:1+n]), outputs[k][:want_n])
+    testing.expect_value(t, buf[0], u8(0xa5))
+    for i in 1+n..<len(buf) { testing.expect_value(t, buf[i], u8(0xa5)) }
+   }
+  }
+ }
+ dst: [1]u8
+ n, used, cut := take_utf8(nil, 0, dst[:])
+ testing.expect_value(t, n, 0)
+ testing.expect_value(t, used, 0)
+ testing.expect(t, !cut)
+}
+
+@(test)
+test_execute_supplementary_prefix :: proc(t: ^testing.T) {
+ for limit in ([]string{"5", "11"}) {
+  h: Harness
+  a := harness_init(&h)
+  s := fixture(&h.track)
+  set_text(&s, 1, "A\xf0\x9f\x98\x80\xe6\x97\xa5\xe6\x9c\xac")
+  pages := "1-2"
+  want := `{"schema":"noko.pdf.text/1","pageCount":4,"selected":2,"maxTextBytes":5,"textBytes":5,"truncated":true,"pages":[{"page":1,"bytes":5,"truncated":true,"text":"A😀"}]}` + "\n"
+  if limit == "11" {
+   pages = "1"
+   want = `{"schema":"noko.pdf.text/1","pageCount":4,"selected":1,"maxTextBytes":11,"textBytes":11,"truncated":false,"pages":[{"page":1,"bytes":11,"truncated":false,"text":"A😀日本"}]}` + "\n"
+  }
+  testing.expect_value(t, run(&s, {"text", "--max-text-bytes", limit, "--pages", pages, "f.pdf"}, a), 0)
+  testing.expect_value(t, string(s.out[:]), want)
+  testing.expect_value(t, len(s.err), 0)
+  testing.expect(t, events_are(&s, {"snapshot", "load_text", "text", "close", "write_out"}))
+  harness_clean(t, &h)
+  destroy_script(&s)
+ }
 }
