@@ -52,6 +52,15 @@ when RUNHOST_DRIVER {
 	@(private)
 	driver_barrier :: proc(ctx: rawptr, point: Barrier_Point) {
 		_ = ctx
+		driver_crash_barrier(point)
+		if point == .After_Create && os.get_env_alloc("RH_PAUSE_POINT", context.allocator) == "after_create" {
+			// The test parent resumes or kills this process during cleanup.
+			_ = posix.raise(posix.Signal(posix.SIGSTOP))
+		}
+	}
+
+	@(private)
+	driver_crash_barrier :: proc(point: Barrier_Point) {
 		want := os.get_env_alloc("RH_CRASH_POINT", context.allocator)
 		if want == "" {
 			return

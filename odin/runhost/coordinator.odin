@@ -175,6 +175,7 @@ do_append :: proc(
 		s.head = s.scratch
 		s.scratch = old_head
 		s.stamp = successor
+		_ = publish_receipt(s)
 		switch record.event.op {
 		case .Reserve: hit_barrier(s, .After_Reserve)
 		case .Dispatch: hit_barrier(s, .After_Dispatch)

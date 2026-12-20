@@ -361,9 +361,10 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		return
 	}
 	s.stamp = stamp
-	hit_barrier(s, .After_Create)
 	s.head = s.ws_a
 	s.scratch = s.ws_b
+	_ = publish_receipt(s)
+	hit_barrier(s, .After_Create)
 	drive(s, out)
 }
 
@@ -594,6 +595,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		s.head = s.scratch
 		s.scratch = old
 		s.stamp = succ
+		_ = publish_receipt(s)
 	case .Idle:
 		s.stamp = succ
 	case .Unresolved:

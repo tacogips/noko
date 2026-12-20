@@ -238,6 +238,16 @@ file_binding_ok :: proc(parent: i32, name: string, fd: i32, want_device: u64) ->
 }
 
 @(private)
+file_binding_size_ok :: proc(parent: i32, name: string, fd: i32, device, expected: u64) -> bool {
+ if !file_binding_ok(parent, name, fd, device) {return false}
+ buf, valid := name_buffer(name)
+ if !valid {return false}
+ dev, inode, links, size, uid, mode, ok := fd_meta(fd)
+ ndev, named_inode, nlinks, named_size, nuid, nmode, named_ok, found := named_meta(parent, cname_of(&buf))
+ return ok && named_ok && found && inode == named_inode && dev == ndev && file_meta_ok(mode, links, uid, dev, device) && file_meta_ok(nmode, nlinks, nuid, ndev, device) && fd_acl_private(fd) && size == expected && named_size == expected
+}
+
+@(private)
 marker_name_ok :: proc(parent: i32, name: string, device: u64) -> bool {
 	nbuf, ok := name_buffer(name)
 	if !ok || parent < 0 {

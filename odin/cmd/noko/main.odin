@@ -14,6 +14,9 @@ DISCOVERY :: "\n  noko tui --help    inspect a saved run in the terminal\n\nmore
 
 main :: proc() {
 	args := os.args
+	if len(args) >= 2 && args[1] == "session" {
+		os.exit(runhost.session_main(args[2:]))
+	}
 	if len(args) >= 2 && args[1] == "tui" {
 		os.exit(tui.process_main(args[2:]))
 	}

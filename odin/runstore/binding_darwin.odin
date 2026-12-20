@@ -8,6 +8,14 @@ private_named_binding :: proc "contextless" (dir, fd: i32, name: cstring, kind: 
  return named_binding_reason(dir, fd, name, kind, device, uid) == .None
 }
 
+@(private)
+private_named_binding_size :: proc "contextless" (dir, fd: i32, name: cstring, kind: Entry_Kind, device: u64, uid: u32, size: u64) -> bool {
+ if !private_named_binding(dir, fd, name, kind, device, uid) {return false}
+ opened, ok := fd_metadata(fd)
+ named, found := named_metadata(dir, name)
+ return ok && found && same_inode(opened, named) && private_metadata(opened, kind, device, uid, fd_acl_private(fd)) && private_metadata(named, kind, device, uid, true) && opened.size == size && named.size == size
+}
+
 // Distinguish a pre-existing policy violation (extended ACL, wrong mode or
 // case-spelling) and a transient descriptor failure from an actual loss of
 // the pinned name binding. Only the last revokes a live owner; callers at
