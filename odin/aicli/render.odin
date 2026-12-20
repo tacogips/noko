@@ -9,10 +9,10 @@ import "../adapter"
 import "../cliargs"
 import agent "../../vendor/miko/agent"
 
-HELP_TEXT :: `noko ai run: one noninteractive, tool-free, local Claude Code turn.
+HELP_TEXT :: `noko ai run: one noninteractive, tool-free, local provider turn.
 
 usage:
-  noko ai run --authorize-launch --claude PATH --workdir DIR --home DIR
+  noko ai run --authorize-launch (--claude PATH | --codex PATH) --workdir DIR --home DIR
               [--model NAME] [--deadline-ms N] (--prompt-stdin | -- PROMPT)
   noko --help | -h | ai --help | ai run --help
   noko --version
@@ -20,17 +20,26 @@ usage:
 options:
   --authorize-launch  required consent to start the local process (flag)
   --claude PATH       absolute path of the Claude Code executable
+  --codex PATH        absolute path of the Codex executable
+  --trusted-profile   attest to an offline executable with shell execution, patching, network, search, MCP, apps,
+                      subagents and dynamic tools disabled, and a fresh private workspace
+                      without project configuration, hooks or untrusted symlinks; use an
+                      isolated credential-free home and stable paths (required for Codex)
+  --effort LEVEL      Codex: none, low, medium, high, xhigh or max (default medium)
   --workdir DIR       absolute working directory of the child
-  --home DIR          absolute HOME of the child (its Claude login lives here)
-  --model NAME        model name, optional
+  --home DIR          Claude login home; for Codex an empty private directory below workdir
+  --model NAME        model name; required for Codex, optional for Claude
   --deadline-ms N     total budget in milliseconds, 1 to 86399000, default 300000
   --prompt-stdin      read the prompt from standard input (at most 1048576 bytes)
   -- PROMPT           exactly one prompt argument, taken literally
   --help, -h          show this text; --version prints the version
 
 authority: no tools, no permission prompts, no retries. The child gets only
-HOME and PATH=/usr/bin:/bin. The answer is printed only after a verified
-completion, followed by one newline.
+Claude gets HOME and PATH=/usr/bin:/bin. Codex gets only HOME and CODEX_HOME,
+both set to the empty home directory. Codex workdir and home must be caller-owned,
+private and searchable; executable paths must be clean and executable files.
+The answer is printed only after a verified completion, followed by one newline.
+For files and devices, an in-flight stdout or stderr write may outlast the budget.
 
 exit codes:
   0 success, help or version     1 failure or unverified result

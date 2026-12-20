@@ -410,8 +410,10 @@ test_reason_tables_are_total :: proc(t: ^testing.T) {
 	testing.expect(t, ok && route == .Claude_Code, "the one known route id")
 	_, bad := parse_route("claude-code-agent ")
 	testing.expect(t, !bad, "route ids match exactly")
-	_, other := parse_route("codex-agent")
-	testing.expect(t, !other, "other routes are rejected")
+	codex, other := parse_route("codex-agent")
+	testing.expect(t, other && codex == .Codex, "Codex route is recognized")
+	_, unknown := parse_route("unknown-agent")
+	testing.expect(t, !unknown, "unknown routes are rejected")
 }
 
 // --- close obligation ---------------------------------------------------------------

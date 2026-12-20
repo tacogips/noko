@@ -28,7 +28,11 @@ Diag :: struct {
 Run :: struct {
 	m:            Machine,
 	inner:        agent.Driver,
+	route:        Route,
+	stop_deferred: bool,
 	inner_handle: rawptr,
+	inner_open_ran: bool,
+	inner_close_ran: bool,
 	core_sink:    agent.Event_Sink, // Miko's sink, valid during the wrapped prompt
 	host_sink:    agent.Event_Sink,
 	host_cancel:  agent.Cancel,
@@ -37,6 +41,7 @@ Run :: struct {
 	deadline_ms:  u64,
 	open_diag:    Diag,
 	prompt_diag:  Diag,
+	prompt_stop:  Stop_Class,
 	close_diag:   Diag,
 }
 
@@ -87,11 +92,17 @@ wrap_open :: proc(
 	if !machine_open_start(&r.m) {
 		return nil, agent.Agent_Error{kind = .Internal}
 	}
+	if r.route == .Codex && wrap_cancel(ctx) {
+        machine_open_done(&r.m, .Cancelled)
+        return nil, agent.Agent_Error{kind = .Cancelled}
+    }
+	r.inner_open_ran = true
 	inner_handle, inner_err := r.inner.open(r.inner.ctx, config, cancel, scratch)
 	if inner_err.kind == .None && inner_handle == nil {
 		// A success without a handle cannot be closed or prompted.
 		inner_err = agent.Agent_Error{kind = .Protocol}
 	}
+	if r.route == .Codex && inner_err.kind != .None { r.stop_deferred = true }
 	r.open_diag = diag_of(inner_err)
 	machine_open_done(&r.m, inner_err.kind)
 	if inner_err.kind != .None {
@@ -122,10 +133,12 @@ wrap_prompt :: proc(
 	inner_result, inner_err := r.inner.prompt(r.inner_handle, input, attempt, inner_sink, cancel, scratch)
 	// A prompt that succeeded is never failed by a deadline that passed later.
 	expired := false
-	if inner_err.kind != .None && !machine_stopping(&r.m) {
+	if r.route != .Codex && inner_err.kind != .None && !machine_stopping(&r.m) {
 		expired = deadline_expired(r.deadline_ms, read_clock(r))
 	}
+	if r.route == .Codex { r.stop_deferred = true }
 	r.prompt_diag = diag_of(inner_err)
+	if inner_err.kind == .None { r.prompt_stop = classify_stop(inner_result.stop_reason) }
 	machine_prompt_done(&r.m, inner_err.kind, expired)
 	if inner_err.kind != .None {
 		return {}, plain_error(inner_err)
@@ -135,6 +148,7 @@ wrap_prompt :: proc(
 
 @(private = "file")
 inner_close :: proc(r: ^Run, scratch: mem.Allocator) -> agent.Agent_Error {
+	r.inner_close_ran = true
 	e := r.inner.close(r.inner_handle, scratch)
 	r.inner_handle = nil
 	r.close_diag = diag_of(e)
@@ -194,6 +208,7 @@ wrap_cancel :: proc(ctx: rawptr) -> bool {
 	if machine_stopping(&r.m) {
 		return true
 	}
+	if r.route == .Codex && r.stop_deferred { return false }
 	if r.host_cancel.requested != nil && r.host_cancel.requested(r.host_cancel.ctx) {
 		machine_cancel(&r.m, .Host_Cancel)
 		return true
@@ -218,6 +233,7 @@ leak_close :: proc(r: ^Run) {
 		return
 	}
 	if r.inner_handle != nil {
+		r.inner_close_ran = true
 		e := r.inner.close(r.inner_handle, scratch)
 		r.inner_handle = nil
 		r.close_diag = diag_of(e)
@@ -254,9 +270,12 @@ run_step_core :: proc(
 	sink: agent.Event_Sink,
 	cancel: agent.Cancel,
 	a: mem.Allocator,
+	configure: proc(rawptr, u64) = nil,
+	configure_ctx: rawptr = nil,
 ) -> Step_Outcome {
 	r: Run
 	r.inner = driver
+	r.route = step.route
 	r.host_sink = sink
 	r.host_cancel = cancel
 	r.clock = clock
@@ -281,12 +300,19 @@ run_step_core :: proc(
 	preflight := Reason.None
 	if was_fresh {
 		// The clock is read once, after the reservation; the deadline never moves.
-		r.deadline_ms = deadline_at(read_clock(&r), resolved.deadline_ms)
+		r.deadline_ms = limits.absolute_deadline_ms
+        if r.deadline_ms == 0 { r.deadline_ms = deadline_at(read_clock(&r), resolved.deadline_ms) }
 		preflight = admission_reason(driver, step, auth, launch, limits, cancel)
 	}
 
 	out: agent.Outcome
 	if machine_admit(&r.m, &machine_auth, preflight) {
+		if configure != nil {
+			now := read_clock(&r)
+			remaining: u64
+			if now < r.deadline_ms { remaining = r.deadline_ms - now }
+			configure(configure_ctx, remaining)
+		}
 		wrapped := agent.Driver{ctx = &r, open = wrap_open, prompt = wrap_prompt, close = wrap_close}
 		out = core(
 			wrapped,
@@ -300,7 +326,7 @@ run_step_core :: proc(
 			leak_close(&r)
 		}
 		// Cancellation seen before return wins over a finished turn (as in Riela).
-		if !machine_stopping(&r.m) && cancel.requested != nil && cancel.requested(cancel.ctx) {
+		if step.route != .Codex && !machine_stopping(&r.m) && cancel.requested != nil && cancel.requested(cancel.ctx) {
 			machine_cancel(&r.m, .Host_Cancel)
 		}
 	}
@@ -316,6 +342,12 @@ run_step_core :: proc(
 	reason := r.m.reason
 	if r.m.phase != .Done {
 		reason = machine_finish(&r.m, &machine_auth, report)
+	}
+	if step.route == .Codex && reason == .Driver_Cancelled && r.prompt_diag.kind == .Cancelled && !r.prompt_diag.unknown {
+		reason = .Cancelled
+	}
+	if step.route == .Codex && reason == .None && cancel.requested != nil && cancel.requested(cancel.ctx) {
+		reason = .Cancelled
 	}
 	if was_fresh {
 		// A refused finish must not leave the value reusable. A duplicate wrote nothing.
@@ -337,11 +369,20 @@ build_outcome :: proc(r: ^Run, reason: Reason, report: Core_Report, out: agent.O
 	o := Step_Outcome {
 		reason         = reason,
 		category       = reason_category(reason),
-		stop           = report.stop,
+		stop           = r.prompt_stop if r.route == .Codex && r.m.counts.prompts > 0 else report.stop,
 		turn_completed = machine_turn_completed(&r.m),
 		cleanup_failed = machine_cleanup_failed(&r.m),
 		evidence       = machine_evidence(&r.m),
 		counts         = r.m.counts,
+	}
+	o.turn_ran = r.m.counts.prompts > 0
+	o.turn_kind = r.prompt_diag.kind
+	o.cleanup_kind = r.close_diag.kind
+	o.cleanup_code = r.close_diag.code
+	if r.inner_close_ran {
+		o.cleanup = .Succeeded if r.close_diag.kind == .None else .Failed
+	} else if r.inner_open_ran {
+		o.cleanup = .Unobserved
 	}
 	first := r.open_diag
 	if first.kind == .None {
@@ -363,7 +404,9 @@ build_outcome :: proc(r: ^Run, reason: Reason, report: Core_Report, out: agent.O
 	if reason == .None {
 		return o
 	}
-	if r.m.counts.prompts > 0 {
+	if r.route == .Codex && r.m.counts.prompts > 0 {
+		o.unknown_outcome = r.prompt_diag.unknown
+	} else if r.m.counts.prompts > 0 {
 		driver_unknown := out.err.unknown_outcome
 		if r.prompt_diag.kind != .None {
 			driver_unknown = r.prompt_diag.unknown

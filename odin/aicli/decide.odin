@@ -9,6 +9,7 @@ package aicli
 
 import "../adapter"
 import "../cliargs"
+import agent "../../vendor/miko/agent"
 
 @(private) OPT_AUTHORIZE    :: 0
 @(private) OPT_CLAUDE       :: 1
@@ -17,6 +18,10 @@ import "../cliargs"
 @(private) OPT_MODEL        :: 4
 @(private) OPT_DEADLINE     :: 5
 @(private) OPT_PROMPT_STDIN :: 6
+
+@(private) OPT_CODEX :: 7
+@(private) OPT_EFFORT :: 8
+@(private) OPT_TRUST :: 9
 
 @(private) OPT_VERSION :: 0
 
@@ -30,6 +35,9 @@ RUN_OPTIONS := [RUN_ITEMS]cliargs.Option_Spec {
 	{long = "model", arity = .Value},
 	{long = "deadline-ms", arity = .Value},
 	{long = "prompt-stdin", arity = .Flag},
+	{long = "codex", arity = .Value},
+	{long = "effort", arity = .Value},
+	{long = "trusted-profile", arity = .Flag},
 }
 
 @(private, rodata)
@@ -109,10 +117,16 @@ decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 		return usage_decision(.Consent_Required)
 	}
 	claude, has_claude := find_item(p.items, OPT_CLAUDE)
-	if !has_claude {
+	codex, has_codex := find_item(p.items, OPT_CODEX)
+	if has_claude && has_codex {
+		return usage_decision(.Route_Conflict)
+	}
+	if !has_claude && !has_codex {
 		return usage_decision(.Executable_Required)
 	}
-	if !absolute(claude.value) {
+	exe := claude.value
+	if has_codex { exe = codex.value }
+	if !absolute(exe) {
 		return usage_decision(.Executable_Not_Absolute)
 	}
 	workdir, has_workdir := find_item(p.items, OPT_WORKDIR)
@@ -132,6 +146,26 @@ decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 	model, has_model := find_item(p.items, OPT_MODEL)
 	if has_model && len(model.value) == 0 {
 		return usage_decision(.Model_Empty)
+	}
+	_, trusted := find_item(p.items, OPT_TRUST)
+	effort_item, has_effort := find_item(p.items, OPT_EFFORT)
+	effort := agent.Effort.Unset
+	if !has_codex && (trusted || has_effort) { return usage_decision(.Codex_Options_Invalid) }
+	if has_codex {
+		if !trusted { return usage_decision(.Trust_Required) }
+		if !has_model || !adapter.codex_model_valid(model.value) { return usage_decision(.Model_Invalid) }
+		effort = .Medium
+		if has_effort {
+			switch effort_item.value {
+			case "none": effort = .None
+			case "low": effort = .Low
+			case "medium": effort = .Medium
+			case "high": effort = .High
+			case "xhigh": effort = .XHigh
+			case "max": effort = .Max
+			case: return usage_decision(.Effort_Invalid)
+			}
+		}
 	}
 	deadline_ms: u64 = DEFAULT_DEADLINE_MS
 	deadline, has_deadline := find_item(p.items, OPT_DEADLINE)
@@ -159,7 +193,10 @@ decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 	// The only place that writes Consent.Granted.
 	req := Request {
 		consent     = .Granted,
-		executable  = claude.value,
+		executable  = exe,
+		route       = has_codex ? .Codex : .Claude_Code,
+		effort      = effort,
+		trusted_profile = trusted,
 		working_dir = workdir.value,
 		home        = home.value,
 		model       = model.value, // "" when absent: find_item returned a zero Item

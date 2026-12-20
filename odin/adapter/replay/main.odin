@@ -283,7 +283,10 @@ env_of :: proc(code: i64) -> []agent.Env_Entry {
 
 // The production request equivalent to one model request. Pure data.
 build_request :: proc(rq: Rq) -> (step: adapter.Step, auth: adapter.Authorization, launch: adapter.Launch, limits: adapter.Limits, driver: agent.Driver) {
-	route := adapter.Route(u8(rq.route))
+	// The legacy model uses 2 for an unsupported route; Codex now occupies 2.
+	route_code := u8(rq.route)
+	if route_code == 2 { route_code = 255 }
+	route := adapter.Route(route_code)
 	step = adapter.Step {
 		identity   = base_identity(),
 		route      = route,

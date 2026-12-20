@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:tui"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:tui"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -150,6 +150,29 @@ for mode in none speed; do
   odin build vendor/miko/tests/stream -vet -o:"$mode" -out:"$work/stream"
   "$work/stream"
 done
+'''
+
+[tasks."test:codex-route"]
+description = "Verify offline Codex route selection, replay and CLI integration"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+work="$RAVEN_RUN_DIR"
+mkdir "$work/ok"
+odin build vendor/miko/claude/tests/fixture -vet -out:"$work/fixture"
+odin build vendor/miko/codex/tests/fixture -vet -out:"$work/codex-fixture"
+for mode in none speed; do
+  odin test vendor/miko/codex -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$work/codex-$mode"
+  for suite in cliargs adapter aicli; do
+    odin test "odin/$suite" -vet -o:"$mode" -define:NOKO_ADAPTER_FIXTURE="$work/fixture" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$suite-$mode"
+  done
+done
+.raven/raven lean prove tests/codex_route/Selection.lean
+.raven/raven quint check tests/codex_route/Selection.qnt
+RAVEN_RUNNER=tests/codex_route/replay .raven/raven quint test tests/codex_route/Selection.qnt directed 100 30 12345
+python -B tests/codex_route/replay.py
+python -B tests/codex_route/check.py
 '''
 
 [tasks."test:adapter"]

@@ -120,7 +120,7 @@ test_admission_permission :: proc(t: ^testing.T) {
 	// A request above the grant is an escalation (grants are bytes too).
 	r = valid_req()
 	r.auth.permission = Permission(u8(2))
-	testing.expect_value(t, req_reason(&r), Reason.None) // a larger grant still only admits Deny_All
+	testing.expect_value(t, req_reason(&r), Reason.Permission_Escalation)
 }
 
 @(test)
@@ -191,6 +191,18 @@ test_admission_model :: proc(t: ^testing.T) {
 	defer delete(longer)
 	r.step.model = string(longer)
 	expect_reason(t, &r, .Invalid_Model, "model of limit + 1")
+}
+
+@(test)
+test_codex_model_required :: proc(t: ^testing.T) {
+	testing.expect(t, model_valid(""))
+	testing.expect(t, !codex_model_valid(""))
+	testing.expect(t, codex_model_valid("gpt-test-1"))
+	testing.expect(t, !codex_model_valid("bad/model"))
+	name := filled(MAX_MODEL_BYTES + 1, 'm')
+	defer delete(name)
+	testing.expect(t, codex_model_valid(string(name[:MAX_MODEL_BYTES])))
+	testing.expect(t, !codex_model_valid(string(name)))
 }
 
 @(test)

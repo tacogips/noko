@@ -13,12 +13,13 @@ package aicli
 
 import "../adapter"
 import "../cliargs"
+import agent "../../vendor/miko/agent"
 
 VERSION :: #config(NOKO_VERSION, "0.0.0-dev")
 DEFAULT_DEADLINE_MS :: 300_000
 CHILD_PATH :: "/usr/bin:/bin"
 STDIN_SLICE_MS :: 20
-RUN_ITEMS :: 7
+RUN_ITEMS :: 10
 MAX_PROMPT_BYTES :: adapter.MAX_PROMPT_BYTES
 
 Consent :: enum u8 {
@@ -35,6 +36,9 @@ Prompt_Source :: enum u8 {
 // Borrowed from argv. Valid only when Decision.kind == .Run.
 Request :: struct {
 	consent:     Consent,
+	route:       adapter.Route,
+	effort:      agent.Effort,
+	trusted_profile: bool,
 	executable:  string,
 	working_dir: string,
 	home:        string,
@@ -55,6 +59,11 @@ Stop :: enum u8 {
 	Consent_Required,
 	Executable_Required,
 	Executable_Not_Absolute,
+	Route_Conflict,
+	Trust_Required,
+	Codex_Options_Invalid,
+	Effort_Invalid,
+	Model_Invalid,
 	Workdir_Required,
 	Workdir_Not_Absolute,
 	Home_Required,
@@ -155,6 +164,7 @@ exit_code :: proc "contextless" (s: Stop) -> int {
 		return 1
 	case .Syntax, .Unknown_Command, .Consent_Required, .Executable_Required, .Executable_Not_Absolute,
 	     .Workdir_Required, .Workdir_Not_Absolute, .Home_Required, .Home_Not_Absolute, .Model_Empty,
+	     .Route_Conflict, .Trust_Required, .Codex_Options_Invalid, .Effort_Invalid, .Model_Invalid,
 	     .Deadline_Invalid, .Prompt_Conflict, .Prompt_Required, .Prompt_Arity, .Prompt_Too_Large,
 	     .Stdin_Terminal, .Run_Rejected:
 		return 2
@@ -174,6 +184,7 @@ usage_stop :: proc "contextless" (s: Stop) -> bool {
 	#partial switch s {
 	case .Syntax, .Unknown_Command, .Consent_Required, .Executable_Required, .Executable_Not_Absolute,
 	     .Workdir_Required, .Workdir_Not_Absolute, .Home_Required, .Home_Not_Absolute, .Model_Empty,
+	     .Route_Conflict, .Trust_Required, .Codex_Options_Invalid, .Effort_Invalid, .Model_Invalid,
 	     .Deadline_Invalid, .Prompt_Conflict, .Prompt_Required, .Prompt_Arity, .Prompt_Too_Large,
 	     .Internal:
 		return true
@@ -196,8 +207,13 @@ stop_message :: proc "contextless" (s: Stop) -> string {
 	case .Syntax:                  return "invalid command line"
 	case .Unknown_Command:         return "unknown command"
 	case .Consent_Required:        return "launch not authorized: --authorize-launch is required"
-	case .Executable_Required:     return "--claude is required"
-	case .Executable_Not_Absolute: return "--claude must be an absolute path"
+	case .Executable_Required:     return "exactly one of --claude or --codex is required"
+	case .Executable_Not_Absolute: return "executable must be an absolute path"
+	case .Route_Conflict: return "choose exactly one of --claude or --codex"
+	case .Trust_Required: return "--trusted-profile is required for Codex"
+	case .Codex_Options_Invalid: return "Codex options require --codex"
+	case .Effort_Invalid: return "invalid --effort"
+	case .Model_Invalid: return "Codex requires a valid --model"
 	case .Workdir_Required:        return "--workdir is required"
 	case .Workdir_Not_Absolute:    return "--workdir must be an absolute path"
 	case .Home_Required:           return "--home is required"

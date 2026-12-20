@@ -81,9 +81,8 @@ identity_valid :: proc(id: Step_Identity) -> bool {
 
 // Prompt nonblank under Miko's ASCII is_blank and the Claude driver's Unicode
 // trim_space (both allocation free), valid UTF-8, no NUL, bounded size.
-@(private)
 prompt_valid :: proc(prompt, system_prompt: string) -> bool {
-	if len(prompt) + len(system_prompt) > MAX_PROMPT_BYTES {
+	if len(prompt) > MAX_PROMPT_BYTES || len(system_prompt) > MAX_PROMPT_BYTES - len(prompt) {
 		return false
 	}
 	if !utf8.valid_string(prompt) || !utf8.valid_string(system_prompt) {
@@ -95,7 +94,6 @@ prompt_valid :: proc(prompt, system_prompt: string) -> bool {
 	return len(strings.trim_space(prompt)) > 0
 }
 
-@(private)
 model_valid :: proc(s: string) -> bool {
 	if len(s) == 0 {
 		return true
@@ -115,6 +113,11 @@ model_valid :: proc(s: string) -> bool {
 		}
 	}
 	return true
+}
+
+// Codex requires an explicit model; Claude continues to allow the empty default.
+codex_model_valid :: proc(s: string) -> bool {
+	return len(s) > 0 && model_valid(s)
 }
 
 @(private)
@@ -176,25 +179,26 @@ admission_reason :: proc(
 	if step.identity != auth.identity || step.route != auth.route {
 		return .Authorization_Mismatch
 	}
-	if step.route != .Claude_Code {
+	if step.route != .Claude_Code && step.route != .Codex {
 		return .Unsupported_Route
 	}
 	if step.permission == .Unspecified || auth.permission == .Unspecified {
 		return .Permission_Required
 	}
-	if step.permission != .Deny_All || u8(step.permission) > u8(auth.permission) {
+	if step.permission != .Deny_All || auth.permission != .Deny_All {
 		return .Permission_Escalation
 	}
 	if step.tools != .NoTools {
 		return .Tools_Unavailable
 	}
-	if step.requested != {} {
+	if step.requested != {} || (step.route == .Claude_Code && step.effort != .Unset) ||
+	   u8(step.effort) > u8(agent.Effort.Max) || (step.route == .Codex && !launch.trusted_profile) {
 		return .Unsupported_Feature
 	}
 	if !prompt_valid(step.prompt, step.system_prompt) {
 		return .Invalid_Prompt
 	}
-	if !model_valid(step.model) {
+	if !model_valid(step.model) || (step.route == .Codex && !codex_model_valid(step.model)) {
 		return .Invalid_Model
 	}
 	if !path_valid(launch.executable, MAX_EXECUTABLE_BYTES) {
@@ -204,12 +208,25 @@ admission_reason :: proc(
 		return .Invalid_Working_Dir
 	}
 	for e in launch.env {
-		if !env_name_allowed(e.name) {
+		if !(env_name_allowed(e.name) || (step.route == .Codex && e.name == "CODEX_HOME")) {
 			return .Environment_Not_Allowed
 		}
 	}
 	if !env_valid(launch.env) {
 		return .Invalid_Environment
+	}
+	if step.route == .Codex {
+		if len(launch.env) != 2 {
+			return .Invalid_Environment
+		}
+		home, codex_home: string
+		for e in launch.env {
+			if e.name == "HOME" { home = e.value }
+			if e.name == "CODEX_HOME" { codex_home = e.value }
+		}
+		if home == "" || home != codex_home {
+			return .Invalid_Environment
+		}
 	}
 	if _, limits_ok := resolve_limits(limits); !limits_ok {
 		return .Invalid_Limits
@@ -226,6 +243,11 @@ admission_reason :: proc(
 // overrides, no session resume or reuse and exactly one attempt.
 make_session_config :: proc(step: Step, launch: Launch) -> agent.Session_Config {
 	cfg := agent.default_config(.ClaudeCode)
+	if step.route == .Codex {
+		cfg = agent.default_config(.Codex)
+		cfg.effort = step.effort
+		if cfg.effort == .Unset { cfg.effort = .Medium }
+	}
 	cfg.model = step.model
 	cfg.system_prompt = step.system_prompt
 	cfg.working_dir = launch.working_dir

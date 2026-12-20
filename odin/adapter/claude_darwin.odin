@@ -31,5 +31,7 @@ run_claude_step :: proc(
 		max_frame_bytes = CLAUDE_FRAME_BYTES,
 		max_turn_bytes  = CLAUDE_TURN_BYTES,
 	}
-	return run_step(claude.driver(&opts), step, auth, launch, limits, Clock{}, sink, cancel, a)
+	driver := claude.driver(&opts)
+	if step.route != .Claude_Code { driver = {} }
+	return run_step(driver, step, auth, launch, limits, Clock{}, sink, cancel, a)
 }

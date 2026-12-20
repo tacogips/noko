@@ -1,0 +1,28 @@
+#+build darwin
+package adapter
+
+import "core:mem"
+import agent "../../vendor/miko/agent"
+import codex "../../vendor/miko/codex"
+
+@(private)
+codex_backstop :: proc(remaining: u64) -> u64 {
+ return min(remaining, u64(codex.MAX_TIME_MS) - 1000) + 1000
+}
+
+@(private)
+configure_codex_backstop :: proc(ctx: rawptr, remaining: u64) {
+ opts := (^codex.Options)(ctx)
+ opts.startup_ms = codex_backstop(remaining)
+ opts.turn_ms = opts.startup_ms
+}
+
+run_codex_step :: proc(
+ step: Step, auth: ^Authorization, launch: Launch, limits: Limits,
+ sink: agent.Event_Sink, cancel: agent.Cancel, a: mem.Allocator,
+) -> Step_Outcome {
+ opts := codex.Options{trusted_profile = launch.trusted_profile}
+ driver := codex.driver(&opts)
+ if step.route != .Codex { driver = {} }
+ return run_step_core(agent.run_turn, driver, step, auth, launch, limits, limits.clock, sink, cancel, a, configure_codex_backstop, &opts)
+}

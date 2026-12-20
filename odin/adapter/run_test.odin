@@ -131,6 +131,8 @@ test_open_failure_maps_every_miko_kind :: proc(t: ^testing.T) {
 		testing.expect_value(t, p.closes, 0)
 		testing.expect(t, .Admitted in out.evidence && .Opened not_in out.evidence, "open evidence")
 		testing.expect(t, !out.unknown_outcome && !out.turn_completed, "no prompt started")
+		testing.expect_value(t, out.cleanup, Cleanup_State.Unobserved)
+		testing.expect(t, !out.turn_ran, "no turn ran")
 		free_step_outcome(&out, context.allocator)
 	}
 }
@@ -154,6 +156,8 @@ test_prompt_failure_maps_every_miko_kind :: proc(t: ^testing.T) {
 		testing.expect_value(t, p.prompts, 1) // no hidden retry
 		testing.expect_value(t, p.closes, 1)
 		testing.expect(t, !out.turn_completed, "the prompt failed")
+		testing.expect(t, out.turn_ran && out.turn_kind == kind, "independent prompt evidence")
+		testing.expect_value(t, out.cleanup, Cleanup_State.Succeeded)
 		testing.expect_value(t, out.retry_safe, kind == .Transport) // retryable, known, no event accepted
 		testing.expect(t, out.result_text == "", "no result on failure")
 		free_step_outcome(&out, context.allocator)
@@ -335,6 +339,7 @@ test_cancel_after_prompt_success_wins :: proc(t: ^testing.T) {
 	out := run_probe(&p, &r)
 	defer free_step_outcome(&out, context.allocator)
 	testing.expect_value(t, out.reason, Reason.Cancelled)
+	testing.expect_value(t, out.stop, Stop_Class.Absent)
 	testing.expect(t, out.turn_completed, "the turn had completed")
 	testing.expect_value(t, out.counts.closes, u32(1))
 	testing.expect(t, out.result_text == "", "cancellation seen before return wins")
@@ -990,4 +995,226 @@ test_no_marker_reaches_any_outcome_field_or_warning :: proc(t: ^testing.T) {
 		testing.expect(t, len(reason_message(out.reason)) > 0, "a fixed message exists")
 		free_step_outcome(&out, context.allocator)
 	}
+}
+
+@(test)
+test_codex_admission_and_sink_refusal :: proc(t: ^testing.T) {
+ r := valid_req()
+ env := [?]agent.Env_Entry{{"HOME", "/tmp/home"}, {"CODEX_HOME", "/tmp/home"}}
+ r.step.route = .Codex
+ r.step.model = "gpt-test-1"
+ r.launch.trusted_profile = true
+ r.launch.env = env[:]
+ testing.expect_value(t, req_reason(&r), Reason.Authorization_Mismatch)
+ r.auth = authorize(test_identity(), .Codex, .Deny_All)
+ testing.expect_value(t, req_reason(&r), Reason.None)
+ r.limits = Limits{deadline_ms = MAX_DEADLINE_MS + 1}
+ testing.expect_value(t, req_reason(&r), Reason.Invalid_Limits)
+ r.limits = {}
+ c := Collector{refuse_at = 1}
+ events := [?]agent.Event{{kind = .TextDelta, text = "a"}}
+ p := Probe{events = events[:], result = ok_result("a")}
+ out := run_probe(&p, &r, collector_sink(&c))
+ defer free_step_outcome(&out, context.allocator)
+ testing.expect_value(t, out.reason, Reason.Sink_Closed)
+ testing.expect_value(t, p.closes, 1)
+}
+
+@(test)
+test_prompt_and_close_diagnostics_are_independent :: proc(t: ^testing.T) {
+	r := valid_req()
+	p := Probe{prompt_err = agent.Agent_Error{kind = .Process, code = 7, unknown_outcome = true}, close_err = agent.Agent_Error{kind = .CloseTimeout, code = 9}}
+	out := run_probe(&p, &r)
+	defer free_step_outcome(&out, context.allocator)
+	testing.expect_value(t, out.miko_kind, agent.Error_Kind.Process)
+	testing.expect_value(t, out.code, i64(7))
+	testing.expect(t, out.turn_ran && out.unknown_outcome, "prompt evidence retained")
+	testing.expect_value(t, out.cleanup, Cleanup_State.Failed)
+	testing.expect_value(t, out.cleanup_kind, agent.Error_Kind.CloseTimeout)
+	testing.expect_value(t, out.cleanup_code, i64(9))
+}
+
+@(test)
+test_codex_prompt_and_close_failures_preserve_both_diagnostics :: proc(t: ^testing.T) {
+	r := valid_req()
+	env := [?]agent.Env_Entry{{"HOME", "/tmp/home"}, {"CODEX_HOME", "/tmp/home"}}
+	r.step.route = .Codex
+	r.step.model = "gpt-test-1"
+	r.launch.trusted_profile = true
+	r.launch.env = env[:]
+	r.auth = authorize(test_identity(), .Codex, .Deny_All)
+	p := Probe{prompt_err = agent.Agent_Error{kind = .Process, code = 7, unknown_outcome = true}, close_err = agent.Agent_Error{kind = .CloseTimeout, code = 9}}
+	out := run_probe(&p, &r)
+	defer free_step_outcome(&out, context.allocator)
+	testing.expect_value(t, out.miko_kind, agent.Error_Kind.Process)
+	testing.expect_value(t, out.code, i64(7))
+	testing.expect(t, out.turn_ran && out.unknown_outcome, "prompt failure retained")
+	testing.expect_value(t, out.cleanup, Cleanup_State.Failed)
+	testing.expect_value(t, out.cleanup_kind, agent.Error_Kind.CloseTimeout)
+	testing.expect_value(t, out.cleanup_code, i64(9))
+}
+
+@(test)
+test_codex_driver_boundary_stop_precedence :: proc(t: ^testing.T) {
+	env := [?]agent.Env_Entry{{"HOME", "/tmp/home"}, {"CODEX_HOME", "/tmp/home"}}
+	for opening in ([?]bool{true, false}) {
+		for deadline in ([?]bool{true, false}) {
+			for final_poll in ([?]bool{true, false}) {
+				r := valid_req()
+				r.step.route = .Codex
+				r.step.model = "gpt-test-1"
+				r.launch.trusted_profile = true
+				r.launch.env = env[:]
+				r.auth = authorize(test_identity(), .Codex, .Deny_All)
+				r.limits = Limits{deadline_ms = 100}
+				p := Probe{}
+				if opening {
+					p.open_err = agent.Agent_Error{kind = .Process, code = 17}
+					p.final_open_poll = final_poll
+					if deadline { p.tick_in_open = 101 } else { p.cancel_in_open = true }
+				} else {
+					p.prompt_err = agent.Agent_Error{kind = .Process, code = 17, unknown_outcome = true}
+					p.final_prompt_poll = final_poll
+					if deadline { p.tick_at_end = 101 } else { p.cancel_at_end = true }
+				}
+				out := run_probe(&p, &r)
+				if final_poll {
+					if deadline { testing.expect_value(t, out.reason, Reason.Timed_Out) } else { testing.expect_value(t, out.reason, Reason.Cancelled) }
+				} else {
+					testing.expect_value(t, out.reason, Reason.Process_Failed)
+					testing.expect_value(t, out.miko_kind, agent.Error_Kind.Process)
+					testing.expect_value(t, out.code, i64(17))
+					testing.expect_value(t, out.turn_ran, !opening)
+					testing.expect_value(t, out.unknown_outcome, !opening)
+				}
+				testing.expect_value(t, p.opens, 1)
+				if opening { testing.expect_value(t, p.closes, 0) } else { testing.expect_value(t, p.closes, 1) }
+				free_step_outcome(&out, context.allocator)
+			}
+		}
+	}
+}
+
+@(test)
+test_codex_success_verification_and_cleanup_settlement :: proc(t: ^testing.T) {
+	env := [?]agent.Env_Entry{{"HOME", "/tmp/home"}, {"CODEX_HOME", "/tmp/home"}}
+	for scenario in 0..<3 {
+		r := valid_req()
+		r.step.route = .Codex
+		r.step.model = "gpt-test-1"
+		r.launch.trusted_profile = true
+		r.launch.env = env[:]
+		r.auth = authorize(test_identity(), .Codex, .Deny_All)
+		p := Probe{result = ok_result("answer"), cancel_in_close = true}
+		if scenario == 0 {
+			p.result = ok_result("  ")
+		} else if scenario == 1 {
+			p.close_err = agent.Agent_Error{kind = .CloseTimeout, code = 9}
+		}
+		out := run_probe(&p, &r)
+		if scenario == 0 {
+			testing.expect_value(t, out.reason, Reason.Empty_Response)
+			testing.expect_value(t, out.cleanup, Cleanup_State.Succeeded)
+		} else if scenario == 1 {
+			testing.expect_value(t, out.reason, Reason.Cleanup_Failed)
+			testing.expect_value(t, out.cleanup, Cleanup_State.Failed)
+			testing.expect_value(t, out.cleanup_code, i64(9))
+		} else {
+			testing.expect_value(t, out.reason, Reason.Cancelled)
+			testing.expect_value(t, out.cleanup, Cleanup_State.Succeeded)
+		}
+		testing.expect(t, out.turn_ran && out.turn_completed && !out.unknown_outcome, "known completed turn")
+		testing.expect_value(t, out.result_text, "")
+		testing.expect_value(t, p.closes, 1)
+		free_step_outcome(&out, context.allocator)
+	}
+}
+
+@(test)
+test_codex_output_limit_settlement :: proc(t: ^testing.T) {
+	env := [?]agent.Env_Entry{{"HOME", "/tmp/home"}, {"CODEX_HOME", "/tmp/home"}}
+	for oversized in ([?]bool{false, true}) {
+		r := valid_req()
+		r.step.route = .Codex
+		r.step.model = "gpt-test-1"
+		r.launch.trusted_profile = true
+		r.launch.env = env[:]
+		r.auth = authorize(test_identity(), .Codex, .Deny_All)
+		r.limits = stream_limits()
+		text := "0123456789A" if oversized else "0123456789"
+		p := Probe{result = ok_result(text)}
+		out := run_probe(&p, &r)
+		if oversized {
+			testing.expect_value(t, out.reason, Reason.Output_Exceeded)
+			testing.expect_value(t, out.result_text, "")
+		} else {
+			testing.expect_value(t, out.reason, Reason.None)
+			testing.expect_value(t, out.result_text, text)
+		}
+		testing.expect_value(t, out.cleanup, Cleanup_State.Succeeded)
+		testing.expect_value(t, p.closes, 1)
+		free_step_outcome(&out, context.allocator)
+	}
+}
+
+@(test)
+test_codex_known_cancel_with_cleanup_failure :: proc(t: ^testing.T) {
+	r := valid_req()
+	env := [?]agent.Env_Entry{{"HOME", "/tmp/home"}, {"CODEX_HOME", "/tmp/home"}}
+	r.step.route = .Codex
+	r.step.model = "gpt-test-1"
+	r.launch.trusted_profile = true
+	r.launch.env = env[:]
+	r.auth = authorize(test_identity(), .Codex, .Deny_All)
+	p := Probe{prompt_err = agent.Agent_Error{kind = .Cancelled}, close_err = agent.Agent_Error{kind = .CloseTimeout, code = 9}}
+	out := run_probe(&p, &r)
+	defer free_step_outcome(&out, context.allocator)
+	testing.expect_value(t, out.reason, Reason.Cancelled)
+	testing.expect(t, out.turn_ran && !out.unknown_outcome, "known cancelled turn")
+	testing.expect_value(t, out.cleanup, Cleanup_State.Failed)
+	testing.expect_value(t, out.cleanup_code, i64(9))
+	testing.expect_value(t, out.result_text, "")
+	testing.expect_value(t, p.closes, 1)
+}
+
+@(test)
+test_codex_known_failed_turn_with_cleanup_failure :: proc(t: ^testing.T) {
+	r := valid_req()
+	env := [?]agent.Env_Entry{{"HOME", "/tmp/home"}, {"CODEX_HOME", "/tmp/home"}}
+	r.step.route = .Codex
+	r.step.model = "gpt-test-1"
+	r.launch.trusted_profile = true
+	r.launch.env = env[:]
+	r.auth = authorize(test_identity(), .Codex, .Deny_All)
+	p := Probe{prompt_err = agent.Agent_Error{kind = .Codex, code = 7, unknown_outcome = false}, close_err = agent.Agent_Error{kind = .CloseTimeout, code = 9}, cancel_in_close = true}
+	out := run_probe(&p, &r)
+	defer free_step_outcome(&out, context.allocator)
+	testing.expect(t, out.turn_ran && !out.unknown_outcome, "matched failed turn remains known")
+	testing.expect_value(t, out.reason, Reason.Protocol_Failed)
+	testing.expect_value(t, out.miko_kind, agent.Error_Kind.Codex)
+	testing.expect_value(t, out.code, i64(7))
+	testing.expect_value(t, out.cleanup, Cleanup_State.Failed)
+	testing.expect_value(t, out.cleanup_kind, agent.Error_Kind.CloseTimeout)
+	testing.expect_value(t, out.cleanup_code, i64(9))
+	testing.expect_value(t, out.result_text, "")
+	testing.expect_value(t, p.closes, 1)
+}
+
+@(test)
+test_codex_original_deadline_expired_before_inner_open :: proc(t: ^testing.T) {
+ r := valid_req()
+ env := [?]agent.Env_Entry{{"HOME", "/tmp/home"}, {"CODEX_HOME", "/tmp/home"}}
+ r.step.route = .Codex
+ r.step.model = "gpt-test-1"
+ r.launch.trusted_profile = true
+ r.launch.env = env[:]
+ r.auth = authorize(test_identity(), .Codex, .Deny_All)
+ r.limits = Limits{deadline_ms = 100, absolute_deadline_ms = 50}
+ p := Probe{now = 50}
+ out := run_probe(&p, &r)
+ defer free_step_outcome(&out, context.allocator)
+ testing.expect_value(t, out.reason, Reason.Timed_Out)
+ testing.expect_value(t, p.opens, 0)
+ testing.expect_value(t, p.prompts, 0)
+ testing.expect_value(t, out.result_text, "")
 }

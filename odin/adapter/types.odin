@@ -14,6 +14,7 @@ import agent "../../vendor/miko/agent"
 Route :: enum u8 {
 	Unspecified,
 	Claude_Code,
+	Codex,
 }
 
 Permission :: enum u8 {
@@ -64,6 +65,7 @@ Step :: struct {
 	identity:      Step_Identity,
 	route:         Route,
 	permission:    Permission, // must be stated; the zero value is rejected
+	effort:        agent.Effort,
 	model:         string, // optional
 	prompt:        string,
 	system_prompt: string, // optional
@@ -73,12 +75,15 @@ Step :: struct {
 
 // Host-owned, trusted. Borrowed through return.
 Launch :: struct {
+	trusted_profile: bool, // host acknowledges the Codex workspace and profile
 	executable:  string, // absolute path, never a bare name
 	working_dir: string, // absolute path
 	env:         []agent.Env_Entry, // explicit, nonempty
 }
 
 Limits :: struct {
+	absolute_deadline_ms: u64, // 0 selects a relative deadline
+	clock: Clock,
 	deadline_ms:      u64, // 0 selects 1 800 000; valid 1 ..= 86 399 000
 	max_result_bytes: u64, // 0 selects 8 388 608; valid 1 ..= 33 554 432
 	max_stream_bytes: u64, // 0 selects 33 554 432; valid 1 ..= 67 108 864 and >= 2 * max_result_bytes
@@ -192,7 +197,19 @@ Counts :: struct {
 	stream_bytes:                   u64,
 }
 
+Cleanup_State :: enum u8 {
+	Unnecessary,
+	Unobserved,
+	Succeeded,
+	Failed,
+}
+
 Step_Outcome :: struct {
+	cleanup:         Cleanup_State,
+	cleanup_kind:    agent.Error_Kind,
+	cleanup_code:    i64,
+	turn_ran:        bool,
+	turn_kind:       agent.Error_Kind,
 	reason:          Reason, // .None means completed
 	category:        Category,
 	miko_kind:       agent.Error_Kind, // first Miko error observed, else .None
@@ -221,6 +238,9 @@ free_step_outcome :: proc(outcome: ^Step_Outcome, a: mem.Allocator) {
 parse_route :: proc(id: string) -> (Route, bool) {
 	if id == "claude-code-agent" {
 		return .Claude_Code, true
+	}
+	if id == "codex-agent" {
+		return .Codex, true
 	}
 	return .Unspecified, false
 }

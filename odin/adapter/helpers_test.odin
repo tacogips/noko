@@ -59,7 +59,10 @@ Probe :: struct {
 	tick_in_close:                   u64,
 	cancel_flag:                     bool,
 	cancel_in_open:                  bool,
+	tick_in_open:                    u64,
+	final_open_poll, final_prompt_poll: bool,
 	cancel_at_end:                   bool,
+	cancel_in_close:                 bool,
 	cancel_after:                    int, // set the host cancel flag after this many accepted events
 	ignore_cancel:                   bool, // keep emitting after the cancel poll turns true
 	ignore_refusal:                  bool, // keep emitting after the sink refused an event
@@ -84,6 +87,10 @@ probe_open :: proc(
 	p.saw_config = config
 	if p.cancel_in_open {
 		p.cancel_flag = true
+	}
+	p.now += p.tick_in_open
+	if p.final_open_poll && cancel.requested != nil && cancel.requested(cancel.ctx) {
+		return nil, agent.Agent_Error{kind = .Cancelled}
 	}
 	if p.open_err.kind != .None {
 		return nil, p.open_err
@@ -136,6 +143,9 @@ probe_prompt :: proc(
 	if p.cancel_at_end {
 		p.cancel_flag = true
 	}
+	if p.final_prompt_poll && cancel.requested != nil && cancel.requested(cancel.ctx) {
+		return {}, agent.Agent_Error{kind = .Cancelled}
+	}
 	return p.result, p.prompt_err
 }
 
@@ -143,6 +153,9 @@ probe_close :: proc(handle: rawptr, scratch: mem.Allocator) -> agent.Agent_Error
 	p := (^Probe)(handle)
 	p.closes += 1
 	p.now += p.tick_in_close
+	if p.cancel_in_close {
+		p.cancel_flag = true
+	}
 	return p.close_err
 }
 

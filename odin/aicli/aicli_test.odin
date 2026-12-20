@@ -384,7 +384,7 @@ test_machine_stdin_statuses :: proc(t: ^testing.T) {
 
 // --- execute with a scripted Host -----------------------------------------------------
 
-@(private = "file")
+@(private = "package")
 Probe :: struct {
 	arm_ok:        bool,
 	arms, disarms: int,
@@ -396,12 +396,17 @@ Probe :: struct {
 	pos:           int,
 	now:           u64,
 	now_step:      u64,
+	expire_on_read: bool,
+	stale_ready:   bool,
 	fail_stdout:   bool,
 	read_fails:    bool,
 	out:           [4096]u8,
 	out_n:         int,
 	err:           [1024]u8,
 	err_n:         int,
+ err_writes:    int,
+ progress: proc(rawptr),
+ progress_calls, publish_calls: int,
 	log:           [64]u8,
 	log_n:         int,
 	outcome:       adapter.Step_Outcome,
@@ -460,9 +465,14 @@ p_term :: proc(ctx: rawptr) -> bool {
 }
 
 @(private = "file")
-p_read :: proc(ctx: rawptr, buf: []u8, wait_ms: u64) -> (n: int, status: Read_Status) {
+p_read :: proc(ctx: rawptr, buf: []u8, deadline_ms: u64) -> (n: int, status: Read_Status) {
 	p := (^Probe)(ctx)
 	p.reads += 1
+	if p.stale_ready {
+		p.now = deadline_ms
+		return 0, .Again
+	}
+	if p.expire_on_read { p.now = deadline_ms }
 	if p.read_fails {
 		return 0, .Failed
 	}
@@ -481,6 +491,7 @@ p_read :: proc(ctx: rawptr, buf: []u8, wait_ms: u64) -> (n: int, status: Read_St
 p_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
 	p := (^Probe)(ctx)
 	if stream == .Err {
+        p.err_writes += 1
 		for k in 0 ..< len(data) {
 			if p.err_n < len(p.err) {
 				p.err[p.err_n] = data[k]
@@ -513,6 +524,7 @@ p_run :: proc(
 ) -> adapter.Step_Outcome {
 	p := (^Probe)(ctx)
 	p.runs += 1
+ if p.progress != nil { p.progress(ctx) }
 	note(p, 'r')
 	p.step = step
 	p.launch = launch
@@ -551,12 +563,12 @@ ok_outcome :: proc() -> adapter.Step_Outcome {
 	}
 }
 
-@(private = "file")
+@(private = "package")
 new_probe :: proc() -> Probe {
 	return Probe{arm_ok = true, outcome = ok_outcome()}
 }
 
-@(private = "file")
+@(private = "package")
 host_of :: proc(p: ^Probe) -> Host {
 	return Host {
 		ctx = p,
@@ -571,17 +583,17 @@ host_of :: proc(p: ^Probe) -> Host {
 	}
 }
 
-@(private = "file")
+@(private = "package")
 out_of :: proc(p: ^Probe) -> string {
 	return string(p.out[:p.out_n])
 }
 
-@(private = "file")
+@(private = "package")
 err_of :: proc(p: ^Probe) -> string {
 	return string(p.err[:p.err_n])
 }
 
-@(private = "file")
+@(private = "package")
 contains :: proc(hay, needle: string) -> bool {
 	if len(needle) == 0 {
 		return true
@@ -754,11 +766,44 @@ test_execute_stdin_deadline_and_cancel :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_execute_stdin_expires_during_read :: proc(t: ^testing.T) {
+	args := []string{"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--deadline-ms", "10", "--prompt-stdin"}
+	p := new_probe()
+	p.input = "prompt"
+	p.expire_on_read = true
+	testing.expect_value(t, execute(args, host_of(&p), context.allocator), 124)
+	testing.expect_value(t, p.reads, 1)
+	testing.expect_value(t, p.runs, 0)
+	testing.expect_value(t, out_of(&p), "")
+}
+
+@(test)
 test_execute_deadline_spent_before_dispatch :: proc(t: ^testing.T) {
 	args := []string{"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--deadline-ms", "1", "--", "p"}
 	p := new_probe()
 	p.now_step = 5
 	testing.expect_value(t, execute(args, host_of(&p), context.allocator), 124)
+	testing.expect_value(t, p.runs, 0)
+	testing.expect_value(t, out_of(&p), "")
+}
+
+@(test)
+test_codex_deadline_spent_before_dispatch :: proc(t: ^testing.T) {
+	args := []string{"ai", "run", "--authorize-launch", "--codex", "/c", "--workdir", "/w", "--home", "/w/h", "--model", "gpt-test-1", "--trusted-profile", "--deadline-ms", "1", "--", "p"}
+	p := new_probe()
+	p.now_step = 5
+	testing.expect_value(t, execute(args, host_of(&p), context.allocator), 124)
+	testing.expect_value(t, p.runs, 0)
+	testing.expect_value(t, out_of(&p), "")
+}
+
+@(test)
+test_codex_stale_ready_expires_before_dispatch :: proc(t: ^testing.T) {
+	args := []string{"ai", "run", "--authorize-launch", "--codex", "/c", "--workdir", "/w", "--home", "/w/h", "--model", "gpt-test-1", "--trusted-profile", "--deadline-ms", "10", "--prompt-stdin"}
+	p := new_probe()
+	p.stale_ready = true
+	testing.expect_value(t, execute(args, host_of(&p), context.allocator), 124)
+	testing.expect_value(t, p.reads, 1)
 	testing.expect_value(t, p.runs, 0)
 	testing.expect_value(t, out_of(&p), "")
 }
@@ -781,7 +826,7 @@ test_execute_late_cancel_withholds_answer :: proc(t: ^testing.T) {
 	testing.expect_value(t, out_of(&p), "")
 	testing.expect_value(t, p.runs, 1)
 
-	// disarm precedes the single late read of the flag: ... r d c ...
+	// The late cancellation check happens while handlers remain installed.
 	r := -1
 	for k in 0 ..< p.log_n {
 		if p.log[k] == 'r' {
@@ -791,8 +836,8 @@ test_execute_late_cancel_withholds_answer :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, r >= 0 && r + 2 < p.log_n, "run was logged")
 	if r >= 0 && r + 2 < p.log_n {
-		testing.expect_value(t, p.log[r + 1], u8('d'))
-		testing.expect_value(t, p.log[r + 2], u8('c'))
+		testing.expect_value(t, p.log[r + 1], u8('c'))
+		testing.expect_value(t, p.log[r + 2], u8('d'))
 	}
 }
 
@@ -930,14 +975,15 @@ test_production_sources_have_no_forbidden_direct_imports :: proc(t: ^testing.T) 
 		"\"../../vendor/miko/claude\"",
 		"\"../../vendor/miko/process\"",
 		"\"../../vendor/miko/wire\"",
-		"\"core:os\"",
 		"\"core:net\"",
-		"\"core:sys/posix\"",
 		"\"core:sys/darwin\"",
 		"\"core:c/libc\"",
 	}
 	for src, k in PRODUCTION_SOURCES {
 		testing.expectf(t, contains(src, "package aicli"), "source %d is not package aicli", k)
+		if k != 1 {
+			testing.expectf(t, !contains(src, "\"core:os\"") && !contains(src, "\"core:sys/posix\""), "source %d imports host-only APIs", k)
+		}
 		for bad in forbidden {
 			testing.expectf(t, !contains(src, bad), "source %d imports %s", k, bad)
 		}
@@ -978,4 +1024,26 @@ test_execute_unverified_without_reason_prints_detail :: proc(t: ^testing.T) {
 	o = ok_outcome()
 	o.cleanup_failed = true
 	run_with(t, o, 1, "noko: detail: reason=None kind=")
+}
+
+@(test)
+test_stdin_poll_uses_original_deadline :: proc(t: ^testing.T) {
+	// Simulate time spent setting fd flags after the caller's clock sample.
+	wait, live := stdin_poll_wait(110, 109)
+	testing.expect(t, live)
+	testing.expect_value(t, wait, u64(1))
+	wait, live = stdin_poll_wait(110, 110)
+	testing.expect(t, !live)
+	testing.expect_value(t, wait, u64(0))
+}
+
+@(test)
+test_execute_codex_does_not_poll_after_run :: proc(t: ^testing.T) {
+ args := []string{"ai", "run", "--authorize-launch", "--codex", "/c", "--workdir", "/w", "--home", "/w/h", "--model", "gpt-test-1", "--trusted-profile", "--", "p"}
+ p := new_probe()
+ p.cancel_on_run = true
+ code := execute(args, host_of(&p), context.allocator)
+ testing.expect_value(t, code, 0)
+ testing.expect_value(t, p.runs, 1)
+ testing.expect_value(t, out_of(&p), "answer\n")
 }

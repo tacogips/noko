@@ -13,6 +13,7 @@ package aicli
 // is owned through `a` and released with adapter.free_step_outcome.
 
 import "core:mem"
+import "core:fmt"
 import "../adapter"
 import "../cliargs"
 import agent "../../vendor/miko/agent"
@@ -46,9 +47,11 @@ Host :: struct {
 	cancel:            agent.Cancel, // reads the signal flag
 	now_ms:            proc(ctx: rawptr) -> u64, // monotonic
 	stdin_is_terminal: proc(ctx: rawptr) -> bool,
-	read_stdin:        proc(ctx: rawptr, buf: []u8, wait_ms: u64) -> (n: int, status: Read_Status),
+	read_stdin:        proc(ctx: rawptr, buf: []u8, deadline_ms: u64) -> (n: int, status: Read_Status),
 	write:             proc(ctx: rawptr, stream: Stream, data: string) -> bool, // all bytes or false
+	publish:           proc(ctx: rawptr, data: string) -> (int, bool),
 	run:               Run_Proc,
+	validate_codex:    proc(executable, workdir, home: string) -> bool,
 }
 
 @(private)
@@ -76,6 +79,13 @@ Stdin_Result :: struct {
 
 // Section 6, stdin stage. Per pass: cancel poll, then the deadline, then one
 // read of at most STDIN_SLICE_MS. The rest of an oversized stdin is not drained.
+// Compute the poll slice from the original command cutoff after fd setup.
+@(private)
+stdin_poll_wait :: proc(deadline_ms, now: u64) -> (u64, bool) {
+	if now >= deadline_ms { return 0, false }
+	return min(STDIN_SLICE_MS, deadline_ms - now), true
+}
+
 @(private)
 read_prompt :: proc(host: Host, a: mem.Allocator, budget_ms, t0: u64) -> Stdin_Result {
 	if host.stdin_is_terminal(host.ctx) {
@@ -96,11 +106,22 @@ read_prompt :: proc(host: Host, a: mem.Allocator, budget_ms, t0: u64) -> Stdin_R
 		if now > t0 {
 			elapsed = now - t0
 		}
-		if _, within := remaining_ms(budget_ms, elapsed); !within {
+		_, within := remaining_ms(budget_ms, elapsed)
+		if !within {
 			res.status = .Timed_Out
 			break loop
 		}
-		got, st := host.read_stdin(host.ctx, data[res.n:], STDIN_SLICE_MS)
+		deadline := t0 + min(budget_ms, max(u64) - t0)
+		got, st := host.read_stdin(host.ctx, data[res.n:], deadline)
+		// A read can finish after the cutoff, including when it returns EOF.
+		if cancel_requested(host) {
+			res.status = .Cancelled
+			break loop
+		}
+		if host.now_ms(host.ctx) >= deadline {
+			res.status = .Timed_Out
+			break loop
+		}
 		switch st {
 		case .Data:
 			if got < 0 || got > len(data) - res.n {
@@ -133,8 +154,10 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 	stdin_data: []u8
 	outcome: adapter.Step_Outcome
 	detail: Detail
+	armed := false
 
 	if m.phase == .Need_Stdin || m.phase == .Ready {
+		armed = true
 		if !host.arm(host.ctx) {
 			_ = machine_fail(&m)
 		} else {
@@ -153,6 +176,15 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 				}
 			}
 			if m.phase == .Ready {
+				if d.request.route == .Codex && (!adapter.prompt_valid(prompt, "") || (host.validate_codex != nil && !host.validate_codex(d.request.executable, d.request.working_dir, d.request.home))) {
+					host.disarm(host.ctx)
+					if stdin_data != nil {
+						_ = mem.zero_explicit(raw_data(stdin_data), len(stdin_data))
+						delete(stdin_data, a)
+					}
+					_ = host.write(host.ctx, .Err, "noko: invalid Codex input\n")
+					return 2
+				}
 				now := host.now_ms(host.ctx)
 				elapsed: u64 = 0
 				if now > t0 {
@@ -160,25 +192,35 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 				}
 				limit, go := machine_dispatch(&m, cancel_requested(host), d.request.deadline_ms, elapsed)
 				if go {
-					auth := adapter.authorize(identity(), .Claude_Code, .Deny_All)
+					auth := adapter.authorize(identity(), d.request.route, .Deny_All)
 					step := adapter.Step {
 						identity   = identity(),
-						route      = .Claude_Code,
+						route      = d.request.route,
 						permission = .Deny_All,
 						model      = d.request.model,
+						effort     = d.request.effort,
 						prompt     = prompt,
 						tools      = .NoTools,
 					}
 					env := [2]agent.Env_Entry{{"HOME", d.request.home}, {"PATH", CHILD_PATH}}
+					if d.request.route == .Codex {
+						env[1] = agent.Env_Entry{"CODEX_HOME", d.request.home}
+					}
 					launch := adapter.Launch {
 						executable  = d.request.executable,
 						working_dir = d.request.working_dir,
 						env         = env[:],
+						trusted_profile = d.request.trusted_profile,
 					}
-					outcome = host.run(host.ctx, step, &auth, launch, adapter.Limits{deadline_ms = limit}, host.cancel, a)
-					// R1: disarm first, then read the flag once.
-					host.disarm(host.ctx)
-					late := cancel_requested(host)
+					limits := adapter.Limits{deadline_ms = limit}
+                    if d.request.route == .Codex {
+                        limits.absolute_deadline_ms = t0 + min(d.request.deadline_ms, max(u64) - t0)
+                        limits.clock = adapter.Clock{ctx = host.ctx, now_ms = host.now_ms}
+                    }
+                    outcome = host.run(host.ctx, step, &auth, launch, limits, host.cancel, a)
+					// Keep handlers installed through reporting.
+					late := false
+					if d.request.route != .Codex { late = cancel_requested(host) }
 					detail = Detail {
 						kind            = outcome.miko_kind,
 						code            = outcome.code,
@@ -189,11 +231,11 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 				}
 			}
 		}
-		host.disarm(host.ctx)
 	}
 
 	// Report. Nothing was written before the decision became final.
 	stdout_ok := true
+	publication := "skipped"
 	switch m.stdout {
 	case .None:
 	case .Help:
@@ -202,11 +244,29 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 		vbuf: [128]u8
 		stdout_ok = host.write(host.ctx, .Out, render_version(vbuf[:]))
 	case .Result:
-		stdout_ok = host.write(host.ctx, .Out, outcome.result_text) && host.write(host.ctx, .Out, "\n")
+		if d.request.route == .Codex && host.publish != nil {
+			accepted, ok := host.publish(host.ctx, outcome.result_text)
+			stdout_ok = ok
+			publication = "complete" if ok else ("partial" if accepted > 0 else "failed")
+		} else {
+			stdout_ok = host.write(host.ctx, .Out, outcome.result_text) && host.write(host.ctx, .Out, "\n")
+		}
 	}
 	_ = machine_written(&m, stdout_ok)
 
-	if exit_code(m.stop) != 0 {
+	if d.request.route == .Codex && (m.launches > 0 || m.stop == .Cancelled || m.stop == .Timed_Out) {
+		status_buf: [1024]u8
+		turn := "none"
+		turn_buf: [128]u8
+		if outcome.turn_ran {
+			turn = fmt.bprintf(turn_buf[:], "%v", outcome.stop)
+			if outcome.turn_kind != .None {
+				turn = fmt.bprintf(turn_buf[:], "%v", outcome.turn_kind)
+			}
+		}
+		status := fmt.bprintf(status_buf[:], "\nnoko codex status stop=%v turn=%s publication=%s reason=%v kind=%v code=%d unknown_outcome=%v cleanup=%v cleanup_kind=%v cleanup_code=%d cleanup_failed=%v\n", m.stop, turn, publication, outcome.reason, outcome.miko_kind, outcome.code, outcome.unknown_outcome, outcome.cleanup, outcome.cleanup_kind, outcome.cleanup_code, outcome.cleanup_failed)
+		_ = host.write(host.ctx, .Err, status)
+	} else if exit_code(m.stop) != 0 {
 		dbuf: [512]u8
 		if argv_stop(m.stop) {
 			_ = host.write(host.ctx, .Err, render_usage(dbuf[:], m.stop, d.diag, d.offset))
@@ -220,6 +280,9 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 		}
 	}
 
+	if armed {
+		host.disarm(host.ctx)
+	}
 	if stdin_data != nil {
 		_ = mem.zero_explicit(raw_data(stdin_data), len(stdin_data))
 		delete(stdin_data, a)

@@ -7,7 +7,7 @@ This plan covers execution, storage, agent integration and serving. The historic
 * `odin/cmd/noko/main.odin` dispatches to local PDF inspection, AI, workflow inspection, an immutable GraphQL view and a local runner. The top-level discovery suffix mentions PDF alone. Check every installed command from the public executable and make its help discoverable as each capability lands.
 * `odin/flowrun/design.md`, `plan.odin`, `machine.odin` and `host_darwin.odin` cover a finite invocation with at most two live effects and eight branch results. The runner uses ordered joins and fresh tickets. These are good local defaults. A process exit loses the scheduler, so even a fully green local replay says nothing about recovery across process boundaries.
 * `odin/flowgraph` projects an inspection view. It can intentionally skip execution semantics. `odin/flowapi/design.md` serves a single file on loopback with a launcher-provided secret. Neither authorizes writes, executes the inspected view or supplies a multi-session control service.
-* `odin/adapter/claude_darwin.odin` calls Miko's Claude driver. The adapter and CLI support a constrained turn. The presence of `vendor/miko/codex` alone does not provide a Noko command or an authorized route.
+* The adapter and CLI support constrained Claude and explicitly selected Codex turns through their Miko drivers. The Codex route remains an incomplete R4 increment; progress, deadline settlement and status coverage have open review findings.
 
 Track each item below as **pending** until a separate integration test exercises it through a consumer. A reviewed model can be complete while its host is missing.
 
@@ -83,6 +83,11 @@ Start alongside R1. Use `crates/ai-agents/noko-ai-agents/src/{core/vendor.rs,dri
 | Usage providers | Claude, Codex, Gemini, Antigravity, Kiro, Muse | Recheck `utilities/usage/mod.rs` and `runner.rs` per provider. Represent unsupported, expired and unavailable separately from zero use. Test absent resets, overlapping windows and per-source freshness. Share measurement semantics with AI Usage Gauge without importing its UI. |
 
 The host accepts a user-authorized provider policy and intersects it with the node request, launcher capability and workspace permissions. Select a single eligible driver before acquiring execution rights. Do not switch vendors after an ambiguous dispatch. Keep tokens out of command arguments, diagnostics, replay inputs and session snapshots. Test capability denial before side effects, revoked access during a turn and teardown with a slow child. Distinguish offline protocol evidence from a live provider test.
+
+Run `mise run test:codex-route` for the offline Codex selection proof, model,
+replay mutation controls, checked and optimized native tests, and synthetic
+app-server CLI fixture. This is offline evidence, not a live provider test;
+the remaining R4 routes and capabilities are still pending.
 
 ### R5. Work, memory and delivery
 
