@@ -107,3 +107,11 @@ process_main :: proc(verb: string, tail: []string) -> int {
 	_ = execute(req, platform, context.allocator, &out)
 	return render_report(&out, platform, context.allocator)
 }
+
+// status_snapshot reuses the CLI's durable status path without serializing JSON.
+status_snapshot :: proc(tail: []string, out: ^Report) -> int {
+	fr.native_ignore_sigpipe()
+	req, kind := parse_request("status", tail)
+	if kind != .Ok {return 2}
+	return execute(req, native_platform(), context.allocator, out)
+}

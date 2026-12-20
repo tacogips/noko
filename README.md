@@ -1,9 +1,10 @@
 # noko
 
-Proof-driven Odin starter for macOS with Xcode command line tools and mise.
+Noko is migrating to Odin on macOS. Install Xcode command line tools and mise.
 Run from the project root. Review the configuration before trusting it.
 
 ```text
+git submodule update --init --recursive
 mise trust
 mise install
 mise run build:cli
@@ -132,3 +133,13 @@ runtime. Rebuild after moving the checkout. The proof covers the Lean function.
 The host, compiler, FFI and memory management remain trusted.
 
 Use `raven quint` and `raven lean` as aliases, or `raven verify` to run both.
+
+## Inspect a saved workflow in the terminal
+
+Run `mise run build:noko`, then `.raven/bin/noko tui --store ROOT --run-id 1`
+with an existing private store and the decimal ID of a saved run.
+Use j and k to select receipts, r to refresh, and q or Ctrl-C to quit.
+Redirect stdout for a plain snapshot. This view reads workflow status and
+does not start new work. Run `mise run test:tui` for a local fanout and
+pseudo-terminal test. [Neko](https://github.com/tacogips/neko) owns the
+terminal, layout, scrolling list and frame diff. Noko owns the run data.

@@ -1,11 +1,6 @@
 package main
 
-// Thin executable for `noko`. `noko pdf ...` is handled by package pdfcli;
-// every other invocation, `ai run` and `--version` included, is delegated to
-// package aicli unchanged. The only addition is the discovery suffix that
-// follows a successful top-level, `ai` or `ai run` help text, so that
-// `noko --help` finds the pdf commands while aicli's own help stays unchanged.
-
+import tui "../../tui"
 import "core:os"
 import aicli "../../aicli"
 import cliargs "../../cliargs"
@@ -19,6 +14,9 @@ DISCOVERY :: "\nmore commands:\n  noko pdf --help    read-only local PDF inspect
 
 main :: proc() {
 	args := os.args
+	if len(args) >= 2 && args[1] == "tui" {
+		os.exit(tui.process_main(args[2:]))
+	}
 	// The API server owns its cleanup before returning to os.exit.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "serve" {
 		os.exit(flowapi.process_main(args[3:]))
@@ -56,6 +54,11 @@ main :: proc() {
 			tail = args[1:] // never slice an empty argv
 		}
 		if aicli.decide(tail, items[:]).kind == .Help {
+			if len(tail) == 1 && tail[0] == "--help" {
+				if !pdfcli.write_all(.Out, "\n  noko tui --help    inspect a saved workflow run\n") {
+					os.exit(1)
+				}
+			}
 			if !pdfcli.write_all(.Out, DISCOVERY) {
 				_ = pdfcli.write_all(.Err, "noko: error: writing the result failed\n")
 				code = 1

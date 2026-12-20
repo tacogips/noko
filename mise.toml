@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:runstate", "test:runstore", "test:runhost", "test:agentquota", "test:agentpolicy"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:runstate", "test:runstore", "test:runhost", "test:agentquota", "test:agentpolicy", "test:tui"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -358,3 +358,13 @@ python -B tests/runhost_visibility.py
 python -B odin/runhost/check.py
 sh scripts/verify-design.sh runhost check
 '''
+
+[tasks."test:tui"]
+depends = ["noko:raven"]
+run = """
+set -eu
+home=$(.raven/raven home)
+d=$(mktemp -d "${home:?}/tui.XXXXXXXX")
+odin build odin/cmd/noko -vet -vet-packages:main,tui -out:"$d/noko"
+python -B tests/tui.py "$d/noko" "$d/store"
+"""

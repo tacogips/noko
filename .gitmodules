@@ -10,3 +10,6 @@
 [submodule "vendor/odin-http-client"]
 	path = vendor/odin-http-client
 	url = https://github.com/tacogips/odin-http-client.git
+[submodule "vendor/neko"]
+	path = vendor/neko
+	url = https://github.com/tacogips/neko.git
