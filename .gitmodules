@@ -13,3 +13,6 @@
 [submodule "vendor/neko"]
 	path = vendor/neko
 	url = https://github.com/tacogips/neko.git
+[submodule "vendor/odin-pdf"]
+	path = vendor/odin-pdf
+	url = https://github.com/tacogips/odin-pdf.git

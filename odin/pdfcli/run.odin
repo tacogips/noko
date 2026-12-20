@@ -1,5 +1,7 @@
 package pdfcli
 
+import pdf "../../vendor/odin-pdf"
+
 // The effect shell (design section 7). `execute` is the only effect sequence
 // and every branch is taken on the return value of a machine procedure. It is
 // written against `Host`, so package tests drive it without a process.
@@ -42,11 +44,7 @@ release_snapshot :: proc(snap: Snapshot, a: mem.Allocator) {
 	}
 }
 
-Page_Units :: struct {
-	status:      Text_Status,
-	units:       []u16, // owned by `a`
-	total_units: u64,
-}
+Page_Units :: pdf.Page_Units
 
 Host :: struct {
 	ctx:      rawptr,

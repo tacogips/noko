@@ -1,5 +1,7 @@
 package pdfcli
 
+import pdf "../../vendor/odin-pdf"
+
 // Value types, caps, the exit table and the fixed messages of `noko pdf`.
 //
 // Contract: odin/pdfcli/design.md (approved, design-review.md), proofs:
@@ -139,12 +141,7 @@ Snapshot_Status :: enum u8 {
 	Changed,
 }
 
-Load_Status :: enum u8 {
-	Ok,
-	Invalid,
-	Encrypted,
-	No_Memory,
-}
+Load_Status :: pdf.Load_Status
 
 Render_Status :: enum u8 {
 	Ok,
@@ -153,11 +150,7 @@ Render_Status :: enum u8 {
 	No_Memory,
 }
 
-Text_Status :: enum u8 {
-	Ok,
-	Missing,
-	No_Memory,
-}
+Text_Status :: pdf.Text_Status
 
 Machine :: struct {
 	phase:        Phase,
@@ -175,20 +168,11 @@ Machine :: struct {
 }
 
 // One owning native handle value. All four are zero when nothing is owned.
-Doc :: struct {
-	data, provider, cg, kit: rawptr,
-}
+Doc :: pdf.Document
 
-Doc_Facts :: struct {
-	status:     Load_Status,
-	page_count: u64,
-	major:      i32,
-	minor:      i32,
-}
+Doc_Facts :: pdf.Doc_Facts
 
-Rect :: struct {
-	x, y, w, h: f64,
-}
+Rect :: pdf.Rect
 
 // exit_code is a total function of Stop. The unreachable None maps to 1.
 exit_code :: proc "contextless" (s: Stop) -> int {

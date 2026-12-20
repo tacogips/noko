@@ -1563,7 +1563,7 @@ test_native_garbage :: proc(t: ^testing.T) {
 
 @(test)
 test_native_surface_and_dependencies :: proc(t: ^testing.T) {
-	native := #load("native_darwin.odin", string)
+	native := #load("native_darwin.odin", string) + #load("../../vendor/odin-pdf/pdf.odin", string) + #load("../../vendor/odin-pdf/native_darwin.odin", string)
 	// Only the public read-only calls of design 7.2 are bound.
 	for forbidden in ([]string{
 		"UnlockWithPassword", "unlockWithPassword", "writeToFile", "writeToURL", "dataRepresentation",
