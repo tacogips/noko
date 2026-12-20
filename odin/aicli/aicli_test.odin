@@ -6,6 +6,7 @@ package aicli
 import "core:mem"
 import "core:testing"
 import "../adapter"
+import "../agentusage"
 import "../cliargs"
 import agent "../../vendor/miko/agent"
 
@@ -25,6 +26,7 @@ test_decide_valid_run :: proc(t: ^testing.T) {
 	d := dec(RUN_OK)
 	testing.expect_value(t, d.kind, Decision_Kind.Run)
 	testing.expect_value(t, d.request.consent, Consent.Granted)
+	testing.expect(t, !d.request.usage)
 	testing.expect_value(t, d.request.source, Prompt_Source.Literal)
 	testing.expect_value(t, d.request.executable, "/c")
 	testing.expect_value(t, d.request.working_dir, "/w")
@@ -66,6 +68,8 @@ test_decide_rows :: proc(t: ^testing.T) {
 
 @(test)
 test_decide_syntax_and_remote :: proc(t: ^testing.T) {
+	expect_stop(t, {"ai", "run", "--usage", "--usage"}, .Usage, .Syntax)
+	expect_stop(t, {"ai", "run", "--usage=yes"}, .Usage, .Syntax)
 	expect_stop(t, {"ai", "run", "--bogus"}, .Usage, .Syntax)
 	expect_stop(t, {"ai", "run", "--claude", "/a", "--claude", "/b"}, .Usage, .Syntax)
 	expect_stop(t, {"ai", "run", "--remote=prod"}, .Usage, .Syntax)
@@ -94,6 +98,13 @@ test_decide_help_and_opaque_tail :: proc(t: ^testing.T) {
 	d := dec({"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--", "--help"})
 	testing.expect_value(t, d.kind, Decision_Kind.Run)
 	testing.expect_value(t, d.request.prompt, "--help")
+	u := dec({"ai", "run", "--usage", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--", "p"})
+	testing.expect_value(t, u.kind, Decision_Kind.Run)
+	testing.expect(t, u.request.usage)
+	literal := dec({"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--", "--usage"})
+	testing.expect(t, !literal.request.usage)
+	testing.expect_value(t, literal.request.prompt, "--usage")
+	testing.expect(t, contains(HELP_TEXT, "--usage"))
 	// Consent cannot come from the prompt.
 	expect_stop(t, {"ai", "run", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--", "--authorize-launch"}, .Usage, .Consent_Required)
 	// A prompt that is not valid UTF-8 or looks like an option is just bytes.
@@ -1038,12 +1049,48 @@ test_stdin_poll_uses_original_deadline :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_execute_codex_does_not_poll_after_run :: proc(t: ^testing.T) {
+test_execute_codex_late_cancel_withholds_answer :: proc(t: ^testing.T) {
  args := []string{"ai", "run", "--authorize-launch", "--codex", "/c", "--workdir", "/w", "--home", "/w/h", "--model", "gpt-test-1", "--trusted-profile", "--", "p"}
  p := new_probe()
  p.cancel_on_run = true
  code := execute(args, host_of(&p), context.allocator)
- testing.expect_value(t, code, 0)
+ testing.expect_value(t, code, 130)
  testing.expect_value(t, p.runs, 1)
- testing.expect_value(t, out_of(&p), "answer\n")
+ testing.expect_value(t, out_of(&p), "")
+}
+
+@(test)
+test_settle_once :: proc(t: ^testing.T) {
+ m := Machine{phase = .Running, launches = 1}
+ ledger: agentusage.Ledger
+ buf: [514]u8
+ outcome := adapter.Step_Outcome{turn_completed = true, stop = .Completed, evidence = adapter.ALL_EVIDENCE, result_text = "ok"}
+ line := settle(&m, &ledger, .Claude_Code, true, outcome, false, buf[:])
+ testing.expect(t, len(line) > 0)
+ testing.expect_value(t, m.stop, Stop.Completed)
+ before := m
+ testing.expect_value(t, settle(&m, &ledger, .Claude_Code, true, outcome, false, buf[:]), "")
+ testing.expect(t, m == before)
+}
+
+@(test)
+test_settle_usage_snapshot_and_refusal :: proc(t: ^testing.T) {
+ routes := [2]adapter.Route{.Claude_Code, .Codex}
+ for route in routes {
+  m := Machine{phase = .Running, launches = 1}
+  ledger: agentusage.Ledger
+  buf: [514]u8
+  outcome := adapter.Step_Outcome{turn_completed = true, stop = .Completed, evidence = adapter.ALL_EVIDENCE, result_text = "ok"}
+  outcome.usage = agent.Usage{present = {.Input, .Cached_Input, .Cost_USD}, input_tokens = 9, cached_input_tokens = 2, cost_usd = 0.25}
+  line := settle(&m, &ledger, route, true, outcome, false, buf[:])
+  expected := "noko: claude usage serial=1 input=9 output=? cached=2 total=? reasoning=? window=? cost_usd=0.250000000\n"
+  if route == .Codex { expected = "noko: codex usage serial=1 input=9 output=? cached=2 total=? reasoning=? window=? cost_usd=0.250000000\n" }
+  testing.expect_value(t, line, expected)
+  bad := Machine{phase = .Running, launches = 1}
+  bad_ledger: agentusage.Ledger
+  outcome.usage.cost_usd = -1
+  testing.expect_value(t, settle(&bad, &bad_ledger, route, true, outcome, false, buf[:]), "")
+  testing.expect_value(t, bad.stop, Stop.Unverified)
+  testing.expect_value(t, bad.stdout, Stdout_Kind.None)
+ }
 }

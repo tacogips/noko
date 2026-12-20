@@ -19,7 +19,7 @@ VERSION :: #config(NOKO_VERSION, "0.0.0-dev")
 DEFAULT_DEADLINE_MS :: 300_000
 CHILD_PATH :: "/usr/bin:/bin"
 STDIN_SLICE_MS :: 20
-RUN_ITEMS :: 10
+RUN_ITEMS :: 11
 MAX_PROMPT_BYTES :: adapter.MAX_PROMPT_BYTES
 
 Consent :: enum u8 {
@@ -35,6 +35,7 @@ Prompt_Source :: enum u8 {
 
 // Borrowed from argv. Valid only when Decision.kind == .Run.
 Request :: struct {
+	usage:       bool,
 	consent:     Consent,
 	route:       adapter.Route,
 	effort:      agent.Effort,
@@ -133,6 +134,8 @@ Stdin_Status :: enum u8 {
 
 Machine :: struct {
 	phase:       Phase,
+	usage_report_started: bool, // consume before invoking the usage sink
+	publication_started: bool, // consume the single report authorization before calling the host
 	stop:        Stop,
 	consent:     Consent,
 	source:      Prompt_Source,

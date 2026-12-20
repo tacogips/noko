@@ -22,10 +22,11 @@ import agent "../../vendor/miko/agent"
 @(private) OPT_CODEX :: 7
 @(private) OPT_EFFORT :: 8
 @(private) OPT_TRUST :: 9
+@(private) OPT_USAGE :: 10
 
 @(private) OPT_VERSION :: 0
 
-// Seven non-repeatable options and zero positionals give at most 7 items.
+// Non-repeatable options and zero positionals give at most RUN_ITEMS items.
 @(private, rodata)
 RUN_OPTIONS := [RUN_ITEMS]cliargs.Option_Spec {
 	{long = "authorize-launch", arity = .Flag},
@@ -38,6 +39,7 @@ RUN_OPTIONS := [RUN_ITEMS]cliargs.Option_Spec {
 	{long = "codex", arity = .Value},
 	{long = "effort", arity = .Value},
 	{long = "trusted-profile", arity = .Flag},
+	{long = "usage", arity = .Flag},
 }
 
 @(private, rodata)
@@ -190,9 +192,12 @@ decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 		return usage_decision(.Prompt_Too_Large)
 	}
 
+	_, has_usage := find_item(p.items, OPT_USAGE)
+
 	// The only place that writes Consent.Granted.
 	req := Request {
 		consent     = .Granted,
+		usage       = has_usage,
 		executable  = exe,
 		route       = has_codex ? .Codex : .Claude_Code,
 		effort      = effort,

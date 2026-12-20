@@ -13,7 +13,7 @@ HELP_TEXT :: `noko ai run: one noninteractive, tool-free, local provider turn.
 
 usage:
   noko ai run --authorize-launch (--claude PATH | --codex PATH) --workdir DIR --home DIR
-              [--model NAME] [--deadline-ms N] (--prompt-stdin | -- PROMPT)
+              [--model NAME] [--deadline-ms N] [--usage] (--prompt-stdin | -- PROMPT)
   noko --help | -h | ai --help | ai run --help
   noko --version
 
@@ -30,6 +30,7 @@ options:
   --home DIR          Claude login home; for Codex an empty private directory below workdir
   --model NAME        model name; required for Codex, optional for Claude
   --deadline-ms N     total budget in milliseconds, 1 to 86399000, default 300000
+  --usage             report usage on standard error after verified completion
   --prompt-stdin      read the prompt from standard input (at most 1048576 bytes)
   -- PROMPT           exactly one prompt argument, taken literally
   --help, -h          show this text; --version prints the version

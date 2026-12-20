@@ -151,6 +151,11 @@ inner_close :: proc(r: ^Run, scratch: mem.Allocator) -> agent.Agent_Error {
 	r.inner_close_ran = true
 	e := r.inner.close(r.inner_handle, scratch)
 	r.inner_handle = nil
+	when #config(NOKO_USAGE_CLOSE_FAULT, false) {
+		if e.kind == .None {
+			e = agent.Agent_Error{kind = .CloseTimeout, code = 9}
+		}
+	}
 	r.close_diag = diag_of(e)
 	machine_close_done(&r.m, e.kind)
 	return plain_error(e)

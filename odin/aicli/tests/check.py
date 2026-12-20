@@ -183,7 +183,7 @@ for args in (["--help"], ["-h"], ["ai", "--help"], ["ai", "run", "--help"],
     check(proc.stdout.startswith(b"noko ai run:"), f"help {args}: text")
     help_texts.append(proc.stdout)
 check(len(set(help_texts)) == 1, "one help text serves every level")
-for needle in (b"--authorize-launch", b"--claude", b"--workdir", b"--home", b"--model",
+for needle in (b"--usage", b"--authorize-launch", b"--claude", b"--workdir", b"--home", b"--model",
                b"--deadline-ms", b"--prompt-stdin", b"PATH=/usr/bin:/bin", b"130"):
     check(all(needle in text for text in help_texts), f"help mentions {needle!r}")
 
@@ -205,6 +205,8 @@ syntax = [
     (["ai", "run", "--all-remotes"], "does not support this remote"),
     (["ai", "run", "--claude"], "option requires a value"),
     (["ai", "run", "--claude", "-x"], "looks like an option"),
+    (["ai", "run", "--usage=yes"], "does not take a value"),
+    (["ai", "run", "--usage", "--usage"], "more than once"),
     (["ai", "run", "--authorize-launch=yes"], "does not take a value"),
     (["ai", "run", "--help=1"], "does not take a value"),
     (["ai", "run", "stray"], "unexpected positional"),

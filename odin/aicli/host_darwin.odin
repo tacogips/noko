@@ -202,9 +202,14 @@ host_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
 		defer _ = posix.fcntl(posix.FD(fd), .SETFL, flags)
 		return c_write(fd, raw_data(data), uint(len(data))) == len(data)
 	}
+	// A full pipe must not trap an armed termination signal in a blocking write.
+	flags := posix.fcntl(posix.FD(fd), .GETFL)
+	if flags < 0 || posix.fcntl(posix.FD(fd), .SETFL, flags | O_NONBLOCK) < 0 { return false }
+	defer _ = posix.fcntl(posix.FD(fd), .SETFL, flags)
 	base := raw_data(data)
 	off := 0
 	for off < len(data) {
+		if host_cancel_requested(ctx) { return false }
 		wrote := c_write(fd, rawptr(&base[off]), uint(len(data)) - uint(off))
 		if wrote > 0 {
 			off += wrote
@@ -219,7 +224,9 @@ host_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
 		}
 		if err == EAGAIN {
 			pfd := Pollfd{fd = fd, events = POLLOUT}
-			_ = c_poll(&pfd, 1, 100)
+			ready := c_poll(&pfd, 1, 100)
+			if ready < 0 && c_errno_loc()^ != EINTR { return false }
+			if ready > 0 && pfd.revents & POLLOUT == 0 { return false }
 			continue
 		}
 		return false
@@ -272,6 +279,13 @@ publish_with_io :: proc(ctx: rawptr, data: string, now_ms: proc(rawptr) -> u64, 
  return accepted, true
 }
 
+Progress_State :: struct { seen, partial: bool }
+
+@(private)
+host_partial_progress :: proc(ctx: rawptr) -> bool {
+ return (cast(^Progress_State)ctx).partial
+}
+
 // Emit at most one payload-free progress record for a live turn. Regular files
 // and non-terminal devices are skipped because their writes can block.
 @(private)
@@ -281,10 +295,12 @@ progress_emit :: proc(ctx: rawptr, event: agent.Event) -> bool {
 
 @(private)
 progress_with_io :: proc(ctx: rawptr, event: agent.Event, write: proc(rawptr, string) -> int) -> bool {
- seen := cast(^bool)ctx
- if event.kind != .TextDelta || seen^ { return true }
- seen^ = true
- _ = write(ctx, "noko codex progress\n")
+ seen := cast(^Progress_State)ctx
+ if event.kind != .TextDelta || seen.seen { return true }
+ seen.seen = true
+ line := "noko codex progress\n"
+ wrote := write(ctx, line)
+ seen.partial = wrote > 0 && wrote < len(line)
  return true
 }
 
@@ -315,8 +331,7 @@ host_run :: proc(
 		if !codex_private_paths(launch.executable, launch.working_dir, launch.env[0].value) {
 			return adapter.Step_Outcome{reason = .Invalid_Working_Dir, category = .Invalid_Input}
 		}
-		seen := false
-		sink := agent.Event_Sink{ctx = &seen, emit = progress_emit}
+		sink := agent.Event_Sink{ctx = ctx, emit = progress_emit}
 		return adapter.run_codex_step(step, auth, launch, limits, sink, cancel, a)
 	}
 	return adapter.run_claude_step(step, auth, launch, limits, {}, cancel, a)
@@ -330,7 +345,10 @@ process_main :: proc(argv: []string) -> int {
 	if len(args) > 0 {
 		args = args[1:]
 	}
+	progress: Progress_State
 	host := Host {
+		ctx = &progress,
+		partial_progress = host_partial_progress,
 		arm               = host_arm,
 		disarm            = host_disarm,
 		cancel            = agent.Cancel{requested = host_cancel_requested},

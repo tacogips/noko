@@ -89,6 +89,16 @@ replay mutation controls, checked and optimized native tests, and synthetic
 app-server CLI fixture. This is offline evidence, not a live provider test;
 the remaining R4 routes and capabilities are still pending.
 
+The local `noko ai run --usage` route reports the final selected usage snapshot
+on stderr before attempting the answer. Usage reporting is opt-in; existing Codex progress and terminal status remain independent of that flag. Absent fields are
+shown as unknown, independently of fields explicitly reported as zero. The
+usage-route task covers offline CLI snapshots and settlement unit tests, but
+full acceptance remains open: production decision replay with seed 5162887 (the seeded Quint invariant check is present but is not production replay),
+field-specific replay mutations, and the remaining negative and IO controls
+still require implementation and external verification. The CLI golden controls use
+seed 5162887 to order field and adjacent-order mutations, with pristine checks
+before and after; this does not replace production decision replay.
+
 ### R5. Work, memory and delivery
 
 Depends on R2. The work and recovery cases come from `p4a-03-noko-memory.md`, `p5-03-noko-work.md`, `p5-04-noko-retention.md`, `p5-05-noko-dirtxn.md` and `design-docs/specs/design-work-pkg-registry.md`.

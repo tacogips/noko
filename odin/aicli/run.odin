@@ -15,6 +15,7 @@ package aicli
 import "core:mem"
 import "core:fmt"
 import "../adapter"
+import "../agentusage"
 import "../cliargs"
 import agent "../../vendor/miko/agent"
 
@@ -52,6 +53,7 @@ Host :: struct {
 	publish:           proc(ctx: rawptr, data: string) -> (int, bool),
 	run:               Run_Proc,
 	validate_codex:    proc(executable, workdir, home: string) -> bool,
+	partial_progress: proc(ctx: rawptr) -> bool,
 }
 
 @(private)
@@ -145,6 +147,71 @@ read_prompt :: proc(host: Host, a: mem.Allocator, budget_ms, t0: u64) -> Stdin_R
 	return res
 }
 
+// A settlement accepts only the first delivery of a dispatched outcome.
+settle :: proc(m: ^Machine, ledger: ^agentusage.Ledger, route: adapter.Route, usage: bool, outcome: adapter.Step_Outcome, late: bool, buf: []u8) -> string {
+	if m.phase != .Running || m.launches != 1 { return "" }
+	_ = machine_outcome(m, view_of(outcome), late)
+	if m.stop != .Completed { return "" }
+	key := agentusage.Key{run = 1, generation = 1, serial = 1, route_id = 1, provider = .Claude_Code, transport = .Claude_Stream}
+	if route == .Codex {
+		key.route_id = 2
+		key.provider = .Codex
+		key.transport = .Codex_App_Server
+	}
+	if agentusage.init(ledger, 1) != .Applied || agentusage.reserve(ledger, key) != .Applied || agentusage.finish(ledger, key, agentusage.Receipt{sequence = 1, epoch = 1, disposition = .Success, mode = .Replace, usage = outcome.usage}) != .Applied {
+		m.stop = .Unverified
+		m.stdout = .None
+		return ""
+	}
+	if usage {
+		if len(buf) < 514 { m.stop = .Unverified; m.stdout = .None; return "" }
+		line, status := agentusage.render(buf[1:513], ledger, 1)
+		if status != .Applied { m.stop = .Unverified; m.stdout = .None; return "" }
+		buf[1+len(line)] = '\n'
+		return string(buf[1:2+len(line)])
+	}
+	return ""
+}
+
+usage_report :: proc(host: Host, m: ^Machine, line: string, usage_buf: []u8) {
+	if m.phase != .Report || m.usage_report_started || line == "" { return }
+	m.usage_report_started = true
+	usage_line := line
+	if usage_line != "" {
+		if host.partial_progress != nil && host.partial_progress(host.ctx) {
+			usage_buf[0] = '\n'
+			usage_line = string(usage_buf[:len(usage_line)+1])
+		}
+		_ = host.write(host.ctx, .Err, usage_line)
+	}
+}
+
+answer_report :: proc(host: Host, m: ^Machine, route: adapter.Route, outcome: adapter.Step_Outcome) -> string {
+	if m.phase != .Report || m.publication_started { return "skipped" }
+	m.publication_started = true
+	stdout_ok := true
+	publication := "skipped"
+	switch m.stdout {
+	case .None:
+	case .Help:
+		stdout_ok = host.write(host.ctx, .Out, HELP_TEXT)
+	case .Version:
+		vbuf: [128]u8
+		stdout_ok = host.write(host.ctx, .Out, render_version(vbuf[:]))
+	case .Result:
+		if route == .Codex && host.publish != nil {
+			accepted, ok := host.publish(host.ctx, outcome.result_text)
+			stdout_ok = ok
+			publication = "complete" if ok else ("partial" if accepted > 0 else "failed")
+		} else {
+			stdout_ok = host.write(host.ctx, .Out, outcome.result_text) && host.write(host.ctx, .Out, "\n")
+		}
+	}
+	_ = machine_written(m, stdout_ok)
+
+	return publication
+}
+
 execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 	m := machine_init()
 	items: [RUN_ITEMS]cliargs.Item
@@ -154,6 +221,9 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 	stdin_data: []u8
 	outcome: adapter.Step_Outcome
 	detail: Detail
+	ledger: agentusage.Ledger
+	usage_buf: [514]u8
+	usage_line: string
 	armed := false
 
 	if m.phase == .Need_Stdin || m.phase == .Ready {
@@ -219,40 +289,21 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
                     }
                     outcome = host.run(host.ctx, step, &auth, launch, limits, host.cancel, a)
 					// Keep handlers installed through reporting.
-					late := false
-					if d.request.route != .Codex { late = cancel_requested(host) }
+					late := cancel_requested(host)
 					detail = Detail {
 						kind            = outcome.miko_kind,
 						code            = outcome.code,
 						unknown_outcome = outcome.unknown_outcome,
 						retry_safe      = outcome.retry_safe,
 					}
-					_ = machine_outcome(&m, view_of(outcome), late)
+					usage_line = settle(&m, &ledger, d.request.route, d.request.usage, outcome, late, usage_buf[:])
 				}
 			}
 		}
 	}
 
-	// Report. Nothing was written before the decision became final.
-	stdout_ok := true
-	publication := "skipped"
-	switch m.stdout {
-	case .None:
-	case .Help:
-		stdout_ok = host.write(host.ctx, .Out, HELP_TEXT)
-	case .Version:
-		vbuf: [128]u8
-		stdout_ok = host.write(host.ctx, .Out, render_version(vbuf[:]))
-	case .Result:
-		if d.request.route == .Codex && host.publish != nil {
-			accepted, ok := host.publish(host.ctx, outcome.result_text)
-			stdout_ok = ok
-			publication = "complete" if ok else ("partial" if accepted > 0 else "failed")
-		} else {
-			stdout_ok = host.write(host.ctx, .Out, outcome.result_text) && host.write(host.ctx, .Out, "\n")
-		}
-	}
-	_ = machine_written(&m, stdout_ok)
+	usage_report(host, &m, usage_line, usage_buf[:])
+	publication := answer_report(host, &m, d.request.route, outcome)
 
 	if d.request.route == .Codex && (m.launches > 0 || m.stop == .Cancelled || m.stop == .Timed_Out) {
 		status_buf: [1024]u8

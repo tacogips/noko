@@ -35,7 +35,7 @@ test_publication_counts_write_returning_after_deadline :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
-Progress_Script :: struct { seen: bool, probe: ^Probe, calls: int }
+Progress_Script :: struct { state: Progress_State, probe: ^Probe, calls: int }
 @(private = "file")
 short_progress_write :: proc(ctx: rawptr, data: string) -> int {
  s := (^Progress_Script)(ctx)
@@ -63,6 +63,72 @@ partial_write :: proc(ctx: rawptr, data: string) -> (int, c.int) {
  p.out_n = 2
  p.now = 1000
  return 2, 0
+}
+
+@(private = "file")
+fixture_order: [16]u8
+@(private = "file")
+fixture_order_n: int
+@(private = "file")
+fixture_progress_state: Progress_State
+@(private = "file")
+fixture_progress_write :: proc(ctx: rawptr, data: string) -> int {
+ fixture_order[fixture_order_n] = 'p'; fixture_order_n += 1
+ return short_progress_write(ctx, data)
+}
+@(private = "file")
+fixture_progress :: proc(ctx: rawptr) {
+ p := (^Probe)(ctx)
+ s := Progress_Script{probe = p}
+ event := agent.Event{kind = .TextDelta}
+ _ = progress_with_io(&s, event, fixture_progress_write)
+ _ = progress_with_io(&s, event, fixture_progress_write)
+ fixture_progress_state = s.state
+ p.progress_calls = s.calls
+}
+@(private = "file")
+fixture_publish :: proc(ctx: rawptr, data: string) -> (int, bool) {
+ fixture_order[fixture_order_n] = 'o'; fixture_order_n += 1
+ return partial_publish(ctx, data)
+}
+@(private = "file")
+fixture_partial :: proc(ctx: rawptr) -> bool { return host_partial_progress(&fixture_progress_state) }
+@(private = "file")
+fixture_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
+ p := (^Probe)(ctx)
+ if stream == .Err {
+  fixture_order[fixture_order_n] = 'u' if p.err_writes == 0 else 's'
+  fixture_order_n += 1
+  p.err_writes += 1
+  copy(p.err[p.err_n:], data)
+  p.err_n += len(data)
+  return true
+ }
+ copy(p.out[p.out_n:], data)
+ p.out_n += len(data)
+ return true
+}
+
+@(test)
+test_codex_usage_after_short_progress :: proc(t: ^testing.T) {
+ args := []string{"ai", "run", "--usage", "--authorize-launch", "--codex", "/c", "--workdir", "/w", "--home", "/w/h", "--model", "gpt-test-1", "--trusted-profile", "--", "p"}
+ p := new_probe()
+ p.outcome.usage = agent.Usage{present = {.Input}, input_tokens = 7}
+ p.progress = fixture_progress
+ fixture_order_n = 0
+ fixture_progress_state = {}
+ host := host_of(&p)
+ host.write = fixture_write
+ host.partial_progress = fixture_partial
+ host.publish = fixture_publish
+ code := execute(args, host, context.allocator)
+ testing.expect_value(t, code, 1)
+ testing.expect_value(t, out_of(&p), "an")
+ testing.expect_value(t, p.progress_calls, 1)
+ testing.expect_value(t, p.publish_calls, 1)
+ testing.expect_value(t, p.err_writes, 2)
+ testing.expect_value(t, string(fixture_order[:fixture_order_n]), "puos")
+ testing.expect_value(t, err_of(&p), "noko cod\nnoko: codex usage serial=1 input=7 output=? cached=? total=? reasoning=? window=? cost_usd=?\n\nnoko codex status stop=Output_Failed turn=none publication=partial reason=None kind=None code=0 unknown_outcome=false cleanup=Unnecessary cleanup_kind=None cleanup_code=0 cleanup_failed=false\n")
 }
 @(private = "file")
 partial_publish :: proc(ctx: rawptr, data: string) -> (int, bool) {
@@ -177,5 +243,49 @@ test_stale_readiness_uses_production_reader :: proc(t: ^testing.T) {
   testing.expect_value(t, p.runs, 0)
   _ = test_close(fds[0])
   _ = test_close(fds[1])
+ }
+}
+
+@(private = "file")
+fixture_publish_complete :: proc(ctx: rawptr, data: string) -> (int, bool) {
+ p := (^Probe)(ctx)
+ p.log[p.log_n] = 'o'; p.log_n += 1
+ copy(p.out[p.out_n:], data)
+ p.out_n += len(data)
+ return len(data), true
+}
+
+@(private = "file")
+status_order_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
+ p := (^Probe)(ctx)
+ if stream == .Err {
+  p.log[p.log_n] = 'e'; p.log_n += 1
+  copy(p.err[p.err_n:], data); p.err_n += len(data)
+ }
+ return true
+}
+
+@(test)
+test_codex_success_status_and_usage_order :: proc(t: ^testing.T) {
+ cases := [2]bool{false, true}
+ for usage in cases {
+  args := []string{"ai", "run", "--authorize-launch", "--codex", "/c", "--workdir", "/w", "--home", "/w/h", "--model", "gpt-test-1", "--trusted-profile", "--", "p"}
+  usage_args := []string{"ai", "run", "--usage", "--authorize-launch", "--codex", "/c", "--workdir", "/w", "--home", "/w/h", "--model", "gpt-test-1", "--trusted-profile", "--", "p"}
+  if usage { args = usage_args }
+  p := new_probe()
+  p.outcome.usage = agent.Usage{present = {.Input}, input_tokens = 7}
+  host := host_of(&p)
+  host.write = status_order_write
+  host.publish = fixture_publish_complete
+  code := execute(args, host, context.allocator)
+  testing.expect_value(t, code, 0)
+  status :: "\nnoko codex status stop=Completed turn=none publication=complete reason=None kind=None code=0 unknown_outcome=false cleanup=Unnecessary cleanup_kind=None cleanup_code=0 cleanup_failed=false\n"
+  if usage {
+   testing.expect_value(t, string(p.log[p.log_n-4:p.log_n-1]), "eoe")
+   testing.expect_value(t, err_of(&p), "noko: codex usage serial=1 input=7 output=? cached=? total=? reasoning=? window=? cost_usd=?\n" + status)
+  } else {
+   testing.expect_value(t, string(p.log[p.log_n-3:p.log_n-1]), "oe")
+   testing.expect_value(t, err_of(&p), status)
+  }
  }
 }
