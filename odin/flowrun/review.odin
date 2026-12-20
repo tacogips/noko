@@ -12,6 +12,7 @@ Review_Gate :: struct {
 	verified, approved, accepted: bool,
 	live: bool,
 	ticket: Ticket,
+	retry_eligible: bool,
 }
 
 // Bind each role to a distinct compiled step before any ticket is issued.
@@ -83,6 +84,39 @@ review_settle :: proc "contextless" (g: ^Review_Gate, s: ^Sched, t: Ticket, role
 	}
 	g.pending = next
 	return true
+}
+
+// joined_failure is a host attestation that a started worker joined with the
+// exact identity and passed cancellation, deadline and lease checks.
+review_fail :: proc "contextless" (g: ^Review_Gate, s: ^Sched, t: Ticket, cause: Term, joined_failure: bool) -> bool {
+	if g == nil || s == nil || !g.bound || !g.live || g.ticket != t || !s.admitted || t.run_id != s.run_id {
+		return false
+	}
+	#partial switch cause {
+	case .Failed, .Cancelled, .Timeout, .Internal, .Out_Of_Memory:
+	case: return false
+	}
+	live_retirement := s.phase == .Running
+	if live_retirement {
+		if !sched_is_live(s, t) || !sched_settle_fail(s, t, cause) { return false }
+	} else {
+		if s.phase != .Terminal || s.live_n != 0 || s.cause != cause || t.serial != s.used { return false }
+	}
+	g.live = false
+	g.ticket = {}
+	g.verified = false
+	g.approved = false
+	g.accepted = false
+	g.retry_eligible = live_retirement && cause == .Failed && joined_failure
+	return true
+}
+
+// convergence is a host-reported terminal convergence stop, not a pause.
+review_retry_allowed :: proc "contextless" (g: ^Review_Gate, s: ^Sched, convergence: bool) -> bool {
+	if g == nil || s == nil || !g.bound || g.live || g.accepted || !s.admitted || s.phase != .Terminal || s.live_n != 0 {
+		return false
+	}
+	return s.cause == .Step_Limit || (s.cause == .Failed && (convergence || g.retry_eligible))
 }
 
 // Only the host may authorize a fresh attempt after a clean stop. Carry

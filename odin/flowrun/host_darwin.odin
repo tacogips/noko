@@ -168,6 +168,9 @@ host_snapshot_impl :: proc(ctx: rawptr, path: string, a: mem.Allocator, strict: 
 	if len(path) == 0 || len(path) > MAX_PATH_BYTES {
 		return Snapshot{status = .Io}
 	}
+	for b in path {
+		if b == 0 { return Snapshot{status = .Io} }
+	}
 	pbuf: [MAX_PATH_BYTES + 1]u8
 	copy(pbuf[:], path)
 	cpath := cstring(raw_data(pbuf[:]))
@@ -327,10 +330,14 @@ map_outcome :: proc(o: ^adapter.Step_Outcome) -> Status {
 agent_job :: proc(job: ^Job, a: mem.Allocator) {
 	rn := job.owner
 	g := job.grant
+	if rn == nil || rn.host.now_ms == nil {
+		job_complete(job, .Internal, nil)
+		return
+	}
 	if g == nil {
 		g = rn.grant
 	}
-	if g == nil {
+	if !grant_valid(g) {
 		job_complete(job, .Internal, nil) // never launch without caller authority
 		return
 	}
@@ -480,7 +487,7 @@ agent_job_run :: proc(rec: ^Agent_Rec) {
 	}
 	job := rec.job
 	g := rec.grant
-	if g == nil {
+	if !grant_valid(g) || job.owner == nil || job.owner.host.now_ms == nil {
 		rec_complete(rec, .Internal, nil)
 		return
 	}

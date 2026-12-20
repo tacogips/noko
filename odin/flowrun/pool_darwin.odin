@@ -66,19 +66,24 @@ native_boot_uuid :: proc() -> (uuid: [16]u8, ok: bool) {
 	if c_sysctlbyname("kern.bootsessionuuid", raw_data(buf[:]), &n, nil, 0) != 0 {
 		return {}, false
 	}
+	if int(n) > len(buf) { return {}, false }
+	return decode_boot_uuid(buf[:int(n)])
+}
+
+@(private)
+decode_boot_uuid :: proc(buf: []u8) -> (uuid: [16]u8, ok: bool) {
 	out := 0
-	for i in 0 ..< int(n) {
-		c := buf[i]
+	for c in buf {
 		if c == '-' || c == 0 {
 			continue
 		}
 		if out >= 32 {
 			return {}, false
 		}
-		v := hexv(c)
-		if v > 15 {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
 			return {}, false
 		}
+		v := hexv(c)
 		if out % 2 == 0 {
 			uuid[out / 2] = u8(v << 4)
 		} else {

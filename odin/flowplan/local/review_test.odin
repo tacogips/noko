@@ -37,8 +37,8 @@ review_fixture :: proc(t: ^testing.T, p: ^fp.Plan, limit: u32) -> (roles: [4]fp.
 
 @(private)
 Review_Fault :: enum {
- None, Revision, Ticket, Old_Run, Missing_Verdict, Verdict, Size, Verify_Fail,
- Cancel_Join, Expire_Join, Lease_Settle, Lease_Spawn, Cancel_Lease, Poll_Timeout, Refused,
+ None, Revision, Ticket, Old_Run, Missing_Identity, Missing_Verdict, Verdict, Size, Verify_Fail,
+ Accept_Fail, Empty_Fail, Repair_Fail, Cancel_Join, Expire_Join, Lease_Settle, Lease_Spawn, Cancel_Lease, Poll_Timeout, Refused,
 }
 
 @(private)
@@ -95,8 +95,12 @@ review_fake_driver :: proc(f: ^Review_Fake) -> Review_Driver {
    value := "review-output" if job.id.role == .Review else "output"
    c.n = copy(c.bytes[:], transmute([]u8)value)
    if f.fault == .Verify_Fail && job.id.role == .Verify {c.status = .Failed}
+   if (f.fault == .Accept_Fail || f.fault == .Empty_Fail) && job.id.role == .Accept {c.status = .Failed}
+   if f.fault == .Empty_Fail && job.id.role == .Accept {c.n = 0; c.verdict = .Invalid}
+   if f.fault == .Repair_Fail && job.id.role == .Repair {c.status = .Failed}
    if f.fault == .Revision && job.id.revision > 0 {c.id.revision -= 1}
    if f.fault == .Ticket {c.id.ticket.serial += 1}
+   if f.fault == .Missing_Identity {c.id = {}}
    if f.fault == .Old_Run {c.id.ticket.run_id -= 1}
    if f.fault == .Missing_Verdict {c.verdict = .Invalid}
    if f.fault == .Verdict {c.verdict = fr.Review_Verdict(255)}
@@ -202,7 +206,7 @@ review_rejects_invalid_or_revoked_completion :: proc(t: ^testing.T) {
  defer fp.release(&p)
  g := fr.Grant{executable="/driver",working_dir="/work",home="/home"}
  cfg := fr.Run_Config{run_id=1,max_steps=7,deadline_ms=3,grant=&g}
- for fault in ([?]Review_Fault{.Revision,.Ticket,.Missing_Verdict,.Verdict,.Size,.Verify_Fail,.Cancel_Join,.Expire_Join,.Lease_Settle,.Lease_Spawn,.Cancel_Lease,.Poll_Timeout,.Refused}) {
+ for fault in ([?]Review_Fault{.Revision,.Ticket,.Old_Run,.Missing_Identity,.Missing_Verdict,.Verdict,.Size,.Verify_Fail,.Cancel_Join,.Expire_Join,.Lease_Settle,.Lease_Spawn,.Cancel_Lease,.Poll_Timeout,.Refused}) {
   f := Review_Fake{t=t, fault=fault, reject_once=fault==.Revision, want_first="v:seed", executable="/driver"}
   h, d := review_begin(&p, roles, review_test_caps, cfg, review_fake_driver(&f), context.allocator)
   if !testing.expect_value(t, d.code, .None) {continue}
@@ -217,6 +221,15 @@ review_rejects_invalid_or_revoked_completion :: proc(t: ^testing.T) {
   testing.expect(t, !r.accepted && !r.has_pending)
   testing.expect_value(t, r.cause, expected)
   testing.expect_value(t, f.joins, f.starts-1 if fault==.Refused else f.starts)
+  if fault != .Verify_Fail {
+   fresh := cfg
+   fresh.run_id = 2
+   f.cancelled = false
+   f.now = 0
+   f.fault = .None
+   testing.expect_value(t, review_retry(h, review_test_caps, fresh, review_fake_driver(&f)).code, .Usage)
+   testing.expect_value(t, review_advance(h, 0), r)
+  }
   testing.expect_value(t, f.stops, 1 if fault==.Poll_Timeout else 0)
   testing.expect_value(t, f.starts, 0 if fault == .Lease_Spawn || fault == .Cancel_Lease else int(r.used))
  }
@@ -298,4 +311,43 @@ review_rejects_ordinary_sink_without_dispatch :: proc(t: ^testing.T) {
  defer fr.run_result_release(&result)
  testing.expect(t, executed.code == .None && result.term == .Succeeded)
  testing.expect_value(t, string(fr.result_bytes(&result)), "ordinary output")
+}
+
+@(test)
+review_joined_failure_retry_preserves_input_and_charges :: proc(t: ^testing.T) {
+ for fault in ([?]Review_Fault{.Accept_Fail, .Empty_Fail, .Repair_Fail}) {
+  p: fp.Plan
+  roles, ok := review_fixture(t, &p, 7)
+  if !ok {continue}
+  defer fp.release(&p)
+  f := Review_Fake{t=t, fault=fault, reject_once=fault == .Repair_Fail, want_first="v:seed", executable="/driver"}
+  driver := review_fake_driver(&f)
+  grant := fr.Grant{executable="/driver",working_dir="/work",home="/home"}
+  cfg := fr.Run_Config{run_id=1,max_steps=7,deadline_ms=100,grant=&grant}
+  audit := View_Audit{}
+  h, d := review_begin(&p, roles, review_test_caps, cfg, driver, {procedure=view_audit_allocator, data=&audit})
+  if !testing.expect_value(t, d.code, .None) {continue}
+  stopped := review_advance(h, fr.MAX_BUDGET)
+  testing.expect(t, stopped.cause == .Failed && !stopped.accepted && stopped.charges == 3)
+  testing.expect(t, f.starts == 3 && f.joins == 3 && f.stops == 0)
+  cfg.run_id = 2
+  bad := driver
+  bad.inode += 1
+  testing.expect_value(t, review_retry(h, review_test_caps, cfg, bad).code, .Denied)
+  testing.expect_value(t, review_advance(h, 0), stopped)
+  live := audit.live
+  audit.fail_at = audit.attempts + 1
+  testing.expect_value(t, review_retry(h, review_test_caps, cfg, driver).code, .Out_Of_Memory)
+  testing.expect_value(t, audit.live, live)
+  testing.expect_value(t, review_advance(h, 0), stopped)
+  audit.fail_at = 0
+  f.fault = .None
+  f.want_first = "review-output" if fault == .Repair_Fail else "v:seed"
+  testing.expect_value(t, review_retry(h, review_test_caps, cfg, driver).code, .None)
+  result := review_advance(h, fr.MAX_BUDGET)
+  testing.expect(t, result.cause == .Succeeded && result.accepted && result.charges == u64(7) if fault == .Repair_Fail else result.cause == .Succeeded && result.accepted && result.charges == u64(6))
+  testing.expect(t, f.starts == f.joins && f.stops == 0)
+  review_release(h)
+  testing.expect_value(t, audit.live, 0)
+ }
 }

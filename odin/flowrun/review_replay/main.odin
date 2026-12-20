@@ -139,13 +139,12 @@ apply_init :: proc(s: ^State, x: Action) -> bool {
 
 stop :: proc(s: ^State, cause: fr.Term) {
 	fr.sched_stop(&s.sched, cause)
-	s.gate.live = false
 }
 
 apply_step :: proc(s: ^State, x: Action) -> bool {
 	if x.op == .Init {return false}
 	if fr.sched_terminal(&s.sched) {
-		if x.op != .Retry || !(s.converged || s.sched.cause == .Step_Limit) {return true}
+		if x.op != .Retry || !fr.review_retry_allowed(&s.gate, &s.sched, s.converged) {return true}
 		if s.sched.run_id == max(u64) {return false}
 		gate, ok := fr.review_restart(&s.gate)
 		if !ok {return false}
@@ -168,11 +167,10 @@ apply_step :: proc(s: ^State, x: Action) -> bool {
 		if x.op == .Converge {return false}
 		s.total += 1
 		if x.v == .Cancelled {
-			stop(s, .Cancelled)
+			if !fr.review_fail(&s.gate, &s.sched, t, .Cancelled, false) {return false}
 		} else if x.attempt != t.run_id ||
 		          !fr.review_settle(&s.gate, &s.sched, t, role, x.revision, role_verdict(role, x.v)) {
-			if !fr.sched_settle_fail(&s.sched, t, .Failed) {return false}
-			s.gate.live = false
+			if !fr.review_fail(&s.gate, &s.sched, t, .Failed, false) {return false}
 		}
 	}
 	return true
@@ -224,6 +222,12 @@ action_name :: proc(x: Action) -> string {
 }
 
 main :: proc() {
+	if len(os.args) > 1 && os.args[1] == "--retirement" {
+		os.args[1] = os.args[0]
+		os.args = os.args[1:]
+		driver := q.Driver(State, Retirement_Expected, Retirement_Action){name = "review_retirement", decode_action = decode_retirement_action, decode_expected = decode_retirement_expected, apply_init = retirement_init, apply_step = retirement_step, compare = retirement_compare, action_name = retirement_name}
+		os.exit(q.run_cli(driver))
+	}
 	driver := q.Driver(State, Expected, Action){
 		name = "review_gate", decode_action = decode_action, decode_expected = decode_expected,
 		apply_init = apply_init, apply_step = apply_step, compare = compare, action_name = action_name,

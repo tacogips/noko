@@ -49,6 +49,7 @@ Review_State :: struct {
  incoming: [fr.MAX_TEXT_BYTES]u8,
  incoming_len: int,
  use_seed: bool,
+ joined_failure: bool,
  prompt: [fr.MAX_JOINED_BYTES]u8,
  job: Review_Job,
 }
@@ -124,6 +125,7 @@ review_attempt :: proc(s: ^Review_State, cfg: fr.Run_Config, driver: Review_Driv
  s.grant_storage, s.grant, s.driver = storage, grant, driver
  s.started_ms, s.deadline_ms = now, now + cfg.deadline_ms
  s.gate, s.scheduler, s.cause = gate, scheduler, .None
+ s.joined_failure = false
  s.use_seed = gate.pending != .Repair
  if s.use_seed {
   mem.zero_explicit(&s.incoming, size_of(s.incoming))
@@ -171,7 +173,7 @@ review_release :: proc(h: ^Review_Handle) {
 review_retry :: proc(h: ^Review_Handle, caps: fp.Capabilities, cfg: fr.Run_Config, driver: Review_Driver) -> fp.Diagnostic {
  if h == nil {return config_error(.Internal, "handle")}
  s := (^Review_State)(h)
- if s.cause != .Step_Limit && s.cause != .Convergence {return config_error(.Usage, "retry")}
+ if !fr.review_retry_allowed(&s.gate, &s.scheduler, s.cause == .Convergence) {return config_error(.Usage, "retry")}
  if cfg.run_id <= s.scheduler.run_id {return config_error(.Usage, "run_id")}
  d := review_config(s.plan, caps, cfg, driver)
  if d.code != .None {return d}
@@ -251,7 +253,10 @@ review_dispatch :: proc(s: ^Review_State, expected: fr.Review_Identity) -> Revie
  if !leased {return .Denied}
  if completion.id != expected {return .Failed}
  cause = review_status(completion.status)
- if cause != .None {return cause}
+ if cause != .None {
+  s.joined_failure = completion.status == .Failed
+  return cause
+ }
  if completion.n < 0 || completion.n > len(completion.bytes) {return .Failed}
  payload := completion.bytes[:completion.n]
  if !utf8.valid_string(string(payload)) {return .Failed}
@@ -302,7 +307,7 @@ review_advance :: proc(h: ^Review_Handle, slice: u32, convergence := false) -> R
   if cause != .None {s.cause = cause; break}
   if s.gate.accepted {s.cause = .Succeeded; break}
  }
- if !fr.sched_terminal(&s.scheduler) {
+ if s.gate.live || !fr.sched_terminal(&s.scheduler) {
   term := fr.Term.Failed
   #partial switch s.cause {
   case .Cancelled: term = .Cancelled
@@ -311,8 +316,13 @@ review_advance :: proc(h: ^Review_Handle, slice: u32, convergence := false) -> R
   case .Out_Of_Memory: term = .Out_Of_Memory
   case:
   }
-  fr.sched_stop(&s.scheduler, term)
-  s.gate.live = false
+  if s.gate.live {
+   if !fr.review_fail(&s.gate, &s.scheduler, s.gate.ticket, term, s.joined_failure) {
+    s.cause = .Internal
+   }
+  } else {
+   fr.sched_stop(&s.scheduler, term)
+  }
  }
  return review_report(s, s.cause)
 }

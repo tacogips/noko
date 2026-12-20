@@ -137,3 +137,33 @@ review_fresh_attempt_discards_current_approval :: proc(t: ^testing.T) {
 		testing.expect(t, fresh.steps == g.steps && fresh.ticket == Ticket{})
 	}
 }
+
+@(test)
+review_retirement_rejects_stale_and_revoked_results :: proc(t: ^testing.T) {
+ for revoked in ([?]bool{false, true}) {
+  s := Sched{admitted=true, run_id=1, limit=3, has_ready=true}
+  g := Review_Gate{}
+  testing.expect(t, review_bind(&g, {0,1,2,3}))
+  for role in ([?]Review_Role{.Verify, .Review}) {
+   ticket, ok := review_issue(&g, &s, role)
+   testing.expect(t, ok && review_settle(&g, &s, ticket, role, 0, .Passed))
+  }
+  ticket, ok := review_issue(&g, &s, .Accept)
+  testing.expect(t, ok && g.verified && g.approved)
+  wrong := ticket
+  wrong.serial += 1
+  testing.expect(t, !review_fail(&g, &s, wrong, .Failed, true))
+  testing.expect(t, !review_fail(&g, &s, ticket, .Succeeded, true))
+  testing.expect(t, g.live && g.verified && g.approved && s.used == 3)
+  if revoked { testing.expect(t, sched_settle_fail(&s, ticket, .Failed)) }
+  testing.expect(t, review_fail(&g, &s, ticket, .Failed, true))
+  testing.expect(t, !g.live && !g.verified && !g.approved && !g.accepted && s.used == 3)
+  testing.expect(t, !review_fail(&g, &s, ticket, .Failed, true))
+  testing.expect(t, !review_settle(&g, &s, ticket, .Accept, 0, .Accepted))
+  _, issued_after_retirement := review_issue(&g, &s, .Accept)
+  testing.expect(t, !issued_after_retirement && !g.live && s.used == 3)
+  testing.expect_value(t, review_retry_allowed(&g, &s, false), !revoked)
+  fresh, restarted := review_restart(&g)
+  testing.expect(t, restarted && fresh.pending == .Verify && !fresh.verified && !fresh.approved)
+ }
+}
