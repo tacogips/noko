@@ -5,10 +5,14 @@ case "${1-}" in
   adapter|cliargs|aicli|pdfcli|flowgraph) ;;
   *) echo "expected adapter, cliargs, aicli, pdfcli or flowgraph" >&2; exit 2 ;;
 esac
+if test -z "${RAVEN_RUN_DIR-}"; then
+  exec .raven/raven builds run -- sh scripts/check-noko.sh "$@"
+fi
+run=$(mise exec -- python -B scripts/noko_simulation.py run)
 pkg=odin/$1
 sh scripts/verify-design.sh "$1"
 spec=$pkg/$1.qnt
-work=$(mktemp -d "$PWD/.raven/noko-$1.XXXXXXXX")
+work=$(mktemp -d "$run/noko-$1.XXXXXXXX")
 echo "Noko $1 artifacts $work"
 odin check "$pkg" -no-entry-point -vet -vet-packages:"$1"
 odin build "$pkg/replay" -vet -vet-packages:"main,$1" -out:"$work/replay"
@@ -33,16 +37,18 @@ fi
 
 # The pinned Raven can compile two packages named replay into the same
 # runner_replay path. Use each run's own binary for the generated traces.
-.raven/raven quint simulate "$spec" safe 100 60 12345 > "$work/simulation.log" || {
+if .raven/raven quint simulate "$spec" safe 100 60 12345 > "$work/simulation.log" 2>&1; then
   cat "$work/simulation.log"
+else
+  status=$?
+  cat "$work/simulation.log"
+  echo "simulation log: $work/simulation.log" >&2
+  exit "$status"
+fi
+traces=$(mise exec -- python -B scripts/noko_simulation.py simulation "$work/simulation.log") || {
+  echo "simulation log: $work/simulation.log" >&2
   exit 1
 }
-cat "$work/simulation.log"
-traces=$(awk '/^ITF directory / {print $3}' "$work/simulation.log")
-case "$traces" in
-  .raven/traces.*) ;;
-  *) echo "missing Raven trace directory" >&2; exit 1 ;;
-esac
 set -- "$traces"/*.itf.json
 test "$#" -eq 100
 "$work/replay" "$@"

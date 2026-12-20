@@ -15,9 +15,8 @@ synthetic loopback test). They run by default. A skipped stage (--offline-only
 or --stage) is reported as SKIPPED and the gate exits 3, never 0.
 There is no external service, no live credential and no npm or Node.
 
-Scratch. Logs, traces and binaries live under .raven/noko-flowapi/check.XXXX.
-Temporary files live in a private run directory under the Odin build root
-(scripts/odin_paths.py), which this script alone removes. Standard library only.
+Scratch. Logs, traces, binaries and temporary files live in a private check
+directory inside the current Raven run. Standard library only.
 """
 import argparse
 import hashlib
@@ -38,7 +37,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "flowapi"
 sys.path.insert(0, str(ROOT / "scripts"))
-from odin_paths import build_dir  # noqa: E402
+from noko_simulation import run_dir, simulation_dir  # noqa: E402
 
 APPROVED_DESIGN = "a7f670458b0725a13c562cfc508e0b9c5536d43bcdd64d131196a23d5b327fb7"
 APPROVED_PROOF = "05ea50521a63faa84f8c199020c6bc0e9d16a6ea1739846cd1782485165dad03"
@@ -82,11 +81,12 @@ CANARY_WORKFLOW = (
 # Run bookkeeping
 # ---------------------------------------------------------------------------
 
-BASE = ROOT / ".raven" / "noko-flowapi"
-BASE.mkdir(parents=True, exist_ok=True)
-RUN = Path(tempfile.mkdtemp(prefix="check.", dir=BASE))
-BUILD = build_dir(ROOT)
-PRIVATE = Path(tempfile.mkdtemp(prefix="run.", dir=BUILD)).resolve()
+if not os.environ.get("RAVEN_RUN_DIR"):
+    os.chdir(ROOT)
+    os.execv(str(ROOT / ".raven/raven"), [str(ROOT / ".raven/raven"), "builds", "run", "--", sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
+RUN = Path(tempfile.mkdtemp(prefix="check.", dir=run_dir(ROOT)))
+PRIVATE = RUN / "tmp"
+PRIVATE.mkdir()
 ENV = dict(os.environ, TMPDIR=str(PRIVATE), TMP=str(PRIVATE), TEMP=str(PRIVATE))
 CLI_ENV = {
     "PATH": "/usr/bin:/bin",
@@ -231,12 +231,14 @@ def stage_model():
             good = False
             say("  FAIL quint is not 0.35.0")
         if name == "raven-simulate":
-            m = re.search(r"^ITF directory (\S+)", out, re.M)
-            if not m or not m.group(1).startswith(".raven/traces."):
-                good = False
-                say("  FAIL missing Raven trace directory")
+            if not ok:
+                say(out)
             else:
-                SIM["dir"] = ROOT / m.group(1)
+                try:
+                    SIM["dir"] = simulation_dir(ROOT, out)
+                except (ValueError, OSError) as exc:
+                    good = False
+                    say(f"  FAIL simulation validation: {exc}\n{out}")
     return good, []
 
 
@@ -1147,7 +1149,6 @@ def main():
                           "INCOMPLETE (required stages skipped)" if code == 3 else "FAILED"))
     finally:
         (RUN / "summary.log").write_text("\n".join(lines) + "\n")
-        shutil.rmtree(PRIVATE, ignore_errors=True)  # only this run's private directory
     return code
 
 
