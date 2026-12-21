@@ -64,6 +64,8 @@ Completion :: struct {
 	ticket: Ticket,
 	status: Status,
 	data:   []u8, // borrowed; valid through settlement only
+	usage:  Usage_Snapshot,
+	recovery: bool,
 }
 
 // A stable per-dispatch record owned by the Runner. The worker may write
@@ -77,6 +79,8 @@ Job :: struct {
 	status: Status,
 	n:      int,
 	verified: bool, // durable evidence: set only by job_complete on Ok within bounds
+	usage:  Usage_Snapshot, // written by the worker before job_complete, read after join
+	recovery: bool, // set only by a successful recovery substitution
 	out:    [MAX_TEXT_BYTES]u8,
 	handle: rawptr, // host owned (thread record)
 }
@@ -100,6 +104,7 @@ Run_Config :: struct {
 	max_steps:   u32, // 1..256
 	deadline_ms: u64, // 1..86_399_000
 	grant:       ^Grant, // required when the plan has an agent step
+	usage:       ^Usage_Collector, // optional caller owned accepted attempt snapshots
 }
 
 Run_Result :: struct {
@@ -132,6 +137,7 @@ Runner :: struct {
 	sched:     Sched,
 	host:      Host,
 	grant:     ^Grant,
+	collector: ^Usage_Collector,
 	run_id:    u64,
 	start_ms:  u64,
 	budget_ms: u64,
@@ -312,6 +318,7 @@ settle :: proc(rn: ^Runner, c: Completion) -> bool {
 		if !sched_settle_success(&rn.sched, t, Route{}) {
 			return false
 		}
+		if kind == .Agent {usage_collect(rn.collector, rn.run_id, t, c.usage, c.recovery)}
 		copy(rn.slots[t.item][:len(c.data)], c.data)
 		rn.slot_len[t.item] = len(c.data)
 		if rn.sched.joins != before {
@@ -331,6 +338,7 @@ settle :: proc(rn: ^Runner, c: Completion) -> bool {
 	if !sched_settle_success(&rn.sched, t, route) {
 		return false
 	}
+	if kind == .Agent {usage_collect(rn.collector, rn.run_id, t, c.usage, c.recovery)}
 	switch route.kind {
 	case .Sink:
 		copy(rn.final[:len(c.data)], c.data)
@@ -395,6 +403,8 @@ dispatch :: proc(rn: ^Runner, t: Ticket) {
 		job.done = 0
 		job.n = 0
 		job.status = .Internal
+		job.usage = {}
+		job.recovery = false
 		job.eff = Effect {
 			ticket  = t,
 			kind    = kind,
@@ -462,7 +472,7 @@ reap :: proc(rn: ^Runner) -> bool {
 		}
 		j.used = false
 		any = true
-		_ = settle(rn, Completion{ticket = j.eff.ticket, status = j.status, data = j.out[:j.n]})
+		_ = settle(rn, Completion{ticket = j.eff.ticket, status = j.status, data = j.out[:j.n], usage = j.usage, recovery = j.recovery})
 		if terminal(rn) {
 			return any
 		}
@@ -566,6 +576,10 @@ run :: proc(plan: ^Plan, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res:
 	}
 	rn.plan, rn.sched, rn.host, rn.grant = plan, sched, host, cfg.grant
 	rn.run_id, rn.budget_ms, rn.final = cfg.run_id, cfg.deadline_ms, final
+	if cfg.usage != nil {
+		cfg.usage^ = {}
+		rn.collector = cfg.usage
+	}
 	rn.start_ms = host.now_ms(host.ctx)
 
 	runner_loop(rn)

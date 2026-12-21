@@ -325,6 +325,24 @@ map_outcome :: proc(o: ^adapter.Step_Outcome) -> Status {
 	return .Failed
 }
 
+// The one production capture decision. It keeps the validated usage only for a
+// fully evidenced, cleanly torn down, known, successful outcome whose ticket
+// is the job's own. Every other case leaves the job without a snapshot. It
+// holds no reference to the outcome and must run before the job is published.
+usage_capture :: proc(job: ^Job, g: ^Grant, ticket: Ticket, o: ^adapter.Step_Outcome) {
+	if job == nil {
+		return
+	}
+	job.usage = {}
+	if g == nil || o == nil || ticket != job.eff.ticket || o.unknown_outcome {
+		return
+	}
+	if map_outcome(o) != .Ok {
+		return
+	}
+	job.usage = Usage_Snapshot{valid = true, ticket = ticket, route = g.route, usage = o.usage}
+}
+
 // One authorized dispatch. The sole caller of the adapter.
 @(private)
 agent_job :: proc(job: ^Job, a: mem.Allocator) {
@@ -361,6 +379,7 @@ agent_job :: proc(job: ^Job, a: mem.Allocator) {
 	}
 
 	status := map_outcome(&outcome)
+	usage_capture(job, g, job.eff.ticket, &outcome)
 	if status == .Ok {
 		job_complete(job, .Ok, bytes_of(outcome.result_text))
 	} else {
@@ -486,6 +505,7 @@ agent_job_run :: proc(rec: ^Agent_Rec) {
 		return
 	}
 	status := map_outcome(&outcome)
+	usage_capture(job, g, rec.effect.ticket, &outcome)
 	if status == .Ok {
 		rec_complete(rec, .Ok, bytes_of(outcome.result_text))
 	} else {

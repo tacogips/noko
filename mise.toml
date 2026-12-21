@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -621,6 +621,39 @@ quint test tests/usage_route/UsageRoute.qnt --backend rust --match '_run$'
 quint run tests/usage_route/UsageRoute.qnt --backend rust --invariant invariant --seed 5162887 --max-samples 100 --max-steps 12
 python -B tests/usage_route/replay/check.py
 python -B tests/usage_route/check.py
+'''
+
+[tasks."verify:workflow-usage"]
+description = "Verify opt-in workflow usage accounting: boundaries, native tests, Lean, Quint and the real CLI in debug and speed"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+d="$RAVEN_RUN_DIR"
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/flowusage --require odin/flowrun --require odin/agentusage --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd
+python -B "$deps" odin/planhost/cli --require odin/flowusage --require odin/flowrun --require odin/agentusage
+python -B "$deps" odin/flowrun --forbid odin/agentusage --forbid odin/flowusage --forbid odin/runhost --forbid odin/runstore
+python -B "$deps" odin/agentusage --forbid odin/adapter --forbid odin/aicli --forbid odin/flowrun
+python -B "$deps" tests/workflow_usage/native --require odin/flowrun --require odin/flowusage
+mkdir -p "$d/itf"
+quint test tests/workflow_usage/WorkflowUsage.qnt --backend rust --match '_run$' --seed=12345 --out-itf "$d/itf/{test}.itf.json"
+ls "$d"/itf/*.itf.json > "$d/itf.list"
+python -B tests/workflow_usage/prepare.py "$d/fixture"
+export WFU_ITF_LIST="$d/itf.list" WFU_FIXTURE="$d/fixture"
+for mode in none speed; do
+  odin test tests/workflow_usage/native -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/wfu-native-$mode"
+  odin test odin/flowplan/local -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/wfu-local-$mode"
+done
+odin build odin/cmd/noko -vet -vet-packages:main,tui -debug -out:"$d/noko-debug"
+odin build odin/cmd/noko -vet -vet-packages:main,tui -o:speed -out:"$d/noko-speed"
+python -B tests/workflow_usage/mutants.py "$d/mutants" "$d/itf.list" "$d/fixture"
+python -B tests/workflow_usage/check.py "$d/noko-debug"
+python -B tests/workflow_usage/check.py "$d/noko-speed"
+.raven/raven lean prove tests/workflow_usage/Settlement.lean
+.raven/raven quint check tests/workflow_usage/WorkflowUsage.qnt
+quint test tests/workflow_usage/WorkflowUsage.qnt --backend rust --match '_run$'
+quint run tests/workflow_usage/WorkflowUsage.qnt --backend rust --invariant invariant --seed 5162887 --max-samples 100 --max-steps 12
 '''
 
 [tasks."verify:workboard"]

@@ -44,7 +44,7 @@ complete :: proc(slot: ^Slot, disposition: Disposition, data: []u8) {
  case .Ok: status = .Ok; payload = data
  case .Recoverable:
   recovery, d := fp.recover(b.plan, fp.Step_Index(slot.effect.ticket.step), .Recoverable)
-  if d.code == .None && recovery.recovered {status = .Ok; payload = transmute([]u8)recovery.text} else {status = .Failed; payload = nil}
+  if d.code == .None && recovery.recovered {status = .Ok; payload = transmute([]u8)recovery.text; slot.job.recovery = true} else {status = .Failed; payload = nil}
  case .Failed: status = .Failed
  case .Cancelled: status = .Cancelled
  case .Timed_Out: status = .Timed_Out

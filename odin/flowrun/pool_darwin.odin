@@ -177,6 +177,8 @@ effect_pool_begin :: proc(pool: ^Effect_Pool, eff: Effect, grant: ^Grant) -> (^J
 		job.n = 0
 		job.status = .Internal
 		job.verified = false
+		job.usage = {}
+		job.recovery = false
 		job.eff = eff2
 		if !host_start(&pool.rc, job) {
 			job.used = false
@@ -235,5 +237,6 @@ effect_pool_drain :: proc(pool: ^Effect_Pool) {
 			host_join(&pool.rc, j)
 			j.used = false
 		}
+		j.usage = {}
 	}
 }

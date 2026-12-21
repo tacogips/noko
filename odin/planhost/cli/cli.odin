@@ -13,6 +13,7 @@ import fp "../../flowplan"
 import local "../../flowplan/local"
 import ph ".."
 import fr "../../flowrun"
+import "../../flowusage"
 
 Host :: struct {
 	ctx:             rawptr,
@@ -115,7 +116,10 @@ diag_fail_run :: proc(h: Host, d: fp.Diagnostic, strict: bool) -> int {
 }
 
 // `tail` is argv after `workflow run`.
-execute_run :: proc(h: Host, tail: []string, a: mem.Allocator) -> int {
+execute_run :: proc(h: Host, full_tail: []string, a: mem.Allocator) -> int {
+	usage_args: [MAX_USAGE_TAIL]string
+	tail, want_usage, usage_ok := strip_usage(full_tail, usage_args[:])
+	if !usage_ok { return report_run_code(h, .Usage) }
 	strict := len(tail) >= 1 && tail[0] == "--file"
 	owned: [14]string
 	args: []string
@@ -140,6 +144,18 @@ execute_run :: proc(h: Host, tail: []string, a: mem.Allocator) -> int {
 	}
 	if len(req.path) > fr.MAX_PATH_BYTES { return report_run_code(h, .Io) }
 
+	// Opt-in usage storage is allocated before any read or launch.
+	collector: ^fr.Usage_Collector
+	if want_usage {
+		c, err := new(fr.Usage_Collector, a)
+		if err != nil { return report_run_code(h, .Out_Of_Memory) }
+		collector = c
+	}
+	defer if collector != nil {
+		mem.zero_explicit(collector, size_of(fr.Usage_Collector))
+		free(collector, a)
+	}
+
 	snap_fn := h.snapshot_strict if strict else h.snapshot_plain
 	snap := snap_fn(h.ctx, req.path, a)
 	if snap.status != .Ok { return snap_fail_run(h, snap.status, strict) }
@@ -152,7 +168,7 @@ execute_run :: proc(h: Host, tail: []string, a: mem.Allocator) -> int {
 
 	gp: ^fr.Grant
 	if req.has_grant { gp = &req.grant }
-	cfg := fr.Run_Config{run_id = 1, max_steps = req.max_steps, deadline_ms = req.deadline_ms, grant = gp}
+	cfg := fr.Run_Config{run_id = 1, max_steps = req.max_steps, deadline_ms = req.deadline_ms, grant = gp, usage = collector}
 	return execute_admitted(h, &plan, caps, cfg, strict, a)
 }
 
@@ -169,6 +185,20 @@ execute_admitted :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr
 		c := res.code
 		fr.run_result_release(&res)
 		return report_run_code(h, c)
+	}
+	if cfg.usage != nil {
+		// The summary precedes the answer. An accounting defect or a failed
+		// write suppresses stdout and never replays the summary.
+		line_buf: [flowusage.MAX_LINE]u8
+		line, ucode := flowusage.summary_line(cfg.usage, cfg.run_id, line_buf[:], a)
+		if ucode != .None {
+			fr.run_result_release(&res)
+			return report_run_code(h, ucode)
+		}
+		if !write_all(h, .Err, line) {
+			fr.run_result_release(&res)
+			return report_run_code(h, .Write_Failed)
+		}
 	}
 	out_ok := write_all(h, .Out, string(fr.result_bytes(&res))) && write_all(h, .Out, "\n")
 	fr.run_result_release(&res)

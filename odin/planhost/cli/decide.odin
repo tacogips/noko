@@ -38,6 +38,53 @@ normalize_strict_run :: proc(tail: []string, buf: []string) -> (args: []string, 
 	return buf[:len(rest) + 1], true
 }
 
+USAGE_FLAG :: "--usage"
+MAX_USAGE_TAIL :: 16
+
+// Options that consume the next token. A usage flag in a value position is
+// never recognized, so removing it can never turn an invalid value valid.
+@(private)
+takes_value :: proc "contextless" (t: string) -> bool {
+	switch t {
+	case "--max-steps", "--deadline-ms", "--claude", "--workdir", "--home", "--model":
+		return true
+	}
+	return false
+}
+
+// Remove one bare `--usage` from the option region of a standalone run
+// tail: before the final operand, or after a leading `--file FILE` pair.
+// Returns (tail, false, true) when absent and the unchanged tail. Duplicates,
+// displaced or value-position use, a trailing operand, mixed help and
+// oversized tails are not ok. All other validation is left to decide.
+strip_usage :: proc(tail: []string, buf: []string) -> (args: []string, usage: bool, ok: bool) {
+	first := -1
+	count := 0
+	for t, i in tail {
+		if t == USAGE_FLAG {
+			if first < 0 { first = i }
+			count += 1
+		}
+	}
+	if count == 0 { return tail, false, true }
+	if count != 1 || len(tail) > MAX_USAGE_TAIL || len(buf) < MAX_USAGE_TAIL { return nil, false, false }
+	strict := tail[0] == "--file"
+	start := 2 if strict else 0
+	end := len(tail) if strict else len(tail) - 1
+	if first < start || first >= end { return nil, false, false }
+	if first > start && takes_value(tail[first - 1]) { return nil, false, false }
+	for t in tail {
+		if t == "--help" { return nil, false, false }
+	}
+	n := 0
+	for t, i in tail {
+		if i == first { continue }
+		buf[n] = t
+		n += 1
+	}
+	return buf[:n], true, true
+}
+
 // Parse a validate tail: `--file FILE` with optional leading
 // `--check-agent` in fixed order.
 parse_validate_tail :: proc(tail: []string) -> (file: string, check_agent: bool, ok: bool) {
