@@ -26,7 +26,7 @@ validate_codex_paths :: proc(executable, workdir, home: string) -> bool {
 		fd := posix.open(name, {.DIRECTORY, .CLOEXEC, .NOFOLLOW})
 		if fd < 0 { return false }
 		st: posix.stat_t
-		ok := posix.fstat(posix.FD(fd), &st) == .OK && st.st_uid == posix.geteuid() && (transmute(posix._mode_t)st.st_mode & 0o170077) == 0o040000
+		ok := posix.fstat(posix.FD(fd), &st) == .OK && st.st_uid == posix.geteuid() && (transmute(posix._mode_t)st.st_mode & (MODE_TYPE_MASK | MODE_GROUP_OTHER_MASK)) == MODE_DIR
 		if !ok {
 			posix.close(posix.FD(fd))
 			return false

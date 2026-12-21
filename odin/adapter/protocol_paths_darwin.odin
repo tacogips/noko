@@ -15,17 +15,34 @@ package adapter
 import "core:sys/posix"
 import process "../../vendor/miko/process"
 
+@(private) MODE_TYPE_MASK         :: 0o170000
+@(private) MODE_DIR               :: 0o040000
+@(private) MODE_REG               :: 0o100000
+@(private) MODE_GROUP_OTHER_MASK  :: 0o000077
+@(private) MODE_GROUP_OTHER_WRITE :: 0o000022
+
+// Clean absolute path that realpath maps to itself and the caller can execute.
+// `buf` owns the NUL-terminated copy the returned name points into.
 @(private)
-private_empty_dir :: proc(path: string) -> bool {
+canonical_accessible_path :: proc(path: string, buf: ^[posix.PATH_MAX]u8) -> (name: cstring, ok: bool) {
 	if len(path) >= posix.PATH_MAX || !process.abs_clean(path) {
-		return false
+		return "", false
 	}
-	buf: [posix.PATH_MAX]u8
 	copy(buf[:], path)
-	name := cstring(raw_data(buf[:]))
+	name = cstring(raw_data(buf[:]))
 	canonical: [posix.PATH_MAX]u8
 	resolved := posix.realpath(name, raw_data(canonical[:]))
 	if resolved == nil || string(resolved) != path || posix.access(name, {.X_OK}) != .OK {
+		return "", false
+	}
+	return name, true
+}
+
+@(private)
+private_empty_dir :: proc(path: string) -> bool {
+	buf: [posix.PATH_MAX]u8
+	name, path_ok := canonical_accessible_path(path, &buf)
+	if !path_ok {
 		return false
 	}
 	fd := posix.open(name, {.DIRECTORY, .CLOEXEC, .NOFOLLOW})
@@ -34,7 +51,7 @@ private_empty_dir :: proc(path: string) -> bool {
 	}
 	st: posix.stat_t
 	ok := posix.fstat(posix.FD(fd), &st) == .OK && st.st_uid == posix.geteuid() &&
-	      (transmute(posix._mode_t)st.st_mode & 0o170077) == 0o040000
+	      (transmute(posix._mode_t)st.st_mode & (MODE_TYPE_MASK | MODE_GROUP_OTHER_MASK)) == MODE_DIR
 	if !ok {
 		posix.close(posix.FD(fd))
 		return false
@@ -60,15 +77,9 @@ private_empty_dir :: proc(path: string) -> bool {
 
 @(private)
 reviewed_executable :: proc(path: string) -> bool {
-	if len(path) >= posix.PATH_MAX || !process.abs_clean(path) {
-		return false
-	}
 	buf: [posix.PATH_MAX]u8
-	copy(buf[:], path)
-	name := cstring(raw_data(buf[:]))
-	canonical: [posix.PATH_MAX]u8
-	resolved := posix.realpath(name, raw_data(canonical[:]))
-	if resolved == nil || string(resolved) != path || posix.access(name, {.X_OK}) != .OK {
+	name, path_ok := canonical_accessible_path(path, &buf)
+	if !path_ok {
 		return false
 	}
 	if !process.is_regular_executable(name) {
@@ -84,7 +95,7 @@ reviewed_executable :: proc(path: string) -> bool {
 		return false
 	}
 	mode := transmute(posix._mode_t)st.st_mode
-	return st.st_uid == posix.geteuid() && (mode & 0o170000) == 0o100000 && (mode & 0o022) == 0
+	return st.st_uid == posix.geteuid() && (mode & MODE_TYPE_MASK) == MODE_REG && (mode & MODE_GROUP_OTHER_WRITE) == 0
 }
 
 // True only when all three paths are clean, disjoint with the launcher outside

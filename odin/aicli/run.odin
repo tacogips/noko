@@ -168,11 +168,10 @@ settle :: proc(m: ^Machine, ledger: ^agentusage.Ledger, route: adapter.Route, us
 			return ""
 		}
 		if usage {
-			if len(buf) < 514 { m.stop = .Unverified; m.stdout = .None; return "" }
-			line := render_cursor_usage(buf[1:513], sample) if route == .Cursor else render_protocol_usage(buf[1:513], route, sample)
+			if len(buf) < USAGE_BUF_LEN { m.stop = .Unverified; m.stdout = .None; return "" }
+			line := render_cursor_usage(usage_payload(buf), sample) if route == .Cursor else render_protocol_usage(usage_payload(buf), route, sample)
 			if line == "" { m.stop = .Unverified; m.stdout = .None; return "" }
-			buf[1+len(line)] = '\n'
-			return string(buf[1:2+len(line)])
+			return usage_framed(buf, line)
 		}
 		return ""
 	}
@@ -188,13 +187,26 @@ settle :: proc(m: ^Machine, ledger: ^agentusage.Ledger, route: adapter.Route, us
 		return ""
 	}
 	if usage {
-		if len(buf) < 514 { m.stop = .Unverified; m.stdout = .None; return "" }
-		line, status := agentusage.render(buf[1:513], ledger, 1)
+		if len(buf) < USAGE_BUF_LEN { m.stop = .Unverified; m.stdout = .None; return "" }
+		line, status := agentusage.render(usage_payload(buf), ledger, 1)
 		if status != .Applied { m.stop = .Unverified; m.stdout = .None; return "" }
-		buf[1+len(line)] = '\n'
-		return string(buf[1:2+len(line)])
+		return usage_framed(buf, line)
 	}
 	return ""
+}
+
+// Usage line framing: byte 0 is reserved for usage_report's leading newline,
+// the line occupies USAGE_LINE_MAX bytes after it, then one trailing newline.
+USAGE_LINE_MAX :: 512
+USAGE_BUF_LEN  :: USAGE_LINE_MAX + 2
+
+usage_payload :: proc(buf: []u8) -> []u8 {
+	return buf[1:1+USAGE_LINE_MAX]
+}
+
+usage_framed :: proc(buf: []u8, line: string) -> string {
+	buf[1+len(line)] = '\n'
+	return string(buf[1:2+len(line)])
 }
 
 usage_report :: proc(host: Host, m: ^Machine, line: string, usage_buf: []u8) {
@@ -246,7 +258,7 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 	outcome: adapter.Step_Outcome
 	detail: Detail
 	ledger: agentusage.Ledger
-	usage_buf: [514]u8
+	usage_buf: [USAGE_BUF_LEN]u8
 	usage_line: string
 	armed := false
 	protocol := adapter.is_protocol_route(d.request.route)
@@ -298,7 +310,7 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 					_ = host.write(host.ctx, .Err, "noko: invalid Codex input\n")
 					return 2
 				}
-				if protocol && m.phase == .Ready {
+				if protocol {
 					// Identity is checked again right before launch, then the grant
 					// is frozen into owned copies that outlive every later step.
 					if !host.validate_protocol(d.request.executable, d.request.working_dir, d.request.scratch_root) {

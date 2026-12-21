@@ -197,8 +197,8 @@ run_grant_step :: proc(
 	limits := adapter.Limits {
 		deadline_ms      = remaining,
 		max_result_bytes = MAX_TEXT_BYTES,
-		max_stream_bytes = 1_048_576,
-		max_events       = 4096,
+		max_stream_bytes = MAX_STREAM_BYTES,
+		max_events       = MAX_EVENTS,
 	}
 	#partial switch g.route {
 	case .Claude_Code:
