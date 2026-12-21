@@ -80,6 +80,13 @@ session_status :: proc(receipt: Receipt_Data) -> Session_Status {
 
 // Read a receipt only when it identifies the selected committed journal.
 session_read :: proc(root: string, id: u64) -> (projection: Receipt_Data, reason: st.Reason) {
+ return session_read_observed(root, id, nil, nil)
+}
+
+// The one confirmed read. The optional observer is private and synchronous. It
+// sees each validated frame and its data counts only when this returns None.
+@(private)
+session_read_observed :: proc(root: string, id: u64, observe: st.Observer, observe_ctx: rawptr) -> (projection: Receipt_Data, reason: st.Reason) {
  if id == 0 {return {}, .Invalid}
  root_fd, device, _, rr := walk_root(root)
  if rr != .None {return {}, rr}
@@ -105,7 +112,7 @@ session_read :: proc(root: string, id: u64) -> (projection: Receipt_Data, reason
  if !valid || !binding_valid || receipt.binding != binding || receipt.run_id != id || header.identity.run_id != id {return {}, .Bad_Result}
  if policy_digest(fp, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms) != header.identity.policy {return {}, .Bad_Result}
  check := Session_Read_Check{root = root_fd, host = host, binding = bfd, receipt = rfd, device = device, root_path = root, host_name = host_name, binding_size = u64(len(binding)), receipt_size = u64(len(bytes)), binding_bytes = binding, receipt_bytes = bytes}
- selected, summary, status := st.committed(root_fd, id, session_read_final_check, &check)
+ selected, summary, status := st.committed(root_fd, id, session_read_final_check, &check, observe, observe_ctx)
  if status.reason != .None {return {}, status.reason}
  if selected != header || summary.identity != header.identity || summary.revision != receipt.revision || summary.digest != receipt.chain || summary.terminal != receipt.terminal {return {}, .Bad_Result}
  return receipt, .None

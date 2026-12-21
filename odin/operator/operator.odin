@@ -92,6 +92,8 @@ Operation :: enum u8 {
 	Ai_Quota,
 	// Explicit read-only export of one stored root result, appended: ordinal 73.
 	Session_Result,
+	// Explicit read-only page of confirmed session events, appended: ordinal 74.
+	Session_Events,
 }
 
 Group :: enum u8 {
@@ -110,6 +112,7 @@ Group :: enum u8 {
 	Work_Service,
 	Quota,
 	Export,
+	History,
 }
 
 Effect :: enum u8 {
@@ -178,6 +181,7 @@ GROUP_TITLES := [Group]string {
 	.Work_Service = "local work list over loopback GraphQL",
 	.Quota    = "offline quota inspection (one response on stdin; no provider, no model start)",
 	.Export   = "explicit stored result export (one private store; writes only stdout)",
+	.History  = "confirmed session history (read-only event pages from a private store; no launch, no write)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -689,6 +693,12 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store}, effect_in = "reads the store; writes only the exact verified result bytes to stdout, nothing else",
 		grant = .None, condition = "private ROOT; confirmed successful session whose root result matches its receipt",
 		offline = `noko session status 7 --store "$ROOT" --output json`, limit = "run id N is a positive decimal; at most 196633 bytes", result = .Text,
+	},
+	.Session_Events = {
+		op = .Session_Events, id = "noko.session.events", group = .History, label = "read one page of confirmed session events",
+		syntax = "noko session events N --store ROOT [--after N] [--limit N]", example = `noko session events 7 --store "$ROOT" --after 1 --limit 8`,
+		effect = {.Reads_Store}, effect_in = "reads the store; redacted structural rows only", grant = .None, condition = "private ROOT",
+		offline = "noko session status 7 --store \"$ROOT\"", limit = "run id N is a positive decimal; after 0 to 4096; limit 1 to 64, default 32", result = .Json,
 	},
 }
 

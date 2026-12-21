@@ -423,13 +423,21 @@ ROWS += [
      "private ROOT; confirmed successful session whose root result matches its receipt",
      'noko session status 7 --store "$ROOT" --output json'),
 ]
+HISTORY_GROUP = "confirmed session history (read-only event pages from a private store; no launch, no write)"
+ROWS += [
+    (HISTORY_GROUP, "noko.session.events", "read one page of confirmed session events",
+     "noko session events N --store ROOT [--after N] [--limit N]",
+     ['noko session events 7 --store "$ROOT" --after 1 --limit 8'],
+     "reads the store; redacted structural rows only", "private ROOT",
+     'noko session status 7 --store "$ROOT"'),
+]
 WANT_IDS = [r[1] for r in ROWS]
-check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 74
+check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 75
       and WANT_IDS[:18] == ORIGINAL_IDS and WANT_IDS[68:70] == ["noko.document.detect", "noko.document.convert"]
       and WANT_IDS[:72] == RUNTIME_PRIOR_IDS and WANT_IDS[70] == "noko.workflow.serve.runtime"
       and WANT_IDS[71] == "noko.work.serve" and WANT_IDS[72] == "noko.ai.quota"
-      and WANT_IDS[73] == "noko.session.result",
-      "74 distinct IDs, the prior 72 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export last at 73")
+      and WANT_IDS[73] == "noko.session.result" and WANT_IDS[74] == "noko.session.events",
+      "75 distinct IDs, the prior 72 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events last at 74")
 
 
 def block(row):

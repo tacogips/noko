@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -331,6 +331,36 @@ done
 # Real executables over real private boards and ephemeral loopback sockets: the debug,
 # optimized and shipped CLI builds.
 python -B tests/graphql_work/check.py "$work/work-none/noko" "$work/work-speed/noko" "$PWD/.raven/bin/noko"
+'''
+
+[tasks."verify:session-events"]
+description = "Verify noko session events: package boundaries, Lean and Quint decisions, native page tests, and real debug and speed executables over private durable stores"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/runhost --require odin/runstore --require odin/runstate --forbid odin/tui --forbid odin/flowapi --forbid odin/operator --forbid odin/runtimesession --forbid odin/catalog
+work="$RAVEN_RUN_DIR"
+package="$(pwd -P)/odin/runhost"
+.raven/raven lean prove odin/runhost/proofs/SessionEvents.lean
+.raven/raven quint check odin/runhost/session_events.qnt
+quint run odin/runhost/session_events.qnt --main=session_events --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
+quint test odin/runhost/session_events.qnt --main=session_events --match='Test$' --backend rust --seed=12345
+python -B "$deps" tests/session_events/replay --require odin/runhost --require odin/runstate --require vendor/raven/quint-odin --forbid odin/operator --forbid odin/tui --forbid odin/flowapi --forbid odin/catalog --forbid odin/runtimesession
+python -B tests/session_events/replay_check.py "$(mktemp -d "$work/session-events-replay.XXXXXXXX")"
+names=runhost.pages_follow_the_exclusive_slice,runhost.after_one_and_zero_are_the_same_page,runhost.beyond_head_and_invalid_arguments_are_rejected,runhost.every_row_keeps_its_own_attempt,runhost.failed_confirmation_publishes_nothing,runhost.gaps_duplicates_and_head_skew_latch_failure,runhost.canonical_u64_boundaries,runhost.format_is_redacted_fixed_order_json
+for mode in none speed; do
+  fixture=$(mktemp -d "$work/session-events-fixture.XXXXXXXX")
+  mkdir "$fixture/.raven"
+  out=$(cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/runhost-events-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 8 tests"
+  mkdir -p "$work/$mode"
+  odin build odin/cmd/noko -vet -vet-packages:main,operator -o:"$mode" -out:"$work/$mode/noko"
+done
+odin build tests/session_events/replay -vet -o:speed -out:"$work/events-consumer"
+NOKO_EVENTS_CONSUMER="$work/events-consumer" python -B tests/session_events/check.py "$work/none/noko" "$work/speed/noko"
 '''
 
 [tasks."verify:work-operator"]
