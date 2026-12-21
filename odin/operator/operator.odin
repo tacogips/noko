@@ -99,6 +99,8 @@ Operation :: enum u8 {
 	// Guarded local Git finalization, appended last: Git_Finalize 76, Git_Finalize_Status 77.
 	Git_Finalize,
 	Git_Finalize_Status,
+	// Versioned durable memory in one private store, appended after Git: ordinal 78.
+	Memory,
 }
 
 Group :: enum u8 {
@@ -120,6 +122,7 @@ Group :: enum u8 {
 	History,
 	Compare,
 	Git_Final,
+	Memory,
 }
 
 Effect :: enum u8 {
@@ -191,9 +194,10 @@ GROUP_TITLES := [Group]string {
 	.Work_Service ="local work list over loopback GraphQL",
 	.Quota    = "offline quota inspection (one response on stdin; no provider, no model start)",
 	.Export   ="explicit stored result export (one private store; writes only stdout)",
-	.History  = "confirmed session history (read-only event pages from a private store; no launch, no write)",
+	.History = "confirmed session history (read-only event pages from a private store; no launch, no write)",
 	.Compare  = "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)",
 	.Git_Final = "local Git finalization (one explicit request, one private local repository, one fixed branch update)",
+	.Memory   = "versioned durable memory (one private store directory; offline, no provider, nothing is ever deleted)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -734,6 +738,14 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store}, effect_in = "reads the store, never runs Git and never adopts or repairs", grant = .None,
 		condition = "private ROOT; REVISION and DIGEST of the confirmed successful session",
 		offline = "itself", limit = "run id ID is a positive decimal", result = .Json,
+	},
+	.Memory = {
+		op = .Memory, id = "noko.memory", group = .Memory, label = "read and write scoped versioned values with history and diff",
+		syntax = "noko memory (get | put | update | delete | history | diff) --store DIR --scope S --key K [options]",
+		example = `printf alpha | noko memory put --store "$DIR" --scope a --key k --expected 0 --delivery d1`,
+		effect = {.Reads_Local, .Reads_Store, .Writes_Store}, effect_in = "put and update read one value from stdin then append once to DIR; get, history and diff only read", grant = .Store_Write,
+		condition = "private DIR with mode 0700; only put may initialize it; EXPECTED must equal the current version; a repeated DELIVERY replays",
+		offline = `noko memory history --store "$DIR" --scope a --key k; noko memory --help`, limit = "values up to 65536 bytes, history limit 1..100 default 32, nothing is deleted", result = .Report,
 	},
 }
 

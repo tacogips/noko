@@ -89,6 +89,7 @@ WANT :: [?]string {
 	"noko.session.diff",
 	"noko.workflow.git-finalize",
 	"noko.workflow.git-finalize.status",
+	"noko.memory",
 }
 
 // Pinned ordinals: the document operations keep 68 and 69; runtime is 70,
@@ -102,6 +103,8 @@ RESULT_ORDINAL :: 73
 HISTORY_ORDINAL :: 74
 DIFF_ORDINAL :: 75
 GIT_FINALIZE_ORDINAL :: 76
+// Versioned durable memory is appended after Git finalization at 78, last.
+MEMORY_ORDINAL :: GIT_FINALIZE_ORDINAL + 2
 
 // The fourteen catalog verbs, written here independently of the registry.
 CATALOG_VERBS :: [14]string{"init", "import", "update", "restore", "delete", "list", "versions", "show", "export", "compare", "receipt", "inspect", "validate", "run"}
@@ -187,7 +190,7 @@ main :: proc() {
 	expect(operator.group_title(.Work_Service) == "local work list over loopback GraphQL", "work service group title")
 	q, q_ok := operator.at(QUOTA_ORDINAL)
 	expect(q_ok && q.id == "noko.ai.quota" && q.group == .Quota && q.grant == .None && int(q.op) == QUOTA_ORDINAL, "quota entry at %d", QUOTA_ORDINAL)
-	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == GIT_FINALIZE_ORDINAL + 2, "quota ID is not at its pinned ordinal")
+	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == MEMORY_ORDINAL + 1,"quota ID is not at its pinned ordinal")
 	res, res_ok := operator.at(RESULT_ORDINAL)
 	expect(res_ok && res.id == "noko.session.result" && res.group == .Export && res.grant == .None && res.effect == {.Reads_Store} && int(res.op) == RESULT_ORDINAL, "result export entry")
 	expect(want[RESULT_ORDINAL] == "noko.session.result", "result export is not at its pinned ordinal")
@@ -196,13 +199,16 @@ main :: proc() {
 	diff, diff_ok := operator.at(DIFF_ORDINAL)
 	expect(diff_ok && diff.id == "noko.session.diff" && diff.group == .Compare && diff.grant == .None, "diff entry at %d", DIFF_ORDINAL)
 	expect(diff_ok && diff.effect == {.Reads_Store} && int(diff.op) == DIFF_ORDINAL, "diff effects or ordinal")
-	expect(want[DIFF_ORDINAL] == "noko.session.diff" && len(want) == GIT_FINALIZE_ORDINAL + 2, "diff ID is not at its pinned ordinal")
+	expect(want[DIFF_ORDINAL] == "noko.session.diff" && len(want) == MEMORY_ORDINAL + 1, "diff ID is not at its pinned ordinal")
 	expect(operator.group_title(.Compare) == "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)", "compare group title")
 	gf, gf_ok := operator.at(GIT_FINALIZE_ORDINAL)
 	expect(gf_ok && gf.id == "noko.workflow.git-finalize" && gf.group == .Git_Final && gf.grant == .Store_Write && int(gf.op) == GIT_FINALIZE_ORDINAL, "git finalize entry at %d", GIT_FINALIZE_ORDINAL)
 	gs, gs_ok := operator.at(GIT_FINALIZE_ORDINAL + 1)
 	expect(gs_ok && gs.id == "noko.workflow.git-finalize.status" && gs.effect == {.Reads_Store} && gs.grant == .None, "git finalize status entry")
-	expect(want[len(want) - 1] == "noko.workflow.git-finalize.status" && len(want) == GIT_FINALIZE_ORDINAL + 2, "git finalize status ID is not last")
+	expect(want[GIT_FINALIZE_ORDINAL + 1] == "noko.workflow.git-finalize.status" && GIT_FINALIZE_ORDINAL + 2 == MEMORY_ORDINAL, "git finalize status ID is not directly before memory")
+	entry, entry_ok := operator.at(MEMORY_ORDINAL)
+	expect(entry_ok && entry.id == "noko.memory" && entry.group == .Memory && entry.grant == .Store_Write && int(entry.op) == MEMORY_ORDINAL, "memory entry at %d", MEMORY_ORDINAL)
+	expect(want[len(want) - 1] == "noko.memory", "memory is not last")
 	expect(operator.group_title(.Runtime) == "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)", "runtime group title")
 	size := operator.root_size()
 	expect(size > 0 && size <= ROOT_LIMIT, "root index %d bytes exceeds %d", size, ROOT_LIMIT)

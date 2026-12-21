@@ -457,17 +457,28 @@ ROWS += [
      "private ROOT; REVISION and DIGEST of the confirmed successful session",
      "itself"),
 ]
+GIT_PRIOR = [r[1] for r in ROWS]
+MEMORY_GROUP = "versioned durable memory (one private store directory; offline, no provider, nothing is ever deleted)"
+ROWS += [
+    (MEMORY_GROUP, "noko.memory", "read and write scoped versioned values with history and diff",
+     "noko memory (get | put | update | delete | history | diff) --store DIR --scope S --key K [options]",
+     ['printf alpha | noko memory put --store "$DIR" --scope a --key k --expected 0 --delivery d1'],
+     "put and update read one value from stdin then append once to DIR; get, history and diff only read",
+     "private DIR with mode 0700; only put may initialize it; EXPECTED must equal the current version; a repeated DELIVERY replays",
+     'noko memory history --store "$DIR" --scope a --key k; noko memory --help'),
+]
 WANT_IDS = [r[1] for r in ROWS]
-check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 78
+check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 79
       and WANT_IDS[:len(RUNTIME_PRIOR)] == RUNTIME_PRIOR and len(RUNTIME_PRIOR) == 75
       and WANT_IDS[:len(SESSION_PRIOR)] == SESSION_PRIOR and len(SESSION_PRIOR) == 76
+      and WANT_IDS[:len(GIT_PRIOR)] == GIT_PRIOR and len(GIT_PRIOR) == 78 and WANT_IDS[78] == "noko.memory"
       and WANT_IDS[:18] == ORIGINAL_IDS and WANT_IDS[68:70] == ["noko.document.detect", "noko.document.convert"]
       and WANT_IDS[:72] == RUNTIME_PRIOR_IDS and WANT_IDS[70] == "noko.workflow.serve.runtime"
       and WANT_IDS[71] == "noko.work.serve" and WANT_IDS[72] == "noko.ai.quota"
       and WANT_IDS[73] == "noko.session.result" and WANT_IDS[74] == "noko.session.events"
       and WANT_IDS[75] == "noko.session.diff"
-      and WANT_IDS[76:] == ["noko.workflow.git-finalize", "noko.workflow.git-finalize.status"],
-      "78 distinct IDs, the prior 76 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff at 75, git finalization last at 76 and 77")
+      and WANT_IDS[76:78] == ["noko.workflow.git-finalize", "noko.workflow.git-finalize.status"],
+      "79 distinct IDs, the prior 76 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff at 75, git finalization at 76 and 77, memory last at 78")
 
 
 def block(row):

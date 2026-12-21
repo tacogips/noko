@@ -130,9 +130,16 @@ COMPARE_REFERENCE := [1]string {
 	"noko.session.diff",
 }
 
+// Versioned durable memory, appended after Git finalization: ordinal 78.
+@(private, rodata)
+MEMORY_REFERENCE := [1]string {
+	"noko.memory",
+}
+MEMORY_BASE :: GIT_FINALIZE_BASE + len(GIT_FINALIZE_REFERENCE)
+
 @(private)
 total :: proc() -> int {
-	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE) + len(QUOTA_REFERENCE) + len(RESULT_REFERENCE) + len(HISTORY_REFERENCE) + len(COMPARE_REFERENCE) + len(GIT_FINALIZE_REFERENCE)
+	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE) + len(QUOTA_REFERENCE) + len(RESULT_REFERENCE) + len(HISTORY_REFERENCE) + len(COMPARE_REFERENCE) + len(GIT_FINALIZE_REFERENCE) + len(MEMORY_REFERENCE)
 }
 
 @(test)
@@ -149,7 +156,8 @@ git_finalize_operations_are_appended_and_scoped :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(status.op), GIT_FINALIZE_BASE + 1)
 	testing.expect_value(t, status.effect, Effects{.Reads_Store})
 	testing.expect_value(t, status.grant, Grant.None)
-	testing.expect_value(t, int(status.op), total() - 1)
+	testing.expect_value(t, int(status.op), total() - 2)
+	testing.expect_value(t, int(status.op) + 1, MEMORY_BASE)
 	// The quota and durable run entries keep their ordinals.
 	testing.expect_value(t, int(Operation.Ai_Quota), QUOTA_BASE)
 	testing.expect_value(t, int(Operation.Workflow_Run_Durable), 6)
@@ -164,7 +172,7 @@ quota_operation_is_offline_and_reads_stdin_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, e.grant, Grant.None)
 	testing.expect_value(t, e.result, Result.Json)
 	testing.expect_value(t, int(e.op), QUOTA_BASE)
-	testing.expect_value(t, int(e.op), total() - 6)
+	testing.expect_value(t, int(e.op), total() - 7)
 	testing.expect_value(t, e.syntax, "noko ai quota --route ROUTE --source SOURCE < RESPONSE")
 	testing.expect(t, strings.contains(e.offline, "noko ai quota --help"))
 	testing.expect(t, strings.contains(e.limit, "65536"))
@@ -185,7 +193,7 @@ reference_id :: proc(i: int) -> string {
 	offset := i
 	for group in ([][]string{
 		REFERENCE[:], LOCAL_REFERENCE[:], WORK_REFERENCE[:], CATALOG_REFERENCE[:],
-		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:], RESULT_REFERENCE[:], HISTORY_REFERENCE[:], COMPARE_REFERENCE[:], GIT_FINALIZE_REFERENCE[:],
+		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:], RESULT_REFERENCE[:], HISTORY_REFERENCE[:], COMPARE_REFERENCE[:], GIT_FINALIZE_REFERENCE[:], MEMORY_REFERENCE[:],
 	}) {
 		if offset < len(group) {return group[offset]}
 		offset -= len(group)
@@ -277,7 +285,7 @@ CATALOG_REFERENCE := [15]string {
 @(test)
 reference_count_matches_parts :: proc(t: ^testing.T) {
 	testing.expect_value(t, REFERENCE_COUNT, len(REFERENCE) + len(LOCAL_REFERENCE) + len(WORK_REFERENCE) + len(CATALOG_REFERENCE))
-	testing.expect_value(t, count(), 78)
+	testing.expect_value(t, count(), 79)
 	testing.expect_value(t, count(), total())
 	testing.expect_value(t, int(Operation.Serve_Work), WORK_SERVICE_BASE)
 	testing.expect_value(t, int(Operation.Session_Events), HISTORY_BASE)
@@ -287,6 +295,18 @@ reference_count_matches_parts :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(Operation.Serve_Runtime), RUNTIME_BASE)
 	testing.expect_value(t, int(Operation.Ai_Quota), QUOTA_BASE)
 	testing.expect_value(t, int(Operation.Session_Result), RESULT_BASE)
+	testing.expect_value(t, int(Operation.Memory), MEMORY_BASE)
+}
+
+@(test)
+memory_operation_is_a_private_store_writer_without_launch :: proc(t: ^testing.T) {
+	e, ok := lookup(MEMORY_REFERENCE[0])
+	testing.expect(t, ok)
+	testing.expect_value(t, e.group, Group.Memory)
+	testing.expect_value(t, e.effect, Effects{.Reads_Local, .Reads_Store, .Writes_Store})
+	testing.expect_value(t, e.grant, Grant.Store_Write)
+	testing.expect(t, strings.contains(e.offline, "noko memory --help"))
+	testing.expect_value(t, int(e.op), total() - 1)
 }
 
 @(test)
@@ -313,7 +333,7 @@ session_diff_is_a_read_only_store_comparison_after_every_earlier_id :: proc(t: ^
 	testing.expect_value(t, e.grant, Grant.None)
 	testing.expect_value(t, e.syntax, "noko session diff LEFT RIGHT --store ROOT [--output json]")
 	testing.expect_value(t, int(e.op), COMPARE_BASE)
-	testing.expect_value(t, int(e.op), total() - 3)
+	testing.expect_value(t, int(e.op), total() - 4)
 	// The status operation and its exact text are unchanged.
 	status, status_ok := lookup("noko.session.status")
 	testing.expect(t, status_ok && status.syntax == "noko session status N --store ROOT [--output json]")

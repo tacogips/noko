@@ -9,6 +9,7 @@ import flowapi "../../flowapi"
 import flowgraph "../../flowgraph"
 import flowrun "../../flowrun"
 import knowledgecli "../../knowledgecli"
+import memorycli "../../memorycli"
 import operator "../../operator"
 import phcli "../../planhost/cli"
 import pdfcli "../../pdfcli"
@@ -124,6 +125,11 @@ main :: proc() {
 	if len(args) >= 2 && args[1] == "knowledge" {
 		flowrun.native_ignore_sigpipe()
 		os.exit(knowledgecli.run(args[2:], knowledgecli.Streams{in_fd = 0, out_fd = 1, err_fd = 2}, context.allocator))
+	}
+	// Versioned durable memory in a private store, independent of knowledge.
+	if len(args) >= 2 && args[1] == "memory" {
+		flowrun.native_ignore_sigpipe()
+		os.exit(memorycli.run(args[2:], memorycli.Streams{in_fd = 0, out_fd = 1, err_fd = 2}, context.allocator))
 	}
 	// Local document detection and conversion; parsing and admission precede any path.
 	if len(args) >= 2 && args[1] == "document" {
