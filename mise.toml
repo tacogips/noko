@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -1465,4 +1465,64 @@ python -B odin/planhost/tests/review_persist_prod.py "$work/bin/noko-none" "$wor
 # Lean induction with a rejected guard mutation, the Quint model, deterministic and seeded
 # traces, public decision replay in both modes and seven compiling production mutants.
 python -B odin/runstate/tests/review_persist_check.py "$work"
+'''
+
+[tasks."verify:service-manifest"]
+description = "Verify the read-only service catalog: package boundaries, Lean eligibility proof with axiom audit, Quint model and production replay, exact-count native tests of servicemanifest, manifestlocal, serviceapi and the noko service host with fatal bad memory, external consumer, and the real debug and speed noko service CLI and loopback process checks"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+gate=tests/service_manifest/gate.py
+work="$RAVEN_RUN_DIR"
+# Every child sees one private temporary directory below the run directory.
+tmp=$(mktemp -d "$work/tmp.XXXXXXXX")
+chmod 700 "$tmp"
+export TMPDIR="$tmp" TMP="$tmp" TEMP="$tmp"
+# The decision owner imports only the connector catalog. Transport, storage and the CLI stay outside it.
+python -B "$deps" odin/servicemanifest --require odin/connectors/catalog --forbid odin/flowapi --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd --forbid odin/aicli --forbid odin/adapter --forbid odin/documentcli --forbid vendor
+python -B "$deps" odin/servicemanifest/local --require odin/servicemanifest --forbid odin/flowapi --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd --forbid vendor/odin-graphql
+python -B "$deps" odin/serviceapi --require odin/servicemanifest --require vendor/odin-graphql --forbid odin/flowapi --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd
+python -B "$deps" tests/service_manifest/consumer --require odin/servicemanifest --forbid odin/flowapi --forbid odin/runhost --forbid vendor
+python -B "$deps" odin/cmd/noko --require odin/servicemanifest --require odin/serviceapi --require odin/servicemanifest/local
+# Lean proof with an axiom audit against the pinned lean.
+lean_root=$(mise where github:leanprover/lean4)
+lean=""
+for candidate in "$lean_root/.mise-bins/lean" "$lean_root/bin/lean"; do
+  if [ -x "$candidate" ]; then
+    lean="$candidate"
+    break
+  fi
+done
+if [ -z "$lean" ]; then
+  echo "pinned lean from github:leanprover/lean4 is not installed or not executable under $lean_root" >&2
+  exit 1
+fi
+.raven/raven lean prove odin/servicemanifest/proofs/ServiceManifest.lean
+python -I -B "$gate" axioms "$lean" "$(mktemp -d "$work/service-axioms.XXXXXXXX")"
+# Quint model, witnesses, production replay and mutants.
+python -B tests/service_manifest/model_check.py
+# Native tests, each with an exact nonzero count so a renamed or filtered test cannot pass silently.
+cmd_names=main.service_serve_parse_accepts_each_order_and_profile,main.service_serve_parse_refuses_malformed_argv,main.service_discover_root_spelling_is_absolute_and_clean,main.service_discover_root_argv_is_usage_before_any_io,main.service_serve_reserved_names_have_no_repeats,main.service_serve_identify_needs_bearer_host_and_origin,main.service_serve_load_refuses_bad_roots_with_fixed_codes
+native() {
+  label=$1; count=$2; shift 2
+  log="$work/native-$label.log"
+  odin test "$@" -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/native-$label" > "$log" 2>&1 || { cat "$log"; exit 1; }
+  cat "$log"
+  python -I -B "$gate" count "$log" "$label" "$count"
+}
+for mode in none speed; do
+  native "servicemanifest-$mode" 34 odin/servicemanifest -o:"$mode"
+  native "manifestlocal-$mode" 7 odin/servicemanifest/local -o:"$mode"
+  native "serviceapi-$mode" 19 odin/serviceapi -o:"$mode"
+  native "nokoservice-$mode" 7 odin/cmd/noko -vet-packages:main -o:"$mode" -define:ODIN_TEST_NAMES="$cmd_names"
+  odin build tests/service_manifest/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/service-consumer-$mode"
+  "$work/service-consumer-$mode"
+  mkdir "$work/cli-$mode"
+  odin build odin/cmd/noko -vet -vet-packages:main,servicemanifest,manifestlocal,serviceapi -o:"$mode" -out:"$work/cli-$mode/noko"
+done
+# Real executables over real private fixtures and ephemeral loopback sockets: the checked and optimized builds.
+python -B tests/service_manifest/check.py "$work/cli-none/noko" "$work/cli-speed/noko"
+python -B tests/service_manifest/process_check.py "$work/cli-none/noko" "$work/cli-speed/noko"
 '''

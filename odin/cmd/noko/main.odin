@@ -153,6 +153,10 @@ main :: proc() {
 	if len(args) >= 2 && args[1] == "document" {
 		os.exit(documentcli.process_main(args[2:]))
 	}
+	// Read-only service catalog discovery. It never falls through to agent routing.
+	if len(args) >= 2 && args[1] == "service" {
+		os.exit(service_main(args[2:]))
+	}
 	// Exact `ai quota` never falls through to the AI run parser.
 	if len(args) >= 3 && args[1] == "ai" && args[2] == "quota" {
 		os.exit(quotacli.process_main(args[3:]))
