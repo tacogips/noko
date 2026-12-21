@@ -499,3 +499,16 @@ quint run tests/usage_route/UsageRoute.qnt --backend rust --invariant invariant 
 python -B tests/usage_route/replay/check.py
 python -B tests/usage_route/check.py
 '''
+
+[tasks."verify:workboard"]
+description = "Verify the R5 workboard and topic store: package exclusion, Lean, Quint replay, real files and negative controls"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/workboard --forbid odin/workboard/store --forbid odin/adapter --forbid vendor/miko --forbid odin/cmd --forbid odin/flowapi --forbid odin/runhost --forbid odin/runstore
+python -B "$deps" odin/workboard/store --require odin/workboard --forbid odin/adapter --forbid vendor/miko --forbid odin/cmd --forbid odin/flowapi --forbid odin/runhost --forbid odin/runstore
+RAVEN_RUNNER=odin/workboard/replay .raven/raven quint test odin/workboard/model.qnt safe 20 30 12345
+python -B tests/workboard/check.py
+'''
