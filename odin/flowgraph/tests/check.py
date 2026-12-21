@@ -42,7 +42,6 @@ ENV = {
 }
 HELP = ("usage: noko workflow inspect FILE\n"
         "Inspect local JSON topology only. Does not validate executability.\n")
-DISCOVERY = "\nmore commands:\n  noko pdf --help    read-only local PDF inspection (info, pages, text)\n"
 failures = []
 checked = 0
 
@@ -280,7 +279,8 @@ try:
     # Earlier surfaces keep their discovery suffix and are not routed to workflow.
     top = run(["--help"])
     checked += 1
-    if top.returncode != 0 or not top.stdout.decode().endswith(DISCOVERY) or top.stderr:
+    if (top.returncode != 0 or top.stderr or not top.stdout.startswith(b"noko: shipped operations")
+            or b"noko.workflow.inspect" not in top.stdout or b"noko.workflow.validate" not in top.stdout):
         failures.append("top-level help changed")
     pdf = run(["pdf", "--help"])
     checked += 1
@@ -288,7 +288,7 @@ try:
         failures.append("pdf help changed")
     ai = run(["ai", "--help"])
     checked += 1
-    if ai.returncode != 0 or ai.stderr or b"workflow" in ai.stdout or not ai.stdout.decode().endswith(DISCOVERY):
+    if ai.returncode != 0 or ai.stderr or b"workflow" in ai.stdout or not ai.stdout.startswith(b"noko ai run:") or ai.stdout == top.stdout:
         failures.append("ai help changed")
     version = run(["--version"])
     checked += 1

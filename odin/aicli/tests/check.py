@@ -173,16 +173,36 @@ def held_open(args, seconds=10):
     return subprocess.CompletedProcess(args, proc.returncode, out, err), bool(killed)
 
 
+# Both gates pass one binary, and the standalone aicli also exits 0 for
+# `pdf --help`, so select by the stdout prefix only: `noko pdf:` is the
+# composed executable, `noko ai run:` the standalone one, anything else fails.
+# Root --help and -h are never used to choose.
+probe, _ = held_open(["pdf", "--help"])
+composed = probe.returncode == 0 and probe.stdout.startswith(b"noko pdf:")
+standalone = probe.returncode == 0 and probe.stdout.startswith(b"noko ai run:")
+check(composed != standalone, f"cannot tell composed from standalone binary: exit {probe.returncode}")
+
 help_texts = []
+root_texts = []
 for args in (["--help"], ["-h"], ["ai", "--help"], ["ai", "run", "--help"],
              ["ai", "run", "--help", "--claude", "relative"]):
     proc, killed = held_open(args)
     check(not killed, f"help {args} waited for stdin")
     check(proc.returncode == 0, f"help {args}: exit {proc.returncode}")
     check(proc.stderr == b"", f"help {args}: stderr must be empty")
+    if composed and args in (["--help"], ["-h"]):
+        # The composed executable renders the root index; its exact bytes are
+        # pinned by odin/operator/tests/check.py.
+        check(proc.stdout.startswith(b"noko: shipped operations") and b"noko.ai.run" in proc.stdout,
+              f"help {args}: root index")
+        root_texts.append(proc.stdout)
+        continue
     check(proc.stdout.startswith(b"noko ai run:"), f"help {args}: text")
+    check(b"noko: shipped operations" not in proc.stdout, f"help {args}: narrow help has no index")
     help_texts.append(proc.stdout)
-check(len(set(help_texts)) == 1, "one help text serves every level")
+check(len(set(help_texts)) == 1, "one help text serves every narrow level")
+check(len(set(root_texts)) <= 1, "both root aliases are identical")
+check(len(root_texts) == (2 if composed else 0), "root aliases are indexed only by the composed binary")
 for needle in (b"--usage", b"--authorize-launch", b"--claude", b"--workdir", b"--home", b"--model",
                b"--deadline-ms", b"--prompt-stdin", b"PATH=/usr/bin:/bin", b"130"):
     check(all(needle in text for text in help_texts), f"help mentions {needle!r}")

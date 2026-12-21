@@ -61,7 +61,6 @@ PARENT_ENV = {
     "TEMP": str(RUN_DIR),
 }
 SHAPE = re.compile(r"\A(noko: (usage|error): [^\n]+\n|noko: try 'noko pdf --help'\n)*\Z")
-DISCOVERY = b"\nmore commands:\n  noko pdf --help    read-only local PDF inspection (info, pages, text)\n"
 
 failures = []
 checked = 0
@@ -335,14 +334,25 @@ for needle in (b"--pages", b"--max-text-bytes", b"1,3-5,8-", b"only once", b"64 
                b"10000", b"100000", b"encrypted", b"URLs", b"Standard"):
     check(needle in texts[0], f"pdf help mentions {needle!r}")
 
-top = []
-for args in (["--help"], ["-h"], ["ai", "--help"], ["ai", "run", "--help"]):
+root = []
+for args in (["--help"], ["-h"]):
     proc = run(args)
-    expect(proc, 0, what=f"top help {args}")
-    check(proc.stdout.startswith(b"noko ai run:"), f"top help {args}: starts with the ai help")
-    check(proc.stdout.endswith(DISCOVERY), f"top help {args}: discovery suffix")
+    expect(proc, 0, what=f"root help {args}")
+    check(proc.stdout.startswith(b"noko: shipped operations"), f"root help {args}: starts with the index")
+    for needle in (b"noko.pdf.info", b"noko.pdf.pages", b"noko.pdf.text", b"noko pdf --help", b"noko.ai.run"):
+        check(needle in proc.stdout, f"root help {args}: lists {needle!r}")
+    root.append(proc.stdout)
+check(len(set(root)) == 1, "both root aliases are identical")
+top = []
+for args in (["ai", "--help"], ["ai", "run", "--help"]):
+    proc = run(args)
+    expect(proc, 0, what=f"narrow ai help {args}")
+    check(proc.stdout.startswith(b"noko ai run:"), f"narrow ai help {args}: starts with the ai help")
+    check(proc.stdout != root[0] and b"noko.pdf.info" not in proc.stdout, f"narrow ai help {args}: no root index")
+    check(not proc.stdout.endswith(b"\nmore commands:\n  noko pdf --help    read-only local PDF inspection (info, pages, text)\n"),
+          f"narrow ai help {args}: no discovery suffix")
     top.append(proc.stdout)
-check(len(set(top)) == 1, "every top help level is identical")
+check(len(set(top)) == 1, "every narrow ai help level is identical")
 proc = run(["--version"])
 check(re.fullmatch(rb"noko \S+ \(odin\)\n", proc.stdout) is not None, "version line has no suffix")
 expect(proc, 0, what="version")

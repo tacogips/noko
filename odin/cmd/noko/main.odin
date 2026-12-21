@@ -3,17 +3,34 @@ package main
 import tui "../../tui"
 import "core:os"
 import aicli "../../aicli"
-import cliargs "../../cliargs"
 import flowapi "../../flowapi"
 import flowgraph "../../flowgraph"
+import flowrun "../../flowrun"
+import operator "../../operator"
 import phcli "../../planhost/cli"
 import pdfcli "../../pdfcli"
 import runhost "../../runhost"
 
-DISCOVERY :: "\n  noko tui --help    inspect a saved run in the terminal\n\nmore commands:\n  noko pdf --help    read-only local PDF inspection (info, pages, text)\n"
+// Root discovery is exactly one argument equal to --help or -h. It renders
+// the operator registry into a stack buffer and performs no other effect.
+ROOT_BUF :: 32768
+
+root_help :: proc() -> int {
+	buf: [ROOT_BUF]u8
+	out, ok := operator.render_root(buf[:])
+	flowrun.native_ignore_sigpipe()
+	if ok && pdfcli.write_all(.Out, string(out)) {
+		return 0
+	}
+	_ = pdfcli.write_all(.Err, "noko: error: writing the result failed\n")
+	return 1
+}
 
 main :: proc() {
 	args := os.args
+	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+		os.exit(root_help())
+	}
 	if len(args) >= 2 && args[1] == "session" {
 		os.exit(runhost.session_main(args[2:]))
 	}
@@ -56,19 +73,5 @@ main :: proc() {
 	if len(args) >= 2 && args[1] == "pdf" {
 		os.exit(pdfcli.process_main(args[2:]))
 	}
-	code := aicli.process_main(args)
-	if code == 0 {
-		items: [aicli.RUN_ITEMS]cliargs.Item
-		tail: []string
-		if len(args) > 0 {
-			tail = args[1:] // never slice an empty argv
-		}
-		if aicli.decide(tail, items[:]).kind == .Help {
-			if !pdfcli.write_all(.Out, DISCOVERY) {
-				_ = pdfcli.write_all(.Err, "noko: error: writing the result failed\n")
-				code = 1
-			}
-		}
-	}
-	os.exit(code)
+	os.exit(aicli.process_main(args))
 }

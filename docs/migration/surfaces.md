@@ -13,11 +13,45 @@ The local Odin candidate includes `odin/cmd/noko/main.odin` and
 cover a single authorized Claude Code turn, local PDF info/pages/text,
 inspection of a local graph, an immutable local GraphQL view and bounded
 local workflow execution. Serving one graph does not supply the daemon,
-operator UI, persistent run history or general mutation API. The executable
-discovery suffix currently mentions PDF only. Expose every supported route
-at the root, with a worked example, effect level and offline alternative.
-Exercise the built binary for discovery. Treat all further work below as
-open until the corresponding user path has independent evidence.
+operator UI, persistent run history or general mutation API. Root discovery
+is now rendered from a value-only registry (see Discovery state below).
+Treat all further work below as open until the corresponding user path has
+independent evidence.
+
+## Discovery state
+
+`noko --help` and `noko -h` (exactly one argument) print an index of the 18
+shipped operations from `odin/operator`, in registry order, each with its
+qualified stable ID (`noko.workflow.run.durable`, `noko.ai.run`, ...), syntax,
+worked example, effect, required authorization and offline alternative. The
+registry returns entries by value (`count`, `at`, `lookup` with exact IDs) so a
+future TUI or desktop can import only `odin/operator`. Narrow `noko ai --help`,
+`ai run --help`, `pdf`, `tui`, workflow and session routing, exit codes and
+no-argument behaviour are unchanged; the old PDF/TUI suffix on AI help is gone.
+
+Status of evidence. Source and tests are written but not yet compiled or run;
+execution is pending the independent `mise run verify:discovery` gate and the eight serial
+verification commands, and no result is recorded here until they pass:
+
+* `odin/operator/operator_test.odin`: table order, distinct IDs, exact lookup,
+  out-of-range access, exact and one-byte-short rendering.
+* `odin/operator/proofs/Operator.lean`: distinct reference order implies unique
+  occurrence and unambiguous exact lookup (not yet checked by Lean).
+* `tests/operator_consumer`: independent Odin consumer importing only the
+  operator package.
+* `odin/operator/tests/check.py`: independently authored exact index bytes on
+  the built binary via pipe and regular file, block deletion/duplication
+  mutations, closed stdout and broken pipe, narrow help, dedicated route help,
+  and no-effect checks in an isolated HOME with spaces.
+* Root assertions updated in the pdfcli, flowgraph, aicli and tui suites.
+
+Remaining gaps. Rust-only commands, the catalog, multi-provider profile
+management, daemon, desktop and remote services are not listed because they
+are not shipped. `workflow inspect` and `session status` have no dedicated
+help. Help for durable workflow verbs accepts only a sole `--help` (no `-h`).
+The registry carries input limits and result kinds that the index does not yet
+print. Generated shell completion and a per-operation call test of each
+advertised example remain open.
 
 Three mismatches change the implementation order.
 

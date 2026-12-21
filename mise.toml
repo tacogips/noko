@@ -239,9 +239,29 @@ run = '''
 set -eu
 mkdir -p .raven/bin
 work=$(mktemp -d .raven/noko-build.XXXXXXXX)
-odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun -o:speed -out:"$work/noko"
+odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator -o:speed -out:"$work/noko"
 mv -f "$work/noko" .raven/bin/noko
 rmdir "$work"
+'''
+
+[tasks."verify:discovery"]
+description = "Check root discovery: operator registry, proofs, independent consumer and the built executable"
+depends = ["noko:raven", "build:noko"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python "$deps" odin/operator --forbid odin/aicli --forbid odin/adapter --forbid odin/cliargs --forbid odin/pdfcli --forbid odin/flowgraph --forbid odin/flowapi --forbid odin/flowrun --forbid odin/runhost --forbid odin/planhost --forbid odin/tui --forbid vendor
+python "$deps" tests/operator_consumer --require odin/operator --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost --forbid odin/tui --forbid vendor
+python "$deps" odin/cmd/noko --require odin/operator
+work="$RAVEN_RUN_DIR"
+.raven/raven lean prove odin/operator/proofs/Operator.lean
+for mode in none speed; do
+  odin test odin/operator -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/operator-$mode"
+  odin build tests/operator_consumer -vet -vet-packages:main -o:"$mode" -out:"$work/consumer-$mode"
+  "$work/consumer-$mode"
+done
+python -B odin/operator/tests/check.py .raven/bin/noko
 '''
 
 [tasks."test:aicli"]
