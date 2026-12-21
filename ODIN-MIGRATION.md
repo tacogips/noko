@@ -321,8 +321,9 @@ does neither. Both workflow commands still verify the proof independently.
 
 ## Integrated catalog, launch profiles and the SQLite link
 
-`noko --help` (or `-h`) lists 71 operations: these 70 and the runtime host
-described in the next section. The first 41 keep their
+`noko --help` (or `-h`) is the source of truth for the operation list and
+its count. This section covers the operations that existed before the two
+loopback hosts described in the following sections. The first 41 keep their
 order and stable IDs (18 original, `noko.pdf.outline`, nine local profile and
 readiness operations, 13 work board operations). Fifteen follow in a
 `local workflow catalog` group: `noko.workflow.catalog.VERB` for each of the
@@ -377,15 +378,16 @@ explicitly selected stores, including work board tasks and comments. See
 
 ## Reading one confirmed session over GraphQL
 
-`noko --help` now lists 71 operations. The document operations keep ordinals 68
-and 69; `noko.workflow.serve.runtime` is the last one (70), in its own
-`local workflow runtime` group, with a `RUNTIME` line in the key and its help
-command in the footer.
+The document operations keep ordinals 68 and 69. `noko.workflow.serve.runtime`
+keeps ordinal 70 in its own `local workflow runtime` group, with a `RUNTIME`
+line in the key and its help command in the footer. `noko.work.serve` follows
+at ordinal 71 (see the later section). Run `noko --help` for the current list.
 
     noko workflow serve --runtime N --store ROOT --once < "$TOKEN"
     noko workflow serve --runtime --help
 
-This is the first R6 increment of [the runtime plan](docs/migration/graphql-runtime.md).
+This is one increment of [the runtime plan](docs/migration/graphql-runtime.md).
+It does not claim the full R6 service.
 One loopback listener, bound to 127.0.0.1 on an ephemeral port, grants one
 authenticated read of the run `N` in the private store `ROOT`. The
 argument order and `--once` are required; mixed modes, duplicates and invalid
@@ -404,6 +406,74 @@ receipt returns the `RESOLVER` error with null data, the equivalent of the CLI's
 exit 1 for an unavailable receipt. The one-read bound lives in the pure
 `odin/runtimesession` wrapper over `flowapi.Session`, which is unchanged.
 Verify with `mise run --jobs 1 verify:graphql-runtime` (also part of `mise run test`).
+
+### When the session read is unavailable
+
+The read-only host and `noko session status` use one confirmed projection of
+the committed head. A missing, stale or corrupt receipt makes both report
+unavailable. Neither repairs it. Only the writer (`workflow resume` or
+`workflow cancel` on the run, under its exclusive owner) republishes a missing
+or strictly older receipt. It does so when it rebuilds a terminal head, and on
+a live head before any further dispatch. It never changes the journal, launches
+work or retries a commit for repair. Any other observation fails closed and
+leaves the entry in place. The rules are in
+[receipt repair](docs/migration/receipt-repair.md). The receipt order passed
+`mise run --jobs 1 test:runhost` (413 checks per build, independent review) at
+ea69e44. That verification is separate from the design notes in that file.
+
+## Listing one work topic over GraphQL
+
+`noko.work.serve` is the read-only work list host, ordinal 71, in its own
+`local work list over loopback GraphQL` group.
+
+    noko work serve --store ROOT --topic TOPIC --once < "$TOKEN_FILE"
+    noko work serve --help
+
+`ROOT` is an absolute private work board directory, for example `$WORK_STORE`,
+and `TOPIC` is `topic:SLUG`. `TOKEN_FILE` holds 64 lowercase hex characters and
+one LF, freshly generated for each launch. Keep it out of arguments and logs.
+The flags must appear in exactly this order. Anything else, including write
+grants, exits 2 before stdin or store access. On success stdout receives
+`http://127.0.0.1:PORT/graphql`. The host serves one request within 60 seconds
+and caps the response at 64 KiB. Send the token as `Authorization: Bearer ...`.
+The only query root is `workList` and it takes no arguments.
+
+    { workList { topic storeVersion totalRows truncated
+                 rows { id anchor title status revision } } }
+
+The answer comes from one committed snapshot and equals
+`noko work list --store ROOT --topic TOPIC --json`. `storeVersion` is that
+board-wide version, so a change in another topic can advance it. `rows` holds
+the first six rows in CLI ID order, with the anchor included. `totalRows` counts
+every row and `truncated` is true when more than six exist. `id`,
+`storeVersion` and `revision` are decimal strings. A missing, empty,
+unregistered, unsafe or corrupt board returns the `RESOLVER` error with null data, like the
+failing CLI list, with no read detail. The host writes nothing. Gate with
+`mise run --jobs 1 verify:graphql-work`. See the
+[work list design](docs/migration/noko-graphql-work.md).
+
+At 23b1c41 `workList` was integrated after `verify:graphql-work`,
+`verify:graphql-runtime`, `verify:work-operator` and `verify:discovery` passed,
+with an independent Neon review. The 832 offline GraphQL work checks passed in
+aggregate. The design file keeps its own approval record.
+
+## Workflow usage summary
+
+`noko workflow run` accepts one opt-in bare `--usage`. It must sit in the option
+region, before the final operand or after a leading `--file FILE` pair.
+Duplicates, `--usage=...`, a value position and mixed help exit 2 before any IO.
+After a successful run one line goes to stderr before any stdout, at most 512
+bytes.
+
+    noko: workflow usage attempts=2 input=24 output=4 cached=10 total=? reasoning=? cost_usd=1.000000000
+
+One row counts per accepted successful agent attempt. Local steps, recovery
+substitutions and failed or cancelled attempts add none, and a failed or
+cancelled run prints no line. A field is a decimal sum only when every row
+reports it. Otherwise it prints `?`, and an explicit zero prints `0`. Cost is in
+USD with nine decimals. Totals are never derived. Without the flag the output is
+unchanged. See [workflow usage](docs/migration/noko-workflow-usage.md) for the
+design and its gate, `mise run --jobs 1 verify:workflow-usage`.
 
 ## Capability audit and remaining work
 
