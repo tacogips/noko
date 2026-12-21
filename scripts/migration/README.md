@@ -99,3 +99,35 @@ a reviewed result if the checkout has since changed.
 Run `python3 -B scripts/migration/test_verify.py` for the offline controls.
 
 Generated verification reports proof audit failures separately from package failures. A proof handoff retains its diagnostic log and starts a fresh design revision and independent review before another proof record.
+
+## Concurrent feature workflows
+
+`features.py` materializes one independent job per feature from the queue
+bundle, role table and review policy. The jobs are graphql-runtime,
+quota-operator, standalone-profiles and workflow-usage. Their contracts and
+tasks are described in docs/migration/concurrent-features.md. Use one checkout
+per feature and never launch more than one feature in a checkout.
+
+```sh
+python3 -B scripts/migration/features.py --validate
+python3 -B scripts/migration/features.py --generate graphql-runtime
+python3 -B scripts/migration/features.py --run graphql-runtime
+```
+
+`--validate` writes all definitions below `.raven/features`, applies the role
+checks and runs `riela workflow validate` without a model. `--run` takes a
+nonblocking per-checkout lock, uses a private session store, artifact root,
+logs and scratch, and runs in the foreground with the default loop guard
+disabled and finite step and loop limits. An existing contract enters at
+`design-review` and is never redrafted. A missing contract enters at `design`.
+
+Reviewers run read-only and return a verdict only. Each proof gate first runs the
+pinned `mise run noko:raven` task. The coordinator accepts only a zero exit whose
+`run_result` session executions match the ordered step events, with Gemini Neon
+reviewer records approving the final design and review, passing proof and
+verification receipts with intact logs, and unchanged contract and source
+digests. A rejected review or failed verification may retry before acceptance. A failed, cancelled or incomplete run is
+kept under its run directory and is never retried. Missing future `verify:*`
+tasks fail verification until implemented. The tool makes no commit, merge or
+index change. Test with
+`python3 -B -m unittest discover -s scripts/migration -p test_features.py -v`.
