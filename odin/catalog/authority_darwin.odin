@@ -104,7 +104,7 @@ publish_authority :: proc(parent: i32, name: cstring, input: Authority_Record) -
  }
  if durability_fault("reservation-sync-v1") || durable_sync(fd) != .None { return {}, .Write_Failed }
  // RENAME_EXCL prevents replacing a prior reservation, even on retries.
- if renameatx_np(parent, cstring(&temp_name[0]), parent, name, 4) != 0 { return {}, .Write_Failed }
+ if renameatx_np(parent, cstring(&temp_name[0]), parent, name, RENAME_EXCL) != 0 { return {}, .Write_Failed }
  if durable_sync(parent) != .None { return {}, .Write_Failed }
  return r, .None
 }

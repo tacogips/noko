@@ -81,13 +81,13 @@ sql_prepare :: proc(db: rawptr, sql: cstring) -> (rawptr, Error) {
 }
 @(private)
 sql_bind_blob :: proc(stmt: rawptr, index: i32, value: []u8) -> Error {
- if len(value) > 1024*1024 {return .Invalid_Input}
+ if len(value) > MAX_ITEM_BYTES {return .Invalid_Input}
  // SQLITE_TRANSIENT copies the bytes before returning.
  return sql_error(sqlite3_bind_blob(stmt, index, raw_data(value), i32(len(value)), rawptr(uintptr(max(uint)))))
 }
 @(private)
 sql_bind_text :: proc(stmt: rawptr, index: i32, value: string) -> Error {
- if len(value) > 1024*1024 { return .Invalid_Input }
+ if len(value) > MAX_ITEM_BYTES { return .Invalid_Input }
  // A non-nil pointer distinguishes empty text from SQL NULL.
  empty: u8
  data := raw_data(value)
@@ -99,7 +99,7 @@ sql_column_text :: proc(stmt: rawptr, col: i32, out: []u8) -> (int, Error) {
  if sqlite3_column_type(stmt, col) != SQLITE_TEXT { return 0, .Corrupt }
  data := sqlite3_column_text(stmt, col)
  n := int(sqlite3_column_bytes(stmt, col))
- if n < 0 || n > 1024*1024 || n > len(out) || data == nil { return 0, .Corrupt }
+ if n < 0 || n > MAX_ITEM_BYTES || n > len(out) || data == nil { return 0, .Corrupt }
  if n > 0 { copy(out[:n], ([^]u8)(data)[:n]) }
  return n, .None
 }
@@ -125,7 +125,7 @@ query_head :: proc(o: ^Owner, id: string) -> (Head, bool, Error) {
  live := sqlite3_column_int64(stmt, 3)
  ownership := sqlite3_column_int64(stmt, 4)
  claim := sqlite3_column_int64(stmt, 5)
- if seq <= 0 || ordinal < 1 || ordinal > 4096 || live < 0 || live > 1 || ownership < 0 || ownership > 1 || claim < 0 || claim > 1 { return {}, false, .Corrupt }
+ if seq <= 0 || ordinal < 1 || ordinal > MAX_IDS || live < 0 || live > 1 || ownership < 0 || ownership > 1 || claim < 0 || claim > 1 { return {}, false, .Corrupt }
  if sqlite3_step(stmt) != SQLITE_DONE { return {}, false, .Corrupt }
  return Head{key = {authority = o.root.authority, id = id, sequence = seq}, ordinal = ordinal, live = live == 1, user_owned = ownership == 1, claimed = claim == 1}, true, .None
 }
@@ -133,7 +133,7 @@ query_head :: proc(o: ^Owner, id: string) -> (Head, bool, Error) {
 sql_column_blob :: proc(stmt: rawptr, col: i32, out: []u8) -> (int, Error) {
  if sqlite3_column_type(stmt, col) != SQLITE_BLOB {return 0, .Corrupt}
  n := int(sqlite3_column_bytes(stmt, col))
- if n < 0 || n > 1024*1024 || n > len(out) {return 0, .Corrupt}
+ if n < 0 || n > MAX_ITEM_BYTES || n > len(out) {return 0, .Corrupt}
  if n > 0 { copy(out[:n], ([^]u8)(sqlite3_column_blob(stmt, col))[:n]) }
  return n, .None
 }
@@ -278,8 +278,8 @@ load_limits :: proc(db: rawptr, history_needed, ids_needed: i64) -> (Catalog_Lim
  limits := Catalog_Limits{sqlite3_column_int64(stmt, 0), sqlite3_column_int64(stmt, 1), sqlite3_column_int64(stmt, 2), sqlite3_column_int64(stmt, 3)}
  rc = sqlite3_step(stmt)
  if rc != SQLITE_DONE { if rc == SQLITE_ROW { return {}, .Corrupt }; return {}, sql_error(rc) }
- if limits.high_water < 0 || limits.history_count < 0 || limits.history_count > 65536 || limits.id_count < 0 || limits.id_count > 4096 || limits.max_ordinal < limits.id_count || limits.max_ordinal > 4096 { return {}, .Corrupt }
- if limits.high_water == max(i64) || history_needed > 65536 - limits.history_count || ids_needed > 4096 - limits.id_count || ids_needed > 4096 - limits.max_ordinal { return {}, .Full }
+ if limits.high_water < 0 || limits.history_count < 0 || limits.history_count > MAX_HISTORY || limits.id_count < 0 || limits.id_count > MAX_IDS || limits.max_ordinal < limits.id_count || limits.max_ordinal > MAX_IDS{ return {}, .Corrupt }
+ if limits.high_water == max(i64) || history_needed > MAX_HISTORY - limits.history_count || ids_needed > MAX_IDS - limits.id_count || ids_needed > MAX_IDS - limits.max_ordinal { return {}, .Full }
  return limits, .None
 }
 

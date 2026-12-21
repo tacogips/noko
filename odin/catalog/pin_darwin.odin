@@ -6,7 +6,7 @@ import "core:sys/posix"
 // The returned descriptor owns the fence until closed.
 @(private)
 acquire_pin :: proc(parent: i32, directory: File_Identity, ordinal: i64, exclusive: bool) -> (i32, Error) {
- if parent < 0 || ordinal < 1 || ordinal > 4096 { return -1, .Invalid_Input }
+ if parent < 0 || ordinal < 1 || ordinal > MAX_IDS { return -1, .Invalid_Input }
  st: posix.stat_t
  if posix.fstat(posix.FD(parent), &st) != {} || !posix.S_ISDIR(st.st_mode) ||
     u64(st.st_dev) != directory.device || u64(st.st_ino) != directory.inode ||
@@ -23,8 +23,8 @@ acquire_pin :: proc(parent: i32, directory: File_Identity, ordinal: i64, exclusi
  if fd < 0 { return -1, .Invalid_Input }
  _, ok := validate_identity(parent, fd, leaf, false)
  if !ok { _ = posix.close(posix.FD(fd)); return -1, .Corrupt }
- operation: i32 = 1 | 4
- if exclusive { operation = 2 | 4 }
+ operation := LOCK_SH | LOCK_NB
+ if exclusive { operation = LOCK_EX | LOCK_NB }
  if flock(fd, operation) != 0 { _ = posix.close(posix.FD(fd)); return -1, .In_Use }
  _, ok = validate_identity(parent, fd, leaf, false)
  if !ok { _ = posix.close(posix.FD(fd)); return -1, .Corrupt }

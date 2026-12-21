@@ -1,11 +1,25 @@
 #+build darwin
 package main
 
+// Test-only harness. It is compiled only with -define:NOKO_CATALOG_PROBE=true;
+// production builds carry none of its bindings, storage or procedures.
+// Odin forbids imports inside `when`, so they stay at file scope; the anchor
+// keeps them used (and -vet clean) when the probe is disabled.
 import "core:c"
 import "core:fmt"
 import local "../../flowplan/local"
 import fr "../../flowrun"
 import pdfcli "../../pdfcli"
+
+@(private) catalog_probe_imports_anchor :: proc() {
+ _ = size_of(c.int)
+ _ = size_of(local.Slot)
+ _ = size_of(fr.Ticket)
+ _ = fmt.bprintf
+ _ = pdfcli.write_all
+}
+
+when #config(NOKO_CATALOG_PROBE, false) {
 
  @(private) Probe_Pollfd :: struct {fd: c.int, events, revents: c.short}
  foreign import probe_libc "system:c"
@@ -102,3 +116,5 @@ import pdfcli "../../pdfcli"
   if stream == .Out { return pdfcli.write_all(.Out, data) }
   return pdfcli.write_all(.Err, data)
  }
+
+}

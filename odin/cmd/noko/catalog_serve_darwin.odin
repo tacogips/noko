@@ -27,6 +27,8 @@ import ph "../../planhost"
 import pdfcli "../../pdfcli"
 import "../../../vendor/odin-graphql/graphql/transport"
 
+@(private) SERVE_POLLIN :: c.short(1)
+
 foreign import catalog_libc "system:c"
 
 CATALOG_SERVE_TOKEN_BYTES :: 64
@@ -225,8 +227,8 @@ catalog_serve_secret :: proc(out: ^[CATALOG_SERVE_TOKEN_BYTES]u8) -> bool {
   }
   if got == 0 { break }
   e := serve_errno_loc()^
-  if e == 4 { continue }
-  if e == 35 { pfd := Pollfd{fd = 0, events = 1}; _ = serve_poll(&pfd, 1, CATALOG_SERVE_POLL_MS); continue }
+  if e == c.int(posix.Errno.EINTR) { continue }
+  if e == c.int(posix.Errno.EAGAIN) { pfd := Pollfd{fd = 0, events = SERVE_POLLIN}; _ = serve_poll(&pfd, 1, CATALOG_SERVE_POLL_MS); continue }
   return false
  }
  if total != CATALOG_SERVE_TOKEN_BYTES + 1 || stage[CATALOG_SERVE_TOKEN_BYTES] != '\n' { return false }
@@ -267,11 +269,11 @@ Serve_Wait :: enum u8 { Ready, Idle, Expired, Failed }
 // Shared by both hosts so their deadline and accept behavior cannot drift.
 catalog_serve_wait :: proc(listener: net.TCP_Socket, start: time.Tick) -> Serve_Wait {
  if i64(time.tick_since(start)) >= CATALOG_SERVE_RUN_NS { return .Expired }
- pfd := Pollfd{fd = c.int(listener), events = 1}
+ pfd := Pollfd{fd = c.int(listener), events = SERVE_POLLIN}
  ready := serve_poll(&pfd, 1, CATALOG_SERVE_POLL_MS)
- if ready < 0 { return .Idle if serve_errno_loc()^ == 4 else .Failed }
+ if ready < 0 { return .Idle if serve_errno_loc()^ == c.int(posix.Errno.EINTR) else .Failed }
  if ready == 0 { return .Idle }
- return .Ready if pfd.revents & 1 != 0 else .Failed
+ return .Ready if pfd.revents & SERVE_POLLIN != 0 else .Failed
 }
 
 @(private="file")

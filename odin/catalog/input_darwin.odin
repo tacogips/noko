@@ -70,7 +70,7 @@ read_input_file :: proc(root: i32, path: string, cancelled: ^u32, a: mem.Allocat
   for {
    if e := guard_check(&guard); e != .None { return nil, e }
    fd = i32(posix.openat(posix.FD(parent), cstring(&name[0]), flags, {}))
-   if fd >= 0 || input_errno()^ != 4 { break }
+   if fd >= 0 || input_errno()^ != EINTR { break }
   }
   if fd < 0 { return nil, .Invalid_Input_File }
   if owned >= 0 { _ = posix.close(posix.FD(owned)) }
@@ -82,7 +82,7 @@ read_input_file :: proc(root: i32, path: string, cancelled: ^u32, a: mem.Allocat
  for {
   if e := guard_check(&guard); e != .None { return nil, e }
   if posix.fstat(posix.FD(owned), &st) == {} { break }
-  if input_errno()^ != 4 { return nil, .Invalid_Input_File }
+  if input_errno()^ != EINTR { return nil, .Invalid_Input_File }
  }
  if !posix.S_ISREG(st.st_mode) { return nil, .Invalid_Input_File }
  if st.st_size < 0 || i64(st.st_size) > i64(default_limits().max_item_bytes) { return nil, .Invalid_Input_File }
@@ -90,9 +90,9 @@ read_input_file :: proc(root: i32, path: string, cancelled: ^u32, a: mem.Allocat
  for {
   if e := guard_check(&guard); e != .None { return nil, e }
   if input_statfs(owned, raw_data(fs[:])) == 0 { break }
-  if input_errno()^ != 4 { return nil, .Invalid_Input_File }
+  if input_errno()^ != EINTR { return nil, .Invalid_Input_File }
  }
- if u32(fs[8]) & 0x1000 == 0 { return nil, .Invalid_Input_File }
+ if u32(fs[8]) & MNT_LOCAL == 0 { return nil, .Invalid_Input_File }
  buf, err := make([]u8, default_limits().max_item_bytes + 1, a)
  if err != nil { return nil, .Out_Of_Memory }
  total := 0
@@ -101,7 +101,7 @@ read_input_file :: proc(root: i32, path: string, cancelled: ^u32, a: mem.Allocat
   n := input_read(owned, &buf[total], uint(len(buf)) - uint(total))
   if n > 0 { total += n; continue }
   if n == 0 { break }
-  if input_errno()^ == 4 { continue }
+  if input_errno()^ == EINTR { continue }
   mem.zero_slice(buf); delete(buf, a); return nil, .Invalid_Input_File
  }
  if total > default_limits().max_item_bytes || i64(total) != i64(st.st_size) { mem.zero_slice(buf); delete(buf, a); return nil, .Invalid_Input_File }

@@ -1,7 +1,18 @@
 package catalog
 
+import "core:sys/posix"
+
 // These operations borrow the descriptor. The owner retains it until SQLite
 // closes; closing the descriptor releases the advisory lock.
+// Darwin <sys/file.h>, <sys/fcntl.h>, <stdio.h> and <sys/mount.h> values with no core:sys/posix name.
+@(private) LOCK_SH :: i32(1)
+@(private) LOCK_EX :: i32(2)
+@(private) LOCK_NB :: i32(4)
+@(private) F_GETPATH :: 50
+@(private) RENAME_EXCL :: u32(4)
+@(private) MNT_LOCAL :: u32(0x1000)
+@(private) EINTR :: i32(posix.Errno.EINTR)
+
 foreign import system "system:System"
 foreign system {
  flock :: proc "c" (fd: i32, operation: i32) -> i32 ---
@@ -11,7 +22,7 @@ foreign system {
 @(private)
 lock_exclusive :: proc(fd: i32) -> Error {
  if fd < 0 { return .Invalid_Input }
- if flock(fd, 2 | 4) != 0 { return .Busy }
+ if flock(fd, LOCK_EX | LOCK_NB) != 0 { return .Busy }
  return .None
 }
 
@@ -21,8 +32,6 @@ durable_sync :: proc(fd: i32) -> Error {
  if fsync(fd) != 0 { return .Write_Failed }
  return .None
 }
-
-import "core:sys/posix"
 
 File_Identity :: struct { device, inode: u64 }
 
@@ -67,10 +76,9 @@ valid_leaf :: proc(name: cstring) -> bool {
 open_candidate :: proc(parent: i32, name: cstring, create: bool) -> (Candidate, Error) {
  result := Candidate{fd = -1}
  if parent < 0 || !valid_leaf(name) { return result, .Invalid_Input }
- // Darwin O_RDWR, O_NOFOLLOW, O_CLOEXEC, and optionally O_CREAT|O_EXCL.
- flags: i32 = 0x0002 | 0x0100 | 0x1000000
- if create { flags |= 0x0200 | 0x0800 }
- fd := i32(posix.openat(posix.FD(parent), name, transmute(posix.O_Flags)flags, transmute(posix.mode_t)u16(0o600)))
+ flags := posix.O_Flags{.RDWR, .NOFOLLOW, .CLOEXEC}
+ if create { flags |= {.CREAT, .EXCL} }
+ fd := i32(posix.openat(posix.FD(parent), name, flags, transmute(posix.mode_t)u16(0o600)))
  if fd < 0 { return result, .Invalid_Input }
  id, ok := validate_identity(parent, fd, name, false)
  if !ok { _ = posix.close(posix.FD(fd)); return result, .Invalid_Input }
@@ -78,7 +86,7 @@ open_candidate :: proc(parent: i32, name: cstring, create: bool) -> (Candidate, 
   _ = posix.close(posix.FD(fd)); return result, .Write_Failed
  }
  // Darwin F_GETPATH writes at most MAXPATHLEN bytes including the NUL.
- if posix.fcntl(posix.FD(fd), posix.FCNTL_Cmd(50), rawptr(&result.path[0])) != 0 {
+ if posix.fcntl(posix.FD(fd), posix.FCNTL_Cmd(F_GETPATH), rawptr(&result.path[0])) != 0 {
   _ = posix.close(posix.FD(fd)); return Candidate{fd = -1}, .Invalid_Input
  }
  result.fd = fd

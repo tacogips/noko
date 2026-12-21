@@ -286,20 +286,34 @@ catalog_project_directory :: proc() -> i32 {
 }
 
 catalog_read_root :: proc() -> (catalog.Verified_Root, bool) {
- c, cm, ok := catalog_env_directory("NOKO_CATALOG_CONFIG", "NOKO_CATALOG_CONFIG_FD"); if !ok { return {}, false }
+ c, cm, ok := catalog_env_directory("NOKO_CATALOG_CONFIG", "NOKO_CATALOG_CONFIG_FD")
+ if !ok { return {}, false }
  d, dm, valid := catalog_env_directory("NOKO_CATALOG_STORE", "NOKO_CATALOG_STORE_FD")
- if !valid || cm != dm { _ = posix.close(posix.FD(c)); if d >= 0 { _ = posix.close(posix.FD(d)) }; return {}, false }
- project, has_project := os.lookup_env_alloc("NOKO_CATALOG_PROJECT", context.allocator); defer delete(project)
- project_fd, has_project_fd := os.lookup_env_alloc("NOKO_CATALOG_PROJECT_FD", context.allocator); defer delete(project_fd)
- if (has_project && has_project_fd) || (has_project && cm) || (has_project_fd && !cm) { _ = posix.close(posix.FD(c)); _ = posix.close(posix.FD(d)); return {}, false }
+ if !valid || cm != dm {
+  _ = posix.close(posix.FD(c))
+  if d >= 0 { _ = posix.close(posix.FD(d)) }
+  return {}, false
+ }
+ project, has_project := os.lookup_env_alloc("NOKO_CATALOG_PROJECT", context.allocator)
+ defer delete(project)
+ project_fd, has_project_fd := os.lookup_env_alloc("NOKO_CATALOG_PROJECT_FD", context.allocator)
+ defer delete(project_fd)
+ if (has_project && has_project_fd) || (has_project && cm) || (has_project_fd && !cm) {
+  _ = posix.close(posix.FD(c))
+  _ = posix.close(posix.FD(d))
+  return {}, false
+ }
  cs, ds: posix.stat_t
  if posix.fstat(posix.FD(c), &cs) != {} || posix.fstat(posix.FD(d), &ds) != {} {
-  _ = posix.close(posix.FD(c)); _ = posix.close(posix.FD(d)); return {}, false
+  _ = posix.close(posix.FD(c))
+  _ = posix.close(posix.FD(d))
+  return {}, false
  }
  return catalog.Verified_Root{store_fd=d, config_fd=c, device=u64(ds.st_dev), inode=u64(ds.st_ino), config_device=u64(cs.st_dev), config_inode=u64(cs.st_ino)}, true
 }
 catalog_close_root :: proc(root: catalog.Verified_Root) {
- _ = posix.close(posix.FD(root.store_fd)); _ = posix.close(posix.FD(root.config_fd))
+ _ = posix.close(posix.FD(root.store_fd))
+ _ = posix.close(posix.FD(root.config_fd))
 }
 
 catalog_source :: proc(args: []string) -> int {
@@ -309,10 +323,13 @@ catalog_source :: proc(args: []string) -> int {
  if parsed.positional_count == 2 { key, _ = catalog.cli_snapshot(parsed.positional[1]) }
  inputs: [1]ph.Input_Set
  if !catalog.cli_inputs(args, inputs[:]) { return 2 }
- root, valid := catalog_read_root(); if !valid { return 1 }
+ root, valid := catalog_read_root()
+ if !valid { return 1 }
  defer catalog_close_root(root)
- owner, err := catalog.open(root, .Existing, context.allocator); if err != .None { return catalog_exit(err) }
- detail, read_err := catalog.detail_inputs(&owner, catalog.Caller{principal="local", read=true, source=true}, parsed.positional[0], key, true, ph.input_view(&inputs[0]), context.allocator)
+ owner, err := catalog.open(root, .Existing, context.allocator)
+ if err != .None { return catalog_exit(err) }
+ caller := catalog.Caller{principal = "local", read = true, source = true}
+ detail, read_err := catalog.detail_inputs(&owner, caller, parsed.positional[0], key, true, ph.input_view(&inputs[0]), context.allocator)
  close_err := catalog.close(&owner)
  if read_err != .None { return catalog_exit(read_err) }
  defer catalog.release_detail(&detail)
@@ -327,14 +344,25 @@ catalog_pages :: proc(args: []string) -> int {
  if q.limit == 0 { q.limit = CATALOG_DEFAULT_PAGE_LIMIT }
  if parsed.descriptor.verb == .Versions { q.kind = .Versions; q.id = parsed.positional[0] }
  snap := parsed.before
- if parsed.after != "" { snap, ok = catalog.cli_snapshot(parsed.after); if !ok { return 2 } }
- if parsed.has_before || parsed.after != "" {
-  q.cursor.authority = snap.authority; q.cursor.id_len = len(snap.id); copy(q.cursor.id[:], snap.id)
-  if q.kind == .Versions { q.cursor.sequence = snap.sequence } else { q.cursor.commit = snap.sequence }
+ if parsed.after != "" {
+  snap, ok = catalog.cli_snapshot(parsed.after)
+  if !ok { return 2 }
  }
- root, valid := catalog_read_root(); if !valid { return 1 }
+ if parsed.has_before || parsed.after != "" {
+  q.cursor.authority = snap.authority
+  q.cursor.id_len = len(snap.id)
+  copy(q.cursor.id[:], snap.id)
+  if q.kind == .Versions {
+   q.cursor.sequence = snap.sequence
+  } else {
+   q.cursor.commit = snap.sequence
+  }
+ }
+ root, valid := catalog_read_root()
+ if !valid { return 1 }
  defer catalog_close_root(root)
- owner, err := catalog.open(root, .Existing, context.allocator); if err != .None { return catalog_exit(err) }
+ owner, err := catalog.open(root, .Existing, context.allocator)
+ if err != .None { return catalog_exit(err) }
  defer _ = catalog.close(&owner)
  reply, re := catalog.read(&owner, catalog.Caller{principal="local", read=true}, q, context.allocator)
  if re != .None { return catalog_exit(re) }
@@ -346,33 +374,49 @@ catalog_pages :: proc(args: []string) -> int {
 }
 
 catalog_detail :: proc(args: []string) -> int {
- parsed, ok := catalog.cli_parse(args, {.Read}); if !ok || parsed.descriptor.verb != .Show { return 2 }
+ parsed, ok := catalog.cli_parse(args, {.Read})
+ if !ok || parsed.descriptor.verb != .Show { return 2 }
  key: catalog.Snapshot
  if parsed.positional_count == 2 { key, _ = catalog.cli_snapshot(parsed.positional[1]) }
  inputs: [1]ph.Input_Set
  if !catalog.cli_inputs(args, inputs[:]) { return 2 }
- root, valid := catalog_read_root(); if !valid { return 1 }; defer catalog_close_root(root)
- owner, err := catalog.open(root, .Existing, context.allocator); if err != .None { return catalog_exit(err) }
+ root, valid := catalog_read_root()
+ if !valid { return 1 }
+ defer catalog_close_root(root)
+ owner, err := catalog.open(root, .Existing, context.allocator)
+ if err != .None { return catalog_exit(err) }
  d, e := catalog.detail_inputs(&owner, catalog.Caller{principal="local", read=true}, parsed.positional[0], key, false, ph.input_view(&inputs[0]), context.allocator)
- ce := catalog.close(&owner); if e != .None { return catalog_exit(e) }; defer catalog.release_detail(&d)
+ ce := catalog.close(&owner)
+ if e != .None { return catalog_exit(e) }
+ defer catalog.release_detail(&d)
  if ce != .None { return catalog_exit(ce) }
  buf: [CATALOG_PAGE_BUF_BYTES]u8
  result, encoded := detail_json(buf[:], d)
- if !encoded || !pdfcli.write_all(.Out, result) { return 1 }; return 0
+ if !encoded || !pdfcli.write_all(.Out, result) { return 1 }
+ return 0
 }
 
 catalog_compare :: proc(args: []string) -> int {
- parsed, ok := catalog.cli_parse(args, {.Source}); if !ok || parsed.descriptor.verb != .Compare { return 2 }
- left, _ := catalog.cli_snapshot(parsed.positional[1]); right, _ := catalog.cli_snapshot(parsed.positional[2])
+ parsed, ok := catalog.cli_parse(args, {.Source})
+ if !ok || parsed.descriptor.verb != .Compare { return 2 }
+ left, _ := catalog.cli_snapshot(parsed.positional[1])
+ right, _ := catalog.cli_snapshot(parsed.positional[2])
  // Each side has its own borrowed inputs that outlive the compare call.
  left_set, right_set: ph.Input_Set
  if !catalog.cli_compare_inputs(args, &left_set, &right_set) { return 2 }
- root, valid := catalog_read_root(); if !valid { return 1 }; defer catalog_close_root(root)
- owner, err := catalog.open(root, .Existing, context.allocator); if err != .None { return catalog_exit(err) }
+ root, valid := catalog_read_root()
+ if !valid { return 1 }
+ defer catalog_close_root(root)
+ owner, err := catalog.open(root, .Existing, context.allocator)
+ if err != .None { return catalog_exit(err) }
  c, e := catalog.compare_snapshots_inputs(&owner, catalog.Caller{principal="local", read=true, source=true}, left, right, ph.input_view(&left_set), ph.input_view(&right_set), context.allocator)
- ce := catalog.close(&owner); if e != .None { return catalog_exit(e) }; defer catalog.release_comparison(&c)
+ ce := catalog.close(&owner)
+ if e != .None { return catalog_exit(e) }
+ defer catalog.release_comparison(&c)
  if ce != .None { return catalog_exit(ce) }
- buf := make([]u8, CATALOG_LARGE_BUF_BYTES, context.allocator); defer delete(buf)
+ buf := make([]u8, CATALOG_LARGE_BUF_BYTES, context.allocator)
+ defer delete(buf)
  result, encoded := comparison_json(buf, c)
- if !encoded || !pdfcli.write_all(.Out, result) { return 1 }; return 0
+ if !encoded || !pdfcli.write_all(.Out, result) { return 1 }
+ return 0
 }

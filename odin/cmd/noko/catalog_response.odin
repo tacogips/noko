@@ -22,7 +22,7 @@ snapshot_token :: proc(buf: []u8, key: catalog.Snapshot) -> (string, bool) {
 }
 
 receipt_json :: proc(buf: []u8, receipt: catalog.Receipt) -> (string, bool) {
- if len(receipt.items) > 8 || receipt.commit <= 0 { return "", false }
+ if len(receipt.items) > CATALOG_MAX_BATCH_ITEMS|| receipt.commit <= 0 { return "", false }
  used := 0
  num: [64]u8
  if !response_append(buf, &used, `{"commit":"`) || !response_append(buf, &used, fmt.bprintf(num[:], "%d", receipt.commit)) || !response_append(buf, &used, `","snapshots":[`) { return "", false }
@@ -51,7 +51,7 @@ raw_export :: proc(buf, source: []u8) -> ([]u8, bool) {
 }
 
 pages_json :: proc(buf: []u8, reply: catalog.Reply, kind: catalog.Query_Kind) -> (string, bool) {
- if reply.count < 0 || reply.count > len(reply.entries) || reply.count > 100 { return "", false }
+ if reply.count < 0 || reply.count > len(reply.entries) || reply.count > catalog.default_limits().max_page{ return "", false }
  used := 0
  if !response_append(buf, &used, `{"entries":[`) { return "", false }
  for entry_value, i in reply.entries[:reply.count] {
@@ -96,22 +96,71 @@ append_base64 :: proc(buf: []u8, used: ^int, src: []u8) -> bool {
 
 comparison_json :: proc(buf: []u8, c: catalog.Comparison) -> (string, bool) {
  c := c
- used := 0; tmp: [1024]u8; h1,h2,h3,h4: [64]u8
- part := fmt.bprintf(tmp[:], `%s"id":"%s","left_sequence":"%d","right_sequence":"%d","left_revision":"%s","left_instance":"%s","right_revision":"%s","right_instance":"%s","prefix":%d,"suffix":%d,"removed":"`, "{", string(c.id[:c.id_len]), c.left_sequence, c.right_sequence, hex_digest(h1[:],c.left_revision), hex_digest(h2[:],c.left_instance), hex_digest(h3[:],c.right_revision), hex_digest(h4[:],c.right_instance), c.prefix, c.suffix)
- if !response_append(buf,&used,part) || !append_base64(buf,&used,c.removed) || !response_append(buf,&used,`","inserted":"`) || !append_base64(buf,&used,c.inserted) || !response_append(buf,&used,"\"}\n") { return "", false }
+ used := 0
+ tmp: [1024]u8
+ h1, h2, h3, h4: [64]u8
+ part := fmt.bprintf(
+  tmp[:],
+  `%s"id":"%s","left_sequence":"%d","right_sequence":"%d","left_revision":"%s","left_instance":"%s","right_revision":"%s","right_instance":"%s","prefix":%d,"suffix":%d,"removed":"`,
+  "{",
+  string(c.id[:c.id_len]),
+  c.left_sequence,
+  c.right_sequence,
+  hex_digest(h1[:], c.left_revision),
+  hex_digest(h2[:], c.left_instance),
+  hex_digest(h3[:], c.right_revision),
+  hex_digest(h4[:], c.right_instance),
+  c.prefix,
+  c.suffix,
+ )
+ if !response_append(buf, &used, part) { return "", false }
+ if !append_base64(buf, &used, c.removed) { return "", false }
+ if !response_append(buf, &used, `","inserted":"`) { return "", false }
+ if !append_base64(buf, &used, c.inserted) { return "", false }
+ if !response_append(buf, &used, "\"}\n") { return "", false }
  return string(buf[:used]), true
 }
 
 detail_json :: proc(buf: []u8, d: catalog.Detail) -> (string, bool) {
  d := d
- used := 0; tmp: [1024]u8; h1,h2: [64]u8; tokenbuf: [192]u8
- token, ok := snapshot_token(tokenbuf[:], catalog.Snapshot{authority=d.authority,id=string(d.id[:d.id_len]),sequence=d.sequence}); if !ok { return "", false }
- part := fmt.bprintf(tmp[:], `%s"id":"%s","snapshot":"%s","commit":"%d","parent":"%d","restore":"%d","kind":%d,"revision":"%s","instance":"%s","graph":%s"entry":%d,"max_issues":%d,"node_steps":[`, "{",string(d.id[:d.id_len]),token,d.commit,d.parent,d.restore,int(d.kind),hex_digest(h1[:],d.revision),hex_digest(h2[:],d.instance),"{",d.view.entry,d.view.max_issues)
- if !response_append(buf,&used,part) { return "", false }
- for i in 0..<int(d.view.node_count) { if i > 0 && !response_append(buf,&used,",") { return "",false }; if !response_append(buf,&used,fmt.bprintf(tmp[:],"%d",d.view.node_steps[i])) { return "",false } }
- if !response_append(buf,&used,`],"step_node":[`) { return "",false }
- for i in 0..<int(d.view.step_count) { if i > 0 && !response_append(buf,&used,",") { return "",false }; if !response_append(buf,&used,fmt.bprintf(tmp[:],"%d",d.view.step_node[i])) { return "",false } }
- if !response_append(buf,&used,`],"edges":[`) { return "",false }
- for i in 0..<int(d.view.edge_count) { if i > 0 && !response_append(buf,&used,",") { return "",false }; if !response_append(buf,&used,fmt.bprintf(tmp[:],"[%d,%d]",d.view.edge_from[i],d.view.edge_to[i])) { return "",false } }
- if !response_append(buf,&used,"]}}\n") { return "",false }; return string(buf[:used]),true
+ used := 0
+ tmp: [1024]u8
+ h1, h2: [64]u8
+ tokenbuf: [192]u8
+ key := catalog.Snapshot{authority = d.authority, id = string(d.id[:d.id_len]), sequence = d.sequence}
+ token, ok := snapshot_token(tokenbuf[:], key)
+ if !ok { return "", false }
+ part := fmt.bprintf(
+  tmp[:],
+  `%s"id":"%s","snapshot":"%s","commit":"%d","parent":"%d","restore":"%d","kind":%d,"revision":"%s","instance":"%s","graph":%s"entry":%d,"max_issues":%d,"node_steps":[`,
+  "{",
+  string(d.id[:d.id_len]),
+  token,
+  d.commit,
+  d.parent,
+  d.restore,
+  int(d.kind),
+  hex_digest(h1[:], d.revision),
+  hex_digest(h2[:], d.instance),
+  "{",
+  d.view.entry,
+  d.view.max_issues,
+ )
+ if !response_append(buf, &used, part) { return "", false }
+ for i in 0..<int(d.view.node_count) {
+  if i > 0 && !response_append(buf, &used, ",") { return "", false }
+  if !response_append(buf, &used, fmt.bprintf(tmp[:], "%d", d.view.node_steps[i])) { return "", false }
+ }
+ if !response_append(buf, &used, `],"step_node":[`) { return "", false }
+ for i in 0..<int(d.view.step_count) {
+  if i > 0 && !response_append(buf, &used, ",") { return "", false }
+  if !response_append(buf, &used, fmt.bprintf(tmp[:], "%d", d.view.step_node[i])) { return "", false }
+ }
+ if !response_append(buf, &used, `],"edges":[`) { return "", false }
+ for i in 0..<int(d.view.edge_count) {
+  if i > 0 && !response_append(buf, &used, ",") { return "", false }
+  if !response_append(buf, &used, fmt.bprintf(tmp[:], "[%d,%d]", d.view.edge_from[i], d.view.edge_to[i])) { return "", false }
+ }
+ if !response_append(buf, &used, "]}}\n") { return "", false }
+ return string(buf[:used]), true
 }

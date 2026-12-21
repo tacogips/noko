@@ -36,8 +36,15 @@ MAX_REASON_BYTES :: 256
 @(private)
 MAX_PAGE_LIMIT :: 100
 
+@(private)
+MAX_ITEM_BYTES :: 1024 * 1024
+@(private)
+MAX_IDS :: 4096
+@(private)
+MAX_HISTORY :: 65536
+
 default_limits :: proc() -> Limits {
- return {8, 1024*1024, 4*1024*1024, 4096, 65536, MAX_PAGE_LIMIT, 16, MAX_PRINCIPAL_BYTES, 4096}
+ return {8, MAX_ITEM_BYTES, 4*1024*1024, MAX_IDS, MAX_HISTORY, MAX_PAGE_LIMIT, 16, MAX_PRINCIPAL_BYTES, 4096}
 }
 
 @(private)

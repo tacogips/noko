@@ -244,8 +244,8 @@ catalog_server_mutation :: proc(server: ^Catalog_Server, action: flowapi.Catalog
  sources: [CATALOG_MAX_BATCH_ITEMS]Catalog_Source
  defer for &source in sources { if source.bytes != nil { catalog_bridge_release(&source) } }
  // One input set per item. Items borrow these sets until apply returns.
- sets: [8]ph.Input_Set
- taken: [8]bit_set[flowapi.Catalog_Input_Kind]
+ sets: [CATALOG_MAX_BATCH_ITEMS]ph.Input_Set
+ taken: [CATALOG_MAX_BATCH_ITEMS]bit_set[flowapi.Catalog_Input_Kind]
  count := 1
  seen: bit_set[Catalog_Mutation_Field]
  request: catalog.Request_ID
