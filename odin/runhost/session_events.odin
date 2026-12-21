@@ -158,6 +158,21 @@ outcome_name :: proc "contextless" (o: rs.Outcome) -> string {
 	return "none"
 }
 
+// The CLI spellings of one row for other typed projections. outcome and cause
+// are empty exactly when the CLI prints null.
+Event_Row_Names :: struct {
+	kind:    string,
+	outcome: string,
+	cause:   string,
+}
+
+event_row_names :: proc "contextless" (row: Event_Row) -> Event_Row_Names {
+	names := Event_Row_Names{kind = event_kind_name(row.kind)}
+	if row.outcome != .None {names.outcome = outcome_name(row.outcome)}
+	if row.cause != .None {names.cause = cause_name(row.cause)}
+	return names
+}
+
 // Compact JSON for one page. Fixed field order, decimal strings for integers.
 format_event_page :: proc(b: ^Builder, page: ^Event_Page) {
 	bput(b, "{\"sessionId\":\"")

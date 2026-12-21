@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -301,6 +301,44 @@ for mode in none speed; do
 done
 # Real executables over real private stores and ephemeral loopback sockets.
 python -B tests/graphql_runtime/check.py "$work/none/noko" "$work/speed/noko"
+'''
+
+[tasks."verify:graphql-events"]
+description = "Verify noko workflow serve --runtime --events: eventquery boundaries, Lean and Quint decisions, native host tests, and real loopback acceptance against checked and optimized executables"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/eventquery --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd --forbid odin/flowapi --forbid odin/operator --forbid vendor/odin-graphql
+python -B "$deps" odin/cmd/noko --require odin/eventquery --require odin/runhost --require odin/runtimesession --require odin/flowapi --require odin/operator
+python -B "$deps" odin/runhost --forbid odin/flowapi --forbid vendor/odin-graphql --forbid odin/eventquery
+work="$RAVEN_RUN_DIR"
+.raven/raven lean prove odin/eventquery/proofs/GraphqlEvents.lean
+.raven/raven quint check odin/eventquery/graphql_events.qnt
+quint run odin/eventquery/graphql_events.qnt --main=graphql_events --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
+quint test odin/eventquery/graphql_events.qnt --main=graphql_events --match='Test$' --backend rust --seed=12345
+for mode in none speed; do
+  out=$(odin test odin/eventquery -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/eventquery-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 3 tests"
+  names=main.events_page_projects_exact_cli_fields,main.events_defaults_and_variables_follow_the_schema,main.invalid_bounds_and_shapes_perform_no_read,main.single_root_alias_and_nested_aliases_use_one_page,main.unconfirmed_page_is_a_resolver_error_with_null_data,main.foreign_principal_and_missing_identity_perform_no_events_read,main.events_parse_accepts_only_the_exact_opt_in,main.runtime_help_matches_the_independent_oracle
+  out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/events-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 8 tests"
+  mkdir -p "$work/events-$mode"
+  odin build odin/cmd/noko -vet -vet-packages:main,operator,runtimesession,eventquery -o:"$mode" -out:"$work/events-$mode/noko"
+done
+python -B "$deps" odin/eventquery/replay --require odin/eventquery --require vendor/raven/quint-odin --forbid odin/runhost --forbid odin/cmd --forbid vendor/odin-graphql
+odin build odin/eventquery/replay -vet -vet-packages:main,eventquery -out:"$work/events-replay"
+for mutant in principal zerolimit secondgrant confirm; do
+  odin build odin/eventquery/replay -vet -vet-packages:main,eventquery -define:EVENTS_MUTANT="$mutant" -out:"$work/events-replay-$mutant"
+done
+quint test odin/eventquery/graphql_events.qnt --main=graphql_events --match='^(success|failedConfirmation|failedProjection|interruptedGrant|deniedPrincipal|zeroLimitDenied)Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
+python -B odin/eventquery/tests/replay_mutants.py "$work"
+odin build tests/graphql_events/consumer -vet -o:speed -out:"$work/graphql-events-consumer"
+"$work/graphql-events-consumer"
+python -B tests/graphql_events/check.py "$work/events-none/noko" "$work/events-speed/noko"
 '''
 
 [tasks."verify:graphql-work"]

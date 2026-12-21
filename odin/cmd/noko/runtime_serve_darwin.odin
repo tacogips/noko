@@ -32,6 +32,9 @@ characters and one LF, then EOF; the request sends it as
 http://127.0.0.1:PORT/graphql. Exactly one request is served, the server
 stops after 60 seconds (hard alarm at 61), and the response is at most 64 KiB.
 Query: { sessionStatus { sessionId revision terminal { cause } } }
+With --events after --once the one root is instead sessionEvents(after: Int! = 0,
+limit: Int! = 32), one confirmed page of the committed journal as
+noko session events prints it. after is 0 to 4096 and limit is 1 to 64.
 One root field and a document of at most 8 KiB. sessionId and revision are
 decimal strings; terminal is null for a confirmed nonterminal receipt,
 otherwise its cause. A missing, denied, corrupt or stale receipt answers with
@@ -41,16 +44,18 @@ the RESOLVER error and null data, with no read detail.
 Runtime_Serve_Options :: struct {
 	run_id: u64,
 	root:   string, // borrowed from argv
+	events: bool, // opt-in --events mount of sessionEvents
 }
 
 // Match the borrowed tail literally: `--runtime N --store ROOT --once`, or
 // `--runtime --help`. Anything else is invalid.
 runtime_serve_parse :: proc(tail: []string) -> (opts: Runtime_Serve_Options, help: bool, ok: bool) {
 	if len(tail) == 2 && tail[0] == "--runtime" && tail[1] == "--help" { return {}, true, true }
-	if len(tail) != 5 || tail[0] != "--runtime" || tail[2] != "--store" || tail[4] != "--once" { return {}, false, false }
+	events := len(tail) == 6 && tail[5] == "--events"
+	if (len(tail) != 5 && !events) || tail[0] != "--runtime" || tail[2] != "--store" || tail[4] != "--once" { return {}, false, false }
 	id, id_ok := runhost.canonical_run_id(tail[1])
 	if !id_ok || !runhost.root_spelling_ok(tail[3]) { return {}, false, false }
-	return Runtime_Serve_Options{run_id = id, root = tail[3]}, false, true
+	return Runtime_Serve_Options{run_id = id, root = tail[3], events = events}, false, true
 }
 
 Runtime_Serve :: struct {
@@ -90,7 +95,47 @@ runtime_serve_main :: proc(tail: []string) -> int {
 	start := time.tick_now()
 	if !catalog_serve_signals() { return catalog_serve_fail("signal", 1) }
 	catalog_serve_arm_backstop()
+	if opts.events { return events_serve_run(opts, start) }
 	return runtime_serve_run(opts, start)
+}
+
+Events_Serve :: struct {
+	server:     Events_Server,
+	using shot: Oneshot,
+}
+
+@(private = "file")
+events_serve_identify :: proc(ctx: rawptr, headers: []transport.Header, arena: mem.Allocator) -> (rawptr, bool) {
+	serve := cast(^Events_Serve)ctx
+	if serve == nil { return nil, false }
+	serve.session = &serve.server.session
+	serve.principal = events_principal(&serve.server)
+	return oneshot_identify(&serve.shot, headers, arena)
+}
+
+@(private = "file")
+events_mount_proc :: proc(ctx: rawptr) -> bool {
+	return events_server_mount_ok(cast(^Events_Server)ctx)
+}
+
+@(private = "file")
+events_serve_run :: proc(opts: Runtime_Serve_Options, start: time.Tick) -> int {
+	serve: Events_Serve
+	defer mem.zero_explicit(&serve, size_of(serve))
+	if !events_server_init(&serve.server, opts.root, opts.run_id, events_read_confirmed, nil) {
+		return catalog_serve_fail("operands", 1)
+	}
+	defer {
+		oneshot_close(&serve.shot, &serve.server.session)
+		serve.server.schema = {}
+	}
+	serve.session = &serve.server.session
+	serve.principal = events_principal(&serve.server)
+	return oneshot_run(
+		&serve.shot, &serve.server.session, events_mount_proc, rawptr(&serve.server),
+		events_server_execute_proc, rawptr(&serve.server), events_serve_identify, rawptr(&serve),
+		runtime_limits(), start,
+	)
 }
 
 @(private = "file")

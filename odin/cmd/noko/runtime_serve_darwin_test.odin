@@ -18,6 +18,9 @@ RUNTIME_HELP_ORACLE :: "usage: noko workflow serve --runtime N --store ROOT --on
 	"http://127.0.0.1:PORT/graphql. Exactly one request is served, the server\n" +
 	"stops after 60 seconds (hard alarm at 61), and the response is at most 64 KiB.\n" +
 	"Query: { sessionStatus { sessionId revision terminal { cause } } }\n" +
+	"With --events after --once the one root is instead sessionEvents(after: Int! = 0,\n" +
+	"limit: Int! = 32), one confirmed page of the committed journal as\n" +
+	"noko session events prints it. after is 0 to 4096 and limit is 1 to 64.\n" +
 	"One root field and a document of at most 8 KiB. sessionId and revision are\n" +
 	"decimal strings; terminal is null for a confirmed nonterminal receipt,\n" +
 	"otherwise its cause. A missing, denied, corrupt or stale receipt answers with\n" +
