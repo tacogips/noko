@@ -66,6 +66,7 @@ FOOTER = ("\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n"
 ROOT_LIMIT = 65536
 DOCUMENT_GROUP = "local documents (read-only, untrusted output; explicit read authorization)"
 QUOTA_GROUP = "offline quota inspection (one response on stdin; no provider, no model start)"
+GIT_FINAL_GROUP = "local Git finalization (one explicit request, one private local repository, one fixed branch update)"
 LOCAL_GROUP = "local profiles and readiness (this process only; no daemon contacted)"
 KNOWLEDGE_GROUP = "local user notes (one private store directory; no chat, system, index or remote access)"
 RUNTIME_GROUP = "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)"
@@ -441,15 +442,32 @@ ROWS += [
      "private ROOT; LEFT and RIGHT are run ids; both runs confirmed under one lock, no live writer",
      'noko session status 7 --store "$ROOT" --output json'),
 ]
+SESSION_PRIOR = [r[1] for r in ROWS]
+ROWS += [
+    (GIT_FINAL_GROUP, "noko.workflow.git-finalize", "advance one local branch once for one confirmed successful run",
+     "noko workflow git-finalize --store ROOT --run-id ID --revision N --digest D --authorize-local-repo PATH --ref REF --predecessor P --commit C",
+     ['noko workflow git-finalize --store "$ROOT" --run-id 7 --revision "$N" --digest "$D" --authorize-local-repo "$REPO" --ref refs/heads/noko-finalize/main --predecessor "$P" --commit "$C"'],
+     "records one durable intent in the run directory and compare-and-swaps one existing local branch from P to C through fixed local Git; never creates commits, never pushes, never touches a checkout",
+     "private ROOT; REVISION and DIGEST of the confirmed successful session; PATH is a private disposable nonbare local repository; REF under refs/heads/noko-finalize/; P and C full lowercase commit IDs, C with the single parent P",
+     'noko session status 7 --store "$ROOT" --output json; noko workflow git-finalize status --store "$ROOT" --run-id 7 --revision "$N" --digest "$D"'),
+    (GIT_FINAL_GROUP, "noko.workflow.git-finalize.status", "read the durable finalization record of one run",
+     "noko workflow git-finalize status --store ROOT --run-id ID --revision N --digest D",
+     ['noko workflow git-finalize status --store "$ROOT" --run-id 7 --revision "$N" --digest "$D"'],
+     "reads the store, never runs Git and never adopts or repairs",
+     "private ROOT; REVISION and DIGEST of the confirmed successful session",
+     "itself"),
+]
 WANT_IDS = [r[1] for r in ROWS]
-check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 76
+check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 78
       and WANT_IDS[:len(RUNTIME_PRIOR)] == RUNTIME_PRIOR and len(RUNTIME_PRIOR) == 75
+      and WANT_IDS[:len(SESSION_PRIOR)] == SESSION_PRIOR and len(SESSION_PRIOR) == 76
       and WANT_IDS[:18] == ORIGINAL_IDS and WANT_IDS[68:70] == ["noko.document.detect", "noko.document.convert"]
       and WANT_IDS[:72] == RUNTIME_PRIOR_IDS and WANT_IDS[70] == "noko.workflow.serve.runtime"
       and WANT_IDS[71] == "noko.work.serve" and WANT_IDS[72] == "noko.ai.quota"
       and WANT_IDS[73] == "noko.session.result" and WANT_IDS[74] == "noko.session.events"
-      and WANT_IDS[75] == "noko.session.diff",
-      "76 distinct IDs, the prior 75 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff last at 75")
+      and WANT_IDS[75] == "noko.session.diff"
+      and WANT_IDS[76:] == ["noko.workflow.git-finalize", "noko.workflow.git-finalize.status"],
+      "78 distinct IDs, the prior 76 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff at 75, git finalization last at 76 and 77")
 
 
 def block(row):

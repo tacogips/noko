@@ -96,6 +96,9 @@ Operation :: enum u8 {
 	Session_Events,
 	// Read-only comparison of two confirmed saved runs, appended last: ordinal 75.
 	Session_Diff,
+	// Guarded local Git finalization, appended last: Git_Finalize 76, Git_Finalize_Status 77.
+	Git_Finalize,
+	Git_Finalize_Status,
 }
 
 Group :: enum u8 {
@@ -116,6 +119,7 @@ Group :: enum u8 {
 	Export,
 	History,
 	Compare,
+	Git_Final,
 }
 
 Effect :: enum u8 {
@@ -186,9 +190,10 @@ GROUP_TITLES := [Group]string {
 	.Runtime  = "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)",
 	.Work_Service ="local work list over loopback GraphQL",
 	.Quota    = "offline quota inspection (one response on stdin; no provider, no model start)",
-	.Export   = "explicit stored result export (one private store; writes only stdout)",
+	.Export   ="explicit stored result export (one private store; writes only stdout)",
 	.History  = "confirmed session history (read-only event pages from a private store; no launch, no write)",
 	.Compare  = "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)",
+	.Git_Final = "local Git finalization (one explicit request, one private local repository, one fixed branch update)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -713,6 +718,22 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store}, effect_in = "reads two saved runs under one shared store lock; redacted result, never launches or writes", grant = .None,
 		condition = "private ROOT; LEFT and RIGHT are run ids; both runs confirmed under one lock, no live writer",
 		offline = `noko session status 7 --store "$ROOT" --output json`, limit = "run ids are positive decimals; every difference listed, no truncation", result = .Json,
+		},
+	.Git_Finalize = {
+		op = .Git_Finalize, id = "noko.workflow.git-finalize", group = .Git_Final, label = "advance one local branch once for one confirmed successful run",
+		syntax = "noko workflow git-finalize --store ROOT --run-id ID --revision N --digest D --authorize-local-repo PATH --ref REF --predecessor P --commit C",
+		example = `noko workflow git-finalize --store "$ROOT" --run-id 7 --revision "$N" --digest "$D" --authorize-local-repo "$REPO" --ref refs/heads/noko-finalize/main --predecessor "$P" --commit "$C"`,
+		effect = {.Reads_Local, .Reads_Store, .Writes_Store}, effect_in = "records one durable intent in the run directory and compare-and-swaps one existing local branch from P to C through fixed local Git; never creates commits, never pushes, never touches a checkout",
+		grant = .Store_Write, condition = "private ROOT; REVISION and DIGEST of the confirmed successful session; PATH is a private disposable nonbare local repository; REF under refs/heads/noko-finalize/; P and C full lowercase commit IDs, C with the single parent P",
+		offline = `noko session status 7 --store "$ROOT" --output json; noko workflow git-finalize status --store "$ROOT" --run-id 7 --revision "$N" --digest "$D"`, limit = "10 seconds per Git command, 64 KiB per stream, one update per invocation", result = .Json,
+	},
+	.Git_Finalize_Status = {
+		op = .Git_Finalize_Status, id = "noko.workflow.git-finalize.status", group = .Git_Final, label = "read the durable finalization record of one run",
+		syntax = "noko workflow git-finalize status --store ROOT --run-id ID --revision N --digest D",
+		example = `noko workflow git-finalize status --store "$ROOT" --run-id 7 --revision "$N" --digest "$D"`,
+		effect = {.Reads_Store}, effect_in = "reads the store, never runs Git and never adopts or repairs", grant = .None,
+		condition = "private ROOT; REVISION and DIGEST of the confirmed successful session",
+		offline = "itself", limit = "run id ID is a positive decimal", result = .Json,
 	},
 }
 

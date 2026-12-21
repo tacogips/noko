@@ -68,6 +68,10 @@ main :: proc() {
 		if len(args) >= 4 && args[3] == "--runtime" { os.exit(runtime_serve_main(args[3:])) }
 		os.exit(flowapi.process_main(args[3:]))
 	}
+	// Explicit local Git finalization of one confirmed run; exact forms only.
+	if len(args) >= 3 && args[1] == "workflow" && args[2] == "git-finalize" {
+		os.exit(runhost.git_finalize_main(args[3:]))
+	}
 	// Durable verbs branch before the workflow fallback: status/cancel/
 	// resume always, and run only with a leading --store. Every other
 	// `workflow run` tail (including `run --help` and malformed standalone

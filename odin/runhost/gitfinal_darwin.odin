@@ -1,0 +1,517 @@
+#+build darwin
+package runhost
+
+// `noko workflow git-finalize` and its status form. One explicitly named
+// confirmed successful generation may advance one existing local branch
+// once. Pure decisions live in odin/gitfinalize. This file composes the
+// confirmed receipt, the rebuilt journal head, the pinned repository, the
+// durable operation record and a fenced native `git update-ref` transaction
+// under the existing exclusive store owner.
+
+import fr "../flowrun"
+import gf "../gitfinalize"
+import rs "../runstate"
+import st "../runstore"
+import "core:mem"
+import "core:sys/posix"
+
+@(private)
+GF_DRIVER :: #config(GF_DRIVER, false)
+
+// Test-only crash cut. Release builds compile this to nothing.
+@(private)
+gf_cut :: proc(name: string) {
+	when GF_DRIVER {
+		point := posix.getenv("GF_CRASH_POINT")
+		if point != nil && string(point) == name {
+			posix._exit(42)
+		}
+	}
+}
+
+@(private)
+Gf_Args :: struct {
+	status:   bool,
+	root:     string,
+	id:       u64,
+	revision: u64,
+	digest:   [32]u8,
+	repo:     string,
+	req:      gf.Request, // w is filled after the repository is pinned
+}
+
+@(private)
+gf_hex32 :: proc(s: string) -> (v: [32]u8, ok: bool) {
+	if len(s) != 64 {return {}, false}
+	for i in 0 ..< 32 {
+		hi, lo := gf_nibble(s[2 * i]), gf_nibble(s[2 * i + 1])
+		if hi > 15 || lo > 15 {return {}, false}
+		v[i] = hi << 4 | lo
+	}
+	return v, true
+}
+
+@(private)
+gf_nibble :: proc(b: u8) -> u8 {
+	if b >= '0' && b <= '9' {return b - '0'}
+	if b >= 'a' && b <= 'f' {return b - 'a' + 10}
+	return 255
+}
+
+// Prefix test on path component boundaries.
+@(private)
+gf_within :: proc(path, root: string) -> bool {
+	if len(path) < len(root) || path[:len(root)] != root {return false}
+	return len(path) == len(root) || path[len(root)] == '/'
+}
+
+// Exactly the documented forms, each operand once and in order.
+@(private)
+gf_parse :: proc(args: []string) -> (a: Gf_Args, ok: bool) {
+	if len(args) >= 1 && args[0] == "status" {
+		rest := args[1:]
+		if len(rest) != 8 || rest[0] != "--store" || rest[2] != "--run-id" || rest[4] != "--revision" || rest[6] != "--digest" {return {}, false}
+		a.status = true
+		return gf_parse_common(&a, rest[1], rest[3], rest[5], rest[7])
+	}
+	if len(args) != 16 || args[0] != "--store" || args[2] != "--run-id" || args[4] != "--revision" || args[6] != "--digest" ||
+	   args[8] != "--authorize-local-repo" || args[10] != "--ref" || args[12] != "--predecessor" || args[14] != "--commit" {
+		return {}, false
+	}
+	a2, ok2 := gf_parse_common(&a, args[1], args[3], args[5], args[7])
+	if !ok2 {return {}, false}
+	a = a2
+	repo, ref, p, c := args[9], args[11], args[13], args[15]
+	if !root_spelling_ok(repo) || gf_within(repo, a.root) || gf_within(a.root, repo) {return {}, false}
+	if !gf.ref_valid(ref) || !gf.oid_valid(p) || !gf.oid_valid(c) || p == c {return {}, false}
+	a.repo = repo
+	a.req.ref_len = len(ref)
+	copy(a.req.ref[:], ref)
+	copy(a.req.p[:], p)
+	copy(a.req.c[:], c)
+	return a, true
+}
+
+@(private)
+gf_parse_common :: proc(a: ^Gf_Args, root, id, revision, digest: string) -> (Gf_Args, bool) {
+	rid, ok := canonical_run_id(id)
+	rev, rok := canonical_run_id(revision)
+	dig, dok := gf_hex32(digest)
+	if !ok || !rok || !dok || !root_spelling_ok(root) || rev > rs.MAX_REVISION {return {}, false}
+	a.root, a.id, a.revision, a.digest = root, rid, rev, dig
+	return a^, true
+}
+
+@(private)
+gf_reason_name :: proc(r: gf.Reason) -> string {
+	switch r {
+	case .None: return "none"
+	case .Usage: return "usage"
+	case .Sink: return "sink"
+	case .Namespace: return "namespace"
+	case .Lineage: return "lineage"
+	case .Missing_Evidence: return "missing_evidence"
+	case .Identity: return "identity"
+	case .Workspace: return "workspace"
+	case .Claim: return "claim"
+	case .Revoked: return "revoked"
+	case .Cancelled: return "cancelled"
+	case .Stale_Owner: return "stale_owner"
+	case .Exhausted: return "exhausted"
+	case .No_Intent: return "no_intent"
+	case .Unchanged: return "unchanged"
+	case .Divergent: return "divergent"
+	case .Drift: return "drift"
+	case .Conflict: return "conflict"
+	case .Done: return "done"
+	case .Unknown: return "unknown"
+	}
+	return "unknown"
+}
+
+@(private)
+gf_fail :: proc(r: gf.Reason) -> int {
+	buf: [128]u8
+	b := Builder{buf = buf[:], ok = true}
+	bput(&b, "noko workflow git-finalize: error: ")
+	bput(&b, gf_reason_name(r))
+	bput(&b, "\n")
+	_ = fr.native_write(.Err, string(buf[:b.n]))
+	return 1
+}
+
+// One JSON line: phase plus the recorded request. Only bounded identity data.
+@(private)
+gf_report :: proc(a: ^Gf_Args, phase: string, rec: ^gf.Record) -> int {
+	storage: [1024]u8
+	b := Builder{buf = storage[:], ok = true}
+	bput(&b, "{\"gitFinalize\":{\"runId\":\"")
+	bput_u64(&b, a.id)
+	bput(&b, "\",\"revision\":\"")
+	bput_u64(&b, a.revision)
+	bput(&b, "\",\"digest\":\"")
+	bput_hex32(&b, a.digest)
+	bput(&b, "\",\"phase\":\"")
+	bput(&b, phase)
+	bput(&b, "\"")
+	if rec != nil {
+		bput(&b, ",\"ref\":\"")
+		bput(&b, string(rec.claim.ref[:rec.claim.ref_len]))
+		bput(&b, "\",\"predecessor\":\"")
+		bput(&b, string(rec.claim.p[:]))
+		bput(&b, "\",\"commit\":\"")
+		bput(&b, string(rec.claim.c[:]))
+		bput(&b, "\"")
+	}
+	bput(&b, "}}\n")
+	if !b.ok || !fr.native_write(.Out, string(storage[:b.n])) {
+		_ = fr.native_write(.Err, "noko workflow git-finalize: error: write failed\n")
+		return 1
+	}
+	return 0
+}
+
+@(private)
+gf_new_session :: proc(a: mem.Allocator) -> ^Session {
+	s, err := new(Session, a)
+	if err != nil || s == nil {return nil}
+	s.a = a
+	s.root_fd, s.host_fd, s.lock_fd = -1, -1, -1
+	s.result_ctx.host_fd = -1
+	return s
+}
+
+// Shared open: store root, owner, host directory and binding. Fails closed.
+@(private)
+gf_open_host :: proc(s: ^Session, root: string, id: u64) -> st.Reason {
+	root_fd, device, inode, wreason := walk_root(root)
+	if wreason != .None {return wreason}
+	s.root_fd, s.device, s.inode = root_fd, device, inode
+	if ist := acquire_owner(s); ist.reason != .None {return ist.reason}
+	idname := id_hex(id)
+	hname_arr: [18]u8
+	copy(hname_arr[:2], "h-")
+	copy(hname_arr[2:], idname[:])
+	host_fd, hreason := open_named_dir(s.root_fd, string(hname_arr[:]))
+	if hreason != .None {return hreason}
+	s.host_fd = host_fd
+	return .None
+}
+
+// Rebuild the confirmed head exactly as the existing reopen path does.
+@(private)
+gf_rebuild :: proc(s: ^Session, id: u64, revision: u64, digest: [32]u8) -> st.Reason {
+	binding_buf: [BINDING_BYTES]u8
+	n, breason := read_private_file(s.host_fd, "binding", binding_buf[:], BINDING_BYTES, s.device)
+	if breason != .None {return breason}
+	if n != BINDING_BYTES {return .Corrupt}
+	header, boot, fp, dok := decode_binding(binding_buf[:])
+	if !dok {return .Corrupt}
+	if header.identity.run_id != id {return .Identity_Mismatch}
+	if policy_digest(fp, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms) != header.identity.policy {return .Policy}
+	s.boot, s.binding_fp, s.binding_bytes, s.identity, s.header = boot, fp, binding_buf, header.identity, header
+	s.result_ctx = {host_fd = s.host_fd, device = s.device, identity = s.identity}
+	if binding_is_v2(binding_buf[:]) {
+		if r := model_open(s, fp); r != .None {return r}
+	}
+	if binding_is_v3(binding_buf[:]) {
+		if r := profile_open(s, fp); r != .None {return r}
+	}
+	summary, ist := st.inspect(&s.owner, s.token, s.identity, revision, st.Digest(digest))
+	if ist.reason != .None {return ist.reason}
+	if summary.identity != s.identity || summary.revision != revision || summary.digest != st.Digest(digest) {return .Identity_Mismatch}
+	s.summary = summary
+	source_buf, serr := make([]u8, fr.MAX_INPUT_BYTES, s.a)
+	if serr != nil {return .Limit}
+	sn, sreason := read_private_file(s.host_fd, "source", source_buf, 0, s.device)
+	if sreason != .None {
+		mem.zero_explicit(raw_data(source_buf), len(source_buf))
+		delete(source_buf, s.a)
+		return sreason
+	}
+	if sha256(source_buf[:sn]) != s.identity.definition {
+		mem.zero_explicit(raw_data(source_buf), len(source_buf))
+		delete(source_buf, s.a)
+		return .Corrupt
+	}
+	plan, pcode := fr.plan_compile(source_buf[:sn], s.a)
+	mem.zero_explicit(raw_data(source_buf), len(source_buf))
+	delete(source_buf, s.a)
+	if pcode != .None {return .Invalid}
+	s.plan = plan
+	s.binding = {plan = plan, identity = s.identity}
+	head, stamp, rst := st.rebuild(
+		&s.owner, s.token, header, s.binding, summary.revision, summary.digest,
+		result_reader, &s.result_ctx, s.ws_a, s.ws_b,
+	)
+	if rst.reason != .None {return rst.reason}
+	s.head, s.stamp = head, stamp
+	return .None
+}
+
+// Everything the last publication boundary re-observes, from live state.
+@(private)
+Gf_Final :: struct {
+	args:    ^Gf_Args,
+	repo:    ^Gf_Repo,
+	intent:  [GF_RECORD_BYTES]u8,
+	epoch:   u64,
+	receipt: [RECEIPT_BYTES]u8,
+	binding: [BINDING_BYTES]u8,
+}
+
+// settled selects the expected tip. Before the update the prepared ref holds
+// its own lock and the tip is P. After it the lock is gone and the tip is C.
+@(private)
+gf_guards :: proc(s: ^Session, f: ^Gf_Final, settled: bool) -> gf.Guards {
+	g: gf.Guards
+	pid := i32(posix.getpid())
+	g.owner_valid = s.owner_live && s.owner.pid == pid && s.token != 0
+	g.cursor_valid = st.cursor_current(&s.owner, s.token, pid, s.stamp, s.head)
+	summary, ist := st.inspect(&s.owner, s.token, s.identity, f.args.revision, st.Digest(f.args.digest))
+	g.generation_ok = ist.reason == .None && summary.identity == s.identity && summary.revision == f.args.revision && summary.digest == st.Digest(f.args.digest)
+	g.root_ok = getpath_equals(s.root_fd, f.args.root)
+	hname_arr: [18]u8
+	copy(hname_arr[:2], "h-")
+	idname := id_hex(f.args.id)
+	copy(hname_arr[2:], idname[:])
+	g.host_ok = host_dir_ok(s.root_fd, s.host_fd, string(hname_arr[:]), s.device)
+	binding: [BINDING_BYTES]u8
+	bn, br := read_private_file(s.host_fd, "binding", binding[:], BINDING_BYTES, s.device)
+	g.binding_ok = br == .None && bn == BINDING_BYTES && binding == f.binding
+	receipt: [RECEIPT_BYTES]u8
+	rn, rr := read_private_file(s.host_fd, "receipt", receipt[:], RECEIPT_BYTES, s.device)
+	g.receipt_ok = rr == .None && rn == RECEIPT_BYTES && receipt == f.receipt
+	repo_ok := gf_repo_still_pinned(f.args.repo, f.repo)
+	w_ok := false
+	if repo_ok {
+		w, wok := gf_encode_workspace(f.args.repo, f.repo.dev, f.repo.ino, f.repo.gdev, f.repo.gino)
+		w_ok = wok && w == f.repo.w
+	}
+	g.workspace_ok = repo_ok && w_ok
+	ref := string(f.args.req.ref[:f.args.req.ref_len])
+	want_tip := gf.Tip.Is_C if settled else gf.Tip.Is_P
+	g.ref_direct = gf_tip(f.repo, ref, f.args.req.p, f.args.req.c) == want_tip && gf_layout_ok(f.repo, ref, settled)
+	state := gf_read_state(s.host_fd, s.device)
+	epoch, eok := gf_epoch(s.host_fd)
+	g.claim_exact = state.valid && state.present && state.phase == .Pending && state.bytes == f.intent && eok && epoch == f.epoch
+	revoke_exists, revoke_uncertain := entry_exists(s.host_fd, GF_REVOKE)
+	g.revoked = revoke_exists || revoke_uncertain
+	g.cancelled = marker_present(s.host_fd, s.device)
+	return g
+}
+
+// Publish with one fenced transaction. The commit line is sent at most once
+// and only after the last guard passes with the prepared ref still locked.
+@(private)
+gf_publish :: proc(s: ^Session, f: ^Gf_Final) -> (reason: gf.Reason, sent: bool) {
+	req := &f.args.req
+	ref := string(req.ref[:req.ref_len])
+	argv: Gf_Argv
+	if !gf_argv_base(&argv, f.args.repo) || !gf_argv_push(&argv, "update-ref") || !gf_argv_push(&argv, "--no-deref") || !gf_argv_push(&argv, "--stdin") {
+		return .Unknown, false
+	}
+	child := new(Gf_Child, s.a)
+	if child == nil {return .Unknown, false}
+	defer {
+		if child.live {_ = gf_kill_wait(child)}
+		mem.zero_explicit(child, size_of(Gf_Child))
+		free(child, s.a)
+	}
+	if !gf_spawn(child, &argv, true) {return .Unknown, false}
+	if !gf_send(child, "start\n") || !gf_expect(child, "start: ok\n") {return .Unknown, false}
+	// Consume the acknowledgement and keep only later bytes.
+	child.n = 0
+	line: [gf.MAX_REF + 2 * gf.OID_LEN + 32]u8
+	lb := Builder{buf = line[:], ok = true}
+	bput(&lb, "update ")
+	bput(&lb, ref)
+	bput(&lb, " ")
+	bput(&lb, string(req.c[:]))
+	bput(&lb, " ")
+	bput(&lb, string(req.p[:]))
+	bput(&lb, "\nprepare\n")
+	if !lb.ok || !gf_send(child, string(line[:lb.n])) || !gf_expect(child, "prepare: ok\n") {return .Unknown, false}
+	child.n = 0
+	gf_cut("prepared")
+	// The last boundary. Nothing runs between approval and the commit line.
+	if denied := gf.publish_allowed(gf_guards(s, f, false)); denied != .None {
+		// EOF before commit aborts the preparation and releases the ref lock.
+		gf_close_stdin(child)
+		_ = gf_child_finish(child)
+		return denied, false
+	}
+	if !gf_send(child, "commit\n") {return .Unknown, true}
+	sent = true
+	if !gf_expect(child, "commit: ok\n") {return .Unknown, sent}
+	if !gf_child_finish(child) {return .Unknown, sent}
+	gf_cut("cas")
+	return .None, sent
+}
+
+@(private)
+gf_git_lineage :: proc(a: ^Gf_Args) -> gf.Reason {
+	child := new(Gf_Child)
+	if child == nil {return .Unknown}
+	defer {
+		mem.zero_explicit(child, size_of(Gf_Child))
+		free(child)
+	}
+	p_ok, c_ok := false, false
+	oids := [2]gf.Oid{a.req.p, a.req.c}
+	for i in 0 ..< 2 {
+		argv: Gf_Argv
+		if !gf_argv_base(&argv, a.repo) || !gf_argv_push(&argv, "cat-file") || !gf_argv_push(&argv, "-t") || !gf_argv_push(&argv, string(oids[i][:])) {
+			return .Unknown
+		}
+		if !gf_run(child, &argv) {return .Lineage}
+		is_commit := string(child.buf[:child.n]) == "commit\n"
+		if i == 0 {p_ok = is_commit} else {c_ok = is_commit}
+	}
+	argv: Gf_Argv
+	if !gf_argv_base(&argv, a.repo) || !gf_argv_push(&argv, "rev-list") || !gf_argv_push(&argv, "--parents") ||
+	   !gf_argv_push(&argv, "-n") || !gf_argv_push(&argv, "1") || !gf_argv_push(&argv, string(a.req.c[:])) {
+		return .Unknown
+	}
+	if !gf_run(child, &argv) {return .Lineage}
+	out := string(child.buf[:child.n])
+	// "C P\n" is one parent. "C\n" has none and anything longer has several.
+	count := 0
+	parent: gf.Oid
+	if len(out) == 2 * gf.OID_LEN + 2 && out[len(out) - 1] == '\n' && out[gf.OID_LEN] == ' ' {
+		count = 1
+		copy(parent[:], out[gf.OID_LEN + 1:2 * gf.OID_LEN + 1])
+	} else if len(out) > 2 * gf.OID_LEN + 2 {
+		count = 2
+	}
+	return gf.lineage(p_ok, c_ok, count, parent, a.req.p)
+}
+
+// Entry point for `noko workflow git-finalize ...`. args follow the verb.
+git_finalize_main :: proc(args: []string) -> int {
+	fr.native_ignore_sigpipe()
+	a, ok := gf_parse(args)
+	if !ok {
+		_ = fr.native_write(.Err, "noko workflow git-finalize: error: usage\n")
+		return 2
+	}
+	// The confirmed receipt must be the exact selected generation.
+	receipt, rreason := session_read(a.root, a.id)
+	if rreason != .None || receipt.revision != a.revision || receipt.chain != a.digest || receipt.terminal.cause != .Succeeded {
+		return gf_fail(.Missing_Evidence)
+	}
+	s := gf_new_session(context.allocator)
+	if s == nil {return gf_fail(.Unknown)}
+	defer cleanup_session(s)
+	if r := gf_open_host(s, a.root, a.id); r != .None {return gf_fail(.Missing_Evidence)}
+	state := gf_read_state(s.host_fd, s.device)
+	if a.status {
+		if !state.valid {return gf_fail(.Unknown)}
+		if !state.present {return gf_report(&a, "absent", nil)}
+		names := [gf.Phase]string{.Absent = "absent", .Pending = "pending", .Conflict = "conflict", .Done = "done"}
+		return gf_report(&a, names[state.phase], &state.intent)
+	}
+	if !state.valid {return gf_fail(.Unknown)}
+	return gf_finalize(s, &a, receipt, &state)
+}
+
+@(private)
+gf_finalize :: proc(s: ^Session, a: ^Gf_Args, receipt: Receipt_Data, state: ^Gf_State) -> int {
+	s.ws_a = new(rs.Workspace, s.a)
+	s.ws_b = new(rs.Workspace, s.a)
+	if s.ws_a == nil || s.ws_b == nil {return gf_fail(.Unknown)}
+	if r := gf_rebuild(s, a.id, a.revision, a.digest); r != .None {return gf_fail(.Missing_Evidence)}
+	term, text, tok := rs.terminal_result(s.head)
+	if !tok || term != receipt.terminal || term.cause != .Succeeded || term.uncertain_count != 0 || term.sink != ref_of(transmute([]u8)text) {
+		return gf_fail(.Missing_Evidence)
+	}
+	sink, sreason := gf.sink_parse(text)
+	if sreason != .None {return gf_fail(sreason)}
+	repo: Gf_Repo
+	if !gf_pin_repo(a.repo, &repo) {return gf_fail(.Workspace)}
+	defer gf_repo_close(&repo)
+	whex: [64]u8
+	_ = hex_lower(whex[:], repo.w[:])
+	a.req.w = whex
+	expected := gf.Generation{
+		run_id = a.id, revision = a.revision, definition = s.identity.definition, policy = s.identity.policy, digest = a.digest,
+		ticket = {receipt.terminal.decisive.ticket.serial, receipt.terminal.decisive.ticket.step, receipt.terminal.decisive.ticket.wave, receipt.terminal.decisive.ticket.item},
+		attempt = receipt.terminal.decisive.attempt,
+	}
+	observed := gf.Generation{
+		run_id = term.identity.run_id, revision = term.revision, definition = term.identity.definition, policy = term.identity.policy,
+		digest = s.summary.digest,
+		ticket = {term.decisive.ticket.serial, term.decisive.ticket.step, term.decisive.ticket.wave, term.decisive.ticket.item},
+		attempt = term.decisive.attempt,
+	}
+	if r := gf.select(sink, a.req, expected, observed, true, false, false); r != .None {return gf_fail(r)}
+	ref := string(a.req.ref[:a.req.ref_len])
+	if !gf_layout_ok(&repo, ref, true) {return gf_fail(.Workspace)}
+	if r := gf_git_lineage(a); r != .None {return gf_fail(r)}
+	claim := gf.Claim{
+		generation = expected, workspace = a.req.w, ref = a.req.ref, ref_len = a.req.ref_len, p = a.req.p, c = a.req.c, epoch = 1,
+	}
+	want := gf.Record{phase = .Pending, claim = claim}
+	tip := gf_tip(&repo, ref, a.req.p, a.req.c)
+	decision := gf.observe(state.present, state.phase, tip)
+	f := Gf_Final{args = a, repo = &repo, intent = gf_encode(want), epoch = 1}
+	rn, rr := read_private_file(s.host_fd, "receipt", f.receipt[:], RECEIPT_BYTES, s.device)
+	if rr != .None || rn != RECEIPT_BYTES {return gf_fail(.Missing_Evidence)}
+	rdec, rdok := decode_receipt(f.receipt[:])
+	if !rdok || rdec != receipt {return gf_fail(.Missing_Evidence)}
+	f.binding = s.binding_bytes
+	// A recorded intent must be the exact request. A foreign intent is never adopted.
+	if state.present && !gf.request_matches(state.intent, claim) {return gf_fail(.Identity)}
+	switch decision.action {
+	case .Deny, .Report_Unknown:
+		return gf_fail(decision.reason)
+	case .Report_Unchanged:
+		return gf_fail(.Unchanged)
+	case .Report_Divergence:
+		return gf_fail(decision.reason)
+	case .Return_Done:
+		return gf_report(a, "done", &state.intent)
+	case .Record_Conflict:
+		conflict := state.intent
+		conflict.phase = .Conflict
+		if r := gf_write_phase(s.host_fd, s.device, GF_CONFLICT, conflict); r != .None {return gf_fail(.Unknown)}
+		return gf_fail(.Divergent)
+	case .Start_Intent:
+		if r := gf_write_phase(s.host_fd, s.device, GF_INTENT, want); r != .None {return gf_fail(.Unknown)}
+		gf_cut("intent")
+	case .Send_Cas, .Settle_Done:
+		epoch, eok := gf_epoch(s.host_fd)
+		if !eok {return gf_fail(.Exhausted)}
+		cur := state.intent
+		cur.claim.epoch = epoch
+		next, ar := gf.adopt(cur, claim)
+		if ar != .None {return gf_fail(ar)}
+		if r := gf_write_adopt(s.host_fd, s.device, next); r != .None {return gf_fail(.Unknown)}
+		f.epoch = next
+		gf_cut("adopt")
+	}
+	if decision.action == .Settle_Done {
+		return gf_settle(s, &f, want)
+	}
+	reason, sent := gf_publish(s, &f)
+	if reason != .None {
+		_ = sent
+		return gf_fail(reason)
+	}
+	// Reconcile with the actual ref before settling. A child exit alone proves nothing.
+	if gf_tip(&repo, ref, a.req.p, a.req.c) != .Is_C {return gf_fail(.Unknown)}
+	return gf_settle(s, &f, want)
+}
+
+@(private)
+gf_settle :: proc(s: ^Session, f: ^Gf_Final, want: gf.Record) -> int {
+	if denied := gf.publish_allowed(gf_guards(s, f, true)); denied != .None {
+		// Authority was lost after the update. The next owner reconciles.
+		return gf_fail(denied)
+	}
+	done := want
+	done.phase = .Done
+	if r := gf_write_phase(s.host_fd, s.device, GF_DONE, done); r != .None {return gf_fail(.Unknown)}
+	gf_cut("done")
+	return gf_report(f.args, "done", &done)
+}
