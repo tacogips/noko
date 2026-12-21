@@ -521,14 +521,11 @@ run :: proc(argv: []string, streams: Streams, a: mem.Allocator) -> int {
 		return EXIT_OK
 	case .Missing_Verb, .Unknown_Verb, .Unknown_Option, .Duplicate_Option, .Missing_Option, .Inapplicable_Option, .Conflicting_Option, .Bad_Value, .Missing_Operand, .Extra_Operand, .Bad_Consent, .Oversized, .Bad_Utf8:
 	}
-	// Usage errors are rendered as JSON only when the caller plainly asked.
-	mode := Output.Text
-	for i in 0 ..< len(argv) - 1 {
-		if argv[i] == "--output" && argv[i + 1] == "json" {mode = .Json}
-	}
+	// Usage errors are rendered as JSON only when a well-formed --output json
+	// is a real flag of the command line (see usage_output).
 	o := out_make(a)
 	defer out_free(&o)
-	render_error(&o, usage_outcome(usage), mode)
+	render_error(&o, usage_outcome(usage), usage_output(argv))
 	if o.failed {
 		_ = write_all(streams.err_fd, bytes_of("noko knowledge: error: out-of-memory\n"))
 	} else {

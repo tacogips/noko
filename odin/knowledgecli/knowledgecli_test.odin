@@ -789,3 +789,16 @@ failed_publication_is_reported_and_reconcilable :: proc(t: ^testing.T) {
 	testing.expect(t, r.code == 1 && strings.contains(r.err, "stale-version") && r.in_off == 0)
 	run_free(&r)
 }
+
+@(test)
+usage_output_follows_flag_syntax :: proc(t: ^testing.T) {
+	testing.expect_value(t, usage_output({"list", "--output", "json"}), Output.Json)
+	testing.expect_value(t, usage_output({"list", "--bogus", "--output", "json"}), Output.Json)
+	testing.expect_value(t, usage_output({"list", "--output", "json", "--bogus"}), Output.Json)
+	testing.expect_value(t, usage_output({"list", "--output", "json", "--output", "text"}), Output.Json)
+	testing.expect_value(t, usage_output({"list", "--topic", "--output", "json"}), Output.Text)
+	testing.expect_value(t, usage_output({"list", "--title", "--output", "json"}), Output.Text)
+	testing.expect_value(t, usage_output({"list", "--output", "xml", "--limit", "1"}), Output.Text)
+	testing.expect_value(t, usage_output({"list", "json"}), Output.Text)
+	testing.expect_value(t, usage_output({}), Output.Text)
+}

@@ -60,6 +60,8 @@ pinned_release :: proc(p: ^Pinned) {
 // Bounded EINTR retries for fstat and fstatat.
 @(private)
 MAX_STAT_RETRIES :: 16
+@(private)
+MAX_WRITE_RETRIES :: 64
 
 // Identity and ownership of an open file. ok is false when it cannot be read.
 @(private)
@@ -253,7 +255,7 @@ write_all :: proc(fd: i32, data: string) -> bool {
 		rest := len(data) - off
 		n := posix.write(posix.FD(fd), raw_data(data[off:]), uint(rest))
 		if n < 0 {
-			if sc_errno()^ == EINTR && interrupted < 64 {
+			if sc_errno()^ == EINTR && interrupted < MAX_WRITE_RETRIES {
 				interrupted += 1
 				continue
 			}

@@ -188,6 +188,36 @@ parse :: proc(argv: []string) -> (req: Request, why: Usage) {
 	return finish(&req, operands[:operand_count])
 }
 
+// Output format for rendering a usage error. Walks argv with the same flag
+// syntax as parse (value tokens are consumed by their flag, never read as
+// flags), and honours the first well-formed --output value, before or after
+// the token that made parse fail. Total and allocation-free.
+usage_output :: proc(argv: []string) -> Output {
+	if len(argv) == 0 {return .Text}
+	cur := Cursor{argv, 1}
+	for cur.at < len(argv) {
+		token, _ := take(&cur)
+		if !strings.has_prefix(token, "--") {continue}
+		flag, known := lookup_flag(token)
+		if !known {continue}
+		switch flag {
+		case .Topicless, .Raw_Stdout, .Clear_Tags, .Stdin:
+		case .Confirm:
+			if _, ok := parse_confirm(&cur); !ok {return .Text}
+		case .Output:
+			value, ok := take(&cur)
+			if !ok {return .Text}
+			switch value {
+			case "text": return .Text
+			case "json": return .Json
+			}
+		case .Store, .Library, .Notebook, .Topic, .After, .Limit, .Title, .Revision, .Digest, .Tag, .Media_Type, .File, .Peer_Revision, .Actor, .Version:
+			_, _ = take(&cur)
+		}
+	}
+	return .Text
+}
+
 @(private)
 parse_valued :: proc(req: ^Request, flag: Flag, value: string) -> Usage {
 	ok := true

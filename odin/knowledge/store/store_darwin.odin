@@ -329,7 +329,7 @@ publish :: proc(s: ^Store, image: []u8, version: u64) -> kn.Reason {
 	name_buf: [128]u8
 	fd: i32 = -1
 	name: cstring
-	for _ in 0 ..< 16 {
+	for _ in 0 ..< MAX_STAGE_ATTEMPTS {
 		s.stage_seq += 1
 		name = num_name(&name_buf, STAGE_PREFIX, version, s.stage_seq)
 		fd = i32(posix.openat(posix.FD(s.dir), name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))

@@ -345,7 +345,7 @@ result_operation_is_an_explicit_read_only_export :: proc(t: ^testing.T) {
 	testing.expect_value(t, e.effect, Effects{.Reads_Store})
 	testing.expect_value(t, e.grant, Grant.None)
 	testing.expect_value(t, e.syntax, "noko session result N --store ROOT")
-	buf: [65536]u8
+	buf: [ROOT_BUF_CAP]u8
 	out, rok := render_root(buf[:])
 	testing.expect(t, rok)
 	text := string(out)
@@ -365,7 +365,7 @@ session_diff_is_a_read_only_store_comparison_after_every_earlier_id :: proc(t: ^
 	// The status operation and its exact text are unchanged.
 	status, status_ok := lookup("noko.session.status")
 	testing.expect(t, status_ok && status.syntax == "noko session status N --store ROOT [--output json]")
-	buf: [65536]u8
+	buf: [ROOT_BUF_CAP]u8
 	out, rok := render_root(buf[:])
 	testing.expect(t, rok)
 	text := string(out)
@@ -409,7 +409,7 @@ runtime_operation_is_a_loopback_read_with_exact_text :: proc(t: ^testing.T) {
 	testing.expect_value(t, e.grant, Grant.Loopback)
 	testing.expect_value(t, e.syntax, "noko workflow serve --runtime N --store ROOT --once")
 	testing.expect_value(t, group_title(.Runtime), "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)")
-	buf: [65536]u8
+	buf: [ROOT_BUF_CAP]u8
 	out, rok := render_root(buf[:])
 	testing.expect(t, rok)
 	text := string(out)

@@ -54,6 +54,20 @@ hazardous :: proc "contextless" (r: rune) -> bool {
 
 @(private)
 put_text_escaped :: proc(o: ^Out, s: string) {
+	put_escaped(o, s, false)
+}
+
+@(private)
+put_json_string :: proc(o: ^Out, s: string) {
+	out_put(o, "\"")
+	put_escaped(o, s, true)
+	out_put(o, "\"")
+}
+
+// Shared escaping loop. JSON mode also escapes '"' and writes \uXXXX; text
+// mode leaves '"' alone and writes \u{XXXX}.
+@(private)
+put_escaped :: proc(o: ^Out, s: string, json_mode: bool) {
 	at := 0
 	for at < len(s) {
 		r, size := utf8.decode_rune_in_string(s[at:])
@@ -63,10 +77,12 @@ put_text_escaped :: proc(o: ^Out, s: string) {
 			continue
 		}
 		switch {
+		case r == '"' && json_mode: out_put(o, "\\\"")
 		case r == '\\': out_put(o, "\\\\")
 		case r == '\n': out_put(o, "\\n")
 		case r == '\r': out_put(o, "\\r")
 		case r == '\t': out_put(o, "\\t")
+		case hazardous(r) && json_mode: out_hex(o, "\\u", u32(r), 4)
 		case hazardous(r):
 			out_hex(o, "\\u{", u32(r), 4)
 			out_put(o, "}")
@@ -74,31 +90,6 @@ put_text_escaped :: proc(o: ^Out, s: string) {
 		}
 		at += size
 	}
-}
-
-@(private)
-put_json_string :: proc(o: ^Out, s: string) {
-	out_put(o, "\"")
-	at := 0
-	for at < len(s) {
-		r, size := utf8.decode_rune_in_string(s[at:])
-		if r == utf8.RUNE_ERROR && size <= 1 {
-			out_put(o, "\\ufffd")
-			at += 1
-			continue
-		}
-		switch {
-		case r == '"': out_put(o, "\\\"")
-		case r == '\\': out_put(o, "\\\\")
-		case r == '\n': out_put(o, "\\n")
-		case r == '\r': out_put(o, "\\r")
-		case r == '\t': out_put(o, "\\t")
-		case hazardous(r): out_hex(o, "\\u", u32(r), 4)
-		case: out_put(o, s[at:at + size])
-		}
-		at += size
-	}
-	out_put(o, "\"")
 }
 
 @(private)

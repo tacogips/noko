@@ -93,7 +93,8 @@ KEY_PREFIX := [Key_Kind]string {
 	.Item    = "item:",
 	.Note    = "note:",
 }
-KEY_MAX :: 8 + KEY_DIGITS
+KEY_PREFIX_MAX :: len("comment:")
+KEY_MAX :: KEY_PREFIX_MAX + KEY_DIGITS
 
 Key :: struct {
 	buf: [KEY_MAX]u8,

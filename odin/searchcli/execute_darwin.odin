@@ -477,109 +477,90 @@ hydrate :: proc(r: ^Run, hits: []hako.Hit, allocator: mem.Allocator) -> (res: Re
 	rows, err := make([]Row, len(hits), allocator)
 	if err != .None {return {}, .Allocation}
 	res = Results{allocator = allocator, rows = rows}
-	temp := context.allocator
 	for h, i in hits {
-		if cancelled(r) {
+		row, hf := hydrate_hit(r, h, i, allocator)
+		if hf != .None {
 			results_release(&res)
-			return {}, .Interrupted
+			return {}, hf
 		}
-		kind, id, kok := key_parse(h.record.key.id)
-		if !kok {
-			results_release(&res)
-			return {}, .Engine
-		}
-		title_src, snip_src: string
-		owned_a, owned_b := false, false
-		defer {
-			if owned_a && len(title_src) > 0 {delete(title_src, temp)}
-			if owned_b && len(snip_src) > 0 {delete(snip_src, temp)}
-		}
-		note_summary: kn.Summary
-		have_summary := false
-		defer if have_summary {kn.summary_release(&note_summary, temp)}
-		switch kind {
-		case .Item:
-			at := wb.find_task(&r.bstate, wb.Task_ID(id))
-			if at < 0 {
-				results_release(&res)
-				return {}, .Stale
-			}
-			p, pf := prepare_text(r.bstate.tasks[at].title, temp)
-			if pf != .None {
-				results_release(&res)
-				return {}, pf
-			}
-			title_src, snip_src = p, p
-			owned_a = true
-		case .Comment:
-			ci := wb.find_comment(&r.bstate, wb.Comment_ID(id))
-			if ci < 0 {
-				results_release(&res)
-				return {}, .Stale
-			}
-			ti := wb.find_task(&r.bstate, r.bstate.comments[ci].task)
-			if ti < 0 {
-				results_release(&res)
-				return {}, .Stale
-			}
-			tp, pf := prepare_text(r.bstate.tasks[ti].title, temp)
-			if pf != .None {
-				results_release(&res)
-				return {}, pf
-			}
-			title_src, owned_a = tp, true
-			bp, pf2 := prepare_text(r.bstate.comments[ci].body, temp)
-			if pf2 != .None {
-				results_release(&res)
-				return {}, pf2
-			}
-			snip_src, owned_b = bp, true
-		case .Note:
-			n, _ := r.host.bindings.notes.?
-			scopes := [1]kn.Scope{{library = n.library, notebook = n.notebook, topic = n.topic}}
-			grant := note_grant(r, scopes[:])
-			sm, why := kn.detail(&r.nstate, grant, kn.Note_ID(id), temp)
-			if why != .None {
-				results_release(&res)
-				return {}, notes_failure(why)
-			}
-			note_summary, have_summary = sm, true
-			title_src = note_summary.title
-			md, mwhy := kn.read_markdown(&r.nstate, grant, kn.Note_ID(id), note_summary.revision, temp)
-			if mwhy != .None {
-				results_release(&res)
-				return {}, notes_failure(mwhy)
-			}
-			snip_src, owned_b = md, true
-		}
-		matched := snip_src
-		if kind == .Note && h.field == .Title {matched = title_src}
-		if kind == .Item {matched = title_src}
-		doc, derr := make([]u8, len(h.record.key.id), allocator)
-		if derr != .None {
-			results_release(&res)
-			return {}, .Allocation
-		}
-		copy(doc, h.record.key.id)
-		res.rows[i] = Row{doc_key = string(doc), rank = rank_of(i)}
-		title, tok := rt.bounded_prefix(title_src, SNIPPET_SCALARS, allocator)
-		if !tok {
-			results_release(&res)
-			return {}, .Allocation
-		}
-		res.rows[i].title = title
-		snippet, sok := rt.hit_snippet(h, matched, r.req.mode, allocator)
-		if !sok {
-			results_release(&res)
-			return {}, .Allocation
-		}
-		res.rows[i].snippet = snippet
+		res.rows[i] = row
 	}
 	if !ranks_valid(res.rows) {
 		results_release(&res)
 		return {}, .Engine
 	}
 	return res, .None
+}
+
+// One ranked hit: temporary sources are released here, and on failure every
+// row allocation made so far is freed so the caller only releases earlier rows.
+@(private)
+hydrate_hit :: proc(r: ^Run, h: hako.Hit, position: int, allocator: mem.Allocator) -> (row: Row, f: Failure) {
+	if cancelled(r) {return {}, .Interrupted}
+	kind, id, kok := key_parse(h.record.key.id)
+	if !kok {return {}, .Engine}
+	temp := context.allocator
+	title_src, snip_src: string
+	owned_a, owned_b := false, false
+	defer {
+		if owned_a && len(title_src) > 0 {delete(title_src, temp)}
+		if owned_b && len(snip_src) > 0 {delete(snip_src, temp)}
+	}
+	note_summary: kn.Summary
+	have_summary := false
+	defer if have_summary {kn.summary_release(&note_summary, temp)}
+	switch kind {
+	case .Item:
+		at := wb.find_task(&r.bstate, wb.Task_ID(id))
+		if at < 0 {return {}, .Stale}
+		p, pf := prepare_text(r.bstate.tasks[at].title, temp)
+		if pf != .None {return {}, pf}
+		title_src, snip_src = p, p
+		owned_a = true
+	case .Comment:
+		ci := wb.find_comment(&r.bstate, wb.Comment_ID(id))
+		if ci < 0 {return {}, .Stale}
+		ti := wb.find_task(&r.bstate, r.bstate.comments[ci].task)
+		if ti < 0 {return {}, .Stale}
+		tp, pf := prepare_text(r.bstate.tasks[ti].title, temp)
+		if pf != .None {return {}, pf}
+		title_src, owned_a = tp, true
+		bp, pf2 := prepare_text(r.bstate.comments[ci].body, temp)
+		if pf2 != .None {return {}, pf2}
+		snip_src, owned_b = bp, true
+	case .Note:
+		n, _ := r.host.bindings.notes.?
+		scopes := [1]kn.Scope{{library = n.library, notebook = n.notebook, topic = n.topic}}
+		grant := note_grant(r, scopes[:])
+		sm, why := kn.detail(&r.nstate, grant, kn.Note_ID(id), temp)
+		if why != .None {return {}, notes_failure(why)}
+		note_summary, have_summary = sm, true
+		title_src = note_summary.title
+		md, mwhy := kn.read_markdown(&r.nstate, grant, kn.Note_ID(id), note_summary.revision, temp)
+		if mwhy != .None {return {}, notes_failure(mwhy)}
+		snip_src, owned_b = md, true
+	}
+	matched := snip_src
+	if kind == .Note && h.field == .Title {matched = title_src}
+	if kind == .Item {matched = title_src}
+	doc, derr := make([]u8, len(h.record.key.id), allocator)
+	if derr != .None {return {}, .Allocation}
+	copy(doc, h.record.key.id)
+	row = Row{doc_key = string(doc), rank = rank_of(position)}
+	title, tok := rt.bounded_prefix(title_src, SNIPPET_SCALARS, allocator)
+	if !tok {
+		delete(row.doc_key, allocator)
+		return {}, .Allocation
+	}
+	row.title = title
+	snippet, sok := rt.hit_snippet(h, matched, r.req.mode, allocator)
+	if !sok {
+		delete(row.doc_key, allocator)
+		delete(row.title, allocator)
+		return {}, .Allocation
+	}
+	row.snippet = snippet
+	return row, .None
 }
 
 // The final recheck under the held locks: same paths and directories, same

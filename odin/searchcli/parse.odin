@@ -121,6 +121,21 @@ parse :: proc(argv: []string, allocator := context.allocator) -> (p: Parsed, f: 
 	return p, .None
 }
 
+// A single-valued flag whose value is a name (or an absolute path): rejects a
+// repeat, a missing or invalid value, copies the value into p's ownership and
+// advances the cursor past it.
+@(private)
+take_owned :: proc(p: ^Parsed, argv: []string, i: ^int, seen: ^bool, as_path: bool) -> (value: string, f: Parse_Failure) {
+	if seen^ || !has_values(argv, i^, 1) {return "", .Usage}
+	valid := path_ok(argv[i^]) if as_path else name_ok(argv[i^], MAX_NAME_BYTES)
+	if !valid {return "", .Usage}
+	seen^ = true
+	owned, ok := own(p, argv[i^])
+	if !ok {return "", .Allocation}
+	i^ += 1
+	return owned, .None
+}
+
 @(private)
 parse_into :: proc(p: ^Parsed, argv: []string) -> Parse_Failure {
 	if len(argv) == 1 && (argv[0] == "--help" || argv[0] == "-h") {
@@ -167,26 +182,17 @@ parse_into :: proc(p: ^Parsed, argv: []string) -> Parse_Failure {
 			}
 			i += 1
 		case "--topic":
-			if seen.topic || !has_values(argv, i,1) || !name_ok(argv[i], MAX_NAME_BYTES) {return .Usage}
-			seen.topic = true
-			t, ok := own(p, argv[i])
-			if !ok {return .Allocation}
-			req.topic = t
-			i += 1
+			f: Parse_Failure
+			req.topic, f = take_owned(p, argv, &i, &seen.topic, false)
+			if f != .None {return f}
 		case "--library":
-			if seen.library || !has_values(argv, i,1) || !name_ok(argv[i], MAX_NAME_BYTES) {return .Usage}
-			seen.library = true
-			t, ok := own(p, argv[i])
-			if !ok {return .Allocation}
-			req.library = t
-			i += 1
+			f: Parse_Failure
+			req.library, f = take_owned(p, argv, &i, &seen.library, false)
+			if f != .None {return f}
 		case "--notebook":
-			if seen.notebook || !has_values(argv, i,1) || !name_ok(argv[i], MAX_NAME_BYTES) {return .Usage}
-			seen.notebook = true
-			t, ok := own(p, argv[i])
-			if !ok {return .Allocation}
-			req.notebook = t
-			i += 1
+			f: Parse_Failure
+			req.notebook, f = take_owned(p, argv, &i, &seen.notebook, false)
+			if f != .None {return f}
 		case "--class":
 			if !has_values(argv, i,1) || !name_ok(argv[i], MAX_CLASS_BYTES) || len(p.classes) >= MAX_CLASSES {return .Usage}
 			for c in p.classes {
@@ -222,12 +228,9 @@ parse_into :: proc(p: ^Parsed, argv: []string) -> Parse_Failure {
 			}
 			i += 1
 		case "--board":
-			if seen.board || !has_values(argv, i,1) || !path_ok(argv[i]) {return .Usage}
-			seen.board = true
-			t, ok := own(p, argv[i])
-			if !ok {return .Allocation}
-			board_dir = t
-			i += 1
+			f: Parse_Failure
+			board_dir, f = take_owned(p, argv, &i, &seen.board, true)
+			if f != .None {return f}
 		case "--board-topic":
 			if seen.board_topic || !has_values(argv, i,1) {return .Usage}
 			seen.board_topic = true
@@ -239,12 +242,9 @@ parse_into :: proc(p: ^Parsed, argv: []string) -> Parse_Failure {
 			board_topic_text = t
 			i += 1
 		case "--knowledge":
-			if seen.knowledge || !has_values(argv, i,1) || !path_ok(argv[i]) {return .Usage}
-			seen.knowledge = true
-			t, ok := own(p, argv[i])
-			if !ok {return .Allocation}
-			know_dir = t
-			i += 1
+			f: Parse_Failure
+			know_dir, f = take_owned(p, argv, &i, &seen.knowledge, true)
+			if f != .None {return f}
 		case "--note-scope":
 			if seen.note_scope || !has_values(argv, i,3) {return .Usage}
 			if !name_ok(argv[i], MAX_NAME_BYTES) || !name_ok(argv[i + 1], MAX_NAME_BYTES) || !name_ok(argv[i + 2], MAX_NAME_BYTES) {return .Usage}
