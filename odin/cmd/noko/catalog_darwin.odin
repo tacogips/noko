@@ -217,33 +217,13 @@ catalog_run :: proc(args: []string) -> int {
  // Registration admitted the definition, so agent syntax is refused here
  // unless the build carries a grant and driver.
  runtime := ph.runtime_caps(false, inputs)
- when #config(NOKO_CATALOG_PROBE, false) {
-  driver_probe := os.get_env_alloc("NOKO_CATALOG_TEST_DRIVER", context.allocator)
-  defer delete(driver_probe)
-  runtime = ph.runtime_caps(driver_probe == "private-fanout-v1", inputs)
- }
+ runtime = catalog_probe_runtime(inputs, runtime)
  if d := catalog.admit_selection(&selection, inputs, runtime); d.code != .None {
   _ = pdfcli.write_all(.Err, "noko: catalog run denied\n")
   return 1
  }
  cfg := fr.Run_Config{run_id = 1, max_steps = fr.MAX_BUDGET, deadline_ms = fr.DEFAULT_DEADLINE_MS}
- when #config(NOKO_CATALOG_PROBE, false) {
-  driver_name := os.get_env_alloc("NOKO_CATALOG_TEST_DRIVER", context.allocator)
-  defer delete(driver_name)
-  if driver_name == "private-fanout-v1" {
-   probe := Catalog_Probe{granted = true, signal_fd = 2, release_fd = 0}
-   grant := fr.Grant{executable = "/usr/bin/true", working_dir = "/", home = "/"}
-   cfg.grant = &grant
-   h1, h2: [64]u8
-   admission_buf: [256]u8
-   admission := fmt.bprintf(admission_buf[:], "A %d %s %s\n", selection.key.sequence, hex_digest(h1[:], selection.revision), hex_digest(h2[:], selection.instance))
-   if !catalog_probe_signal(&probe, admission) { return 1 }
-   host := phcli.Host{ctx = &probe, driver = catalog_probe_host_driver, arm = catalog_probe_host_arm, disarm = catalog_probe_host_disarm, write = catalog_probe_host_write}
-   result := phcli.execute_admitted(host, &selection.plan, runtime, cfg, false, context.allocator)
-   if probe.failed { return 1 }
-   return result
-  }
- }
+ if result, handled := catalog_probe_run(&selection, runtime, cfg); handled { return result }
  return phcli.run_admitted_main(&selection.plan, runtime, cfg)
 }
 

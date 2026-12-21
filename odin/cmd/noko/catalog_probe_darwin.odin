@@ -7,11 +7,21 @@ package main
 // keeps them used (and -vet clean) when the probe is disabled.
 import "core:c"
 import "core:fmt"
+import "core:os"
+import catalog "../../catalog"
+import fp "../../flowplan"
 import local "../../flowplan/local"
 import fr "../../flowrun"
+import ph "../../planhost"
+import phcli "../../planhost/cli"
 import pdfcli "../../pdfcli"
 
 @(private) catalog_probe_imports_anchor :: proc() {
+ _ = os.get_env_alloc
+ _ = size_of(catalog.Selection)
+ _ = size_of(fp.Capabilities)
+ _ = size_of(ph.Inputs)
+ _ = phcli.execute_admitted
  _ = size_of(c.int)
  _ = size_of(local.Slot)
  _ = size_of(fr.Ticket)
@@ -116,5 +126,38 @@ when #config(NOKO_CATALOG_PROBE, false) {
   if stream == .Out { return pdfcli.write_all(.Out, data) }
   return pdfcli.write_all(.Err, data)
  }
+
+ // Admits the agent grant only for the test driver.
+ catalog_probe_runtime :: proc(inputs: ph.Inputs, normal: fp.Capabilities) -> fp.Capabilities {
+  driver := os.get_env_alloc("NOKO_CATALOG_TEST_DRIVER", context.allocator)
+  defer delete(driver)
+  return ph.runtime_caps(driver == "private-fanout-v1", inputs)
+ }
+
+ // Runs the admitted plan with the probe driver. handled is false when the
+ // test driver is not selected, leaving the normal path to run.
+ catalog_probe_run :: proc(selection: ^catalog.Selection, runtime: fp.Capabilities, cfg: fr.Run_Config) -> (result: int, handled: bool) {
+  driver_name := os.get_env_alloc("NOKO_CATALOG_TEST_DRIVER", context.allocator)
+  defer delete(driver_name)
+  if driver_name != "private-fanout-v1" { return 0, false }
+  cfg := cfg
+  probe := Catalog_Probe{granted = true, signal_fd = 2, release_fd = 0}
+  grant := fr.Grant{executable = "/usr/bin/true", working_dir = "/", home = "/"}
+  cfg.grant = &grant
+  h1, h2: [64]u8
+  admission_buf: [256]u8
+  admission := fmt.bprintf(admission_buf[:], "A %d %s %s\n", selection.key.sequence, hex_digest(h1[:], selection.revision), hex_digest(h2[:], selection.instance))
+  if !catalog_probe_signal(&probe, admission) { return 1, true }
+  host := phcli.Host{ctx = &probe, driver = catalog_probe_host_driver, arm = catalog_probe_host_arm, disarm = catalog_probe_host_disarm, write = catalog_probe_host_write}
+  result = phcli.execute_admitted(host, &selection.plan, runtime, cfg, false, context.allocator)
+  if probe.failed { return 1, true }
+  return result, true
+ }
+
+} else {
+
+ // Disabled stubs: no probe behavior, normal capabilities and path.
+ catalog_probe_runtime :: proc(inputs: ph.Inputs, normal: fp.Capabilities) -> fp.Capabilities { return normal }
+ catalog_probe_run :: proc(selection: ^catalog.Selection, runtime: fp.Capabilities, cfg: fr.Run_Config) -> (result: int, handled: bool) { return 0, false }
 
 }
