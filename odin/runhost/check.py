@@ -35,13 +35,14 @@ SPEC = PKG / "model.qnt"
 state = {}
 
 
-def stage(name, argv, log_name=None):
+def stage(name, argv, log_name=None, env=None):
     log = WORK / f"{log_name or name}.log"
     print(f"== {name}: {' '.join(str(a) for a in argv)}", flush=True)
-    cwd = fixture_cwd() if name in {"alloc-failure", "runstore-native", "native-debug", "native-speed"} else None
+    cwd = fixture_cwd() if name in {"alloc-failure", "runstore-native", "native-debug", "native-speed",
+                                    "repair-native-build"} or name.startswith("repair-native-run") else None
     with log.open("w") as fh:
         r = subprocess.run([str(a) for a in argv], stdout=fh,
-                           stderr=subprocess.STDOUT, env=ENV, cwd=cwd or ROOT)
+                           stderr=subprocess.STDOUT, env={**ENV, **(env or {})}, cwd=cwd or ROOT)
     ok = r.returncode == 0
     results.append((name, ok, r.returncode, str(log)))
     print(f"   exit={r.returncode} log={log} {'ok' if ok else 'FAILED'}", flush=True)
@@ -500,6 +501,186 @@ def stage_semantic_controls():
     return ok
 
 
+REPAIR_SPEC = PKG / "repair.qnt"
+REPAIR_PROOF = PKG / "proofs" / "RunhostRepair.lean"
+REPAIR_RUNS = {"absent_run", "stale_run", "failure_retry_run", "reject_run",
+               "wrong_prefix_run", "install_failure_run", "terminal_cut_run"}
+
+
+def stage_repair_proof():
+    """Separate Raven Lean proof of the repair rule with its own axiom audit."""
+    capture = WORK / "repair-capture"
+    capture.mkdir(exist_ok=True)
+    copy_path = capture / REPAIR_PROOF.name
+    copy_path.write_bytes(REPAIR_PROOF.read_bytes())
+    log = WORK / "repair-lean.log"
+    print(f"== repair-lean: raven lean prove {REPAIR_PROOF}", flush=True)
+    with log.open("w") as fh:
+        r = subprocess.run([str(ROOT / ".raven" / "raven"), "lean", "prove", str(copy_path)],
+                           stdout=fh, stderr=subprocess.STDOUT,
+                           env={**ENV, "RAVEN_LEAN_SRC": os.environ.get("RAVEN_LEAN_SRC", str(ROOT))},
+                           cwd=ROOT)
+    text = log.read_text()
+    audit = re.search(r"^axiom audit ok: .*\((\d+) declarations, ([1-9]\d*) theorems?, "
+                      r"only propext/Classical\.choice/Quot\.sound\)$", text, re.M)
+    source = REPAIR_PROOF.read_text()
+    clean = "sorry" not in source and "axiom " not in source
+    good = r.returncode == 0 and audit is not None and int(audit.group(2)) >= 10 and clean
+    results.append(("repair-lean", good, r.returncode, str(log)))
+    print(f"   exit={r.returncode} log={log} {'ok' if good else 'FAILED'}", flush=True)
+    return good
+
+
+def flatten_repair(path):
+    """One line per state: the recorded inputs and every observable."""
+    rows = []
+    for s in [itf_value(x) for x in json.loads(path.read_text())["states"]]:
+        i = s["inp"]
+        flag = lambda v: "1" if v else "0"
+        rows.append(" ".join(str(x) for x in (
+            i["op"], i["dest0"], i["head0"], i["launches0"], flag(i["failPub"]),
+            flag(i["missing"]), flag(i["exact"]), flag(i["shape"]), flag(i["ancestry"]),
+            s["dec"], flag(s["wrote"]), s["dest"], s["journalRev"], s["launches"], s["commits"],
+            flag(s["err"]), flag(s["visible"]))))
+    return rows
+
+
+FIELDS = ["op", "dest0", "head0", "launches0", "fail", "missing", "exact", "shape", "ancestry",
+          "dec", "wrote", "dest", "head", "launches", "commits", "err", "visible"]
+
+
+def stage_repair_quint():
+    quint = state.get("quint")
+    if quint is None:
+        return note("repair-quint", False, "quint binary missing (tools stage failed)")
+    ok = stage("repair-quint-typecheck", [quint, "typecheck", REPAIR_SPEC])
+    ok = stage("repair-quint-run", [quint, "run", REPAIR_SPEC, "--init=initAny", "--step=step",
+                                    "--invariant=safe", "--max-samples=2000", "--max-steps=12",
+                                    f"--seed={SEED}", "--backend", "rust", "--verbosity=1"]) and ok
+    out = WORK / "repair-directed"
+    out.mkdir(exist_ok=True)
+    ok = stage("repair-quint-test", [quint, "test", REPAIR_SPEC, "--match", "_run$", "--backend", "rust",
+                                     f"--seed={SEED}", "--out-itf", f"{out}/{{test}}.itf.json"]) and ok
+    found = {p.name[: -len(".itf.json")]: p for p in sorted(out.glob("*_run.itf.json"))}
+    ok = note("repair-quint-traces", set(found) == REPAIR_RUNS, f"repair traces {sorted(found)}") and ok
+    if set(found) != REPAIR_RUNS:
+        return False
+    # Required coverage of the recorded inputs and observables.
+    seen = set()
+    tables = {}
+    for name, path in found.items():
+        rows = flatten_repair(path)
+        tables[name] = rows
+        for r in rows:
+            f = dict(zip(FIELDS, r.split()))
+            seen.add(f"{f['op']}:{f['dec']}:fail{f['fail']}")
+            if f["op"] == "status":
+                seen.add("status:visible" if f["visible"] == "1" else "status:unavailable")
+    required = {"init:none:fail0", "commit_crash:none:fail0", "repair:install:fail0",
+                "repair:install:fail1", "repair:replace:fail0", "repair:replace:fail1",
+                "repair:unchanged:fail0", "repair:reject:fail0", "repair:reject:fail1",
+                "status:visible", "status:unavailable"}
+    ok = note("repair-quint-coverage", required <= seen,
+              f"repair coverage missing {sorted(required - seen)}") and ok
+    state["repair_tables"] = tables
+    return ok
+
+
+def write_repair_table(name, rows):
+    path = WORK / "repair-tables" / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("\n".join(rows) + "\n")
+    return path
+
+
+def stage_repair_replay():
+    """Replay the recorded Quint inputs against the production decision."""
+    tables = state.get("repair_tables")
+    if not tables:
+        return note("repair-replay", False, "repair traces required")
+    names = "runhost.receipt_repair_trace_replay,runhost.receipt_decision_table_is_exhaustive"
+    binary = DISPOSABLE / "repair-native"
+    built = stage("repair-native-build", ["odin", "test", PKG, "-vet", "-o:none",
+                                          "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                                          "-define:ODIN_TEST_THREADS=1", "-keep-executable",
+                                          f"-define:ODIN_TEST_NAMES={names}",
+                                          f"-out:{binary}"])
+    if not built:
+        return False
+    all_rows = [r for name in sorted(tables) for r in tables[name]]
+
+    def run_table(label, rows, record=True):
+        path = write_repair_table(f"{label}.table", rows)
+        log_name = f"repair-native-run-{label}"
+        if record:
+            good = stage(log_name, [binary], env={"RUNHOST_REPAIR_TABLE": str(path)})
+        else:
+            # A mutant must fail. Its log is kept but is not a stage result.
+            log = WORK / f"{log_name}.log"
+            with log.open("w") as fh:
+                r = subprocess.run([str(binary)], stdout=fh, stderr=subprocess.STDOUT, cwd=fixture_cwd(),
+                                   env={**ENV, "RUNHOST_REPAIR_TABLE": str(path)})
+            good = r.returncode == 0
+        return good, (WORK / f"{log_name}.log").read_text()
+
+    good, text = run_table("pristine", all_rows)
+    ok = note("repair-replay", good and f"repair replay rows {len(all_rows)}" in text and "Finished 2 tests" in text,
+              f"production decision replayed {len(all_rows)} recorded rows") and good
+    if not ok:
+        return False
+
+    def row_index(table, pred):
+        for i, r in enumerate(table):
+            if pred(dict(zip(FIELDS, r.split()))):
+                return i
+        raise KeyError(table)
+
+    def edit(table, i, **kw):
+        out = list(table)
+        f = dict(zip(FIELDS, out[i].split()))
+        f.update({k: str(v) for k, v in kw.items()})
+        out[i] = " ".join(f[k] for k in FIELDS)
+        return out
+
+    rows_of = lambda n: tables[n]
+    cases = []
+    # Read repair: status that claims to publish the entry.
+    t = rows_of("stale_run")
+    i = row_index(t, lambda f: f["op"] == "status" and f["visible"] == "0")
+    cases.append(("read-repair", t, edit(t, i, wrote=1, dest="current", visible=1, err=0), "wrote", "1", "0"))
+    # Unchecked ancestry: a wrong prefix whose ancestry check is skipped.
+    t = rows_of("wrong_prefix_run")
+    i = row_index(t, lambda f: f["op"] == "repair")
+    cases.append(("unchecked-ancestry", t, edit(t, i, ancestry=1), "dec", "reject", "replace"))
+    # Current rewrite: an exact current entry that is rewritten anyway.
+    t = rows_of("absent_run")
+    i = row_index(t, lambda f: f["op"] == "repair" and f["dec"] == "unchanged")
+    cases.append(("current-rewrite", t, edit(t, i, wrote=1), "wrote", "1", "0"))
+    # Repeated effects: a repair that launches again or commits again.
+    t = rows_of("stale_run")
+    i = row_index(t, lambda f: f["op"] == "repair" and f["dec"] == "replace")
+    cases.append(("repeated-launch", t, edit(t, i, launches=2), "launches", "2", "1"))
+    t = rows_of("terminal_cut_run")
+    i = row_index(t, lambda f: f["op"] == "repair" and f["dec"] == "unchanged")
+    cases.append(("repeated-commit", t, edit(t, i, commits=3), "commits", "3", "2"))
+    # Foreign entry normalized.
+    t = rows_of("reject_run")
+    i = row_index(t, lambda f: f["op"] == "repair")
+    cases.append(("foreign-normalized", t, edit(t, i, dec="replace", wrote=1, dest="current"), "dec", "replace", "reject"))
+    for label, base, mutated, key, want, got in cases:
+        good, text = run_table(f"{label}.clean", base)
+        ok = note("repair-control-pristine", good, f"{label}: pristine replayed clean") and ok
+        if not good:
+            continue
+        bad, text = run_table(f"{label}.mutant", mutated, record=False)
+        wanted = f"field {key}: expected {want} actual {got}"
+        caught = (not bad) and wanted in text
+        ok = note("repair-control-mutant", caught, f"{label}: mutant rejected: {wanted}") and ok
+        good, text = run_table(f"{label}.restored", base)
+        ok = note("repair-control-restored", good, f"{label}: restored replayed clean") and ok
+    return ok
+
+
 def main():
     global WORK, ENV, DISPOSABLE
     (ROOT / ".raven" / "runhost").mkdir(parents=True, exist_ok=True)
@@ -529,6 +710,11 @@ def main():
                         "--max-samples=1000", "--max-steps=40", f"--seed={SEED}",
                         "--backend", "rust", "--verbosity=1"])
     stage_random_traces()
+    stage_repair_proof()
+    if stage_repair_quint():
+        stage_repair_replay()
+    else:
+        note("repair-replay", False, "repair Quint stage failed; production replay cannot run")
     ok_replay_build = stage("replay-build", ["odin", "build", PKG / "replay", "-vet",
                                              "-vet-packages:main,runhost",
                                              f"-out:{DISPOSABLE}/replay"])

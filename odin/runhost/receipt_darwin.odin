@@ -6,21 +6,157 @@ import rs "../runstate"
 import fr "../flowrun"
 import "core:sys/posix"
 
+foreign import receipt_libc "system:c"
+
+@(default_calling_convention = "c")
+foreign receipt_libc {
+	@(private, link_name = "renameatx_np")
+	receipt_renameatx :: proc(from_fd: i32, from: cstring, to_fd: i32, to: cstring, flags: u32) -> i32 ---
+}
+
+// Darwin RENAME_EXCL fails with EEXIST instead of replacing the destination.
+@(private)
+RECEIPT_RENAME_EXCL :: 4
+@(private)
+RECEIPT_MODE_TYPE :: 0o170000
+@(private)
+RECEIPT_MODE_DIR :: 0o040000
+
+// Receipt_Hold keeps the observed destination. The descriptor stays open
+// through the decision and the final revalidation. An fd of -1 means the
+// entry was verified absent.
+@(private)
+Receipt_Hold :: struct {
+	fd: i32,
+	inode, size: u64,
+	bytes: [RECEIPT_BYTES]u8,
+}
+
+// Publish the confirmed receipt of the validated head. Ordinary writes and
+// repair share this one guarded decision. Exact current bytes are left
+// untouched. Anything untrusted fails closed and is preserved.
 @(private)
 publish_receipt :: proc(s: ^Session) -> st.Reason {
-	if s == nil || s.head == nil {return .Invalid}
+	if s == nil || s.head == nil || !s.owner_live {return .Invalid}
 	data := Receipt_Data{binding = s.binding_bytes, revision = s.stamp.revision,
 		chain = s.stamp.digest, run_id = s.head.header.identity.run_id, terminal = s.head.terminal}
-	encoded, ok := encode_receipt(data)
+	want, ok := encode_receipt(data)
 	if !ok {return .Invalid}
-	return publish_receipt_bytes(s, encoded[:])
+	if !getpath_equals(s.root_fd, s.req.root) || !recheck_binding(s) {return .Policy}
+	hold := Receipt_Hold{fd = -1}
+	defer if hold.fd >= 0 {close_fd(hold.fd)}
+	missing, reason := observe_receipt(s, &hold)
+	if reason != .None {return reason}
+	switch classify_receipt(s, want[:], hold.bytes, missing) {
+	case .Unchanged: return .None
+	case .Install, .Replace: return publish_receipt_bytes(s, want[:], &hold)
+	case .Reject: return .Policy
+	}
+	return .Policy
+}
+
+// Repair uses the same guarded decision as ordinary writes.
+@(private)
+ensure_receipt :: proc(s: ^Session) -> st.Reason {
+	return publish_receipt(s)
+}
+
+// Read the destination with no link following. A directory is an I/O
+// obstruction as before. Other failures keep the session_open_file reason.
+@(private)
+observe_receipt :: proc(s: ^Session, hold: ^Receipt_Hold) -> (missing: bool, reason: st.Reason) {
+	nbuf, valid := name_buffer("receipt")
+	if !valid {return false, .Invalid}
+	_, _, _, _, _, mode, mok, found := named_meta(s.host_fd, cname_of(&nbuf))
+	if found && mok && mode & RECEIPT_MODE_TYPE == RECEIPT_MODE_DIR {return false, .IO}
+	fd, r := session_open_file(s.host_fd, "receipt", s.device, hold.bytes[:])
+	if r == .Missing {return true, .None}
+	if r != .None {return false, r}
+	_, inode, _, size, _, _, ok := fd_meta(fd)
+	if !ok || inode == 0 {
+		close_fd(fd)
+		return false, .Policy
+	}
+	hold.fd, hold.inode, hold.size = fd, inode, size
+	return false, .None
+}
+
+// Immediately before installation confirm the owner, the selected head, the
+// root and host directories and the held destination, or continued absence.
+@(private)
+revalidate_receipt :: proc(s: ^Session, hold: ^Receipt_Hold) -> bool {
+	if !s.owner_live || s.head == nil {return false}
+	summary, status := st.inspect(&s.owner, s.token, s.identity, 0, st.Digest{})
+	if status.reason != .None || summary.identity != s.identity || summary.revision != s.stamp.revision ||
+		summary.digest != s.stamp.digest || summary.terminal != s.head.terminal {return false}
+	dev, ino, _, _, uid, mode, root_ok := fd_meta(s.root_fd)
+	if !root_ok || ino == 0 || !dir_meta_ok(mode, uid, dev, s.device) || !getpath_equals(s.root_fd, s.req.root) ||
+		!fd_acl_private(s.root_fd) || !recheck_binding(s) {return false}
+	nbuf, valid := name_buffer("receipt")
+	if !valid {return false}
+	if hold.fd < 0 {
+		_, _, _, _, _, _, _, found := named_meta(s.host_fd, cname_of(&nbuf))
+		return !found
+	}
+	_, inode, _, size, _, _, fd_ok := fd_meta(hold.fd)
+	if !fd_ok || inode != hold.inode || size != hold.size || !file_binding_size_ok(s.host_fd, "receipt", hold.fd, s.device, hold.size) {return false}
+	if posix.lseek(posix.FD(hold.fd), 0, .SET) < 0 {return false}
+	now: [RECEIPT_BYTES]u8
+	count, read_ok := read_exact_fd(hold.fd, now[:])
+	return read_ok && count == RECEIPT_BYTES && now == hold.bytes
+}
+
+// Receipt_Decision is the guarded publication decision for repair.
+@(private)
+Receipt_Decision :: enum u8 {Install, Unchanged, Replace, Reject}
+
+// Receipt_Obs is every fact the decision depends on. Shape means a canonical
+// decode with equal binding and run, zero terminal and a revision r with
+// 1 <= r < head revision. Ancestry means the committed journal confirms that
+// prefix and returns the full current head summary.
+@(private)
+Receipt_Obs :: struct {
+	missing, exact, shape, ancestry: bool,
+}
+
+// The decision table. Absent installs, exact current bytes stay untouched,
+// a proven strict prefix is replaced and everything else fails closed.
+@(private)
+receipt_decide :: proc "contextless" (o: Receipt_Obs) -> Receipt_Decision {
+	if o.missing {return .Install}
+	if o.exact {return .Unchanged}
+	if o.shape && o.ancestry {return .Replace}
+	return .Reject
+}
+
+// Classify the observed destination against the projection of the validated
+// head. Ancestry is only consulted for a canonical strict prefix.
+@(private)
+classify_receipt :: proc(s: ^Session, want: []u8, observed: [RECEIPT_BYTES]u8, missing: bool) -> Receipt_Decision {
+	obs := Receipt_Obs{missing = missing}
+	if !missing {
+		obs.exact = len(want) == RECEIPT_BYTES
+		for b, i in want {if observed[i] != b {obs.exact = false}}
+		o := observed
+		old, ok := decode_receipt(o[:])
+		obs.shape = ok && old.binding == s.binding_bytes && old.run_id == s.head.header.identity.run_id &&
+			old.terminal == (rs.Terminal{}) && old.revision >= 1 && old.revision < s.stamp.revision
+		if obs.shape && !obs.exact {
+			summary, status := st.inspect(&s.owner, s.token, s.identity, old.revision, old.chain)
+			obs.ancestry = status.reason == .None && summary.identity == s.identity &&
+				summary.revision == s.stamp.revision && summary.digest == s.stamp.digest &&
+				summary.terminal == s.head.terminal
+		}
+	}
+	return receipt_decide(obs)
 }
 
 // Publish pre-encoded receipt bytes while the session owns the store lock.
-// Staging names are exclusive and never replace another writer's debris.
+// Only publish_receipt calls this after a guarded decision. Staging names are
+// exclusive and never replace another writer's debris.
 @(private)
-publish_receipt_bytes :: proc(s: ^Session, data: []u8) -> st.Reason {
-	if s == nil || !s.owner_live || len(data) == 0 || len(data) > 1024 {
+publish_receipt_bytes :: proc(s: ^Session, data: []u8, hold: ^Receipt_Hold) -> st.Reason {
+	if s == nil || hold == nil || !s.owner_live || len(data) == 0 || len(data) > 1024 {
 		return .Invalid
 	}
 	if !getpath_equals(s.root_fd, s.req.root) || !recheck_binding(s) {
@@ -65,7 +201,12 @@ publish_receipt_bytes :: proc(s: ^Session, data: []u8) -> st.Reason {
         dev, ino, _, _, uid, mode, root_ok := fd_meta(s.root_fd)
         if !root_ok || ino == 0 || !dir_meta_ok(mode, uid, dev, s.device) || !getpath_equals(s.root_fd, s.req.root) || !fd_acl_private(s.root_fd) || !recheck_binding(s) {return .Policy}
         if !file_binding_size_ok(s.host_fd, n, fd, s.device, u64(len(data))) {return .Policy}
-        if posix.renameat(posix.FD(s.host_fd), cname_of(&nbuf), posix.FD(s.host_fd), "receipt") != .OK {return .IO}
+        if !revalidate_receipt(s, hold) {return .Policy}
+        if hold.fd < 0 {
+            if receipt_renameatx(s.host_fd, cname_of(&nbuf), s.host_fd, "receipt", RECEIPT_RENAME_EXCL) != 0 {
+                return .Policy if rh_errno()^ == EEXIST else .IO
+            }
+        } else if posix.renameat(posix.FD(s.host_fd), cname_of(&nbuf), posix.FD(s.host_fd), "receipt") != .OK {return .IO}
 		if posix.fsync(posix.FD(s.host_fd)) != .OK {return .IO}
 		return .None
 	}

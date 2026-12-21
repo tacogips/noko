@@ -1154,6 +1154,347 @@ def run_cases():
             receipt.write_bytes(saved_receipt)
             receipt.chmod(0o600)
 
+        # R4-F2: terminal reopen repairs an absent or stale earlier receipt.
+        # Run 70 is terminal here with its current receipt in place.
+        current_bytes = receipt.read_bytes()
+        cc70 = cc
+        launches_before = len(cc70.launches())
+        for case in ("stale", "missing"):
+            receipt.unlink()
+            if case == "stale":
+                receipt.write_bytes(earlier_receipt)
+                receipt.chmod(0o600)
+            gap = run(session_args)
+            check((gap.returncode, gap.stdout) == (1, ""), f"{case} terminal receipt is unavailable before repair")
+            r = run(["workflow", "resume", "--store", str(cc70.store), "--run-id", "70"])
+            check(r.returncode == 0 and receipt.read_bytes() == current_bytes,
+                  f"{case} terminal resume republishes the receipt: {r.returncode} {r.stderr!r}")
+            fixed = run(session_args)
+            check(fixed.returncode == 0 and not fixed.stderr, f"{case} repaired receipt confirms session: {fixed.stderr!r}")
+            stat = receipt.stat()
+            again = run(["workflow", "resume", "--store", str(cc70.store), "--run-id", "70"])
+            stat2 = receipt.stat()
+            check(again.returncode == 0 and again.stdout == r.stdout
+                  and (stat.st_ino, stat.st_mtime_ns) == (stat2.st_ino, stat2.st_mtime_ns)
+                  and receipt.read_bytes() == current_bytes, f"{case} repeat repair writes nothing")
+            check(len(cc70.launches()) == launches_before, f"{case} repair adds no launch")
+        receipt.unlink()
+        receipt.write_bytes(earlier_receipt)
+        receipt.chmod(0o600)
+        cancel = run(["workflow", "cancel", "--store", str(cc70.store), "--run-id", "70"])
+        check(cancel.returncode == 1 and receipt.read_bytes() == current_bytes
+              and run(session_args).returncode == 0, f"terminal cancel repairs stale receipt: {cancel.returncode} {cancel.stderr!r}")
+        foreign = bytearray(current_bytes)
+        foreign[len(foreign) // 2] ^= 1
+        receipt.write_bytes(bytes(foreign))
+        r = run(["workflow", "resume", "--store", str(cc70.store), "--run-id", "70"])
+        check(r.returncode == 1 and r.stdout == "" and receipt.read_bytes() == bytes(foreign)
+              and not list(receipt.parent.glob("t-*")) and run(session_args).returncode == 1,
+              f"corrupt terminal receipt is rejected and preserved: {r.returncode} {r.stderr!r}")
+        receipt.write_bytes(current_bytes)
+
+        # Untrusted objects at the destination are never repaired or replaced,
+        # even when their bytes are a valid earlier prefix.
+        prefix_target = cc70.dir / "prefix-target"
+        prefix_target.write_bytes(earlier_receipt)
+        prefix_target.chmod(0o600)
+        for case in ("symlink", "hard link", "unsafe mode", "directory"):
+            receipt.unlink()
+            if case == "symlink":
+                receipt.symlink_to(prefix_target)
+            elif case == "hard link":
+                os.link(prefix_target, receipt)
+            elif case == "unsafe mode":
+                receipt.write_bytes(earlier_receipt)
+                receipt.chmod(0o644)
+            else:
+                receipt.mkdir()
+                (receipt / "inner").write_bytes(b"keep")
+            before = storage_image()
+            target_before = prefix_target.read_bytes()
+            for verb in ("resume", "cancel"):
+                r = run(["workflow", verb, "--store", str(cc70.store), "--run-id", "70"])
+                check(r.returncode == 1 and r.stdout == "" and storage_image() == before
+                      and prefix_target.read_bytes() == target_before
+                      and not list(receipt.parent.glob("t-*")),
+                      f"{case} receipt blocks terminal {verb} repair untouched: {r.returncode} {r.stderr!r}")
+            check(run(session_args).returncode == 1, f"{case} receipt keeps session unavailable")
+            if receipt.is_dir() and not receipt.is_symlink():
+                (receipt / "inner").unlink()
+                receipt.rmdir()
+            else:
+                receipt.unlink()
+            if case == "hard link":
+                prefix_target.unlink()
+                prefix_target.write_bytes(earlier_receipt)
+                prefix_target.chmod(0o600)
+            receipt.write_bytes(current_bytes)
+            receipt.chmod(0o600)
+        check(len(cc70.launches()) == launches_before, "rejected repairs add no launch")
+
+        # Content only image of a store, used where timestamps may legally move.
+        def tree_image(store, skip=()):
+            image = {}
+            for p in [store, *sorted(store.rglob("*"))]:
+                rel = str(p.relative_to(store))
+                if rel in skip:
+                    continue
+                if p.is_symlink():
+                    image[rel] = ("link", os.readlink(p))
+                elif p.is_file():
+                    image[rel] = ("file", p.lstat().st_mode, p.read_bytes())
+                else:
+                    image[rel] = ("dir", p.lstat().st_mode)
+            return image
+
+        # Forge a receipt with a valid checksum so only content is judged.
+        def forge(data, revision=None, chain=None, run_id=None, binding_bit=None, terminal=None):
+            b = bytearray(data)
+            if binding_bit is not None:
+                b[8 + binding_bit] ^= 1
+            if revision is not None:
+                b[240:248] = revision.to_bytes(8, "little")
+            if chain is not None:
+                b[248:280] = chain
+            if run_id is not None:
+                b[280:288] = run_id.to_bytes(8, "little")
+            if terminal is not None:
+                b[288:733] = terminal
+            b[733:] = hashlib.sha256(bytes(b[:733])).digest()
+            return bytes(b)
+
+        cur_rev = int.from_bytes(current_bytes[240:248], "little")
+        old_rev = int.from_bytes(earlier_receipt[240:248], "little")
+        cur_run = int.from_bytes(current_bytes[280:288], "little")
+        flip_chain = bytearray(earlier_receipt[248:280])
+        flip_chain[0] ^= 1
+        diverged = bytearray(current_bytes[248:280])
+        diverged[0] ^= 1
+        false_term = bytearray(current_bytes[288:733])
+        false_term[72:80] = (cur_rev - 1).to_bytes(8, "little")
+        check(len(current_bytes) == 765 and 1 <= old_rev < cur_rev and cur_rev >= 3,
+              f"forgery inputs: length {len(current_bytes)} revisions {old_rev} {cur_rev}")
+        forged = {
+            "empty": b"",
+            "truncated by one": current_bytes[:-1],
+            "truncated header": current_bytes[:100],
+            "extended": current_bytes + b"\0",
+            "foreign binding": forge(current_bytes, binding_bit=100),
+            "foreign run id": forge(current_bytes, run_id=cur_run + 1),
+            "zero revision": forge(earlier_receipt, revision=0),
+            "future revision": forge(current_bytes, revision=cur_rev + 1),
+            "same revision divergent": forge(current_bytes, chain=bytes(diverged)),
+            "false terminal": forge(current_bytes, revision=cur_rev - 1, terminal=bytes(false_term)),
+            "wrong prefix chain": forge(earlier_receipt, chain=bytes(flip_chain)),
+            "wrong prefix revision": forge(current_bytes, revision=old_rev),
+        }
+        for case, bad in forged.items():
+            receipt.unlink()
+            receipt.write_bytes(bad)
+            receipt.chmod(0o600)
+            before = tree_image(cc70.store)
+            for verb in ("resume", "cancel"):
+                r = run(["workflow", verb, "--store", str(cc70.store), "--run-id", "70"])
+                check(r.returncode == 1 and r.stdout == "" and r.stderr.startswith(f"noko: workflow {verb}: ")
+                      and tree_image(cc70.store) == before and receipt.read_bytes() == bad
+                      and not list(receipt.parent.glob("t-*")),
+                      f"{case} receipt rejects terminal {verb} and is preserved: {r.returncode} {r.stderr!r}")
+            gap = run(session_args)
+            check((gap.returncode, gap.stdout) == (1, ""), f"{case} receipt keeps session unavailable")
+            check(len(cc70.launches()) == launches_before, f"{case} rejection adds no launch")
+        receipt.unlink()
+        receipt.write_bytes(current_bytes)
+        receipt.chmod(0o600)
+
+        # Terminal heads of each kind. Save an earlier receipt at the crash,
+        # finish the run and save the frozen view, receipt, journal and launches.
+        def terminal_case(label, rid, point, wf_obj, rules, use_grant, finisher):
+            tc = crash_case(point, rid, wf_obj, rules, use_grant)
+            rpath = tc.store / ("h-%016x" % rid) / "receipt"
+            early = rpath.read_bytes() if rpath.exists() else None
+            grant = tc.grant() if use_grant else []
+            fin = run(["workflow", finisher, "--store", str(tc.store), "--run-id", str(rid), *grant])
+            sv = run(["workflow", "status", "--store", str(tc.store), "--run-id", str(rid)])
+            frozen = sv.stdout
+            cause = tc.view(frozen).get("terminal", {}).get("cause") if frozen.startswith("{") else None
+            final = rpath.read_bytes()
+            check(sv.returncode == 0 and fin.returncode in (0, 1, 130) and final != early and len(final) == 765,
+                  f"{label} terminal fixture: {fin.returncode} {fin.stderr!r}")
+            image = tree_image(tc.store, skip=("h-%016x/receipt" % rid,))
+            used_launches = tc.launches()
+            for how in ("earlier", "missing"):
+                for verb in ("resume", "cancel"):
+                    if rpath.exists() or rpath.is_symlink():
+                        rpath.unlink()
+                    if how == "earlier" and early is not None:
+                        rpath.write_bytes(early)
+                        rpath.chmod(0o600)
+                    elif how == "earlier":
+                        continue
+                    vgrant = grant if verb == "resume" else []
+                    r = run(["workflow", verb, "--store", str(tc.store), "--run-id", str(rid), *vgrant])
+                    if verb == "resume":
+                        want_rc = {"succeeded": 0, "cancelled": 130, "timeout": 124}.get(cause, 1)
+                    else:
+                        want_rc = 0 if cause == "cancelled" else 1
+                    check((r.returncode, r.stdout, r.stderr) == (want_rc, frozen, "")
+                          and rpath.read_bytes() == final
+                          and tree_image(tc.store, skip=("h-%016x/receipt" % rid,)) == image
+                          and tc.launches() == used_launches and not list(rpath.parent.glob("t-*")),
+                          f"{label} {how} {verb} repairs and returns the frozen view: {r.returncode} {r.stderr!r}")
+                    check(run(["session", "status", str(rid), "--store", str(tc.store)]).returncode == 0,
+                          f"{label} {how} {verb} confirms the session")
+                    st1 = rpath.stat()
+                    r2 = run(["workflow", verb, "--store", str(tc.store), "--run-id", str(rid), *vgrant])
+                    st2 = rpath.stat()
+                    check((r2.returncode, r2.stdout) == (r.returncode, r.stdout)
+                          and (st1.st_ino, st1.st_mtime_ns) == (st2.st_ino, st2.st_mtime_ns)
+                          and rpath.read_bytes() == final and tc.launches() == used_launches,
+                          f"{label} {how} {verb} repeat writes and launches nothing")
+            return tc, rpath, final, frozen, cause
+
+        green = [{"prompt": "ask", "action": "reply", "text": "green"}]
+        _, _, _, _, cause = terminal_case("success", 201, "after_create", LITERAL_FANOUT, None, False, "resume")
+        check(cause == "succeeded", f"success head cause: {cause}")
+        _, _, _, _, cause = terminal_case("cancelled", 202, "after_create", LITERAL_FANOUT, None, False, "cancel")
+        check(cause == "cancelled", f"cancelled head cause: {cause}")
+        _, _, _, _, cause = terminal_case("ambiguous", 203, "after_dispatch", LITERAL_FANOUT, None, False, "resume")
+        check(cause == "ambiguous", f"ambiguous head cause: {cause}")
+        tc, _, _, _, cause = terminal_case("dispatched agent", 204, "after_result_sync", CHAIN, green, True, "resume")
+        check(cause == "ambiguous" and len(tc.launches()) == 1,
+              f"dispatched agent ambiguous head launched once: {cause} {tc.launches()}")
+
+        # Terminal repair failure reports no view, then retry heals untouched.
+        tc, rpath, final, frozen, _ = terminal_case("obstruction base", 205, "after_create", LITERAL_FANOUT, None, False, "resume")
+        for verb in ("resume", "cancel"):
+            rpath.unlink()
+            rpath.mkdir()
+            (rpath / "inner").write_bytes(b"keep")
+            used_launches = tc.launches()
+            before = tree_image(tc.store)
+            r = run(["workflow", verb, "--store", str(tc.store), "--run-id", "205"])
+            check(r.returncode == 1 and r.stdout == "" and r.stderr.startswith(f"noko: workflow {verb}: ")
+                  and tree_image(tc.store) == before and not list(rpath.parent.glob("t-*")),
+                  f"terminal {verb} repair failure reports no view: {r.returncode} {r.stderr!r}")
+            check(run(["session", "status", "205", "--store", str(tc.store)]).returncode == 1,
+                  f"terminal {verb} failure keeps session unavailable")
+            (rpath / "inner").unlink()
+            rpath.rmdir()
+            r = run(["workflow", verb, "--store", str(tc.store), "--run-id", "205"])
+            check(r.stdout == frozen and r.returncode == (0 if verb == "resume" else 1) and r.stderr == ""
+                  and rpath.read_bytes() == final and tc.launches() == used_launches
+                  and run(["session", "status", "205", "--store", str(tc.store)]).returncode == 0,
+                  f"terminal {verb} retry heals without execution: {r.returncode} {r.stderr!r}")
+
+        # Idle repair at before_initial_receipt, ahead of any append.
+        def initial_case(rid, wf_obj, rules, use_grant):
+            ic = crash_case("before_initial_receipt", rid, wf_obj, rules, use_grant)
+            ipath = ic.store / ("h-%016x" % rid) / "receipt"
+            sr, sv = status_view(ic, rid)
+            check(not ipath.exists() and sr.returncode == 0 and sv.get("revision") == "1"
+                  and sv.get("used") == "0" and sv.get("active") == [] and ic.launches() == [],
+                  f"initial crash {rid} is revision one, unused, unlaunched and receiptless: {sv}")
+            check(run(["session", "status", str(rid), "--store", str(ic.store)]).returncode == 1,
+                  f"initial crash {rid} session unavailable before repair")
+            return ic, ipath
+
+        # Grant refusal changes nothing, including the missing receipt.
+        ic, ipath = initial_case(301, CHAIN, green, True)
+        before = tree_image(ic.store)
+        wrong = ic.grant() + ["--model", "other-model"]
+        for label, grant in (("absent", []), ("mismatched", wrong)):
+            r = run(["workflow", "resume", "--store", str(ic.store), "--run-id", "301", *grant])
+            check((r.returncode, r.stdout, r.stderr) == (1, "", err("resume", "denied"))
+                  and tree_image(ic.store) == before and not ipath.exists() and ic.launches() == [],
+                  f"{label} grant leaves the initial storage untouched: {r.returncode} {r.stderr!r}")
+        r = run(["workflow", "resume", "--store", str(ic.store), "--run-id", "301", *ic.grant()])
+        v = ic.view(r.stdout) if r.stdout.startswith("{") else {}
+        check(r.returncode == 0 and v.get("terminal", {}).get("cause") == "succeeded" and ipath.exists()
+              and len(ic.launches()) == 1
+              and run(["session", "status", "301", "--store", str(ic.store)]).returncode == 0,
+              f"granted resume publishes the initial receipt and launches once: {r.returncode} {r.stderr!r}")
+
+        # Cancel at revision one repairs through the cancelled commit, no launch.
+        ic, ipath = initial_case(302, LITERAL_FANOUT, None, False)
+        r = run(["workflow", "cancel", "--store", str(ic.store), "--run-id", "302"])
+        v = ic.view(r.stdout) if r.stdout.startswith("{") else {}
+        check(r.returncode == 0 and v.get("terminal", {}).get("cause") == "cancelled" and ipath.exists()
+              and ic.launches() == []
+              and run(["session", "status", "302", "--store", str(ic.store)]).returncode == 0,
+              f"cancel at revision one publishes a receipt without launch: {r.returncode} {r.stderr!r}")
+
+        # Obstructed idle resume stops at revision one before any append and
+        # retry heals it by normal completion.
+        ic, ipath = initial_case(303, LITERAL_FANOUT, None, False)
+        ipath.mkdir()
+        (ipath / "inner").write_bytes(b"keep")
+        before = tree_image(ic.store)
+        r = run(["workflow", "resume", "--store", str(ic.store), "--run-id", "303"])
+        sr, sv = status_view(ic, 303)
+        check((r.returncode, r.stdout, r.stderr) == (1, "", err("resume", "io_acknowledge"))
+              and sr.returncode == 0 and sv.get("revision") == "1" and sv.get("used") == "0"
+              and sv.get("active") == [] and sv.get("terminal") is None
+              and ic.launches() == [] and not list(ipath.parent.glob("t-*"))
+              and tree_image(ic.store) == before,
+              f"obstructed idle resume stops before any append: {r.returncode} {r.stderr!r} {sv.get('revision')}")
+        check(run(["session", "status", "303", "--store", str(ic.store)]).returncode == 1,
+              "obstructed idle resume keeps session unavailable")
+        (ipath / "inner").unlink()
+        ipath.rmdir()
+        r = run(["workflow", "resume", "--store", str(ic.store), "--run-id", "303"])
+        v = ic.view(r.stdout) if r.stdout.startswith("{") else {}
+        check(r.returncode == 0 and v.get("terminal", {}).get("cause") == "succeeded" and ipath.exists()
+              and run(["session", "status", "303", "--store", str(ic.store)]).returncode == 0,
+              f"idle resume retry after obstruction removal heals: {r.returncode} {r.stderr!r}")
+
+        # Obstructed cancel commits the cancelled revision two before the
+        # publication fails. Retry heals that same head without new work.
+        ic, ipath = initial_case(304, LITERAL_FANOUT, None, False)
+        ipath.mkdir()
+        (ipath / "inner").write_bytes(b"keep")
+        r = run(["workflow", "cancel", "--store", str(ic.store), "--run-id", "304"])
+        sr, sv = status_view(ic, 304)
+        frozen = sr.stdout
+        check((r.returncode, r.stdout, r.stderr) == (1, "", err("cancel", "io_acknowledge"))
+              and sr.returncode == 0 and sv.get("revision") == "2" and sv.get("used") == "0"
+              and sv.get("active") == [] and sv.get("terminal", {}).get("cause") == "cancelled"
+              and ic.launches() == [] and not list(ipath.parent.glob("t-*"))
+              and (ipath / "inner").read_bytes() == b"keep",
+              f"obstructed cancel commits revision two without receipt: {r.returncode} {r.stderr!r} {sv.get('revision')}")
+        again_r, again = status_view(ic, 304)
+        check(again_r.stdout == frozen and again == sv,
+              "obstructed cancel head is immutable on re-read")
+        check(run(["session", "status", "304", "--store", str(ic.store)]).returncode == 1,
+              "obstructed cancel keeps session unavailable")
+        (ipath / "inner").unlink()
+        ipath.rmdir()
+        receipt_key = "h-%016x/receipt" % 304
+        image = {k: x for k, x in tree_image(ic.store).items() if k != receipt_key}
+        r = run(["workflow", "cancel", "--store", str(ic.store), "--run-id", "304"])
+        sr, sv = status_view(ic, 304)
+        check(r.returncode == 0 and r.stdout == frozen and r.stderr == "" and ipath.is_file()
+              and sv.get("revision") == "2" and sv.get("used") == "0" and ic.launches() == []
+              and tree_image(ic.store, skip=(receipt_key,)) == image
+              and run(["session", "status", "304", "--store", str(ic.store)]).returncode == 0,
+              f"cancel retry heals the same revision without execution: {r.returncode} {r.stderr!r}")
+        stat = ipath.stat()
+        healed = ipath.read_bytes()
+        r = run(["workflow", "cancel", "--store", str(ic.store), "--run-id", "304"])
+        after = ipath.stat()
+        check(r.returncode == 0 and r.stdout == frozen and ipath.read_bytes() == healed
+              and (after.st_ino, after.st_mtime_ns) == (stat.st_ino, stat.st_mtime_ns),
+              "repeated cancel leaves the healed receipt stable")
+
+        # An initial publication failure leaves revision one without a receipt.
+        cc = crash_case("before_initial_receipt", 90, LITERAL_FANOUT)
+        receipt90 = cc.store / ("h-%016x" % 90) / "receipt"
+        check(not receipt90.exists(), "initial publication crash leaves no receipt")
+        r = run(["workflow", "resume", "--store", str(cc.store), "--run-id", "90"])
+        v = cc.view(r.stdout) if r.stdout.startswith("{") else {}
+        check(r.returncode == 0 and v.get("terminal", {}).get("cause") == "succeeded"
+              and run(["session", "status", "90", "--store", str(cc.store)]).returncode == 0,
+              f"idle recovery publishes the missing receipt: {r.returncode} {r.stderr!r}")
+
         # after Reserve: reserved entry persisted; resume replaces and completes
         cc = crash_case("after_reserve", 71, LITERAL_FANOUT)
         r, v = status_view(cc, 71)

@@ -690,6 +690,12 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	s.stamp = stamp
 	s.scratch = s.ws_b if head == s.ws_a else s.ws_a
 	if is_terminal(s) {
+		if req.op != .Status {
+			if reason := ensure_receipt(s); reason != .None {
+				set_store_error(out, reason, .Acknowledge)
+				return
+			}
+		}
 		fill_view(s, out)
 		return
 	}
@@ -811,6 +817,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		}
 	case .Idle:
 		s.stamp = succ
+		if reason := ensure_receipt(s); reason != .None {
+			set_store_error(out, reason, .Acknowledge)
+			return
+		}
 	case .Unresolved:
 		report_error(out, "internal_validate")
 		return
