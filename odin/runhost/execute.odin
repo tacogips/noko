@@ -71,6 +71,8 @@ Session :: struct {
 	// Monitored runs (binding v4): sealed manifest, engines and evidence chain.
 	progress_on: bool,
 	mon:         ^Progress_State,
+	// Control host only: owner-side guard of a typed R6 call. Nil for the CLI.
+	guard:       ^Control_Guard,
 }
 
 // Typed Request validation for non-argv callers (design.md command
@@ -151,6 +153,11 @@ validate_request :: proc(req: Request) -> bool {
 
 @(private)
 execute :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report) -> int {
+	return execute_with(req, platform, a, out, nil)
+}
+
+@(private)
+execute_with :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report, guard: ^Control_Guard) -> int {
 	out^ = {}
 	out.kind = .None
 	out.verb = req.verb
@@ -168,6 +175,7 @@ execute :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report
 	s.platform = platform
 	s.req = req
 	s.out = out
+	s.guard = guard
 	s.root_fd = -1
 	s.host_fd = -1
 	s.lock_fd = -1
@@ -194,6 +202,7 @@ execute :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report
 		execute_run(s, out)
 	case .Status, .Cancel, .Resume, .Continue:
 		execute_reopen(s, out)
+		if s.guard != nil { control_confirm(s, out) }
 	case .Model_Inspect, .Model_Set:
 		report_error(out, "usage")
 	}
@@ -650,8 +659,12 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	s.root_fd = root_fd
 	s.device = device
 	s.inode = inode
+	if s.guard != nil && !control_lock_exists(s) {
+		set_store_error(out, .Missing, .Acquire)
+		return
+	}
 	ist := acquire_owner(s)
-	if ist.reason == .Busy && req.op == .Cancel {
+	if ist.reason == .Busy && req.op == .Cancel && s.guard == nil {
 		if !cancel_busy(s, out) {
 			return
 		}
@@ -811,6 +824,14 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	s.head = head
 	s.stamp = stamp
 	s.scratch = s.ws_b if head == s.ws_a else s.ws_a
+	if s.guard != nil {
+		// Compare identity, receipt and revision under ownership before any
+		// repair, forced cancel, recovery or write.
+		if code, ok := control_owner_check(s); !ok {
+			report_error(out, code)
+			return
+		}
+	}
 	// The evidence chain must match the selected committed history exactly.
 	if r := progress_verify(s); r != .None {
 		set_store_error(out, r, .Validate)
@@ -895,6 +916,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 				report_error(out, "denied")
 				return
 			}
+			if s.guard != nil && !control_admit(s) {
+				report_error(out, "denied")
+				return
+			}
 			fill_view(s, out)
 			return
 		}
@@ -923,6 +948,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 				}
 			}
 		}
+	}
+	if s.guard != nil && !control_admit(s) {
+		report_error(out, "denied")
+		return
 	}
 	if !make_pool(s, header.start_ms, header.deadline_ms) {
 		report_error(out, "out_of_memory")

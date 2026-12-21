@@ -73,6 +73,9 @@ main :: proc() {
 		if len(args) >= 4 && args[3] == "--runtime" { os.exit(runtime_serve_main(args[3:])) }
 		// A leading --session-diff selects the one-comparison host in its own branch.
 		if len(args) >= 4 && args[3] == "--session-diff" { os.exit(diff_serve_main(args[3:])) }
+		// A leading --control selects the one-mutation control host (R6). Its
+		// tail is validated there and invalid forms exit 2 before stdin or bind.
+		if len(args) >= 4 && args[3] == "--control" { os.exit(control_serve_main(args[3:])) }
 		os.exit(flowapi.process_main(args[3:]))
 	}
 	// Explicit local Git finalization of one confirmed run; exact forms only.

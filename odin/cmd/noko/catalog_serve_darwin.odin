@@ -16,6 +16,7 @@ package main
 // at most 64 attempts (one with --once). Every exit closes the listener and the
 // root and clears the token.
 
+import "base:intrinsics"
 import "core:c"
 import "core:mem"
 import "core:net"
@@ -90,6 +91,33 @@ serve_on_sigint :: proc "c" (sig: c.int) { serve_exit(130) }
 serve_on_sigterm :: proc "c" (sig: c.int) { serve_exit(143) }
 @(private="file")
 serve_on_sigalrm :: proc "c" (sig: c.int) { serve_exit(124) }
+
+// Cooperative stop of the control host. Zero or the signal number. Only the
+// control host installs the handler that sets it.
+@(private="file")
+serve_stop_signal: c.int
+
+@(private="file")
+serve_on_stop :: proc "c" (sig: c.int) { intrinsics.atomic_store(&serve_stop_signal, sig) }
+
+// The signal that asked for a cooperative stop, or zero.
+catalog_serve_stopped :: proc() -> c.int { return intrinsics.atomic_load(&serve_stop_signal) }
+
+// Like catalog_serve_signals, but SIGINT and SIGTERM only set the stop flag so
+// the owner can cancel, drain and settle. SIGALRM stays the hard backstop.
+catalog_serve_signals_cooperative :: proc() -> bool {
+ if !catalog_serve_signals() { return false }
+ hs := Sigaction{handler = transmute(uintptr)serve_on_stop}
+ if serve_sigaction(c.int(posix.SIGINT), &hs, nil) != 0 { return false }
+ return serve_sigaction(c.int(posix.SIGTERM), &hs, nil) == 0
+}
+
+// Restore the default dispositions of the cooperative signals on orderly exit.
+catalog_serve_signals_restore :: proc() {
+ dfl := Sigaction{handler = 0}
+ _ = serve_sigaction(c.int(posix.SIGINT), &dfl, nil)
+ _ = serve_sigaction(c.int(posix.SIGTERM), &dfl, nil)
+}
 
 // Handlers use only _exit; the kernel releases descriptors on those paths.
 // Shared with the runtime host, which has the same signal and deadline contract.
@@ -268,7 +296,7 @@ Serve_Wait :: enum u8 { Ready, Idle, Expired, Failed }
 // One bounded wait for a connection: the lifetime check, then a poll slice.
 // Shared by both hosts so their deadline and accept behavior cannot drift.
 catalog_serve_wait :: proc(listener: net.TCP_Socket, start: time.Tick) -> Serve_Wait {
- if i64(time.tick_since(start)) >= CATALOG_SERVE_RUN_NS { return .Expired }
+ if i64(time.tick_since(start)) >= CATALOG_SERVE_RUN_NS || catalog_serve_stopped() != 0 { return .Expired }
  pfd := Pollfd{fd = c.int(listener), events = SERVE_POLLIN}
  ready := serve_poll(&pfd, 1, CATALOG_SERVE_POLL_MS)
  if ready < 0 { return .Idle if serve_errno_loc()^ == c.int(posix.Errno.EINTR) else .Failed }
