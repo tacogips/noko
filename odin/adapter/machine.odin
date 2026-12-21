@@ -576,6 +576,31 @@ classify :: proc(f: Facts) -> Reason {
 	return .Contract_Violation // D10
 }
 
+// Uncertainty and retry advice of one finished Antigravity (ACP) turn. Pure.
+// `prompt_unknown` is Miko's exposure evidence: its first positive prompt write
+// latched exposure and no verified terminal followed. That is an input, never
+// recomputed here. A turn that never reached the prompt callback is known. A
+// shutdown failure that replaced a finished turn leaves exposure unknowable.
+// Retry is never advertised for ACP, a known refusal included.
+acp_flags :: proc(
+	reason: Reason,
+	prompts: u32,
+	prompt_kind: agent.Error_Kind,
+	prompt_unknown, core_unknown: bool,
+) -> (
+	unknown_outcome, retry_safe: bool,
+) {
+	if reason == .None || prompts == 0 {
+		return false, false
+	}
+	driver_unknown := core_unknown
+	if prompt_kind != .None {
+		driver_unknown = prompt_unknown
+	}
+	unknown_outcome = reason == .Unverified || reason == .Contract_Violation || driver_unknown || prompt_kind == .CloseTimeout
+	return unknown_outcome, false
+}
+
 // Exact byte comparison of Miko's stop reason (design.md section 6).
 classify_stop :: proc(s: string) -> Stop_Class {
 	switch s {

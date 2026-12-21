@@ -1301,4 +1301,99 @@ theorem admission_spends (ok : Bool) (b e : Nat) :
     (run (init .fresh b e) [.admit ok, .finish]).auth = .spent := by
   cases ok <;> simp [run, step, init]
 
+/-! ## Antigravity (ACP) admission, spent authority and uncertainty
+
+Scope: scalar models of the production admission conjunction in `plan.odin`
+(`admission_reason` with the ACP entry enabled), of the single-use reservation
+(reusing `authBegin`/`authRun`), and of the exposure classification applied to
+Miko's ACP evidence. Miko's exposure evidence is an INPUT ASSUMPTION here: its
+first positive prompt write latches `exposed`, and `terminal` is true only after a
+verified terminal stop. The link to production is the offline fake-agy tests and
+the replayed Quint traces. -/
+
+structure AcpReq where
+  freshAuth : Bool
+  acpEntry : Bool
+  antigravity : Bool
+  grant : List Nat
+  model : List Nat
+  grammar : Bool
+  denyAll : Bool
+  effortUnset : Bool
+  noTools : Bool
+  noSystemPrompt : Bool
+  envEmpty : Bool
+  cleanPaths : Bool
+
+/-- Every condition the ACP entry requires before the first callback. -/
+def AcpAdmit (r : AcpReq) : Prop :=
+  r.freshAuth = true ∧ r.acpEntry = true ∧ r.antigravity = true ∧ r.grant ≠ [] ∧
+  r.model = r.grant ∧ r.grammar = true ∧ r.denyAll = true ∧ r.effortUnset = true ∧
+  r.noTools = true ∧ r.noSystemPrompt = true ∧ r.envEmpty = true ∧ r.cleanPaths = true
+
+/-- Admission implies the exact, nonempty, valid grant: byte-identical to the
+requested model, no alias, trimming or default. -/
+theorem acp_admit_exact_grant {r : AcpReq} (h : AcpAdmit r) :
+    r.model = r.grant ∧ r.grant ≠ [] ∧ r.grammar = true := by
+  obtain ⟨_, _, _, hne, hm, hg, _, _, _, _, _, _⟩ := h
+  exact ⟨hm, hne, hg⟩
+
+/-- Admission implies only supported options: Deny_All, no effort, no tools, no
+system prompt, no environment. -/
+theorem acp_admit_supported_options {r : AcpReq} (h : AcpAdmit r) :
+    r.denyAll = true ∧ r.effortUnset = true ∧ r.noTools = true ∧
+    r.noSystemPrompt = true ∧ r.envEmpty = true := by
+  obtain ⟨_, _, _, _, _, _, hd, he, ht, hs, hv, _⟩ := h
+  exact ⟨hd, he, ht, hs, hv⟩
+
+/-- A generic (non-ACP) entry point can never admit an ACP request. -/
+theorem acp_generic_entry_rejected {r : AcpReq} (h : r.acpEntry = false) : ¬ AcpAdmit r := by
+  intro hA
+  obtain ⟨_, he, _⟩ := hA
+  exact absurd (he.symm.trans h) (by decide)
+
+theorem acp_mismatched_model_rejected {r : AcpReq} (h : r.model ≠ r.grant) : ¬ AcpAdmit r := by
+  intro hA
+  obtain ⟨_, _, _, _, hm, _⟩ := hA
+  exact h hm
+
+theorem acp_empty_grant_rejected {r : AcpReq} (h : r.grant = []) : ¬ AcpAdmit r := by
+  intro hA
+  obtain ⟨_, _, _, hne, _⟩ := hA
+  exact hne h
+
+theorem acp_effort_rejected {r : AcpReq} (h : r.effortUnset = false) : ¬ AcpAdmit r := by
+  intro hA
+  obtain ⟨_, _, _, _, _, _, _, he, _⟩ := hA
+  exact absurd (he.symm.trans h) (by decide)
+
+/-- Reserving before any callback: a re-entrant call that sees the reserved value
+dispatches nothing, and a spent authorization never dispatches on any trace. -/
+theorem acp_reentry_refused : (authBegin (authBegin .fresh).1).2 = false := by decide
+
+theorem acp_spent_cannot_dispatch (s : AuthState) (h : s ≠ .fresh) (ops : List AuthOp) :
+    (authRun s ops).2 = 0 := (auth_never_refreshed ops s h).2
+
+/-- Exposure classification: a turn is uncertain exactly when the prompt was
+exposed and no verified terminal followed. -/
+def acpUnknown (exposed terminal : Bool) : Bool := exposed && !terminal
+
+/-- Publication needs success and a verified terminal. -/
+def acpPublish (ok terminal : Bool) : Bool := ok && terminal
+
+/-- ACP never advertises retry safety, known refusal included. -/
+def acpRetryAdvice (_known : Bool) : Bool := false
+
+theorem acp_uncertain_excludes_publication (e t k : Bool) (h : acpUnknown e t = true) :
+    acpPublish k t = false := by
+  cases e <;> cases t <;> simp_all [acpUnknown, acpPublish]
+
+theorem acp_never_retry (b : Bool) : acpRetryAdvice b = false := rfl
+
+/-- Refusal before exposure is known, and interruption after it is uncertain. -/
+theorem acp_pre_exposure_known (t : Bool) : acpUnknown false t = false := by
+  cases t <;> rfl
+
+theorem acp_interrupted_uncertain : acpUnknown true false = true := rfl
+
 end Adapter

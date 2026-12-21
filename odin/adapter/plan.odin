@@ -128,6 +128,43 @@ path_valid :: proc(s: string, limit: int) -> bool {
 	return utf8.valid_string(s) && !has_nul(s)
 }
 
+// Clean absolute path: no empty, "." or ".." segment, no trailing slash, no control byte.
+@(private)
+clean_abs :: proc(s: string, limit: int) -> bool {
+	if !path_valid(s, limit) || len(s) < 2 {
+		return false
+	}
+	start := 1
+	for i in 1 ..= len(s) {
+		if i == len(s) || s[i] == '/' {
+			seg := s[start:i]
+			if seg == "" || seg == "." || seg == ".." {
+				return false
+			}
+			start = i + 1
+		}
+		if i < len(s) && (s[i] < 0x20 || s[i] == 0x7F) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+path_within :: proc(inner, outer: string) -> bool {
+	return len(inner) > len(outer) && inner[:len(outer)] == outer && inner[len(outer)] == '/'
+}
+
+@(private)
+paths_disjoint :: proc(a, b: string) -> bool {
+	return a != b && !path_within(a, b) && !path_within(b, a)
+}
+
+@(private)
+exe_named_agy :: proc(s: string) -> bool {
+	return len(s) >= 5 && s[len(s) - 4:] == "/agy"
+}
+
 @(private)
 env_name_allowed :: proc(name: string) -> bool {
 	switch name {
@@ -169,6 +206,7 @@ admission_reason :: proc(
 	launch: Launch,
 	limits: Limits,
 	cancel: agent.Cancel,
+	acp := false, // true only for the ACP entry point, which owns the driver
 ) -> Reason {
 	if driver.open == nil || driver.prompt == nil || driver.close == nil {
 		return .Invalid_Driver
@@ -179,8 +217,11 @@ admission_reason :: proc(
 	if step.identity != auth.identity || step.route != auth.route {
 		return .Authorization_Mismatch
 	}
-	if step.route != .Claude_Code && step.route != .Codex {
+	if step.route != .Claude_Code && step.route != .Codex && !(step.route == .Antigravity && acp) {
 		return .Unsupported_Route
+	}
+	if step.route != .Antigravity && auth.model_grant != "" {
+		return .Authorization_Mismatch
 	}
 	if step.permission == .Unspecified || auth.permission == .Unspecified {
 		return .Permission_Required
@@ -191,15 +232,43 @@ admission_reason :: proc(
 	if step.tools != .NoTools {
 		return .Tools_Unavailable
 	}
-	if step.requested != {} || (step.route == .Claude_Code && step.effort != .Unset) ||
-	   u8(step.effort) > u8(agent.Effort.Max) || (step.route == .Codex && !launch.trusted_profile) {
+	if step.requested != {} || u8(step.effort) > u8(agent.Effort.Max) ||
+	   (step.route == .Claude_Code && step.effort != .Unset && step.effort != .Medium) ||
+	   (step.route == .Codex && !launch.trusted_profile) ||
+	   (step.route == .Antigravity && (step.effort != .Unset || step.system_prompt != "" || launch.trusted_profile)) ||
+	   (step.route != .Antigravity && launch.scratch_root != "") {
 		return .Unsupported_Feature
 	}
 	if !prompt_valid(step.prompt, step.system_prompt) {
 		return .Invalid_Prompt
 	}
-	if !model_valid(step.model) || (step.route == .Codex && !codex_model_valid(step.model)) {
+	if !model_valid(step.model) || (step.route == .Codex && !codex_model_valid(step.model)) ||
+	   ((step.route == .Antigravity || step.effort == .Medium) && !codex_model_valid(step.model)) {
 		return .Invalid_Model
+	}
+	if step.route == .Antigravity {
+		// Two nonempty, valid, byte-identical IDs. No alias, trimming or default.
+		if !codex_model_valid(auth.model_grant) || step.model != auth.model_grant {
+			return .Authorization_Mismatch
+		}
+		if !clean_abs(launch.executable, MAX_WORKING_DIR_BYTES) || !exe_named_agy(launch.executable) {
+			return .Invalid_Executable
+		}
+		if !clean_abs(launch.working_dir, MAX_WORKING_DIR_BYTES) ||
+		   !clean_abs(launch.scratch_root, MAX_WORKING_DIR_BYTES) ||
+		   !paths_disjoint(launch.scratch_root, launch.working_dir) {
+			return .Invalid_Working_Dir
+		}
+		if len(launch.env) != 0 {
+			return .Environment_Not_Allowed
+		}
+		if _, limits_ok := resolve_limits(limits); !limits_ok {
+			return .Invalid_Limits
+		}
+		if cancel.requested != nil && cancel.requested(cancel.ctx) {
+			return .Cancelled
+		}
+		return .None
 	}
 	if !path_valid(launch.executable, MAX_EXECUTABLE_BYTES) {
 		return .Invalid_Executable
@@ -243,6 +312,19 @@ admission_reason :: proc(
 // overrides, no session resume or reuse and exactly one attempt.
 make_session_config :: proc(step: Step, launch: Launch) -> agent.Session_Config {
 	cfg := agent.default_config(.ClaudeCode)
+	if step.route == .Claude_Code {
+		cfg.effort = step.effort // Unset or Medium: admission refused every other value
+	}
+	if step.route == .Antigravity {
+		cfg = agent.default_config(.Antigravity)
+		cfg.model = step.model
+		cfg.working_dir = launch.working_dir
+		cfg.executable = launch.executable
+		cfg.retry = agent.Retry_Policy{max_attempts = 1}
+		cfg.tool_policy = .NoTools
+		cfg.permissions = .None
+		return cfg // no env, system prompt, effort, arguments or session reuse
+	}
 	if step.route == .Codex {
 		cfg = agent.default_config(.Codex)
 		cfg.effort = step.effort

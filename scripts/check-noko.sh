@@ -22,6 +22,21 @@ set -- "$work"/*_run.itf.json
 test -s "$1"
 "$work/replay" "$@"
 python scripts/check-replay-mutation.py "$pkg" "$work"
+# The ACP worker model is replayed against the same production transitions in
+# its own runner and output directory, so its traces never reach the legacy one.
+if test "$pkg" = odin/adapter; then
+  odin build odin/adapter/acpreplay -vet -vet-packages:main -out:"$work/acpreplay"
+  .raven/raven quint check odin/adapter/acp.qnt
+  mkdir "$work/acp-traces"
+  quint test odin/adapter/acp.qnt --match '_run$' --backend rust --seed=12345 \
+    --out-itf "$work/acp-traces/{test}.itf.json"
+  set -- "$work"/acp-traces/*_run.itf.json
+  test "$#" -eq 7
+  "$work/acpreplay" "$@"
+  python scripts/check-acp-mutation.py "$work"
+  quint run odin/adapter/acp.qnt --invariant=safe --max-samples=1000 --max-steps=40 --seed=12345 \
+    --backend rust --verbosity=1
+fi
 for trace in "$pkg"/tests/*.itf.json; do
   if test -f "$trace"; then
     "$work/replay" "$trace"
@@ -59,7 +74,13 @@ set --
 if test "$pkg" = odin/adapter; then
   mkdir "$work/ok"
   odin build vendor/miko/claude/tests/fixture -vet -out:"$work/fixture"
-  set -- "-define:NOKO_ADAPTER_FIXTURE=$work/fixture"
+  # Offline ACP peers, both named agy: Miko's own fixture and the local fake that
+  # observes argv, environment and selection order. cases/ holds one working
+  # directory per scenario and scratch/ is the host's private scratch root.
+  mkdir -p "$work/acp/miko" "$work/acp/local" "$work/acp/cases" "$work/acp/scratch"
+  odin build vendor/miko/acp/tests/fixture -out:"$work/acp/miko/agy"
+  odin build odin/adapter/tests/agy -out:"$work/acp/local/agy"
+  set -- "-define:NOKO_ADAPTER_FIXTURE=$work/fixture" "-define:NOKO_ACP_ROOT=$work/acp"
 fi
 for mode in -debug -o:speed; do
   odin test "$pkg" -vet "$mode" "$@" -define:ODIN_TEST_THREADS=1 \

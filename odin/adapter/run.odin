@@ -129,7 +129,7 @@ wrap_prompt :: proc(
 		return {}, agent.Agent_Error{kind = .Internal}
 	}
 	r.core_sink = sink
-	inner_sink := agent.Event_Sink{ctx = r, emit = wrap_inner_emit}
+	inner_sink := agent.Event_Sink{ctx = r, emit = wrap_inner_emit, protect = wrap_inner_protect}
 	inner_result, inner_err := r.inner.prompt(r.inner_handle, input, attempt, inner_sink, cancel, scratch)
 	// A prompt that succeeded is never failed by a deadline that passed later.
 	expired := false
@@ -183,6 +183,17 @@ wrap_inner_emit :: proc(ctx: rawptr, event: agent.Event) -> bool {
 		return true
 	}
 	return r.core_sink.emit(r.core_sink.ctx, event)
+}
+
+// Forwards a private value to Miko's core unchanged so that it is redacted
+// from every later event and from the result.
+@(private = "file")
+wrap_inner_protect :: proc(ctx: rawptr, value: string) -> bool {
+	r := (^Run)(ctx)
+	if r.core_sink.protect == nil {
+		return true
+	}
+	return r.core_sink.protect(r.core_sink.ctx, value)
 }
 
 // Between Miko's core and the caller's sink. Free text from the driver is
@@ -277,6 +288,7 @@ run_step_core :: proc(
 	a: mem.Allocator,
 	configure: proc(rawptr, u64) = nil,
 	configure_ctx: rawptr = nil,
+	acp := false,
 ) -> Step_Outcome {
 	r: Run
 	r.inner = driver
@@ -307,7 +319,7 @@ run_step_core :: proc(
 		// The clock is read once, after the reservation; the deadline never moves.
 		r.deadline_ms = limits.absolute_deadline_ms
         if r.deadline_ms == 0 { r.deadline_ms = deadline_at(read_clock(&r), resolved.deadline_ms) }
-		preflight = admission_reason(driver, step, auth, launch, limits, cancel)
+		preflight = admission_reason(driver, step, auth, launch, limits, cancel, acp)
 	}
 
 	out: agent.Outcome
@@ -343,6 +355,10 @@ run_step_core :: proc(
 		result_bytes = u64(len(out.result.result_text)),
 		result_cap   = resolved.max_result_bytes,
 		result_utf8  = utf8.valid_string(out.result.result_text),
+	}
+	// Miko's ACP result may be empty. The adapter never publishes an empty answer.
+	if step.route == .Antigravity && report.err_kind == .None && len(out.result.result_text) == 0 {
+		report.err_kind = .EmptyResponse
 	}
 	reason := r.m.reason
 	if r.m.phase != .Done {
@@ -407,6 +423,13 @@ build_outcome :: proc(r: ^Run, reason: Reason, report: Core_Report, out: agent.O
 		o.miko_kind, o.code = r.close_diag.kind, r.close_diag.code
 	}
 	if reason == .None {
+		return o
+	}
+	if r.route == .Antigravity {
+		// Uncertainty and retry advice come from the pure decision the replay drives.
+		o.unknown_outcome, o.retry_safe = acp_flags(
+			reason, r.m.counts.prompts, r.prompt_diag.kind, r.prompt_diag.unknown, out.err.unknown_outcome,
+		)
 		return o
 	}
 	if r.route == .Codex && r.m.counts.prompts > 0 {

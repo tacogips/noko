@@ -15,6 +15,7 @@ Route :: enum u8 {
 	Unspecified,
 	Claude_Code,
 	Codex,
+	Antigravity,
 }
 
 Permission :: enum u8 {
@@ -54,10 +55,19 @@ Authorization :: struct {
 	route:      Route,
 	permission: Permission, // ceiling granted by the host
 	state:      Auth_State,
+	// Trusted exact model grant, Antigravity only. Supplied by the host
+	// independently of the authored Step.model; empty on every other route.
+	model_grant: string,
 }
 
 authorize :: proc(identity: Step_Identity, route: Route, permission: Permission) -> Authorization {
 	return Authorization{identity = identity, route = route, permission = permission, state = .Fresh}
+}
+
+// The Antigravity grant: one exact model ID, Deny_All, one dispatch. The string is
+// borrowed and must stay stable until run_antigravity_step returns.
+authorize_antigravity :: proc(identity: Step_Identity, model_grant: string) -> Authorization {
+	return Authorization{identity = identity, route = .Antigravity, permission = .Deny_All, state = .Fresh, model_grant = model_grant}
 }
 
 // Authored, untrusted. Borrowed through return.
@@ -78,7 +88,11 @@ Launch :: struct {
 	trusted_profile: bool, // host acknowledges the Codex workspace and profile
 	executable:  string, // absolute path, never a bare name
 	working_dir: string, // absolute path
-	env:         []agent.Env_Entry, // explicit, nonempty
+	env:         []agent.Env_Entry, // explicit, nonempty; empty for Antigravity
+	// Antigravity only: trusted private directory for Miko's per-turn scratch.
+	// Clean absolute, disjoint from working_dir, never defaulted from TMPDIR.
+	// Must be empty on every other route.
+	scratch_root: string,
 }
 
 Limits :: struct {
@@ -241,6 +255,9 @@ parse_route :: proc(id: string) -> (Route, bool) {
 	}
 	if id == "codex-agent" {
 		return .Codex, true
+	}
+	if id == "antigravity-agent" {
+		return .Antigravity, true
 	}
 	return .Unspecified, false
 }
