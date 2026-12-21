@@ -16,7 +16,24 @@ Operation :: enum u8 {
 	Status,
 	Cancel,
 	Resume,
+	Model_Inspect,
+	Model_Set,
 }
+
+MAX_MODEL_STEPS :: 128
+
+HELP_MODEL_INSPECT :: "usage: noko workflow model inspect --store ROOT --run-id ID\n" +
+	"Prints the sealed models, per-step desired and last dispatched model, and the\n" +
+	"ordered request history with pending, dispatched, superseded, unchanged or\n" +
+	"unused effects. Read-only; works while the run owner is live.\n" +
+	"example: noko workflow model inspect --store \"$ROOT\" --run-id 7\n"
+HELP_MODEL_SET :: "usage: noko workflow model set --store ROOT --run-id ID --if-revision N --step STEP [--step STEP ...] --model NAME\n" +
+	"Requests that future agent dispatches of exactly the named steps use NAME, which must\n" +
+	"be the sealed base or the one alternate sealed at run time with --allow-model.\n" +
+	"A request grants no launch right and never changes work already dispatched.\n" +
+	"seal:    noko workflow run --store \"$ROOT\" --run-id 7 --authorize-launch --claude \"$BIN\" --workdir \"$WD\" --home \"$HOME_DIR\" --model opus-5.5 --allow-model opus-5.5-medium \"$FILE\"\n" +
+	"example: noko workflow model set --store \"$ROOT\" --run-id 7 --if-revision 0 --step review --step revision --model opus-5.5-medium\n" +
+	"resume:  repeat the same grant with --allow-model on noko workflow resume\n"
 
 HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--max-steps N] [--deadline-ms N] [GRANT] FILE\n"
 HELP_STATUS :: "usage: noko workflow status --store ROOT --run-id ID\n"
@@ -24,6 +41,7 @@ HELP_CANCEL :: "usage: noko workflow cancel --store ROOT --run-id ID\n"
 HELP_RESUME :: "usage: noko workflow resume --store ROOT --run-id ID [GRANT]\n"
 
 BINDING_MAGIC :: "NOKOHST1"
+BINDING_MAGIC_V2 :: "NOKOHST2"
 BINDING_BYTES :: 232
 POLICY_PREFIX :: "noko-local-v1/runhost-1/claude-code/deny-all/no-tools"
 
@@ -38,6 +56,12 @@ Request :: struct {
 	deadline_ms: u64, // Run only
 	has_grant:   bool,
 	grant:       fr.Grant,
+	allow_model: string, // Run/Resume: the one authorized alternate model token
+	// Model_Set only. Strings borrow argv.
+	if_revision: u32,
+	model:       string,
+	step_count:  int,
+	steps:       [MAX_MODEL_STEPS]string,
 }
 
 Parse_Kind :: enum u8 {
@@ -56,6 +80,8 @@ operation_name :: proc "contextless" (op: Operation) -> string {
 	case .Status: return "status"
 	case .Cancel: return "cancel"
 	case .Resume: return "resume"
+	case .Model_Inspect: return "model inspect"
+	case .Model_Set: return "model set"
 	}
 	return "run"
 }
@@ -66,6 +92,8 @@ help_text :: proc "contextless" (op: Operation) -> string {
 	case .Status: return HELP_STATUS
 	case .Cancel: return HELP_CANCEL
 	case .Resume: return HELP_RESUME
+	case .Model_Inspect: return HELP_MODEL_INSPECT
+	case .Model_Set: return HELP_MODEL_SET
 	}
 	return HELP_RUN
 }
@@ -131,6 +159,7 @@ Report_Kind :: enum u8 {
 	Pending_Cancel,
 	View_Report,
 	Structural_Report,
+	Model_Report,
 }
 
 Report :: struct {
@@ -141,6 +170,8 @@ Report :: struct {
 	op:         Operation,
 	view:       View,
 	summary:    st.Summary, // Structural_Report only
+	model_json: []u8, // Model_Report only; allocated by the model operation
+	model_len:  int,
 	has_unknown: bool,
 	unknown_id: u64,
 	unknown_prev_rev: u64,

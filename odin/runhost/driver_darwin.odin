@@ -221,3 +221,16 @@ when RUNHOST_DRIVER {
 		}
 	}
 }
+
+// Driver-only crash cut inside the model history publication. Release
+// builds compile this to nothing. name is "history_before_rename" or
+// "history_after_rename"; RH_CRASH_POINT selects it.
+@(private)
+history_crash_cut :: proc(name: string) {
+	_ = name
+	when RUNHOST_DRIVER {
+		if os.get_env_alloc("RH_CRASH_POINT", context.allocator) == name {
+			driver__exit(42)
+		}
+	}
+}

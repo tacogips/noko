@@ -198,6 +198,21 @@ id_hex :: proc(id: u64) -> (name: [16]u8) {
 // Binding, exactly 232 bytes: magic, the 144-byte runstore header, boot
 // UUID, grant fingerprint, then SHA-256 of all preceding bytes.
 build_binding :: proc(header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> ([BINDING_BYTES]u8, bool) {
+	return build_binding_magic(BINDING_MAGIC, header, boot, fingerprint)
+}
+
+// Model-switch runs use the dedicated binding version: identical layout, but
+// the fingerprint field commits the sealed model manifest, never a bare grant.
+build_binding_v2 :: proc(header: rs.Header, boot: [16]u8, commitment: [32]u8) -> ([BINDING_BYTES]u8, bool) {
+	return build_binding_magic(BINDING_MAGIC_V2, header, boot, commitment)
+}
+
+binding_is_v2 :: proc(bytes: []u8) -> bool {
+	return len(bytes) == BINDING_BYTES && string(bytes[:8]) == BINDING_MAGIC_V2
+}
+
+@(private)
+build_binding_magic :: proc(magic: string, header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> ([BINDING_BYTES]u8, bool) {
 	enc, ok := st.encode_header(header)
 	if !ok {
 		return {}, false
@@ -205,7 +220,7 @@ build_binding :: proc(header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> (
 	bt := boot
 	fpp := fingerprint
 	out: [BINDING_BYTES]u8
-	copy(out[:8], BINDING_MAGIC)
+	copy(out[:8], magic)
 	copy(out[8:8 + st.HEADER_BYTES], enc[:])
 	copy(out[152:168], bt[:])
 	copy(out[168:200], fpp[:])
@@ -215,7 +230,7 @@ build_binding :: proc(header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> (
 }
 
 decode_binding :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8, fingerprint: [32]u8, ok: bool) {
-	if len(bytes) != BINDING_BYTES || string(bytes[:8]) != BINDING_MAGIC {
+	if len(bytes) != BINDING_BYTES || (string(bytes[:8]) != BINDING_MAGIC && string(bytes[:8]) != BINDING_MAGIC_V2) {
 		return {}, {}, {}, false
 	}
 	digest := sha256(bytes[:200])

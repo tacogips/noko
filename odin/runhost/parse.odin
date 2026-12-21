@@ -112,7 +112,21 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 	}
 	req.run_id = id
 	rest := tail[4:]
+	// The one authorized alternate model is carried by --allow-model and
+	// stripped before flowrun's grant grammar sees the remaining tokens.
+	strip_buf: [32]string
+	allow: string
+	if op == .Run || op == .Resume {
+		stripped, a, sok := strip_allow(rest, &strip_buf)
+		if !sok {
+			return {}, .Usage
+		}
+		rest = stripped
+		allow = a
+	}
 	switch op {
+	case .Model_Inspect, .Model_Set:
+		return {}, .Usage
 	case .Status, .Cancel:
 		if len(rest) != 0 {
 			return {}, .Usage
@@ -151,6 +165,12 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 			}
 			req.has_grant = dec.has_grant
 			req.grant = dec.grant
+			if len(allow) != 0 {
+				if !req.has_grant || !allow_ok(req.grant, allow) {
+					return {}, .Usage
+				}
+				req.allow_model = allow
+			}
 			return req, .Ok
 		}
 		dec, code := fr.decide(args)
@@ -159,6 +179,12 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 		}
 		req.has_grant = dec.has_grant
 		req.grant = dec.grant
+		if len(allow) != 0 {
+			if !req.has_grant || !allow_ok(req.grant, allow) {
+				return {}, .Usage
+			}
+			req.allow_model = allow
+		}
 		return req, .Ok
 	case .Run:
 		dec, code := fr.decide(rest)
@@ -170,7 +196,151 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 		req.deadline_ms = dec.deadline_ms
 		req.has_grant = dec.has_grant
 		req.grant = dec.grant
+		if len(allow) != 0 {
+			if !req.has_grant || !allow_ok(req.grant, allow) {
+				return {}, .Usage
+			}
+			req.allow_model = allow
+		}
 		return req, .Ok
 	}
 	return {}, .Usage
+}
+
+// Remove at most one `--allow-model NAME` pair. NAME never starts with a dash.
+@(private)
+strip_allow :: proc(rest: []string, buf: ^[32]string) -> (out: []string, allow: string, ok: bool) {
+	if len(rest) > len(buf) {
+		return nil, "", false
+	}
+	n := 0
+	i := 0
+	for i < len(rest) {
+		if rest[i] == "--allow-model" {
+			if len(allow) != 0 || i + 1 >= len(rest) {
+				return nil, "", false
+			}
+			v := rest[i + 1]
+			if len(v) == 0 || v[0] == '-' || !no_nul(v) {
+				return nil, "", false
+			}
+			allow = v
+			i += 2
+			continue
+		}
+		buf[n] = rest[i]
+		n += 1
+		i += 1
+	}
+	return buf[:n], allow, true
+}
+
+// The alternate needs an explicit, different base and the same token grammar.
+@(private)
+allow_ok :: proc(g: fr.Grant, allow: string) -> bool {
+	if len(g.model) == 0 || allow == g.model {
+		return false
+	}
+	alt := g
+	alt.model = allow
+	return fr.grant_valid(&alt)
+}
+
+@(private)
+model_token_ok :: proc(s: string) -> bool {
+	if len(s) == 0 || len(s) > fr.MAX_MODEL_BYTES || !no_nul(s) {
+		return false
+	}
+	g := fr.Grant{executable = "/x", working_dir = "/x", home = "/x", model = s}
+	return fr.grant_valid(&g)
+}
+
+@(private)
+step_token_ok :: proc(s: string) -> bool {
+	return len(s) >= 1 && len(s) <= 128 && s[0] != '-' && no_nul(s) && utf8.valid_string(s)
+}
+
+// Durable model verbs. `sub` is "inspect" or "set"; tail follows it. Pure:
+// nothing is opened and every extra, duplicate or oversized input is usage.
+parse_model_request :: proc(sub: string, tail: []string) -> (Request, Parse_Kind) {
+	op: Operation
+	switch sub {
+	case "inspect": op = .Model_Inspect
+	case "set": op = .Model_Set
+	case: return {}, .Usage
+	}
+	req := Request{op = op, verb = operation_name(op)}
+	if len(tail) == 1 && tail[0] == "--help" {
+		return req, .Help
+	}
+	i := 0
+	have_store, have_id, have_rev, have_model := false, false, false, false
+	for i < len(tail) {
+		name := tail[i]
+		if i + 1 >= len(tail) {
+			return {}, .Usage
+		}
+		v := tail[i + 1]
+		if len(v) == 0 || !no_nul(v) {
+			return {}, .Usage
+		}
+		switch name {
+		case "--store":
+			if have_store || v[0] == '-' || !root_spelling_ok(v) {
+				return {}, .Usage
+			}
+			have_store = true
+			req.root = v
+		case "--run-id":
+			id, ok := canonical_run_id(v)
+			if have_id || !ok {
+				return {}, .Usage
+			}
+			have_id = true
+			req.run_id = id
+		case "--if-revision":
+			if op != .Model_Set || have_rev || len(v) > 2 || (len(v) == 2 && v[0] == '0') {
+				return {}, .Usage
+			}
+			n := 0
+			for k in 0 ..< len(v) {
+				if v[k] < '0' || v[k] > '9' {
+					return {}, .Usage
+				}
+				n = n * 10 + int(v[k] - '0')
+			}
+			if n > 64 {
+				return {}, .Usage
+			}
+			have_rev = true
+			req.if_revision = u32(n)
+		case "--model":
+			if op != .Model_Set || have_model || !model_token_ok(v) {
+				return {}, .Usage
+			}
+			have_model = true
+			req.model = v
+		case "--step":
+			if op != .Model_Set || !step_token_ok(v) || req.step_count >= MAX_MODEL_STEPS {
+				return {}, .Usage
+			}
+			for k in 0 ..< req.step_count {
+				if req.steps[k] == v {
+					return {}, .Usage
+				}
+			}
+			req.steps[req.step_count] = v
+			req.step_count += 1
+		case:
+			return {}, .Usage
+		}
+		i += 2
+	}
+	if !have_store || !have_id {
+		return {}, .Usage
+	}
+	if op == .Model_Set && (!have_rev || !have_model || req.step_count == 0) {
+		return {}, .Usage
+	}
+	return req, .Ok
 }

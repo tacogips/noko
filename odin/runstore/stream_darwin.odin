@@ -16,7 +16,7 @@ validate_stream_prefixes :: proc(fd: i32, size: u64, checkpoint_revision: u64, c
 }
 
 @(private)
-validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision: u64, checkpoint: Digest, first_revision: u64, first: ^Digest, second_revision: u64, second: ^Digest, transfer: Transfer, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (header: rs.Header, summary: Summary, reason: Reason) {
+validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision: u64, checkpoint: Digest, first_revision: u64, first: ^Digest, second_revision: u64, second: ^Digest, transfer: Transfer, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, observe: Observer = nil, observe_ctx: rawptr = nil) -> (header: rs.Header, summary: Summary, reason: Reason) {
  if cancel != nil && cancel(cancel_ctx) {return {}, {}, .Cancelled}
  if size < HEADER_BYTES+SEAL_BYTES || size > MAX_IMAGE_BYTES {return {}, {}, .Corrupt}
  hbytes: [HEADER_BYTES]u8
@@ -31,6 +31,7 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
  copy(digest[:], hbytes[112:144])
  first_value, second_value: Digest
  if checkpoint_revision == 1 && digest != checkpoint {return {}, {}, .Corrupt}
+ if observe != nil {observe(observe_ctx, 1, digest, nil)}
  if first != nil && first_revision == 1 {first_value = digest}
  if second != nil && second_revision == 1 {second_value = digest}
  terminal := false
@@ -50,6 +51,7 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
    terminal_metadata = record.terminal
   }
   digest = next
+  if observe != nil {observe(observe_ctx, rev, digest, &record)}
   if first != nil && first_revision == rev {first_value = digest}
   if second != nil && second_revision == rev {second_value = digest}
   if checkpoint_revision == rev && digest != checkpoint {return {}, {}, .Corrupt}

@@ -108,6 +108,47 @@ process_main :: proc(verb: string, tail: []string) -> int {
 	return render_report(&out, platform, context.allocator)
 }
 
+// `noko workflow model inspect|set ...`: tail is argv after `model`. Sole
+// --help per verb prints syntax and examples without touching any store.
+model_main :: proc(tail: []string) -> int {
+	fr.native_ignore_sigpipe()
+	platform := native_platform()
+	if len(tail) == 1 && tail[0] == "--help" {
+		if !platform.write(nil, .Out, HELP_MODEL_INSPECT) || !platform.write(nil, .Out, HELP_MODEL_SET) {
+			return 1
+		}
+		return 0
+	}
+	sub := ""
+	rest: []string
+	if len(tail) > 0 {
+		sub = tail[0]
+		rest = tail[1:]
+	}
+	req, kind := parse_model_request(sub, rest)
+	switch kind {
+	case .Help:
+		if !platform.write(nil, .Out, help_text(req.op)) {
+			return 1
+		}
+		return 0
+	case .Usage:
+		out := Report{kind = .Error, verb = "model"}
+		if sub == "inspect" {
+			out.verb = "model inspect"
+		} else if sub == "set" {
+			out.verb = "model set"
+		}
+		report_error(&out, "usage")
+		_ = write_error_line(&out, platform)
+		return 2
+	case .Ok:
+	}
+	out: Report
+	_ = execute_model(req, context.allocator, &out)
+	return render_report(&out, platform, context.allocator)
+}
+
 // status_snapshot reuses the CLI's durable status path without serializing JSON.
 status_snapshot :: proc(tail: []string, out: ^Report) -> int {
 	fr.native_ignore_sigpipe()

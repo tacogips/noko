@@ -280,6 +280,8 @@ exit_for_report :: proc(out: ^Report) -> int {
 		return 1
 	case .Structural_Report:
 		return 1
+	case .Model_Report:
+		return 0
 	case .View_Report:
 		if out.op == .Status {
 			return 0
@@ -355,6 +357,19 @@ render_report :: proc(out: ^Report, platform: Platform, a: mem.Allocator) -> int
 	case .Pending_Cancel:
 		if !platform.write(platform.ctx, .Out, "{\"cancel\":\"requested\"}\n") {
 			err := out^
+			report_error(&err, "write_failed")
+			_ = write_error_line(&err, platform)
+			return 1
+		}
+		return code
+	case .Model_Report:
+		ok := platform.write(platform.ctx, .Out, string(out.model_json[:out.model_len]))
+		mem.zero_explicit(raw_data(out.model_json), len(out.model_json))
+		delete(out.model_json, a)
+		out.model_json = nil
+		if !ok {
+			err := out^
+			err.kind = .Error
 			report_error(&err, "write_failed")
 			_ = write_error_line(&err, platform)
 			return 1

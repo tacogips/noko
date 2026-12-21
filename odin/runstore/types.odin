@@ -79,6 +79,12 @@ compare_head :: proc "contextless" (expected: Stamp, actual: Summary) -> Reason 
 	return .None
 }
 
+// Read-only observation of each validated frame of a selected journal:
+// revision 1 reports the header digest with a nil record. The observer
+// confers no cursor and must not reenter the store; callers use its data
+// only when the surrounding read succeeds.
+Observer :: proc(ctx: rawptr, revision: u64, digest: Digest, record: ^rs.Record)
+
 // The caller retains the context for the duration of the operation. The
 // callback only observes cancellation and must not reenter the owner.
 Cancel_Check :: proc "contextless" (ctx: rawptr) -> bool

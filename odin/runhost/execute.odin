@@ -6,6 +6,7 @@ package runhost
 // restores signals and releases every allocation exactly once.
 
 import fr "../flowrun"
+import ms "../modelswitch"
 import rs "../runstate"
 import st "../runstore"
 import "core:mem"
@@ -48,6 +49,14 @@ Session :: struct {
 	grant:       fr.Grant,
 	armed:       bool,
 	force_cancel: bool,
+	// In-place model selection (opted-in runs only; see model.odin).
+	model_on:    bool,
+	manifest:    Manifest,
+	alt_grant:   fr.Grant,
+	lock_fd:     i32,
+	locked:      bool,
+	hist:        ms.History,
+	plan_mask:   ms.Mask,
 }
 
 // Typed Request validation for non-argv callers (design.md command
@@ -70,6 +79,14 @@ validate_request :: proc(req: Request) -> bool {
 			return false
 		}
 	}
+	if len(req.allow_model) != 0 {
+		alt := req.grant
+		alt.model = req.allow_model
+		if (req.op != .Run && req.op != .Resume) || !req.has_grant || len(req.grant.model) == 0 ||
+		   req.allow_model == req.grant.model || !fr.grant_valid(&alt) {
+			return false
+		}
+	}
 	switch req.op {
 	case .Run:
 		if len(req.file) == 0 || !no_nul(req.file) {
@@ -89,6 +106,8 @@ validate_request :: proc(req: Request) -> bool {
 		if len(req.file) != 0 || req.has_grant {
 			return false
 		}
+	case .Model_Inspect, .Model_Set:
+		return false // served only by execute_model
 	}
 	return true
 }
@@ -114,6 +133,7 @@ execute :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report
 	s.out = out
 	s.root_fd = -1
 	s.host_fd = -1
+	s.lock_fd = -1
 	s.clock_ctx = {platform = platform}
 	defer cleanup_session(s)
 	s.ws_a, serr = new(rs.Workspace, a)
@@ -137,6 +157,8 @@ execute :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report
 		execute_run(s, out)
 	case .Status, .Cancel, .Resume:
 		execute_reopen(s, out)
+	case .Model_Inspect, .Model_Set:
+		report_error(out, "usage")
 	}
 	return exit_for_report(out)
 }
@@ -159,6 +181,11 @@ cleanup_session :: proc(s: ^Session) {
 			s.platform.disarm(s.platform.ctx)
 		}
 		s.armed = false
+	}
+	if s.lock_fd >= 0 {
+		model_unlock(s)
+		close_fd(s.lock_fd)
+		s.lock_fd = -1
 	}
 	if s.host_fd >= 0 {
 		close_fd(s.host_fd)
@@ -260,6 +287,26 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	s.has_grant = req.has_grant
 	s.grant = req.grant
+	// Opt-in model switching: seal the manifest (both models and both full
+	// grant fingerprints) before anything durable exists.
+	manifest_bytes: [MANIFEST_MAX]u8
+	manifest_n := 0
+	if len(req.allow_model) != 0 {
+		m, mok := manifest_for(req.grant, req.allow_model)
+		if !mok {
+			report_error(out, "denied")
+			return
+		}
+		manifest_n = manifest_encode(m, manifest_bytes[:])
+		if manifest_n == 0 {
+			report_error(out, "internal_validate")
+			return
+		}
+		s.manifest = m
+		s.alt_grant = req.grant
+		s.alt_grant.model = req.allow_model
+		s.plan_mask = agent_mask(plan)
+	}
 	// Walk the root and arm signals before creating anything durable.
 	root_fd, device, inode, wreason := walk_root(req.root)
 	if wreason != .None {
@@ -315,6 +362,10 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	s.host_fd = host_fd
 	definition := sha256(s.source)
 	fp := grant_fingerprint(req.has_grant, req.grant)
+	if manifest_n > 0 {
+		// The binding's fingerprint field commits the whole sealed manifest.
+		fp = manifest_commitment(manifest_bytes[:manifest_n])
+	}
 	policy := policy_digest(fp, boot, req.max_steps, now, req.deadline_ms, 0)
 	s.identity = {run_id = req.run_id, definition = definition, policy = policy}
 	s.binding_fp = fp
@@ -331,12 +382,52 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		return
 	}
 	s.result_ctx = {host_fd = host_fd, device = device, identity = s.identity}
-	binding_bytes, bok := build_binding(header, boot, fp)
+	binding_bytes: [BINDING_BYTES]u8
+	bok: bool
+	if manifest_n > 0 {
+		binding_bytes, bok = build_binding_v2(header, boot, fp)
+	} else {
+		binding_bytes, bok = build_binding(header, boot, fp)
+	}
 	if !bok {
 		report_error(out, "internal_validate")
 		return
 	}
 	s.binding_bytes = binding_bytes
+	if manifest_n > 0 {
+		// Permanent short lock first, held through create publication; then
+		// the immutable manifest and the required initial empty history.
+		if r := write_immutable(host_fd, MODEL_LOCK_NAME, nil, device); r != .None {
+			set_store_error(out, r, .Stage)
+			return
+		}
+		lfd, lr := open_lock_file(host_fd, MODEL_LOCK_NAME, device)
+		if lr != .None {
+			set_store_error(out, lr, .Stage)
+			return
+		}
+		s.lock_fd = lfd
+		s.model_on = true
+		if r := lock_short(lfd, 500); r != .None {
+			set_store_error(out, r, .Acquire)
+			return
+		}
+		s.locked = true
+		if r := write_immutable(host_fd, MODEL_MANIFEST_NAME, manifest_bytes[:manifest_n], device); r != .None {
+			set_store_error(out, r, .Stage)
+			return
+		}
+		hist_bytes: [HISTORY_MAX]u8
+		hn := history_encode(s.identity, ms.History{}, hist_bytes[:])
+		if hn == 0 {
+			report_error(out, "internal_validate")
+			return
+		}
+		if r := write_immutable(host_fd, MODEL_HISTORY_NAME, hist_bytes[:hn], device); r != .None {
+			set_store_error(out, r, .Stage)
+			return
+		}
+	}
 	if r := write_immutable(host_fd, "source", s.source, device); r != .None {
 		set_store_error(out, r, .Stage)
 		return
@@ -352,6 +443,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	s.source = nil
 	s.binding = {plan = plan, identity = s.identity}
 	result, stamp := st.create(&s.owner, s.token, header, s.binding, s.ws_a)
+	model_unlock(s)
 	if result.status.reason == .Unknown_Commit {
 		handle_unknown(s, st.Stamp{}, result)
 		return
@@ -470,6 +562,14 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	s.identity = header.identity
 	s.header = header
 	s.result_ctx = {host_fd = host_fd, device = device, identity = s.identity}
+	if binding_is_v2(binding_buf[:]) {
+		// A required manifest that is missing or drifted fails closed even
+		// for status and safety-only recovery.
+		if r := model_open(s, fp); r != .None {
+			set_store_error(out, r, .Validate)
+			return
+		}
+	}
 	summary, iist := st.inspect(&s.owner, s.token, s.identity, 0, {})
 	if iist.reason != .None {
 		set_store_error(out, iist.reason, iist.phase)
@@ -506,6 +606,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		return
 	}
 	s.plan = plan
+	s.plan_mask = agent_mask(plan)
 	s.binding = {plan = plan, identity = s.identity}
 	head, stamp, rst := st.rebuild(
 		&s.owner, s.token, header, s.binding, summary.revision, summary.digest,
@@ -542,8 +643,17 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		sample, lost = current_sample(s)
 		have_sample = true
 		safety := safety_only(s, sample, lost)
-		fp_now := grant_fingerprint(true, req.grant)
-		grant_matches := req.has_grant && fr.grant_valid(&req.grant) && fp_now == fp
+		grant_matches: bool
+		if s.model_on {
+			// Fresh authority: the complete original group plus the one
+			// alternate must reproduce both sealed fingerprints.
+			grant_matches = req.has_grant && fr.grant_valid(&req.grant) &&
+				manifest_authorizes(&s.manifest, req.grant, req.allow_model)
+		} else {
+			fp_now := grant_fingerprint(true, req.grant)
+			grant_matches = req.has_grant && fr.grant_valid(&req.grant) && fp_now == fp &&
+				len(req.allow_model) == 0
+		}
 		if plan.agents == 0 && req.has_grant {
 			report_error(out, "denied")
 			return
@@ -563,6 +673,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		if grant_matches && plan.agents > 0 {
 			s.has_grant = true
 			s.grant = req.grant
+			if s.model_on {
+				s.alt_grant = req.grant
+				s.alt_grant.model = req.allow_model
+			}
 		}
 	}
 	if !make_pool(s, header.start_ms, header.deadline_ms) {
@@ -584,7 +698,17 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		report_error(out, "internal")
 		return
 	}
+	own_lock := s.model_on && !s.locked
+	if own_lock {
+		if r := model_lock(s); r != .None {
+			set_store_error(out, r, .Acquire)
+			return
+		}
+	}
 	rec, succ := st.recover(&s.owner, s.token, s.stamp, s.head, s.binding, sample, s.scratch)
+	if own_lock {
+		model_unlock(s)
+	}
 	if rec.status.reason == .Unknown_Commit {
 		handle_unknown(s, s.stamp, rec.commit)
 		return

@@ -6,7 +6,7 @@ import "core:sys/posix"
 // Read a selected journal without taking the writer lock or issuing a sync.
 // The borrowed root remains the caller's responsibility. final_check runs while
 // all store descriptors are pinned, immediately before the journal name check.
-committed :: proc(root: i32, id: u64, final_check: Cancel_Check = nil, ctx: rawptr = nil) -> (header: rs.Header, summary: Summary, status: Status) {
+committed :: proc(root: i32, id: u64, final_check: Cancel_Check = nil, ctx: rawptr = nil, observe: Observer = nil, observe_ctx: rawptr = nil, durable := false) -> (header: rs.Header, summary: Summary, status: Status) {
  status.phase = .Read
  name, valid := run_name(id)
  if root < 0 || !valid {status.reason = .Invalid; return}
@@ -48,8 +48,14 @@ committed :: proc(root: i32, id: u64, final_check: Cancel_Check = nil, ctx: rawp
  defer posix.close(posix.FD(fd))
  before, found := fd_metadata(fd)
  if !found {status.reason = .IO; return}
+ if durable {
+  // Anchoring callers publish durable state that names this revision, so
+  // the selected image and its directory entry must be durable first.
+  status.phase = .Sync
+  if r := sync_selected(fd, i32(dir)); r != .None {status.reason = r; return}
+ }
  status.phase = .Validate
- h, s, read_reason := validate_stream_prefixes_checked(fd, before.size, 0, {}, 0, nil, 0, nil, native_transfer)
+ h, s, read_reason := validate_stream_prefixes_checked(fd, before.size, 0, {}, 0, nil, 0, nil, native_transfer, nil, nil, observe, observe_ctx)
  if read_reason != .None {status.reason = read_reason; return}
  if h.identity.run_id != id {status.reason = .Identity_Mismatch; return}
  after, still_found := fd_metadata(fd)

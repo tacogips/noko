@@ -32,6 +32,10 @@ main :: proc() {
 	   (args[2] == "status" || args[2] == "cancel" || args[2] == "resume") {
 		os.exit(runhost.process_main(args[2], args[3:]))
 	}
+	// In-place model selection for durable runs (inspect | set).
+	if len(args) >= 3 && args[1] == "workflow" && args[2] == "model" {
+		os.exit(runhost.model_main(args[3:]))
+	}
 	if len(args) >= 4 && args[1] == "workflow" && args[2] == "run" && args[3] == "--store" {
 		os.exit(runhost.process_main(args[2], args[3:]))
 	}

@@ -8,6 +8,7 @@ package runhost
 // exposes a one-use launch decision, minted from the acknowledged Dispatch.
 
 import fr "../flowrun"
+import ms "../modelswitch"
 import rs "../runstate"
 import st "../runstore"
 import "core:mem"
@@ -166,10 +167,23 @@ do_append :: proc(
 	s: ^Session, sample: rs.Sample, command: rs.Command, record: rs.Record,
 ) -> (Adv, st.Commit_Result) {
 	prev := s.stamp
+	// Every journal write of a model-switch run is serialized with external
+	// requests by the short lock (never held across child IO). Dispatch
+	// already holds it from before its choice.
+	own_lock := s.model_on && !s.locked
+	if own_lock {
+		if r := model_lock(s); r != .None {
+			set_store_error(s.out, r, .Acquire)
+			return .Error, {}
+		}
+	}
 	result, successor := st.append(
 		&s.owner, s.token, s.stamp, s.head, s.binding, sample, command, record,
 		result_reader, &s.result_ctx, s.scratch,
 	)
+	if own_lock {
+		model_unlock(s)
+	}
 	if result.status.reason == .None {
 		old_head := s.head
 		s.head = s.scratch
@@ -585,6 +599,28 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	}
 	copy(s.input_copy[:], input)
 	input_copy := string(s.input_copy[:len(input)])
+	// Model choice is decided under the short lock before the Dispatch is
+	// sampled and proposed, and frozen for this key through join. A request
+	// anchored at or after the Dispatch revision can never alter it.
+	switched := s.model_on && kind == .Agent && s.has_grant
+	chosen := ms.Target.Base
+	dispatch_rev := s.head.revision + 1
+	model_locked := false
+	defer if model_locked {
+		model_unlock(s)
+	}
+	if switched {
+		if r := model_lock(s); r != .None {
+			set_store_error(out, r, .Acquire)
+			return false
+		}
+		model_locked = true
+		if r := model_load(s); r != .None {
+			set_store_error(out, r, .Validate)
+			return false
+		}
+		chosen = ms.choose(s.hist, key.ticket.step, dispatch_rev)
+	}
 	sample, lost := current_sample(s)
 	adv := advance(s, sample, {event = {op = .Dispatch, key = key}}, lost)
 	if adv == .Error || adv == .Unknown {
@@ -634,6 +670,26 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 		dispatch_revision = entry.dispatch_revision,
 		present = true,
 	}
+	// Slot capture: the chosen grant must still match its sealed fingerprint
+	// before the right can be consumed. The lock is released before any
+	// start; it is never held across child IO.
+	grant_ok := true
+	chosen_grant: ^fr.Grant
+	if switched {
+		if entry.dispatch_revision != dispatch_rev {
+			report_error(out, "internal")
+			return false
+		}
+		chosen_grant = &s.grant
+		if chosen == .Alternate {
+			chosen_grant = &s.alt_grant
+		}
+		grant_ok = grant_fingerprint(true, chosen_grant^) == manifest_fp(&s.manifest, chosen)
+	}
+	if model_locked {
+		model_unlock(s)
+		model_locked = false
+	}
 	// Pre-start ownership: inspect against the stamp and compare heads,
 	// recheck the root binding, then resample immediately before consuming.
 	summary, ist := st.inspect(&s.owner, s.token, s.identity, s.stamp.revision, s.stamp.digest)
@@ -643,7 +699,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	sample2, lost2 := current_sample(s)
 	_, rem_ok := fr.remaining_ms(s.head.header.start_ms, sample2.now_ms, s.head.header.deadline_ms)
 	rem_ok = rem_ok && sample2.now_ms >= s.head.last_ms
-	has_auth := kind != .Agent || (s.has_grant && fr.grant_valid(&s.grant))
+	has_auth := kind != .Agent || (s.has_grant && fr.grant_valid(&s.grant) && grant_ok)
 	obs := Start_Observation {
 		live_key = key,
 		has_live = true,
@@ -704,6 +760,9 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	grantp: ^fr.Grant
 	if s.has_grant {
 		grantp = &s.grant
+	}
+	if chosen_grant != nil {
+		grantp = chosen_grant
 	}
 	job, started := fr.effect_pool_begin(s.pool, eff, grantp)
 	if !started {
