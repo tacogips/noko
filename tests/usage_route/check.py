@@ -43,6 +43,9 @@ def check_mutations(stderr, golden, suffix=b''):
         key, value = field.split(b'=', 1)
         replacement = b'?' if value != b'?' else b'0'
         mutations.append(golden.replace(key + b'=' + value, key + b'=' + replacement, 1))
+        if value != b'?':
+            # A reported count changed to another count is not a missing field.
+            mutations.append(golden.replace(key + b'=' + value, key + b'=' + value + b'1', 1))
     for left, right in zip(fields[3:-1], fields[4:]):
         mutations.append(golden.replace(left + b' ' + right, right + b' ' + left, 1))
     # Reproducible ordering exercises every field and adjacent ordering control.

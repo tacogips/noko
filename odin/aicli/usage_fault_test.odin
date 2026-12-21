@@ -10,13 +10,20 @@ USAGE_ARGS := []string{"ai", "run", "--usage", "--authorize-launch", "--claude",
 
 @(test)
 test_usage_execute_rejects_unverified_and_cancelled :: proc(t: ^testing.T) {
-	for scenario in 0..<4 {
+	for scenario in 0..<5 {
 		p := new_probe()
+		// A leaked line would show this nonzero input, so its absence is meaningful.
+		p.outcome.usage = agent.Usage{present = {.Input}, input_tokens = 9}
 		switch scenario {
 		case 0: p.cancel_on_run = true
 		case 1: p.outcome.evidence = {}
 		case 2: p.outcome.cleanup_failed = true
 		case 3: p.outcome.usage = agent.Usage{present = {.Cost_USD}, cost_usd = -1}
+		case 4:
+			// A provider error that carries a usage sample must not publish it.
+			p.outcome.stop = .Absent
+			p.outcome.turn_completed = false
+			p.outcome.unknown_outcome = true
 		}
 		code := execute(USAGE_ARGS, host_of(&p), context.allocator)
 		testing.expect(t, code != 0)
@@ -57,6 +64,22 @@ test_usage_zero_is_distinct_from_unknown :: proc(t: ^testing.T) {
   testing.expect(t, contains(line, "cost_usd=0.000000000"))
   testing.expect_value(t, m.stop, Stop.Completed)
  }
+}
+
+@(test)
+test_usage_line_requires_opt_in_and_keeps_missing_unknown :: proc(t: ^testing.T) {
+ plain := []string{"ai", "run", "--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--", "hello"}
+ p := new_probe()
+ p.outcome.usage = agent.Usage{present = {.Input}, input_tokens = 9}
+ testing.expect_value(t, execute(plain, host_of(&p), context.allocator), 0)
+ testing.expect_value(t, out_of(&p), "answer\n")
+ testing.expect_value(t, err_of(&p), "")
+ testing.expect_value(t, p.err_writes, 0)
+
+ q := new_probe()
+ testing.expect_value(t, execute(USAGE_ARGS, host_of(&q), context.allocator), 0)
+ testing.expect_value(t, err_of(&q), "noko: claude usage serial=1 input=? output=? cached=? total=? reasoning=? window=? cost_usd=?\n")
+ testing.expect_value(t, q.err_writes, 1)
 }
 
 @(test)

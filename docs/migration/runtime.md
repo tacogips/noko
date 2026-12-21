@@ -102,12 +102,17 @@ confinement policy that this route does not provide.
 The local `noko ai run --usage` route reports the final selected usage snapshot
 on stderr before attempting the answer. Usage reporting is opt-in; existing Codex progress and terminal status remain independent of that flag. Absent fields are
 shown as unknown, independently of fields explicitly reported as zero. The
-usage-route task covers offline CLI snapshots and settlement unit tests, but
-full acceptance remains open: production decision replay with seed 5162887 (the seeded Quint invariant check is present but is not production replay),
-field-specific replay mutations, and the remaining negative and IO controls
-still require implementation and external verification. The CLI golden controls use
-seed 5162887 to order field and adjacent-order mutations, with pristine checks
-before and after; this does not replace production decision replay.
+usage-route task covers offline CLI snapshots, settlement and IO unit tests and
+production decision replay. `tests/usage_route/replay/check.py` exports the
+directed Quint witnesses and 100 traces from seed 5162887, and replays them
+through `tests/usage_route/replay_runner` with the real aicli decisions in the
+debug and speed builds. It corrupts each expected field in both groups, corrupts
+each directed witness alone, requires the first diagnostic to name that step and
+field, and checks that the pristine file is unchanged and still replays. It also
+rejects a seed that differs between the task body and the CLI controls. The CLI
+golden controls use the same seed to order field, value and adjacent-order
+mutations. Acceptance stays open until the proof node records a passing
+`test:usage-route` run with its log.
 
 ### R5. Work, memory and delivery
 
