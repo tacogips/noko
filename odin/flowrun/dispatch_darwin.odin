@@ -135,6 +135,45 @@ remove_child :: proc(path: string) -> bool {
 	return remove_tree_at(parent, cstring(raw_data(nbuf[:])), 0)
 }
 
+// Authenticates one adapter callback. The bind lives on the worker stack and
+// carries the token the worker began with, so a callback after slot reuse or
+// retirement is rejected by job_start_accept.
+@(private)
+Start_Bind :: struct {
+	job:   ^Job,
+	token: u64,
+}
+
+@(private)
+start_accepted :: proc(ctx: rawptr) {
+	b := (^Start_Bind)(ctx)
+	if b != nil {
+		_ = job_start_accept(b.job, b.token)
+	}
+}
+
+// Authenticates one adapter event for the typed evidence sink. The bind lives on
+// the worker stack with the token the worker began with. Only the class and the
+// text length leave this procedure, and the event is always accepted so that
+// observing it never changes the turn.
+@(private)
+evidence_emit :: proc(ctx: rawptr, event: agent.Event) -> bool {
+	b := (^Start_Bind)(ctx)
+	if b == nil || b.job == nil || b.job.evidence.emit == nil || b.token == 0 || job_token(b.job) != b.token {
+		return true
+	}
+	class := Event_Class.Other
+	switch event.kind {
+	case .TextDelta: class = .Output
+	case .ResponseSnapshot: class = .Snapshot
+	case .Warning: class = .Warning
+	case .Usage: class = .Usage
+	case .ThinkingDelta, .PermissionDenied: class = .Other
+	}
+	b.job.evidence.emit(b.job.evidence.ctx, b.token, class, u64(len(event.text)))
+	return true
+}
+
 // Run one authorized dispatch. The caller maps the outcome and frees it.
 // On a refusal before launch the outcome carries the adapter reason, or
 // `.Failed` status is derived by the caller through map_outcome; a local
@@ -166,9 +205,24 @@ run_grant_step :: proc(
 	if is_protocol && (!g.child_per_dispatch || g.effort_medium) {
 		return {}, false
 	}
+	// A protocol step cannot report start or evidence, so a monitored job refuses it.
+	if is_protocol && (job.start_sink.emit != nil || job.evidence.emit != nil) {
+		return {}, false
+	}
 	// The protocol model is the operator's exact grant: the standalone model
 	// when bound, otherwise the durable profile model. Never both, never authored.
 	proto_model := g.standalone.model if g.standalone.active else g.model
+	// Legacy jobs have no sink and keep a nil callback.
+	bind := Start_Bind{job = job, token = job_token(job)}
+	start: adapter.Start_Sink
+	if job.start_sink.emit != nil {
+		start = adapter.Start_Sink{ctx = &bind, started = start_accepted}
+	}
+	// Legacy jobs keep the empty event sink.
+	events: agent.Event_Sink
+	if job.evidence.emit != nil {
+		events = agent.Event_Sink{ctx = &bind, emit = evidence_emit}
+	}
 	home := g.home
 	cbuf: [posix.PATH_MAX]u8
 	created := false
@@ -204,8 +258,8 @@ run_grant_step :: proc(
 	case .Claude_Code:
 		auth := adapter.authorize(identity, .Claude_Code, .Deny_All)
 		env := [2]agent.Env_Entry{{"HOME", home}, {"PATH", CHILD_PATH}}
-		launch := adapter.Launch{executable = g.executable, working_dir = g.working_dir, env = env[:]}
-		return adapter.run_claude_step(step, &auth, launch, limits, {}, cancel, a), true
+		launch := adapter.Launch{on_start = start, executable = g.executable, working_dir = g.working_dir, env = env[:]}
+		return adapter.run_claude_step(step, &auth, launch, limits, events, cancel, a), true
 	case .Codex:
 		if !adapter.validate_codex_paths(g.executable, g.working_dir, home) {
 			return {}, false
@@ -213,19 +267,20 @@ run_grant_step :: proc(
 		auth := adapter.authorize(identity, .Codex, .Deny_All)
 		env := [2]agent.Env_Entry{{"HOME", home}, {"CODEX_HOME", home}}
 		launch := adapter.Launch {
+			on_start        = start,
 			trusted_profile = true,
 			executable      = g.executable,
 			working_dir     = g.working_dir,
 			env             = env[:],
 		}
-		return adapter.run_codex_step(step, &auth, launch, limits, {}, cancel, a), true
+		return adapter.run_codex_step(step, &auth, launch, limits, events, cancel, a), true
 	case .Antigravity:
 		if g.standalone.active && !standalone_agy_paths_ok(g.executable, g.working_dir, home) {
 			return {}, false
 		}
 		auth := adapter.authorize_antigravity(identity, g.model)
-		launch := adapter.Launch{executable = g.executable, working_dir = g.working_dir, scratch_root = home}
-		return adapter.run_antigravity_step(step, &auth, launch, limits, {}, cancel, a), true
+		launch := adapter.Launch{on_start = start, executable = g.executable, working_dir = g.working_dir, scratch_root = home}
+		return adapter.run_antigravity_step(step, &auth, launch, limits, events, cancel, a), true
 	case .Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp:
 		// The exclusive child must be a private empty directory before launch.
 		if !adapter.validate_protocol_paths(g.executable, g.working_dir, home) {

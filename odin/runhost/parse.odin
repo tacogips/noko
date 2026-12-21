@@ -8,6 +8,7 @@ package runhost
 
 import fr "../flowrun"
 import ms "../modelswitch"
+import rp "../runprogress"
 import "core:unicode/utf8"
 
 @(private)
@@ -116,7 +117,19 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 	}
 	req.run_id = id
 	rest := tail[4:]
+	progress_buf: [32]string
+	if op == .Run {
+		stripped, pr, pok := strip_progress(rest, &progress_buf)
+		if !pok {
+			return {}, .Usage
+		}
+		rest = stripped
+		req.progress = pr
+	}
 	if (op == .Run || op == .Resume) && contains_profile_flag(rest) {
+		if req.progress.enabled {
+			return {}, .Usage // profiles are an unsupported opt-in combination
+		}
 		return parse_profile_grants(req, rest)
 	}
 	// The one authorized alternate model is carried by --allow-model and
@@ -208,6 +221,15 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 				return {}, .Usage
 			}
 			req.allow_model = allow
+		}
+		if req.progress.enabled {
+			// A monitored agent turn needs a grant. Model switching is unsupported.
+			if !req.has_grant || len(allow) != 0 {
+				return {}, .Usage
+			}
+			if _, st := rp.request_policy(req.progress.stall_s, req.progress.replacements, req.deadline_ms); st != .Ok {
+				return {}, .Usage
+			}
 		}
 		return req, .Ok
 	}

@@ -44,6 +44,8 @@ Run :: struct {
 	prompt_diag:  Diag,
 	prompt_stop:  Stop_Class,
 	close_diag:   Diag,
+	on_start:     Start_Sink,
+	start_fired:  bool,
 }
 
 // agent.run_turn, or a stand-in in tests.
@@ -184,6 +186,12 @@ wrap_inner_emit :: proc(ctx: rawptr, event: agent.Event) -> bool {
 	if !machine_event(&r.m, event.kind, u64(len(event.text))) {
 		return false
 	}
+	if !r.start_fired {
+		r.start_fired = true
+		if r.on_start.started != nil {
+			r.on_start.started(r.on_start.ctx)
+		}
+	}
 	if r.core_sink.emit == nil {
 		return true
 	}
@@ -303,6 +311,7 @@ run_step_core :: proc(
 	r.route = step.route
 	r.host_sink = sink
 	r.host_cancel = cancel
+	r.on_start = launch.on_start
 	r.clock = clock
 	if clock.now_ms == nil {
 		r.origin = time.tick_now()

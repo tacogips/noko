@@ -9,11 +9,18 @@ Identity :: struct {
 	definition, policy: [32]u8,
 }
 
+// A monitored header is a separate activation mode sealed in the header bytes.
+// Stall handling then belongs to the recovery watchdog and Replace_Reserve is
+// admitted. Legacy headers leave it clear and keep the Stalled freeze.
 Header :: struct {
 	identity: Identity,
 	limit: u32,
 	start_ms, deadline_ms, stall_ms: u64,
+	monitored: bool,
 }
+
+// Replacement attempts a monitored run may add beyond one attempt per ticket.
+MAX_REPLACEMENTS :: 32
 
 Key :: struct {
 	identity: Identity,
@@ -45,7 +52,7 @@ header_valid :: proc "contextless" (h: Header) -> bool {
 	return h.identity.run_id != 0 && h.identity.definition != [32]u8{} &&
 	       h.identity.policy != [32]u8{} && h.limit > 0 && h.limit <= fr.MAX_BUDGET &&
 	       h.deadline_ms > 0 && h.deadline_ms <= fr.MAX_DEADLINE_MS &&
-	       h.stall_ms <= fr.MAX_DEADLINE_MS
+	       h.stall_ms <= fr.MAX_DEADLINE_MS && (!h.monitored || h.stall_ms != 0)
 }
 
 // Shape checks alone confer no authority. The scheduler and the committed
@@ -84,7 +91,7 @@ decide_priority :: proc "contextless" (
 	for entry in entries {
 		if entry.phase != .Dispatched {continue}
 		if recovering && result.priority == .Proceed {result.priority = .Ambiguous}
-		if h.stall_ms == 0 || now < entry.last_progress_ms ||
+		if h.stall_ms == 0 || h.monitored || now < entry.last_progress_ms ||
 		   now - entry.last_progress_ms < h.stall_ms {continue}
 		if result.priority != .Stalled || entry.key.ticket.serial < result.decisive.ticket.serial {
 			result = {priority = .Stalled, decisive = entry.key}

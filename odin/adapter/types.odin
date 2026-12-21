@@ -354,8 +354,18 @@ Step :: struct {
 	requested:     bit_set[Feature;u16], // set by the host decoder; must be empty
 }
 
+// Optional one-shot callback. The adapter calls it once, from the stepping
+// thread, at the first driver event the machine accepts. That event proves the
+// child process runs and the request was accepted. Admission and dispatch never
+// call it. A nil proc means no callback.
+Start_Sink :: struct {
+	ctx:     rawptr,
+	started: proc(ctx: rawptr),
+}
+
 // Host-owned, trusted. Borrowed through return.
 Launch :: struct {
+	on_start: Start_Sink,
 	trusted_profile: bool, // host acknowledges the Codex workspace and profile
 	executable:  string, // absolute path, never a bare name
 	working_dir: string, // absolute path

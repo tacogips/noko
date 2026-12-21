@@ -58,6 +58,7 @@ Binding_Kind :: enum u8 {
 	Ordinary,
 	Model,
 	Profile,
+	Monitored, // NOKOHST4 only: legacy policy contract, never a plan binding
 }
 
 Binding_Info :: struct {
@@ -80,6 +81,8 @@ binding_class :: proc(bytes: []u8) -> (kind: Binding_Kind, version: Policy_Versi
 		return .Model, .Legacy
 	case BINDING_MAGIC_V3:
 		return .Profile, .Legacy
+	case BINDING_MAGIC_V4:
+		return .Monitored, .Legacy
 	case BINDING_MAGIC_PLAN:
 		return .Ordinary, .Plan_1
 	case BINDING_MAGIC_PLAN_MODEL:
@@ -135,6 +138,9 @@ decode_binding_info :: proc(bytes: []u8) -> (info: Binding_Info, ok: bool) {
 	}
 	h, boot, fp, dok := decode_binding(bytes)
 	if !dok {
+		return {}, false
+	}
+	if (kind == .Monitored) != h.monitored {
 		return {}, false
 	}
 	return {header = h, boot = boot, fingerprint = fp, kind = kind, version = version}, true

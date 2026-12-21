@@ -199,14 +199,16 @@ record_body_rejects_all_unknown_tags_and_lengths :: proc(t: ^testing.T) {
  body: [1042]u8
  offsets := [12]int{96, 201, 202, 455, 492, 533, 570, 575, 576, 677, 0, 0}
  // Operation tags 0..6 are the original v1 set. Park 7, AnswerTrue 8 and
- // AnswerFalse 9 extend it (R2-F2). Tag 10 and above stay corrupt.
+ // AnswerFalse 9 extend it (R2-F2). Replace_Reserve is 12. The gap 10, 11 and
+ // everything above 12 stay corrupt.
  maxima := [12]u8{9, 7, 5, 4, 10, 4, 10, 1, 2, 10, 0, 0}
  for j in 0..<10 {
   for value in 0..<256 {
    candidate := body
    candidate[offsets[j]] = u8(value)
    _, ok := read_record_body(candidate[:])
-   testing.expect(t, ok == (value <= int(maxima[j])))
+   want := value <= int(maxima[j]) || (j == 0 && value == 12)
+   testing.expect(t, ok == want)
   }
  }
  for n in 0..<1042 {

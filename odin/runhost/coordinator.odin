@@ -168,6 +168,15 @@ do_append :: proc(
 	s: ^Session, sample: rs.Sample, command: rs.Command, record: rs.Record,
 ) -> (Adv, st.Commit_Result) {
 	prev := s.stamp
+	// A monitored run publishes the evidence entry for this record, after its
+	// engine image is synced, before the journal append. A failure authorizes
+	// nothing and leaves only an unselected entry.
+	if s.progress_on {
+		if r := progress_pre_append(s, sample, record); r != .None {
+			set_store_error(s.out, r, .Stage)
+			return .Error, {}
+		}
+	}
 	// Every journal write of a model-switch run is serialized with external
 	// requests by the short lock (never held across child IO). Dispatch
 	// already holds it from before its choice.
@@ -190,6 +199,12 @@ do_append :: proc(
 		s.head = s.scratch
 		s.scratch = old_head
 		s.stamp = successor
+		if s.progress_on {
+			if r := progress_post_append(s); r != .None {
+				set_store_error(s.out, r, .Acknowledge)
+				return .Error, result
+			}
+		}
 		if reason := publish_receipt(s); reason != .None {
 			set_store_error(s.out, reason, .Acknowledge)
 			return .Error, result
@@ -200,7 +215,7 @@ do_append :: proc(
 		case .Complete: hit_barrier(s, .After_Receipt_Commit)
 		case .Park: hit_barrier(s, .After_Park)
 		case .Answer_True, .Answer_False: hit_barrier(s, .After_Answer)
-		case .Poll, .Progress, .Stop, .Recover:
+		case .Poll, .Progress, .Stop, .Recover, .Replace_Reserve:
 		}
 		return .Committed, result
 	}
@@ -507,6 +522,14 @@ drive :: proc(s: ^Session, out: ^Report) {
 				fr.effect_pool_join(s.pool, job)
 				continue
 			}
+			if s.progress_on && s.mon.live.active && s.mon.live.job == job {
+				// The monitored worker is joined, confirmed and settled by the
+				// progress bridge. It never takes the legacy path.
+				if !mon_settle(s, slot_idx) {
+					return
+				}
+				continue
+			}
 			env := s.slots[slot_idx].env
 			fr.effect_pool_join(s.pool, job)
 			data: []u8
@@ -555,6 +578,15 @@ drive :: proc(s: ^Session, out: ^Report) {
 			continue
 		}
 		if has_dispatched {
+			// A monitored worker is sampled before anything else is reserved.
+			if s.progress_on {
+				if !mon_poll(s) {
+					return
+				}
+				if is_terminal(s) {
+					continue
+				}
+			}
 			// Reserve while capacity permits (a fanout batch may still
 			// open its next item beside a live sibling) before polling.
 			rsample, rlost := current_sample(s)
@@ -665,16 +697,44 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 		chosen = ms.choose(s.hist, key.ticket.step, dispatch_rev)
 	}
 	sample, lost := current_sample(s)
-	adv := advance(s, sample, {event = {op = .Dispatch, key = key}}, lost)
+	// A monitored agent turn claims in the engine and dispatches in one record.
+	// Without a grant (safety-only resume) the legacy dispatch withholds the start.
+	monitored := s.progress_on && kind == .Agent && s.has_grant
+	claim := Claim_Kind.Launch
+	adv: Adv
+	if monitored {
+		adv, claim = mon_dispatch(s, key, input_copy, sample, lost)
+	} else {
+		adv = advance(s, sample, {event = {op = .Dispatch, key = key}}, lost)
+	}
 	if adv == .Error || adv == .Unknown {
 		return false
 	}
 	if is_terminal(s) {
 		return true // the wait loop reports the terminal view
 	}
-	if adv != .Committed {
+	if claim == .Denied {
+		// A denied claim commits nothing and mints no right. The run stops.
+		sample_d, lost_d := current_sample(s)
+		stop_adv := advance(s, sample_d, {event = {op = .Stop, reason = .Internal}}, lost_d)
+		if stop_adv == .Error || stop_adv == .Unknown {
+			return false
+		}
+		if !is_terminal(s) {
+			report_error(out, "internal")
+			return false
+		}
+		return true
+	}
+	if adv != .Committed || claim == .Failed {
 		report_error(out, "internal")
 		return false
+	}
+	if claim == .No_Launch {
+		// Local overflow: the claim is recorded and nothing is ever launched.
+		sample_f, lost_f := current_sample(s)
+		fadv := advance(s, sample_f, {event = {op = .Complete, key = key, outcome = .Failed}}, lost_f)
+		return fadv != .Error && fadv != .Unknown
 	}
 	// Locate the live Dispatched entry at this dispatch revision.
 	entry: rs.Active
@@ -820,7 +880,16 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	if chosen_grant != nil {
 		grantp = chosen_grant
 	}
-	job, started := fr.effect_pool_begin(s.pool, eff, grantp)
+	job: ^fr.Job
+	started: bool
+	if monitored {
+		// Fresh token and fresh evidence ring for exactly this attempt. Only the
+		// one worker is started, the pool itself is never stopped for it.
+		start_sink, evidence_sink := mon_sinks(s, gen, key)
+		job, started = fr.effect_pool_begin_evidence(s.pool, eff, grantp, start_sink, evidence_sink)
+	} else {
+		job, started = fr.effect_pool_begin(s.pool, eff, grantp)
+	}
 	if !started {
 		// A definite no-start consumes the ticket as Internal, never retried.
 		sample3, lost3 := current_sample(s)
@@ -840,6 +909,9 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 			dispatch_revision = entry.dispatch_revision,
 		},
 		right = right,
+	}
+	if monitored {
+		mon_bind(s, slot_idx, job, s.slots[slot_idx].env)
 	}
 	return true
 }

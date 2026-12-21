@@ -129,12 +129,21 @@ settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8
 	return true
 }
 
+// Strict wire set: 0-9 legacy and 12 Replace_Reserve. The reserved gap 10, 11
+// never enters, so a forged enum value cannot pass a bound check.
+operation_known :: proc "contextless" (op: Operation) -> bool {
+	return u8(op) <= u8(Operation.Answer_False) || op == .Replace_Reserve
+}
+
 @(private)
-check_command :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
-	if u8(c.op) > u8(Operation.Answer_False) || u8(c.outcome) > u8(Outcome.Lost) ||
+check_command ::proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
+	if !operation_known(c.op) || u8(c.outcome) > u8(Outcome.Lost) ||
 	   u8(c.reason) > u8(Stop_Reason.Exhausted) {return 0, .Invalid}
 	if (c.op == .Stop) != (c.reason != .None) || (c.op == .Complete) != (c.outcome != .None) ||
 	   (c.reason == .Exhausted && (!replay || s.revision != MAX_REVISION-1)) {return 0, .Invalid}
+	if c.op == .Replace_Reserve && (!s.header.monitored || c.outcome != .None || c.reason != .None) {
+		return 0, .Invalid
+	}
 	if c.op == .Park || c.op == .Answer_True || c.op == .Answer_False {
 		if len(c.payload) != 0 {return 0, .Invalid}
 		i, ok := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], c.key, .Reserved)
@@ -144,7 +153,7 @@ check_command :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -
 		} else if !wait_may_answer(s, c.key) {return 0, .Stale}
 		return i, .Prepared
 	}
-	if c.op == .Dispatch || c.op == .Progress || c.op == .Complete {
+	if c.op == .Dispatch || c.op == .Progress || c.op == .Complete || c.op == .Replace_Reserve {
 		want := Active_Phase.Reserved if c.op == .Dispatch else Active_Phase.Dispatched
 		i, ok := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], c.key, want)
 		if !ok {return 0, .Stale}
@@ -233,7 +242,23 @@ propose :: proc(
 				r.issued_count = u32(s.active_n)
 				for e, j in next[:s.active_n] {r.issued[j] = e.key}
 			}
-		case .Dispatch:
+		case .Replace_Reserve:
+				// Keep the logical ticket and its single scheduler claim. The
+				// fresh attempt is strictly higher than every attempt so far
+				// and stays within the header bound. A ticket with an accepted
+				// receipt is never replaced.
+				old := s.active[i]
+				high := s.highest_attempt + 1
+				if s.receipts[old.key.ticket.serial-1].disposition != .Absent {return {status = .Stale}}
+				if high > u64(s.header.limit) + MAX_REPLACEMENTS || revision >= MAX_REVISION-1 {
+					return {status = .Idle}
+				}
+				key := Key{expected, old.key.ticket, high}
+				s.highest_attempt = high
+				s.active[i] = {key = key, reservation_revision = r.revision}
+				r.issued[0] = key
+				r.issued_count = 1
+			case .Dispatch:
 			s.active[i].phase = .Dispatched
 			s.active[i].dispatch_revision = r.revision
 			s.active[i].last_progress_ms = tick.now_ms

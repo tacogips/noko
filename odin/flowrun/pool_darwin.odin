@@ -103,6 +103,7 @@ Effect_Pool :: struct {
 	a:          mem.Allocator,
 	grant_copies: [MAX_CONCURRENCY]Grant,
 	inputs:     [MAX_CONCURRENCY][MAX_JOINED_BYTES]u8,
+	last_token: u64, // last token handed to a begin, never reused
 }
 
 // Allocate the stable backing Runner. now_fn/now_ctx optionally supply the
@@ -153,7 +154,24 @@ effect_pool_destroy :: proc(pool: ^Effect_Pool) {
 // before the worker starts; the caller's grant strings are borrowed only
 // for the pool lifetime. False means no worker was created.
 effect_pool_begin :: proc(pool: ^Effect_Pool, eff: Effect, grant: ^Grant) -> (^Job, bool) {
-	if pool == nil || pool.rn == nil || !grant_valid(grant) {
+	return effect_pool_begin_monitored(pool, eff, grant, {})
+}
+
+// Begin one agent effect with a fresh job token and an optional Started sink.
+// The sink emits once, at the first accepted driver callback, never at
+// dispatch. A nil sink keeps the legacy behavior. The token is job_token(job)
+// until the slot is joined.
+effect_pool_begin_monitored :: proc(pool: ^Effect_Pool, eff: Effect, grant: ^Grant, sink: Start_Sink) -> (^Job, bool) {
+	return effect_pool_begin_evidence(pool, eff, grant, sink, {})
+}
+
+// As effect_pool_begin_monitored, with an optional typed evidence sink that the
+// adapter event stream feeds from the worker thread. A nil sink keeps the
+// adapter's empty event sink.
+effect_pool_begin_evidence :: proc(
+	pool: ^Effect_Pool, eff: Effect, grant: ^Grant, sink: Start_Sink, evidence: Evidence_Sink,
+) -> (^Job, bool) {
+	if pool == nil || pool.rn == nil || !grant_valid(grant) || pool.last_token == max(u64) {
 		return nil, false
 	}
 	if len(eff.input) > MAX_JOINED_BYTES {
@@ -180,12 +198,16 @@ effect_pool_begin :: proc(pool: ^Effect_Pool, eff: Effect, grant: ^Grant) -> (^J
 		job.usage = {}
 		job.recovery = false
 		job.eff = eff2
+		job_reset_monitor(job, pool.last_token + 1, sink)
+		job.evidence = evidence
 		if !host_start(&pool.rc, job) {
+			job_retire_monitor(job)
 			job.used = false
 			job.verified = false
 			job.grant = nil
 			return nil, false
 		}
+		pool.last_token += 1
 		return job, true
 	}
 	return nil, false
@@ -215,13 +237,30 @@ effect_pool_request_stop :: proc(pool: ^Effect_Pool) {
 	}
 }
 
+// True once the permanent pool stop was requested. A per-job stop never sets it.
+effect_pool_stopped :: proc(pool: ^Effect_Pool) -> bool {
+	return pool != nil && pool.rn != nil && intrinsics.atomic_load_explicit(&pool.rn.stop, .Acquire) != 0
+}
+
+// Stop one attempt. The drain window runs first, then the cancel poll forces.
+// A zero drain forces at once. The token must be the one the begin returned.
+// The pool flag and every other job stay untouched.
+effect_pool_stop_job :: proc(pool: ^Effect_Pool, job: ^Job, token, drain_ms: u64) -> Stop_Result {
+	if pool == nil || pool.rn == nil {
+		return .Bad_Request
+	}
+	return job_request_stop(job, token, pool_now(&pool.rc), drain_ms)
+}
+
 // Join one started job exactly once and retire its slot. The outcome fields
-// remain readable after return until the slot is begun again.
+// remain readable after return until the slot is begun again. The token dies
+// at the join, so a late callback or stop for it is stale.
 effect_pool_join :: proc(pool: ^Effect_Pool, job: ^Job) {
 	if pool == nil || job == nil || !job.used {
 		return
 	}
 	host_join(&pool.rc, job)
+	job_retire_monitor(job)
 	job.used = false
 }
 
@@ -235,6 +274,7 @@ effect_pool_drain :: proc(pool: ^Effect_Pool) {
 		j := &pool.rn.jobs[k]
 		if j.used {
 			host_join(&pool.rc, j)
+			job_retire_monitor(j)
 			j.used = false
 		}
 		j.usage = {}

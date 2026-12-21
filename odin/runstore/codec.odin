@@ -29,7 +29,7 @@ hash_bytes :: proc (data: []u8) -> Digest {
 encode_header :: proc (h: rs.Header) -> (out: [HEADER_BYTES]u8, ok: bool) {
 	if !rs.header_valid(h) {return {}, false}
 	copy(out[0:8], transmute([]u8)string("NOKORUN1"))
-	put_le(out[8:10], 1)
+	put_le(out[8:10], h.monitored ? HEADER_VERSION_MONITORED : 1)
 	put_le(out[10:12], FRAME_BYTES)
 	put_le(out[12:20], h.identity.run_id)
 	for b, i in h.identity.definition {out[20+i] = b}
@@ -46,7 +46,8 @@ encode_header :: proc (h: rs.Header) -> (out: [HEADER_BYTES]u8, ok: bool) {
 // No partial header escapes on failure.
 decode_header :: proc (bytes: []u8) -> (h: rs.Header, ok: bool) {
 	if len(bytes) != HEADER_BYTES || string(bytes[:8]) != "NOKORUN1" ||
-	   get_le(bytes[8:10]) != 1 || get_le(bytes[10:12]) != FRAME_BYTES {return {}, false}
+	   (get_le(bytes[8:10]) != 1 && get_le(bytes[8:10]) != HEADER_VERSION_MONITORED) ||
+	   get_le(bytes[10:12]) != FRAME_BYTES {return {}, false}
 	digest := hash_bytes(bytes[:112])
 	for b, i in digest {if b != bytes[112+i] {return {}, false}}
 	h.identity.run_id = get_le(bytes[12:20])
@@ -56,6 +57,7 @@ decode_header :: proc (bytes: []u8) -> (h: rs.Header, ok: bool) {
 	h.start_ms = get_le(bytes[88:96])
 	h.deadline_ms = get_le(bytes[96:104])
 	h.stall_ms = get_le(bytes[104:112])
+	h.monitored = get_le(bytes[8:10]) == HEADER_VERSION_MONITORED
 	if !rs.header_valid(h) {return {}, false}
 	return h, true
 }

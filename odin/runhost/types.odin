@@ -95,6 +95,8 @@ Request :: struct {
 	profiles:      [ms.MAX_PROFILES]Profile_Arg,
 	catalog:       ms.Catalog,
 	profile:       ms.Profile_ID, // Model_Set: --profile ID
+	// Run only. Zero value means no stall policy was requested.
+	progress:      Progress_Request,
 }
 
 Parse_Kind :: enum u8 {

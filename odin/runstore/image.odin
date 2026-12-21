@@ -93,6 +93,11 @@ canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Head
 	switch e.op {
 	case .Reserve, .Stop, .Poll, .Recover:
 		if e.key != (rs.Key{}) {return false}
+	case .Replace_Reserve:
+		// Only a monitored header admits it. One old key and one fresh
+		// successor of the same logical ticket with a higher attempt.
+		if !header.monitored || !canonical_key(e.key, header, revision) || record.issued_count != 1 ||
+		   record.issued[0].ticket != e.key.ticket || record.issued[0].attempt <= e.key.attempt {return false}
 	case .Dispatch, .Progress, .Complete, .Park, .Answer_True, .Answer_False:
 		if !canonical_key(e.key, header, revision) {return false}
 	case: return false

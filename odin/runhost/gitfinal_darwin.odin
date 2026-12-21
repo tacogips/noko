@@ -207,6 +207,8 @@ gf_rebuild :: proc(s: ^Session, id: u64, revision: u64, digest: [32]u8) -> st.Re
 	if n != BINDING_BYTES {return .Corrupt}
 	info, pin, vreason := verify_binding(s.host_fd, s.device, binding_buf[:])
 	if vreason != .None {return vreason}
+	// Monitored runs are not finalized by this reader; refuse before any state.
+	if info.kind == .Monitored {return .Corrupt}
 	header, boot, fp := info.header, info.boot, info.fingerprint
 	if header.identity.run_id != id {return .Identity_Mismatch}
 	if stored, has := pin.?; has {

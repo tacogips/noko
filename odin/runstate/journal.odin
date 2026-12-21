@@ -35,8 +35,16 @@ Terminal :: struct {
 	uncertain_count: u32,
 }
 
-// Park and the two answers are wire tags 7, 8 and 9 (see wait.odin).
-Operation :: enum u8 {Reserve, Dispatch, Progress, Complete, Stop, Poll, Recover, Park, Answer_True, Answer_False}
+// Park and the two answers are wire tags 7, 8 and 9 (see wait.odin). Tags 10
+// and 11 are reserved for Reconcile and Loss of another checkout and are never
+// accepted here.
+// Replace_Reserve (12) is the monitored-only edge from a Dispatched entry to a
+// Reserved successor of the same logical ticket. The key names the old
+// attempt and the record issues the new one. Legacy headers reject it.
+Operation :: enum u8 {
+	Reserve, Dispatch, Progress, Complete, Stop, Poll, Recover, Park, Answer_True, Answer_False,
+	Replace_Reserve = 12,
+}
 Outcome :: enum u8 {None, Success, Failed, Internal, Out_Of_Memory, Cancelled, Timeout, Lost}
 Stop_Reason :: enum u8 {None, Cancel, Clock_Lost, Internal, Out_Of_Memory, Exhausted}
 

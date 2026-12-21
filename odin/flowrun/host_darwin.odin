@@ -379,6 +379,7 @@ agent_job :: proc(job: ^Job, a: mem.Allocator) {
 	}
 
 	status := map_outcome(&outcome)
+	job.scalars = scalars_of(&outcome)
 	usage_capture(job, g, job.eff.ticket, &outcome)
 	if status == .Ok {
 		job_complete(job, .Ok, bytes_of(outcome.result_text))
@@ -513,6 +514,7 @@ agent_job_run :: proc(rec: ^Agent_Rec) {
 		return
 	}
 	status := map_outcome(&outcome)
+	job.scalars = scalars_of(&outcome)
 	usage_capture(job, g, rec.effect.ticket, &outcome)
 	if status == .Ok {
 		rec_complete(rec, .Ok, bytes_of(outcome.result_text))

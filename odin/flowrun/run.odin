@@ -103,6 +103,206 @@ Job :: struct {
 	recovery: bool, // set only by a successful recovery substitution
 	out:    [MAX_TEXT_BYTES]u8,
 	handle: rawptr, // host owned (thread record)
+	// Monitored jobs only. Zero values keep every legacy path unchanged.
+	token:       u64, // atomic: fresh nonzero per begin, zero once the slot is joined
+	stop_state:  u32, // atomic Job_Stop
+	stop_until:  u64, // drain deadline in host ms, written before stop_state
+	start_state: u32, // atomic Start_State
+	start_sink:  Start_Sink,
+	evidence:    Evidence_Sink, // typed event classes only, set before the worker starts
+	scalars:     Job_Scalars, // written by the worker before job_complete
+}
+
+// Per-job stop. Draining lets the turn run until stop_until, then the cancel
+// poll forces. Forced cancels this one attempt only.
+Job_Stop :: enum u32 {None, Draining, Forced}
+
+Stop_Source :: enum u8 {None, Job, Pool}
+
+Stop_Result :: enum u8 {Applied, Stale_Token, Not_Running, Bad_Request}
+
+// Sink for the one Started event of a job. It runs on the worker thread and
+// must not block. The ctx is host owned and the token names the begin.
+Start_Sink :: struct {
+	ctx:  rawptr,
+	emit: proc(ctx: rawptr, token: u64),
+}
+
+// Closed class of one adapter event. Only the class and the byte count of the
+// text cross this boundary, never the text, a usage record or a raw event.
+Event_Class :: enum u8 {Other, Output, Snapshot, Warning, Usage}
+
+// Sink for typed evidence of a running job. It runs on the worker thread, must
+// not block and never retains a borrowed value. The token names the begin, so a
+// stale worker or a retired slot emits nothing.
+Evidence_Sink :: struct {
+	ctx:  rawptr,
+	emit: proc(ctx: rawptr, token: u64, class: Event_Class, text_len: u64),
+}
+
+Start_State :: enum u32 {Unarmed, Armed, Fired}
+
+Start_Result :: enum u8 {Emitted, Not_Armed, Stale, Repeated}
+
+// Scalar copy of the adapter outcome, kept by value. No text, usage or
+// provider data. Valid is false when no adapter step ran.
+Job_Scalars :: struct {
+	valid:           bool,
+	reason:          Reason_Class,
+	cleanup:         Cleanup_Class,
+	unknown_outcome: bool,
+	turn_ran:        bool,
+	turn_completed:  bool, // definitive terminal receipt evidence
+}
+
+// Closed classes of the adapter outcome. They keep flowrun consumers free of
+// adapter types. Provider refusal and truncation are the overflow class.
+Reason_Class :: enum u8 {Completed, Cancelled, Timed_Out, Provider_Refused, Failed, Other}
+Cleanup_Class :: enum u8 {Unnecessary, Unobserved, Succeeded, Failed}
+
+reason_class :: proc(r: adapter.Reason) -> Reason_Class {
+	#partial switch r {
+	case .None: return .Completed
+	case .Cancelled, .Driver_Cancelled: return .Cancelled
+	case .Timed_Out: return .Timed_Out
+	case .Refused, .Truncated: return .Provider_Refused
+	case .Process_Failed, .Transport_Failed, .Driver_Rejected, .Protocol_Failed, .Empty_Response,
+	     .Permission_Denied, .Capability_Blocked, .Cleanup_Failed, .Output_Exceeded, .Tool_Stop,
+	     .Unverified, .Invalid_Result:
+		return .Failed
+	}
+	return .Other
+}
+
+cleanup_class :: proc(c: adapter.Cleanup_State) -> Cleanup_Class {
+	#partial switch c {
+	case .Unnecessary: return .Unnecessary
+	case .Unobserved: return .Unobserved
+	case .Succeeded: return .Succeeded
+	}
+	return .Failed
+}
+
+scalars_of :: proc(o: ^adapter.Step_Outcome) -> Job_Scalars {
+	if o == nil {
+		return {}
+	}
+	return Job_Scalars {
+		valid = true,
+		reason = reason_class(o.reason),
+		cleanup = cleanup_class(o.cleanup),
+		unknown_outcome = o.unknown_outcome,
+		turn_ran = o.turn_ran,
+		turn_completed = o.turn_completed && o.evidence == adapter.ALL_EVIDENCE && !o.cleanup_failed,
+	}
+}
+
+// Arm or disarm the one-shot Started slot for a fresh begin.
+job_reset_monitor :: proc(job: ^Job, token: u64, sink: Start_Sink) {
+	intrinsics.atomic_store_explicit(&job.stop_state, u32(Job_Stop.None), .Release)
+	job.stop_until = 0
+	job.scalars = {}
+	job.start_sink = sink
+	job.evidence = {}
+	armed := Start_State.Unarmed
+	if sink.emit != nil {
+		armed = .Armed
+	}
+	intrinsics.atomic_store_explicit(&job.start_state, u32(armed), .Release)
+	intrinsics.atomic_store_explicit(&job.token, token, .Release)
+}
+
+// Retire the slot identity after the physical join. Any later callback or
+// stop with the old token is stale. The fired flag stays readable.
+job_retire_monitor :: proc(job: ^Job) {
+	intrinsics.atomic_store_explicit(&job.token, 0, .Release)
+}
+
+job_token :: proc(job: ^Job) -> u64 {
+	if job == nil {
+		return 0
+	}
+	return intrinsics.atomic_load_explicit(&job.token, .Acquire)
+}
+
+job_started :: proc(job: ^Job) -> bool {
+	return job != nil && intrinsics.atomic_load_explicit(&job.start_state, .Acquire) == u32(Start_State.Fired)
+}
+
+// Worker side. Emits at most once and only for the token the worker began with.
+job_start_accept :: proc(job: ^Job, token: u64) -> Start_Result {
+	if job == nil || token == 0 || intrinsics.atomic_load_explicit(&job.token, .Acquire) != token {
+		return .Stale
+	}
+	old, ok := intrinsics.atomic_compare_exchange_strong_explicit(
+		&job.start_state, u32(Start_State.Armed), u32(Start_State.Fired), .Acq_Rel, .Acquire,
+	)
+	if !ok {
+		if old == u32(Start_State.Fired) {
+			return .Repeated
+		}
+		return .Not_Armed
+	}
+	job.start_sink.emit(job.start_sink.ctx, token)
+	return .Emitted
+}
+
+// Coordinator side. Stops this attempt only and never touches the pool flag.
+// A zero drain forces at once.
+job_request_stop :: proc(job: ^Job, token: u64, now_ms, drain_ms: u64) -> Stop_Result {
+	if job == nil || token == 0 || now_ms > max(u64) - drain_ms {
+		return .Bad_Request
+	}
+	if !job.used {
+		return .Not_Running
+	}
+	if intrinsics.atomic_load_explicit(&job.token, .Acquire) != token {
+		return .Stale_Token
+	}
+	if intrinsics.atomic_load_explicit(&job.done, .Acquire) == 1 {
+		return .Not_Running
+	}
+	if drain_ms == 0 {
+		intrinsics.atomic_store_explicit(&job.stop_state, u32(Job_Stop.Forced), .Release)
+		return .Applied
+	}
+	if intrinsics.atomic_load_explicit(&job.stop_state, .Acquire) == u32(Job_Stop.None) {
+		job.stop_until = now_ms + drain_ms
+		intrinsics.atomic_store_explicit(&job.stop_state, u32(Job_Stop.Draining), .Release)
+	}
+	return .Applied
+}
+
+// Why a job was told to stop. The permanent pool flag wins over a job stop.
+job_stop_source :: proc(job: ^Job) -> Stop_Source {
+	if job == nil {
+		return .None
+	}
+	if job.owner != nil && intrinsics.atomic_load_explicit(&job.owner.stop, .Acquire) != 0 {
+		return .Pool
+	}
+	if intrinsics.atomic_load_explicit(&job.stop_state, .Acquire) == u32(Job_Stop.Forced) {
+		return .Job
+	}
+	return .None
+}
+
+@(private)
+job_forced :: proc(job: ^Job) -> bool {
+	switch Job_Stop(intrinsics.atomic_load_explicit(&job.stop_state, .Acquire)) {
+	case .None:
+		return false
+	case .Forced:
+		return true
+	case .Draining:
+		rn := job.owner
+		if rn == nil || rn.host.now_ms == nil || rn.host.now_ms(rn.host.ctx) < job.stop_until {
+			return false
+		}
+		intrinsics.atomic_store_explicit(&job.stop_state, u32(Job_Stop.Forced), .Release)
+		return true
+	}
+	return false
 }
 
 Host :: struct {
@@ -227,7 +427,7 @@ grant_valid :: proc(g: ^Grant) -> bool {
 }
 
 job_stop_requested :: proc(job: ^Job) -> bool {
-	return intrinsics.atomic_load_explicit(&job.owner.stop, .Acquire) != 0
+	return intrinsics.atomic_load_explicit(&job.owner.stop, .Acquire) != 0 || job_forced(job)
 }
 
 @(private)

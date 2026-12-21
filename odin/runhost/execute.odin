@@ -7,6 +7,7 @@ package runhost
 
 import fr "../flowrun"
 import ms "../modelswitch"
+import rc "../recovery"
 import rs "../runstate"
 import st "../runstore"
 import "core:mem"
@@ -67,6 +68,9 @@ Session :: struct {
 	pmanifest:   Profile_Manifest,
 	pgrants:     [ms.MAX_PROFILES]Profile_Grant,
 	pfr:         [ms.MAX_PROFILES]fr.Grant,
+	// Monitored runs (binding v4): sealed manifest, engines and evidence chain.
+	progress_on: bool,
+	mon:         ^Progress_State,
 }
 
 // Typed Request validation for non-argv callers (design.md command
@@ -78,6 +82,9 @@ validate_request :: proc(req: Request) -> bool {
 		return false
 	}
 	if req.verb != operation_name(req.op) {
+		return false
+	}
+	if !progress_request_valid(req) {
 		return false
 	}
 	if !root_spelling_ok(req.root) || req.run_id == 0 {
@@ -202,6 +209,8 @@ cleanup_session :: proc(s: ^Session) {
 		free(s.pool, a)
 		s.pool = nil
 	}
+	// Release progress state only after the pool has joined every worker.
+	progress_release(s)
 	if s.owner_live {
 		_ = st.close(&s.owner, s.token)
 		s.owner_live = false
@@ -307,6 +316,13 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	s.qplan = qplan
 	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
+	// A monitored run starts with one tool-free agent turn at a time. Anything
+	// else, including a durable question source, is refused here, before a
+	// store, a manifest or a worker exists.
+	if req.progress.enabled && (qplan != nil || !progress_plan_ok(plan)) {
+		report_error(out, "unsupported")
+		return
+	}
 	if plan.agents > 0 && !supplied {
 		report_error(out, "denied")
 		return
@@ -429,9 +445,25 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	if profile_n > 0 {
 		fp = profile_manifest_commitment(profile_bytes[:profile_n])
 	}
+	// Opt-in progress policy: the resolved stall window replaces the literal
+	// zero stall input and the binding field commits grant, policy and bound.
+	stall_ms: u64
+	progress_pol: rc.Policy
+	grant_fp := fp
+	if req.progress.enabled {
+		pol, pok := progress_request_policy(req)
+		if !pok {
+			report_error(out, "usage")
+			return
+		}
+		progress_pol = pol
+		stall_ms = pol.stall_ms
+		fp = progress_binding_field(pol, grant_fp)
+	}
 	// The plan ceiling (maxIssues) bounds the effective limit and policy.
-	// A durable question source keeps the legacy contract: no ceiling, no pin.
-	legacy := s.qplan != nil
+	// A durable question source and a monitored run (NOKOHST4) keep the
+	// legacy contract: no ceiling, no instance pin.
+	legacy := s.qplan != nil || req.progress.enabled
 	effective_limit := req.max_steps if legacy else min(req.max_steps, s.admitted.max_issues)
 	kind := Binding_Kind.Ordinary
 	if profile_n > 0 {
@@ -439,7 +471,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	} else if manifest_n > 0 {
 		kind = .Model
 	}
-	base_policy := policy_digest(fp, boot, effective_limit, now, req.deadline_ms, 0)
+	base_policy := policy_digest(fp, boot, effective_limit, now, req.deadline_ms, stall_ms)
 	policy := base_policy
 	if !legacy {
 		pok: bool
@@ -458,7 +490,8 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		limit = effective_limit,
 		start_ms = now,
 		deadline_ms = req.deadline_ms,
-		stall_ms = 0,
+		stall_ms = stall_ms,
+		monitored = req.progress.enabled,
 	}
 	s.header = header
 	if !rs.header_valid(header) {
@@ -468,7 +501,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	s.result_ctx = {host_fd = host_fd, device = device, identity = s.identity}
 	binding_bytes: [BINDING_BYTES]u8
 	bok: bool
-	if !legacy {
+	if req.progress.enabled {
+		binding_bytes, bok = build_binding_v4(header, boot, fp)
+	} else if !legacy {
 		binding_bytes, bok = build_binding_plan(kind, header, boot, fp)
 	} else if profile_n > 0 {
 		binding_bytes, bok = build_binding_v3(header, boot, fp)
@@ -522,6 +557,19 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 		if r := write_immutable(host_fd, MODEL_HISTORY_NAME, hist_bytes[:hn], device); r != .None {
+			set_store_error(out, r, .Stage)
+			return
+		}
+	}
+	if req.progress.enabled {
+		// Stage the immutable policy manifest before the source, the binding
+		// and the journal exist. A failure leaves inert debris only.
+		manifest, mbytes, mok := progress_seal(header, progress_pol, grant_fp)
+		if !mok || !progress_arm(s, manifest, mbytes[:], progress_pol) {
+			report_error(out, mok ? "out_of_memory" : "internal_validate")
+			return
+		}
+		if r := progress_stage(s, mbytes[:]); r != .None {
 			set_store_error(out, r, .Stage)
 			return
 		}
@@ -681,6 +729,16 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 	}
+	// Monitored runs: exact manifest, version, bounds and commitments on every
+	// open. A manifest beside a legacy binding, or a missing one, fails closed.
+	if !progress_mode_ok(binding_buf[:], header) {
+		set_store_error(out, .Corrupt, .Validate)
+		return
+	}
+	if r := progress_open(s, binding_buf[:], fp); r != .None {
+		set_store_error(out, r, .Validate)
+		return
+	}
 	summary, iist := st.inspect(&s.owner, s.token, s.identity, 0, {})
 	if iist.reason != .None {
 		set_store_error(out, iist.reason, iist.phase)
@@ -753,6 +811,11 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	s.head = head
 	s.stamp = stamp
 	s.scratch = s.ws_b if head == s.ws_a else s.ws_a
+	// The evidence chain must match the selected committed history exactly.
+	if r := progress_verify(s); r != .None {
+		set_store_error(out, r, .Validate)
+		return
+	}
 	if is_terminal(s) {
 		if req.op == .Continue {
 			// A finished run has no question left. Nothing is committed.
@@ -805,6 +868,11 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			// alternate must reproduce both sealed fingerprints.
 			grant_matches = req.has_grant && fr.grant_valid(&req.grant) &&
 				manifest_authorizes(&s.manifest, req.grant, req.allow_model)
+		} else if s.progress_on {
+			// Fresh authority must reproduce the grant sealed in the manifest.
+			// The binding field commits it together with the policy.
+			grant_matches = req.has_grant && fr.grant_valid(&req.grant) &&
+				grant_fingerprint(true, req.grant) == s.mon.manifest.grant && len(req.allow_model) == 0
 		} else {
 			fp_now := grant_fingerprint(true, req.grant)
 			grant_matches = req.has_grant && fr.grant_valid(&req.grant) && fp_now == fp &&
@@ -882,6 +950,17 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 	}
+	if s.progress_on {
+		// The recovery record is deterministic. Publish its evidence entry
+		// before the store appends the very same record.
+		pre := rs.prepare(s.head, s.plan, s.identity, s.head.revision, sample, {event = {op = .Recover}}, s.scratch)
+		if pre.status == .Prepared {
+			if r := progress_pre_append(s, sample, pre.record); r != .None {
+				set_store_error(out, r, .Stage)
+				return
+			}
+		}
+	}
 	rec, succ := st.recover(&s.owner, s.token, s.stamp, s.head, s.binding, sample, s.scratch)
 	if own_lock {
 		model_unlock(s)
@@ -900,6 +979,12 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		s.head = s.scratch
 		s.scratch = old
 		s.stamp = succ
+		if s.progress_on {
+			if r := progress_post_append(s); r != .None {
+				set_store_error(out, r, .Acknowledge)
+				return
+			}
+		}
 		if reason := publish_receipt(s); reason != .None {
 			set_store_error(out, reason, .Acknowledge)
 			return
@@ -980,6 +1065,16 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 	s.binding_fp = fp
 	s.identity = header.identity
 	s.header = header
+	// The committed policy, with the stall window, was checked by verify_binding.
+	// A busy cancel checks the sealed manifest as strictly as any open.
+	if !progress_mode_ok(binding_buf[:], header) {
+		set_store_error(out, .Corrupt, .Validate)
+		return false
+	}
+	if r := progress_open(s, binding_buf[:], fp); r != .None {
+		set_store_error(out, r, .Validate)
+		return false
+	}
 	// The matching journal directory must exist; the marker carries no
 	// authority to write the journal itself.
 	idname_s := string(idname[:])
