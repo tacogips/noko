@@ -500,5 +500,337 @@ class InterpreterTests(ParallelCase):
             os.kill(pid, 0)
 
 
+class Named:
+    def __init__(self, name):
+        self.name = name
+
+
+class Sampler:
+    """Injected load readings with a call count."""
+
+    def __init__(self, value):
+        self.value, self.calls = value, 0
+
+    def __call__(self):
+        self.calls += 1
+        if isinstance(self.value, BaseException):
+            raise self.value
+        return self.value
+
+
+class PoolHarness:
+    """Runs parallel.run_pool with event-controlled blocking workers in a thread."""
+
+    def __init__(self, case, names, workers, limit, sample, fail=(), cancel=None):
+        self.names, self.fail = names, set(fail)
+        self.cancel = cancel or threading.Event()
+        self.gates = {n: threading.Event() for n in names}
+        self.lock = threading.Lock()
+        self.started, self.active, self.peak = [], 0, 0
+        self.record = parallel.Record(case.tmp / "pool.json", "base")
+        for name in names:
+            self.record.set(name, state="pending")
+        self.out = io.StringIO()
+
+        def run():
+            with contextlib.redirect_stdout(self.out):
+                parallel.run_pool([Named(n) for n in names], workers, self.record, self.cancel,
+                                  limit, sample)
+
+        case.patch_live(self.live)
+        self.thread = threading.Thread(target=run)
+        self.thread.start()
+        case.addCleanup(self.finish)
+
+    def live(self, job, record, cancel):
+        with self.lock:
+            self.started.append(job.name)
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        record.set(job.name, state="running")
+        end = time.monotonic() + 15
+        while not (self.gates[job.name].is_set() or cancel.is_set() or time.monotonic() > end):
+            time.sleep(0.01)
+        with self.lock:
+            self.active -= 1
+        if cancel.is_set() and not self.gates[job.name].is_set():
+            record.set(job.name, state="cancelled")
+        else:
+            record.set(job.name, state="failed" if job.name in self.fail else "accepted")
+
+    def release(self, *names):
+        for name in names:
+            self.gates[name].set()
+
+    def until(self, check, seconds=10):
+        end = time.monotonic() + seconds
+        while not check() and time.monotonic() < end:
+            time.sleep(0.01)
+        return check()
+
+    def settle(self):
+        time.sleep(0.6)  # three polls, enough for a wrongful refill to show
+
+    def finish(self):
+        self.release(*self.names)
+        self.thread.join(15)
+
+    def states(self):
+        return {n: self.record.state(n) for n in self.names}
+
+
+class LoadTests(ParallelCase):
+    def patch_live(self, fake):
+        patcher = mock.patch.object(parallel, "live", fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def names(self, count):
+        return [f"f{i}" for i in range(1, count + 1)]
+
+    def test_valid_options_parse(self):
+        parse = parallel.build_parser().parse_args
+        self.assertEqual(parse(["--load-limit", "1.5", A]).load_limit, 1.5)
+        self.assertEqual(parse(["--load-limit=2", A]).load_limit, 2.0)
+        self.assertIsNone(parse([A]).load_limit)
+        self.assertEqual(parse(["--load-limit", "1" * 32, A]).load_limit, float("1" * 32))
+        self.assertEqual(parse(["--load-limit", "0." + "0" * 29 + "1", A]).load_limit, 1e-30)
+
+    def test_invalid_limits_allocate_nothing(self):
+        bad = ["0", "0.0", "00", "-1", "+1", ".5", "1.", "1e3", "1E3", "nan", "inf", "infinity", "-inf",
+               "1_0", " 1", "1 ", "1\n", "1,5", "x", "", "٣", "1" * 33, "1" * 40 + ".5"]
+        cases = [["--load-limit", text, A] for text in bad]
+        cases += [["--load-limit", A], ["--load-limit"], ["--load-limit=", A], ["--load", "1", A],
+                  ["--load-limit", "1", "--load-limit", "2", A],
+                  ["--load-limit=1", "--load-limit", "2", A], ["--load-limits", "1", A],
+                  ["--load-limit", "1", "--jobs", "1", "--jobs", "1", A]]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                code, _, _ = self.run_main(*argv)
+                self.assertNotEqual(code, 0)
+                self.assertFalse(self.build.exists())
+
+    def test_no_probe_without_option_help_or_prepare_only(self):
+        probe = mock.Mock(side_effect=AssertionError("load probed"))
+        with mock.patch.object(parallel, "sample_load", probe), \
+                mock.patch.object(os, "getloadavg", probe):
+            self.assertEqual(self.run_main("--help")[0], 0)
+            self.assertFalse(self.build.exists())
+            code, out, _ = self.run_main("--prepare-only", "--load-limit", "0.5", A, B)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(list(self.signal.iterdir()), [])
+            self.assertFalse(list(self.build.glob("*/parallel.*/*/logs/run.out")))
+        self.assertIn("--load-limit", self.run_main("--help")[1])
+        self.assertEqual(probe.call_count, 0)
+
+    def test_omission_never_probes_and_keeps_the_ceiling(self):
+        probe = mock.Mock(side_effect=AssertionError("load probed"))
+        with mock.patch.object(parallel, "sample_load", probe):
+            code, out, _ = self.run_main("--jobs", "2", A, B, C)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(probe.call_count, 0)
+        self.assertNotIn("load_limit", self.record())
+
+    def test_sample_uses_the_five_minute_field(self):
+        with mock.patch.object(os, "getloadavg", return_value=(9.0, 2.5, 7.0)):
+            self.assertEqual(parallel.sample_load(), 2.5)
+        for bad in (OSError("x"), AttributeError("x")):
+            with mock.patch.object(os, "getloadavg", side_effect=bad):
+                self.assertIsNone(parallel.sample_load())
+        for value in ((1.0,), (1.0, float("nan"), 1.0), (1.0, float("inf"), 1.0), (1.0, -1.0, 1.0),
+                      (1.0, None, 1.0)):
+            with mock.patch.object(os, "getloadavg", return_value=value):
+                self.assertIsNone(parallel.sample_load())
+
+    def test_default_sampler_ignores_one_and_fifteen_minute_values(self):
+        names = self.names(3)
+        with mock.patch.object(os, "getloadavg", return_value=(99.0, 0.1, 99.0)):
+            run = PoolHarness(self, names, 3, 1.0, None)
+            self.assertTrue(run.until(lambda: len(run.started) == 3))
+            run.finish()
+        self.assertEqual(run.peak, 3)
+        with mock.patch.object(os, "getloadavg", return_value=(0.1, 5.0, 0.1)):
+            run = PoolHarness(self, names, 3, 1.0, None)
+            self.assertTrue(run.until(lambda: len(run.started) == 2))
+            run.settle()
+            self.assertEqual(run.started, names[:2])
+            run.finish()
+        self.assertEqual(run.peak, 2)
+
+    def test_pressure_and_recovery(self):
+        names, load = self.names(5), Sampler(1.0)
+        run = PoolHarness(self, names, 3, 1.0, load)
+        self.assertTrue(run.until(lambda: run.started == names[:3]))
+        run.settle()
+        self.assertEqual(run.started, names[:3])
+        load.value = 2.0
+        run.release("f1")
+        self.assertTrue(run.until(lambda: run.states()["f1"] == "accepted"))
+        run.settle()
+        self.assertEqual(run.started, names[:3])
+        self.assertEqual(run.active, 2)
+        load.value = 0.5
+        self.assertTrue(run.until(lambda: run.started == names[:4]))
+        self.assertEqual(run.active, 3)
+        run.release("f2")
+        self.assertTrue(run.until(lambda: run.started == names))
+        run.finish()
+        self.assertEqual(run.peak, 3)
+        self.assertEqual(set(run.states().values()), {"accepted"})
+
+    def test_sustained_pressure_is_fifo_and_peaks_below_ceiling(self):
+        names = self.names(5)
+        run = PoolHarness(self, names, 3, 1.0, Sampler(9.0))
+        self.assertTrue(run.until(lambda: len(run.started) == 2))
+        run.settle()
+        self.assertEqual(run.started, names[:2])
+        for done, count in (("f1", 3), ("f2", 4), ("f3", 5)):
+            run.release(done)
+            self.assertTrue(run.until(lambda: len(run.started) == count))
+            self.assertEqual(run.started, names[:count])
+        run.finish()
+        self.assertFalse(run.thread.is_alive())
+        self.assertEqual(run.peak, 2)
+        self.assertEqual(set(run.states().values()), {"accepted"})
+
+    def test_one_job_under_high_load_still_drains(self):
+        names = self.names(3)
+        run = PoolHarness(self, names, 1, 0.5, Sampler(50.0))
+        self.assertTrue(run.until(lambda: run.started == names[:1]))
+        run.settle()
+        self.assertEqual(run.started, names[:1])
+        run.release("f1", "f2", "f3")
+        self.assertTrue(run.until(lambda: not run.thread.is_alive()))
+        self.assertEqual(run.started, names)
+        self.assertEqual(run.peak, 1)
+
+    def test_measurement_failures_serialize_warn_once_and_recover(self):
+        failures = (None, float("nan"), float("inf"), -1.0, "bad", RuntimeError("no sensor"))
+        for value in failures:
+            with self.subTest(value=repr(value)):
+                names, load = self.names(3), Sampler(value)
+                run = PoolHarness(self, names, 3, 1.0, load)
+                self.assertTrue(run.until(lambda: run.started == names[:1]))
+                run.settle()
+                self.assertEqual(run.started, names[:1])
+                self.assertGreater(load.calls, 1)
+                load.value = 0.0
+                self.assertTrue(run.until(lambda: run.started == names))
+                self.assertEqual(run.active, 3)
+                run.finish()
+                self.assertEqual(run.out.getvalue().count("warning: load average"), 1)
+                self.assertEqual(set(run.states().values()), {"accepted"})
+
+    def test_waiting_is_bounded_not_spinning(self):
+        load = Sampler(9.0)
+        run = PoolHarness(self, self.names(3), 2, 1.0, load)
+        self.assertTrue(run.until(lambda: len(run.started) == 1))
+        time.sleep(1.0)
+        calls = load.calls
+        run.finish()
+        self.assertLessEqual(calls, 12)
+
+    def test_cancel_during_sampling_submits_nothing(self):
+        cancel = threading.Event()
+
+        def sample():
+            cancel.set()
+            return 0.0
+
+        run = PoolHarness(self, self.names(3), 2, 1.0, sample, cancel=cancel)
+        run.thread.join(10)
+        self.assertFalse(run.thread.is_alive())
+        self.assertEqual(run.started, [])
+
+    def test_cancel_during_refill_stops_new_admissions(self):
+        cancel, names = threading.Event(), self.names(4)
+        calls = []
+
+        def sample():
+            calls.append(1)
+            if len(calls) == 2:
+                cancel.set()
+            return 0.0
+
+        run = PoolHarness(self, names, 3, 1.0, sample, cancel=cancel)
+        run.thread.join(10)
+        self.assertFalse(run.thread.is_alive())
+        self.assertEqual(run.started, names[:1])
+        self.assertEqual(run.record.state("f1"), "cancelled")
+        self.assertEqual(run.record.state("f2"), "pending")
+
+    def test_cancel_while_blocked_with_pending_work(self):
+        names, load = self.names(4), Sampler(9.0)
+        run = PoolHarness(self, names, 2, 1.0, load)
+        self.assertTrue(run.until(lambda: len(run.started) == 1))
+        run.cancel.set()
+        run.thread.join(10)
+        self.assertFalse(run.thread.is_alive())
+        self.assertEqual(run.started, names[:1])
+        self.assertEqual(run.record.state("f1"), "cancelled")
+        self.assertEqual({run.record.state(n) for n in names[1:]}, {"pending"})
+
+    def test_failure_keeps_siblings_and_pending_work(self):
+        names = self.names(4)
+        run = PoolHarness(self, names, 2, 1.0, Sampler(0.0), fail=["f1"])
+        self.assertTrue(run.until(lambda: run.started == names[:2]))
+        run.release("f1")
+        self.assertTrue(run.until(lambda: run.started == names[:3]))
+        run.release("f2")
+        self.assertTrue(run.until(lambda: run.started == names))
+        run.release("f3")
+        run.settle()
+        self.assertTrue(run.thread.is_alive())  # last blocked sibling is still drained
+        run.release("f4")
+        run.thread.join(10)
+        self.assertFalse(run.thread.is_alive())
+        self.assertEqual(run.started, names)
+        self.assertEqual(run.states(), {"f1": "failed", "f2": "accepted", "f3": "accepted",
+                                        "f4": "accepted"})
+
+    def test_execute_with_limit_fails_closed_and_runs_each_once(self):
+        os.environ["PT_FAIL"] = A
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = parallel.execute([A, B, C], 3, False, self.source, load_limit=1.0,
+                                    sample=Sampler(9.0))
+        self.assertEqual(code, 1)
+        data = self.record()
+        self.assertEqual(data["load_limit"], 1.0)
+        self.assertEqual([data["features"][n]["state"] for n in (A, B, C)],
+                         ["failed", "accepted", "accepted"])
+        for name in (A, B, C):
+            self.assertEqual((self.signal / (name + ".count")).read_text(), "x\n")
+        self.assertLessEqual(max(int(x) for x in (self.signal / "peak.log").read_text().split()), 2)
+
+    def test_execute_cancel_reaps_child_and_starts_nothing_more(self):
+        os.environ["PT_HANG"] = A
+        cancel, result = threading.Event(), []
+
+        def go():
+            with contextlib.redirect_stdout(io.StringIO()):
+                result.append(parallel.execute([A, B], 2, False, self.source, cancel,
+                                               load_limit=1.0, sample=Sampler(9.0)))
+
+        thread = threading.Thread(target=go)
+        thread.start()
+        start = self.signal / (A + ".start")
+        deadline = time.monotonic() + 30
+        while not start.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(start.exists())
+        pid = int(start.read_text().split("\n")[1])
+        cancel.set()
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result, [1])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        rows = self.record()["features"]
+        self.assertEqual({r["state"] for r in rows.values()}, {"cancelled"})
+        self.assertFalse((self.signal / (B + ".start")).exists())
+        for row in rows.values():
+            self.assertTrue((Path(row["logs"]) / "prepare.out").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

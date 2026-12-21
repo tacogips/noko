@@ -156,7 +156,23 @@ is below.
 mise exec -- python3 -B scripts/migration/features.py --run graphql-runtime
 ```
 
-Jobs default to 2 and `--jobs 1` serializes. Duplicate or unknown names and
+Jobs default to 2 and `--jobs 1` serializes. Add `--load-limit N` for a
+positive decimal of at most 32 characters, in the units of the operating system
+five-minute load average (`os.getloadavg()[1]`). Without it load is never read.
+`--jobs` stays the ceiling. While the average is at most N, new workers are
+admitted up to the ceiling. Above N, one fewer than the ceiling may run
+at once, never below one, so a lone job always advances. The reading is taken at
+each admission decision and rechecked every 0.2 seconds while workers run, so
+capacity returns once load clears. Running workers are never stopped and
+requests start in the order given. When the average is unavailable or invalid,
+one worker runs at a time and one warning is printed. `--prepare-only` ignores
+the limit and never reads load. The design is in
+[parallel-load.md](../../docs/migration/parallel-load.md).
+
+```sh
+python3 -B scripts/migration/parallel.py --jobs 3 --load-limit 4.5 graphql-runtime quota-operator workflow-usage
+```
+ Duplicate or unknown names and
 invalid jobs are rejected before anything is created. Candidates live under the
 `odin_paths.py` build directory and pinned submodules are cloned from the local
 source checkouts without a network. `--prepare-only` validates the real

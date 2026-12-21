@@ -9,6 +9,7 @@ import argparse
 import concurrent.futures
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,8 @@ sys.path.insert(0, str(HERE))
 import features as feature_catalog  # noqa: E402
 
 DEFAULT_JOBS = 2
+MAX_LOAD_CHARS = 32
+POLL_SECONDS = 0.2
 MAX_DEPTH = 8
 TOOLING = ("scripts/migration/features.py", "scripts/migration/run_workflow.py",
            "scripts/odin_paths.py")
@@ -76,10 +79,22 @@ def parse_jobs(text):
     return int(text)
 
 
+def parse_load_limit(text):
+    if len(text) > MAX_LOAD_CHARS or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text):
+        raise argparse.ArgumentTypeError(f"invalid load limit {text!r}, expected a positive decimal")
+    value = float(text)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"invalid load limit {text!r}, expected a positive decimal")
+    return value
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="parallel.py", description=__doc__, allow_abbrev=False)
     parser.add_argument("--jobs", type=parse_jobs, action=Once, default=None,
                         help=f"concurrent workers, default {DEFAULT_JOBS}, 1 serializes")
+    parser.add_argument("--load-limit", type=parse_load_limit, action=Once, default=None, metavar="N",
+                        help="admit one fewer new worker while the five-minute load average "
+                             "exceeds N, --jobs stays the ceiling")
     parser.add_argument("--prepare-only", action=Once, nargs=0, default=False,
                         help="create and validate candidates without launching models")
     parser.add_argument("names", nargs="+", metavar="feature")
@@ -332,14 +347,55 @@ def live(job, record, cancel):
     say(record.state(job.name), job.name)
 
 
-def run_pool(jobs, workers, record, cancel):
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(live, job, record, cancel) for job in jobs]
+def sample_load():
+    """Five-minute load average, or None when the platform cannot supply a valid one."""
+    try:
+        value = float(os.getloadavg()[1])
+    except (AttributeError, OSError, IndexError, TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+class LoadGate:
+    """How many workers may run at once. Without a limit this is the ceiling and never probes."""
+
+    def __init__(self, ceiling, limit=None, sample=None):
+        self.ceiling, self.limit = ceiling, limit
+        self.sample = sample or sample_load
+        self.warned = False
+
+    def allowed(self):
+        if self.limit is None:
+            return self.ceiling
         try:
-            while not all(f.done() for f in futures):
-                concurrent.futures.wait(futures, timeout=0.2)
-        except KeyboardInterrupt:
-            cancel.set()
+            value = float(self.sample())
+        except Exception:  # any unusable reading falls back to one worker
+            value = None
+        if value is None or not math.isfinite(value) or value < 0:
+            if not self.warned:
+                self.warned = True
+                say("warning: load average unavailable or invalid, admitting one worker at a time")
+            return 1
+        return self.ceiling if value <= self.limit else max(1, self.ceiling - 1)
+
+
+def run_pool(jobs, workers, record, cancel, load_limit=None, sample=None):
+    """Submit in request order only while a slot is free. Load never stops a running worker."""
+    gate = LoadGate(workers, load_limit, sample)
+    pending, active = list(jobs), set()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        while active or (pending and not cancel.is_set()):
+            try:
+                active = {f for f in active if not f.done()}
+                while pending and len(active) < workers and not cancel.is_set():
+                    if len(active) >= gate.allowed() or cancel.is_set():
+                        break
+                    active.add(pool.submit(live, pending.pop(0), record, cancel))
+                if active:
+                    concurrent.futures.wait(active, timeout=POLL_SECONDS,
+                                            return_when=concurrent.futures.FIRST_COMPLETED)
+            except KeyboardInterrupt:
+                cancel.set()
 
 
 def summary(record, prepare_only):
@@ -357,7 +413,7 @@ def summary(record, prepare_only):
     return all(r.get("state") == done for r in rows.values())
 
 
-def execute(names, jobs, prepare_only, source=ROOT, cancel=None):
+def execute(names, jobs, prepare_only, source=ROOT, cancel=None, load_limit=None, sample=None):
     """Run the batch. Returns 0 only when every job reached the requested state."""
     source, cancel = Path(source).resolve(), cancel or threading.Event()
     check_names(names, feature_catalog.FEATURES)
@@ -369,6 +425,8 @@ def execute(names, jobs, prepare_only, source=ROOT, cancel=None):
     record = Record(batch / "batch.json", base)
     record.set(source=str(source), batch=str(batch), mode="prepare-only" if prepare_only else "run",
                jobs=jobs)
+    if load_limit is not None:
+        record.set(load_limit=load_limit)
     say("batch record", batch / "batch.json")
     root = own.parent
     work = [Job(n, batch, source, root) for n in names]
@@ -381,7 +439,7 @@ def execute(names, jobs, prepare_only, source=ROOT, cancel=None):
             if git("rev-parse", "--verify", "HEAD^{commit}", cwd=source) != base:
                 raise Failure("source HEAD moved after the snapshot")
             if not prepare_only:
-                run_pool(work, min(jobs, len(work)), record, cancel)
+                run_pool(work, min(jobs, len(work)), record, cancel, load_limit, sample)
     except Failure as error:
         say("error:", error)
         record.set(error=str(error))
@@ -404,7 +462,8 @@ def main(argv=None, source=ROOT):
         cancel = threading.Event()
         previous = signal.signal(signal.SIGTERM, lambda *_: cancel.set())
         try:
-            return execute(args.names, args.jobs or DEFAULT_JOBS, args.prepare_only, source, cancel)
+            return execute(args.names, args.jobs or DEFAULT_JOBS, args.prepare_only, source, cancel,
+                           args.load_limit)
         finally:
             signal.signal(signal.SIGTERM, previous)
     except (Failure, OSError) as error:
