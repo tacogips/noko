@@ -457,6 +457,14 @@ def check_run(events, feature, entry, root=ROOT):
     return sid
 
 
+def scratch_parent(root):
+    """The checkout-hashed build directory, resolved by the checked-in odin_paths helper."""
+    spec = importlib.util.spec_from_file_location("odin_paths_sibling", HERE.parent / "odin_paths.py")
+    paths = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(paths)
+    return Path(paths.build_dir(Path(root))).resolve(strict=True)
+
+
 def run_feature(feature, root=ROOT, riela=None):
     root = Path(root)
     if feature not in FEATURES:
@@ -479,7 +487,7 @@ def run_feature(feature, root=ROOT, riela=None):
                    str(run / "sessions"), "--artifact-root", str(run / "artifacts"),
                    *LIMITS, "--output", "jsonl"]
         print(feature, "entry", entry, "run", run, flush=True)
-        scratch = tempfile.mkdtemp(prefix="tmp.", dir=run)
+        scratch = str(Path(tempfile.mkdtemp(prefix="run.", dir=scratch_parent(root))).resolve(strict=True))
         try:
             with (run / "run.jsonl").open("x") as log, (run / "err").open("x") as err:
                 env = dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch)

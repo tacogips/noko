@@ -117,7 +117,9 @@ python3 -B scripts/migration/features.py --run graphql-runtime
 `--validate` writes all definitions below `.raven/features`, applies the role
 checks and runs `riela workflow validate` without a model. `--run` takes a
 nonblocking per-checkout lock, uses a private session store, artifact root,
-logs and scratch, and runs in the foreground with the default loop guard
+logs, and a private mode 0700 scratch directory made fresh in the resolved
+checkout-hashed build directory from `scripts/odin_paths.py`. TMPDIR, TMP and TEMP
+get that same physical path and only that scratch is removed on exit. It runs in the foreground with the default loop guard
 disabled and finite step and loop limits. An existing contract enters at
 `design-review` and is never redrafted. A missing contract enters at `design`.
 

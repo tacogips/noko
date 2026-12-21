@@ -132,6 +132,11 @@ class Base(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = make_root(tmp.name)
+        build = tempfile.TemporaryDirectory(prefix="build root ")
+        self.addCleanup(build.cleanup)
+        patch = mock.patch.dict(os.environ, {"ODIN_BUILD_ROOT": build.name})
+        patch.start()
+        self.addCleanup(patch.stop)
 
 
 class MaterializeTests(Base):
@@ -700,10 +705,67 @@ class RunTests(Base):
         self.assertEqual(run.parent, self.root / ".raven/features")
         scratch = kwargs["env"]["TMPDIR"]
         self.assertEqual({scratch, kwargs["env"]["TMP"], kwargs["env"]["TEMP"]}, {scratch})
-        self.assertEqual(Path(scratch).parent, run)
+        self.assertTrue(Path(scratch).is_absolute())
+        self.assertEqual(os.path.realpath(scratch), scratch)
+        self.assertEqual(Path(scratch).parent, features.scratch_parent(self.root))
+        self.assertNotEqual(Path(scratch).parent, run)
         self.assertFalse(Path(scratch).exists())
         self.assertEqual(kwargs["cwd"], self.root)
         self.assertEqual((run / "exit").read_text(), "0\n")
+
+    def test_scratch_follows_symlinked_build_root_and_raven(self):
+        base = Path(tempfile.mkdtemp(prefix="scratch space "))
+        self.addCleanup(shutil.rmtree, base, True)
+        (base / "real build").mkdir()
+        (base / "link").symlink_to(base / "real build")
+        (base / "raven target").mkdir()
+        shutil.rmtree(self.root / ".raven", ignore_errors=True)
+        (self.root / ".raven").symlink_to(base / "raven target")
+        home = base / "home"
+        home.mkdir()
+        seen = []
+
+        def spy(command, **kwargs):
+            scratch = Path(kwargs["env"]["TMPDIR"])
+            seen.append(scratch)
+            self.assertEqual(scratch.stat().st_mode & 0o777, 0o700)
+            (scratch / "probe").write_text("x")
+            return self.fake(calls=[])(command, **kwargs)
+
+        env = {"HOME": str(home), "ODIN_BUILD_ROOT": str(base / "link")}
+        with mock.patch.dict(os.environ, env):
+            parent = features.scratch_parent(self.root)
+            sibling = parent / "sibling"
+            sibling.mkdir()
+            (sibling / "keep").write_text("k")
+            run1 = features.run_feature(self.feature, self.root, riela=spy)
+            run2 = features.run_feature(self.feature, self.root, riela=spy)
+            self.assertEqual(parent.parent, (base / "real build").resolve())
+            self.assertEqual(features.scratch_parent(self.root), parent)
+            self.assertNotEqual(run1, run2)
+            self.assertEqual(run1.parent, self.root / ".raven/features")
+            self.assertNotEqual(seen[0], seen[1])
+            for scratch in seen:
+                self.assertEqual(scratch.parent, parent)
+                self.assertEqual(scratch, scratch.resolve())
+                self.assertFalse(scratch.exists())
+            self.assertEqual((sibling / "keep").read_text(), "k")
+            self.assertFalse((home / ".builds").exists())
+
+    def test_scratch_removed_on_failed_check_and_interrupt(self):
+        seen = []
+
+        def interrupted(command, **kwargs):
+            seen.append(Path(kwargs["env"]["TMPDIR"]))
+            self.assertTrue(seen[-1].is_dir())
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            features.run_feature(self.feature, self.root, riela=interrupted)
+        with self.assertRaises(ValueError):
+            features.run_feature(self.feature, self.root, riela=self.fake(status=1, calls=[]))
+        self.assertFalse(seen[0].exists())
+        self.assertEqual(list(features.scratch_parent(self.root).iterdir()), [])
 
     def test_failures_are_preserved_and_not_retried(self):
         for status, events in ((1, None), (130, None), (0, session(self.root, self.feature)[:-1])):
