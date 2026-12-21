@@ -84,8 +84,10 @@ Operation :: enum u8 {
 	// Projected from odin/connectors/catalog; never listed in TABLE.
 	Document_Detect,
 	Document_Convert,
-	// Pinned ordinals: Document_Detect 68, Document_Convert 69, Serve_Runtime 70.
+	// Pinned ordinals: Document_Detect 68, Document_Convert 69, Serve_Runtime 70,
+	// Serve_Work 71. New entries are only ever appended.
 	Serve_Runtime,
+	Serve_Work,
 }
 
 Group :: enum u8 {
@@ -101,6 +103,7 @@ Group :: enum u8 {
 	Search,
 	Document,
 	Runtime,
+	Work_Service,
 }
 
 Effect :: enum u8 {
@@ -166,6 +169,7 @@ GROUP_TITLES := [Group]string {
 	.Search   = "local search (committed stores you name; no network, no writes)",
 	.Document = "local documents (read-only, untrusted output; explicit read authorization)",
 	.Runtime  = "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)",
+	.Work_Service = "local work list over loopback GraphQL",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -654,6 +658,13 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store, .Listens}, effect_in = "binds 127.0.0.1 only; reads one saved run's confirmed receipt once; never launches or writes", grant = .Loopback,
 		condition = "private ROOT; 64-hex token on stdin, bearer on the one request; sessionStatus only",
 		offline = `noko session status 7 --store "$ROOT" --output json; noko workflow serve --runtime --help`, limit = "one request, 60 seconds, 64 KiB response", result = .Stream,
+	},
+	.Serve_Work = {
+		op = .Serve_Work, id = "noko.work.serve", group = .Work_Service, label = "serve the committed task list of one topic over loopback GraphQL",
+		syntax = "noko work serve --store ROOT --topic TOPIC --once", example = `noko work serve --store "$DIR" --topic topic:ops --once < "$TOKEN"`,
+		effect = {.Reads_Store, .Listens}, effect_in = "binds 127.0.0.1 only; reads one committed snapshot of the one named topic once; never writes, creates or launches", grant = .Loopback,
+		condition = "private DIR (0700) and one TOPIC fixed at launch; 64-hex token on stdin, bearer on the one request; workList only",
+		offline = `noko work list --store "$DIR" --topic topic:ops --json; noko work serve --help`, limit = "one request, 60 seconds, first 6 rows, 64 KiB response", result = .Stream,
 	},
 }
 

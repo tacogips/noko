@@ -149,6 +149,46 @@ run_store :: proc(p: ^Parsed, cap: wp.Capability, rep: ^Report, out: ^Buffer) ->
 	return finish(rep, p.json, out)
 }
 
+// The consumer of one list read. It borrows the view and the board version for
+// the duration of the call only and must copy whatever it keeps. False fails
+// the read.
+List_Consumer :: #type proc(ctx: rawptr, view: ^wv.View, version: u64) -> bool
+
+// One typed synchronous committed list read for a caller-bound root and topic.
+// It uses the same static admission, directory walk, store open, snapshot,
+// decision and projection as `noko work list`. It builds only a List request
+// with the local read capability, so no edit or dispatch path is reachable. It
+// takes no writer lock and creates, repairs and writes nothing. The consumer
+// runs once at most, only for a view with status Ok. Every missing, unsafe,
+// unreadable, corrupt, empty-directory, unanchored or failed outcome is false.
+// The view is released before the state, and the store and descriptors on every
+// return.
+read_list :: proc(root: string, topic: wb.Topic_ID, ctx: rawptr, consume: List_Consumer) -> bool {
+	if consume == nil {return false}
+	req := wp.Request(wp.List_Req{topic})
+	cap := wp.Capability{store = true, topic = topic}
+	if wp.admit(req, cap) != .None {return false}
+	dir, derr := open_dir(root)
+	if derr != .None {return false}
+	st, owhy := store.open(dir, context.allocator)
+	posix.close(posix.FD(dir))
+	if owhy != .None {return false}
+	defer store.close(st)
+	state, swhy := store.snapshot(st, context.allocator)
+	if swhy != .None {return false}
+	decision := wp.decide(req, cap, wp.facts_of(&state, req))
+	q, is_query := decision.(wp.Query)
+	if !is_query || q.op != .List || q.topic != topic {
+		wb.state_release(&state)
+		return false
+	}
+	view := wv.project(&state, wv.Query{kind = .List, topic = topic}, context.allocator)
+	good := view.status == .Ok && consume(ctx, &view, state.version)
+	wv.view_release(&view)
+	wb.state_release(&state)
+	return good
+}
+
 @(private)
 run_query :: proc(state: ^wb.State, q: wp.Query, rep: ^Report, json: bool, out: ^Buffer) -> int {
 	vq := wv.Query{topic = q.topic, task = q.task}

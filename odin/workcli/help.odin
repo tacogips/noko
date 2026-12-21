@@ -63,6 +63,12 @@ render_help :: proc(b: ^Buffer, any_help: bool, op: wp.Operation) -> bool {
 		if !ok {return false}
 		put_entry(b, e, false)
 	}
+	// The loopback list host is routed by the noko binary, not by this parser,
+	// and is not a workplan operation. It is listed here so one help shows it.
+	serve, serve_ok := operator.lookup("noko.work.serve")
+	if !serve_ok {return false}
+	put(b, "\nlocal read-only list over loopback GraphQL (noko work serve --help):\n")
+	put_entry(b, serve, false)
 	put(b, "\nresults: outcome is one of ok unchanged empty missing_topic no_anchor missing_task denied\n")
 	put(b, "  unsupported stale_store stale_task busy unsafe corrupt rejected io indeterminate.\n")
 	put(b, "Exit 0 for ok, unchanged and empty; 2 for usage; 1 otherwise. --json prints one object.\n")

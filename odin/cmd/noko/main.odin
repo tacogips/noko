@@ -52,6 +52,9 @@ main :: proc() {
 	}
 	// Local work board: exact `work` only, before the fallback.
 	if len(args) >= 2 && args[1] == "work" {
+		// Leading `serve` selects the loopback list host. Its tail is validated
+		// there and invalid forms exit 2 before stdin, any store or a bind.
+		if len(args) >= 3 && args[2] == "serve" { os.exit(work_serve_main(args[3:])) }
 		os.exit(workcli.process_main(args[2:]))
 	}
 	// The API server owns its cleanup before returning to os.exit.

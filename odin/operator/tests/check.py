@@ -61,13 +61,14 @@ HEADER = (
     "  is the loopback catalog host; noko workflow serve FILE stays the read-only file server.\n"
 )
 FOOTER = ("\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n"
-          "      noko config --help, noko environment --help, noko doctor --help, noko work --help,\n"
+          "      noko config --help, noko environment --help, noko doctor --help, noko work --help, noko work serve --help,\n"
           "      noko workflow catalog --help, noko workflow serve --catalog --help, noko workflow serve --runtime --help,\n      noko knowledge --help, noko search --help, noko document --help\n")
 ROOT_LIMIT = 65536
 DOCUMENT_GROUP = "local documents (read-only, untrusted output; explicit read authorization)"
 LOCAL_GROUP = "local profiles and readiness (this process only; no daemon contacted)"
 KNOWLEDGE_GROUP = "local user notes (one private store directory; no chat, system, index or remote access)"
 RUNTIME_GROUP = "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)"
+WORK_SERVICE_GROUP = "local work list over loopback GraphQL"
 SEARCH_GROUP ="local search (committed stores you name; no network, no writes)"
 
 # group, id, label, syntax, examples, effect, auth, offline
@@ -391,12 +392,18 @@ ROWS += [
      "binds 127.0.0.1 only; reads one saved run's confirmed receipt once; never launches or writes",
      "private ROOT; 64-hex token on stdin, bearer on the one request; sessionStatus only",
      'noko session status 7 --store "$ROOT" --output json; noko workflow serve --runtime --help'),
+    (WORK_SERVICE_GROUP, "noko.work.serve", "serve the committed task list of one topic over loopback GraphQL",
+     "noko work serve --store ROOT --topic TOPIC --once",
+     ['noko work serve --store "$DIR" --topic topic:ops --once < "$TOKEN"'],
+     "binds 127.0.0.1 only; reads one committed snapshot of the one named topic once; never writes, creates or launches",
+     "private DIR (0700) and one TOPIC fixed at launch; 64-hex token on stdin, bearer on the one request; workList only",
+     'noko work list --store "$DIR" --topic topic:ops --json; noko work serve --help'),
 ]
 WANT_IDS = [r[1] for r in ROWS]
-check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 71
+check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 72
       and WANT_IDS[:18] == ORIGINAL_IDS and WANT_IDS[68:70] == ["noko.document.detect", "noko.document.convert"]
-      and WANT_IDS[70] == "noko.workflow.serve.runtime",
-      "reference holds distinct IDs, the prior ones first and unchanged, documents pinned at 68 and 69, runtime last at 70")
+      and WANT_IDS[70] == "noko.workflow.serve.runtime" and WANT_IDS[71] == "noko.work.serve",
+      "reference holds distinct IDs, the prior ones first and unchanged, documents pinned at 68 and 69, runtime at 70, work service last at 71")
 
 
 def block(row):

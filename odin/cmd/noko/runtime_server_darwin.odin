@@ -115,7 +115,7 @@ runtime_authorize :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: str
 	return .Allow if rs.rs_check(&server.session, true) else .Deny
 }
 
-@(private = "file")
+// Canonical decimal text of v in the request arena. Shared with the work host.
 runtime_decimal :: proc(v: u64, arena: mem.Allocator) -> (string, bool) {
 	digits: [20]u8
 	i := len(digits)
