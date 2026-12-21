@@ -16,6 +16,9 @@ synthetic clients and no external service, account, provider or desktop:
   store tree (names, modes, bytes) is identical before and after;
 * unavailable state (missing run, truncated or corrupted receipt, symlink,
   unsafe permissions) fails both interfaces, GraphQL as RESOLVER with null data;
+* receipt recovery: after the one generated receipt of a completed store is
+  deleted, the CLI and GraphQL both refuse without writing, `workflow resume`
+  alone recreates the exact stored bytes, and a second resume changes nothing;
 * hostile requests (wrong, missing or duplicate bearer, wrong or duplicate
   Host, malformed framing, oversized body, bad JSON, mutation, aliases, path or
   ID arguments, a second root, introspection) never return data, never alter
@@ -115,10 +118,30 @@ def tree(root):
     return seen
 
 
+SCRATCH = {}  # binary path -> its own private scratch directory
+
+
+def scratch(binary):
+    # One scratch directory per binary under test, unique by construction and private (mode 0700).
+    key = str(binary)
+    if key not in SCRATCH:
+        SCRATCH[key] = Path(tempfile.mkdtemp(prefix=f"suite-{Path(binary).parent.name}.", dir=RUN))
+    return SCRATCH[key]
+
+
+def stat_tree(root):
+    """Inode, mtime, mode and size of everything under root, including directories, links not followed."""
+    seen = {}
+    for base, dirs, files in os.walk(root):
+        for name in sorted(dirs + files):
+            path = os.path.join(base, name)
+            st = os.lstat(path)
+            seen[os.path.relpath(path, root)] = (st.st_ino, st.st_mtime_ns, st.st_mode, st.st_size)
+    return seen
+
+
 def new_store(binary, name, run_id):
-    # One scratch directory serves every binary under test; keep each suite's stores apart.
-    suite_dir = RUN / f"suite-{Path(binary).parent.name}-{abs(hash(str(binary))) % 10**8}"
-    suite_dir.mkdir(mode=0o700, exist_ok=True)
+    suite_dir = scratch(binary)
     store = suite_dir / name
     store.mkdir(mode=0o700)
     wf = suite_dir / f"{name}.json"
@@ -229,6 +252,81 @@ def serve_once(binary, store, run_id, send):
     return reply, code, out, err
 
 
+def graphql_status(binary, store, run_id):
+    """One authenticated one-shot GraphQL read. Returns (HTTP status, body, parsed JSON, host exit)."""
+    reply, exit_code, _, _ = serve_once(binary, store, run_id, lambda h: h.post(graphql_body(QUERY)))
+    status, body = parse(reply)
+    return status, body, (json.loads(body) if status == 200 else {}), exit_code
+
+
+def receipt_recovery(binary, label):
+    """A completed run whose receipt is deleted: readers refuse without writing, only resume repairs it."""
+    pre = f"receipt-recovery/{label}"
+    run_id = 11
+    store = new_store(binary, "store-recover", run_id)
+    receipt = store / ("h-%016x" % run_id) / "receipt"
+    code, expected, err = session_json(binary, store, run_id)
+    check(code == 0 and expected is not None and expected.get("terminal") is not None,
+          f"{pre}: baseline run is not a completed session: {code} {err!r}")
+    if expected is None:
+        return
+    want = {"sessionId": expected["sessionId"], "revision": expected["revision"],
+            "terminal": {"cause": expected["terminal"]["cause"]}}
+    sealed_tree = tree(store)
+    sealed_bytes = receipt.read_bytes()
+    sealed_mode = os.lstat(receipt).st_mode
+
+    def readers(stage):
+        """CLI and GraphQL both project exactly the sealed receipt, with the store untouched."""
+        before = tree(store)
+        code, got, err = session_json(binary, store, run_id)
+        check(code == 0 and got == expected, f"{pre}: {stage}: the CLI receipt differs from the baseline: {code} {err!r}")
+        status, body, data, exit_code = graphql_status(binary, store, run_id)
+        check(status == 200 and exit_code == 0 and "errors" not in data and data.get("data", {}).get("sessionStatus") == want,
+              f"{pre}: {stage}: GraphQL differs from the CLI: {status} {exit_code} {body}")
+        check(tree(store) == before, f"{pre}: {stage}: a reader changed the store")
+
+    readers("baseline-parity")
+
+    # Delete only this store's receipt. Both readers must refuse and leave the damaged tree as it is.
+    receipt.unlink()
+    damaged = tree(store)
+    check(set(sealed_tree) - set(damaged) == {os.path.relpath(receipt, store)} and not set(damaged) - set(sealed_tree),
+          f"{pre}: the damage is not exactly the one deleted receipt")
+    code, out, err = cli(binary, ["session", "status", run_id, "--store", store, "--output", "json"])
+    check(code == 1 and out == "" and "unavailable" in err, f"{pre}: damaged: the CLI did not fail as unavailable: {code} {out!r} {err!r}")
+    check(tree(store) == damaged, f"{pre}: damaged: the CLI wrote to the store")
+    status, body, data, exit_code = graphql_status(binary, store, run_id)
+    check(status == 200 and data.get("data") is None and data.get("errors", [{}])[0].get("extensions", {}).get("code") == "RESOLVER",
+          f"{pre}: damaged: GraphQL did not fail as RESOLVER with null data: {status} {body}")
+    check(not VALUE.search(body) and str(store) not in body and str(RUN) not in body, f"{pre}: damaged: the failure leaked detail")
+    check(tree(store) == damaged, f"{pre}: damaged: GraphQL wrote to the store")
+    check(not receipt.exists() and not os.path.lexists(receipt), f"{pre}: damaged: a reader recreated the receipt")
+
+    # The writer alone repairs it, byte for byte.
+    code, first_out, err = cli(binary, ["workflow", "resume", "--store", store, "--run-id", run_id])
+    check(code == 0 and err == "", f"{pre}: resume: exit {code} {err!r}")
+    check(receipt.is_file() and not receipt.is_symlink() and receipt.read_bytes() == sealed_bytes,
+          f"{pre}: resume: the recovered receipt bytes differ from the stored canonical bytes")
+    check(os.lstat(receipt).st_mode == sealed_mode, f"{pre}: resume: the recovered receipt permissions differ")
+    check(tree(store) == sealed_tree, f"{pre}: resume: receipt, journal, results or binding differ from the sealed tree")
+    readers("recovered-parity")
+
+    # A second resume is a no-op: same inode, mtime, bytes and output, nothing republished or dispatched.
+    settled = stat_tree(store)
+    receipt_stat = os.lstat(receipt)
+    code, second_out, err = cli(binary, ["workflow", "resume", "--store", store, "--run-id", run_id])
+    check(code == 0 and err == "" and second_out == first_out, f"{pre}: second resume: exit {code} {err!r} or output changed")
+    again = os.lstat(receipt)
+    check((again.st_ino, again.st_mtime_ns, again.st_mode, again.st_size) ==
+          (receipt_stat.st_ino, receipt_stat.st_mtime_ns, receipt_stat.st_mode, receipt_stat.st_size),
+          f"{pre}: second resume: the receipt inode, mtime, mode or size changed")
+    check(receipt.read_bytes() == sealed_bytes, f"{pre}: second resume: the receipt bytes changed")
+    check(stat_tree(store) == settled, f"{pre}: second resume: inode or mtime of something in the store changed")
+    check(tree(store) == sealed_tree, f"{pre}: second resume: the store tree changed")
+    readers("second-resume-parity")
+
+
 def suite(binary):
     label = Path(binary).parent.name + "/" + Path(binary).name
     print(f"== {label}", flush=True)
@@ -323,6 +421,8 @@ def suite(binary):
               f"{name}: GraphQL did not fail as RESOLVER with null data: {status} {body}")
         check(not VALUE.search(body) and str(store) not in body and str(RUN) not in body, f"{name}: the failure leaked detail")
         check(tree(store) == before, f"{name}: a refused read changed the store")
+
+    receipt_recovery(binary, label)
 
     # Hostile requests: never data, never a store change, never a leak.
     good = json.dumps({"query": QUERY})
