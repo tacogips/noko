@@ -35,7 +35,7 @@ REPLAY_CONTROLS = {
 ALLOWED_PURE_IMPORTS = {"base:runtime", "core:unicode/utf8"}
 EPUB_VENDOR = "vendor/odin-epub"
 EPUB_URL = "https://github.com/tacogips/odin-epub.git"
-EPUB_PIN = "629fb4686afa48e00027ef21fee653dc909ba47a"
+EPUB_PIN = "3771251e21abf2e8ad1adf0c0260ea1951fbcd30"
 
 
 def check_epub_pin(run, require):

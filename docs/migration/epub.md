@@ -8,9 +8,13 @@ only after every spine occurrence succeeds, even when the prefix fills early.
 
 Add https://github.com/tacogips/odin-epub.git to [the submodules](../../.gitmodules)
 at `vendor/odin-epub` with gitlink
-[`629fb4686afa48e00027ef21fee653dc909ba47a`](https://github.com/tacogips/odin-epub/tree/629fb4686afa48e00027ef21fee653dc909ba47a).
+[`3771251e21abf2e8ad1adf0c0260ea1951fbcd30`](https://github.com/tacogips/odin-epub/tree/3771251e21abf2e8ad1adf0c0260ea1951fbcd30).
+This is a backwards compatible update of the earlier pin
+`629fb4686afa48e00027ef21fee653dc909ba47a`, which remains the historical
+evidence for the first design. Cover selection is available in the library at
+the current pin. It adds no new CLI, flag, JSON field or disclosure here.
 Only [anydoc/local](../../odin/anydoc/local/run_darwin.odin) directly imports
-the root package. Follow the [in-memory caller](https://github.com/tacogips/odin-epub/blob/629fb46/tests/epub/noko/main.odin)
+the root package. Follow the [in-memory caller](https://github.com/tacogips/odin-epub/blob/3771251e21abf2e8ad1adf0c0260ea1951fbcd30/tests/epub/noko/main.odin)
 from the point where bytes are available. No vendor policy import, file API,
 member extraction, raster visits, link resolution outside the book, network,
 subprocess, cache or new grant. SQLite remains the selected local catalog
@@ -137,10 +141,10 @@ prices, independent of timing and compression ratio.
   256 MiB archive and the 384 MiB heap ceiling. These caps, not the price,
   bound a hostile book's real cost per item, and the document count caps the
   batch. Only page validation and writing are charged from actual bytes.
-- Enforce the [pinned limits](https://github.com/tacogips/odin-epub/blob/629fb46/limits.odin)
+- Enforce the [pinned limits](https://github.com/tacogips/odin-epub/blob/3771251e21abf2e8ad1adf0c0260ea1951fbcd30/limits.odin)
   including 16 MiB inflated per member, 8,192 spine rows at open, 128 MiB
   summed inflated spine bytes counting repeats, and 8 MiB text **per chapter**.
-  [Full import](https://github.com/tacogips/odin-epub/blob/629fb46/import_all.odin)
+  [Full import](https://github.com/tacogips/odin-epub/blob/3771251e21abf2e8ad1adf0c0260ea1951fbcd30/import_all.odin)
   retains copied pages and metadata up to its 256 MiB summary budget even
   with a visitor. Wrap the run allocator with a 384 MiB per-item live heap
   ceiling for all reader allocations including snapshot, index, scratch,
