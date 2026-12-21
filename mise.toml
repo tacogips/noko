@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui"]
+depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:retrieval"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -549,4 +549,17 @@ shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 python -B tests/retrieval/check.py
+'''
+
+[tasks."verify:knowledge"]
+description = "Verify the R5 knowledge store: package exclusion, Lean, Quint replay, real files, memory tracking and negative controls"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/knowledge --forbid odin/knowledge/store --forbid odin/workboard --forbid odin/adapter --forbid vendor/miko --forbid odin/cmd --forbid odin/flowapi --forbid odin/runhost --forbid odin/runstore
+python -B "$deps" odin/knowledge/store --require odin/knowledge --forbid odin/workboard --forbid odin/adapter --forbid vendor/miko --forbid odin/cmd --forbid odin/flowapi --forbid odin/runhost --forbid odin/runstore
+RAVEN_RUNNER=odin/knowledge/replay .raven/raven quint test odin/knowledge/model.qnt safe 20 30 12345
+python -B tests/knowledge/check.py
 '''
