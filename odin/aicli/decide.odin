@@ -517,33 +517,15 @@ decide_http :: proc(p: cliargs.Parsed) -> Decision {
 		}
 		revoke_fd = fd
 	}
-	deadline_ms: u64 = DEFAULT_DEADLINE_MS
-	if deadline, has_deadline := find_item(p.items, OPT_DEADLINE); has_deadline {
-		ms, ok := parse_deadline(deadline.value)
-		if !ok {
-			return usage_decision(.Deadline_Invalid)
-		}
-		deadline_ms = ms
+	common, common_stop, common_ok := common_request(p)
+	if !common_ok {
+		return usage_decision(common_stop)
 	}
-	_, has_stdin := find_item(p.items, OPT_PROMPT_STDIN)
-	if has_stdin && p.has_terminator {
-		return usage_decision(.Prompt_Conflict)
-	}
-	if !has_stdin && !p.has_terminator {
-		return usage_decision(.Prompt_Required)
-	}
-	if p.has_terminator && len(p.rest) != 1 {
-		return usage_decision(.Prompt_Arity)
-	}
-	if p.has_terminator && len(p.rest[0]) > MAX_PROMPT_BYTES {
-		return usage_decision(.Prompt_Too_Large)
-	}
-	_, has_usage := find_item(p.items, OPT_USAGE)
 	// The only other place that writes Consent.Granted for an HTTP route: the same
 	// parsed --authorize-launch item was required in decide_run.
 	req := Request {
 		consent        = .Granted,
-		usage          = has_usage,
+		usage          = common.usage,
 		route          = route,
 		model          = model.value,
 		grant_model    = grant_model.value,
@@ -553,12 +535,9 @@ decide_http :: proc(p: cliargs.Parsed) -> Decision {
 		credential_fd  = credential_fd,
 		revoke_fd      = revoke_fd,
 		test_loopback  = loopback,
-		deadline_ms    = deadline_ms,
-		source         = .Stdin,
-	}
-	if p.has_terminator {
-		req.source = .Literal
-		req.prompt = p.rest[0]
+		deadline_ms    = common.deadline_ms,
+		source         = common.source,
+		prompt         = common.prompt,
 	}
 	return Decision{kind = .Run, request = req}
 }
