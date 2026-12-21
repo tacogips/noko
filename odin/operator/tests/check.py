@@ -548,22 +548,43 @@ ROWS += [
      "private ROOT; the exact cursor and token; missing or altered sink evidence blocks the cursor",
      EVENTS_REPLAY),
 ]
+EVENTS_PRIOR = [r[1] for r in ROWS]
+DERIVE_GROUP = "derived reruns (one settled run in a private store becomes a new linked run; the source is never changed)"
+LINEAGE_GROUP = "derived run lineage (read-only report of a saved derived run; no launch, no write)"
+ROWS += [
+    (DERIVE_GROUP, "noko.workflow.rerun", "derive a new run from a settled run at one step",
+     "noko workflow rerun --store ROOT --run-id NEW --from-run SOURCE --from-step STEP [GRANT]",
+     ['noko workflow rerun --store "$ROOT" --run-id 8 --from-run 7 --from-step review GRANT'],
+     "creates one linked child run NEW in the store and runs it, launching agent steps; SOURCE is never changed",
+     "private ROOT; SOURCE confirmed and settled; GRANT repeats what SOURCE sealed; NEW distinct and unused",
+     'noko session status 7 --store "$ROOT" --output json; noko workflow rerun --help'),
+    (LINEAGE_GROUP, "noko.session.lineage", "read how a derived run was made",
+     "noko session lineage N --store ROOT [--output json]",
+     ['noko session lineage 8 --store "$ROOT" --output json'],
+     "reads the store; ids, digests, keys and counts only, never inputs, grants or paths",
+     "private ROOT; N is a confirmed derived run",
+     'noko session status 8 --store "$ROOT" --output json; noko session lineage --help'),
+]
 WANT_IDS = [r[1] for r in ROWS]
+check(len(EVENTS_PRIOR) == 96 and WANT_IDS[:96] == EVENTS_PRIOR and len(WANT_IDS) == 98
+      and WANT_IDS[96] == "noko.workflow.rerun" and WANT_IDS[97] == "noko.session.lineage",
+      "98 IDs, the prior 96 unchanged, workflow rerun appended at 96 and session lineage last at 97")
 check(len(FAMILY_PRIOR) == 83 and FAMILY_PRIOR[:79] == MEMORY_PRIOR
       and FAMILY_PRIOR[79:] == ["noko.workflow.run-child", "noko.workflow.resume-child", "noko.workflow.cancel-child", "noko.session.family"]
       and WANT_IDS[:83] == FAMILY_PRIOR,
       "the family IDs follow memory, the handover IDs follow family, and the prior 83 are unchanged")
-check(len(HANDOVER_PRIOR) == 91 and WANT_IDS[:91] == HANDOVER_PRIOR and WANT_IDS[91:] == [
+check(len(HANDOVER_PRIOR) == 91 and WANT_IDS[:91] == HANDOVER_PRIOR and WANT_IDS[91:96] == [
     "noko.events.init", "noko.events.receive", "noko.events.replay", "noko.events.deliver", "noko.events.ack"],
       "the prior 91 IDs are unchanged and the five event ledger leaves follow in order at 91 to 95")
 check(len(MEMORY_PRIOR) == 79 and MEMORY_PRIOR[:78] == GIT_PRIOR and MEMORY_PRIOR[78] == "noko.memory"
       and WANT_IDS[:79] == MEMORY_PRIOR,
       "memory follows Git finalization and the prior 79 are unchanged")
-check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 96
+check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 98
       and WANT_IDS[83:91] == [f"noko.work.{a}" for a in (
           "assign", "deliver", "reject", "retry", "supersede", "accept", "reopen", "handover-show")]
-      and WANT_IDS[91:] == [
+      and WANT_IDS[91:96] == [
           "noko.events.init", "noko.events.receive", "noko.events.replay", "noko.events.deliver", "noko.events.ack"]
+      and WANT_IDS[96:] == ["noko.workflow.rerun", "noko.session.lineage"]
       and WANT_IDS[:91] == HANDOVER_PRIOR and len(HANDOVER_PRIOR) == 91
       and WANT_IDS[:len(RUNTIME_PRIOR)] == RUNTIME_PRIOR and len(RUNTIME_PRIOR) == 75
       and WANT_IDS[:len(SESSION_PRIOR)] == SESSION_PRIOR and len(SESSION_PRIOR) == 76
@@ -574,7 +595,7 @@ check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR
       and WANT_IDS[73] == "noko.session.result" and WANT_IDS[74] == "noko.session.events"
       and WANT_IDS[75] == "noko.session.diff"
       and WANT_IDS[76:78] == ["noko.workflow.git-finalize", "noko.workflow.git-finalize.status"],
-      "96 distinct IDs, the prior 76 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff at 75, git finalization at 76 and 77, memory at 78, family at 79 to 82, handover actions at 83 to 90, event ledger leaves last at 91 to 95")
+      "98 distinct IDs, the prior 76 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff at 75, git finalization at 76 and 77, memory at 78, family at 79 to 82, handover actions at 83 to 90, event ledger leaves at 91 to 95, workflow rerun at 96 and session lineage last at 97")
 
 
 def block(row):

@@ -224,6 +224,39 @@ when RUNHOST_DRIVER {
 	}
 }
 
+// Driver-only named fault for the derived child publication. RH_FAULT_POINT
+// selects it. Release builds compile this to false, so no runtime switch
+// exists outside the fixture driver.
+@(private)
+rerun_fault :: proc(name: string) -> (hit: bool) {
+	_ = name
+	when RUNHOST_DRIVER {
+		hit = os.get_env_alloc("RH_FAULT_POINT", context.allocator) == name
+	}
+	return
+}
+
+// Driver-only race. After the selection admitted the parent, change one byte
+// of the parent binding so the later binding recheck must refuse. A failed
+// write stops the driver with exit 44, so the race never passes unperformed.
+@(private)
+rerun_race_binding :: proc(root: string, parent: u64) {
+	_ = root
+	_ = parent
+	when RUNHOST_DRIVER {
+		if !rerun_fault("rerun_binding_race") {return}
+		name := id_hex(parent)
+		path := strings.concatenate({root, "/h-", string(name[:]), "/binding"}, context.temp_allocator)
+		data, err := os.read_entire_file(path, context.temp_allocator)
+		if err != nil || len(data) != BINDING_BYTES {driver__exit(44)}
+		data[RACE_BINDING_BYTE] ~= 1
+		if os.write_entire_file(path, data) != nil {driver__exit(44)}
+	}
+}
+
+@(private)
+RACE_BINDING_BYTE :: 100
+
 // Driver-only crash cut inside the model history publication. Release
 // builds compile this to nothing. name is "history_before_rename" or
 // "history_after_rename"; RH_CRASH_POINT selects it.

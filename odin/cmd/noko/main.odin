@@ -95,6 +95,10 @@ main :: proc() {
 	   (args[2] == "run-child" || args[2] == "resume-child" || args[2] == "cancel-child") {
 		os.exit(runhost.family_main(args[2], args[3:]))
 	}
+	// A derived run from a settled one. Only the exact `rerun` word selects it.
+	if len(args) >= 3 && args[1] == "workflow" && args[2] == "rerun" {
+		os.exit(runhost.rerun_main(args[3:]))
+	}
 	// In-place model selection for durable runs (inspect | set).
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "model" {
 		os.exit(runhost.model_main(args[3:]))

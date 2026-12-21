@@ -18,6 +18,11 @@ Session_Read_Check :: struct {
  has_pin: bool,
  pin_fd: i32,
  pin_bytes: [32]u8,
+ // Derived children carry the pinned lineage manifest, absent otherwise. The
+ // two are exclusive: a plan binding has a pin and no manifest, a derived
+ // binding has a manifest and no pin.
+ manifest: Pinned_Manifest,
+ value: Binding_Check, // the shared hook result, set by session_pair_verified
 }
 
 // Rechecks the Plan_1 instance pin by descriptor and by name.
@@ -50,7 +55,8 @@ session_read_final_check :: proc "contextless" (ctx: rawptr) -> bool {
   binding == c.binding_bytes && receipt == c.receipt_bytes &&
   getpath_equals(c.root, c.root_path) && host_dir_ok(c.root, c.host, c.host_name, c.device) &&
   file_binding_size_ok(c.host, "binding", c.binding, c.device, c.binding_size) &&
-  file_binding_size_ok(c.host, "receipt", c.receipt, c.device, c.receipt_size)
+  file_binding_size_ok(c.host, "receipt", c.receipt, c.device, c.receipt_size) &&
+  derived_manifest_unchanged(c.host, c.device, &c.manifest)
 }
 
 @(private)
@@ -96,15 +102,28 @@ session_status :: proc(receipt: Receipt_Data) -> Session_Status {
  return status
 }
 
-// The binding and receipt checks shared by status and comparison. Both files
-// must decode, agree on the exact binding bytes and the requested ID, and the
-// stored policy digest must equal the recomputed one.
-// Every reader goes through verify_binding, so a Plan_1 binding must carry its
-// committed pin. The pin is held open in `check` and rechecked by the final
-// check. Callers release it with session_check_release. Legacy bindings never
-// touch the pin.
+// The binding and receipt checks shared by status, comparison and the root
+// result. Both files must decode, agree on the exact binding bytes and the
+// requested ID, and the stored policy must verify for exactly one family:
+//  - NOKODRV1 only through the shared derived_binding_check hook with its
+//    pinned manifest, held open in `check.manifest`. The hook value lands in
+//    `check.value`. Such a binding carries no plan pin.
+//  - every other magic through verify_binding. A Plan_1 binding must carry its
+//    committed pin, held open in `check` and rechecked by the final check.
+//    Legacy bindings never touch the pin and never have a manifest.
+// Callers release both with session_check_release.
 @(private)
 session_pair_verified :: proc(host: i32, device: u64, check: ^Session_Read_Check, id: u64) -> (receipt: Receipt_Data, info: Binding_Info, reason: st.Reason) {
+ if binding_is_derived(check.binding_bytes[:]) {
+  if mr := derived_manifest_open(host, device, &check.binding_bytes, &check.manifest); mr != .None {return {}, {}, mr}
+  decoded, header, boot, fingerprint, value, ok := session_pair_valid(&check.binding_bytes, &check.receipt_bytes, derived_manifest_slice(&check.manifest), id)
+  if !ok || value.kind != .Derived {
+   session_check_release(check)
+   return {}, {}, .Bad_Result
+  }
+  check.value = value
+  return decoded, Binding_Info{header = header, boot = boot, fingerprint = fingerprint, kind = .Ordinary, version = .Legacy}, .None
+ }
  decoded, valid := decode_receipt(check.receipt_bytes[:])
  if !valid {return {}, {}, .Bad_Result}
  binfo, pin, vr := verify_binding(host, device, check.binding_bytes[:])
@@ -128,6 +147,21 @@ session_pair_verified :: proc(host: i32, device: u64, check: ^Session_Read_Check
 session_check_release :: proc(check: ^Session_Read_Check) {
  if check.has_pin && check.pin_fd >= 0 {close_fd(check.pin_fd)}
  check.has_pin, check.pin_fd = false, -1
+ derived_manifest_close(&check.manifest)
+}
+
+// The hook form for a caller that holds the manifest itself. The shared
+// derived_binding_check hook must accept the
+// binding with its manifest. The manifest is empty for a plain binding. The
+// hook value carries the kind, base_used and verified manifest digest.
+@(private)
+session_pair_valid :: proc(binding: ^[BINDING_BYTES]u8, bytes: ^[RECEIPT_BYTES]u8, manifest: []u8, id: u64) -> (receipt: Receipt_Data, header: rs.Header, boot: [16]u8, fingerprint: [32]u8, value: Binding_Check, ok: bool) {
+ decoded, valid := decode_receipt(bytes[:])
+ h, b, fp, binding_valid := decode_binding(binding[:])
+ if !valid || !binding_valid || decoded.binding != binding^ || decoded.run_id != id || h.identity.run_id != id {return}
+ checked, hook_ok := derived_binding_check(binding[:], manifest, h.identity.definition, fp)
+ if !hook_ok {return}
+ return decoded, h, b, fp, checked, true
 }
 
 // The selected stream must be exactly the one the receipt and binding name.

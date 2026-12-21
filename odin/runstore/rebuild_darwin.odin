@@ -16,6 +16,19 @@ Binding :: struct {
 // directory bindings have all been checked. The host retains the plan and both
 // workspaces unchanged for the cursor lifetime.
 rebuild :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (head: ^rs.Workspace, stamp: Stamp, status: Status) {
+ return rebuild_core(owner, token, expected, binding, checkpoint_revision, checkpoint, reader, ctx, a, b, cancel, cancel_ctx, nil)
+}
+
+// Reopen a derived journal. The seed is replayed through the same checked
+// initializer as creation, so changed evidence is refused as corrupt. The
+// seed input is borrowed for the call only.
+rebuild_derived :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding, seed: rs.Seed, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (head: ^rs.Workspace, stamp: Stamp, status: Status) {
+ checked := seed
+ return rebuild_core(owner, token, expected, binding, checkpoint_revision, checkpoint, reader, ctx, a, b, cancel, cancel_ctx, &checked)
+}
+
+@(private)
+rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check, cancel_ctx: rawptr, seed: ^rs.Seed) -> (head: ^rs.Workspace, stamp: Stamp, status: Status) {
  status.phase = .Read
  active: ^rs.Workspace
  if owner != nil {active = owner.workspace}
@@ -48,7 +61,7 @@ rebuild :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding
  if owner.cursor == max(u64) {status.reason = .Limit; return}
  meta, ok := fd_metadata(fd)
  if !ok {status.reason = .IO; return}
- candidate, summary, replayed := replay_stream(fd, meta.size, expected, binding.plan, checkpoint_revision, checkpoint, native_transfer, reader, ctx, a, b, cancel, cancel_ctx)
+ candidate, summary, replayed := replay_stream(fd, meta.size, expected, binding.plan, checkpoint_revision, checkpoint, native_transfer, reader, ctx, a, b, cancel, cancel_ctx, seed)
  if replayed != .None {status.reason = replayed; return}
  if summary != selected {status.reason = .Corrupt; return}
  if reason = validate_owner_binding(owner, token); reason != .None {status.reason = reason; return}

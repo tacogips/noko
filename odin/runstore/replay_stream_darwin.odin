@@ -56,7 +56,7 @@ replay_stream_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, st
 // Replay the pinned image with bounded memory. The caller must verify the
 // descriptor, its name and its size before and after this operation.
 @(private)
-replay_stream :: proc(fd: i32, size: u64, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, transfer: Transfer, read_result: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (head: ^rs.Workspace, summary: Summary, reason: Reason) {
+replay_stream :: proc(fd: i32, size: u64, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, transfer: Transfer, read_result: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, seed: ^rs.Seed = nil) -> (head: ^rs.Workspace, summary: Summary, reason: Reason) {
  if a == nil || b == nil || a == b {return nil, {}, .Invalid}
  defer if reason != .None {
   mem.zero_explicit(a, size_of(rs.Workspace))
@@ -77,7 +77,13 @@ replay_stream :: proc(fd: i32, size: u64, expected: rs.Header, plan: ^fr.Plan, c
 	reader = read_result, rctx = ctx, cancel = cancel, cancel_ctx = cancel_ctx,
  }
  defer mem.zero_explicit(raw_data(stream.buffer[:]), len(stream.buffer))
- candidate, replay_ok := rs.rebuild(a, b, plan, header, expected.identity, info.revision, replay_stream_read, &stream)
+ candidate: ^rs.Workspace
+ replay_ok: bool
+ if seed == nil {
+  candidate, replay_ok = rs.rebuild(a, b, plan, header, expected.identity, info.revision, replay_stream_read, &stream)
+ } else {
+  candidate, replay_ok = rs.rebuild_derived(a, b, plan, header, seed^, expected.identity, info.revision, replay_stream_read, &stream)
+ }
  if !replay_ok {
   if stream.reason != .None {return nil, {}, stream.reason}
   return nil, {}, .Corrupt

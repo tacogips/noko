@@ -11,7 +11,7 @@ import "core:sys/posix"
 // and digest. The head lives in one of the two caller workspaces. On any failure
 // both are wiped and no head is returned. final_check runs while every store
 // descriptor is pinned, immediately before the last named binding checks.
-committed_replay :: proc(root: i32, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, rctx: rawptr, a, b: ^rs.Workspace, final_check: Cancel_Check = nil, ctx: rawptr = nil) -> (head: ^rs.Workspace, summary: Summary, status: Status) {
+committed_replay :: proc(root: i32, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, rctx: rawptr, a, b: ^rs.Workspace, final_check: Cancel_Check = nil, ctx: rawptr = nil, seed: ^rs.Seed = nil) -> (head: ^rs.Workspace, summary: Summary, status: Status) {
  status.phase = .Read
  defer if status.reason != .None {
   head = nil
@@ -52,7 +52,7 @@ committed_replay :: proc(root: i32, expected: rs.Header, plan: ^fr.Plan, checkpo
  before, found := fd_metadata(fd)
  if !found {status.reason = .IO; return}
  status.phase = .Validate
- candidate, s, replayed := replay_stream(fd, before.size, expected, plan, checkpoint_revision, checkpoint, native_transfer, reader, rctx, a, b)
+ candidate, s, replayed := replay_stream(fd, before.size, expected, plan, checkpoint_revision, checkpoint, native_transfer, reader, rctx, a, b, nil, nil, seed)
  if replayed != .None {status.reason = replayed; return}
  if s.identity != expected.identity {status.reason = .Identity_Mismatch; return}
  if s.revision != checkpoint_revision || s.digest != checkpoint {status.reason = .Stale; return}

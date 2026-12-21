@@ -107,13 +107,15 @@ WANT :: [?]string {
 	"noko.events.replay",
 	"noko.events.deliver",
 	"noko.events.ack",
+	"noko.workflow.rerun",
+	"noko.session.lineage",
 }
 
 // Pinned ordinals: the document operations keep 68 and 69; runtime is 70,
 // the work list host is 71, quota is 72, the explicit result export is 73, session events is 74,
 // session diff is 75, Git finalization is 76 and 77, memory is 78, the four family entries
-// are 79 to 82, the eight signed handover entries are 83 to 90 and the five event ledger
-// leaves are 91 to 95, last.
+// are 79 to 82, the eight signed handover entries are 83 to 90, the five event ledger
+// leaves are 91 to 95, workflow rerun is 96 and session lineage is 97, last.
 DOCUMENT_BASE :: 68
 EVENTS_ORDINAL :: HANDOVER_ORDINAL + HANDOVER_COUNT
 EVENTS_COUNT :: 5
@@ -130,6 +132,9 @@ FAMILY_ORDINAL :: MEMORY_ORDINAL + 1
 // Signed task handover entries follow the four family entries, last.
 HANDOVER_ORDINAL :: FAMILY_ORDINAL + 4
 HANDOVER_COUNT :: 8
+// Derived rerun and lineage follow the event ledger leaves, last.
+RERUN_ORDINAL :: EVENTS_ORDINAL + EVENTS_COUNT
+LINEAGE_ORDINAL :: RERUN_ORDINAL + 1
 
 // The fourteen catalog verbs, written here independently of the registry.
 CATALOG_VERBS :: [14]string{"init", "import", "update", "restore", "delete", "list", "versions", "show", "export", "compare", "receipt", "inspect", "validate", "run"}
@@ -215,7 +220,7 @@ main :: proc() {
 	expect(operator.group_title(.Work_Service) == "local work list over loopback GraphQL", "work service group title")
 	q, q_ok := operator.at(QUOTA_ORDINAL)
 	expect(q_ok && q.id == "noko.ai.quota" && q.group == .Quota && q.grant == .None && int(q.op) == QUOTA_ORDINAL, "quota entry at %d", QUOTA_ORDINAL)
-	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == EVENTS_ORDINAL + EVENTS_COUNT, "quota ID is not at its pinned ordinal")
+	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == LINEAGE_ORDINAL + 1, "quota ID is not at its pinned ordinal")
 	res, res_ok := operator.at(RESULT_ORDINAL)
 	expect(res_ok && res.id == "noko.session.result" && res.group == .Export && res.grant == .None && res.effect == {.Reads_Store} && int(res.op) == RESULT_ORDINAL, "result export entry")
 	expect(want[RESULT_ORDINAL] == "noko.session.result", "result export is not at its pinned ordinal")
@@ -224,20 +229,26 @@ main :: proc() {
 	diff, diff_ok := operator.at(DIFF_ORDINAL)
 	expect(diff_ok && diff.id == "noko.session.diff" && diff.group == .Compare && diff.grant == .None, "diff entry at %d", DIFF_ORDINAL)
 	expect(diff_ok && diff.effect == {.Reads_Store} && int(diff.op) == DIFF_ORDINAL, "diff effects or ordinal")
-	expect(want[DIFF_ORDINAL] == "noko.session.diff" && len(want) == EVENTS_ORDINAL + EVENTS_COUNT, "diff ID is not at its pinned ordinal")
+	expect(want[DIFF_ORDINAL] == "noko.session.diff" && len(want) == LINEAGE_ORDINAL + 1, "diff ID is not at its pinned ordinal")
 	expect(want[EVENTS_ORDINAL - 1] == "noko.work.handover-show" && want[HANDOVER_ORDINAL] == "noko.work.assign", "handover IDs do not precede the events leaves")
+	expect(want[RERUN_ORDINAL - 1] == "noko.events.ack", "events leaves do not precede rerun")
 	for i in 0 ..< HANDOVER_COUNT {
 		he, hok := operator.at(HANDOVER_ORDINAL + i)
 		expect(hok && he.id == want[HANDOVER_ORDINAL + i] && he.group == .Handover && int(he.op) == HANDOVER_ORDINAL + i, "handover entry %d", i)
 		expect(hok && (he.grant == .Store_Write) == (i < HANDOVER_COUNT - 1) && (.Writes_Store in he.effect) == (i < HANDOVER_COUNT - 1), "handover grant %d", i)
 	}
-	expect(want[len(want) - 1] == "noko.events.ack", "the events leaves are not last")
 	for i in 0 ..< EVENTS_COUNT {
 		leaf, leaf_ok := operator.at(EVENTS_ORDINAL + i)
 		expect(leaf_ok && leaf.id == want[EVENTS_ORDINAL + i] && leaf.group == .Events && int(leaf.op) == EVENTS_ORDINAL + i, "events leaf %d", i)
 		expect(leaf_ok && (leaf.grant == .None) == (leaf.id == "noko.events.replay"), "events leaf %d grant", i)
 	}
 	expect(operator.group_title(.Events) == "local event ledger (one explicit private store; offline, explicit requests only, no schedule, network or run state)", "events group title")
+	rerun, rerun_ok := operator.at(RERUN_ORDINAL)
+	expect(rerun_ok && rerun.id == "noko.workflow.rerun" && rerun.group == .Derive && rerun.grant == .Store_Launch && int(rerun.op) == RERUN_ORDINAL, "rerun entry at %d", RERUN_ORDINAL)
+	expect(rerun_ok && rerun.effect == {.Reads_Store, .Writes_Store, .Launches} && want[RERUN_ORDINAL] == rerun.id, "rerun effects or ordinal")
+	lineage, lineage_ok := operator.at(LINEAGE_ORDINAL)
+	expect(lineage_ok && lineage.id == "noko.session.lineage" && lineage.group == .Lineage && lineage.grant == .None && int(lineage.op) == LINEAGE_ORDINAL, "lineage entry at %d", LINEAGE_ORDINAL)
+	expect(lineage_ok && lineage.effect == {.Reads_Store} && want[len(want) - 1] == lineage.id && len(want) == LINEAGE_ORDINAL + 1, "lineage effects or position")
 	expect(operator.group_title(.Compare) == "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)", "compare group title")
 	gf, gf_ok := operator.at(GIT_FINALIZE_ORDINAL)
 	expect(gf_ok && gf.id == "noko.workflow.git-finalize" && gf.group == .Git_Final && gf.grant == .Store_Write && int(gf.op) == GIT_FINALIZE_ORDINAL, "git finalize entry at %d", GIT_FINALIZE_ORDINAL)

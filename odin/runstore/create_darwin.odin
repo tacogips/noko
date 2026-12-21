@@ -10,10 +10,18 @@ create :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, o
  return create_internal(owner, token, header, binding, out, cancel, cancel_ctx)
 }
 
+// Create a derived run. The checked seed initializer replaces the ordinary
+// entry state and every other step matches create. The seed input is
+// borrowed for the call only.
+create_derived :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, seed: rs.Seed, out: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, stamp: Stamp) {
+ checked := seed
+ return create_internal(owner, token, header, binding, out, cancel, cancel_ctx, nil, nil, &checked)
+}
+
 // Private publication core for create. Package tests inject sync/selection
 // failures through the seams; external callers always get native barriers.
 @(private)
-create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, out: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, sync_fn: Sync_Fn = nil) -> (result: Commit_Result, stamp: Stamp) {
+create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, out: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, sync_fn: Sync_Fn = nil, seed: ^rs.Seed = nil) -> (result: Commit_Result, stamp: Stamp) {
  result.status.phase = .Validate
  active: ^rs.Workspace
  if owner != nil {active = owner.workspace}
@@ -30,7 +38,8 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  // A successful selection must be installable. Refuse before reserving the
  // identifier or publishing an image when no fresh cursor can be issued.
  if owner.cursor == max(u64) {result.status.reason = .Limit; return}
- if !rs.create(out, binding.plan, header) {result.status.reason = .Invalid; return}
+ created := rs.create(out, binding.plan, header) if seed == nil else rs.create_derived(out, binding.plan, header, seed^)
+ if !created {result.status.reason = .Invalid; return}
  dir, reserved := reserve_directory(owner, token, header.identity.run_id)
  if reserved.reason != .None {result.status = reserved; return}
  defer posix.close(posix.FD(dir))

@@ -86,11 +86,15 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 	rfd, er := session_open_file(host, "receipt", device, bytes[:])
 	if er != .None {return {}, er}
 	defer close_fd(rfd)
+	// The pair check picks exactly one family from the magic: the shared derived
+	// hook with its pinned manifest, or verify_binding with the plan pin. Both are
+	// held in `check` and rechecked by every final check.
 	check := Session_Read_Check{root = root_fd, host = host, binding = bfd, receipt = rfd, device = device, root_path = root, host_name = host_name, binding_size = u64(len(binding)), receipt_size = u64(len(bytes)), binding_bytes = binding, receipt_bytes = bytes, pin_fd = -1}
 	receipt, info, pair_reason := session_pair_verified(host, device, &check, id)
 	if pair_reason != .None {return {}, pair_reason}
 	defer session_check_release(&check)
 	header := info.header
+	value := check.value
 	if receipt.terminal.cause != .Succeeded {return {}, .Bad_Result}
 
 	// The frozen source, never the original file, supplies the plan.
@@ -133,7 +137,22 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 	}
 	trace.inner = {host_fd = host, device = device, identity = header.identity}
 
-	head, summary, status := st.committed_replay(root_fd, header, plan, receipt.revision, receipt.chain, trace_reader, trace, ws_a, ws_b, session_read_final_check, &check)
+	// A derived child replays from its authenticated seed, never as an entry.
+	derived: ^Derived_Seed
+	defer if derived != nil {
+		derived_seed_release(derived)
+		free(derived, a)
+	}
+	seed: ^rs.Seed
+	if value.kind == .Derived {
+		allocated, derr := new(Derived_Seed, a)
+		if derr != nil {return {}, .IO}
+		derived = allocated
+		if r := derived_seed_reconstruct(derived, root_fd, device, binding[:], check.manifest.bytes[:], plan); r != .None {return {}, r}
+		seed = &derived.seed
+	}
+
+	head, summary, status := st.committed_replay(root_fd, header, plan, receipt.revision, receipt.chain, trace_reader, trace, ws_a, ws_b, session_read_final_check, &check, seed)
 	if status.reason != .None {return {}, status.reason}
 	if summary.identity != header.identity || summary.revision != receipt.revision || summary.digest != receipt.chain || summary.terminal != receipt.terminal {return {}, .Bad_Result}
 	terminal, text, ok := rs.terminal_result(head)
@@ -154,7 +173,9 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 	}
 
 	if root_result_after_stage != nil {root_result_after_stage(root_result_after_stage_ctx)}
-	staged.evidence.final_ok = root_result_recheck(&check, host, device, header, source, trace) && root_result_rereplay(&check, root_fd, header, plan, receipt, trace, ws_a, ws_b, staged.data)
+	staged.evidence.final_ok = root_result_recheck(&check, host, device, header, source, trace) &&
+		root_result_seed_unchanged(&check, root_fd, plan, derived, a) &&
+		root_result_rereplay(&check, root_fd, header, plan, receipt, trace, ws_a, ws_b, staged.data, seed)
 	return staged, .None
 }
 
@@ -173,16 +194,34 @@ root_result_recheck :: proc(check: ^Session_Read_Check, host: i32, device: u64, 
 	return session_read_final_check(check)
 }
 
+// A derived child must still rebuild the very same seed from its origins. A
+// plain run has no seed and passes.
+@(private)
+root_result_seed_unchanged :: proc(check: ^Session_Read_Check, root_fd: i32, plan: ^fr.Plan, derived: ^Derived_Seed, a: mem.Allocator) -> bool {
+	if derived == nil {return !check.manifest.present}
+	fresh, err := new(Derived_Seed, a)
+	if err != nil {return false}
+	defer {
+		derived_seed_release(fresh)
+		free(fresh, a)
+	}
+	if derived_seed_reconstruct(fresh, root_fd, check.device, check.binding_bytes[:], check.manifest.bytes[:], plan) != .None {return false}
+	return fresh.base_used == derived.base_used && fresh.manifest == derived.manifest &&
+		fresh.seed.kind == derived.seed.kind && fresh.seed.step == derived.seed.step &&
+		fresh.seed.manifest == derived.seed.manifest && fresh.seed.grant == derived.seed.grant &&
+		mem.compare(fresh.seed.input, derived.seed.input) == 0
+}
+
 // The selected journal was closed after the first replay. Replay it again from
 // the store and require the same checkpoint and the same root bytes, so a late
 // swap, corruption or unlink of the journal denies the export.
 @(private)
-root_result_rereplay :: proc(check: ^Session_Read_Check, root_fd: i32, header: rs.Header, plan: ^fr.Plan, receipt: Receipt_Data, trace: ^Result_Trace, ws_a, ws_b: ^rs.Workspace, want: []u8) -> bool {
+root_result_rereplay :: proc(check: ^Session_Read_Check, root_fd: i32, header: rs.Header, plan: ^fr.Plan, receipt: Receipt_Data, trace: ^Result_Trace, ws_a, ws_b: ^rs.Workspace, want: []u8, seed: ^rs.Seed) -> bool {
 	mem.zero_explicit(ws_a, size_of(rs.Workspace))
 	mem.zero_explicit(ws_b, size_of(rs.Workspace))
 	trace.inner = {host_fd = check.host, device = check.device, identity = header.identity}
 	trace.n, trace.overflow = 0, false
-	head, summary, status := st.committed_replay(root_fd, header, plan, receipt.revision, receipt.chain, trace_reader, trace, ws_a, ws_b, session_read_final_check, check)
+	head, summary, status := st.committed_replay(root_fd, header, plan, receipt.revision, receipt.chain, trace_reader, trace, ws_a, ws_b, session_read_final_check, check, seed)
 	if status.reason != .None || head == nil {return false}
 	if summary.identity != header.identity || summary.revision != receipt.revision || summary.digest != receipt.chain || summary.terminal != receipt.terminal {return false}
 	terminal, text, ok := rs.terminal_result(head)

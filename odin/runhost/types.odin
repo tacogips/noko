@@ -64,6 +64,9 @@ HELP_CONTINUE :: "usage: noko workflow continue --store ROOT --run-id ID --quest
 BINDING_MAGIC :: "NOKOHST1"
 BINDING_MAGIC_V2 :: "NOKOHST2"
 BINDING_MAGIC_V3 :: "NOKOHST3"
+// NOKOHST4 / BINDING_MAGIC_V4 belong to monitored execution, never to a derived
+// child. An unpublished derived child uses exactly this eight-byte magic.
+BINDING_MAGIC_DERIVED :: "NOKODRV1"
 BINDING_BYTES :: 232
 POLICY_PREFIX :: "noko-local-v1/runhost-1/claude-code/deny-all/no-tools"
 

@@ -223,6 +223,17 @@ binding_is_v3 :: proc(bytes: []u8) -> bool {
 	return kind == .Profile
 }
 
+// Derived children. The layout is identical and the fingerprint field holds the
+// grant commitment. The lineage manifest and the seed are bound through the
+// derived policy, so only derived_binding_check accepts this magic.
+build_binding_derived :: proc(header: rs.Header, boot: [16]u8, grant: [32]u8) -> ([BINDING_BYTES]u8, bool) {
+	return build_binding_magic(BINDING_MAGIC_DERIVED, header, boot, grant)
+}
+
+binding_is_derived :: proc(bytes: []u8) -> bool {
+	return len(bytes) == BINDING_BYTES && string(bytes[:8]) == BINDING_MAGIC_DERIVED
+}
+
 @(private)
 build_binding_magic :: proc(magic: string, header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> ([BINDING_BYTES]u8, bool) {
 	enc, ok := st.encode_header(header)
@@ -242,7 +253,9 @@ build_binding_magic :: proc(magic: string, header: rs.Header, boot: [16]u8, fing
 }
 
 decode_binding :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8, fingerprint: [32]u8, ok: bool) {
-	if kind, _ := binding_class(bytes); kind == .Invalid {
+	// The envelope (layout and digest) is shared by plain, plan and derived
+	// magics. Which policy the magic means is decided by the caller.
+	if kind, _ := binding_class(bytes); kind == .Invalid && !binding_is_derived(bytes) {
 		return {}, {}, {}, false
 	}
 	digest := sha256(bytes[:200])

@@ -10,6 +10,9 @@ import rs "../runstate"
 
 MAX_ROWS :: fr.MAX_BUDGET
 
+// A worker wave child reserves serial 1 as an unissued wave context.
+MAX_BASE_USED :: 1
+
 State :: enum u8 {Absent, Reserved, Dispatched, Success, Failure, Unlaunched, Uncertain}
 
 // One issued ticket. Coordinates are numeric. The occurrence number counts
@@ -24,7 +27,7 @@ Row :: struct {
 }
 
 // Policy inputs without boot identity or start time. Kind is the binding
-// version (1, 2 or 3) and the fingerprint is the grant or manifest commitment.
+// version (1, 2, 3 or 4 for a derived child) and the fingerprint is the grant or manifest commitment.
 Policy :: struct {
 	kind:        u8,
 	fingerprint: [32]u8,
@@ -54,6 +57,7 @@ Terminal_View :: struct {
 // Rows are kept in issuance order and `order` lists them by sorted key.
 Projection :: struct {
 	run_id, revision: u64,
+	base_used:        u32,
 	definition:       [32]u8,
 	policy:           Policy,
 	terminal:         Terminal_View,

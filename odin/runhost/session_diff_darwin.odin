@@ -69,6 +69,7 @@ Diff_Side :: struct {
 	first:                                   sd.Projection,
 	first_digest:                            [32]u8,
 	first_revision:                          u64,
+	base_used:                               u32, // from the binding hook only
 }
 
 @(private)
@@ -88,10 +89,15 @@ diff_side_close :: proc(s: ^Diff_Side) {
 @(private)
 binding_kind :: proc(bytes: ^[BINDING_BYTES]u8) -> u8 {
 	// Ordinary, Model and Profile map to 1, 2 and 3 for legacy and plan
-	// bindings alike. An unknown magic is 0.
+	// bindings alike. A derived child (NOKODRV1) is its own kind, apart from
+	// every plain, plan and monitored number. An unknown magic is 0.
+	if binding_is_derived(bytes[:]) {return DERIVED_DIFF_KIND}
 	kind, _ := binding_class(bytes[:])
 	return u8(kind)
 }
+
+@(private)
+DERIVED_DIFF_KIND :: u8(16)
 
 @(private)
 diff_observe :: proc(ctx: rawptr, revision: u64, digest: st.Digest, record: ^rs.Record) {
@@ -135,7 +141,11 @@ diff_side_open :: proc(s: ^Diff_Side, root_fd: i32, device: u64, root: string, i
 	s.receipt_data, info, reason = session_pair_verified(s.host, device, &s.check, id)
 	if reason != .None {return reason}
 	s.header = info.header
-	s.policy = sd.Policy{kind = binding_kind(&s.check.binding_bytes), fingerprint = info.fingerprint, limit = s.header.limit,
+	fingerprint := info.fingerprint
+	// A derived child compares by its verified manifest, which covers its grant.
+	if s.check.value.kind == .Derived {fingerprint = s.check.value.manifest}
+	s.base_used = s.check.value.base_used
+	s.policy = sd.Policy{kind = binding_kind(&s.check.binding_bytes), fingerprint = fingerprint, limit = s.header.limit,
 		deadline_ms = s.header.deadline_ms, stall_ms = s.header.stall_ms}
 	s.run, reason = open_named_dir(root_fd, string(s.run_name[:]))
 	if reason != .None {return reason}
@@ -152,7 +162,8 @@ diff_side_open :: proc(s: ^Diff_Side, root_fd: i32, device: u64, root: string, i
 	s.check = Session_Read_Check{root = root_fd, host = s.host, binding = s.binding, receipt = s.receipt, device = device,
 		root_path = root, host_name = string(s.host_name[:]), binding_size = BINDING_BYTES, receipt_size = RECEIPT_BYTES,
 		binding_bytes = s.check.binding_bytes, receipt_bytes = s.check.receipt_bytes,
-		has_pin = s.check.has_pin, pin_fd = s.check.pin_fd, pin_bytes = s.check.pin_bytes}
+		has_pin = s.check.has_pin, pin_fd = s.check.pin_fd, pin_bytes = s.check.pin_bytes,
+		manifest = s.check.manifest, value = s.check.value}
 	return diff_staging_clean(s)
 }
 
@@ -189,7 +200,7 @@ diff_staging_clean :: proc(s: ^Diff_Side) -> st.Reason {
 // sealed validation succeeds and the fold reproduces the receipt exactly.
 @(private)
 diff_collect :: proc(s: ^Diff_Side, root_fd: i32) -> (^sd.Projection, st.Reason) {
-	if !sd.fold_init(&s.fold, s.header, s.policy) {return nil, .Bad_Result}
+	if !sd.fold_init(&s.fold, s.header, s.policy, s.base_used) {return nil, .Bad_Result}
 	selected, summary, status := st.committed(root_fd, s.id, session_read_final_check, &s.check, diff_observe, s)
 	if status.reason != .None {return nil, status.reason}
 	if !session_stream_matches(selected, summary, s.header, s.receipt_data) {return nil, .Bad_Result}

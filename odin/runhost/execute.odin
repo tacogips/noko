@@ -708,7 +708,11 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		set_store_error(out, .Corrupt, .Read)
 		return
 	}
-	info, pin, vreason := verify_binding(host_fd, device, binding_buf[:])
+	// A derived child never reopens as an ordinary entry run and a plain or plan
+	// binding never reaches the derived hook. verify_binding_any picks exactly
+	// one path from the magic and refuses everything else.
+	derived := binding_is_derived(binding_buf[:])
+	info, pin, vreason := verify_binding_any(host_fd, device, &binding_buf)
 	if vreason != .None {
 		set_store_error(out, vreason, .Validate)
 		return
@@ -812,10 +816,17 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	}
 	s.plan_mask = agent_mask(plan)
 	s.binding = {plan = plan, identity = s.identity}
-	head, stamp, rst := st.rebuild(
-		&s.owner, s.token, header, s.binding, summary.revision, summary.digest,
-		result_reader, &s.result_ctx, s.ws_a, s.ws_b,
-	)
+	head: ^rs.Workspace
+	stamp: st.Stamp
+	rst: st.Status
+	if derived {
+		head, stamp, rst = derived_rebuild(s, header, summary)
+	} else {
+		head, stamp, rst = st.rebuild(
+			&s.owner, s.token, header, s.binding, summary.revision, summary.digest,
+			result_reader, &s.result_ctx, s.ws_a, s.ws_b,
+		)
+	}
 	if rst.reason != .None {
 		code_s := store_reason_name(rst.reason)
 		structural(s, out, code_s)
@@ -1080,7 +1091,9 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 		set_store_error(out, breason, .Read)
 		return false
 	}
-	info, _, vreason := verify_binding(host_fd, s.device, binding_buf[:])
+	// A derived child is checked through the shared hook, never by the plain
+	// policy rule, and a plain binding never reaches the hook.
+	info, _, vreason := verify_binding_any(host_fd, s.device, &binding_buf)
 	if vreason != .None {
 		set_store_error(out, vreason, .Validate)
 		return false

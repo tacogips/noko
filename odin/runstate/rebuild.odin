@@ -13,13 +13,34 @@ rebuild :: proc(
 	a, b: ^Workspace, plan: ^fr.Plan, header: Header, expected: Identity,
 	expected_revision: u64, read: Read_Record, ctx: rawptr,
 ) -> (head: ^Workspace, ok: bool) {
+	return rebuild_from(a, b, plan, header, expected, expected_revision, read, ctx, nil)
+}
+
+// Same replay for a derived journal. The seed is checked and applied by
+// create_derived, so a missing or changed seed never falls back to entry.
+rebuild_derived :: proc(
+	a, b: ^Workspace, plan: ^fr.Plan, header: Header, seed: Seed, expected: Identity,
+	expected_revision: u64, read: Read_Record, ctx: rawptr,
+) -> (head: ^Workspace, ok: bool) {
+	checked := seed
+	return rebuild_from(a, b, plan, header, expected, expected_revision, read, ctx, &checked)
+}
+
+@(private)
+rebuild_from :: proc(
+	a, b: ^Workspace, plan: ^fr.Plan, header: Header, expected: Identity,
+	expected_revision: u64, read: Read_Record, ctx: rawptr, seed: ^Seed,
+) -> (head: ^Workspace, ok: bool) {
 	if a == nil || b == nil || a == b {return nil, false}
 	defer if !ok {
 		a.revision = 0
 		b.revision = 0
 	}
-	if header.identity != expected || expected_revision < 1 || expected_revision > MAX_REVISION ||
-	   read == nil || !create(a, plan, header) {return nil, false}
+	if header.identity != expected || expected_revision < 1 || expected_revision > MAX_REVISION || read == nil {
+		return nil, false
+	}
+	created := create(a, plan, header) if seed == nil else create_derived(a, plan, header, seed^)
+	if !created {return nil, false}
 	current, scratch := a, b
 	for current.revision < expected_revision {
 		r, bytes, status := read(ctx)

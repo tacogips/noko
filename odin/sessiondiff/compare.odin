@@ -190,7 +190,7 @@ classify :: proc(l, r: ^Projection, allocator: runtime.Allocator) -> Classificat
 
 // Stable key of the stamp pair used by the second pass.
 stamps_equal :: proc "contextless" (a, b: ^Projection) -> bool {
-	return a.run_id == b.run_id && a.revision == b.revision && a.definition == b.definition && a.policy == b.policy &&
+	return a.run_id == b.run_id && a.revision == b.revision && a.base_used == b.base_used && a.definition == b.definition && a.policy == b.policy &&
 		a.terminal == b.terminal && a.row_count == b.row_count && projection_rows_equal(a, b)
 }
 

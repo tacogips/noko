@@ -123,6 +123,11 @@ Operation :: enum u8 {
 	Events_Replay,
 	Events_Deliver,
 	Events_Ack,
+	// Derived run from a settled one, appended after the event ledger leaves:
+	// ordinal 96. The rerun feature first drafted 76; its entries now follow.
+	Workflow_Rerun,
+	// Read-only lineage report of a derived run, appended last: ordinal 97.
+	Session_Lineage,
 }
 
 Group :: enum u8 {
@@ -148,6 +153,8 @@ Group :: enum u8 {
 	Family,
 	Handover,
 	Events,
+	Derive,
+	Lineage,
 }
 
 Effect :: enum u8 {
@@ -227,6 +234,8 @@ GROUP_TITLES := [Group]string {
 	.Family  = "local child reservations (one parent call of one child under one private journal; no agent, no provider)",
 	.Handover = "local task handover (signed by caller-held keys; the CLI never sees a private key)",
 	.Events   = "local event ledger (one explicit private store; offline, explicit requests only, no schedule, network or run state)",
+	.Derive  = "derived reruns (one settled run in a private store becomes a new linked run; the source is never changed)",
+	.Lineage  = "derived run lineage (read-only report of a saved derived run; no launch, no write)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -850,6 +859,21 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store, .Writes_Store}, effect_in = "reopens the sink file, compares the whole frame, then records one receipt and advances the cursor",
 		grant = .Store_Write, condition = "private ROOT; the exact cursor and token; missing or altered sink evidence blocks the cursor",
 		offline = "noko events replay --store \"$ROOT\" --instance local --source feed --event e1", limit = "exact retries return the same receipt", result = .Json,
+	},
+	.Workflow_Rerun = {
+		op = .Workflow_Rerun, id = "noko.workflow.rerun", group = .Derive, label = "derive a new run from a settled run at one step",
+		syntax = "noko workflow rerun --store ROOT --run-id NEW --from-run SOURCE --from-step STEP [GRANT]",
+		example = `noko workflow rerun --store "$ROOT" --run-id 8 --from-run 7 --from-step review GRANT`,
+		effect = {.Reads_Store, .Writes_Store, .Launches}, effect_in = "creates one linked child run NEW in the store and runs it, launching agent steps; SOURCE is never changed",
+		grant = .Store_Launch, condition = "private ROOT; SOURCE confirmed and settled; GRANT repeats what SOURCE sealed; NEW distinct and unused",
+		offline = `noko session status 7 --store "$ROOT" --output json; noko workflow rerun --help`, limit = "run ids are positive decimals; no file, input or evidence is accepted", result = .Report,
+	},
+	.Session_Lineage = {
+		op = .Session_Lineage, id = "noko.session.lineage", group = .Lineage, label = "read how a derived run was made",
+		syntax = "noko session lineage N --store ROOT [--output json]", example = `noko session lineage 8 --store "$ROOT" --output json`,
+		effect = {.Reads_Store}, effect_in = "reads the store; ids, digests, keys and counts only, never inputs, grants or paths", grant = .None,
+		condition = "private ROOT; N is a confirmed derived run",
+		offline = `noko session status 8 --store "$ROOT" --output json; noko session lineage --help`, limit = "run id N is a positive decimal", result = .Json,
 	},
 }
 

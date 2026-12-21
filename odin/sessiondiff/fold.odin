@@ -17,20 +17,24 @@ Fold :: struct {
 	live_n:   u32,
 	done:     bool,
 	failed:   bool,
+	// Serial slots held before the first issued ticket. It is 0 for plain runs
+	// and 1 for a worker wave child, which reserves the wave context.
+	base_used: u32,
 	terminal: rs.Terminal,
 	wait:     rs.Wait_Phase,
 	park:     rs.Key,
 	proj:     Projection,
 }
 
-fold_init :: proc(f: ^Fold, header: rs.Header, policy: Policy) -> bool {
+fold_init :: proc(f: ^Fold, header: rs.Header, policy: Policy, base_used: u32 = 0) -> bool {
 	f^ = {}
-	if !rs.header_valid(header) {
+	if !rs.header_valid(header) || base_used > MAX_BASE_USED || base_used >= header.limit {
 		f.failed = true
 		return false
 	}
 	f.header = header
 	f.policy = policy
+	f.base_used = base_used
 	f.next = 1
 	return true
 }
@@ -41,8 +45,8 @@ key_zero :: proc "contextless" (k: rs.Key) -> bool {
 
 @(private)
 row_of :: proc(f: ^Fold, t: fr.Ticket) -> (^Row, bool) {
-	if t.run_id != f.header.identity.run_id || t.serial == 0 || t.serial > f.proj.row_count {return nil, false}
-	row := &f.proj.rows[t.serial - 1]
+	if t.run_id != f.header.identity.run_id || t.serial <= f.base_used || t.serial - f.base_used > f.proj.row_count {return nil, false}
+	row := &f.proj.rows[t.serial - 1 - f.base_used]
 	if row.step != t.step || row.wave != t.wave || row.item != t.item {return nil, false}
 	return row, true
 }
@@ -64,9 +68,9 @@ ticket_shape_ok :: proc(f: ^Fold, t: fr.Ticket) -> bool {
 @(private)
 issue_new :: proc(f: ^Fold, key: rs.Key) -> bool {
 	t := key.ticket
-	if key.identity != f.header.identity || !ticket_shape_ok(f, t) || t.serial != f.proj.row_count + 1 ||
-	   t.serial > MAX_ROWS || key.attempt != f.highest + 1 || f.live_n >= fr.MAX_CONCURRENCY {return false}
-	f.proj.rows[t.serial - 1] = Row{step = t.step, wave = t.wave, item = t.item, state = .Reserved,
+	if key.identity != f.header.identity || !ticket_shape_ok(f, t) || t.serial != f.base_used + f.proj.row_count + 1 ||
+	   f.proj.row_count >= MAX_ROWS || key.attempt != f.highest + 1 || f.live_n >= fr.MAX_CONCURRENCY {return false}
+	f.proj.rows[f.proj.row_count] = Row{step = t.step, wave = t.wave, item = t.item, state = .Reserved,
 		attempt = key.attempt, issuances = 1}
 	f.proj.row_count += 1
 	f.highest = key.attempt
@@ -86,7 +90,7 @@ reissue :: proc(f: ^Fold, rec: ^rs.Record) -> bool {
 		if row.state != .Reserved && row.state != .Dispatched {continue}
 		if row.state != .Reserved || idx >= n {return false}
 		key := rec.issued[idx]
-		if key.identity != f.header.identity || key.ticket.serial != u32(i + 1) || key.ticket.serial <= prev ||
+		if key.identity != f.header.identity || key.ticket.serial != f.base_used + u32(i + 1) || key.ticket.serial <= prev ||
 		   !ticket_shape_ok(f, key.ticket) || key.ticket.step != row.step || key.ticket.wave != row.wave ||
 		   key.ticket.item != row.item || key.attempt != f.highest + 1 + u64(idx) {return false}
 		prev = key.ticket.serial
@@ -155,7 +159,7 @@ terminal_ok :: proc(f: ^Fold, rec: ^rs.Record, completed: rs.Key, have_completed
 	t := rec.terminal
 	id := f.header.identity
 	if u8(t.cause) > u8(rs.Cause.Out_Of_Memory) || t.identity != id || t.revision != rec.revision ||
-	   t.used != f.proj.row_count || t.highest_attempt != f.highest || f.live_n != 0 {return false}
+	   t.used != f.base_used + f.proj.row_count || t.highest_attempt != f.highest || f.live_n != 0 {return false}
 	// Uncertain keys follow closure order. Unused slots stay zero.
 	n := 0
 	for i in 0 ..< int(rec.closed_count) {
@@ -299,6 +303,7 @@ fold_finish :: proc(f: ^Fold, summary: rs.Terminal, revision: u64) -> (^Projecti
 	p := &f.proj
 	p.run_id = f.header.identity.run_id
 	p.revision = revision
+	p.base_used = f.base_used
 	p.definition = f.header.identity.definition
 	p.policy = f.policy
 	finish_rows(p)
@@ -316,8 +321,8 @@ fold_finish :: proc(f: ^Fold, summary: rs.Terminal, revision: u64) -> (^Projecti
 
 @(private)
 coord_of :: proc(p: ^Projection, k: rs.Key) -> Coord {
-	if key_zero(k) || k.ticket.serial == 0 || k.ticket.serial > p.row_count {return {}}
-	r := p.rows[k.ticket.serial - 1]
+	if key_zero(k) || k.ticket.serial <= p.base_used || k.ticket.serial - p.base_used > p.row_count {return {}}
+	r := p.rows[k.ticket.serial - 1 - p.base_used]
 	return {present = true, step = r.step, wave = r.wave, item = r.item, occurrence = r.occurrence, attempt = k.attempt}
 }
 

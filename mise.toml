@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -1371,4 +1371,25 @@ for mode in none speed; do
 done
 # Real executables over fresh private stores and ephemeral loopback sockets.
 python -B tests/graphql_control/check.py "$work/control-none/noko" "$work/control-speed/noko"
+'''
+
+[tasks."verify:rerun-evidence"]
+description = "Verify noko workflow rerun and session lineage: package boundary, Lean proof, Quint model with production replay and mutants, native checks, and real debug and speed CLI and crash driver executables over private stores"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+# check.py also runs the model_check.py stages, so they are not repeated here.
+work="$RAVEN_RUN_DIR/rerun-evidence-bin"
+mkdir "$work"
+python -B odin/rerunevidence/check.py
+python -B tests/rerun_evidence/native.py
+for mode in none speed; do
+  mkdir "$work/$mode"
+  flags="-o:$mode"
+  if [ "$mode" = none ]; then flags="-debug -o:none"; fi
+  odin build odin/cmd/noko -vet -vet-packages:main,operator $flags -out:"$work/$mode/noko"
+  odin build odin/cmd/noko -vet $flags -define:RUNHOST_DRIVER=true -out:"$work/$mode/noko-driver"
+  python -B tests/rerun_evidence/processes.py "$work/$mode/noko" "$work/$mode/noko-driver"
+done
 '''

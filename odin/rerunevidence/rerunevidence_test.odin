@@ -1,0 +1,141 @@
+package rerunevidence
+
+import "core:testing"
+
+att :: proc(rev: u64, step, item, attempt: u32, outcome: Outcome, tag: u8) -> Attempt {
+	d: [32]u8
+	d[0] = tag
+	return Attempt{revision = rev, instance = {step, 1, item}, attempt = attempt, serial = u32(rev), outcome = outcome, ref_size = 4, ref_digest = d}
+}
+
+@(test)
+join_carries_two_distinct_origins_in_declaration_order :: proc(t: ^testing.T) {
+	// Workers complete in reverse. Declaration order still wins.
+	h := []Attempt{att(1, 2, 1, 1, .Success, 9), att(2, 2, 0, 1, .Success, 7)}
+	slots := []Instance{{2, 1, 0}, {2, 1, 1}}
+	out: [2]Origin
+	n, d := decide(h, slots, out[:])
+	testing.expect(t, d.ok && n == 2)
+	testing.expect_value(t, out[0].attempt.ref_digest[0], 7)
+	testing.expect_value(t, out[1].attempt.ref_digest[0], 9)
+	testing.expect(t, out[0].attempt.ref_digest != out[1].attempt.ref_digest)
+}
+
+@(test)
+latest_failure_shadows_older_success :: proc(t: ^testing.T) {
+	slots := []Instance{{2, 1, 0}}
+	out: [1]Origin
+	for o in ([?]Outcome{.Failure, .Open, .Revoked, .Uncertain}) {
+		h := []Attempt{att(1, 2, 0, 1, .Success, 1), att(2, 2, 0, 2, o, 2)}
+		n, d := decide(h, slots, out[:])
+		testing.expect(t, !d.ok && n == 0)
+		who, can := selectable_producer(d)
+		testing.expect(t, can && who == slots[0])
+	}
+	h := []Attempt{att(1, 2, 0, 1, .Failure, 1), att(2, 2, 0, 2, .Success, 2)}
+	_, d := decide(h, slots, out[:])
+	testing.expect(t, d.ok)
+}
+
+@(test)
+missing_duplicate_and_disordered_are_refused :: proc(t: ^testing.T) {
+	out: [2]Origin
+	d: Decision
+	h :=[]Attempt{att(1, 2, 0, 1, .Success, 1)}
+	_, d = decide(h, []Instance{{2, 1, 0}, {2, 1, 0}}, out[:])
+	testing.expect_value(t, d.reason, Reason.Duplicate_Slot)
+	_, d = decide(h, nil, out[:])
+	testing.expect_value(t, d.reason, Reason.No_Slots)
+	bad := []Attempt{att(2, 2, 0, 1, .Success, 1), att(1, 2, 1, 1, .Success, 1)}
+	_, d = decide(bad, []Instance{{2, 1, 0}}, out[:])
+	testing.expect_value(t, d.reason, Reason.Disordered)
+	same := []Attempt{att(1, 2, 0, 2, .Success, 1), att(2, 2, 0, 2, .Failure, 1)}
+	_, d = decide(same, []Instance{{2, 1, 0}}, out[:])
+	testing.expect_value(t, d.reason, Reason.Disordered)
+	_, d = decide(h, []Instance{{2, 1, 0}, {2, 1, 1}}, out[:1])
+	testing.expect_value(t, d.reason, Reason.Too_Many)
+}
+
+@(test)
+absent_producer_is_missing :: proc(t: ^testing.T) {
+	out: [1]Origin
+	_, d := decide(nil, []Instance{{2, 1, 0}}, out[:])
+	testing.expect_value(t, d.reason, Reason.Missing)
+}
+
+@(test)
+deliveries_are_fresh_ordered_and_cite_origin :: proc(t: ^testing.T) {
+	h := []Attempt{att(1, 2, 0, 1, .Success, 5), att(2, 2, 1, 1, .Success, 5)}
+	out: [2]Origin
+	n, _ := decide(h, []Instance{{2, 1, 0}, {2, 1, 1}}, out[:])
+	ds: [2]Delivery
+	m, ok := deliveries(7, 3, out[:n], ds[:])
+	testing.expect(t, ok && m == 2)
+	// Equal bytes do not merge deliveries.
+	testing.expect(t, ds[0].slot != ds[1].slot)
+	testing.expect_value(t, ds[0].origin.attempt.revision, 1)
+	testing.expect_value(t, ds[1].origin.attempt.revision, 2)
+	_, ok = deliveries(3, 3, out[:n], ds[:])
+	testing.expect(t, !ok)
+	_, ok = deliveries(0, 3, out[:n], ds[:])
+	testing.expect(t, !ok)
+	swapped := []Origin{out[1], out[0]}
+	_, ok = deliveries(7, 3, swapped, ds[:])
+	testing.expect(t, !ok)
+}
+
+@(test)
+imports_add_zero_executions :: proc(t: ^testing.T) {
+	recs := []Record{{.Reserve, 1}, {.Import, 0}, {.Import, 0}, {.Dispatch, 2}, {.Dispatch, 2}, {.Accept, 2}}
+	c, ok := tally(recs)
+	testing.expect(t, ok)
+	testing.expect_value(t, c, Counts{reservations = 1, executed = 1, accepted = 1, imports = 2})
+	c, ok = tally(recs[:3])
+	testing.expect(t, ok && c.executed == 0 && c.imports == 2)
+}
+
+@(test)
+one_bad_slot_refuses_whole_join_without_partial_carry :: proc(t: ^testing.T) {
+	// Slot 0 is good. Slot 1 latest attempt failed after an older success.
+	h := []Attempt{att(1, 2, 0, 1, .Success, 1), att(2, 2, 1, 1, .Success, 2), att(3, 2, 1, 2, .Failure, 3)}
+	slots := []Instance{{2, 1, 0}, {2, 1, 1}}
+	out: [2]Origin
+	n, d := decide(h, slots, out[:])
+	testing.expect(t, !d.ok && n == 0)
+	testing.expect_value(t, d.reason, Reason.Latest_Failed)
+	testing.expect_value(t, d.slot, 1)
+	who, can := selectable_producer(d)
+	testing.expect(t, can && who == slots[1])
+	// A missing second producer is also refused and selectable.
+	_, d = decide(h[:1], slots, out[:])
+	testing.expect_value(t, d.reason, Reason.Missing)
+	testing.expect_value(t, d.slot, 1)
+	who, can = selectable_producer(d)
+	testing.expect(t, can && who == slots[1])
+}
+
+@(test)
+structural_refusals_name_no_selectable_producer :: proc(t: ^testing.T) {
+	for r in ([?]Reason{.None, .No_Slots, .Too_Many, .Duplicate_Slot, .Disordered, .Bad_Depth}) {
+		_, can := selectable_producer(Decision{reason = r})
+		testing.expect(t, !can)
+	}
+}
+
+@(test)
+latest_attempt_carries_its_own_digest :: proc(t: ^testing.T) {
+	// A retry succeeded after an earlier success. The retry digest is carried.
+	h := []Attempt{att(1, 2, 0, 1, .Success, 1), att(2, 2, 0, 2, .Success, 2)}
+	out: [1]Origin
+	n, d := decide(h, []Instance{{2, 1, 0}}, out[:])
+	testing.expect(t, d.ok && n == 1)
+	testing.expect_value(t, out[0].attempt.attempt, 2)
+	testing.expect_value(t, out[0].attempt.ref_digest[0], 2)
+}
+
+@(test)
+depth_bound_is_checked :: proc(t: ^testing.T) {
+	testing.expect(t, depth_ok(MAX_DEPTH).ok)
+	d := depth_ok(MAX_DEPTH + 1)
+	testing.expect(t, !d.ok && d.reason == .Bad_Depth)
+}

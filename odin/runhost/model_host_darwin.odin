@@ -613,6 +613,11 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report) {
 		set_store_error(out, breason, .Read)
 		return
 	}
+	// A derived child is never model-switchable and never reaches the plan path.
+	if binding_is_derived(binding_buf[:n]) {
+		set_store_error(out, .Corrupt, .Validate)
+		return
+	}
 	info, pin, vreason := verify_binding(host_fd, device, binding_buf[:n])
 	if vreason != .None {
 		set_store_error(out, vreason, .Validate)

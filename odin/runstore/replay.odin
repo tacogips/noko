@@ -47,7 +47,7 @@ replay_image_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, sta
 }
 
 @(private)
-replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, read_result: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace) -> (head: ^rs.Workspace, summary: Summary, reason: Reason) {
+replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, read_result: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, seed: ^rs.Seed = nil) -> (head: ^rs.Workspace, summary: Summary, reason: Reason) {
  if a == nil || b == nil || a == b {return nil, {}, .Invalid}
  defer if reason != .None {
   mem.zero_explicit(a, size_of(rs.Workspace))
@@ -61,7 +61,13 @@ replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fr.Plan, checkpoint
 	next_rev = 2, reader = read_result, rctx = ctx,
  }
  defer mem.zero_explicit(raw_data(stream.buffer[:]), len(stream.buffer))
- candidate, replay_ok := rs.rebuild(a, b, plan, header, expected.identity, info.revision, replay_image_read, &stream)
+ candidate: ^rs.Workspace
+ replay_ok: bool
+ if seed == nil {
+  candidate, replay_ok = rs.rebuild(a, b, plan, header, expected.identity, info.revision, replay_image_read, &stream)
+ } else {
+  candidate, replay_ok = rs.rebuild_derived(a, b, plan, header, seed^, expected.identity, info.revision, replay_image_read, &stream)
+ }
  if !replay_ok {
   if stream.reason != .None {return nil, {}, stream.reason}
   return nil, {}, .Corrupt

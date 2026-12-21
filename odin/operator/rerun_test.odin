@@ -1,0 +1,43 @@
+package operator
+
+import "core:strings"
+import "core:testing"
+
+@(test)
+rerun_and_lineage_are_appended_with_their_own_groups_and_authority :: proc(t: ^testing.T) {
+	r, rok := lookup(DERIVE_REFERENCE[0])
+	testing.expect(t, rok)
+	testing.expect_value(t, int(r.op), DERIVE_BASE)
+	testing.expect_value(t, r.group, Group.Derive)
+	testing.expect_value(t, r.effect, Effects{.Reads_Store, .Writes_Store, .Launches})
+	testing.expect_value(t, r.grant, Grant.Store_Launch)
+	testing.expect_value(t, r.syntax, "noko workflow rerun --store ROOT --run-id NEW --from-run SOURCE --from-step STEP [GRANT]")
+	l, lok := lookup(LINEAGE_REFERENCE[0])
+	testing.expect(t, lok)
+	testing.expect_value(t, int(l.op), LINEAGE_BASE)
+	testing.expect_value(t, int(l.op), total() - 1)
+	testing.expect_value(t, int(r.op), total() - 2)
+	testing.expect_value(t, l.group, Group.Lineage)
+	testing.expect_value(t, l.effect, Effects{.Reads_Store})
+	testing.expect_value(t, l.grant, Grant.None)
+	testing.expect_value(t, l.syntax, "noko session lineage N --store ROOT [--output json]")
+	// Existing durable entries keep their exact text and ordinals.
+	resume, resume_ok := lookup("noko.workflow.resume")
+	testing.expect(t, resume_ok && int(resume.op) == 11 && resume.grant == .Store_Launch)
+	run, run_ok := lookup("noko.workflow.run.durable")
+	testing.expect(t, run_ok && int(run.op) == 6 && run.syntax == "noko workflow run --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] FILE")
+	buf: [ROOT_BUF_CAP]u8
+	out, ok := render_root(buf[:])
+	testing.expect(t, ok)
+	text := string(out)
+	testing.expect(t, strings.contains(text, "\nderived reruns (one settled run in a private store becomes a new linked run; the source is never changed):\n  noko.workflow.rerun  "))
+	testing.expect(t, strings.contains(text, "\nderived run lineage (read-only report of a saved derived run; no launch, no write):\n  noko.session.lineage  "))
+	testing.expect(t, strings.index(text, "noko.workflow.rerun  ") > strings.index(text, "noko.session.diff  "))
+	testing.expect(t, strings.index(text, "noko.session.lineage  ") > strings.index(text, "noko.workflow.rerun  "))
+	for id in ([]string{DERIVE_REFERENCE[0], LINEAGE_REFERENCE[0]}) {
+		block: [4096]u8
+		one, bok := render_operation(id, block[:])
+		testing.expect(t, bok && strings.contains(text, string(one)))
+		testing.expect(t, !strings.contains(string(one), "/Users") && !strings.contains(string(one), "/Volumes"))
+	}
+}
