@@ -4,7 +4,14 @@ from pathlib import Path
 import subprocess
 import tempfile
 from unittest import mock
+import importlib.util
 import durable as queue
+
+_spec = importlib.util.spec_from_file_location(
+    "workflow_roles", Path(__file__).resolve().parents[1] / "check-workflow-roles.py")
+_roles = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_roles)
+PROFILES = _roles.PROFILES
 
 
 def check_proof_routes(root):
@@ -55,7 +62,8 @@ def check_policy(root):
                         assert actual.endswith(expected) and "when.approved" in actual and "payload.findings" in actual
                         assert ("design-review.md" if role == "design-review" else "review.md") in actual
                         if role == "design-review":
-                            assert "author proofs/" + pkg.title() + ".lean" in actual
+                            assert "inspect proofs/" + pkg.title() + ".lean" in actual
+                            assert "never create or edit design or proofs" in actual
                     else:
                         assert actual == expected
         fixture = root / "fixture"
@@ -93,6 +101,9 @@ def check():
         check_policy(root)
         check_proof_routes(root / "selectors")
         definitions = root / "workflows"
+        # Every job of every lane, whichever lane the environment selects.
+        queue.JOBS = {pkg: job for lane in queue.LANES.values() for pkg, job in lane.items()}
+        assert len(queue.JOBS) == 10
         for pkg in queue.JOBS:
             queue.materialize(pkg, definitions, ".raven/example")
             wf = "noko-" + pkg
@@ -102,12 +113,13 @@ def check():
             graph = json.loads((base / "workflow.json").read_text())
             nodes = {n["id"]: json.loads((base / n["nodeFile"]).read_text()) for n in graph["nodes"]}
             steps = {s["id"]: s for s in graph["steps"]}
-            for key, model in {"design": "gpt-6.3-astra", "design-revision": "gpt-6.2-sol", "design-review": "gpt-6.2-sol",
-                               "implement": "gpt-6.1-terra", "test": "gpt-6.1-terra",
-                               "review": "gpt-6.2-sol"}.items():
+            for key, (backend, model, arg_key) in PROFILES.items():
                 assert nodes[key]["model"] == model
-                assert nodes[key]["executionBackend"] == "codex-agent"
+                assert nodes[key]["executionBackend"] == backend
                 assert nodes[key]["effort"] == "medium"
+                assert nodes[key][arg_key] == []
+                assert not (set(nodes[key]) & {"codexAdditionalArgs", "antigravityAdditionalArgs",
+                                               "claudeAdditionalArgs"}) - {arg_key}
                 prompt = (base / nodes[key]["promptTemplateFile"]).read_text()
                 assert ".raven/example/noko/" in prompt and ".raven/example/riela/" in prompt
                 assert "assignments.md" in prompt and "assignments.tsv" in prompt
@@ -115,7 +127,7 @@ def check():
                 assert "replacements.tsv" in prompt and "replacements.md" in prompt
                 assert "docs/migration/recovery-cases.md" in prompt
                 assert "EVIDENCE_ROOT" not in prompt
-                assert "Leave cleanup to the queue" in prompt
+                assert "Leave cleanup to the scratch owner" in prompt
                 assert "or delegate a refused operation" in prompt
                 assert "odin/" + pkg in prompt and "PACKAGE" not in prompt
                 if pkg == "agentusage" and key in ("implement", "test"):
@@ -138,8 +150,9 @@ def check():
             assert graph["entryStepId"] == "design"
             assert steps["design-revision"]["transitions"] == [{"toStepId": "design-review"}]
             assert all(e["toStepId"] != "design" for step in graph["steps"] for e in step.get("transitions", []))
-            for node, flag, yes, no in [("verify", "passed", "review", "implement"),
-                                         ("review", "approved", "accepted", "implement"),
+            assert [(e["label"], e["toStepId"]) for e in steps["verify"]["transitions"]] == [
+                ("passed", "review"), ("packageFailed", "implement"), ("proofFailed", "proof-handoff")]
+            for node, flag, yes, no in [("review", "approved", "accepted", "implement"),
                                          ("design-review", "approved", "proof-gate", "design-revision")]:
                 assert [(e["label"], e["toStepId"]) for e in steps[node]["transitions"]] == [
                     (flag, yes), ("!(" + flag + ")", no)]

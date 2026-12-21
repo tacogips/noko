@@ -34,6 +34,10 @@
     {
       "id": "review",
       "nodeFile": "nodes/node-review.json"
+    },
+    {
+      "id": "design-revision",
+      "nodeFile": "nodes/node-design-revision.json"
     }
   ],
   "steps": [
@@ -53,7 +57,12 @@
       "role": "worker",
       "transitions": [
         {
-          "toStepId": "verify-design"
+          "toStepId": "verify-design",
+          "label": "approved"
+        },
+        {
+          "toStepId": "design-revision",
+          "label": "!(approved)"
         }
       ]
     },
@@ -63,7 +72,8 @@
       "role": "worker",
       "transitions": [
         {
-          "toStepId": "implement"
+          "toStepId": "implement",
+          "label": "passed"
         }
       ]
     },
@@ -93,7 +103,8 @@
       "role": "worker",
       "transitions": [
         {
-          "toStepId": "review"
+          "toStepId": "review",
+          "label": "passed"
         }
       ]
     },
@@ -101,6 +112,16 @@
       "id": "review",
       "nodeId": "review",
       "role": "worker"
+    },
+    {
+      "id": "design-revision",
+      "nodeId": "design-revision",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "design-review"
+        }
+      ]
     }
   ]
 }

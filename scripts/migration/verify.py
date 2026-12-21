@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import re
 
 os.chdir(Path(__file__).resolve().parents[2])
 pkg = sys.argv[1]
@@ -15,8 +16,17 @@ if not any(pkg in lane for lane in LANES.values()):
     raise SystemExit("unknown package")
 path = f"odin/{pkg}"
 model = path + "/model.qnt"
+session = os.environ.get("RIELA_WORKFLOW_EXECUTION_ID", "")
+if not re.fullmatch(r"[A-Za-z0-9._-]+", session):
+    raise SystemExit("invalid workflow session")
+try:
+    metadata = json.load(sys.stdin)["input"]["_rielaInput"]
+    if metadata["workflowExecutionId"] != session or metadata["stepId"] != "verify":
+        raise ValueError("verification execution identity mismatch")
+except (ValueError, KeyError, TypeError) as error:
+    raise SystemExit(f"invalid verification input: {error}")
 evidence = Path(tempfile.mkdtemp(prefix=pkg + ".", dir=".raven"))
-log = Path(f".raven/noko-{pkg}-check.log")
+log = Path(f".raven/noko-{pkg}-verify-{session}-{evidence.name.rsplit(chr(46), 1)[-1]}.log")
 audit = ["sh", "scripts/verify-design.sh", pkg, "recheck"]
 commands = [audit]
 if pkg == "runstate":
@@ -65,26 +75,41 @@ def verify(out):
     (evidence / "inputs.json").write_text(json.dumps(inputs, sort_keys=True))
     print("inputs", evidence / "inputs.json", file=out, flush=True)
     for command in commands:
+        is_audit = command is audit
         print(command, file=out, flush=True)
-        result = subprocess.run(["mise", "exec", "--", *command], stdout=out,
-                                stderr=subprocess.STDOUT, env=dict(os.environ, MISE_JOBS="1",
-                                RAVEN_RUNNER=path + "/replay"))
-        print("exit", result.returncode, file=out, flush=True)
+        try:
+            result = subprocess.run(["mise", "exec", "--", *command], stdout=out,
+                                    stderr=subprocess.STDOUT, env=dict(os.environ, MISE_JOBS="1",
+                                    RAVEN_RUNNER=path + "/replay"))
+            status = result.returncode
+        except OSError as error:
+            print(error, file=out, flush=True)
+            status = 1
+        print("exit", status, file=out, flush=True)
+        if status:
+            print(json.dumps({"package": pkg, "workflowExecutionId": session,
+                              "gate": "verify", "command": ["mise", "exec", "--", *command],
+                              "exitCode": status, "audit": is_audit}), file=out, flush=True)
+        if status and is_audit:
+            return "proof"
         current = snapshot()
         if current != inputs:
             for name in sorted(inputs.keys() | current.keys()):
                 if inputs.get(name) != current.get(name):
                     print("verification input changed", name, file=out)
-            return False
-        if result.returncode:
-            return False
-    return True
+            return "package"
+        if status:
+            return "package"
+    return "passed"
 
 
-with log.open("w") as out:
+with log.open("x") as out:
     try:
-        ok = verify(out)
+        outcome = verify(out)
     except OSError as error:
         print(error, file=out)
-        ok = False
-print(json.dumps({"passed": ok}))
+        outcome = "package"
+    print("verification result:", outcome, file=out, flush=True)
+print(json.dumps({"passed": outcome == "passed", "packageFailed": outcome == "package",
+                  "proofFailed": outcome == "proof", "log": str(log), "gate": "verify",
+                  "workflowExecutionId": session}))

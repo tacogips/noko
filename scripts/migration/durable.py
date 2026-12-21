@@ -1,5 +1,6 @@
 """Materialize successive reviewed Riela jobs in the checkout's evidence directory."""
 from pathlib import Path
+import hashlib
 import re
 import fcntl
 import json
@@ -112,28 +113,41 @@ only unless explicitly granted below. No git writes, vendor changes, live provid
 network, credentials, source tree deletion or changes to gates. No extra dependencies.
 Use only checkout-hashed scratch, .raven evidence and the pinned toolchain.
 Use the private TMPDIR supplied by the queue for disposable probes. Create
-unique files there. Leave cleanup to the queue. Never issue a deletion
+unique files there. Leave cleanup to the scratch owner. Never issue a deletion
 command, including in a shell trap, or delegate a refused operation.
 If cleanup was refused, keep all prior evidence, retry the non-deleting
 work with fresh paths and report the actual verification result.
 Read the pinned agent skill with `.raven/raven skill prompt`. Resolve
 `output=$(.raven/raven home)` before changing HOME. Never hardcode a volume
 path or a checkout hash in commands, tests or reports.
-Read prior design, review, tests and .raven/noko-PACKAGE-check.log on retries.
+Read prior design, review, tests and the relevant verification result log on retries.
 Work through failures within your assigned role. Only the command and review gates can accept a stage.
 """
+REVIEW_POLICY = 'Review only critical or high-impact issues (P0/P1) in this change. Block only for a concrete, reachable serious failure or direct evidence that a mandatory check can accept broken behavior. Examples include data loss, unsafe resource use, a crash or hang, a significant user-visible regression, a missing core capability, a broken build, a violated invariant or false approval. At design time judge the proposed behavior and checks. Leave implementation evidence to final review. Do not raise minor items, optional suggestions, style, naming, formatting, wording, ordering preferences, speculative risks, extra test permutations or unrelated improvements. A deviation from a plan alone is insufficient. Identify the serious consequence, trigger, evidence and minimum correction for each blocker in one pass. On retry check the fixes and consequential regressions. Approve explicitly when no blockers remain and required checks for this stage pass. Never waive required verification or approval. Review only. Leave product and test edits to the workers. Require evidence tied to the current change. A hypothetical future edit escaping detection or an untested permutation alone is not P0/P1. A verification gap blocks only if a stated mandatory check is absent, broken or demonstrably gives a false result. On re-review, limit findings to unresolved blockers, serious regressions caused by the fix, or newly discovered concrete critical failures.'
+
 ROLES = {
-    "design": """Astra: write design.md with concrete interfaces, invariants, failure order,
-    resource bounds, ownership and integration tests. Resolve review findings. No code.""",
-    "design-revision": """Sol 6.2: revise the current design.md and its proofs in response
-    to the latest review or verification failures. Retain correct decisions. Do not
+    "design": """First design only (gpt-6.3-astra on codex-agent): write design.md with concrete interfaces, invariants, failure order,
+    resource bounds, ownership and integration tests. Author proofs/TITLE.lean with
+    meaningful general theorems and no postulates, admissions or placeholders.
+    Do not edit production code or tests.""",
+    "design-revision": """claude-sonnet-5-5 on claude-code-agent. Revision and every proof repair belong here, never to the first design: create missing proofs or revise the current design.md and its proofs in response
+    to the latest review or verification failures. Retain correct decisions and proofs. Do not
     change production code, tests or approvals. Return a summary of the corrections.""",
-    "design-review": """Sol 6.2: independently review design, write design-review.md starting
-    APPROVED only on acceptance. On approval author proofs/TITLE.lean with meaningful
-    general theorems and no postulates or sorry. Check .raven/noko-PACKAGE-record.log
-    for compilation failures. Return when.approved and payload.findings. Never edit
-    correct previously accepted files on a retry.""",
-    "implement": """Terra 6.1: implement all production code per approved design. Preserve
+    "design-review": """gemini-4-neon on antigravity-agent, P0/P1 only. You cannot edit work, repair proofs, waive
+    verification or issue acceptance records; only the command gates accept. If this review
+    is unavailable the stage stays open. Independently review design, write design-review.md starting
+    APPROVED only on acceptance. Independently inspect proofs/TITLE.lean and its evidence.
+    Require current auditable command provenance for mise exec -- .raven/raven lean prove odin/PACKAGE/proofs/TITLE.lean: executor, exact current proof SHA-256 digest, exit zero, positive theorem count and clean axiom audit. Inspect the complete fresh .raven/noko-PACKAGE/co-proof.log for externally executed verification. Reject BLOCKED, missing, stale, failed or unverifiable evidence with actionable findings. Return matching boolean when.approved and payload.approved, payload.findings, and
+    payload.reportSha256 for every verdict. Obtain workflowExecutionId and the current
+    design-review sourceStepExecutionId from actual Riela execution context or CLI status;
+    reject if either cannot be verified, and never guess or use an upstream execution ID.
+    Write only design-review.md; never create or edit design or proofs. For approval, place
+    APPROVED alone on line one, add substantive rationale and strict field: value lines
+    for workflowExecutionId, sourceStepExecutionId, designSha256 and proofSha256 using
+    current execution metadata and actual inspected bytes. Return payload.reportSha256
+    as the SHA-256 of the completed report, and when.approved true. Reject stale or
+    unverifiable evidence; never reuse a prior approval.""",
+    "implement": """claude-sonnet-5-5 on claude-code-agent: implement all production code per approved design. Preserve
     design, review and proofs. Include implementation.md. Address every prior issue.
     A package containing only a design and proofs is the expected starting state.
     Create missing Odin source files directly. Start by writing the production
@@ -147,13 +161,16 @@ ROLES = {
     checkout-hashed build root for scratch, with verification outputs in .raven.
     If interrupted, document exact remaining gaps and leave acceptance false.
     No placeholder or isolated demo can pass.""",
-    "test": """Terra 6.1: independently test the actual production code and failure paths.
+    "test": """claude-sonnet-5-5 on claude-code-agent: independently test the actual production code and failure paths.
     Add Odin tests, model.qnt (init, step, safe, and named _run tests), replay/ using production decisions, and check.py with
     strict exit status and tests.md. check.py must run Lean/Odin differential cases,
     allocation failures and pristine-mutant-restored controls. Keep proofs fixed.
     Riela command nodes run both Odin modes, Raven, replay and check.py.""",
-    "review": """Sol 6.2: inspect full sources, design, reference behavior and fresh
-    .raven/noko-PACKAGE-check.log evidence. Reject incomplete behavior, disconnected
+    "review": """gemini-4-neon on antigravity-agent, P0/P1 only; you cannot edit code, repair proofs,
+    waive checks or authorize your own review. An unavailable review leaves the job open. Inspect full sources, design and reference behavior. Inspect only
+    the log in the current direct verify message payload, using the current Riela input
+    metadata to identify that message; reject if its identity or log cannot be verified.
+    Do not use logs from earlier attempts. Reject incomplete behavior, disconnected
     models, no-op checks, missing gates or regressions when they meet the policy above. Write review.md with findings.
     Return when.approved and payload.findings. No implementation edits.""",
 }
@@ -171,6 +188,7 @@ packages' designs, proofs, approval records and verification gates.
 def materialize(pkg, definitions, reference):
     base = ROOT / ".riela/workflows/noko-flowrun"
     policies = []
+    canonical = REVIEW_POLICY
     for role in ("design-review", "review"):
         path = base / "prompts" / (role + ".md")
         try:
@@ -181,7 +199,7 @@ def materialize(pkg, definitions, reference):
             marker not in policy for marker in ("evidence tied to the current change", "mandatory check is absent", "On re-review")
         ):
             raise ValueError(f"Incomplete mandatory review policy: {path}")
-        if policies and policy != policies[0]:
+        if policy != canonical:
             raise ValueError(f"Inconsistent mandatory review policy: {path}")
         policies.append(policy)
     dest = definitions / ("noko-" + pkg)
@@ -194,7 +212,10 @@ def materialize(pkg, definitions, reference):
             obj["defaults"]["maxLoopIterations"] = 200
         if obj.get("id") == "verify":
             obj["command"]["arguments"] = ["python3", "-B", "scripts/migration/verify.py", pkg]
+        if obj.get("id") == "proof-handoff":
+            obj["command"]["arguments"][-1] = str(dest / "handoff.py")
         out.write_text(json.dumps(obj, indent=2) + "\n")
+    (dest / "handoff.py").write_text((base / "handoff.py").read_text())
     (dest / "prompts").mkdir(exist_ok=True)
     for name, text in ROLES.items():
         if pkg == "agentusage" and name in ("implement", "test"):
@@ -307,6 +328,91 @@ def expired_entry(base, pkg, *, reconcile=False):
         return recovery.reconcile(name, latest, reaped=(latest.parent / "reaped").is_file())
 
 
+def handoff_evidence(pkg, sid, gate, name):
+    if not isinstance(name, str) or not isinstance(sid, str):
+        return False
+    mode = {'proof-gate': 'record', 'proof-recheck': 'recheck'}.get(gate, gate)
+    expected = (f'.raven/noko-{pkg}-verify-{sid}.log' if mode == 'verify' else
+                f'.raven/noko-{pkg}-{mode}-{sid}.log')
+    if mode not in ('record', 'recheck', 'verify'):
+        return False
+    stem = re.escape(expected[:-4])
+    suffix = r'-[A-Za-z0-9_]+\.log' if mode == 'verify' else r'(?:-[1-9][0-9]*)?\.log'
+    if not re.fullmatch(stem + suffix, name):
+        return False
+    try:
+        lines = Path(name).read_text().splitlines()
+        if mode == 'verify':
+            if len(lines) < 4 or lines[-1] != 'verification result: proof':
+                return False
+            marker = json.loads(lines[-2])
+            return (marker.get('package') == pkg and marker.get('workflowExecutionId') == sid
+                    and marker.get('gate') == 'verify' and marker.get('audit') is True
+                    and type(marker.get('exitCode')) is int and marker['exitCode'] > 0
+                    and lines[-3] == 'exit ' + str(marker['exitCode'])
+                    and repr(['sh', 'scripts/verify-design.sh', pkg, 'recheck']) in lines[:-3]
+                    and marker.get('command') == ['mise', 'exec', '--', 'sh',
+                                                  'scripts/verify-design.sh', pkg, 'recheck'])
+        if len(lines) < 2 or not lines[-1].startswith('exit status: '):
+            return False
+        if int(lines[-1].split(': ', 1)[1]) <= 0:
+            return False
+        marker = json.loads(lines[-2])
+        return marker == {'restartRevision': True, 'package': pkg, 'mode': mode,
+                          'workflowExecutionId': sid, 'accepted': False,
+                          'passed': False, 'log': name}
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def handoff_bound(pkg, sid, output, events):
+    """Bind terminal handoff output to the exact gate log bytes and a completed
+    proof-handoff step execution of this session in the event stream."""
+    digest = output.get('logSha256')
+    name = output.get('log')
+    if (not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)
+            or not isinstance(name, str)):
+        return False
+    try:
+        actual = hashlib.sha256(Path(name).read_bytes()).hexdigest()
+    except OSError:
+        return False
+    return actual == digest and any(
+        e.get('type') == 'step_completed' and e.get('currentStepId') == 'proof-handoff'
+        and e.get('sessionId') == sid and e.get('workflowId') == 'noko-' + pkg
+        for e in events)
+
+
+def completed_handoff(base, pkg):
+    logs = list(base.glob(pkg + ".*/run.jsonl"))
+    if not logs:
+        return None
+    log = max(logs, key=lambda p: p.stat().st_mtime_ns)
+    reaped = log.parent / "reaped"
+    events = recovery.tail(log)
+    last = events[-1] if events else {}
+    info = last.get("result", {})
+    output = info.get("rootOutput", {})
+    sid = recovery.identity("noko-" + pkg, log)
+    gate_log = output.get("log")
+    if (last.get("type") == "run_result" and output.get("restartRevision") is True
+            and reaped.is_file() and reaped.read_text().strip() != "0"):
+        raise SystemExit("conflicting proof-handoff exit: " + str(log))
+    if (last.get("type") == "run_result" and info.get("workflowId") == "noko-" + pkg
+            and info.get("status") == "completed" and info.get("exitCode") == 0
+            and (not reaped.is_file() or reaped.read_text().strip() == "0")
+            and output.get("accepted") is False and output.get("restartRevision") is True
+            and output.get("workflowExecutionId") == sid and sid
+            and output.get("gate") in ("record", "recheck", "verify", "proof-gate", "proof-recheck")
+            and handoff_evidence(pkg, sid, output.get('gate'), gate_log)
+            and handoff_bound(pkg, sid, output, events)):
+        return sid, gate_log
+    if (last.get("type") == "run_result" and info.get("status") == "completed"
+            and (output.get("accepted") is not True or output.get("restartRevision") is True)):
+        raise SystemExit("invalid terminal handoff: " + str(log))
+    return None
+
+
 def main():
     os.chdir(ROOT)
     base = ROOT / ".raven/durable"
@@ -323,8 +429,10 @@ def run_queue(base, lock):
 
 
 def run_package(base, lock, reference, pkg):
-    pending = expired_entry(base, pkg, reconcile=True)
+    handoff = completed_handoff(base, pkg)
+    pending = (handoff[0], "design-revision") if handoff else expired_entry(base, pkg, reconcile=True)
     delay = 15
+    previous_log = handoff[1] if handoff else None
     retry = (Path("odin") / pkg / "design.md").is_file() or any(base.glob(pkg + ".*/run.jsonl"))
     while True:
         run = Path(tempfile.mkdtemp(prefix=pkg + ".", dir=base))
@@ -337,6 +445,8 @@ def run_package(base, lock, reference, pkg):
             old_session, entry = pending
             print("Restarting after session", old_session, "at", entry, flush=True)
             args.extend(["--entry-step", entry])
+            if entry == "design-revision" and previous_log:
+                args.extend(["--variables", json.dumps({"previousLog": previous_log})])
             pending = None
         elif retry:
             args.extend(["--entry-step", "design-revision"])
@@ -368,9 +478,29 @@ def run_package(base, lock, reference, pkg):
         info = last.get("result", {})
         if (result.returncode == 0 and last.get("type") == "run_result" and
             info.get("workflowId") == wf and info.get("status") == "completed" and
-            info.get("exitCode") == 0 and info.get("rootOutput", {}).get("accepted") is True):
+            info.get("exitCode") == 0 and info.get("rootOutput", {}).get("accepted") is True
+            and info.get("rootOutput", {}).get("restartRevision") is not True):
             print("accepted", pkg, log, flush=True)
             break
+        output = info.get("rootOutput", {})
+        sid = recovery.identity(wf, log)
+        gate_log = output.get("log")
+        if (result.returncode == 0 and last.get("type") == "run_result"
+                and info.get("workflowId") == wf and sid and info.get("status") == "completed"
+                and info.get("exitCode") == 0 and output.get("accepted") is False
+                and output.get("restartRevision") is True
+                and output.get("workflowExecutionId") == sid
+                and output.get("gate") in ("record", "recheck", "verify", "proof-gate", "proof-recheck")
+                and handoff_evidence(pkg, sid, output.get('gate'), gate_log)
+                and handoff_bound(pkg, sid, output, events)):
+            pending = (sid, "design-revision")
+            previous_log = gate_log
+            print("Proof handoff", gate_log, flush=True)
+            time.sleep(delay)
+            delay = min(300, delay * 2)
+            continue
+        if last.get("type") == "run_result" and info.get("status") == "completed":
+            raise SystemExit("invalid terminal handoff: " + str(log))
         if info.get("status") == "cancelled" or last.get("status") == "cancelled":
             raise SystemExit("cancelled")
         if last.get("type") != "run_result" or info.get("status") != "failed":

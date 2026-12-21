@@ -4,8 +4,10 @@
   "command": {
     "executable": "/bin/sh",
     "arguments": [
-      "-c",
-      "mise exec -- sh scripts/verify-design.sh adapter record >&2 && printf '%s\\n' '{\"approved\":true}'"
+      "-ec",
+      "exec python3 -B scripts/migration/proof_gate.py adapter record \"$1\"",
+      "noko-proof-gate",
+      "mise exec -- sh scripts/verify-design.sh adapter record >&2"
     ]
   },
   "variables": {}

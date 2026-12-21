@@ -4,8 +4,10 @@
   "command": {
     "executable": "/bin/sh",
     "arguments": [
-      "-c",
-      "log=.raven/noko-flowrun-recheck.log; if mise exec -- sh scripts/verify-design.sh flowrun recheck >\"$log\" 2>&1; then echo '{\"passed\":true}'; else echo '{\"passed\":false}'; fi"
+      "-ec",
+      "exec python3 -B scripts/migration/proof_gate.py flowrun recheck \"$1\"",
+      "noko-proof-gate",
+      "mise exec -- sh scripts/verify-design.sh flowrun recheck >&2"
     ]
   }
 }

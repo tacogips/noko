@@ -6,7 +6,9 @@
     "executable": "/bin/sh",
     "arguments": [
       "-ec",
-      "mise exec -- sh scripts/verify-design.sh cliargs recheck >&2\nprintf '%s\\n' '{\"verified\":true}'"
+      "exec python3 -B scripts/migration/proof_gate.py cliargs recheck \"$1\"",
+      "noko-proof-gate",
+      "mise exec -- sh scripts/verify-design.sh cliargs recheck >&2"
     ]
   }
 }

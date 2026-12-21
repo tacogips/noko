@@ -1,0 +1,13 @@
+{
+  "id": "proof-handoff",
+  "nodeType": "command",
+  "command": {
+    "executable": "/bin/sh",
+    "arguments": [
+      "-ec",
+      "exec python3 -B \"$1\"",
+      "noko-proof-handoff",
+      ".riela/workflows/noko-flowapi/handoff.py"
+    ]
+  }
+}

@@ -1,7 +1,8 @@
 {
   "id": "test",
-  "executionBackend": "codex-agent",
-  "model": "gpt-6.1-terra",
+  "executionBackend": "claude-code-agent",
+  "model": "claude-sonnet-5-5",
+  "claudeAdditionalArgs": [],
   "effort": "medium",
   "agentSandbox": "workspace-write",
   "promptTemplateFile": "prompts/test.md",

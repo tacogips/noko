@@ -1,0 +1,276 @@
+"""Drive proof recovery through scripts/migration/run_workflow.py and offline Riela.
+
+Only the agent nodes are replaced by deterministic command workers. The tracked
+proof-gate, proof-recheck, proof-handoff and verify nodes, the real pinned
+verifier (Lean through scripts/verify-design.sh) and the real coordinator run
+unchanged. Package tests in the branched verify script use an ``odin`` shim
+because no product build is allowed; Lean is never simulated.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import unittest
+
+import test_proof_real as proof_real
+
+ROOT = Path(__file__).resolve().parents[2]
+
+WORKER = r'''import hashlib, json, os, sys
+from pathlib import Path
+sys.path.insert(0, 'scripts/migration')
+import proof_gate as gate
+
+GOOD = 'theorem fixture_identity (p : Prop) : p -> p := by\n  intro h\n  exact h\n'
+BAD = 'theorem broken_identity (p : Prop) : p := by\n  skip\n'
+package, step, scenario = sys.argv[1:4]
+sid = os.environ['RIELA_WORKFLOW_EXECUTION_ID']
+history = Path('history.jsonl')
+rows = [json.loads(line) for line in history.read_text().splitlines()] if history.exists() else []
+sessions = list(dict.fromkeys(r['session'] for r in rows + [{'session': sid}]))
+ordinal = sessions.index(sid)
+mine = [r for r in rows if r['session'] == sid]
+if len(rows) >= 40:
+    sys.exit('fixture bound exceeded: more than 40 worker steps, unexpected repeated transition')
+with history.open('a') as out:
+    print(json.dumps({'session': sid, 'step': step, 'ordinal': ordinal,
+                      'nodeExec': os.environ.get('RIELA_NODE_EXEC_ID')}), file=out)
+raw = sys.stdin.read()
+with Path('stdin-' + step + '-' + str(len(rows)) + '.json').open('w') as dump:
+    dump.write(raw)
+incoming = json.loads(raw)['input']['_rielaInput']['messages']
+design, report, proof = [Path(p) for p in gate.paths(package)]
+
+
+def write_inputs(text):
+    design.parent.mkdir(parents=True, exist_ok=True)
+    design.write_bytes(b'Reviewed design\n')
+    if text is not None:
+        proof.parent.mkdir(parents=True, exist_ok=True)
+        proof.write_text(text)
+
+
+def emit(value):
+    print(json.dumps(value))
+
+
+seen = sum(1 for r in rows if r['step'] == step)
+if step == 'design':
+    write_inputs(None if scenario == 'missing-proof' else
+                 BAD if scenario in ('record-fail', 'unsealed-repair') else GOOD)
+    emit({})
+elif step == 'design-revision':
+    write_inputs(GOOD)
+    emit({})
+elif step == 'design-review':
+    if not proof.is_file():
+        emit({'approved': False, 'findings': 'the Lean proof is missing'})
+    else:
+        digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+        # The command adapter exposes the node execution as <step>#<attempt>;
+        # the event identity is design-review-attempt-<attempt>-exec-<n>.
+        node, _, attempt = os.environ['RIELA_NODE_EXEC_ID'].partition('#')
+        assert node == step and attempt.isdigit() and int(attempt) >= 1, os.environ['RIELA_NODE_EXEC_ID']
+        # Riela's execution counter is global to the session: the review is the
+        # immediate successor of the step that delivered the current message.
+        latest = max(incoming, key=lambda m: m['createdOrder'])
+        source = latest['sourceStepExecutionId']
+        assert source.rsplit('-exec-', 1)[1].isdigit(), source
+        own_id = f'design-review-attempt-{int(attempt)}-exec-{int(source.rsplit("-exec-", 1)[1]) + 1}'
+        report.write_text('APPROVED\nRationale: independently inspected\n'
+                          f'workflowExecutionId: {sid}\n'
+                          f'sourceStepExecutionId: {own_id}\n'
+                          f'designSha256: {digest(design)}\nproofSha256: {digest(proof)}\n')
+        emit({'approved': True, 'reportSha256': digest(report)})
+elif step == 'test':
+    if scenario == 'recheck-fail' and ordinal == 0:
+        proof.write_text(proof.read_text() + '\n-- edited after the sealed review\n')
+    emit({})
+elif step == 'review':
+    if package in gate.LINEAR:
+        emit({'accepted': True, 'verdict': 'REJECTED' if scenario == 'contradict' else 'APPROVED'})
+    else:
+        emit({'approved': not (scenario == 'unsealed-repair' and seen == 0)})
+else:
+    emit({})
+'''
+
+CHECK = r'''import sys
+from pathlib import Path
+scenario = Path('scenario.txt').read_text()
+counter = Path('checks.txt')
+count = counter.read_text().count('x') if counter.exists() else 0
+with counter.open('a') as out:
+    out.write('x')
+if scenario == 'unsealed-repair' and count == 0:
+    sys.exit(1)
+if scenario == 'audit-fail' and count == 0:
+    proof = Path('odin/flowapi/proofs/Flowapi.lean')
+    proof.write_text(proof.read_text() + '\n-- rewritten by package code\n')
+'''
+
+
+class RielaRecoveryTest(unittest.TestCase):
+    setUp = proof_real.RealProofVerifierTest.setUp
+
+    def prepare(self, workflow, scenario):
+        package = workflow.removeprefix('noko-')
+        work = self.work
+        bundle = work / '.riela/workflows' / workflow
+        shutil.copytree(ROOT / '.riela/workflows' / workflow, bundle)
+        shutil.copy2(ROOT / 'scripts/migration/run_workflow.py', work / 'scripts/migration/run_workflow.py')
+        (work / 'worker.py').write_text(WORKER)
+        (work / 'scenario.txt').write_text(scenario)
+        for name in ('design', 'design-review', 'design-revision', 'implement', 'test', 'review'):
+            node = {'id': name, 'nodeType': 'command', 'command': {
+                'executable': sys.executable,
+                'arguments': ['-B', 'worker.py', package, name, scenario]}}
+            (bundle / 'nodes' / f'node-{name}.json').write_text(json.dumps(node))
+        if package == 'flowapi':
+            (work / 'odin/flowapi').mkdir(parents=True)
+            (work / 'odin/flowapi/check.py').write_text(CHECK)
+            shim = work / 'bin/odin'
+            shim.write_text('#!/bin/sh\nexit 0\n')
+            shim.chmod(0o755)
+        env = dict(self.env)
+        env.pop('RIELA_WORKFLOW_EXECUTION_ID')
+        real = Path.home()
+        for key, default in (('MISE_DATA_DIR', real / '.local/share/mise'),
+                             ('MISE_CONFIG_DIR', real / '.config/mise'),
+                             ('MISE_STATE_DIR', real / '.local/state/mise')):
+            env.setdefault(key, str(default))
+        # .raven is a symlink: Riela rejects registry paths that escape the
+        # pinned root, so use fully resolved fixture paths everywhere.
+        base = Path(self.tempdir.name).resolve()
+        self.work = self.work.resolve()
+        env.update(HOME=str(base), XDG_CONFIG_HOME=str(base / 'config'),
+                   XDG_DATA_HOME=str(base / 'data'), XDG_CACHE_HOME=str(base / 'cache'),
+                   TMPDIR=str(base), TMP=str(base), TEMP=str(base), MISE_JOBS='1')
+        self.env = env
+        return package
+
+    def coordinate(self, workflow):
+        result = subprocess.run([sys.executable, '-B', 'scripts/migration/run_workflow.py', workflow],
+                                cwd=self.work, env=self.env, text=True, capture_output=True)
+        log = self.work / '.raven' / 'coordinator.log'
+        log.write_text(result.stdout + '\n' + result.stderr + f'\nexit status: {result.returncode}\n')
+        return result, log
+
+    def history(self):
+        return [json.loads(line) for line in (self.work / 'history.jsonl').read_text().splitlines()]
+
+    def steps(self, ordinal):
+        return [r['step'] for r in self.history() if r['ordinal'] == ordinal]
+
+    def proof_log(self, package, mode, session):
+        paths = sorted((self.work / '.raven').glob(f'noko-{package}-{mode}-{session}*.log'),
+                       key=lambda path: path.stat().st_mtime_ns)
+        return [p.read_text().splitlines() for p in paths]
+
+    def sessions(self):
+        return list(dict.fromkeys(r['session'] for r in self.history()))
+
+    def accepted(self, workflow):
+        result, log = self.coordinate(workflow)
+        runs = '\n'.join(p.read_text()[:3000] for p in
+                         sorted((self.work / '.raven' / 'workflow-runs').glob('*.jsonl')))
+        self.assertEqual(result.returncode, 0, f'{log}\n{result.stdout}\n{result.stderr}\n{runs}')
+        return result
+
+    # Linear workflows -------------------------------------------------
+
+    def test_linear_missing_proof_is_created_by_revision_and_never_by_review(self):
+        package = self.prepare('noko-adapter', 'missing-proof')
+        self.accepted('noko-adapter')
+        self.assertEqual(self.sessions().__len__(), 1)
+        self.assertEqual(self.steps(0), ['design', 'design-review', 'design-revision', 'design-review',
+                                         'implement', 'test', 'review'])
+        sid = self.sessions()[0]
+        self.assertEqual(self.proof_log(package, 'record', sid)[0][-1], 'exit status: 0')
+        self.assertEqual(self.proof_log(package, 'recheck', sid)[0][-1], 'exit status: 0')
+
+    def test_linear_record_failure_restarts_fresh_and_reaches_final_acceptance(self):
+        package = self.prepare('noko-adapter', 'record-fail')
+        self.accepted('noko-adapter')
+        first, second = self.sessions()
+        self.assertEqual(self.steps(0), ['design', 'design-review'])
+        self.assertEqual(self.steps(1), ['design-revision', 'design-review', 'implement', 'test', 'review'])
+        failed = self.proof_log(package, 'record', first)[0]
+        self.assertEqual(failed[-1], 'exit status: 1')
+        self.assertEqual(json.loads(failed[-2])['workflowExecutionId'], first)
+        self.assertFalse((self.work / gate_snapshot(package, first)).exists())
+        for mode in ('record', 'recheck'):
+            self.assertEqual(self.proof_log(package, mode, second)[0][-1], 'exit status: 0')
+        self.assertTrue((self.work / gate_snapshot(package, second)).is_file())
+
+    def test_linear_recheck_failure_restarts_fresh_and_keeps_sealed_snapshot(self):
+        package = self.prepare('noko-adapter', 'recheck-fail')
+        self.accepted('noko-adapter')
+        first, second = self.sessions()
+        self.assertEqual(self.steps(0), ['design', 'design-review', 'implement', 'test'])
+        self.assertEqual(self.steps(1), ['design-revision', 'design-review', 'implement', 'test', 'review'])
+        self.assertEqual(self.proof_log(package, 'record', first)[0][-1], 'exit status: 0')
+        failed = self.proof_log(package, 'recheck', first)[0]
+        self.assertEqual(failed[-1], 'exit status: 1')
+        self.assertEqual(json.loads(failed[-2])['mode'], 'recheck')
+        self.assertTrue((self.work / gate_snapshot(package, first)).is_file())
+        self.assertEqual(self.proof_log(package, 'recheck', second)[0][-1], 'exit status: 0')
+
+    def test_linear_contradictory_final_verdict_is_rejected_after_real_checks(self):
+        package = self.prepare('noko-adapter', 'contradict')
+        result, log = self.coordinate('noko-adapter')
+        self.assertNotEqual(result.returncode, 0, str(log))
+        sid = self.sessions()[0]
+        for mode in ('record', 'recheck'):
+            self.assertEqual(self.proof_log(package, mode, sid)[0][-1], 'exit status: 0')
+        self.assertEqual(self.steps(0)[-1], 'review')
+        self.assertIn('did not produce an accepted result', result.stderr)
+
+    # Branched workflow ------------------------------------------------
+
+    def test_flowapi_unsealed_repair_package_failure_and_rejected_review_retries(self):
+        package = self.prepare('noko-flowapi', 'unsealed-repair')
+        self.accepted('noko-flowapi')
+        self.assertEqual(len(self.sessions()), 1)
+        sid = self.sessions()[0]
+        self.assertEqual(self.steps(0), [
+            'design', 'design-review', 'design-revision', 'design-review',
+            'implement', 'test', 'implement', 'test', 'review', 'implement', 'test', 'review'])
+        records = self.proof_log(package, 'record', sid)
+        self.assertEqual([r[-1] for r in records], ['exit status: 1', 'exit status: 0'])
+        self.assertTrue(any('axiom audit ok:' in line for line in records[1]))
+        self.assertEqual({r[-1] for r in self.proof_log(package, 'recheck', sid)}, {'exit status: 0'})
+        self.assertEqual(len(self.proof_log(package, 'recheck', sid)), 3)
+
+    def test_flowapi_sealed_recheck_failure_hands_off_to_fresh_session(self):
+        package = self.prepare('noko-flowapi', 'recheck-fail')
+        self.accepted('noko-flowapi')
+        first, second = self.sessions()
+        self.assertEqual(self.steps(0), ['design', 'design-review', 'implement', 'test'])
+        self.assertEqual(self.steps(1), ['design-revision', 'design-review', 'implement', 'test', 'review'])
+        self.assertEqual(self.proof_log(package, 'recheck', first)[0][-1], 'exit status: 1')
+        self.assertEqual(self.proof_log(package, 'record', second)[0][-1], 'exit status: 0')
+        self.assertEqual(self.proof_log(package, 'recheck', second)[0][-1], 'exit status: 0')
+
+    def test_flowapi_audit_failure_after_passing_recheck_hands_off_to_fresh_session(self):
+        package = self.prepare('noko-flowapi', 'audit-fail')
+        self.accepted('noko-flowapi')
+        first, second = self.sessions()
+        self.assertEqual(self.steps(0), ['design', 'design-review', 'implement', 'test'])
+        self.assertEqual(self.steps(1), ['design-revision', 'design-review', 'implement', 'test', 'review'])
+        self.assertEqual(self.proof_log(package, 'recheck', first)[0][-1], 'exit status: 0')
+        audits = sorted((self.work / '.raven').glob(f'noko-{package}-verify-{first}-*.log'))
+        self.assertEqual(len(audits), 1)
+        lines = audits[0].read_text().splitlines()
+        self.assertEqual(json.loads(lines[-1])['gate'], 'verify')
+        self.assertNotEqual(json.loads(lines[-1])['exitCode'], 0)
+
+
+def gate_snapshot(package, session):
+    return proof_real.gate.snapshot_path(package, session)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,10 @@
+{
+  "id": "design-revision",
+  "executionBackend": "claude-code-agent",
+  "model": "claude-sonnet-5-5",
+  "claudeAdditionalArgs": [],
+  "agentSandbox": "workspace-write",
+  "promptTemplateFile": "prompts/design-revision.md",
+  "variables": {},
+  "effort": "medium"
+}

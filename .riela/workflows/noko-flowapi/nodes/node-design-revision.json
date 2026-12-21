@@ -1,8 +1,9 @@
 {
   "agentSandbox": "workspace-write",
   "id": "design-revision",
-  "executionBackend": "codex-agent",
-  "model": "gpt-6.2-sol",
+  "executionBackend": "claude-code-agent",
+  "model": "claude-sonnet-5-5",
+  "claudeAdditionalArgs": [],
   "promptTemplateFile": "prompts/design-revision.md",
   "variables": {},
   "effort": "medium"

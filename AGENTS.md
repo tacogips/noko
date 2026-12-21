@@ -31,9 +31,21 @@ role. Create missing files inside the package. Preserve working increments
 when a later check fails. An incomplete contract stays open for the next
 attempt. Keep the reviewed design, proofs and independent gates intact.
 
-## Codex defaults
+## Workflow roles
 
-Use medium reasoning effort for Codex workers. For migration workflows use
-Astra 6.3 for design, Sol 6.2 for both independent reviews and Terra 6.1
-for implementation and tests. Keep the proof and verification commands in
-the workflow. The Noko worker sends medium effort for Codex turns only.
+All migration agents use medium effort and exactly one provider argument
+vector for their own backend (`codexAdditionalArgs`, `antigravityAdditionalArgs`
+or `claudeAdditionalArgs`), empty unless a reviewed policy says otherwise.
+Never carry another provider's flags, speed modes or high/fast overrides.
+
+| Role | Backend | Model |
+| --- | --- | --- |
+| First design only | codex-agent | gpt-6.3-astra |
+| design-review and independent final review (P0/P1 only) | antigravity-agent | gemini-4-neon |
+| design-revision, implement, test, proof repairs and any other edit | claude-code-agent | claude-sonnet-5-5 |
+
+Reviewers write their report and verdict only. They never edit work, repair
+proofs, waive a gate or authorize their own acceptance, and an unavailable
+reviewer leaves the stage open with no silent fallback. Keep the proof and
+verification commands in the workflow. `scripts/check-workflow-roles.py`
+checks the seven `.riela/workflows/noko-*` bundles and every generated job.

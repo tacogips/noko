@@ -9,19 +9,26 @@ Run from the repository root.
 sh scripts/migration/start.sh
 ```
 
-All Codex steps use medium reasoning effort. Astra 6.3 drafts the initial design, Sol 6.2 reviews the design and the final changes, and Terra 6.1 implements and tests.
+All agent steps use medium reasoning effort and one provider argument vector.
+The first design only is gpt-6.3-astra on codex-agent. design-review and the
+independent final review are gemini-4-neon on antigravity-agent and block only
+on P0/P1 defects. design-revision, implement, test and every proof repair or
+other edit are claude-sonnet-5-5 on claude-code-agent. A reviewer never edits
+or self-authorizes, and an unavailable reviewer leaves the job open. No silent
+fallback exists. `python3 -B scripts/check-workflow-roles.py` verifies all seven
+checked-in bundles and all ten generated jobs offline.
 
 The queue holds a checkout lock and records one JSONL log per session
-under .raven/durable. Existing designs and rejected drafts go to Sol 6.2
-at `design-revision` before a fresh review. A session retry cannot
-return to Astra.
-Terra 6.1 revises failed implementations. Sol 6.2 reviews the resulting code.
+under .raven/durable. Existing designs and rejected drafts go to the
+claude-sonnet-5-5 `design-revision` before a fresh Neon review. A session
+retry cannot return to first design. Failed implementations are revised by
+claude-sonnet-5-5 and the resulting code gets a fresh Neon review.
 Only a completed session with a positive acceptance result advances.
 The queue gives each session its own scratch directory under the
 checkout-hashed run directory. Keep probes in TMPDIR and persistent evidence
 in Raven. The queue owns scratch cleanup. A failed Codex session whose final
 events identify a refused temporary-run cleanup trap gets fresh scratch on each retry. The replacement session never executes the
-refused command. Sol revisits the design and each approval and verification
+refused command. Design revision revisits the design and each approval and verification
 gate runs again. Repeated refusals back off from 15 seconds to five minutes. Other
 adapter failures and unrelated paths do not qualify for that shortcut.
 
@@ -90,3 +97,5 @@ inputs within its command. Changes made and reverted inside one command
 are invisible to this check. Compare the manifest again before integrating
 a reviewed result if the checkout has since changed.
 Run `python3 -B scripts/migration/test_verify.py` for the offline controls.
+
+Generated verification reports proof audit failures separately from package failures. A proof handoff retains its diagnostic log and starts a fresh design revision and independent review before another proof record.

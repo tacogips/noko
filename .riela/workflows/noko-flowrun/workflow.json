@@ -46,6 +46,10 @@
     {
       "id": "design-revision",
       "nodeFile": "nodes/node-design-revision.json"
+    },
+    {
+      "id": "proof-handoff",
+      "nodeFile": "nodes/node-proof-handoff.json"
     }
   ],
   "steps": [
@@ -105,7 +109,11 @@
         },
         {
           "toStepId": "implement",
-          "label": "!(passed)"
+          "label": "packageFailed"
+        },
+        {
+          "toStepId": "proof-handoff",
+          "label": "proofFailed"
         }
       ]
     },
@@ -139,8 +147,12 @@
           "label": "passed"
         },
         {
-          "toStepId": "design-review",
-          "label": "!(passed)"
+          "toStepId": "proof-handoff",
+          "label": "restartRevision"
+        },
+        {
+          "toStepId": "design-revision",
+          "label": "!(passed) && !(restartRevision)"
         }
       ]
     },
@@ -154,7 +166,7 @@
           "label": "passed"
         },
         {
-          "toStepId": "design-review",
+          "toStepId": "proof-handoff",
           "label": "!(passed)"
         }
       ]
@@ -168,6 +180,11 @@
           "toStepId": "design-review"
         }
       ]
+    },
+    {
+      "id": "proof-handoff",
+      "nodeId": "proof-handoff",
+      "role": "worker"
     }
   ],
   "loop": {
