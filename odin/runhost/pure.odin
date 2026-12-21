@@ -234,6 +234,35 @@ binding_is_derived :: proc(bytes: []u8) -> bool {
 	return len(bytes) == BINDING_BYTES && string(bytes[:8]) == BINDING_MAGIC_DERIVED
 }
 
+// Review runs: identical layout under the dedicated review marker.
+build_binding_review :: proc(header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> ([BINDING_BYTES]u8, bool) {
+	return build_binding_magic(BINDING_MAGIC_REVIEW, header, boot, fingerprint)
+}
+
+binding_is_review :: proc(bytes: []u8) -> bool {
+	return len(bytes) >= 8 && string(bytes[:8]) == BINDING_MAGIC_REVIEW
+}
+
+// Accepts only the review marker. Any other magic fails closed.
+decode_binding_review :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8, fingerprint: [32]u8, ok: bool) {
+	if len(bytes) != BINDING_BYTES || !binding_is_review(bytes) {
+		return {}, {}, {}, false
+	}
+	digest := sha256(bytes[:200])
+	for b, i in digest {
+		if b != bytes[200 + i] {
+			return {}, {}, {}, false
+		}
+	}
+	h, hok := st.decode_header(bytes[8:8 + st.HEADER_BYTES])
+	if !hok {
+		return {}, {}, {}, false
+	}
+	copy(boot[:], bytes[152:168])
+	copy(fingerprint[:], bytes[168:200])
+	return h, boot, fingerprint, true
+}
+
 @(private)
 build_binding_magic :: proc(magic: string, header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> ([BINDING_BYTES]u8, bool) {
 	enc, ok := st.encode_header(header)

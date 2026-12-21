@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -1438,4 +1438,31 @@ python -B odin/modelquery/tests/replay_mutants.py "$work"
 odin build tests/graphql_models/consumer -vet -o:speed -out:"$work/graphql-models-consumer"
 "$work/graphql-models-consumer"
 python -B tests/graphql_models/check.py "$work/models-none/noko" "$work/models-speed/noko"
+'''
+
+[tasks."verify:review-persist"]
+description = "Check durable review: pure kernel, CLI route, consumer seams and real process acceptance in debug and speed builds"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/reviewpersist --forbid odin/runstore --forbid odin/runhost --forbid odin/planhost --forbid odin/cmd --forbid vendor/raven
+work="$RAVEN_RUN_DIR"
+for mode in none speed; do
+  odin test odin/reviewpersist -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/review-persist-$mode"
+  odin test odin/planhost/cli -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/review-persist-cli-$mode"
+done
+# Consumer seams, then real compiled binaries in both modes.
+python -B odin/planhost/tests/review_persist_deps.py
+mkdir "$work/bin"
+for mode in none speed; do
+  odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,searchcli,workcli,workplan,workview,quotacli -o:"$mode" -out:"$work/bin/noko-$mode"
+  odin build odin/planhost/tests/persist -vet -o:"$mode" -out:"$work/bin/persist-$mode"
+done
+python -B odin/planhost/tests/review_persist.py "$work/bin/noko-none" "$work/bin/noko-speed" "$work/bin/persist-none" "$work/bin/persist-speed"
+python -B odin/planhost/tests/review_persist_prod.py "$work/bin/noko-none" "$work/bin/noko-speed"
+# Lean induction with a rejected guard mutation, the Quint model, deterministic and seeded
+# traces, public decision replay in both modes and seven compiling production mutants.
+python -B odin/runstate/tests/review_persist_check.py "$work"
 '''

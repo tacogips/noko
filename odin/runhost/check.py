@@ -696,6 +696,23 @@ def main():
                            "odin/runhost", "--require", "odin/flowrun",
                            "--require", "odin/runstate", "--require", "odin/runstore",
                            "--forbid", "odin/flowapi", "--forbid", "odin/cmd"])
+    # flowrun reaches planhost through flowgraph, so the closure cannot forbid
+    # it. Runhost may import only the pure planhost package, and only from
+    # admit.odin as `import ph "../planhost"`. Nothing else, no CLI or cmd.
+    direct = []
+    for p in sorted((ROOT / "odin" / "runhost").rglob("*.odin")):
+        for m in re.finditer(r'^\s*(?:import|foreign\s+import)\s+(?:\w+\s+)?"([^"]*)"', p.read_text(), re.M):
+            path = m.group(1)
+            if not re.search(r'(?:^|/)(?:planhost|cmd|flowapi)(?:/|$)', path):
+                continue
+            if p.name == "admit.odin" and p.parent == ROOT / "odin" / "runhost" and path == "../planhost":
+                continue
+            direct.append(p.name + ":" + path)
+    admit = ROOT / "odin" / "runhost" / "admit.odin"
+    has_admit = admit.is_file() and re.search(r'^import\s+ph\s+"\.\./planhost"\s*$', admit.read_text(), re.M)
+    note("deps-runhost-direct", not direct and bool(has_admit),
+         "runhost imports only pure planhost from admit.odin" if not direct and has_admit
+         else "forbidden or missing direct import: " + ", ".join(direct or ["admit.odin ../planhost"]))
     stage("deps-noko", [sys.executable, "-B",
                         ".agents/skills/odin-package-design/scripts/deps.py",
                         "odin/cmd/noko", "--require", "odin/runhost",

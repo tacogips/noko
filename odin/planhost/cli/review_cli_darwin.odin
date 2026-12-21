@@ -17,41 +17,36 @@ review_usage :: proc(h: Host) -> int {
  return 2
 }
 
-review_main :: proc(tail: []string) -> int {
- ignore_sigpipe()
- d := Darwin_Ctx{a=context.allocator}
- h := darwin_host(&d)
- if len(tail) == 1 && tail[0] == "--help" {
-  if !write_all(h, .Out, REVIEW_HELP) {return 1}; return 0
- }
- ids: [4]string
+// Parse the shared role, grant and file suffix. False is usage and nothing has
+// been opened. The legacy and the durable route share this exact parse.
+@(private)
+review_suffix :: proc(tail: []string, ids: ^[4]string, given: ^ph.Input_Set) -> (req: fr.Request, ok: bool) {
  seen: [4]bool
  args: [16]string
- given: ph.Input_Set
  n, i := 0, 0
  for i < len(tail) {
   t := tail[i]
   role := -1
   switch t {case "--verify": role=0; case "--review": role=1; case "--repair": role=2; case "--accept": role=3}
   if role >= 0 {
-   if seen[role] || i+1 >= len(tail)-1 || !valid_file_arg(tail[i+1]) {return review_usage(h)}
+   if seen[role] || i+1 >= len(tail)-1 || !valid_file_arg(tail[i+1]) {return {}, false}
    seen[role]=true; ids[role]=tail[i+1]; i+=2; continue
   }
   if t == "--param" || t == "--allow-dependency" {
    // Pairs and permissions borrow argv until return. FILE stays last.
-   if i+1 >= len(tail)-1 {return review_usage(h)}
+   if i+1 >= len(tail)-1 {return {}, false}
    value := tail[i+1]
    eq := strings.index_byte(value, '=')
    if t == "--allow-dependency" {
-    if ph.input_add_dependency(&given, value) != .None {return review_usage(h)}
-   } else if eq <= 0 || ph.input_add_binding(&given, value[:eq], value[eq+1:]) != .None {
-    return review_usage(h)
+    if ph.input_add_dependency(given, value) != .None {return {}, false}
+   } else if eq <= 0 || ph.input_add_binding(given, value[:eq], value[eq+1:]) != .None {
+    return {}, false
    }
    i+=2; continue
   }
-  if t == "--claude" || t == "--model" || t == "--file" || t == "--store" || t == "--skip" || t == "--help" || n >= len(args) {return review_usage(h)}
+  if t == "--claude" || t == "--model" || t == "--file" || t == "--store" || t == "--skip" || t == "--help" || n >= len(args) {return {}, false}
   if t == "--review-driver" || t == "--workdir" || t == "--home" || t == "--max-steps" || t == "--deadline-ms" {
-   if i+1 >= len(tail)-1 || n+2 > len(args) || !valid_file_arg(tail[i+1]) {return review_usage(h)}
+   if i+1 >= len(tail)-1 || n+2 > len(args) || !valid_file_arg(tail[i+1]) {return {}, false}
    args[n] = "--claude" if t == "--review-driver" else t
    args[n+1] = tail[i+1]
    n+=2; i+=2; continue
@@ -59,9 +54,26 @@ review_main :: proc(tail: []string) -> int {
   args[n] = t
   n+=1; i+=1
  }
- for s in seen {if !s {return review_usage(h)}}
- req, code := fr.decide(args[:n])
- if code != .None || !req.has_grant || req.path != tail[len(tail)-1] {return review_usage(h)}
+ for s in seen {if !s {return {}, false}}
+ decided, code := fr.decide(args[:n])
+ if code != .None || !decided.has_grant || len(tail) == 0 || decided.path != tail[len(tail)-1] {return {}, false}
+ return decided, true
+}
+
+review_main :: proc(tail: []string) -> int {
+ ignore_sigpipe()
+ d := Darwin_Ctx{a=context.allocator}
+ h := darwin_host(&d)
+ if len(tail) == 1 && tail[0] == "--help" {
+  if !write_all(h, .Out, REVIEW_HELP) {return 1}; return 0
+ }
+ // Only a leading --store selects the durable route. Every other tail keeps
+ // the exact legacy parse, help and diagnostics.
+ if len(tail) > 0 && tail[0] == "--store" {return review_persist_main(h, tail, review_trusted_hooks())}
+ ids: [4]string
+ given: ph.Input_Set
+ req, parsed := review_suffix(tail, &ids, &given)
+ if !parsed {return review_usage(h)}
  snap := h.snapshot_strict(h.ctx, req.path, context.allocator)
  if snap.status != .Ok {return snap_fail_run(h, snap.status, true)}
  // Only this route adds Reviewer. Permissions come from this command line.

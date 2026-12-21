@@ -82,6 +82,17 @@ driver_barrier_value :: proc() -> proc(ctx: rawptr, point: Barrier_Point) {
 	}
 }
 
+// Native platform for the durable review host. The CLI replaces only the
+// snapshot callback so the plan it admitted is the plan the journal seals.
+review_native_platform :: proc() -> Platform {
+	return native_platform()
+}
+
+// One bounded error line for a review report. The write result is returned.
+review_write_error :: proc(out: ^Report, platform: Platform) -> bool {
+	return write_error_line(out, platform)
+}
+
 // verb is one of run/status/cancel/resume; tail is argv after the verb.
 process_main :: proc(verb: string, tail: []string) -> int {
 	fr.native_ignore_sigpipe()

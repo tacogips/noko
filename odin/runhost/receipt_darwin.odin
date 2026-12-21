@@ -4,6 +4,7 @@ package runhost
 import st "../runstore"
 import rs "../runstate"
 import fr "../flowrun"
+import "core:mem"
 import "core:sys/posix"
 
 foreign import receipt_libc "system:c"
@@ -37,12 +38,14 @@ Receipt_Hold :: struct {
 // untouched. Anything untrusted fails closed and is preserved.
 @(private)
 publish_receipt :: proc(s: ^Session) -> st.Reason {
-	if s == nil || s.head == nil || !s.owner_live {return .Invalid}
+	if s == nil || !s.owner_live {return .Invalid}
+	run_id, terminal, viewed := receipt_view(s)
+	if !viewed {return .Invalid}
 	data := Receipt_Data{binding = s.binding_bytes, revision = s.stamp.revision,
-		chain = s.stamp.digest, run_id = s.head.header.identity.run_id, terminal = s.head.terminal}
+		chain = s.stamp.digest, run_id = run_id, terminal = terminal}
 	want, ok := encode_receipt(data)
 	if !ok {return .Invalid}
-	if !getpath_equals(s.root_fd, s.req.root) || !recheck_binding(s) {return .Policy}
+	if !getpath_equals(s.root_fd, s.req.root) || !receipt_recheck_binding(s) {return .Policy}
 	hold := Receipt_Hold{fd = -1}
 	defer if hold.fd >= 0 {close_fd(hold.fd)}
 	missing, reason := observe_receipt(s, &hold)
@@ -53,6 +56,51 @@ publish_receipt :: proc(s: ^Session) -> st.Reason {
 	case .Reject: return .Policy
 	}
 	return .Policy
+}
+
+// The receipt projects the validated head of an ordinary or a review run.
+@(private)
+receipt_view :: proc(s: ^Session) -> (run_id: u64, terminal: rs.Terminal, ok: bool) {
+	if s.review != nil {
+		return s.review.header.base.identity.run_id, s.review.terminal, true
+	}
+	if s.head == nil {return 0, {}, false}
+	return s.head.header.identity.run_id, s.head.terminal, true
+}
+
+// An ordinary run rechecks its admitted plan material. A review run has no
+// admitted pin or question plan, so its frozen source must still hash to the
+// committed definition. The host directory and binding bytes are checked alike.
+@(private)
+receipt_recheck_binding :: proc(s: ^Session) -> bool {
+	if s.review == nil {return recheck_binding(s)}
+	if s.host_fd < 0 || s.root_fd < 0 {return false}
+	idname := id_hex(s.identity.run_id)
+	hname_arr: [18]u8
+	copy(hname_arr[:2], "h-")
+	copy(hname_arr[2:], idname[:])
+	if !host_dir_ok(s.root_fd, s.host_fd, string(hname_arr[:]), s.device) {return false}
+	buf: [BINDING_BYTES]u8
+	n, reason := read_private_file(s.host_fd, "binding", buf[:], BINDING_BYTES, s.device)
+	if reason != .None || n != BINDING_BYTES || buf != s.binding_bytes {return false}
+	source, err := make([]u8, fr.MAX_INPUT_BYTES, s.a)
+	if err != nil {return false}
+	defer {
+		mem.zero_explicit(raw_data(source), len(source))
+		delete(source, s.a)
+	}
+	sn, sreason := read_private_file(s.host_fd, "source", source, 0, s.device)
+	return sreason == .None && sha256(source[:sn]) == s.identity.definition
+}
+
+// Inspect the selected journal and confirm an earlier chain value when given.
+@(private)
+receipt_inspect :: proc(s: ^Session, revision: u64, chain: st.Digest) -> (summary: st.Summary, status: st.Status) {
+	if s.review != nil {
+		found, checked := st.review_inspect_at(&s.owner, s.token, s.identity.run_id, revision, chain)
+		return {identity = found.identity, revision = found.revision, digest = found.digest, terminal = found.terminal}, checked
+	}
+	return st.inspect(&s.owner, s.token, s.identity, revision, chain)
 }
 
 // Repair uses the same guarded decision as ordinary writes.
@@ -85,13 +133,15 @@ observe_receipt :: proc(s: ^Session, hold: ^Receipt_Hold) -> (missing: bool, rea
 // root and host directories and the held destination, or continued absence.
 @(private)
 revalidate_receipt :: proc(s: ^Session, hold: ^Receipt_Hold) -> bool {
-	if !s.owner_live || s.head == nil {return false}
-	summary, status := st.inspect(&s.owner, s.token, s.identity, 0, st.Digest{})
+	if !s.owner_live {return false}
+	_, terminal, viewed := receipt_view(s)
+	if !viewed {return false}
+	summary, status := receipt_inspect(s, 0, st.Digest{})
 	if status.reason != .None || summary.identity != s.identity || summary.revision != s.stamp.revision ||
-		summary.digest != s.stamp.digest || summary.terminal != s.head.terminal {return false}
+		summary.digest != s.stamp.digest || summary.terminal != terminal {return false}
 	dev, ino, _, _, uid, mode, root_ok := fd_meta(s.root_fd)
 	if !root_ok || ino == 0 || !dir_meta_ok(mode, uid, dev, s.device) || !getpath_equals(s.root_fd, s.req.root) ||
-		!fd_acl_private(s.root_fd) || !recheck_binding(s) {return false}
+		!fd_acl_private(s.root_fd) || !receipt_recheck_binding(s) {return false}
 	nbuf, valid := name_buffer("receipt")
 	if !valid {return false}
 	if hold.fd < 0 {
@@ -134,18 +184,20 @@ receipt_decide :: proc "contextless" (o: Receipt_Obs) -> Receipt_Decision {
 @(private)
 classify_receipt :: proc(s: ^Session, want: []u8, observed: [RECEIPT_BYTES]u8, missing: bool) -> Receipt_Decision {
 	obs := Receipt_Obs{missing = missing}
+	run_id, terminal, viewed := receipt_view(s)
+	if !viewed {return .Reject}
 	if !missing {
 		obs.exact = len(want) == RECEIPT_BYTES
 		for b, i in want {if observed[i] != b {obs.exact = false}}
 		o := observed
 		old, ok := decode_receipt(o[:])
-		obs.shape = ok && old.binding == s.binding_bytes && old.run_id == s.head.header.identity.run_id &&
+		obs.shape = ok && old.binding == s.binding_bytes && old.run_id == run_id &&
 			old.terminal == (rs.Terminal{}) && old.revision >= 1 && old.revision < s.stamp.revision
 		if obs.shape && !obs.exact {
-			summary, status := st.inspect(&s.owner, s.token, s.identity, old.revision, old.chain)
+			summary, status := receipt_inspect(s, old.revision, old.chain)
 			obs.ancestry = status.reason == .None && summary.identity == s.identity &&
 				summary.revision == s.stamp.revision && summary.digest == s.stamp.digest &&
-				summary.terminal == s.head.terminal
+				summary.terminal == terminal
 		}
 	}
 	return receipt_decide(obs)
@@ -159,7 +211,7 @@ publish_receipt_bytes :: proc(s: ^Session, data: []u8, hold: ^Receipt_Hold) -> s
 	if s == nil || hold == nil || !s.owner_live || len(data) == 0 || len(data) > 1024 {
 		return .Invalid
 	}
-	if !getpath_equals(s.root_fd, s.req.root) || !recheck_binding(s) {
+	if !getpath_equals(s.root_fd, s.req.root) || !receipt_recheck_binding(s) {
 		return .Policy
 	}
 	for attempt in 0 ..< 256 {
@@ -199,7 +251,7 @@ publish_receipt_bytes :: proc(s: ^Session, data: []u8, hold: ^Receipt_Hold) -> s
         if !read_ok || count != len(data) {return .IO}
         for b, i in data {if readback[i] != b {return .Policy}}
         dev, ino, _, _, uid, mode, root_ok := fd_meta(s.root_fd)
-        if !root_ok || ino == 0 || !dir_meta_ok(mode, uid, dev, s.device) || !getpath_equals(s.root_fd, s.req.root) || !fd_acl_private(s.root_fd) || !recheck_binding(s) {return .Policy}
+        if !root_ok || ino == 0 || !dir_meta_ok(mode, uid, dev, s.device) || !getpath_equals(s.root_fd, s.req.root) || !fd_acl_private(s.root_fd) || !receipt_recheck_binding(s) {return .Policy}
         if !file_binding_size_ok(s.host_fd, n, fd, s.device, u64(len(data))) {return .Policy}
         if !revalidate_receipt(s, hold) {return .Policy}
         if hold.fd < 0 {
@@ -322,6 +374,11 @@ encode_receipt :: proc(v: Receipt_Data) -> (out: [RECEIPT_BYTES]u8, ok: bool) {
  binding := v.binding
  chain := v.chain
  h, _, _, valid := decode_binding(binding[:])
+ if !valid {
+  // A review run binds its receipt to the review marker. The two decoders
+  // accept disjoint magics, so neither route can read the other's binding.
+  h, _, _, valid = decode_binding_review(binding[:])
+ }
  if !valid || v.run_id == 0 || v.run_id != h.identity.run_id || v.revision > rs.MAX_REVISION {return {}, false}
  t := v.terminal
  if t.cause == .None {

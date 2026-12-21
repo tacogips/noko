@@ -36,6 +36,7 @@ owner_valid :: proc "contextless" (owner: ^Owner, token: u64, pid: i32) -> bool 
 @(private)
 invalidate_cursor :: proc "contextless" (owner: ^Owner) {
 	owner.workspace = nil
+	owner.review = nil
 	owner.plan = nil
 	owner.active_stamp = {}
 }

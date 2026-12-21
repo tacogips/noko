@@ -61,6 +61,10 @@ Owner :: struct {
 	active_stamp: Stamp,
 	workspace: ^rs.Workspace,
 	plan: ^fr.Plan,
+	// The review cursor is exclusive with the ordinary one. A claim is
+	// committed once per non terminal reopen before any recovery decision.
+	review: ^rs.Review_Workspace,
+	review_claimed: bool,
 }
 
 Stamp :: struct {

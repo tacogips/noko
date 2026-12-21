@@ -43,6 +43,8 @@ Session :: struct {
 	ws_b:        ^rs.Workspace,
 	head:        ^rs.Workspace,
 	scratch:     ^rs.Workspace,
+	// A durable review run keeps its head here. It is exclusive with head.
+	review:      ^rs.Review_Workspace,
 	stamp:       st.Stamp,
 	summary:     st.Summary,
 	pool:        ^fr.Effect_Pool,
@@ -242,6 +244,11 @@ cleanup_session :: proc(s: ^Session) {
 	if s.root_fd >= 0 {
 		close_fd(s.root_fd)
 		s.root_fd = -1
+	}
+	// An admitted or question plan is released with its owner below. A durable
+	// review run compiles a plain plan that nothing else owns.
+	if s.plan != nil && !s.admitted.has && s.qplan == nil {
+		fr.plan_release(&s.plan)
 	}
 	s.plan = nil
 	admitted_release(&s.admitted)
@@ -708,6 +715,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		set_store_error(out, .Corrupt, .Read)
 		return
 	}
+	if binding_is_review(binding_buf[:]) {
+		report_error(out, REVIEW_BINDING_REJECTED)
+		return
+	}
 	// A derived child never reopens as an ordinary entry run and a plain or plan
 	// binding never reaches the derived hook. verify_binding_any picks exactly
 	// one path from the magic and refuses everything else.
@@ -1089,6 +1100,10 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 			breason = .Corrupt
 		}
 		set_store_error(out, breason, .Read)
+		return false
+	}
+	if binding_is_review(binding_buf[:]) {
+		report_error(out, REVIEW_BINDING_REJECTED)
 		return false
 	}
 	// A derived child is checked through the shared hook, never by the plain

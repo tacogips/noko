@@ -400,7 +400,9 @@ class Check:
                                           "--require", "odin/planhost",
                                           "--require", "odin/flowplan",
                                           "--require", "odin/flowplan/local",
-                                          "--require", "odin/flowrun"])
+                                          "--require", "odin/flowrun",
+                                          "--require", "odin/runhost",
+                                          "--require", "odin/reviewpersist"])
         self.cmd("deps", "flowgraph", [sys.executable, deps, "odin/flowgraph",
                                        "--require", "odin/planhost",
                                        "--require", "odin/flowplan",

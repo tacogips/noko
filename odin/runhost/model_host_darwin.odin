@@ -628,6 +628,10 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Insp
 		set_store_error(out, breason, .Read)
 		return
 	}
+	if binding_is_review(binding_buf[:n]) {
+		report_error(out, REVIEW_BINDING_REJECTED)
+		return
+	}
 	// A derived child is never model-switchable and never reaches the plan path.
 	if binding_is_derived(binding_buf[:n]) {
 		set_store_error(out, .Corrupt, .Validate)
