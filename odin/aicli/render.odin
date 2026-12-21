@@ -15,6 +15,8 @@ HELP_TEXT :: `noko ai run: one noninteractive, tool-free, local provider turn.
 usage:
   noko ai run --authorize-launch (--claude PATH | --codex PATH) --workdir DIR --home DIR
               [--model NAME] [--deadline-ms N] [--usage] (--prompt-stdin | -- PROMPT)
+  noko ai run --authorize-launch --cursor ABS --trusted-profile --workdir ABS --home ABS --tmp-dir ABS
+              --model ID --grant-model ID [--deadline-ms N] [--usage] (--prompt-stdin | -- PROMPT)
   noko ai run --authorize-launch --protocol PROFILE --grant-launcher PROFILE --executable ABS
               --workdir ABS --scratch-root ABS --model ID --grant-model ID
               [--deadline-ms N] [--usage] (--prompt-stdin | -- PROMPT)
@@ -44,6 +46,10 @@ options:
                       other writers, outside --workdir and --scratch-root)
   --scratch-root ABS  empty private directory you own, apart from --workdir, for Miko's per-turn state
   --grant-model ID    host grant of the one model; it must equal --model (concrete, never a default)
+  --cursor ABS        local Cursor CLI turn: absolute launcher you own, closed to group and other writers,
+                      outside --workdir, --home and --tmp-dir; needs --trusted-profile, --model and
+                      --grant-model (the same ID) and takes no --effort or protocol grant options
+  --tmp-dir ABS       empty private TMPDIR you own for --cursor, apart from --workdir and --home
   --help, -h          show this text; --version prints the version
 
 authority: no tools, no permission prompts, no retries. The child gets only
@@ -57,6 +63,11 @@ or network; the launcher gets no PATH and no inherited credential. Pi RPC models
 ACP models one concrete id. Nothing can reuse a provider session, accept a secret or approve spend.
 Live use needs separate approval and confinement that this command does not provide. A completed turn
 adds one "noko protocol status" line on standard error. Antigravity stays library-only.
+Cursor (--cursor, local, single turn): all three directories must be empty private directories you own.
+The prompt becomes a child argument and is visible to local process listings, so use only non-sensitive
+input. The grant attests a reviewed offline launcher with no tools, hooks, network, credentials or
+spending. Path checks cannot confine arbitrary code. The child gets only HOME and TMPDIR. A dispatched
+turn adds one "noko cursor status" line on standard error.
 The answer is printed only after a verified completion, followed by one newline.
 For files and devices, an in-flight stdout or stderr write may outlast the budget.
 
@@ -99,6 +110,33 @@ render_protocol_usage :: proc(dst: []u8, route: adapter.Route, s: agentusage.Sam
 		usage_field(f[3][:], .Total in s.present, s.total_tokens),
 		usage_field(f[4][:], .Reasoning_Output in s.present, s.reasoning_output_tokens),
 		usage_field(f[5][:], .Context_Window in s.present, s.context_window),
+		cost_text,
+	)
+	if len(line) >= len(dst) {
+		return ""
+	}
+	return line
+}
+
+// The usage line of the standalone Cursor route: all eight fields, a missing one
+// as "?" and an explicit zero as 0. Returns "" when dst is too small.
+render_cursor_usage :: proc(dst: []u8, s: agentusage.Sample) -> string {
+	f: [7][24]u8
+	cost: [40]u8
+	cost_text := "?"
+	if .Cost_USD in s.present {
+		cost_text = fmt.bprintf(cost[:], "%d.%09d", s.cost_nano / agentusage.NANO_SCALE, s.cost_nano % agentusage.NANO_SCALE)
+	}
+	line := fmt.bprintf(
+		dst,
+		"noko: cursor usage input=%s output=%s cached=%s total=%s reasoning=%s context_used=%s window=%s cost_usd=%s",
+		usage_field(f[0][:], .Input in s.present, s.input_tokens),
+		usage_field(f[1][:], .Output in s.present, s.output_tokens),
+		usage_field(f[2][:], .Cached_Input in s.present, s.cached_input_tokens),
+		usage_field(f[3][:], .Total in s.present, s.total_tokens),
+		usage_field(f[4][:], .Reasoning_Output in s.present, s.reasoning_output_tokens),
+		usage_field(f[5][:], .Context_Used in s.present, s.context_used),
+		usage_field(f[6][:], .Context_Window in s.present, s.context_window),
 		cost_text,
 	)
 	if len(line) >= len(dst) {

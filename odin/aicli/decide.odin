@@ -31,6 +31,10 @@ import agent "../../vendor/miko/agent"
 @(private) OPT_SCRATCH_ROOT   :: 14
 @(private) OPT_GRANT_MODEL    :: 15
 
+// Standalone Cursor route. Appended after the protocol options.
+@(private) OPT_CURSOR  :: 16
+@(private) OPT_TMP_DIR :: 17
+
 @(private) OPT_VERSION :: 0
 
 // Non-repeatable options and zero positionals give at most RUN_ITEMS items.
@@ -52,6 +56,8 @@ RUN_OPTIONS := [RUN_ITEMS]cliargs.Option_Spec {
 	{long = "executable", arity = .Value},
 	{long = "scratch-root", arity = .Value},
 	{long = "grant-model", arity = .Value},
+	{long = "cursor", arity = .Value},
+	{long = "tmp-dir", arity = .Value},
 }
 
 @(private, rodata)
@@ -129,6 +135,13 @@ decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 	_, has_consent := find_item(p.items, OPT_AUTHORIZE)
 	if !has_consent {
 		return usage_decision(.Consent_Required)
+	}
+	_, has_cursor := find_item(p.items, OPT_CURSOR)
+	if _, has_tmp := find_item(p.items, OPT_TMP_DIR); has_tmp && !has_cursor {
+		return usage_decision(.Cursor_Option_Invalid)
+	}
+	if has_cursor {
+		return decide_cursor(p)
 	}
 	if _, has_protocol := find_item(p.items, OPT_PROTOCOL); has_protocol {
 		return decide_protocol(p)
@@ -313,6 +326,96 @@ decide_protocol :: proc(p: cliargs.Parsed) -> Decision {
 		grant_model  = grant_model.value,
 		deadline_ms  = deadline_ms,
 		source       = .Stdin,
+	}
+	if p.has_terminator {
+		req.source = .Literal
+		req.prompt = p.rest[0]
+	}
+	return Decision{kind = .Run, request = req}
+}
+
+// The standalone local Cursor route: noko ai run --authorize-launch --cursor ABS
+// --trusted-profile --workdir ABS --home ABS --tmp-dir ABS --model ID --grant-model ID
+// [--deadline-ms N] [--usage] (--prompt-stdin | -- PROMPT). The first failing rule
+// decides. Nothing here reads stdin, the filesystem or the environment.
+@(private)
+decide_cursor :: proc(p: cliargs.Parsed) -> Decision {
+	for opt in ([3]int{OPT_CLAUDE, OPT_CODEX, OPT_PROTOCOL}) {
+		if _, present := find_item(p.items, opt); present {
+			return usage_decision(.Cursor_Conflict)
+		}
+	}
+	for opt in ([4]int{OPT_EFFORT, OPT_GRANT_LAUNCHER, OPT_EXECUTABLE, OPT_SCRATCH_ROOT}) {
+		if _, present := find_item(p.items, opt); present {
+			return usage_decision(.Cursor_Option_Invalid)
+		}
+	}
+	exe, _ := find_item(p.items, OPT_CURSOR)
+	if !absolute(exe.value) {
+		return usage_decision(.Executable_Not_Absolute)
+	}
+	workdir, has_workdir := find_item(p.items, OPT_WORKDIR)
+	if !has_workdir {
+		return usage_decision(.Workdir_Required)
+	}
+	if !absolute(workdir.value) {
+		return usage_decision(.Workdir_Not_Absolute)
+	}
+	home, has_home := find_item(p.items, OPT_HOME)
+	if !has_home {
+		return usage_decision(.Home_Required)
+	}
+	if !absolute(home.value) {
+		return usage_decision(.Home_Not_Absolute)
+	}
+	tmp, has_tmp := find_item(p.items, OPT_TMP_DIR)
+	if !has_tmp || !adapter.cursor_paths_clean(exe.value, workdir.value, home.value, tmp.value) {
+		return usage_decision(.Cursor_Path_Invalid)
+	}
+	if _, trusted := find_item(p.items, OPT_TRUST); !trusted {
+		return usage_decision(.Cursor_Trust_Required)
+	}
+	model, has_model := find_item(p.items, OPT_MODEL)
+	grant_model, has_grant_model := find_item(p.items, OPT_GRANT_MODEL)
+	if !has_model || !has_grant_model || model.value != grant_model.value || !adapter.cursor_model_valid(model.value) {
+		return usage_decision(.Cursor_Model_Invalid)
+	}
+	deadline_ms: u64 = DEFAULT_DEADLINE_MS
+	if deadline, has_deadline := find_item(p.items, OPT_DEADLINE); has_deadline {
+		ms, ok := parse_deadline(deadline.value)
+		if !ok {
+			return usage_decision(.Deadline_Invalid)
+		}
+		deadline_ms = ms
+	}
+	_, has_stdin := find_item(p.items, OPT_PROMPT_STDIN)
+	if has_stdin && p.has_terminator {
+		return usage_decision(.Prompt_Conflict)
+	}
+	if !has_stdin && !p.has_terminator {
+		return usage_decision(.Prompt_Required)
+	}
+	if p.has_terminator && len(p.rest) != 1 {
+		return usage_decision(.Prompt_Arity)
+	}
+	if p.has_terminator && len(p.rest[0]) > MAX_PROMPT_BYTES {
+		return usage_decision(.Prompt_Too_Large)
+	}
+	_, has_usage := find_item(p.items, OPT_USAGE)
+	// The third place that writes Consent.Granted: --authorize-launch was required above.
+	req := Request {
+		consent         = .Granted,
+		usage           = has_usage,
+		executable      = exe.value,
+		route           = .Cursor,
+		trusted_profile = true,
+		working_dir     = workdir.value,
+		home            = home.value,
+		tmp_dir         = tmp.value,
+		model           = model.value,
+		grant_model     = grant_model.value,
+		deadline_ms     = deadline_ms,
+		source          = .Stdin,
 	}
 	if p.has_terminator {
 		req.source = .Literal

@@ -411,7 +411,7 @@ Probe :: struct {
 	stale_ready:   bool,
 	fail_stdout:   bool,
 	read_fails:    bool,
-	out:           [4096]u8,
+	out:           [8192]u8,
 	out_n:         int,
 	err:           [1024]u8,
 	err_n:         int,

@@ -327,6 +327,10 @@ host_run :: proc(
 	cancel: agent.Cancel,
 	a: mem.Allocator,
 ) -> adapter.Step_Outcome {
+	if step.route == .Cursor {
+		// No progress sink: the host reports one fixed status line afterwards.
+		return adapter.run_cursor_step(step, auth, launch, limits, {}, cancel, a)
+	}
 	if adapter.is_protocol_route(step.route) {
 		// No progress sink: the host reports one fixed status line afterwards.
 		return adapter.run_protocol_step(step, auth, limits, {}, cancel, a)
@@ -364,6 +368,7 @@ process_main :: proc(argv: []string) -> int {
 		run               = host_run,
 		validate_codex    = codex_private_paths,
 		validate_protocol = adapter.validate_protocol_paths,
+		validate_cursor   = adapter.validate_cursor_paths,
 	}
 	return execute(args, host, context.allocator)
 }

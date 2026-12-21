@@ -57,6 +57,9 @@ Host :: struct {
 	// Local protocol routes: the filesystem must be what the launcher grant
 	// names. Inspects only. A nil proc refuses every protocol run.
 	validate_protocol: proc(executable, workdir, scratch_root: string) -> bool,
+	// Standalone Cursor route: launcher reviewed and the three directories empty
+	// and private. Inspects only. A nil proc refuses every Cursor run.
+	validate_cursor: proc(executable, workdir, home, tmp_dir: string) -> bool,
 }
 
 @(private)
@@ -155,7 +158,7 @@ settle :: proc(m: ^Machine, ledger: ^agentusage.Ledger, route: adapter.Route, us
 	if m.phase != .Running || m.launches != 1 { return "" }
 	_ = machine_outcome(m, view_of(outcome), late)
 	if m.stop != .Completed { return "" }
-	if adapter.is_protocol_route(route) {
+	if adapter.is_protocol_route(route) || route == .Cursor {
 		// The sample is validated and rendered here, never through a Claude or
 		// Codex ledger key. An invalid sample or an overflow fails closed.
 		sample, status := agentusage.canonical_sample(outcome.usage)
@@ -166,7 +169,7 @@ settle :: proc(m: ^Machine, ledger: ^agentusage.Ledger, route: adapter.Route, us
 		}
 		if usage {
 			if len(buf) < 514 { m.stop = .Unverified; m.stdout = .None; return "" }
-			line := render_protocol_usage(buf[1:513], route, sample)
+			line := render_cursor_usage(buf[1:513], sample) if route == .Cursor else render_protocol_usage(buf[1:513], route, sample)
 			if line == "" { m.stop = .Unverified; m.stdout = .None; return "" }
 			buf[1+len(line)] = '\n'
 			return string(buf[1:2+len(line)])
@@ -220,7 +223,7 @@ answer_report :: proc(host: Host, m: ^Machine, route: adapter.Route, outcome: ad
 		vbuf: [128]u8
 		stdout_ok = host.write(host.ctx, .Out, render_version(vbuf[:]))
 	case .Result:
-		if route == .Codex && host.publish != nil {
+		if (route == .Codex || route == .Cursor) && host.publish != nil {
 			accepted, ok := host.publish(host.ctx, outcome.result_text)
 			stdout_ok = ok
 			publication = "complete" if ok else ("partial" if accepted > 0 else "failed")
@@ -249,11 +252,19 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 	protocol := adapter.is_protocol_route(d.request.route)
 	protocol_auth: adapter.Authorization
 	protocol_ok: bool
+	cursor := d.request.route == .Cursor
+	cursor_auth: adapter.Authorization
+	cursor_ok: bool
 
 	// The grant must match the filesystem before stdin is read or anything is
 	// armed, so a mismatched launcher costs no input and no resource.
 	if protocol && (m.phase == .Need_Stdin || m.phase == .Ready) {
 		if host.validate_protocol == nil || !host.validate_protocol(d.request.executable, d.request.working_dir, d.request.scratch_root) {
+			_ = machine_host_invalid(&m)
+		}
+	}
+	if cursor && (m.phase == .Need_Stdin || m.phase == .Ready) {
+		if host.validate_cursor == nil || !host.validate_cursor(d.request.executable, d.request.working_dir, d.request.home, d.request.tmp_dir) {
 			_ = machine_host_invalid(&m)
 		}
 	}
@@ -303,6 +314,21 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 					}
 				}
 			}
+			if cursor && m.phase == .Ready {
+				// Identity is checked again after stdin, then the grant is frozen into
+				// owned copies that outlive every later step.
+				if host.validate_cursor == nil || !host.validate_cursor(d.request.executable, d.request.working_dir, d.request.home, d.request.tmp_dir) {
+					_ = machine_host_invalid(&m)
+				} else {
+					cursor_auth, cursor_ok = adapter.authorize_cursor(
+						identity(), d.request.executable, d.request.working_dir, d.request.home,
+						d.request.tmp_dir, d.request.model, a,
+					)
+					if !cursor_ok {
+						_ = machine_fail(&m)
+					}
+				}
+			}
 			if m.phase == .Ready {
 				now := host.now_ms(host.ctx)
 				elapsed: u64 = 0
@@ -346,6 +372,20 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 							scratch_root = d.request.scratch_root,
 						}
 						auth_ptr = &protocol_auth
+					}
+					if cursor {
+						// Launcher, directories and model come from the frozen grant only.
+						// One monotonic deadline runs from before stdin.
+						launch = adapter.Launch {
+							executable      = d.request.executable,
+							working_dir     = d.request.working_dir,
+							home            = d.request.home,
+							tmp_dir         = d.request.tmp_dir,
+							trusted_profile = true,
+						}
+						limits.absolute_deadline_ms = t0 + min(d.request.deadline_ms, max(u64) - t0)
+						limits.clock = adapter.Clock{ctx = host.ctx, now_ms = host.now_ms}
+						auth_ptr = &cursor_auth
 					}
 					outcome = host.run(host.ctx, step, auth_ptr, launch, limits, host.cancel, a)
 					// Keep handlers installed through reporting.
@@ -406,9 +446,31 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 		_ = host.write(host.ctx, .Err, status)
 	}
 
+	// One fixed status line for a dispatched Cursor turn: enum names and numbers
+	// only, never a path, model, prompt, ID, raw frame, child stderr or provider text.
+	if cursor && m.launches > 0 {
+		sbuf: [640]u8
+		turn := "none"
+		turn_buf: [128]u8
+		if outcome.turn_ran {
+			turn = fmt.bprintf(turn_buf[:], "%v", outcome.stop)
+			if outcome.turn_kind != .None {
+				turn = fmt.bprintf(turn_buf[:], "%v", outcome.turn_kind)
+			}
+		}
+		status := fmt.bprintf(
+			sbuf[:],
+			"noko cursor status stop=%v turn=%s reason=%v kind=%v code=%d unknown_outcome=%v cleanup=%v cleanup_kind=%v cleanup_code=%d cleanup_failed=%v publication=%s\n",
+			m.stop, turn, outcome.reason, outcome.miko_kind, outcome.code, outcome.unknown_outcome,
+			outcome.cleanup, outcome.cleanup_kind, outcome.cleanup_code, outcome.cleanup_failed, publication,
+		)
+		_ = host.write(host.ctx, .Err, status)
+	}
+
 	if armed {
 		host.disarm(host.ctx)
 	}
+	adapter.free_cursor_authorization(&cursor_auth, a)
 	adapter.free_protocol_authorization(&protocol_auth, a)
 	if stdin_data != nil {
 		_ = mem.zero_explicit(raw_data(stdin_data), len(stdin_data))

@@ -22,6 +22,9 @@ Route :: enum u8 {
 	Kiro_Acp,
 	OpenCode_Acp,
 	Muse_Acp,
+	// The standalone local Cursor CLI driver. Appended: values 0 to 8 are frozen
+	// and the Cursor ACP profile above keeps its own value.
+	Cursor,
 }
 
 // True exactly for the five local protocol routes.
@@ -97,6 +100,66 @@ Authorization :: struct {
 	model_grant: string,
 	// Trusted protocol grant, protocol routes only. Zero on every other route.
 	protocol: Protocol_Grant,
+	// Trusted Cursor CLI grant, the Cursor route only. Zero on every other route.
+	cursor: Cursor_Grant,
+}
+
+// One host grant for the standalone Cursor CLI route: the launcher, the three
+// private directories and the single model. All five strings are copies owned by
+// the allocator given to authorize_cursor and stay stable until
+// free_cursor_authorization. Independent of the authored Step.
+Cursor_Grant :: struct {
+	executable:  string,
+	working_dir: string,
+	home:        string,
+	tmp_dir:     string,
+	model:       string,
+	owned:       bool,
+}
+
+// Builds a Fresh authorization for one Cursor dispatch. The strings are copied
+// with `a`. On failure nothing stays allocated and the value is already Spent.
+authorize_cursor :: proc(
+	identity: Step_Identity,
+	executable, working_dir, home, tmp_dir, model: string,
+	a: mem.Allocator,
+) -> (
+	auth: Authorization,
+	ok: bool,
+) {
+	auth = Authorization{identity = identity, route = .Cursor, permission = .Deny_All, state = .Spent}
+	g: Cursor_Grant
+	ok_e, ok_w, ok_h, ok_t, ok_m: bool
+	g.executable, ok_e = agent.dup_string(executable, a)
+	g.working_dir, ok_w = agent.dup_string(working_dir, a)
+	g.home, ok_h = agent.dup_string(home, a)
+	g.tmp_dir, ok_t = agent.dup_string(tmp_dir, a)
+	g.model, ok_m = agent.dup_string(model, a)
+	if !(ok_e && ok_w && ok_h && ok_t && ok_m) {
+		agent.free_string(g.executable, a)
+		agent.free_string(g.working_dir, a)
+		agent.free_string(g.home, a)
+		agent.free_string(g.tmp_dir, a)
+		agent.free_string(g.model, a)
+		return auth, false
+	}
+	g.owned = true
+	auth.cursor = g
+	auth.state = .Fresh
+	return auth, true
+}
+
+// Releases the copies of authorize_cursor with the same allocator and zeroes the
+// grant. Safe on a value that owns nothing.
+free_cursor_authorization :: proc(auth: ^Authorization, a: mem.Allocator) {
+	if auth.cursor.owned {
+		agent.free_string(auth.cursor.executable, a)
+		agent.free_string(auth.cursor.working_dir, a)
+		agent.free_string(auth.cursor.home, a)
+		agent.free_string(auth.cursor.tmp_dir, a)
+		agent.free_string(auth.cursor.model, a)
+	}
+	auth.cursor = {}
 }
 
 // One host grant for a local protocol route: the vendor, the launcher and its
@@ -194,6 +257,9 @@ Launch :: struct {
 	// Clean absolute, disjoint from working_dir, never defaulted from TMPDIR.
 	// Must be empty on every other route.
 	scratch_root: string,
+	// Cursor CLI only: private HOME and TMPDIR. Empty on every other route.
+	home:    string,
+	tmp_dir: string,
 }
 
 Limits :: struct {

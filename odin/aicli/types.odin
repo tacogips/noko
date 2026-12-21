@@ -19,7 +19,7 @@ VERSION :: #config(NOKO_VERSION, "0.0.0-dev")
 DEFAULT_DEADLINE_MS :: 300_000
 CHILD_PATH :: "/usr/bin:/bin"
 STDIN_SLICE_MS :: 20
-RUN_ITEMS :: 16
+RUN_ITEMS :: 18
 MAX_PROMPT_BYTES :: adapter.MAX_PROMPT_BYTES
 
 Consent :: enum u8 {
@@ -52,6 +52,8 @@ Request :: struct {
 	// requested model; `grant_model` is the independent host model grant.
 	scratch_root: string,
 	grant_model:  string,
+	// Standalone Cursor route only. `executable` is the --cursor launcher.
+	tmp_dir: string,
 }
 
 Stop :: enum u8 {
@@ -104,6 +106,13 @@ Stop :: enum u8 {
 	Protocol_Path_Invalid,
 	// After argv, before stdin: the filesystem is not what the grant names.
 	Protocol_Host_Invalid,
+	// Standalone Cursor route, appended. Argv rows except the host check, which
+	// reuses Protocol_Host_Invalid.
+	Cursor_Conflict,
+	Cursor_Option_Invalid,
+	Cursor_Trust_Required,
+	Cursor_Model_Invalid,
+	Cursor_Path_Invalid,
 }
 
 // Zero value is Usage with stop None: a forgotten decision never runs.
@@ -185,7 +194,8 @@ exit_code :: proc "contextless" (s: Stop) -> int {
 	     .Route_Conflict, .Trust_Required, .Codex_Options_Invalid, .Effort_Invalid, .Model_Invalid,
 	     .Deadline_Invalid, .Prompt_Conflict, .Prompt_Required, .Prompt_Arity, .Prompt_Too_Large,
 	     .Stdin_Terminal, .Run_Rejected, .Protocol_Unknown, .Protocol_Conflict, .Protocol_Option_Invalid,
-	     .Protocol_Grant_Invalid, .Protocol_Model_Invalid, .Protocol_Path_Invalid, .Protocol_Host_Invalid:
+	     .Protocol_Grant_Invalid, .Protocol_Model_Invalid, .Protocol_Path_Invalid, .Protocol_Host_Invalid,
+	     .Cursor_Conflict, .Cursor_Option_Invalid, .Cursor_Trust_Required, .Cursor_Model_Invalid, .Cursor_Path_Invalid:
 		return 2
 	case .Run_Blocked:
 		return 3
@@ -206,7 +216,8 @@ usage_stop :: proc "contextless" (s: Stop) -> bool {
 	     .Route_Conflict, .Trust_Required, .Codex_Options_Invalid, .Effort_Invalid, .Model_Invalid,
 	     .Deadline_Invalid, .Prompt_Conflict, .Prompt_Required, .Prompt_Arity, .Prompt_Too_Large,
 	     .Internal, .Protocol_Unknown, .Protocol_Conflict, .Protocol_Option_Invalid,
-	     .Protocol_Grant_Invalid, .Protocol_Model_Invalid, .Protocol_Path_Invalid:
+	     .Protocol_Grant_Invalid, .Protocol_Model_Invalid, .Protocol_Path_Invalid,
+	     .Cursor_Conflict, .Cursor_Option_Invalid, .Cursor_Trust_Required, .Cursor_Model_Invalid, .Cursor_Path_Invalid:
 		return true
 	}
 	return false
@@ -261,6 +272,11 @@ stop_message :: proc "contextless" (s: Stop) -> string {
 	case .Protocol_Model_Invalid:  return "--model and --grant-model must be the same valid concrete model"
 	case .Protocol_Path_Invalid:   return "--executable, --workdir and --scratch-root must be clean, separate absolute paths"
 	case .Protocol_Host_Invalid:   return "the launcher grant does not match the filesystem"
+	case .Cursor_Conflict:         return "--cursor cannot be combined with --claude, --codex or --protocol"
+	case .Cursor_Option_Invalid:   return "--cursor accepts no --effort, --executable, --grant-launcher or --scratch-root, and --tmp-dir requires --cursor"
+	case .Cursor_Trust_Required:   return "--trusted-profile is required for --cursor"
+	case .Cursor_Model_Invalid:    return "--model and --grant-model must be the same valid Cursor model"
+	case .Cursor_Path_Invalid:     return "--cursor, --workdir, --home and --tmp-dir must be clean, separate absolute paths"
 	}
 	return "internal error"
 }

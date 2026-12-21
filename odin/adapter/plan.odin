@@ -163,6 +163,103 @@ protocol_model_valid :: proc(route: Route, s: string) -> bool {
 	return slashes <= 1
 }
 
+// Model grammar of the Cursor CLI route: 1 to 128 ASCII bytes, alphanumeric
+// first, then alphanumerics or . _ -. No colon, slash, space or default.
+cursor_model_valid :: proc "contextless" (s: string) -> bool {
+	if len(s) < 1 || len(s) > MAX_MODEL_BYTES {
+		return false
+	}
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		alnum := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+		if i == 0 {
+			if !alnum {
+				return false
+			}
+		} else if !(alnum || ch == '.' || ch == '_' || ch == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// Pure path rule of a Cursor grant: four clean absolute paths under 1024 bytes,
+// the three directories pairwise disjoint and the launcher outside all of them.
+cursor_paths_clean :: proc(executable, working_dir, home, tmp_dir: string) -> bool {
+	if !clean_abs(executable, MAX_WORKING_DIR_BYTES) || !clean_abs(working_dir, MAX_WORKING_DIR_BYTES) ||
+	   !clean_abs(home, MAX_WORKING_DIR_BYTES) || !clean_abs(tmp_dir, MAX_WORKING_DIR_BYTES) {
+		return false
+	}
+	if !paths_disjoint(working_dir, home) || !paths_disjoint(working_dir, tmp_dir) || !paths_disjoint(home, tmp_dir) {
+		return false
+	}
+	for dir in ([3]string{working_dir, home, tmp_dir}) {
+		if executable == dir || path_within(executable, dir) {
+			return false
+		}
+	}
+	return true
+}
+
+// Admission of the Cursor CLI route. Pure, first failure decides. Everything the
+// child may see comes from the grant. The Step must agree with it byte for byte.
+@(private)
+cursor_reason :: proc(
+	step: Step,
+	auth: ^Authorization,
+	launch: Launch,
+	limits: Limits,
+	cancel: agent.Cancel,
+	entry: bool,
+) -> Reason {
+	if !entry {
+		return .Unsupported_Route
+	}
+	g := auth.cursor
+	if !g.owned || auth.model_grant != "" || auth.protocol != (Protocol_Grant{}) {
+		return .Authorization_Mismatch
+	}
+	if step.permission == .Unspecified || auth.permission == .Unspecified {
+		return .Permission_Required
+	}
+	if step.permission != .Deny_All || auth.permission != .Deny_All {
+		return .Permission_Escalation
+	}
+	if step.tools != .NoTools {
+		return .Tools_Unavailable
+	}
+	if step.requested != {} || step.effort != .Unset || step.system_prompt != "" || !launch.trusted_profile ||
+	   launch.scratch_root != "" {
+		return .Unsupported_Feature
+	}
+	if !prompt_valid(step.prompt, "") {
+		return .Invalid_Prompt
+	}
+	if !cursor_model_valid(step.model) || !cursor_model_valid(g.model) {
+		return .Invalid_Model
+	}
+	if step.model != g.model {
+		return .Authorization_Mismatch
+	}
+	if launch.executable != g.executable || launch.working_dir != g.working_dir || launch.home != g.home ||
+	   launch.tmp_dir != g.tmp_dir {
+		return .Authorization_Mismatch
+	}
+	if len(launch.env) != 0 {
+		return .Environment_Not_Allowed
+	}
+	if !cursor_paths_clean(g.executable, g.working_dir, g.home, g.tmp_dir) {
+		return .Invalid_Working_Dir
+	}
+	if _, limits_ok := resolve_limits(limits); !limits_ok {
+		return .Invalid_Limits
+	}
+	if cancel.requested != nil && cancel.requested(cancel.ctx) {
+		return .Cancelled
+	}
+	return .None
+}
+
 // Admission of a protocol route, checks in order, first failure decides. Pure:
 // no allocation, no I/O, no driver call. Everything the child may see or do
 // comes from the grant; the Step only has to agree with it byte for byte.
@@ -179,7 +276,7 @@ protocol_reason :: proc(
 		return .Unsupported_Route
 	}
 	g := auth.protocol
-	if !g.owned || g.route != step.route || auth.model_grant != "" {
+	if !g.owned || g.route != step.route || auth.model_grant != "" || auth.cursor != (Cursor_Grant{}) {
 		return .Authorization_Mismatch
 	}
 	if step.permission == .Unspecified || auth.permission == .Unspecified {
@@ -193,7 +290,8 @@ protocol_reason :: proc(
 	}
 	// No effort of any kind (none included), system prompt, trust attestation or
 	// feature request exists on these routes.
-	if step.requested != {} || step.effort != .Unset || step.system_prompt != "" || launch.trusted_profile {
+	if step.requested != {} || step.effort != .Unset || step.system_prompt != "" || launch.trusted_profile ||
+	   launch.home != "" || launch.tmp_dir != "" {
 		return .Unsupported_Feature
 	}
 	if !prompt_valid(step.prompt, "") {
@@ -376,6 +474,7 @@ admission_reason :: proc(
 	cancel: agent.Cancel,
 	acp := false, // true only for the ACP entry point, which owns the driver
 	protocol := false, // true only for run_protocol_step, which owns the driver and the grant
+	cursor := false, // true only for run_cursor_step, which owns the driver and the grant
 ) -> Reason {
 	if driver.open == nil || driver.prompt == nil || driver.close == nil {
 		return .Invalid_Driver
@@ -389,11 +488,18 @@ admission_reason :: proc(
 	if is_protocol_route(step.route) {
 		return protocol_reason(step, auth, launch, limits, cancel, protocol)
 	}
+	if step.route == .Cursor {
+		return cursor_reason(step, auth, launch, limits, cancel, cursor)
+	}
 	if step.route != .Claude_Code && step.route != .Codex && !(step.route == .Antigravity && acp) {
 		return .Unsupported_Route
 	}
-	if (step.route != .Antigravity && auth.model_grant != "") || auth.protocol != (Protocol_Grant{}) {
+	if (step.route != .Antigravity && auth.model_grant != "") || auth.protocol != (Protocol_Grant{}) ||
+	   auth.cursor != (Cursor_Grant{}) {
 		return .Authorization_Mismatch
+	}
+	if launch.home != "" || launch.tmp_dir != "" {
+		return .Unsupported_Feature
 	}
 	if step.permission == .Unspecified || auth.permission == .Unspecified {
 		return .Permission_Required
@@ -483,6 +589,16 @@ admission_reason :: proc(
 // tools, no permission negotiation, no web search, no arguments, no provider
 // overrides, no session resume or reuse and exactly one attempt.
 make_session_config :: proc(step: Step, launch: Launch) -> agent.Session_Config {
+	if step.route == .Cursor {
+		ccfg := agent.default_config(.Cursor)
+		ccfg.model = step.model
+		ccfg.working_dir = launch.working_dir
+		ccfg.executable = launch.executable
+		ccfg.retry = agent.Retry_Policy{max_attempts = 1}
+		ccfg.tool_policy = .NoTools
+		ccfg.permissions = .None
+		return ccfg // explicit Unset effort; no env, arguments, prompts, session or reuse
+	}
 	if vendor, driver, ok := protocol_vendor(step.route); ok {
 		pcfg := agent.default_config(vendor)
 		pcfg.model = step.model

@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -995,4 +995,36 @@ shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 python -B tests/documentcli/check.py
+'''
+
+[tasks."verify:local-cursor"]
+description = "Verify the standalone local Cursor route of noko ai run: pinned Miko, boundaries, Lean, Quint replay with mutants, external consumer and the real debug and speed CLIs"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+test "$(git -C vendor/miko rev-parse HEAD)" = 7d9eb475fe1ce6be7c01b7115326458aa9d8b42c
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/adapter --require vendor/miko/cursor --forbid odin/cliargs --forbid odin/aicli
+python -B "$deps" odin/aicli --require odin/adapter
+python -B "$deps" odin/cmd/noko --require odin/aicli --require odin/adapter --require vendor/miko/cursor
+python -B "$deps" tests/local_cursor/consumer --require odin/adapter --forbid odin/aicli --forbid odin/cliargs
+python -B "$deps" odin/cliargs --forbid vendor/miko --forbid odin/adapter
+python -B tests/local_cursor/imports.py
+work="$RAVEN_RUN_DIR"
+mkdir "$work/none" "$work/speed"
+for mode in none speed; do
+  odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator -o:"$mode" -out:"$work/$mode/noko"
+  odin build tests/local_cursor/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/$mode/consumer"
+  odin build tests/local_cursor/child -vet -vet-packages:main -o:"$mode" -out:"$work/$mode/child"
+done
+.raven/raven lean prove tests/local_cursor/Route.lean
+.raven/raven quint check tests/local_cursor/Route.qnt
+odin build tests/local_cursor/replay -vet -vet-packages:main -out:"$work/replay-check"
+RAVEN_RUNNER=tests/local_cursor/replay .raven/raven quint test tests/local_cursor/Route.qnt safe 100 30 12345
+python -B tests/local_cursor/replay.py
+for mode in none speed; do
+  mkdir "$work/cases-$mode"
+  python -B tests/local_cursor/check.py "$work/cases-$mode" "$work/$mode/child" "$work/$mode/consumer" "$work/$mode/noko"
+done
 '''

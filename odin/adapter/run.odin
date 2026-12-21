@@ -12,6 +12,7 @@ import "core:time"
 import "core:unicode/utf8"
 import agent "../../vendor/miko/agent"
 
+CURSOR_TIMEOUT_CODE :: i64(-1001)
 WARNING_TEXT :: "agent warning"
 DENIED_TEXT :: "permission request denied"
 
@@ -135,6 +136,10 @@ wrap_prompt :: proc(
 	expired := false
 	if inner_err.kind != .None && !machine_stopping(&r.m) {
 		expired = deadline_expired(r.deadline_ms, read_clock(r))
+	}
+	// Miko's Cursor driver reports its own expired budget as Transport -1001.
+	if r.route == .Cursor && inner_err.kind == .Transport && inner_err.code == CURSOR_TIMEOUT_CODE {
+		expired = true
 	}
 	if r.route == .Codex { r.stop_deferred = true }
 	r.prompt_diag = diag_of(inner_err)
@@ -290,6 +295,7 @@ run_step_core :: proc(
 	configure_ctx: rawptr = nil,
 	acp := false,
 	protocol := false,
+	cursor := false,
 ) -> Step_Outcome {
 	r: Run
 	r.inner = driver
@@ -320,7 +326,7 @@ run_step_core :: proc(
 		// The clock is read once, after the reservation; the deadline never moves.
 		r.deadline_ms = limits.absolute_deadline_ms
         if r.deadline_ms == 0 { r.deadline_ms = deadline_at(read_clock(&r), resolved.deadline_ms) }
-		preflight = admission_reason(driver, step, auth, launch, limits, cancel, acp, protocol)
+		preflight = admission_reason(driver, step, auth, launch, limits, cancel, acp, protocol, cursor)
 	}
 
 	out: agent.Outcome
@@ -358,7 +364,7 @@ run_step_core :: proc(
 		result_utf8  = utf8.valid_string(out.result.result_text),
 	}
 	// Miko's ACP result may be empty. The adapter never publishes an empty answer.
-	if (step.route == .Antigravity || is_protocol_route(step.route)) && report.err_kind == .None && len(out.result.result_text) == 0 {
+	if (step.route == .Antigravity || step.route == .Cursor || is_protocol_route(step.route)) && report.err_kind == .None && len(out.result.result_text) == 0 {
 		report.err_kind = .EmptyResponse
 	}
 	reason := r.m.reason
@@ -426,7 +432,7 @@ build_outcome :: proc(r: ^Run, reason: Reason, report: Core_Report, out: agent.O
 	if reason == .None {
 		return o
 	}
-	if r.route == .Antigravity || is_protocol_route(r.route) {
+	if r.route == .Antigravity || r.route == .Cursor || is_protocol_route(r.route) {
 		// Uncertainty and retry advice come from the pure decision the replay drives.
 		o.unknown_outcome, o.retry_safe = acp_flags(
 			reason, r.m.counts.prompts, r.prompt_diag.kind, r.prompt_diag.unknown, out.err.unknown_outcome,
