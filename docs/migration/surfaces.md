@@ -20,8 +20,8 @@ independent evidence.
 
 ## Discovery state
 
-`noko --help` and `noko -h` (exactly one argument) print an index of the 27
-shipped operations from `odin/operator`, in registry order, each with its
+`noko --help` and `noko -h` (exactly one argument) print an index of the 70
+shipped operations (including 13 for the local work board) from `odin/operator`, in registry order, each with its
 qualified stable ID (`noko.workflow.run.durable`, `noko.ai.run`, ...), syntax,
 worked example, effect, required authorization and offline alternative. The
 registry returns entries by value (`count`, `at`, `lookup` with exact IDs) so a
@@ -35,7 +35,7 @@ Baseline. The original 18 operations (`noko.cli.version` through
 `test:pdfcli`, `test:flowgraph`, `test:tui`, `build:noko` and `test:miko`, and
 were pushed in 71b0451. That statement covers only those 18.
 
-Local profile extension (pending). Nine operations are appended after the
+Local profile extension. Nine operations are appended after the
 original 18 in a new `local` group: `noko.config.path`, `noko.config.init`,
 `noko.config.show`, `noko.config.validate`, `noko.config.set`,
 `noko.environment.status`, `noko.environment.reload`,
@@ -68,16 +68,72 @@ gates pass. Reproduce with, serially: `mise run --jobs 1 verify:packages`,
 * `odin/operator/tests/check.py`: independently authored exact index bytes on
   the built binary via pipe and regular file, block deletion/duplication
   mutations, closed stdout and broken pipe, narrow help, dedicated route help,
-  and no-effect checks in an isolated HOME with spaces; the 27-entry oracle
+  and no-effect checks in an isolated HOME with spaces; the 70-entry oracle
   keeps the original 18 first, and a section checks local help, syntax
   rejection (exit 2) and diagnosis of an absent profile (exit 1) in a fresh
   process, with no created files, secrets or launches.
 * Root assertions updated in the pdfcli, flowgraph, aicli and tui suites.
 
-Remaining gaps. `setup`, provider launch profiles, catalog, Rust profile
-management compatibility and any daemon service are not shipped or not
-listed; `doctor` inspects file metadata only and does not run container tools. `config` and `environment` require `--profile-dir` and
-`--profile`; there is no implicit home or environment lookup. Rust-only commands, the catalog, multi-provider profile
+Local user notes extension (pending, S6 subset). Eleven operations are appended
+after the catalog in a new `knowledge` group, in this order:
+`noko.knowledge.create`, `.show`, `.export`, `.list`, `.find`, `.edit`,
+`.attach`, `.read-attachment`, `.link`, `.related` and `.delete`. They are
+served by `odin/knowledgecli` on the approved `odin/knowledge` store and add no
+authority: every call mints a fresh User grant for one exact scope with the
+minimal operation set, `Store_Write` is a condition for the six writes only,
+and the registry stays value-only. The root index gains `SCOPE` and `CONSENT`
+key lines and the root buffer grows to 64 KiB; earlier entries keep their
+meaning. Original verbs of the Rust `noko knowledge` at a5e62e1 map as follows.
+
+| Original | Now | Gap |
+| --- | --- | --- |
+| add | create | caller-chosen ID, no UUID or SQLite migration, Markdown only from a file or stdin |
+| show | show, export | metadata and bindings by `show`, bytes only with `export --raw-stdout` |
+| list | list | one exact scope, ascending IDs; no all-topic or chat category |
+| search | find | title slug equality only; no body, ranked, class or index search |
+| update | edit | checked revision, tags kept unless replaced or cleared; the topic cannot move |
+| attach | attach, read-attachment | immutable bytes, verified reads, no output path |
+| link | link, related | outgoing edges to readable peers; `delete` is new |
+
+Not offered, by design: chat ingestion, system or AI notes, distillation,
+research, history, remote or feed access, indexes and verb aliases. Writes need
+`--actor user`, the printed store version, the note revision and an independent
+`--confirm` token equal to the command; any mismatch, stale version or stale
+revision refuses before a payload is opened or stdin is read. Reads and writes
+are only for same-user callers of a private store: there is no authentication
+between processes of one user, and named sources, revocation and handover from
+`replacements.md` remain open. Evidence is pending the `verify:knowledge-operator`
+gate; nothing here has been compiled or run by its author.
+
+Integrated local scope (notes plus search). `noko.search` follows the eleven knowledge operations. Its only effect is `Reads_Store` with no grant. The root help
+points to `noko knowledge --help` and `noko search --help`. One executable
+serves both commands: a fresh `noko search --scope notes` process sees the
+latest committed note state of a store named on its command line, and reads and
+refused writes leave every file unchanged. Search is local lexical coverage
+over committed tasks, comments and notes, built in memory per invocation; it is
+not a persistent index, semantic retrieval or a remote service, and
+`knowledge find` stays title-only. Other providers and later capabilities are
+separate work. `verify:search-operator` runs a cross-process Japanese Markdown
+lifecycle (create, title and one-, two- and multi-character body queries, edit,
+stale edit refusal, delete) on the debug and speed binaries; its Quint checks
+use the loopback helper in `scripts/local_quint.py`. Evidence is pending the
+serial gate run.
+
+Registry integration. The registry now holds 70
+entries: the 41 above (18 original, outline, nine local, 13 work) in order,
+then `noko.workflow.catalog.VERB` for the 14 verbs of `odin/catalog/clispec`
+and `noko.workflow.serve.catalog`, followed by 11 note operations, search, document detection and conversion. Durable run, resume, model inspect and
+model set describe both the legacy `--model` form and launch profiles, in
+place. `odin/catalog/clispec` is the single table behind the parser, dispatch
+and registry. The rendered index must stay within the 65536-byte host buffer;
+the operator tests and `odin/operator/tests/check.py` assert it. Execution of
+every advertised catalog example against a private fixture lives in
+`odin/catalog/check_cli.py` and runs from `verify:discovery` and `test:catalog`.
+
+Remaining gaps. `setup`, Rust profile
+management compatibility, and any daemon service are not
+shipped or not listed; `doctor` inspects file metadata only and does not run container tools. `config` and `environment` require `--profile-dir` and
+`--profile`; there is no implicit home or environment lookup. Rust-only commands, multi-provider profile
 management, daemon, desktop and remote services are not listed because they
 are not shipped. `workflow inspect` and `session status` have no dedicated
 help. Help for durable workflow verbs accepts only a sole `--help` (no `-h`).
@@ -166,6 +222,18 @@ come from `tests/integration/cli_*.rs` at the reference revision.
    bounded traversal. Exercise `cli_board.rs` and
    `crates/tui/noko-tui/tests/tui4_task_hierarchy.rs` through both list and
    detail views. Compare visible lane order after reopening.
+
+   Local operator status. `noko work ACTION --store DIR --topic topic:SLUG` now
+   covers `register`, `create`, `retitle`, `move`, `locate`, `unlocate`, `status`,
+   `link`, `comment`, `promote` and the reads `list`, `lanes`, `show`, planned by
+   `odin/workplan`, projected by `odin/workview` and hosted by `odin/workcli`
+   over `odin/workboard/store` only. Edits need an explicit private directory,
+   `--profile local --target local --operation noko.work.ACTION --write` and
+   `--expected VERSION`. Worked journeys are in
+   `impl-plans/noko-work-cli/worked-examples.md`. Source and tests are written but
+   not yet compiled or run; no result is recorded until the independent
+   `verify:work-operator` gate passes. Still out of scope: topic chat, an API
+   service, memory, delivery and TUI changes.
 2. **Delegation.** Use `src/commands/work/task/{claimed,remote,run}.rs`,
    `src/commands/work/specialist`, `src/commands/drone.rs` and
    `crates/services/noko-tasks/src/autonomous_review.rs`. Preview execution

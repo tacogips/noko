@@ -35,9 +35,24 @@ HEADER :: "noko: shipped operations (noko --help | noko -h)\n" +
 	"  ROOT   private store directory; N is the run id, a positive decimal\n" +
 	"  ABS    absolute path; $FILE, $ROOT, $WORK are your own local paths\n" +
 	"  PROFILES  existing private (0700) absolute directory of profiles; NAME is [a-z][a-z0-9_-]{0,31}\n" +
+	"  DIR    private work board directory (absolute, mode 0700); TOPIC is topic:SLUG\n" +
+	"  READ   --store DIR --topic TOPIC [--json]\n" +
+	"  EDIT   READ options plus --profile local --target local --operation noko.work.ACTION --write --expected VERSION\n" +
+	"  PGRANT --authorize-launch --workdir ABS --default-profile ID --profile ID EXECUTABLE PRIVATE_ROOT\n" +
+	"         (repeat --profile for 1-3 distinct IDs from claude, codex, agy; never combined with GRANT)\n" +
+	"  CAT    NOKO_CATALOG_CONFIG and NOKO_CATALOG_STORE: absolute private (0700) directories or paired _FD descriptors;\n" +
+	"         FILE operands need NOKO_CATALOG_PROJECT or its _FD in the same mode; $KEY is 32 hex, $HEAD and $OLD are AUTHORITY/ID/N\n" +
+	"  SCOPE  --store ABS --library L --notebook B (--topic T | --topicless); ABS is a private (0700) store directory, no links\n" +
+	"  CONSENT  --confirm VERB user ID L B (topic T|topicless) V R [PEER P] equal to the command; V the store version, R the note revision\n" +
 	"  Durable runs may seal one distinct --allow-model with an explicit base model;\n" +
 	"  repeat the matching GRANT on resume to launch. Model set needs the current\n" +
-	"  revision and a sealed model, and never authorizes launch or redirects running work.\n"
+	"  revision and a sealed model, and never authorizes launch or redirects running work.\n" +
+	"  Launch --profile ID (PGRANT, model set --profile) picks a provider, model and effort for durable steps;\n" +
+	"  config --profile NAME only picks local settings under --profile-dir. Neither supplies the other's authority.\n" +
+	"  A profile switch starts a fresh provider session at the next dispatch with the recorded predecessor outputs as\n" +
+	"  context; no provider session is transferred, and resume needs the whole PGRANT again.\n" +
+	"  Catalog verbs pass only their own right; run launches nothing and refuses agent steps. noko workflow serve --catalog\n" +
+	"  is the loopback catalog host; noko workflow serve FILE stays the read-only file server.\n"
 
 @(private)
 render_entry :: proc "contextless" (w: ^Writer, e: Entry) {
@@ -72,7 +87,22 @@ render_all :: proc "contextless" (w: ^Writer) {
 		}
 		render_entry(w, e)
 	}
-	put(w, "\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n      noko config --help, noko environment --help, noko doctor --help\n")
+	put(w, "\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n      noko config --help, noko environment --help, noko doctor --help, noko work --help,\n      noko workflow catalog --help, noko workflow serve --catalog --help,\n      noko knowledge --help, noko search --help, noko document --help\n")
+}
+
+// Renders one operation block, the same text as its block in the root index, into
+// storage. ok is false, with an empty range, for an unknown ID or short storage.
+render_operation :: proc "contextless" (qualified_id: string, storage: []u8) -> (out: []u8, ok: bool) {
+	e, found := lookup(qualified_id)
+	if !found {
+		return nil, false
+	}
+	w := Writer{buf = storage}
+	render_entry(&w, e)
+	if w.total > len(storage) {
+		return nil, false
+	}
+	return storage[:w.total], true
 }
 
 // Exact size in bytes of the rendered index.

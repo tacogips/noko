@@ -19,7 +19,7 @@ VERSION :: #config(NOKO_VERSION, "0.0.0-dev")
 DEFAULT_DEADLINE_MS :: 300_000
 CHILD_PATH :: "/usr/bin:/bin"
 STDIN_SLICE_MS :: 20
-RUN_ITEMS :: 11
+RUN_ITEMS :: 16
 MAX_PROMPT_BYTES :: adapter.MAX_PROMPT_BYTES
 
 Consent :: enum u8 {
@@ -47,6 +47,11 @@ Request :: struct {
 	deadline_ms: u64, // 1 ..= adapter.MAX_DEADLINE_MS
 	source:      Prompt_Source,
 	prompt:      string, // Literal only; "" for Stdin until read
+	// Local protocol routes only (route is one of the five). Borrowed from argv.
+	// `executable`, `working_dir` and `model` carry the launcher grant and the
+	// requested model; `grant_model` is the independent host model grant.
+	scratch_root: string,
+	grant_model:  string,
 }
 
 Stop :: enum u8 {
@@ -89,6 +94,16 @@ Stop :: enum u8 {
 	// output and internal
 	Output_Failed,
 	Internal,
+	// Local protocol routes, appended so no earlier value is renumbered.
+	// All are usage errors decided from argv alone, before stdin or any resource.
+	Protocol_Unknown,
+	Protocol_Conflict,
+	Protocol_Option_Invalid,
+	Protocol_Grant_Invalid,
+	Protocol_Model_Invalid,
+	Protocol_Path_Invalid,
+	// After argv, before stdin: the filesystem is not what the grant names.
+	Protocol_Host_Invalid,
 }
 
 // Zero value is Usage with stop None: a forgotten decision never runs.
@@ -169,7 +184,8 @@ exit_code :: proc "contextless" (s: Stop) -> int {
 	     .Workdir_Required, .Workdir_Not_Absolute, .Home_Required, .Home_Not_Absolute, .Model_Empty,
 	     .Route_Conflict, .Trust_Required, .Codex_Options_Invalid, .Effort_Invalid, .Model_Invalid,
 	     .Deadline_Invalid, .Prompt_Conflict, .Prompt_Required, .Prompt_Arity, .Prompt_Too_Large,
-	     .Stdin_Terminal, .Run_Rejected:
+	     .Stdin_Terminal, .Run_Rejected, .Protocol_Unknown, .Protocol_Conflict, .Protocol_Option_Invalid,
+	     .Protocol_Grant_Invalid, .Protocol_Model_Invalid, .Protocol_Path_Invalid, .Protocol_Host_Invalid:
 		return 2
 	case .Run_Blocked:
 		return 3
@@ -189,7 +205,8 @@ usage_stop :: proc "contextless" (s: Stop) -> bool {
 	     .Workdir_Required, .Workdir_Not_Absolute, .Home_Required, .Home_Not_Absolute, .Model_Empty,
 	     .Route_Conflict, .Trust_Required, .Codex_Options_Invalid, .Effort_Invalid, .Model_Invalid,
 	     .Deadline_Invalid, .Prompt_Conflict, .Prompt_Required, .Prompt_Arity, .Prompt_Too_Large,
-	     .Internal:
+	     .Internal, .Protocol_Unknown, .Protocol_Conflict, .Protocol_Option_Invalid,
+	     .Protocol_Grant_Invalid, .Protocol_Model_Invalid, .Protocol_Path_Invalid:
 		return true
 	}
 	return false
@@ -237,6 +254,13 @@ stop_message :: proc "contextless" (s: Stop) -> string {
 	case .Unverified:              return "completion could not be verified"
 	case .Output_Failed:           return "writing the result failed"
 	case .Internal:                return "internal error"
+	case .Protocol_Unknown:        return "--protocol must be pi-rpc, cursor-acp, kiro-acp, opencode-acp or muse-acp"
+	case .Protocol_Conflict:       return "--protocol cannot be combined with --claude or --codex"
+	case .Protocol_Option_Invalid: return "protocol routes accept no --home, --trusted-profile or --effort"
+	case .Protocol_Grant_Invalid:  return "--grant-launcher must name the same profile as --protocol, with --executable and --scratch-root"
+	case .Protocol_Model_Invalid:  return "--model and --grant-model must be the same valid concrete model"
+	case .Protocol_Path_Invalid:   return "--executable, --workdir and --scratch-root must be clean, separate absolute paths"
+	case .Protocol_Host_Invalid:   return "the launcher grant does not match the filesystem"
 	}
 	return "internal error"
 }

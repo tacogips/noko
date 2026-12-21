@@ -286,7 +286,17 @@ host_text :: proc(ctx: rawptr, doc: Doc, page: u32, max_units: u64, a: mem.Alloc
 }
 
 @(private)
-host_close :: proc(ctx: rawptr, doc: ^Doc) {
+host_outline :: proc(ctx: rawptr, doc: Doc, a: mem.Allocator) -> Outline_Result {
+	q, qok := quiet_begin()
+	defer quiet_end(q)
+	if !qok {
+		return Outline_Result{status = .No_Memory} // the guard failed: no native call
+	}
+	return native_outline(doc, a)
+}
+
+@(private)
+host_close ::proc(ctx: rawptr, doc: ^Doc) {
 	// Release must always run; closing a document logs nothing, so an
 	// unsilenced close is accepted when the guard cannot be set up.
 	q, _ := quiet_begin()
@@ -339,7 +349,8 @@ real_host :: proc() -> Host {
 		load     = host_load,
 		geometry = host_geometry,
 		text     = host_text,
-		close    = host_close,
+		outline  = host_outline,
+		close   = host_close,
 		write    = host_write,
 	}
 }

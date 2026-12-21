@@ -152,11 +152,16 @@ execute_run :: proc(h: Host, tail: []string, a: mem.Allocator) -> int {
 
 	gp: ^fr.Grant
 	if req.has_grant { gp = &req.grant }
-	driver := h.driver(h.ctx, gp)
-	if !h.arm(h.ctx) { return report_run_code(h, .Io) }
 	cfg := fr.Run_Config{run_id = 1, max_steps = req.max_steps, deadline_ms = req.deadline_ms, grant = gp}
+	return execute_admitted(h, &plan, caps, cfg, strict, a)
+}
+
+// The caller retains ownership of plan and keeps it alive through execution.
+execute_admitted :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, strict: bool, a: mem.Allocator) -> int {
+	driver := h.driver(h.ctx, cfg.grant)
+	if !h.arm(h.ctx) { return report_run_code(h, .Io) }
 	observations: local.Observations
-	res, ediag := local.execute(&plan, caps, cfg, driver, &observations, a)
+	res, ediag := local.execute(plan, caps, cfg, driver, &observations, a)
 	h.disarm(h.ctx)
 	if ediag.code != .None { return diag_fail_run(h, ediag, strict) }
 

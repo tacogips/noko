@@ -1,0 +1,204 @@
+#+build darwin
+package workcli
+
+// Synchronous Darwin host for `noko work`: descriptor acquisition, store
+// lifetime and checked writes. No environment, config, HOME, database,
+// subprocess, network or provider access. The selected directory is walked
+// from "/" with directory-only, no-follow, close-on-exec opens at every
+// component; nothing is created, repaired or followed.
+
+import store "../workboard/store"
+import wb "../workboard"
+import wp "../workplan"
+import wv "../workview"
+import "core:c"
+import "core:sys/posix"
+
+foreign import work_libc "system:c"
+
+@(default_calling_convention = "c")
+foreign work_libc {
+	@(private, link_name = "__error")
+	host_errno :: proc() -> ^i32 ---
+}
+
+@(private)
+EINTR :: 4
+@(private)
+ENOENT :: 2
+
+Open_Error :: enum u8 {
+	None,
+	Missing,
+	Unsafe,
+	IO,
+}
+
+host_prepare :: proc() {
+	ignore := posix.SIG_IGN
+	posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))ignore)
+}
+
+// All bytes or false; a closed pipe or any error fails and is never retried
+// from the start.
+host_write :: proc(fd: i32, data: string) -> bool {
+	done, interrupted := 0, 0
+	base := raw_data(data)
+	for done < len(data) {
+		remaining := len(data) - done
+		n := posix.write(posix.FD(fd), base[done:], c.size_t(uint(remaining)))
+		if n < 0 {
+			if host_errno()^ == EINTR && interrupted < 64 {
+				interrupted += 1
+				continue
+			}
+			return false
+		}
+		if n == 0 || int(n) > remaining {return false}
+		done += int(n)
+	}
+	return true
+}
+
+// Walk an already validated absolute path to a pinned directory descriptor.
+@(private)
+open_dir :: proc(path: string) -> (fd: i32, why: Open_Error) {
+	if !path_ok(path) {return -1, .Unsafe}
+	cur := i32(posix.open("/", {.DIRECTORY, .CLOEXEC}))
+	if cur < 0 {return -1, .IO}
+	start := 1
+	for i in 1 ..= len(path) {
+		if i != len(path) && path[i] != '/' {continue}
+		comp := path[start:i]
+		start = i + 1
+		name: [MAX_COMPONENT + 1]u8
+		copy(name[:], comp)
+		next := i32(posix.openat(posix.FD(cur), cstring(&name[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+		err := host_errno()^
+		posix.close(posix.FD(cur))
+		if next < 0 {
+			if err == ENOENT {return -1, .Missing}
+			return -1, .Unsafe
+		}
+		cur = next
+	}
+	return cur, .None
+}
+
+@(private)
+set_reason :: proc(rep: ^Report, why: wb.Reason) {
+	rep.outcome = outcome_of_reason(why)
+	rep.reason = REASON_SLUGS[why]
+}
+
+@(private)
+finish :: proc(rep: ^Report, json: bool, out: ^Buffer) -> int {
+	render(rep, json, out)
+	return exit_code(rep.outcome)
+}
+
+// Run one admitted request against the selected directory. The caller has
+// already passed static admission; this procedure opens the store, takes one
+// snapshot, asks workplan for the decision and dispatches at most one command.
+run_store :: proc(p: ^Parsed, cap: wp.Capability, rep: ^Report, out: ^Buffer) -> int {
+	dir, derr := open_dir(p.store)
+	switch derr {
+	case .None:
+	case .Missing:
+		rep.outcome, rep.reason = .Io, "store_missing"
+		return finish(rep, p.json, out)
+	case .Unsafe:
+		rep.outcome, rep.reason = .Unsafe, "unsafe_store"
+		return finish(rep, p.json, out)
+	case .IO:
+		rep.outcome, rep.reason = .Io, "io"
+		return finish(rep, p.json, out)
+	}
+	st, owhy := store.open(dir, context.allocator)
+	posix.close(posix.FD(dir))
+	if owhy != .None {
+		set_reason(rep, owhy)
+		return finish(rep, p.json, out)
+	}
+	defer store.close(st)
+
+	state, swhy := store.snapshot(st, context.allocator)
+	if swhy != .None {
+		set_reason(rep, swhy)
+		return finish(rep, p.json, out)
+	}
+	rep.has_version, rep.version = true, state.version
+	decision := wp.decide(p.request, cap, wp.facts_of(&state, p.request))
+
+	switch d in decision {
+	case wp.Reject:
+		wb.state_release(&state)
+		rep.outcome, rep.reason = outcome_of_refusal(d.why), REFUSAL_SLUGS[d.why]
+		return finish(rep, p.json, out)
+	case wp.Query:
+		code := run_query(&state, d, rep, p.json, out)
+		wb.state_release(&state)
+		return code
+	case wp.Dispatch:
+		wb.state_release(&state)
+		res := store.apply(st, d.expected, d.command, context.allocator)
+		return report_apply(res, rep, p.json, out)
+	}
+	wb.state_release(&state)
+	rep.outcome, rep.reason = .Rejected, "invalid"
+	return finish(rep, p.json, out)
+}
+
+@(private)
+run_query :: proc(state: ^wb.State, q: wp.Query, rep: ^Report, json: bool, out: ^Buffer) -> int {
+	vq := wv.Query{topic = q.topic, task = q.task}
+	#partial switch q.op {
+	case .List: vq.kind = .List
+	case .Lanes: vq.kind = .Lanes
+	case .Show: vq.kind = .Detail
+	case:
+		rep.outcome, rep.reason = .Denied, "denied_operation"
+		return finish(rep, json, out)
+	}
+	view := wv.project(state, vq, context.allocator)
+	defer wv.view_release(&view)
+	switch view.status {
+	case .Ok: rep.outcome = view.items == 0 ? Outcome.Empty : Outcome.Ok
+	case .Missing_Topic: rep.outcome, rep.reason = .Missing_Topic, "missing_topic"
+	case .No_Anchor: rep.outcome, rep.reason = .No_Anchor, "no_anchor"
+	case .Missing_Task: rep.outcome, rep.reason = .Missing_Task, "missing_task"
+	case .Scope_Mismatch: rep.outcome, rep.reason = .Rejected, "scope_mismatch"
+	case .Failed: set_reason(rep, view.reason)
+	}
+	rep.view = &view
+	code := finish(rep, json, out)
+	rep.view = nil
+	return code
+}
+
+// Map one store result without claiming more than was confirmed. Any
+// Indeterminate result reports no version and no identifiers.
+@(private)
+report_apply :: proc(res: wb.Result, rep: ^Report, json: bool, out: ^Buffer) -> int {
+	switch res.reason {
+	case .None:
+		rep.outcome = res.changed ? Outcome.Ok : Outcome.Unchanged
+		rep.changed = res.changed
+		rep.has_version, rep.version = true, res.version
+		if res.changed {
+			if res.task != 0 {
+				rep.has_task, rep.task = true, u64(res.task)
+				rep.has_rev, rep.revision = true, res.revision
+			}
+			if res.comment != 0 {rep.has_comment, rep.comment = true, u64(res.comment)}
+			if res.link != 0 {rep.has_link, rep.link = true, u64(res.link)}
+		}
+	case .Indeterminate:
+		rep.has_version = false
+		set_reason(rep, .Indeterminate)
+	case .Stale_Version, .Stale_Revision, .Invalid_Topic, .Invalid_Text, .Invalid_Kind, .Invalid_ID, .Invalid_Status, .Missing_Topic, .No_Anchor, .Missing_Task, .Missing_Comment, .Invalid_Parent, .Cycle, .Location_Cap, .Not_Located, .Illegal_Transition, .Self_Link, .Duplicate_Link, .Link_Cycle, .Scope_Mismatch, .Already_Promoted, .Table_Full, .Overflow, .Corrupt_Graph, .Out_Of_Memory, .Invalid, .IO, .Corrupt, .Unsupported, .Busy, .Unsafe_Path:
+		rep.has_version, rep.version = true, res.version
+		set_reason(rep, res.reason)
+	}
+	return finish(rep, json, out)
+}

@@ -16,6 +16,43 @@ Route :: enum u8 {
 	Claude_Code,
 	Codex,
 	Antigravity,
+	// Local protocol routes. Appended: no earlier value is renumbered.
+	Pi_Rpc,
+	Cursor_Acp,
+	Kiro_Acp,
+	OpenCode_Acp,
+	Muse_Acp,
+}
+
+// True exactly for the five local protocol routes.
+is_protocol_route :: proc "contextless" (r: Route) -> bool {
+	#partial switch r {
+	case .Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp:
+		return true
+	}
+	return false
+}
+
+// The operator-visible profile name of each protocol route; "" for the others.
+protocol_profile_name :: proc "contextless" (r: Route) -> string {
+	#partial switch r {
+	case .Pi_Rpc:       return "pi-rpc"
+	case .Cursor_Acp:   return "cursor-acp"
+	case .Kiro_Acp:     return "kiro-acp"
+	case .OpenCode_Acp: return "opencode-acp"
+	case .Muse_Acp:     return "muse-acp"
+	}
+	return ""
+}
+
+// Exact byte match of a profile name. No alias, case folding or trimming.
+parse_protocol_profile :: proc "contextless" (id: string) -> (Route, bool) {
+	for r in ([5]Route{.Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp}) {
+		if protocol_profile_name(r) == id {
+			return r, true
+		}
+	}
+	return .Unspecified, false
 }
 
 Permission :: enum u8 {
@@ -58,6 +95,70 @@ Authorization :: struct {
 	// Trusted exact model grant, Antigravity only. Supplied by the host
 	// independently of the authored Step.model; empty on every other route.
 	model_grant: string,
+	// Trusted protocol grant, protocol routes only. Zero on every other route.
+	protocol: Protocol_Grant,
+}
+
+// One host grant for a local protocol route: the vendor, the launcher and its
+// two private directories, and the single model it may select. All four strings
+// are copies owned by the allocator given to authorize_protocol and stay stable
+// until free_protocol_authorization. It is independent of Step.route and
+// Step.model, which are authored and untrusted.
+Protocol_Grant :: struct {
+	route:        Route,
+	executable:   string,
+	working_dir:  string,
+	scratch_root: string,
+	model:        string,
+	owned:        bool,
+}
+
+// Builds a Fresh authorization for one protocol dispatch. The grant strings are
+// copied with `a`, so later changes to the caller's buffers cannot alter it. On
+// any failure nothing stays allocated and the returned value is already Spent,
+// so it can never be dispatched.
+authorize_protocol :: proc(
+	identity: Step_Identity,
+	route: Route,
+	executable, working_dir, scratch_root, model: string,
+	a: mem.Allocator,
+) -> (
+	auth: Authorization,
+	ok: bool,
+) {
+	auth = Authorization{identity = identity, route = route, permission = .Deny_All, state = .Spent}
+	if !is_protocol_route(route) {
+		return auth, false
+	}
+	g := Protocol_Grant{route = route}
+	exec_ok, work_ok, scratch_ok, model_ok: bool
+	g.executable, exec_ok = agent.dup_string(executable, a)
+	g.working_dir, work_ok = agent.dup_string(working_dir, a)
+	g.scratch_root, scratch_ok = agent.dup_string(scratch_root, a)
+	g.model, model_ok = agent.dup_string(model, a)
+	if !(exec_ok && work_ok && scratch_ok && model_ok) {
+		agent.free_string(g.executable, a)
+		agent.free_string(g.working_dir, a)
+		agent.free_string(g.scratch_root, a)
+		agent.free_string(g.model, a)
+		return auth, false
+	}
+	g.owned = true
+	auth.protocol = g
+	auth.state = .Fresh
+	return auth, true
+}
+
+// Releases the copies made by authorize_protocol with the same allocator and
+// zeroes the grant. Safe on a value that owns nothing.
+free_protocol_authorization :: proc(auth: ^Authorization, a: mem.Allocator) {
+	if auth.protocol.owned {
+		agent.free_string(auth.protocol.executable, a)
+		agent.free_string(auth.protocol.working_dir, a)
+		agent.free_string(auth.protocol.scratch_root, a)
+		agent.free_string(auth.protocol.model, a)
+	}
+	auth.protocol = {}
 }
 
 authorize :: proc(identity: Step_Identity, route: Route, permission: Permission) -> Authorization {

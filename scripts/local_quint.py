@@ -115,14 +115,16 @@ def classify(text, returncode, invariant, expect, port, apalache_ran, timed_out=
     if BIND_CONFLICT.search("\n".join(lines)) and returncode != 0 and not has_result:
         return verdict(False, "bind conflict on the chosen endpoint", bind=True)
     for line in lines:
-        if BENIGN_WARNING.match(line.strip()):
+        stripped = line.strip()
+        diagnostic = stripped[:160]
+        if BENIGN_WARNING.match(stripped):
             continue
         if INFRASTRUCTURE.search(line):
-            return verdict(False, "infrastructure failure: " + line.strip()[:160])
+            return verdict(False, "infrastructure failure: " + diagnostic)
         if BIND_CONFLICT.search(line):
-            return verdict(False, "bind conflict alongside a result: " + line.strip()[:160])
+            return verdict(False, "bind conflict alongside a result: " + diagnostic)
         if EXISTING_SERVER.search(line):
-            return verdict(False, "an existing server was reused: " + line.strip()[:160])
+            return verdict(False, "an existing server was reused: " + diagnostic)
     launched = any(LAUNCH.search(l) and re.search(r"(?<!\d)%d(?!\d)" % port, l) for l in lines)
     if not launched:
         return verdict(False, "no launch evidence for the chosen endpoint")

@@ -7,9 +7,10 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import catalog "../../odin/connectors/catalog"
 import operator "../../odin/operator"
 
-WANT :: [27]string {
+WANT :: [?]string {
 	"noko.cli.version",
 	"noko.workflow.inspect",
 	"noko.workflow.validate",
@@ -28,6 +29,7 @@ WANT :: [27]string {
 	"noko.pdf.info",
 	"noko.pdf.pages",
 	"noko.pdf.text",
+	"noko.pdf.outline",
 	"noko.config.path",
 	"noko.config.init",
 	"noko.config.show",
@@ -37,7 +39,55 @@ WANT :: [27]string {
 	"noko.environment.reload",
 	"noko.environment.session",
 	"noko.doctor",
+	"noko.work.register",
+	"noko.work.create",
+	"noko.work.retitle",
+	"noko.work.move",
+	"noko.work.locate",
+	"noko.work.unlocate",
+	"noko.work.status",
+	"noko.work.link",
+	"noko.work.comment",
+	"noko.work.promote",
+	"noko.work.list",
+	"noko.work.lanes",
+	"noko.work.show",
+	"noko.workflow.catalog.init",
+	"noko.workflow.catalog.import",
+	"noko.workflow.catalog.update",
+	"noko.workflow.catalog.restore",
+	"noko.workflow.catalog.delete",
+	"noko.workflow.catalog.list",
+	"noko.workflow.catalog.versions",
+	"noko.workflow.catalog.show",
+	"noko.workflow.catalog.export",
+	"noko.workflow.catalog.compare",
+	"noko.workflow.catalog.receipt",
+	"noko.workflow.catalog.inspect",
+	"noko.workflow.catalog.validate",
+	"noko.workflow.catalog.run",
+	"noko.workflow.serve.catalog",
+	"noko.knowledge.create",
+	"noko.knowledge.show",
+	"noko.knowledge.export",
+	"noko.knowledge.list",
+	"noko.knowledge.find",
+	"noko.knowledge.edit",
+	"noko.knowledge.attach",
+	"noko.knowledge.read-attachment",
+	"noko.knowledge.link",
+	"noko.knowledge.related",
+	"noko.knowledge.delete",
+	"noko.search",
+	"noko.document.detect",
+	"noko.document.convert",
 }
+
+// The fourteen catalog verbs, written here independently of the registry.
+CATALOG_VERBS :: [14]string{"init", "import", "update", "restore", "delete", "list", "versions", "show", "export", "compare", "receipt", "inspect", "validate", "run"}
+
+// Root discovery must fit the host's fixed stack buffer.
+ROOT_LIMIT :: 65536
 
 failed := false
 
@@ -63,7 +113,26 @@ main :: proc() {
 		_, hit = operator.lookup(strings.to_upper(id, context.temp_allocator))
 		expect(!hit, "upper %q matched", id)
 	}
-	for key in ([]string{"", "noko", "noko.", "noko.workflow", "noko.workflow.", "noko.pdf", "noko.workflow.run.", "unknown"}) {
+	// Every verb has its own action with its own verb in syntax and example;
+	// a family summary never stands in for an action.
+	verbs := CATALOG_VERBS
+	for verb, i in verbs {
+		entry, found := operator.lookup(strings.concatenate({"noko.workflow.catalog.", verb}, context.temp_allocator))
+		expect(found && int(entry.op) == 41 + i, "catalog verb %q at %d", verb, 41 + i)
+		expect(strings.has_prefix(entry.syntax, "noko workflow catalog ") && strings.has_prefix(entry.syntax[len("noko workflow catalog "):], verb), "syntax of %q: %q", verb, entry.syntax)
+		expect(strings.has_prefix(entry.example, "noko workflow catalog ") && strings.has_prefix(entry.example[len("noko workflow catalog "):], verb), "example of %q: %q", verb, entry.example)
+		expect(len(entry.effect_in) > 0 && len(entry.condition) > 0 && len(entry.offline) > 0, "fields of %q", verb)
+		// Catalog verbs never launch or listen; run holds no launch right.
+		expect(.Launches not_in entry.effect && .Listens not_in entry.effect, "%q must not launch or listen", verb)
+		expect(entry.grant == .Store_Write || entry.grant == .None, "%q grant", verb)
+	}
+	host, host_found := operator.lookup("noko.workflow.serve.catalog")
+	expect(host_found && host.grant == .Loopback && .Listens in host.effect, "catalog host entry")
+	file_host, file_found := operator.lookup("noko.workflow.serve")
+	expect(file_found && file_host.op != host.op && !strings.contains(file_host.syntax, "--catalog"), "file serving stays separate")
+	for key in ([]string{"", "noko", "noko.", "noko.workflow", "noko.workflow.", "noko.pdf", "noko.workflow.run.", "unknown",
+		"noko.workflow.catalog", "noko.workflow.catalog.", "noko.workflow.catalog.import ", "noko.workflow.catalog.IMPORT",
+		"noko.workflow.catalog.exports", "noko.workflow.serve.", "noko.workflow.serve.catalog.x", "noko.catalog.import"}) {
 		_, hit := operator.lookup(key)
 		expect(!hit, "ambiguous or unknown %q matched", key)
 	}
@@ -77,7 +146,17 @@ main :: proc() {
 	again, _ := operator.at(0)
 	expect(again.id == want[0], "entry copy aliased the table")
 
+	// The document operations are exactly the catalog's, in the catalog's order, at the tail.
+	first := operator.count() - catalog.count()
+	for i in 0 ..< catalog.count() {
+		d, dok := catalog.at(i)
+		pe, eok := operator.at(first + i)
+		expect(dok && eok && pe.id == d.id && pe.syntax == d.syntax && pe.condition == d.authorization, "catalog %d not projected", i)
+		expect(eok && pe.effect == {.Reads_Local} && pe.grant == .Read_Directory && pe.group == .Document, "document grant or effect of %q", d.id)
+		expect(first + i == len(want) - catalog.count() + i, "catalog %d is not at the tail", i)
+	}
 	size := operator.root_size()
+	expect(size > 0 && size <= ROOT_LIMIT, "root index %d bytes exceeds %d", size, ROOT_LIMIT)
 	buf := make([]u8, size)
 	out, ok := operator.render_root(buf)
 	expect(ok && len(out) == size, "exact storage must render")

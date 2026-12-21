@@ -57,6 +57,12 @@ Session :: struct {
 	locked:      bool,
 	hist:        ms.History,
 	plan_mask:   ms.Mask,
+	// Launch-profile mode (binding v3): sealed manifest, per-slot preflighted
+	// public grants and flowrun grants. Borrowed strings live in argv.
+	profile_on:  bool,
+	pmanifest:   Profile_Manifest,
+	pgrants:     [ms.MAX_PROFILES]Profile_Grant,
+	pfr:         [ms.MAX_PROFILES]fr.Grant,
 }
 
 // Typed Request validation for non-argv callers (design.md command
@@ -77,6 +83,21 @@ validate_request :: proc(req: Request) -> bool {
 		g := req.grant
 		if !fr.grant_valid(&g) {
 			return false
+		}
+	}
+	if req.profile_mode {
+		// Profile grants are exclusive with the legacy group and only for
+		// run or resume; the catalog must match the supplied entries.
+		if req.has_grant || len(req.allow_model) != 0 || (req.op != .Run && req.op != .Resume) ||
+		   !ms.catalog_valid(req.catalog) || req.profile_count != int(req.catalog.count) ||
+		   !root_spelling_ok(req.workdir) {
+			return false
+		}
+		for k in 0 ..< req.profile_count {
+			if _, ok := ms.catalog_target(req.catalog, req.profiles[k].id); !ok ||
+			   !root_spelling_ok(req.profiles[k].executable) || !root_spelling_ok(req.profiles[k].private_root) {
+				return false
+			}
 		}
 	}
 	if len(req.allow_model) != 0 {
@@ -273,11 +294,12 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		return
 	}
 	s.plan = plan
-	if plan.agents > 0 && !req.has_grant {
+	supplied := req.has_grant || req.profile_mode
+	if plan.agents > 0 && !supplied {
 		report_error(out, "denied")
 		return
 	}
-	if plan.agents == 0 && req.has_grant {
+	if plan.agents == 0 && supplied {
 		report_error(out, "denied")
 		return
 	}
@@ -287,6 +309,32 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	s.has_grant = req.has_grant
 	s.grant = req.grant
+	// Launch profiles: validate every entry (including unused ones) through
+	// the shared preflight before anything durable exists, then seal.
+	profile_bytes: [PROFILE_MANIFEST_MAX]u8
+	profile_n := 0
+	if req.profile_mode {
+		if !profile_preflight(req, &s.pgrants, &s.pfr) {
+			report_error(out, "denied")
+			return
+		}
+		pm, pmok := profile_seal(req, &s.pgrants)
+		if !pmok {
+			report_error(out, "internal_validate")
+			return
+		}
+		profile_n = profile_manifest_encode(pm, profile_bytes[:])
+		if profile_n == 0 {
+			report_error(out, "internal_validate")
+			return
+		}
+		s.pmanifest = pm
+		s.profile_on = true
+		s.has_grant = true
+		def_slot, _ := ms.catalog_target(pm.catalog, pm.catalog.default)
+		s.grant = s.pfr[int(def_slot)]
+		s.plan_mask = agent_mask(plan)
+	}
 	// Opt-in model switching: seal the manifest (both models and both full
 	// grant fingerprints) before anything durable exists.
 	manifest_bytes: [MANIFEST_MAX]u8
@@ -366,6 +414,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		// The binding's fingerprint field commits the whole sealed manifest.
 		fp = manifest_commitment(manifest_bytes[:manifest_n])
 	}
+	if profile_n > 0 {
+		fp = profile_manifest_commitment(profile_bytes[:profile_n])
+	}
 	policy := policy_digest(fp, boot, req.max_steps, now, req.deadline_ms, 0)
 	s.identity = {run_id = req.run_id, definition = definition, policy = policy}
 	s.binding_fp = fp
@@ -384,7 +435,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	s.result_ctx = {host_fd = host_fd, device = device, identity = s.identity}
 	binding_bytes: [BINDING_BYTES]u8
 	bok: bool
-	if manifest_n > 0 {
+	if profile_n > 0 {
+		binding_bytes, bok = build_binding_v3(header, boot, fp)
+	} else if manifest_n > 0 {
 		binding_bytes, bok = build_binding_v2(header, boot, fp)
 	} else {
 		binding_bytes, bok = build_binding(header, boot, fp)
@@ -394,7 +447,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		return
 	}
 	s.binding_bytes = binding_bytes
-	if manifest_n > 0 {
+	if manifest_n > 0 || profile_n > 0 {
 		// Permanent short lock first, held through create publication; then
 		// the immutable manifest and the required initial empty history.
 		if r := write_immutable(host_fd, MODEL_LOCK_NAME, nil, device); r != .None {
@@ -413,12 +466,22 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 		s.locked = true
-		if r := write_immutable(host_fd, MODEL_MANIFEST_NAME, manifest_bytes[:manifest_n], device); r != .None {
+		mbytes := manifest_bytes[:manifest_n]
+		if profile_n > 0 {
+			mbytes = profile_bytes[:profile_n]
+		}
+		if r := write_immutable(host_fd, MODEL_MANIFEST_NAME, mbytes, device); r != .None {
 			set_store_error(out, r, .Stage)
 			return
 		}
 		hist_bytes: [HISTORY_MAX]u8
-		hn := history_encode(s.identity, ms.History{}, hist_bytes[:])
+		hn: int
+		if profile_n > 0 {
+			ph, _ := ms.profile_history(s.pmanifest.catalog)
+			hn = profile_history_encode(s.identity, s.pmanifest.catalog, ph, hist_bytes[:])
+		} else {
+			hn = history_encode(s.identity, ms.History{}, hist_bytes[:])
+		}
 		if hn == 0 {
 			report_error(out, "internal_validate")
 			return
@@ -570,6 +633,12 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 	}
+	if binding_is_v3(binding_buf[:]) {
+		if r := profile_open(s, fp); r != .None {
+			set_store_error(out, r, .Validate)
+			return
+		}
+	}
 	summary, iist := st.inspect(&s.owner, s.token, s.identity, 0, {})
 	if iist.reason != .None {
 		set_store_error(out, iist.reason, iist.phase)
@@ -644,7 +713,15 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		have_sample = true
 		safety := safety_only(s, sample, lost)
 		grant_matches: bool
-		if s.model_on {
+		supplied := req.has_grant || req.profile_mode
+		if s.profile_on {
+			// Fresh authority: the complete original profile grant must
+			// reproduce the sealed catalog, default and every launch
+			// fingerprint, including entries no step currently uses.
+			grant_matches = req.profile_mode && profile_resume_authorizes(&s.pmanifest, req, &s.pgrants, &s.pfr)
+		} else if req.profile_mode {
+			grant_matches = false
+		} else if s.model_on {
 			// Fresh authority: the complete original group plus the one
 			// alternate must reproduce both sealed fingerprints.
 			grant_matches = req.has_grant && fr.grant_valid(&req.grant) &&
@@ -654,7 +731,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			grant_matches = req.has_grant && fr.grant_valid(&req.grant) && fp_now == fp &&
 				len(req.allow_model) == 0
 		}
-		if plan.agents == 0 && req.has_grant {
+		if plan.agents == 0 && supplied {
 			report_error(out, "denied")
 			return
 		}
@@ -662,7 +739,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			report_error(out, "denied")
 			return
 		}
-		if plan.agents > 0 && req.has_grant && !grant_matches {
+		if plan.agents > 0 && supplied && !grant_matches {
 			// An explicitly supplied mismatched (or invalid) grant is
 			// denied even when safety-only recovery is available:
 			// grant-free safety-only recovery is the only exception,
@@ -672,10 +749,15 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		}
 		if grant_matches && plan.agents > 0 {
 			s.has_grant = true
-			s.grant = req.grant
-			if s.model_on {
-				s.alt_grant = req.grant
-				s.alt_grant.model = req.allow_model
+			if s.profile_on {
+				def_slot, _ := ms.catalog_target(s.pmanifest.catalog, s.pmanifest.catalog.default)
+				s.grant = s.pfr[int(def_slot)]
+			} else {
+				s.grant = req.grant
+				if s.model_on {
+					s.alt_grant = req.grant
+					s.alt_grant.model = req.allow_model
+				}
 			}
 		}
 	}

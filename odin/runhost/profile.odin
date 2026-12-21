@@ -1,0 +1,300 @@
+package runhost
+
+// Sealed profile manifest and persisted selection history for per-step launch
+// profiles. Pure encodings only. These are separate versioned formats from the
+// legacy base/alternate manifest and history: a legacy file never decodes here
+// and the reverse. Only public tuples and domain-separated commitments are
+// stored; no path, environment or secret material appears in either format.
+
+import fr "../flowrun"
+import ms "../modelswitch"
+import rs "../runstate"
+import "core:crypto/sha2"
+
+PROFILE_MANIFEST_MAGIC  :: "NOKOPRF1"
+PROFILE_MANIFEST_DOMAIN :: "noko-profile-manifest-v1"
+PROFILE_FP_DOMAIN       :: "noko-launch-profile-v1"
+PROFILE_ENTRY_MAX       :: 1 + 1 + 1 + 4 + fr.MAX_MODEL_BYTES + 32
+PROFILE_MANIFEST_MAX    :: 8 + 1 + 1 + ms.MAX_PROFILES * PROFILE_ENTRY_MAX + 32
+PROFILE_HISTORY_MAGIC   :: "NOKOPHS1"
+PROFILE_HISTORY_MAX     :: HISTORY_HEAD + ms.MAX_REQUESTS * HISTORY_ROW + 32
+
+Profile_Manifest :: struct {
+	catalog: ms.Catalog,
+	fps:     [ms.MAX_PROFILES][32]u8, // aligned with catalog.ids
+}
+
+// Inputs bound into one profile's launch fingerprint. Strings are borrowed.
+Profile_Grant :: struct {
+	id:           ms.Profile_ID,
+	executable:   string,
+	exe_digest:   [32]u8, // SHA-256 of the executable content
+	working_dir:  string,
+	private_root: string,
+}
+
+@(private)
+frame :: proc(ctx: ^sha2.Context_256, field: []u8) {
+	lenb: [4]u8
+	put_le(lenb[:], u64(u32(len(field))))
+	sha2.update(ctx, lenb[:])
+	if len(field) > 0 {
+		sha2.update(ctx, field)
+	}
+}
+
+// Domain-separated length-framed fingerprint: route, model, effort, fixed
+// launch policy, executable path and content, workdir and private root.
+profile_fingerprint :: proc(g: Profile_Grant) -> (fp: [32]u8, ok: bool) {
+	spec, sok := ms.profile_spec(g.id)
+	if !sok || len(g.executable) == 0 || len(g.working_dir) == 0 || len(g.private_root) == 0 {
+		return {}, false
+	}
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	sha2.update(&ctx, transmute([]u8)string(PROFILE_FP_DOMAIN))
+	route := [2]u8{u8(spec.adapter), u8(spec.effort)}
+	frame(&ctx, route[:])
+	frame(&ctx, transmute([]u8)spec.model)
+	frame(&ctx, transmute([]u8)spec.id)
+	policy := "deny-all/no-tools/fresh-turn/private-child/empty-env"
+	frame(&ctx, transmute([]u8)policy)
+	frame(&ctx, transmute([]u8)g.executable)
+	ed := g.exe_digest
+	frame(&ctx, ed[:])
+	frame(&ctx, transmute([]u8)g.working_dir)
+	frame(&ctx, transmute([]u8)g.private_root)
+	sha2.final(&ctx, fp[:])
+	return fp, true
+}
+
+profile_manifest_make :: proc(c: ms.Catalog, fps: [][32]u8) -> (m: Profile_Manifest, ok: bool) {
+	if !ms.catalog_valid(c) || len(fps) != int(c.count) {
+		return {}, false
+	}
+	m.catalog = c
+	for i in 0 ..< int(c.count) {
+		m.fps[i] = fps[i]
+	}
+	return m, true
+}
+
+profile_manifest_encode :: proc(m: Profile_Manifest, out: []u8) -> int {
+	if len(out) < PROFILE_MANIFEST_MAX || !ms.catalog_valid(m.catalog) {
+		return 0
+	}
+	n := copy(out, PROFILE_MANIFEST_MAGIC)
+	out[n] = m.catalog.count
+	n += 1
+	out[n] = u8(m.catalog.default)
+	n += 1
+	for i in 0 ..< int(m.catalog.count) {
+		spec, _ := ms.profile_spec(m.catalog.ids[i])
+		out[n] = u8(m.catalog.ids[i])
+		out[n + 1] = u8(spec.adapter)
+		out[n + 2] = u8(spec.effort)
+		n += 3
+		put_le(out[n:n + 4], u64(len(spec.model)))
+		n += 4
+		n += copy(out[n:], spec.model)
+		fp := m.fps[i]
+		n += copy(out[n:], fp[:])
+	}
+	digest := sha256(out[:n])
+	n += copy(out[n:], digest[:])
+	return n
+}
+
+// Decoding re-derives every public tuple from the closed table: any drift in
+// adapter, model or effort, ordering, duplication or a non-member default is
+// refused, as is a bad trailing digest.
+profile_manifest_decode :: proc(data: []u8) -> (m: Profile_Manifest, ok: bool) {
+	if len(data) < 8 + 2 + 32 || len(data) > PROFILE_MANIFEST_MAX || string(data[:8]) != PROFILE_MANIFEST_MAGIC {
+		return {}, false
+	}
+	count := int(data[8])
+	if count < 1 || count > ms.MAX_PROFILES {
+		return {}, false
+	}
+	default := ms.Profile_ID(data[9])
+	n := 10
+	ids: [ms.MAX_PROFILES]ms.Profile_ID
+	for i in 0 ..< count {
+		if n + 3 + 4 > len(data) {
+			return {}, false
+		}
+		id := ms.Profile_ID(data[n])
+		spec, sok := ms.profile_spec(id)
+		if !sok || data[n + 1] != u8(spec.adapter) || data[n + 2] != u8(spec.effort) {
+			return {}, false
+		}
+		n += 3
+		ml := int(get_le(data[n:n + 4]))
+		n += 4
+		if ml != len(spec.model) || n + ml + 32 > len(data) || string(data[n:n + ml]) != spec.model {
+			return {}, false
+		}
+		n += ml
+		copy(m.fps[i][:], data[n:n + 32])
+		n += 32
+		ids[i] = id
+	}
+	if n + 32 != len(data) {
+		return {}, false
+	}
+	digest := sha256(data[:n])
+	for b, i in digest {
+		if data[n + i] != b {
+			return {}, false
+		}
+	}
+	c, cok := ms.catalog_make(ids[:count], default)
+	if !cok {
+		return {}, false
+	}
+	// catalog_make sorts; the stored order must already be canonical.
+	for i in 0 ..< count {
+		if c.ids[i] != ids[i] {
+			return {}, false
+		}
+	}
+	m.catalog = c
+	return m, true
+}
+
+profile_manifest_commitment :: proc(encoded: []u8) -> [32]u8 {
+	ctx: sha2.Context_256
+	out: [32]u8
+	sha2.init_256(&ctx)
+	sha2.update(&ctx, transmute([]u8)string(PROFILE_MANIFEST_DOMAIN))
+	frame(&ctx, encoded)
+	sha2.final(&ctx, out[:])
+	return out
+}
+
+// Fresh authority on resume: the complete grant set must reproduce the sealed
+// catalog and every fingerprint exactly. Missing, extra or changed entries fail.
+profile_manifest_authorizes :: proc(m: ^Profile_Manifest, default: ms.Profile_ID, grants: []Profile_Grant) -> bool {
+	if len(grants) != int(m.catalog.count) || default != m.catalog.default {
+		return false
+	}
+	for i in 0 ..< int(m.catalog.count) {
+		found := false
+		for g in grants {
+			if g.id == m.catalog.ids[i] {
+				fp, ok := profile_fingerprint(g)
+				if !ok || fp != m.fps[i] {
+					return false
+				}
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+profile_history_encode :: proc(id: rs.Identity, c: ms.Catalog, h: ms.History, out: []u8) -> int {
+	if len(out) < PROFILE_HISTORY_MAX || h.count > ms.MAX_REQUESTS || !ms.catalog_valid(c) {
+		return 0
+	}
+	ident := id
+	n := copy(out, PROFILE_HISTORY_MAGIC)
+	put_le(out[n:n + 8], ident.run_id)
+	n += 8
+	n += copy(out[n:], ident.definition[:])
+	n += copy(out[n:], ident.policy[:])
+	put_le(out[n:n + 4], u64(h.count))
+	n += 4
+	for i in 0 ..< int(h.count) {
+		row := h.rows[i]
+		pid, pok := ms.catalog_profile(c, row.target)
+		if !pok {
+			return 0
+		}
+		put_le(out[n:n + 4], u64(row.revision))
+		n += 4
+		put_le(out[n:n + 8], row.anchor_revision)
+		n += 8
+		n += copy(out[n:], row.anchor_digest[:])
+		put_le(out[n:n + 8], row.mask[0])
+		n += 8
+		put_le(out[n:n + 8], row.mask[1])
+		n += 8
+		out[n] = u8(pid)
+		n += 1
+	}
+	digest := sha256(out[:n])
+	n += copy(out[n:], digest[:])
+	return n
+}
+
+// Everything knowable from the bytes: version, exact size, hash, identity,
+// contiguous revisions, nondecreasing anchors, masks inside the plan's agent
+// steps, targets inside the sealed catalog and no all-no-op rows.
+profile_history_decode :: proc(
+	data: []u8, id: rs.Identity, c: ms.Catalog, plan_mask: ms.Mask,
+) -> (h: ms.History, ok: bool) {
+	hist, hok := ms.profile_history(c)
+	if !hok || len(data) < HISTORY_HEAD + 32 || len(data) > PROFILE_HISTORY_MAX ||
+	   string(data[:8]) != PROFILE_HISTORY_MAGIC {
+		return {}, false
+	}
+	h = hist
+	ident := id
+	n := 8
+	if get_le(data[n:n + 8]) != ident.run_id {
+		return {}, false
+	}
+	n += 8
+	for i in 0 ..< 32 {
+		if data[n + i] != ident.definition[i] || data[n + 32 + i] != ident.policy[i] {
+			return {}, false
+		}
+	}
+	n += 64
+	count := int(get_le(data[n:n + 4]))
+	n += 4
+	if count > ms.MAX_REQUESTS || len(data) != HISTORY_HEAD + count * HISTORY_ROW + 32 {
+		return {}, false
+	}
+	prev_anchor: u64
+	for i in 0 ..< count {
+		row: ms.Row
+		row.revision = u32(get_le(data[n:n + 4]))
+		n += 4
+		row.anchor_revision = get_le(data[n:n + 8])
+		n += 8
+		copy(row.anchor_digest[:], data[n:n + 32])
+		n += 32
+		row.mask[0] = get_le(data[n:n + 8])
+		n += 8
+		row.mask[1] = get_le(data[n:n + 8])
+		n += 8
+		target, tok := ms.catalog_target(c, ms.Profile_ID(data[n]))
+		n += 1
+		if !tok {
+			return {}, false
+		}
+		row.target = target
+		if row.revision != u32(i + 1) || row.anchor_revision < 1 || row.anchor_revision < prev_anchor ||
+		   ms.mask_empty(row.mask) || !ms.mask_subset(row.mask, plan_mask) {
+			return {}, false
+		}
+		prev_anchor = row.anchor_revision
+		h.rows[i] = row
+		h.count = u32(i + 1)
+		if ms.mask_empty(ms.changed_mask(h, u32(i))) {
+			return {}, false
+		}
+	}
+	digest := sha256(data[:n])
+	for b, i in digest {
+		if data[n + i] != b {
+			return {}, false
+		}
+	}
+	return h, true
+}

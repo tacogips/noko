@@ -60,10 +60,28 @@ also exposed write operations from `cli-full`.
 | Rust operations | Current Odin scope |
 | --- | --- |
 | `info`, `pages`, `text` | Read a single local document and write JSON to stdout. |
-| `outline`, `attachments`, `images`, `validate` | Deferred. A successful read does not certify PDF conformance. |
+| `outline` | `noko pdf outline FILE` reads the bookmarks of a single local document. The syntax of the Rust command is not kept. See below. |
+| `attachments`, `images`, `validate` | Deferred. A successful read does not certify PDF conformance. |
 | `extract-attachments`, `extract-images` | Excluded because they create files. |
 | `workflow-read`, `workflow-write` | The old plugin envelopes are outside this command. |
 | Merge, split, page edits, metadata changes, optimization, encryption and decryption | Outside the read-only command. |
+
+`pdf outline` takes only the file name. It prints `{"schema":"noko.pdf.outline/1",
+"pageCount":N,"items":[{"title":"...","level":0,"page":1}]}` on one line. Items follow
+document order, a first child before the next sibling, and duplicate titles are kept.
+`title` is UTF-8, including Japanese. `level` is the nesting depth of the bookmark in
+the tree, from 0 at the top to 15; deeper bookmarks are skipped and levels are never
+renumbered, so a child of an untitled (omitted) bookmark keeps its depth. `page` is
+one-based, or `null` when the destination is missing, dangling, remote, not a page of
+this file or of an unsupported form. A valid file without bookmarks gives
+`"items":[]`. Actions are never run and nothing is synthesized from page content.
+The reader borrows the one document opened for the command and stops at 20,000
+bookmarks, 16 MiB of titles or a fixed work budget (exit 5). Encrypted files,
+including ones that open without a password, are refused (exit 6) before any
+outline access. The syntax of the Rust `outline` command is not kept: there are
+no `--pages`, password or output options. Source review of the Rust
+`outline.rs` and its help was not possible in this checkout; no parity with the
+Rust output is claimed.
 
 The original code supported password inputs, repair policies and a worker
 supervisor. The native reader processes a bounded snapshot of a local file.
@@ -78,12 +96,14 @@ For a local example with at least three pages, run these commands.
 .raven/bin/noko pdf info book.pdf
 .raven/bin/noko pdf pages --pages 3,1 book.pdf
 .raven/bin/noko pdf text --pages 2- --max-text-bytes 4096 book.pdf
+.raven/bin/noko pdf outline book.pdf
 ```
 
 Page numbers start at one. Ranges are inclusive. Selection order is
 preserved and overlapping ranges are rejected. Omit `--pages` to read
 all pages. Each successful command produces one JSON document. The
-schemas are `noko.pdf.info/1`, `noko.pdf.pages/1` and `noko.pdf.text/1`.
+schemas are `noko.pdf.info/1`, `noko.pdf.pages/1`, `noko.pdf.text/1` and
+`noko.pdf.outline/1`.
 Text output reports `truncated` if the budget cuts extraction short.
 The budget counts UTF-8 bytes before JSON escaping and defaults to 1 MiB.
 The reader stops at a Unicode scalar boundary. The maximum is 16 MiB.
@@ -298,6 +318,57 @@ the SHA-256 digest, command, diagnostics and exit status in
 checked the final result. Add `--once` to verify one revision and exit.
 Only the design reviewer can author a workflow proof and approve the design. The watcher
 does neither. Both workflow commands still verify the proof independently.
+
+## Integrated catalog, launch profiles and the SQLite link
+
+`noko --help` (or `-h`) now lists 70 operations. The first 41 keep their
+order and stable IDs (18 original, `noko.pdf.outline`, nine local profile and
+readiness operations, 13 work board operations). Fifteen follow in a
+`local workflow catalog` group: `noko.workflow.catalog.VERB` for each of the
+14 verbs of `odin/catalog/clispec` (init, import, update, restore, delete,
+list, versions, show, export, compare, receipt, inspect, validate, run) and
+`noko.workflow.serve.catalog`. The final 14 operations cover notes (11), search (1), and
+document detection and conversion (2). The 14 catalog descriptors live once in the pure
+`odin/catalog/clispec` package. The catalog parser, the CLI dispatch and the
+registry all read that table, so help, syntax, examples and required rights
+cannot drift. Listing a verb grants nothing.
+
+* Catalog verbs need explicit private directories (`NOKO_CATALOG_CONFIG` and
+  `NOKO_CATALOG_STORE`, or the paired `_FD` descriptors; `FILE` operands also
+  need `NOKO_CATALOG_PROJECT` in the same mode). Each verb passes only its own
+  right to the library: import, update and restore pass Author, delete passes
+  Delete alone, read verbs pass Read, export and compare add Source.
+* `catalog run` executes the expected live head from the pinned catalog bytes
+  with launch authority withheld. Agent steps are refused at admission. It takes no launch, profile or durable-run option.
+* `noko workflow serve --catalog` is a separate loopback GraphQL host over the
+  same catalog (12 fields, grants chosen by `--read --source --author
+  --delete`, 64-hex token on stdin). `noko workflow serve FILE` stays the
+  immutable read-only file server. There is no `init` or `run` field.
+* Durable `run`, `resume`, `model inspect` and `model set` show both model
+  selection forms: legacy `--model` with a sealed `--allow-model`, or launch
+  profiles (`--default-profile ID --profile ID EXECUTABLE PRIVATE_ROOT`, one
+  to three distinct IDs, repeated in full on resume; `model set --profile ID`).
+  Launch `--profile ID` selects a provider and model for a durable step.
+  `config --profile NAME` selects local settings under `--profile-dir`.
+  Neither supplies the other's authority. A profile switch starts a fresh
+  provider session for later dispatches and passes the recorded predecessor
+  outputs as context; no provider session is transferred or resumed.
+
+SQLite: the D39 catalog design proposed the macOS system `libsqlite3`. In the
+assembled product the Hako submodule already pins a SQLite amalgamation for
+retrieval, so the catalog's private C interface now links
+`vendor/hako/.raven/libhako_sqlite.a`, built by the locked, warm-cache-safe
+`mise run build:hako-sqlite`. This supersedes only the link choice (the
+frozen design files are unchanged); handles, flags, journal, locking and
+ownership are as before. Every noko build and test task orders that build
+first (through `noko:raven` and `build:noko`). `odin/catalog/check_link.py`
+requires `sqlite3_open` defined in the binary, no SQLite dynamic library in
+`otool -L`, no unresolved SQLite symbol and the pinned source ID in the bytes.
+
+Status: source and tests are written; the independent gates have not yet been
+run by the author of this change. Open: a CLI for the knowledge store and for
+Hako workboard retrieval (both remain separate domain APIs for now, delivered
+elsewhere), and full-suite evidence.
 
 ## Capability audit and remaining work
 

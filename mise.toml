@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:retrieval"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -118,7 +118,9 @@ run = "bin/raven ir build-worker"
 # Noko native gates. Build the verifier in scratch storage before using it.
 # Select ../raven with NOKO_RAVEN_DIR for local Raven development.
 [tasks."noko:raven"]
-depends = ["builds:prepare"]
+# Every noko gate compiles or imports the catalog, which links Hako's pinned
+# SQLite archive. The locked build is a no-op when the archive is current.
+depends = ["builds:prepare", "build:hako-sqlite"]
 run = '''
 set -eu
 mkdir -p .raven
@@ -154,7 +156,7 @@ done
 
 [tasks."test:codex-route"]
 description = "Verify offline Codex route selection, replay and CLI integration"
-depends = ["noko:raven", "verify:packages"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -233,13 +235,13 @@ run = [
 ]
 
 [tasks."build:noko"]
-depends = ["builds:prepare"]
+depends = ["builds:prepare", "build:hako-sqlite"]
 description = "Build the macOS Noko command"
 run = '''
 set -eu
 mkdir -p .raven/bin
 work=$(mktemp -d .raven/noko-build.XXXXXXXX)
-odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator -o:speed -out:"$work/noko"
+odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,searchcli,workcli,workplan,workview -o:speed -out:"$work/noko"
 mv -f "$work/noko" .raven/bin/noko
 rmdir "$work"
 '''
@@ -254,18 +256,33 @@ deps=.agents/skills/odin-package-design/scripts/deps.py
 python "$deps" odin/operator --forbid odin/aicli --forbid odin/adapter --forbid odin/cliargs --forbid odin/pdfcli --forbid odin/flowgraph --forbid odin/flowapi --forbid odin/flowrun --forbid odin/runhost --forbid odin/planhost --forbid odin/tui --forbid vendor
 python "$deps" tests/operator_consumer --require odin/operator --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost --forbid odin/tui --forbid vendor
 python "$deps" odin/cmd/noko --require odin/operator
+python "$deps" odin/catalog/clispec --forbid odin/aicli --forbid odin/adapter --forbid odin/flowapi --forbid odin/flowrun --forbid odin/runhost --forbid odin/planhost --forbid odin/tui --forbid vendor
 work="$RAVEN_RUN_DIR"
 .raven/raven lean prove odin/operator/proofs/Operator.lean
 for mode in none speed; do
   odin test odin/operator -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/operator-$mode"
+  odin test odin/catalog/clispec -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/clispec-$mode"
   odin build tests/operator_consumer -vet -vet-packages:main -o:"$mode" -out:"$work/consumer-$mode"
   "$work/consumer-$mode"
 done
 python -B odin/operator/tests/check.py .raven/bin/noko
+# The shipped binary carries Hako's pinned SQLite, and every advertised
+# catalog example runs against a private fixture through the real CLI.
+python -B odin/catalog/check_link.py .raven/bin/noko
+python -B odin/catalog/check_cli.py "$PWD/.raven/bin/noko"
+'''
+
+[tasks."verify:work-operator"]
+description = "Verify noko work: package boundaries, Lean and Quint decision proofs, fixed-seed replay with seeded faults, and real debug and speed executables over private stores"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B tests/workoperator/check.py
 '''
 
 [tasks."test:aicli"]
-depends = ["noko:raven", "verify:packages"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 run = '''
 set -eu
 mkdir -p .raven/noko-aicli
@@ -274,7 +291,7 @@ sh scripts/check-noko.sh aicli
 '''
 
 [tasks."test:pdfcli"]
-depends = ["noko:raven", "verify:packages"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 run = '''
 set -eu
 mkdir -p .raven/noko-pdfcli
@@ -284,8 +301,31 @@ python "$deps" odin/cmd/noko --require odin/pdfcli --require odin/aicli
 sh scripts/check-noko.sh pdfcli
 '''
 
-[tasks."test:flowgraph"]
+[tasks."verify:pdf-outline"]
+description = "Verify noko pdf outline: production Odin tests, Lean mapping proof, Quint model replayed against production, seeded page defect"
 depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python "$deps" odin/pdfcli --require odin/cliargs --forbid odin/aicli --forbid odin/adapter --forbid vendor/miko
+work="$RAVEN_RUN_DIR"
+RAVEN_LEAN_SRC="${RAVEN_LEAN_SRC:-$PWD}" .raven/raven lean prove odin/pdfcli/proofs/Outline.lean
+.raven/raven quint check odin/pdfcli/outline.qnt
+odin build odin/pdfcli/outline_replay -vet -vet-packages:main,pdfcli -out:"$work/outline-replay"
+odin build odin/pdfcli/outline_replay -vet -vet-packages:main,pdfcli -define:OUTLINE_SEED_DEFECT=true -out:"$work/outline-replay-seeded"
+quint test odin/pdfcli/outline.qnt --match '_run$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
+test -s "$work/first_page_run.itf.json"
+"$work/outline-replay" "$work"/*_run.itf.json
+python -B odin/pdfcli/tests/outline_mutation.py "$work"
+quint run odin/pdfcli/outline.qnt --invariant=safe --max-samples=1000 --max-steps=3 --seed=12345 --backend rust --verbosity=1
+for mode in -debug -o:speed; do
+  odin test odin/pdfcli -vet "$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$work/outline-tests"
+done
+'''
+
+[tasks."test:flowgraph"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 run = '''
 set -eu
 mkdir -p .raven/noko-flowgraph
@@ -297,7 +337,7 @@ sh scripts/check-noko.sh flowgraph
 
 [tasks."test:flowapi"]
 description = "Verify the read-only workflow server, including authenticated loopback and slow clients"
-depends = ["noko:raven", "verify:packages"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -309,7 +349,7 @@ python -B odin/flowapi/check.py
 
 [tasks."test:flowrun"]
 description = "Check local execution, authorization, ticket settlement and ordered joins"
-depends = ["noko:raven", "verify:packages"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 run = "python -B odin/flowrun/check.py --no-write-tests-md"
 
 [tasks."test:flowplan"]
@@ -418,14 +458,35 @@ python -B odin/flowrun/tests/replay_review_gate.py
 python -IB -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$work"
 '''
 
+[tasks."test:catalog"]
+description = "Verify the workflow catalog: proof audit, checked and speed Odin, Quint replay, CLI and transport consumers"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+sh scripts/verify-design.sh catalog check
+work="$RAVEN_RUN_DIR"
+for mode in none speed; do
+  for pkg in catalog flowapi; do
+    odin test "odin/$pkg" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -custom-attribute:raven_checked,raven_wrap -out:"$work/$pkg-$mode"
+  done
+  odin test odin/catalog/clispec -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/clispec-$mode"
+done
+model=odin/catalog/model.qnt
+.raven/raven quint check "$model"
+quint test "$model" --backend rust --match '_run$' --seed=12345
+RAVEN_RUNNER=odin/catalog/replay .raven/raven quint test "$model" safe 1000 60 12345
+python -B odin/catalog/check.py
+'''
+
 [tasks."test:planhost"]
 description = "Check CLI and GraphQL plan admission, including loopback and zero-launch rejection cases"
-depends = ["noko:raven", "verify:packages"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 run = ["python -B odin/planhost/tests/test_build_gate.py", "python -B odin/planhost/check.py"]
 
 [tasks."test:runhost"]
 description = "Check durable CLI execution, crash recovery, cancellation and worker settlement"
-depends = ["noko:raven", "verify:packages"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -443,9 +504,40 @@ python -B odin/runhost/check.py
 sh scripts/verify-design.sh runhost check
 '''
 
+[tasks."test:launch-profiles"]
+description = "Check per-step launch profiles: pure policy, Lean proofs, Quint replay, grant parsing and the built noko CLI against offline provider fakes"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+work="$RAVEN_RUN_DIR"
+deps=.agents/skills/odin-package-design/scripts/deps.py
+# Package boundaries: pure policy, provider-free plan admission, adapter without CLI.
+python -B "$deps" odin/modelswitch --forbid odin/flowrun --forbid odin/runstate --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd --forbid odin/adapter --forbid vendor/miko
+python -B "$deps" odin/planhost --forbid odin/adapter --forbid vendor/miko
+python -B "$deps" odin/adapter --require vendor/miko/agent --forbid odin/cliargs --forbid odin/cmd --forbid odin/runhost --forbid odin/modelswitch
+package="$(pwd -P)/odin/runhost"
+for mode in none speed; do
+  odin test odin/modelswitch -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/ms-$mode"
+  fixture=$(mktemp -d "$work/profile-fixture.XXXXXXXX")
+  mkdir "$fixture/.raven"
+  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runhost-$mode")
+  odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/noko-$mode"
+  odin build odin/cmd/noko -vet -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/noko-driver-$mode"
+  python -B tests/launch_profiles/check.py "$work/noko-$mode" "$work/noko-driver-$mode"
+done
+RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/modelswitch/proofs/Modelswitch.lean
+model=odin/modelswitch/profile.qnt
+.raven/raven quint check "$model"
+quint test "$model" --backend rust --match '_run$'
+RAVEN_RUNNER=odin/modelswitch/replay_profile .raven/raven quint test "$model" safe 1000 60 12345
+odin build odin/modelswitch/replay_profile -vet -out:"$work/profile-replay"
+python -B odin/modelswitch/tests/profile_replay_check.py "$work/profile-replay" "$work"
+'''
+
 [tasks."test:model-switch"]
 description = "Check in-place model selection: pure history API, Lean proof, Quint model and real CLI children"
-depends = ["noko:raven", "verify:packages"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -472,7 +564,7 @@ python -B odin/modelswitch/tests/replay_check.py "$work/modelswitch-replay" "$wo
 '''
 
 [tasks."test:tui"]
-depends = ["noko:raven"]
+depends = ["noko:raven", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = """
 set -eu
@@ -484,7 +576,7 @@ python -B tests/tui.py "$d/noko" "$d/store"
 
 [tasks."test:usage-route"]
 description = "Check offline usage settlement, seeded model and CLI mutation controls"
-depends = ["noko:raven", "verify:packages"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -515,7 +607,7 @@ python -B tests/workboard/check.py
 
 [tasks."verify:localconfig"]
 description = "Check local profile settings: package tests, Lean proof, Quint replay and the built noko executable"
-depends = ["noko:raven", "verify:packages"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -551,6 +643,15 @@ set -eu
 python -B tests/retrieval/check.py
 '''
 
+[tasks."verify:search-operator"]
+description = "Verify noko search: parse, single-index execution, fail-closed stores, Lean, Quint replay, CLI cases and negative controls"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B tests/searchcli/check.py .raven/bin/noko
+'''
+
 [tasks."verify:knowledge"]
 description = "Verify the R5 knowledge store: package exclusion, Lean, Quint replay, real files, memory tracking and negative controls"
 depends = ["noko:raven", "verify:packages"]
@@ -562,4 +663,72 @@ python -B "$deps" odin/knowledge --forbid odin/knowledge/store --forbid odin/wor
 python -B "$deps" odin/knowledge/store --require odin/knowledge --forbid odin/workboard --forbid odin/adapter --forbid vendor/miko --forbid odin/cmd --forbid odin/flowapi --forbid odin/runhost --forbid odin/runstore
 RAVEN_RUNNER=odin/knowledge/replay .raven/raven quint test odin/knowledge/model.qnt safe 20 30 12345
 python -B tests/knowledge/check.py
+odin test odin/knowledge/store -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$RAVEN_RUN_DIR/knowledge-store"
+'''
+
+[tasks."verify:knowledge-operator"]
+description = "Verify the local note operator: authority boundary, Lean, Quint replay with mutants, memory, API consumer and real CLI children"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B tests/knowledgecli/check.py
+'''
+
+[tasks."verify:topics"]
+description = "Verify the R5 topic authority: Lean, Quint replay, consumer, process and recovery tests with negative controls"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B tests/topics/check.py
+'''
+
+[tasks."verify:recovery"]
+description = "Verify the RC3/R3 recovery decision contract: Lean, Quint replay, mutation controls, boundaries, native suites and the independent consumer"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B odin/recovery/check.py
+'''
+
+[tasks."verify:protocol-routes"]
+description = "Verify the local Pi RPC and ACP routes of noko ai run: boundaries, Lean, Quint replay, external consumer and the real debug and speed CLIs"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/adapter --require vendor/miko/pi_rpc --require vendor/miko/acp --forbid odin/cliargs --forbid odin/aicli
+python -B "$deps" tests/protocol_routes/consumer --require odin/adapter --forbid odin/aicli --forbid odin/cliargs
+work="$RAVEN_RUN_DIR"
+mkdir "$work/none" "$work/speed"
+for mode in none speed; do
+  odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator -o:"$mode" -out:"$work/$mode/noko"
+  odin build tests/protocol_routes/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/$mode/consumer"
+done
+.raven/raven lean prove tests/protocol_routes/Route.lean
+.raven/raven quint check tests/protocol_routes/Route.qnt
+python -B tests/protocol_routes/replay.py
+python -B tests/protocol_routes/consumer_check.py "$work/consumer" "$work/none/consumer" "$work/speed/consumer"
+python -B tests/protocol_routes/check.py "$work/cli" "$work/none/noko" "$work/speed/noko"
+'''
+
+[tasks."verify:anydoc"]
+description = "Verify the local Anydoc connector: package split, Lean, Quint replay, real private files, both compile modes and negative controls"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B tests/anydoc/check.py
+'''
+
+[tasks."verify:document-operator"]
+description = "Verify the document operator: connector catalog, operator projection, `noko document` CLI, Lean, Quint replay, both compile modes and negative controls"
+depends = ["noko:raven", "verify:packages", "build:noko"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B tests/documentcli/check.py
 '''

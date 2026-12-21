@@ -680,11 +680,24 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 			report_error(out, "internal")
 			return false
 		}
-		chosen_grant = &s.grant
-		if chosen == .Alternate {
-			chosen_grant = &s.alt_grant
+		if s.profile_on {
+			// Frozen under the lock for this key: the catalog slot's grant,
+			// rechecked (path, private root, executable content, fingerprint)
+			// against the sealed manifest. A slot outside the catalog fails.
+			slot := int(chosen)
+			grant_ok = slot < int(s.pmanifest.catalog.count) && profile_slot_ok(&s.pmanifest, &s.pgrants, slot)
+			if grant_ok {
+				chosen_grant = &s.pfr[slot]
+			} else {
+				chosen_grant = &s.grant
+			}
+		} else {
+			chosen_grant = &s.grant
+			if chosen == .Alternate {
+				chosen_grant = &s.alt_grant
+			}
+			grant_ok = grant_fingerprint(true, chosen_grant^) == manifest_fp(&s.manifest, chosen)
 		}
-		grant_ok = grant_fingerprint(true, chosen_grant^) == manifest_fp(&s.manifest, chosen)
 	}
 	if model_locked {
 		model_unlock(s)

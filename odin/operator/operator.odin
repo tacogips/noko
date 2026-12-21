@@ -1,9 +1,15 @@
 package operator
 
+import catalog "../connectors/catalog"
+
 // Value-only registry of the user operations the built `noko` executable
 // ships. Membership means shipped: entries convey no authority, and each
 // parser and host keeps its own validation, grants and revision checks.
 // No IO, environment, host imports or mutable state. Strings are static.
+// The catalog entries derive from the pure clispec table that also drives
+// the catalog parser and dispatch; there is no second hand-kept list.
+
+import clispec "../catalog/clispec"
 
 Operation :: enum u8 {
 	Cli_Version,
@@ -24,6 +30,7 @@ Operation :: enum u8 {
 	Pdf_Info,
 	Pdf_Pages,
 	Pdf_Text,
+	Pdf_Outline,
 	Config_Path,
 	Config_Init,
 	Config_Show,
@@ -33,6 +40,50 @@ Operation :: enum u8 {
 	Environment_Reload,
 	Environment_Session,
 	Doctor,
+	Work_Register,
+	Work_Create,
+	Work_Retitle,
+	Work_Move,
+	Work_Locate,
+	Work_Unlocate,
+	Work_Status,
+	Work_Link,
+	Work_Comment,
+	Work_Promote,
+	Work_List,
+	Work_Lanes,
+	Work_Show,
+	// Workflow catalog verbs in clispec.TABLE order, then its loopback host.
+	Catalog_Init,
+	Catalog_Import,
+	Catalog_Update,
+	Catalog_Restore,
+	Catalog_Delete,
+	Catalog_List,
+	Catalog_Versions,
+	Catalog_Show,
+	Catalog_Export,
+	Catalog_Compare,
+	Catalog_Receipt,
+	Catalog_Inspect,
+	Catalog_Validate,
+	Catalog_Run,
+	Serve_Catalog,
+	Knowledge_Create,
+	Knowledge_Show,
+	Knowledge_Export,
+	Knowledge_List,
+	Knowledge_Find,
+	Knowledge_Edit,
+	Knowledge_Attach,
+	Knowledge_Read_Attachment,
+	Knowledge_Link,
+	Knowledge_Related,
+	Knowledge_Delete,
+	Search,
+	// Projected from odin/connectors/catalog; never listed in TABLE.
+	Document_Detect,
+	Document_Convert,
 }
 
 Group :: enum u8 {
@@ -42,6 +93,11 @@ Group :: enum u8 {
 	Agent,
 	Pdf,
 	Local,
+	Work,
+	Catalog,
+	Knowledge,
+	Search,
+	Document,
 }
 
 Effect :: enum u8 {
@@ -62,6 +118,7 @@ Grant :: enum u8 {
 	Store_Launch,
 	Loopback,
 	Profile_Write,
+	Read_Directory,
 }
 
 Result :: enum u8 {
@@ -100,14 +157,33 @@ GROUP_TITLES := [Group]string {
 	.Agent    = "agent turns",
 	.Pdf      = "local PDF files",
 	.Local    = "local profiles and readiness (this process only; no daemon contacted)",
+	.Work     = "local work board",
+	.Catalog  = "local workflow catalog (explicit private directories; offline, no provider)",
+	.Knowledge = "local user notes (one private store directory; no chat, system, index or remote access)",
+	.Search   = "local search (committed stores you name; no network, no writes)",
+	.Document = "local documents (read-only, untrusted output; explicit read authorization)",
 }
+
+// Shared catalog fields. CAT is defined once in the index key.
+@(private)
+CAT_OFFLINE :: "itself; noko workflow catalog --help"
+
+// Shared fields of the work entries. Edits need the explicit EDIT options.
+@(private)
+WORK_EDIT_AUTH :: "private DIR; EDIT grant naming this exact operation and the current store VERSION"
+@(private)
+WORK_READ_AUTH :: "private DIR; read only, no grant"
+@(private)
+WORK_EDIT_EFFECT :: "one atomic edit of board.img in DIR; unchanged repeats keep the version"
+@(private)
+WORK_EDIT_OFFLINE :: "noko work list --store DIR --topic TOPIC; noko work ACTION --help"
 
 group_title :: proc "contextless" (g: Group) -> string {
 	return GROUP_TITLES[g]
 }
 
 @(private, rodata)
-TABLE := [Operation]Entry {
+TABLE := #partial [Operation]Entry {
 	.Cli_Version = {
 		op = .Cli_Version, id = "noko.cli.version", group = .General, label = "print the build version",
 		syntax = "noko --version | noko version [--output text|json]", example = "noko version --output json",
@@ -147,9 +223,10 @@ TABLE := [Operation]Entry {
 	},
 	.Workflow_Run_Durable = {
 		op = .Workflow_Run_Durable, id = "noko.workflow.run.durable", group = .Durable, label = "run with durable saved state",
-		syntax = "noko workflow run --store ROOT --run-id N [GRANT] [--allow-model NAME] FILE",
+		syntax = "noko workflow run --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] FILE",
 		example = `noko workflow run --store "$ROOT" --run-id 7 GRANT "$FILE"`,
-		effect = {.Reads_Local, .Writes_Store, .Launches}, effect_in = "creates store state, launches agent steps", grant = .Store_Launch, condition = "private ROOT; GRANT for agent steps; one distinct --allow-model needs an explicit base",
+		example2 = `noko workflow run --store "$ROOT" --run-id 7 --authorize-launch --workdir "$WORK" --default-profile claude --profile claude "$CLAUDE" "$PRIVATE" "$FILE"`,
+		effect = {.Reads_Local, .Writes_Store, .Launches}, effect_in = "creates store state, launches agent steps", grant = .Store_Launch, condition = "private ROOT; GRANT (one distinct --allow-model needs an explicit base) or PGRANT, never both; the grant seals what later steps may use",
 		offline = `noko workflow validate --file "$FILE"; noko workflow run --help`, limit = "run id N is a positive decimal", result = .Report,
 	},
 	.Workflow_Status = {
@@ -178,30 +255,32 @@ TABLE := [Operation]Entry {
 	},
 	.Workflow_Resume = {
 		op = .Workflow_Resume, id = "noko.workflow.resume", group = .Durable, label = "continue saved work",
-		syntax = "noko workflow resume --store ROOT --run-id N [GRANT] [--allow-model NAME]",
+		syntax = "noko workflow resume --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT]",
 		example = `noko workflow resume --store "$ROOT" --run-id 7 GRANT`,
-		effect = {.Reads_Store, .Writes_Store, .Launches}, effect_in = "may write the store and launch agent steps", grant = .Store_Launch, condition = "private ROOT; repeat the matching GRANT to launch",
+		example2 = `noko workflow resume --store "$ROOT" --run-id 7 --authorize-launch --workdir "$WORK" --default-profile claude --profile claude "$CLAUDE" "$PRIVATE"`,
+		effect = {.Reads_Store, .Writes_Store, .Launches}, effect_in = "may write the store and launch agent steps in a new process; same run, journal and prior outputs", grant = .Store_Launch, condition = "private ROOT; repeat the entire matching GRANT or PGRANT to launch",
 		offline = `noko workflow status --store "$ROOT" --run-id 7; noko workflow resume --help`, limit = "run id N is a positive decimal", result = .Report,
 	},
 	.Workflow_Model_Inspect = {
-		op = .Workflow_Model_Inspect, id = "noko.workflow.model.inspect", group = .Durable, label = "read sealed model choices and history",
+		op = .Workflow_Model_Inspect, id = "noko.workflow.model.inspect", group = .Durable, label = "read sealed models or profiles, desired versus last dispatched, and history",
 		syntax = "noko workflow model inspect --store ROOT --run-id N", example = `noko workflow model inspect --store "$ROOT" --run-id 7`,
-		effect = {.Reads_Store}, effect_in = "reads the store", grant = .None, condition = "private ROOT",
+		effect = {.Reads_Store}, effect_in = "reads the store; works while a run owner is live", grant = .None, condition = "private ROOT",
 		offline = "itself", limit = "run id N is a positive decimal", result = .Json,
 	},
 	.Workflow_Model_Set = {
-		op = .Workflow_Model_Set, id = "noko.workflow.model.set", group = .Durable, label = "record a future per-step model choice",
-		syntax = "noko workflow model set --store ROOT --run-id N --if-revision R --step STEP [--step STEP] --model NAME",
+		op = .Workflow_Model_Set, id = "noko.workflow.model.set", group = .Durable, label = "record a future per-step model or launch-profile choice",
+		syntax = "noko workflow model set --store ROOT --run-id N --if-revision R --step STEP [--step STEP] (--model NAME | --profile ID)",
 		example = `noko workflow model set --store "$ROOT" --run-id 7 --if-revision 0 --step review --model "$MODEL"`,
-		effect = {.Reads_Store, .Writes_Store}, effect_in = "records a choice for future steps, never launches", grant = .Store_Write, condition = "private ROOT; current revision R; sealed base or alternate model",
+		example2 = `noko workflow model set --store "$ROOT" --run-id 7 --if-revision 0 --step review --step revision --profile codex`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "records one atomic choice for future steps, never launches or changes dispatched work", grant = .Store_Write, condition = "private ROOT; current revision R; --model needs a sealed model, --profile ID needs a profile sealed by the run",
 		offline = `noko workflow model inspect --store "$ROOT" --run-id 7; noko workflow model set --help`, limit = "each --step distinct", result = .Json,
 	},
 	.Ai_Run = {
 		op = .Ai_Run, id = "noko.ai.run", group = .Agent, label = "run one authorized agent turn",
-		syntax = "noko ai run --authorize-launch --claude ABS --workdir ABS --home ABS [--model NAME] --prompt-stdin",
+		syntax = "noko ai run --authorize-launch --claude ABS --workdir ABS --home ABS [--model NAME] --prompt-stdin | noko ai run --authorize-launch --protocol PROFILE --grant-launcher PROFILE --executable ABS --workdir ABS --scratch-root ABS --model ID --grant-model ID --prompt-stdin",
 		example = `noko ai run --authorize-launch --claude "$CLAUDE" --workdir "$WORK" --home "$HOME_DIR" --prompt-stdin < "$PROMPT"`,
 		example2 = `noko ai run --authorize-launch --codex "$CODEX" --workdir "$WORK" --home "$WORK/empty-home" --model "$MODEL" --trusted-profile --prompt-stdin < "$PROMPT"`,
-		effect = {.Launches}, effect_in = "launches one agent turn, reads the prompt on stdin", grant = .Launch, condition = "GRANT with absolute paths; trust conditions in noko ai run --help",
+		effect = {.Launches}, effect_in = "launches one agent turn, reads the prompt on stdin", grant = .Launch, condition = "GRANT with absolute paths; PROFILE is pi-rpc, cursor-acp, kiro-acp, opencode-acp or muse-acp with its own launcher and model grant; trust conditions in noko ai run --help",
 		offline = "noko ai run --help", limit = "one prompt on stdin", result = .Text,
 	},
 	.Pdf_Info = {
@@ -221,6 +300,12 @@ TABLE := [Operation]Entry {
 		syntax = "noko pdf text [--pages SPEC] [--max-text-bytes N] FILE", example = `noko pdf text --pages 1-2 "$FILE"`,
 		effect = {.Reads_Local}, effect_in = "reads FILE", grant = .None, condition = "none",
 		offline = "itself", limit = "64 MiB file", result = .Text,
+	},
+	.Pdf_Outline = {
+		op = .Pdf_Outline, id = "noko.pdf.outline", group = .Pdf, label = "read PDF outline",
+		syntax = "noko pdf outline FILE", example = `noko pdf outline "$FILE"`,
+		effect = {.Reads_Local}, effect_in = "reads FILE", grant = .None, condition = "none",
+		offline = "itself", limit = "64 MiB file", result = .Json,
 	},
 	.Config_Path = {
 		op = .Config_Path, id = "noko.config.path", group = .Local, label = "report a profile settings path",
@@ -285,6 +370,280 @@ TABLE := [Operation]Entry {
 		effect = {.Reads_Profile}, effect_in = "file metadata only; runs no program, no network, no credentials", grant = .None, condition = "none",
 		offline = "itself; noko doctor --help", limit = "exit 0 ready, 1 not ready", result = .Report,
 	},
+	.Work_Register = {
+		op = .Work_Register, id = "noko.work.register", group = .Work, label = "register a topic without an anchor",
+		syntax = "noko work register EDIT",
+		example = `noko work register --store "$DIR" --topic topic:demo --profile local --target local --operation noko.work.register --write --expected 0`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = WORK_EDIT_EFFECT, grant = .Store_Write, condition = WORK_EDIT_AUTH,
+		offline = WORK_EDIT_OFFLINE, limit = "4096 topics", result = .Report,
+	},
+	.Work_Create = {
+		op = .Work_Create, id = "noko.work.create", group = .Work, label = "create a folder, project or task",
+		syntax = "noko work create EDIT KIND TITLE [PARENT]",
+		example = `noko work create --store "$DIR" --topic topic:demo --profile local --target local --operation noko.work.create --write --expected 1 project "Ship the board"`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = WORK_EDIT_EFFECT, grant = .Store_Write, condition = WORK_EDIT_AUTH,
+		offline = WORK_EDIT_OFFLINE, limit = "KIND folder|project|task; TITLE 1-4096 bytes; 4096 rows", result = .Report,
+	},
+	.Work_Retitle = {
+		op = .Work_Retitle, id = "noko.work.retitle", group = .Work, label = "replace an item title",
+		syntax = "noko work retitle EDIT TASK TITLE",
+		example = `noko work retitle --store "$DIR" --topic topic:demo --profile local --target local --operation noko.work.retitle --write --expected 2 2 "Ship the board v1"`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = WORK_EDIT_EFFECT, grant = .Store_Write, condition = WORK_EDIT_AUTH,
+		offline = WORK_EDIT_OFFLINE, limit = "TITLE 1-4096 bytes", result = .Report,
+	},
+	.Work_Move = {
+		op = .Work_Move, id = "noko.work.move", group = .Work, label = "replace or remove the primary placement",
+		syntax = "noko work move EDIT TASK PARENT|none",
+		example = `noko work move --store "$DIR" --topic topic:demo --profile local --target local --operation noko.work.move --write --expected 3 3 2`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = WORK_EDIT_EFFECT, grant = .Store_Write, condition = WORK_EDIT_AUTH,
+		offline = WORK_EDIT_OFFLINE, limit = "20 placements per item; no cycles", result = .Report,
+	},
+	.Work_Locate = {
+		op = .Work_Locate, id = "noko.work.locate", group = .Work, label = "add a placement",
+		syntax = "noko work locate EDIT TASK PARENT",
+		example = `noko work locate --store "$DIR" --topic topic:demo --profile local --target local --operation noko.work.locate --write --expected 4 3 1`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = WORK_EDIT_EFFECT, grant = .Store_Write, condition = WORK_EDIT_AUTH,
+		offline = WORK_EDIT_OFFLINE, limit = "20 placements per item; no cycles", result = .Report,
+	},
+	.Work_Unlocate = {
+		op = .Work_Unlocate, id = "noko.work.unlocate", group = .Work, label = "remove a placement",
+		syntax = "noko work unlocate EDIT TASK PARENT",
+		example = `noko work unlocate --store "$DIR" --topic topic:demo --profile local --target local --operation noko.work.unlocate --write --expected 5 3 1`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = WORK_EDIT_EFFECT, grant = .Store_Write, condition = WORK_EDIT_AUTH,
+		offline = WORK_EDIT_OFFLINE, limit = "the placement must exist", result = .Report,
+	},
+	.Work_Status = {
+		op = .Work_Status, id = "noko.work.status", group = .Work, label = "move an item through the status policy",
+		syntax = "noko work status EDIT TASK STATUS REVISION",
+		example = `noko work status --store "$DIR" --topic topic:demo --profile local --target local --operation noko.work.status --write --expected 6 3 todo 0`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = WORK_EDIT_EFFECT, grant = .Store_Write, condition = WORK_EDIT_AUTH,
+		offline = WORK_EDIT_OFFLINE, limit = "REVISION is the item revision from a read; review lanes stay fenced", result = .Report,
+	},
+	.Work_Link = {
+		op = .Work_Link, id = "noko.work.link", group = .Work, label = "add a directed link",
+		syntax = "noko work link EDIT FROM TO",
+		example = `noko work link --store "$DIR" --topic topic:demo --profile local --target local --operation noko.work.link --write --expected 7 3 2`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = WORK_EDIT_EFFECT, grant = .Store_Write, condition = WORK_EDIT_AUTH,
+		offline = WORK_EDIT_OFFLINE, limit = "no self, duplicate, cyclic or cross-topic link", result = .Report,
+	},
+	.Work_Comment = {
+		op = .Work_Comment, id = "noko.work.comment", group = .Work, label = "append a comment",
+		syntax = "noko work comment EDIT TASK BODY [REPLY]",
+		example = `noko work comment --store "$DIR" --topic topic:demo --profile local --target local --operation noko.work.comment --write --expected 8 3 "Split the docs work out"`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = WORK_EDIT_EFFECT, grant = .Store_Write, condition = WORK_EDIT_AUTH,
+		offline = WORK_EDIT_OFFLINE, limit = "BODY 1-4096 bytes; REPLY a comment of the same item", result = .Report,
+	},
+	.Work_Promote = {
+		op = .Work_Promote, id = "noko.work.promote", group = .Work, label = "promote a comment to a backlog child",
+		syntax = "noko work promote EDIT TASK COMMENT",
+		example = `noko work promote --store "$DIR" --topic topic:demo --profile local --target local --operation noko.work.promote --write --expected 9 3 1`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = WORK_EDIT_EFFECT, grant = .Store_Write, condition = WORK_EDIT_AUTH,
+		offline = WORK_EDIT_OFFLINE, limit = "each comment promotes once", result = .Report,
+	},
+	.Work_List = {
+		op = .Work_List, id = "noko.work.list", group = .Work, label = "list a topic in ID order with its anchor",
+		syntax = "noko work list READ",
+		example = `noko work list --store "$DIR" --topic topic:demo --json`,
+		effect = {.Reads_Store}, effect_in = "reads board.img; never creates, locks or repairs", grant = .None, condition = WORK_READ_AUTH,
+		offline = "itself; noko work list --help", limit = "4096 rows, bounded output", result = .Report,
+	},
+	.Work_Lanes = {
+		op = .Work_Lanes, id = "noko.work.lanes", group = .Work, label = "show the eleven status lanes with hierarchy",
+		syntax = "noko work lanes READ",
+		example = `noko work lanes --store "$DIR" --topic topic:demo`,
+		effect = {.Reads_Store}, effect_in = "reads board.img; never creates, locks or repairs", grant = .None, condition = WORK_READ_AUTH,
+		offline = "itself; noko work lanes --help", limit = "4096 rows, bounded output", result = .Report,
+	},
+	.Work_Show = {
+		op = .Work_Show, id = "noko.work.show", group = .Work, label = "show one item with placements, comments and links",
+		syntax = "noko work show READ TASK",
+		example = `noko work show --store "$DIR" --topic topic:demo 3`,
+		effect = {.Reads_Store}, effect_in = "reads board.img; never creates, locks or repairs", grant = .None, condition = WORK_READ_AUTH,
+		offline = "itself; noko work show --help", limit = "one item of the selected topic", result = .Report,
+	},
+	.Catalog_Init = {
+		op = .Catalog_Init, id = "noko.workflow.catalog.init", group = .Catalog, label = clispec.LABEL_INIT,
+		syntax = clispec.PREFIX + clispec.USAGE_INIT, example = clispec.PREFIX + clispec.EXAMPLE_INIT,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = clispec.EFFECT_INIT, grant = .Store_Write, condition = "CAT; " + clispec.RIGHT_INIT + " right",
+		offline = CAT_OFFLINE, limit = clispec.LIMIT_INIT, result = .Line,
+	},
+	.Catalog_Import = {
+		op = .Catalog_Import, id = "noko.workflow.catalog.import", group = .Catalog, label = clispec.LABEL_IMPORT,
+		syntax = clispec.PREFIX + clispec.USAGE_IMPORT, example = clispec.PREFIX + clispec.EXAMPLE_IMPORT,
+		effect = {.Reads_Local, .Reads_Store, .Writes_Store}, effect_in = clispec.EFFECT_IMPORT, grant = .Store_Write, condition = "CAT with PROJECT; " + clispec.RIGHT_IMPORT + " right",
+		offline = `noko workflow validate --file "$FILE"; noko workflow catalog --help`, limit = clispec.LIMIT_IMPORT, result = .Json,
+	},
+	.Catalog_Update = {
+		op = .Catalog_Update, id = "noko.workflow.catalog.update", group = .Catalog, label = clispec.LABEL_UPDATE,
+		syntax = clispec.PREFIX + clispec.USAGE_UPDATE, example = clispec.PREFIX + clispec.EXAMPLE_UPDATE,
+		effect = {.Reads_Local, .Reads_Store, .Writes_Store}, effect_in = clispec.EFFECT_UPDATE, grant = .Store_Write, condition = "CAT with PROJECT; " + clispec.RIGHT_UPDATE + " right",
+		offline = `noko workflow validate --file "$FILE"; noko workflow catalog --help`, limit = clispec.LIMIT_CHANGE, result = .Json,
+	},
+	.Catalog_Restore = {
+		op = .Catalog_Restore, id = "noko.workflow.catalog.restore", group = .Catalog, label = clispec.LABEL_RESTORE,
+		syntax = clispec.PREFIX + clispec.USAGE_RESTORE, example = clispec.PREFIX + clispec.EXAMPLE_RESTORE,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = clispec.EFFECT_RESTORE, grant = .Store_Write, condition = "CAT; " + clispec.RIGHT_RESTORE + " right",
+		offline = "noko workflow catalog show demo $OLD; noko workflow catalog --help", limit = clispec.LIMIT_CHANGE, result = .Json,
+	},
+	.Catalog_Delete = {
+		op = .Catalog_Delete, id = "noko.workflow.catalog.delete", group = .Catalog, label = clispec.LABEL_DELETE,
+		syntax = clispec.PREFIX + clispec.USAGE_DELETE, example = clispec.PREFIX + clispec.EXAMPLE_DELETE,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = clispec.EFFECT_DELETE, grant = .Store_Write, condition = "CAT; " + clispec.RIGHT_DELETE + " right",
+		offline = "noko workflow catalog show demo $HEAD; noko workflow catalog --help", limit = clispec.LIMIT_CHANGE, result = .Json,
+	},
+	.Catalog_List = {
+		op = .Catalog_List, id = "noko.workflow.catalog.list", group = .Catalog, label = clispec.LABEL_LIST,
+		syntax = clispec.PREFIX + clispec.USAGE_LIST, example = clispec.PREFIX + clispec.EXAMPLE_LIST, example2 = clispec.PREFIX + clispec.EXAMPLE2_LIST,
+		effect = {.Reads_Store}, effect_in = clispec.EFFECT_LIST, grant = .None, condition = "CAT; " + clispec.RIGHT_READ + " right",
+		offline = CAT_OFFLINE, limit = clispec.LIMIT_PAGE, result = .Json,
+	},
+	.Catalog_Versions = {
+		op = .Catalog_Versions, id = "noko.workflow.catalog.versions", group = .Catalog, label = clispec.LABEL_VERSIONS,
+		syntax = clispec.PREFIX + clispec.USAGE_VERSIONS, example = clispec.PREFIX + clispec.EXAMPLE_VERSIONS, example2 = clispec.PREFIX + clispec.EXAMPLE2_VERSIONS,
+		effect = {.Reads_Store}, effect_in = clispec.EFFECT_VERSIONS, grant = .None, condition = "CAT; " + clispec.RIGHT_READ + " right",
+		offline = CAT_OFFLINE, limit = clispec.LIMIT_PAGE, result = .Json,
+	},
+	.Catalog_Show = {
+		op = .Catalog_Show, id = "noko.workflow.catalog.show", group = .Catalog, label = clispec.LABEL_SHOW,
+		syntax = clispec.PREFIX + clispec.USAGE_SHOW, example = clispec.PREFIX + clispec.EXAMPLE_SHOW,
+		effect = {.Reads_Store}, effect_in = clispec.EFFECT_SHOW, grant = .None, condition = "CAT; " + clispec.RIGHT_READ + " right",
+		offline = CAT_OFFLINE, limit = clispec.LIMIT_READ, result = .Json,
+	},
+	.Catalog_Export = {
+		op = .Catalog_Export, id = "noko.workflow.catalog.export", group = .Catalog, label = clispec.LABEL_EXPORT,
+		syntax = clispec.PREFIX + clispec.USAGE_EXPORT, example = clispec.PREFIX + clispec.EXAMPLE_EXPORT,
+		effect = {.Reads_Store}, effect_in = clispec.EFFECT_EXPORT, grant = .None, condition = "CAT; " + clispec.RIGHT_SOURCE + " rights",
+		offline = CAT_OFFLINE, limit = clispec.LIMIT_SOURCE, result = .Text,
+	},
+	.Catalog_Compare = {
+		op = .Catalog_Compare, id = "noko.workflow.catalog.compare", group = .Catalog, label = clispec.LABEL_COMPARE,
+		syntax = clispec.PREFIX + clispec.USAGE_COMPARE, example = clispec.PREFIX + clispec.EXAMPLE_COMPARE,
+		effect = {.Reads_Store}, effect_in = clispec.EFFECT_COMPARE, grant = .None, condition = "CAT; " + clispec.RIGHT_SOURCE + " rights",
+		offline = CAT_OFFLINE, limit = clispec.LIMIT_SOURCE, result = .Json,
+	},
+	.Catalog_Receipt = {
+		op = .Catalog_Receipt, id = "noko.workflow.catalog.receipt", group = .Catalog, label = clispec.LABEL_RECEIPT,
+		syntax = clispec.PREFIX + clispec.USAGE_RECEIPT, example = clispec.PREFIX + clispec.EXAMPLE_RECEIPT,
+		effect = {.Reads_Store}, effect_in = clispec.EFFECT_RECEIPT, grant = .None, condition = "CAT; " + clispec.RIGHT_READ + " right",
+		offline = CAT_OFFLINE, limit = clispec.LIMIT_READ, result = .Json,
+	},
+	.Catalog_Inspect = {
+		op = .Catalog_Inspect, id = "noko.workflow.catalog.inspect", group = .Catalog, label = clispec.LABEL_INSPECT,
+		syntax = clispec.PREFIX + clispec.USAGE_INSPECT, example = clispec.PREFIX + clispec.EXAMPLE_INSPECT,
+		effect = {.Reads_Store}, effect_in = clispec.EFFECT_INSPECT, grant = .None, condition = "CAT; " + clispec.RIGHT_READ + " right",
+		offline = CAT_OFFLINE, limit = clispec.LIMIT_READ, result = .Line,
+	},
+	.Catalog_Validate = {
+		op = .Catalog_Validate, id = "noko.workflow.catalog.validate", group = .Catalog, label = clispec.LABEL_VALIDATE,
+		syntax = clispec.PREFIX + clispec.USAGE_VALIDATE, example = clispec.PREFIX + clispec.EXAMPLE_VALIDATE,
+		effect = {.Reads_Store}, effect_in = clispec.EFFECT_VALIDATE, grant = .None, condition = "CAT; " + clispec.RIGHT_READ + " right",
+		offline = CAT_OFFLINE, limit = clispec.LIMIT_READ, result = .Line,
+	},
+	.Catalog_Run = {
+		op = .Catalog_Run, id = "noko.workflow.catalog.run", group = .Catalog, label = clispec.LABEL_RUN,
+		syntax = clispec.PREFIX + clispec.USAGE_RUN, example = clispec.PREFIX + clispec.EXAMPLE_RUN,
+		effect = {.Reads_Store}, effect_in = clispec.EFFECT_RUN, grant = .None, condition = "CAT; " + clispec.RIGHT_RUN,
+		offline = "noko workflow catalog inspect demo; noko workflow catalog --help", limit = clispec.LIMIT_RUN, result = .Report,
+	},
+	.Serve_Catalog = {
+		op = .Serve_Catalog, id = "noko.workflow.serve.catalog", group = .Catalog, label = "serve the catalog over loopback GraphQL, 12 fields",
+		syntax = "noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete]",
+		example = `noko workflow serve --catalog --once --read --source < "$TOKEN"`,
+		effect = {.Reads_Store, .Writes_Store, .Listens}, effect_in = "binds 127.0.0.1 only; changes need --author or --delete, none by default", grant = .Loopback,
+		condition = "CAT; 64-hex token on stdin, bearer on each request; at least one right flag, --source needs --read; no init or run field",
+		offline = "noko workflow serve --catalog --help; the file server stays noko workflow serve FILE", limit = "one request at a time, 64 requests, 60 seconds", result = .Stream,
+	},
+	.Knowledge_Create = {
+		op = .Knowledge_Create, id = "noko.knowledge.create", group = .Knowledge, label = "create a note from bounded Markdown",
+		syntax = "noko knowledge create SCOPE ID --actor user --version V --revision 0 CONSENT (--file ABS | --stdin) [--tag CLASS:VALUE]... [--output text|json]",
+		example = `noko knowledge create --store "$STORE" --library lib --notebook book --topicless 7 --actor user --version 0 --revision 0 --confirm create user 7 lib book topicless 0 0 --file "$NOTE"`,
+		effect = {.Reads_Local, .Reads_Store, .Writes_Store}, effect_in = "after admission reads one Markdown file or stdin, then writes the store once", grant = .Store_Write,
+		condition = "private STORE; CONSENT equal to the command; V the current store version; ID unused and chosen by you",
+		offline = `noko knowledge list --store "$STORE" --library lib --notebook book --topicless; noko knowledge --help`, limit = "16 MiB NUL-free UTF-8, 64 tags", result = .Report,
+	},
+	.Knowledge_Show = {
+		op = .Knowledge_Show, id = "noko.knowledge.show", group = .Knowledge, label = "show a note's metadata, tags and attachments",
+		syntax = "noko knowledge show SCOPE ID [--output text|json]",
+		example = `noko knowledge show --store "$STORE" --library lib --notebook book --topicless 7 --output json`,
+		effect = {.Reads_Store}, effect_in = "reads the store, never the body", grant = .None, condition = "private STORE; absent, hidden and deleted notes look the same",
+		offline = "itself; noko knowledge --help", limit = "one note in the exact scope", result = .Report,
+	},
+	.Knowledge_Export = {
+		op = .Knowledge_Export, id = "noko.knowledge.export", group = .Knowledge, label = "write a note's Markdown unchanged to stdout",
+		syntax = "noko knowledge export SCOPE ID --revision R --raw-stdout",
+		example = `noko knowledge export --store "$STORE" --library lib --notebook book --topicless 7 --revision 1 --raw-stdout > "$OUT"`,
+		effect = {.Reads_Store}, effect_in = "reads the store, writes only raw bytes to stdout", grant = .None, condition = "stdout is not a terminal; R is the current revision",
+		offline = `noko knowledge show --store "$STORE" --library lib --notebook book --topicless 7; noko knowledge --help`, limit = "16 MiB; no output path option", result = .Stream,
+	},
+	.Knowledge_List = {
+		op = .Knowledge_List, id = "noko.knowledge.list", group = .Knowledge, label = "list notes of one scope and report the store version",
+		syntax = "noko knowledge list SCOPE [--after ID] [--limit N] [--output text|json]",
+		example = `noko knowledge list --store "$STORE" --library lib --notebook book --topic "東京" --limit 20 --output json`,
+		effect = {.Reads_Store}, effect_in = "reads titles and revisions, never bodies", grant = .None, condition = "private STORE; always prints the version V for a first write",
+		offline = "itself; noko knowledge --help", limit = "N is 1..100, default 20; ascending IDs; continuation as next", result = .Report,
+	},
+	.Knowledge_Find = {
+		op = .Knowledge_Find, id = "noko.knowledge.find", group = .Knowledge, label = "find the first note whose title slug matches",
+		syntax = "noko knowledge find SCOPE --title TEXT [--output text|json]",
+		example = `noko knowledge find --store "$STORE" --library lib --notebook book --topicless --title "Weekly plan"`,
+		effect = {.Reads_Store}, effect_in = "reads titles in the scope", grant = .None, condition = "title only: no body, ranked or indexed search",
+		offline = "itself; noko knowledge --help", limit = "TEXT up to 1024 bytes", result = .Report,
+	},
+	.Knowledge_Edit = {
+		op = .Knowledge_Edit, id = "noko.knowledge.edit", group = .Knowledge, label = "replace a note's Markdown, tags kept unless replaced or cleared",
+		syntax = "noko knowledge edit SCOPE ID --actor user --version V --revision R CONSENT (--file ABS | --stdin) [--tag CLASS:VALUE]... | --clear-tags [--output text|json]",
+		example = `noko knowledge edit --store "$STORE" --library lib --notebook book --topicless 7 --actor user --version 1 --revision 1 --confirm edit user 7 lib book topicless 1 1 --stdin < "$NOTE"`,
+		effect = {.Reads_Local, .Reads_Store, .Writes_Store}, effect_in = "after admission reads one Markdown file or stdin, then writes the store once", grant = .Store_Write,
+		condition = "private STORE; CONSENT equal to the command; V and R current; the topic cannot move",
+		offline = `noko knowledge show --store "$STORE" --library lib --notebook book --topicless 7; noko knowledge --help`, limit = "16 MiB NUL-free UTF-8, 64 tags", result = .Report,
+	},
+	.Knowledge_Attach = {
+		op = .Knowledge_Attach, id = "noko.knowledge.attach", group = .Knowledge, label = "attach immutable bytes to a note",
+		syntax = "noko knowledge attach SCOPE ID --actor user --version V --revision R CONSENT --media-type TYPE/SUBTYPE (--file ABS | --stdin) [--output text|json]",
+		example = `noko knowledge attach --store "$STORE" --library lib --notebook book --topicless 7 --actor user --version 2 --revision 2 --confirm attach user 7 lib book topicless 2 2 --media-type image/png --file "$IMAGE"`,
+		effect = {.Reads_Local, .Reads_Store, .Writes_Store}, effect_in = "after admission reads one file or stdin, stores the object, then writes the store once", grant = .Store_Write,
+		condition = "private STORE; CONSENT equal to the command; V and R current; the same bytes again change nothing",
+		offline = `noko knowledge show --store "$STORE" --library lib --notebook book --topicless 7; noko knowledge --help`, limit = "32 MiB, media type up to 128 bytes", result = .Report,
+	},
+	.Knowledge_Read_Attachment = {
+		op = .Knowledge_Read_Attachment, id = "noko.knowledge.read-attachment", group = .Knowledge, label = "write verified attachment bytes unchanged to stdout",
+		syntax = "noko knowledge read-attachment SCOPE ID --revision R --digest HEX --raw-stdout",
+		example = `noko knowledge read-attachment --store "$STORE" --library lib --notebook book --topicless 7 --revision 3 --digest "$DIGEST" --raw-stdout > "$OUT"`,
+		effect = {.Reads_Store}, effect_in = "reads the store, writes only raw bytes to stdout", grant = .None, condition = "stdout is not a terminal; HEX is 64 lowercase digits listed by show; R current",
+		offline = `noko knowledge show --store "$STORE" --library lib --notebook book --topicless 7; noko knowledge --help`, limit = "32 MiB; no output path option", result = .Stream,
+	},
+	.Knowledge_Link = {
+		op = .Knowledge_Link, id = "noko.knowledge.link", group = .Knowledge, label = "link a note to a peer note in the same scope",
+		syntax = "noko knowledge link SCOPE ID PEER --actor user --version V --revision R --peer-revision P CONSENT [--output text|json]",
+		example = `noko knowledge link --store "$STORE" --library lib --notebook book --topicless 7 8 --actor user --version 3 --revision 3 --peer-revision 1 --confirm link user 7 lib book topicless 3 3 PEER 8`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "writes one directed edge to the store", grant = .Store_Write,
+		condition = "private STORE; CONSENT with PEER equal to the command; both revisions current",
+		offline = `noko knowledge related --store "$STORE" --library lib --notebook book --topicless 7; noko knowledge --help`, limit = "distinct readable peer; repeating a link changes nothing", result = .Report,
+	},
+	.Knowledge_Related = {
+		op = .Knowledge_Related, id = "noko.knowledge.related", group = .Knowledge, label = "list outgoing links to notes you can read",
+		syntax = "noko knowledge related SCOPE ID [--output text|json]",
+		example = `noko knowledge related --store "$STORE" --library lib --notebook book --topicless 7`,
+		effect = {.Reads_Store}, effect_in = "reads the store", grant = .None, condition = "unreadable peers are left out",
+		offline = "itself; noko knowledge --help", limit = "outgoing edges only", result = .Report,
+	},
+	.Knowledge_Delete = {
+		op = .Knowledge_Delete, id = "noko.knowledge.delete", group = .Knowledge, label = "permanently retire a note and its links",
+		syntax = "noko knowledge delete SCOPE ID --actor user --version V --revision R CONSENT [--output text|json]",
+		example = `noko knowledge delete --store "$STORE" --library lib --notebook book --topicless 7 --actor user --version 4 --revision 4 --confirm delete user 7 lib book topicless 4 4`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "removes the note, its edges and bindings; the ID is never reused", grant = .Store_Write,
+		condition = "private STORE; CONSENT equal to the command; V and R current",
+		offline = `noko knowledge show --store "$STORE" --library lib --notebook book --topicless 7; noko knowledge --help`, limit = "permanent", result = .Report,
+	},
+	.Search = {
+		op = .Search, id = "noko.search", group = .Search, label = "search committed tasks, comments and notes in stores you name",
+		syntax = "noko search [--board DIR --board-topic SLUG] [--knowledge DIR (--note-scope LIB BOOK TOPIC | --note-scope-none LIB BOOK)] [--scope all|tasks|comments|notes] [--topic NAME | --topicless] [--mode literal|word] [--limit N] [--output text|json] [--] QUERY...",
+		example = `noko search --board "$BOARD" --board-topic ops --scope tasks quartzneedle`,
+		example2 = `noko search --board "$BOARD" --board-topic ops --knowledge "$KNOWLEDGE" --note-scope lib book ops --output json -- -quartzneedle`,
+		effect = {.Reads_Store}, effect_in = "reads the named private store directories under shared locks; writes nothing, no network", grant = .None,
+		condition = "private BOARD and KNOWLEDGE directories, exactly one binding per source the scope needs",
+		offline = "itself; noko search --help", limit = "query 1..4096 bytes, limit 1..50, local lexical coverage only", result = .Report,
+	},
 }
 
 // Number of shipped entries.
@@ -293,19 +652,63 @@ count :: proc "contextless" () -> int {
 }
 
 // Entry by position, by value. ok is false for any index out of range.
+// Document operations are a projection of the connector catalog, the only
+// production source of their IDs, usage text, effects and limits.
 at :: proc "contextless" (index: int) -> (e: Entry, ok: bool) {
 	if index < 0 || index >= len(Operation) {
 		return {}, false
 	}
-	return TABLE[Operation(index)], true
+	op := Operation(index)
+	if op >= .Document_Detect {
+		return project(op, index - int(Operation.Document_Detect))
+	}
+	return TABLE[op], true
+}
+
+@(private)
+project :: proc "contextless" (op: Operation, position: int) -> (e: Entry, ok: bool) {
+	d, found := catalog.at(position)
+	if !found {
+		return {}, false
+	}
+	// A catalog effect or scope this registry cannot name is never listed.
+	effects: Effects
+	for f in d.effect {
+		#partial switch f {
+		case .Reads_Local:
+			effects += {.Reads_Local}
+		case:
+			return {}, false
+		}
+	}
+	return Entry {
+			op = op,
+			id = d.id,
+			group = .Document,
+			label = d.label,
+			syntax = d.syntax,
+			example = d.example,
+			effect = effects,
+			effect_in = d.effect_in,
+			grant = .Read_Directory,
+			condition = d.authorization,
+			offline = d.offline,
+			limit = d.limit,
+			result = .Json,
+		}, true
+}
+
+// Shipped entries projected from the catalog.
+document_count :: proc "contextless" () -> int {
+	return catalog.count()
 }
 
 // Exact, byte-for-byte match of the qualified ID. Prefixes, case variants,
 // labels and empty keys miss.
 lookup :: proc "contextless" (qualified_id: string) -> (e: Entry, ok: bool) {
-	for op in Operation {
-		if TABLE[op].id == qualified_id {
-			return TABLE[op], true
+	for i in 0 ..< count() {
+		if entry, found := at(i); found && entry.id == qualified_id {
+			return entry, true
 		}
 	}
 	return {}, false

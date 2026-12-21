@@ -131,7 +131,7 @@ w_escaped :: proc(w: ^Writer, data: []u8) {
 // Output bound of design section 8.3.
 output_limit :: proc "contextless" (command: Command, selected: u32, max_text_bytes: u64) -> int {
 	switch command {
-	case .Info, .None:
+	case .Info, .Outline, .None: // outline: outline_output_limit
 		return 256
 	case .Pages:
 		return 256 + 96 * int(selected)

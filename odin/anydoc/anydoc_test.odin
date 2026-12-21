@@ -1,0 +1,515 @@
+#+test
+package anydoc
+
+import "core:fmt"
+import "core:strconv"
+import "core:strings"
+import "core:testing"
+
+VECTORS :: #load("proofs/vectors.txt", string)
+
+@(private = "file")
+bytes_of :: proc(s: string) -> []u8 {
+	return transmute([]u8)s
+}
+
+// Convert `input` into a fresh buffer of `cap` bytes with a generous budget.
+@(private = "file")
+conv :: proc(f: Format, input: string, cap: int) -> (out: string, r: Convert_Result) {
+	buf := make([]u8, cap, context.temp_allocator)
+	b: Budget
+	r = convert_textual(f, transmute([]u8)input, buf, &b, DEFAULT_LIMITS)
+	if r.failure != .None {return "", r}
+	return string(buf[:r.length]), r
+}
+
+@(private = "file")
+expect_conv :: proc(t: ^testing.T, f: Format, input, want: string, loc := #caller_location) {
+	got, r := conv(f, input, 1 << 16)
+	testing.expect_value(t, r.failure, Failure.None, loc)
+	testing.expect_value(t, got, want, loc)
+	testing.expect(t, !r.truncated, "unexpected truncation", loc = loc)
+}
+
+@(private = "file")
+expect_fail :: proc(t: ^testing.T, f: Format, input: string, want: Failure, loc := #caller_location) {
+	_, r := conv(f, input, 1 << 16)
+	testing.expect_value(t, r.failure, want, loc)
+}
+
+@(test)
+csv_vectors :: proc(t: ^testing.T) {
+	expect_conv(t, .Csv, "name,value\nalpha,42\n", "| name | value |\n| --- | --- |\n| alpha | 42 |")
+	expect_conv(t, .Csv, "a,b", "| a | b |\n| --- | --- |")
+	expect_conv(t, .Csv, "", "")
+	expect_conv(t, .Csv, "\xEF\xBB\xBF", "")
+	expect_conv(t, .Csv, "a\n", "| a |\n| --- |")
+	expect_conv(t, .Csv, "a,b,c\n1\n", "| a | b | c |\n| --- | --- | --- |\n| 1 |  |  |")
+	expect_conv(t, .Csv, "a,\n", "| a |  |\n| --- | --- |")
+	expect_conv(t, .Csv, "a\n\nb\n", "| a |\n| --- |\n|  |\n| b |")
+	expect_conv(t, .Csv, "\"x|y\",\"p\\q\"\n", "| x\\|y | p\\\\q |\n| --- | --- |")
+	expect_conv(t, .Csv, "\"a\nb\",c\n", "| a<br>b | c |\n| --- | --- |")
+	expect_conv(t, .Csv, "\"say \"\"hi\"\"\",z", "| say \"hi\" | z |\n| --- | --- |")
+	expect_conv(t, .Csv, "\"\",x\n", "|  | x |\n| --- | --- |")
+	expect_conv(t, .Csv, "名前,値\n日本語,42\n", "| 名前 | 値 |\n| --- | --- |\n| 日本語 | 42 |")
+	expect_conv(t, .Csv, "\xEF\xBB\xBFa,b\r\n1,2\r", "| a | b |\n| --- | --- |\n| 1 | 2 |")
+	expect_conv(t, .Csv, "a,b\r1,2\r\n", "| a | b |\n| --- | --- |\n| 1 | 2 |")
+	expect_conv(t, .Csv, "\"a\r\nb\"\n", "| a<br>b |\n| --- |")
+}
+
+@(test)
+csv_malformed :: proc(t: ^testing.T) {
+	expect_fail(t, .Csv, "a\"b\n", .Malformed)
+	expect_fail(t, .Csv, "\"a\"b\n", .Malformed)
+	expect_fail(t, .Csv, "\"abc", .Malformed)
+	expect_fail(t, .Csv, "\"abc\"\"", .Malformed)
+	expect_fail(t, .Csv, "a\x01\n", .Malformed)
+	expect_fail(t, .Csv, "a\x00", .Malformed)
+	expect_fail(t, .Csv, "a\x7f", .Malformed)
+	expect_fail(t, .Csv, "a\xc2\x85", .Malformed)
+	expect_fail(t, .Csv, "a\xff", .Malformed)
+	expect_fail(t, .Csv, "a,\xe6\x97", .Malformed) // truncated multibyte
+	expect_fail(t, .Csv, "\xC0\xAF", .Malformed) // overlong
+	expect_fail(t, .Csv, "\xed\xa0\x80", .Malformed) // encoded surrogate
+}
+
+@(test)
+text_vectors :: proc(t: ^testing.T) {
+	expect_conv(t, .Text, "line1\r\nline2\rline3\n", "line1\nline2\nline3\n")
+	expect_conv(t, .Markdown, "\xEF\xBB\xBF# 日本語\n\n- a\t|b\n", "# 日本語\n\n- a\t|b\n")
+	expect_conv(t, .Text, "no final newline", "no final newline")
+	expect_conv(t, .Text, "", "")
+	expect_conv(t, .Text, "  keep  spaces  ", "  keep  spaces  ")
+	expect_fail(t, .Text, "a\x1b[0m", .Malformed)
+	expect_fail(t, .Text, "a\x0c", .Malformed)
+	expect_fail(t, .Markdown, "\xf0\x9f\x98", .Malformed)
+	expect_fail(t, .Text, "ok\xE6\x97", .Malformed)
+}
+
+@(test)
+truncation_is_scalar_exact :: proc(t: ^testing.T) {
+	got, r := conv(.Text, "aéz", 2)
+	testing.expect_value(t, got, "a")
+	testing.expect(t, r.truncated)
+	got, r = conv(.Text, "aéz", 3)
+	testing.expect_value(t, got, "aé")
+	testing.expect(t, r.truncated)
+	got, r = conv(.Text, "aé", 3)
+	testing.expect_value(t, got, "aé")
+	testing.expect(t, !r.truncated)
+	// A later smaller scalar never resumes after one misses.
+	got, r = conv(.Text, "a€x", 3)
+	testing.expect_value(t, got, "a")
+	testing.expect(t, r.truncated)
+	// Emoji cut at every byte count publishes nothing until the whole scalar fits.
+	for cap in 0 ..< 4 {
+		got, r = conv(.Text, "😀", cap)
+		testing.expect_value(t, got, "")
+		testing.expect(t, r.truncated)
+	}
+	got, r = conv(.Text, "😀", 4)
+	testing.expect_value(t, got, "😀")
+	testing.expect(t, !r.truncated)
+	// Malformed tail after a full prefix is still rejected.
+	_, r = conv(.Text, "abc\xe6\x97", 2)
+	testing.expect_value(t, r.failure, Failure.Malformed)
+	// Charged bytes cover what was written even when conversion fails later.
+	_, r = conv(.Csv, "a,b\n\"x", 1 << 10)
+	testing.expect_value(t, r.failure, Failure.Malformed)
+	testing.expect_value(t, r.charged, 0) // pass one failed before any rendering
+}
+
+@(test)
+csv_truncation_and_sparse_width :: proc(t: ^testing.T) {
+	got, r := conv(.Csv, "name,value\nalpha,42\n", 16)
+	testing.expect(t, r.truncated)
+	testing.expect_value(t, got, "| name | value |")
+	// Wide sparse record: one million commas must not render a million cells.
+	wide := strings.repeat(",", 1_000_000, context.temp_allocator)
+	buf := make([]u8, 64, context.temp_allocator)
+	b: Budget
+	r = convert_textual(.Csv, transmute([]u8)wide, buf, &b, DEFAULT_LIMITS)
+	testing.expect_value(t, r.failure, Failure.None)
+	testing.expect(t, r.truncated)
+	testing.expect(t, r.length <= 64)
+	testing.expect(t, b.work <= 2 * 1_000_000 + 64)
+	// A malformed quote after the truncation point is found by pass one.
+	_, r = conv(.Csv, fmt.tprintf("%s\n\"x", strings.repeat("a,", 1000, context.temp_allocator)), 8)
+	testing.expect_value(t, r.failure, Failure.Malformed)
+}
+
+@(test)
+work_budget_is_enforced :: proc(t: ^testing.T) {
+	buf := make([]u8, 64, context.temp_allocator)
+	l := DEFAULT_LIMITS
+	l.work = 9
+	b: Budget
+	r := convert_textual(.Text, bytes_of("0123456789"), buf, &b, l)
+	testing.expect_value(t, r.failure, Failure.Limit)
+	testing.expect_value(t, b.work, u64(0))
+	l.work = 10
+	r = convert_textual(.Text, bytes_of("0123456789"), buf, &b, l)
+	testing.expect_value(t, r.failure, Failure.None)
+	testing.expect_value(t, b.work, u64(10))
+	r = convert_textual(.Text, bytes_of("x"), buf, &b, l)
+	testing.expect_value(t, r.failure, Failure.Limit)
+}
+
+@(test)
+rtf_vectors :: proc(t: ^testing.T) {
+	sample := "{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}{\\colortbl;\\red255\\green0\\blue0;}{\\stylesheet{\\s0 hidden;}}{\\info{\\title Secret}}{\\*\\generator Hidden;}Caf\\'e9 and \\u9731? \\uc2\\u233?? end\\par Second line}"
+	expect_conv(t, .Rtf, sample, "Café and ☃ é end\nSecond line")
+	expect_conv(t, .Rtf, "{\\rtf1 Hello}", "Hello")
+	expect_conv(t, .Rtf, "{\\rtf1\\u-10179?\\u-8704? x}", "😀 x")
+	expect_conv(t, .Rtf, "{\\rtf1 \\par  Hi  \\par }", "Hi")
+	expect_conv(t, .Rtf, "{\\rtf1 caf\\'e9 \\'80}", "café €")
+	expect_conv(t, .Rtf, "{\\rtf1\\uc0\\u233}", "é")
+	expect_conv(t, .Rtf, "{\\rtf1 a\\{b\\}c\\\\d}", "a{b}c\\d")
+	expect_conv(t, .Rtf, "{\\rtf1 a\r\nb\\tab c}\r\n", "ab\tc")
+	expect_conv(t, .Rtf, "{\\rtf1\\u26085?\\u26412?\\u-30050?}", "日本語")
+	expect_conv(t, .Rtf, "{\\rtf1{\\*\\ignored hidden}shown}", "shown")
+	expect_conv(t, .Rtf, "{\\rtf1 {\\pict deadbeef}x}", "x")
+	expect_conv(t, .Rtf, "{\\rtf1\\ansicpg1252 x}", "x")
+}
+
+@(test)
+rtf_malformed :: proc(t: ^testing.T) {
+	bad := [?]string {
+		"{\\rtf1 abc", // unclosed
+		"{\\rtf1 a}}", // extra close
+		"{\\rtf1 a} trailing",
+		"{\\rtf1\\bin5 abcde}",
+		"{\\rtf1\\u55357? x}", // unpaired high
+		"{\\rtf1\\u-8704? x}", // lone low
+		"{\\rtf1\\u-10179?\\u65 x}", // high then non-low
+		"{\\rtf1\\u32768? x}", // out of i16
+		"{\\rtf1\\u99999999999 x}", // overflow
+		"{\\rtf1\\'zz}",
+		"{\\rtf1\\'4}",
+		"{\\rtf1\\'81}", // undefined cp1252
+		"{\\rtf1\\u233}", // incomplete fallback
+		"{\\rtf1\\mac x}",
+		"{\\rtf1\\ansicpg932 x}",
+		"{\\rtf Hello}", // not rtf1
+		"{\\rtf12 x}",
+		"plain text",
+		"{\\rtf1 a\\",
+		"{\\rtf1\\u1? \\u0 x}", // control scalar U+0000
+		"{\\rtf1\\uc256 x}",
+		"{\\rtf1 \x01}",
+	}
+	for s in bad {expect_fail(t, .Rtf, s, .Malformed)}
+	// Depth: 128 groups open, a 129th is refused.
+	ok := strings.concatenate({"{\\rtf1", strings.repeat("{", 127, context.temp_allocator), "x", strings.repeat("}", 128, context.temp_allocator)}, context.temp_allocator)
+	expect_conv(t, .Rtf, ok, "x")
+	deep := strings.concatenate({"{\\rtf1", strings.repeat("{", 128, context.temp_allocator), "x", strings.repeat("}", 129, context.temp_allocator)}, context.temp_allocator)
+	expect_fail(t, .Rtf, deep, .Malformed)
+	// Unsupported kinds never become plaintext.
+	expect_fail(t, .Pdf, "%PDF-1.7", .Unsupported)
+	expect_fail(t, .Unknown, "hello", .Unsupported)
+}
+
+@(test)
+rtf_truncation_validates_tail :: proc(t: ^testing.T) {
+	got, r := conv(.Rtf, "{\\rtf1 abcdef}", 3)
+	testing.expect_value(t, got, "abc")
+	testing.expect(t, r.truncated)
+	_, r = conv(.Rtf, "{\\rtf1 abcdef\\'zz}", 3)
+	testing.expect_value(t, r.failure, Failure.Malformed)
+	// Trailing whitespace that fills the sink is trimmed and is not a truncation.
+	got, r = conv(.Rtf, "{\\rtf1 ab      }", 4)
+	testing.expect_value(t, got, "ab")
+	testing.expect(t, !r.truncated)
+}
+
+@(test)
+pdf_page_text :: proc(t: ^testing.T) {
+	buf: [64]u8
+	s := Sink {
+		buf    = buf[:],
+		active = true,
+	}
+	p1 := [?]u16{'H', 'i', '\r', '\n'}
+	p2 := [?]u16{'Y', 'o', ' ', 0xD83D, 0xDE00, ' '}
+	testing.expect_value(t, pdf_append_page(&s, p1[:], true), Failure.None)
+	testing.expect_value(t, pdf_append_page(&s, p2[:], false), Failure.None)
+	testing.expect_value(t, string(buf[:s.len]), "Hi\nYo 😀")
+	bad := [?]u16{'a', 0xD83D}
+	testing.expect_value(t, pdf_append_page(&s, bad[:], false), Failure.Malformed)
+	lone := [?]u16{0xDE00}
+	testing.expect_value(t, pdf_append_page(&s, lone[:], true), Failure.Malformed)
+	ctl := [?]u16{'a', 0x0085}
+	testing.expect_value(t, pdf_append_page(&s, ctl[:], true), Failure.Malformed)
+}
+
+@(test)
+detect_vectors :: proc(t: ^testing.T) {
+	Case :: struct {
+		name: string,
+		head: string,
+		want: Format,
+		fail: Failure,
+	}
+	cases := [?]Case {
+		{"a.csv", "a,b", .Csv, .None},
+		{"A.CSV", "a,b", .Csv, .None},
+		{"a.txt", "x", .Text, .None},
+		{"a.md", "x", .Markdown, .None},
+		{"a.MarkDown", "x", .Markdown, .None},
+		{"a.rtf", "x", .Rtf, .None},
+		{"a.pdf", "x", .Pdf, .None},
+		{"a.txt", "%PDF-1.7", .Pdf, .None}, // magic wins over suffix
+		{"a.csv", "{\\rtf1", .Rtf, .None},
+		{"a.csv", "PK\x03\x04", .Unknown, .Unsupported}, // ZIP
+		{"a.docx", "PK\x03\x04", .Unknown, .Unsupported},
+		{"a.txt", "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", .Unknown, .Unsupported}, // OLE
+		{"a.xlsx", "x", .Unknown, .Unsupported},
+		{"a.epub", "x", .Unknown, .Unsupported},
+		{"a.doc", "x", .Unknown, .Unsupported},
+		{"noext", "hello", .Unknown, .Unsupported}, // no plaintext fallback
+		{"trailing.", "hello", .Unknown, .Unsupported},
+		{"a.csv.bak", "hello", .Unknown, .Unsupported},
+		{".csv", "hello", .Csv, .None},
+	}
+	for c in cases {
+		f, fail := detect(c.name, transmute([]u8)c.head)
+		testing.expect_value(t, f, c.want)
+		testing.expect_value(t, fail, c.fail)
+	}
+	testing.expect(t, !magic_matches(.Pdf, bytes_of("hello")))
+	testing.expect(t, !magic_matches(.Rtf, bytes_of("{\\rtf Hello}")))
+	testing.expect(t, magic_matches(.Rtf, bytes_of("{\\rtf1}")))
+}
+
+@(test)
+admit_batches :: proc(t: ^testing.T) {
+	good := [?]string{"a.csv", "日本語.txt", "x y.md"}
+	mk :: proc(list: []string) -> Request {
+		return Request{operation = .Convert, policy = .Stop, limits = DEFAULT_LIMITS, names = list}
+	}
+	r := mk(good[:])
+	testing.expect_value(t, admit(&r, true), Reject.None)
+	testing.expect_value(t, admit(&r, false), Reject.No_Grant)
+	testing.expect_value(t, admit(nil, true), Reject.No_Grant)
+	r.operation = Operation(9)
+	testing.expect_value(t, admit(&r, true), Reject.Bad_Operation)
+	r = mk(good[:])
+	r.policy = Policy(7)
+	testing.expect_value(t, admit(&r, true), Reject.Bad_Policy)
+	r = mk(good[:])
+	for bit in Override {
+		r.overrides = {bit}
+		testing.expect_value(t, admit(&r, true), Reject.Override)
+	}
+	r.overrides = transmute(Overrides)u8(0x80) // unknown tag
+	testing.expect_value(t, admit(&r, true), Reject.Override)
+	r = mk(good[:])
+	// Limits: every field must be positive and at most its ceiling (inclusive).
+	mutate :: proc(req: ^Request, field: int, value: u64) {
+		lim := &req.limits
+		switch field {
+		case 0:
+			lim.documents = value
+		case 1:
+			lim.input_bytes = value
+		case 2:
+			lim.markdown_bytes = value
+		case 3:
+			lim.batch_input_bytes = value
+		case 4:
+			lim.batch_output_bytes = value
+		case 5:
+			lim.work = value
+		case 6:
+			lim.reads = value
+		}
+	}
+	ceil := CEILING_LIMITS
+	ceilings := [7]u64{ceil.documents, ceil.input_bytes, ceil.markdown_bytes, ceil.batch_input_bytes, ceil.batch_output_bytes, ceil.work, ceil.reads}
+	for field in 0 ..< 7 {
+		r = mk(good[:])
+		mutate(&r, field, 0)
+		testing.expect_value(t, admit(&r, true), Reject.Bad_Limits)
+		mutate(&r, field, ceilings[field] + 1)
+		testing.expect_value(t, admit(&r, true), Reject.Bad_Limits)
+		mutate(&r, field, max(u64))
+		testing.expect_value(t, admit(&r, true), Reject.Bad_Limits)
+		mutate(&r, field, ceilings[field])
+		testing.expect_value(t, admit(&r, true), Reject.None)
+	}
+	// Count.
+	r = mk(nil)
+	testing.expect_value(t, admit(&r, true), Reject.Bad_Count)
+	r = mk(good[:])
+	r.limits.documents = 2
+	testing.expect_value(t, admit(&r, true), Reject.Bad_Count)
+	// Names: any invalid or repeated entry rejects the whole batch, even the last.
+	bad_names := [?]string{"", ".", "..", "a/b", "/abs", "a:b", "a\x00b", "a\nb", "a\x7fb", "\xff", "a\xc2\x85", strings.repeat("x", 256, context.temp_allocator)}
+	for bad in bad_names {
+		pair := [?]string{"fine.csv", bad}
+		r = mk(pair[:])
+		testing.expect_value(t, admit(&r, true), Reject.Bad_Name)
+	}
+	long := [?]string{strings.repeat("x", 255, context.temp_allocator)}
+	r = mk(long[:])
+	testing.expect_value(t, admit(&r, true), Reject.None)
+	dup := [?]string{"a.csv", "b.csv", "a.csv"}
+	r = mk(dup[:])
+	testing.expect_value(t, admit(&r, true), Reject.Duplicate_Name)
+}
+
+@(test)
+boundary_vectors :: proc(t: ^testing.T) {
+	seen := 0
+	rest := VECTORS
+	for line in strings.split_lines_iterator(&rest) {
+		text := strings.trim_space(line)
+		if len(text) == 0 || text[0] == '#' {continue}
+		f := strings.fields(text, context.temp_allocator)
+		switch f[0] {
+		case "charge":
+			cap, _ := strconv.parse_u64_maybe_prefixed(f[1])
+			used, _ := strconv.parse_u64_maybe_prefixed(f[2])
+			n, _ := strconv.parse_u64_maybe_prefixed(f[3])
+			want_ok := f[4] == "true"
+			want_used, _ := strconv.parse_u64_maybe_prefixed(f[5])
+			got := charge(&used, cap, n)
+			testing.expectf(t, got == want_ok && used == want_used, "vector %q", text)
+		case "read":
+			mode, _ := strconv.parse_u64_maybe_prefixed(f[1])
+			uid, _ := strconv.parse_u64_maybe_prefixed(f[2])
+			euid, _ := strconv.parse_u64_maybe_prefixed(f[3])
+			links, _ := strconv.parse_u64_maybe_prefixed(f[4])
+			dev, _ := strconv.parse_u64_maybe_prefixed(f[5])
+			dir_dev, _ := strconv.parse_u64_maybe_prefixed(f[6])
+			size, _ := strconv.parse_i64_maybe_prefixed(f[7])
+			item_cap, _ := strconv.parse_u64_maybe_prefixed(f[8])
+			batch_cap, _ := strconv.parse_u64_maybe_prefixed(f[9])
+			batch_used, _ := strconv.parse_u64_maybe_prefixed(f[10])
+			facts := File_Facts {
+				mode       = u32(mode),
+				uid        = u32(uid),
+				euid       = u32(euid),
+				links      = links,
+				device     = dev,
+				dir_device = dir_dev,
+				size       = size,
+			}
+			l := DEFAULT_LIMITS
+			l.input_bytes = item_cap
+			l.batch_input_bytes = batch_cap
+			got := admit_read(facts, l, Budget{input = batch_used})
+			testing.expectf(t, fmt.tprint(got) == f[11], "vector %q got %v", text, got)
+		case:
+			testing.expectf(t, false, "unknown vector %q", text)
+		}
+		seen += 1
+	}
+	testing.expect(t, seen >= 30)
+}
+
+@(test)
+directory_admission :: proc(t: ^testing.T) {
+	testing.expect(t, dir_ok({mode = 0o040700, uid = 5, euid = 5}))
+	testing.expect(t, !dir_ok({mode = 0o040750, uid = 5, euid = 5}))
+	testing.expect(t, !dir_ok({mode = 0o040705, uid = 5, euid = 5}))
+	testing.expect(t, !dir_ok({mode = 0o040500, uid = 5, euid = 5}))
+	testing.expect(t, !dir_ok({mode = 0o100600, uid = 5, euid = 5}))
+	testing.expect(t, !dir_ok({mode = 0o040700, uid = 6, euid = 5}))
+	testing.expect(t, !dir_ok({mode = 0o120700, uid = 5, euid = 5}))
+}
+
+@(test)
+output_allowance_uses_the_smaller_cap :: proc(t: ^testing.T) {
+	l := DEFAULT_LIMITS
+	l.markdown_bytes = 100
+	l.batch_output_bytes = 250
+	b: Budget
+	testing.expect_value(t, output_allowance(l, b), u64(100))
+	b.output = 200
+	testing.expect_value(t, output_allowance(l, b), u64(50))
+	b.output = 250
+	testing.expect_value(t, output_allowance(l, b), u64(0))
+	b.output = 9999 // beyond the cap never underflows
+	testing.expect_value(t, output_allowance(l, b), u64(0))
+	testing.expect_value(t, arena_bytes(l, 2), u64(200))
+	testing.expect_value(t, arena_bytes(l, 5), u64(250))
+}
+
+@(test)
+advance_policies :: proc(t: ^testing.T) {
+	poll :: Event{kind = .Poll}
+	// Pre-cancel: nothing starts.
+	s, e := advance(state_init(.Continue, 3), Event{kind = .Poll, cancel = true})
+	testing.expect_value(t, s.phase, Phase.Cancelled)
+	testing.expect_value(t, s.completed, u32(0))
+	testing.expect_value(t, e, Effect.Finished)
+	// Continue goes past a failure.
+	s, e = advance(state_init(.Continue, 2), poll)
+	testing.expect_value(t, e, Effect.Start_Item)
+	s, e = advance(s, Event{kind = .Commit_Failed})
+	testing.expect_value(t, s.phase, Phase.Idle)
+	testing.expect_value(t, e, Effect.Committed)
+	s, _ = advance(s, poll)
+	s, e = advance(s, Event{kind = .Commit_Ok})
+	testing.expect_value(t, s.phase, Phase.Done)
+	testing.expect_value(t, s.failed, u32(1))
+	testing.expect_value(t, s.succeeded, u32(1))
+	testing.expect_value(t, e, Effect.Finished)
+	// Stop commits the first error and ends.
+	s, _ = advance(state_init(.Stop, 3), poll)
+	s, e = advance(s, Event{kind = .Commit_Failed})
+	testing.expect_value(t, s.phase, Phase.Stopped)
+	testing.expect_value(t, s.completed, u32(1))
+	// Terminal states absorb everything.
+	before := s
+	for kind in Event_Kind {
+		for c in 0 ..< 2 {
+			s, e = advance(before, Event{kind = kind, cancel = c == 1})
+			testing.expect(t, s == before && e == .None)
+		}
+	}
+	// Completion beats a later cancel; cancel between items stops the suffix.
+	s, _ = advance(state_init(.Continue, 1), poll)
+	s, _ = advance(s, Event{kind = .Commit_Ok})
+	s, _ = advance(s, Event{kind = .Poll, cancel = true})
+	testing.expect_value(t, s.phase, Phase.Done)
+	s, _ = advance(state_init(.Continue, 2), poll)
+	s, _ = advance(s, Event{kind = .Commit_Ok})
+	s, e = advance(s, Event{kind = .Poll, cancel = true})
+	testing.expect_value(t, s.phase, Phase.Cancelled)
+	testing.expect_value(t, s.completed, u32(1))
+	// Commit without a started item and a poll while busy are ignored.
+	s = state_init(.Continue, 2)
+	s, e = advance(s, Event{kind = .Commit_Ok})
+	testing.expect_value(t, e, Effect.None)
+	testing.expect_value(t, s.completed, u32(0))
+	s, _ = advance(s, poll)
+	s, e = advance(s, Event{kind = .Poll, cancel = true})
+	testing.expect_value(t, e, Effect.None)
+	testing.expect_value(t, s.phase, Phase.Busy)
+	// An empty batch is immediately complete.
+	s, e = advance(state_init(.Stop, 0), poll)
+	testing.expect_value(t, s.phase, Phase.Done)
+	// Completion beats cancel even when nothing was ever admitted.
+	s, e = advance(state_init(.Continue, 0), Event{kind = .Poll, cancel = true})
+	testing.expect_value(t, s.phase, Phase.Done)
+	testing.expect_value(t, e, Effect.Finished)
+}
+
+@(test)
+batch_ownership :: proc(t: ^testing.T) {
+	b, ok := batch_make(3, 128, context.allocator)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(b.items), 3)
+	testing.expect_value(t, len(b.arena), 128)
+	b.items[0].markdown = b.arena[0:4]
+	b.completed = 1
+	testing.expect_value(t, len(batch_results(b)), 1)
+	batch_release(&b)
+	testing.expect(t, b.items == nil && b.arena == nil)
+	batch_release(&b) // repeated release is harmless
+	z, ok2 := batch_make(-1, 0, context.allocator)
+	testing.expect(t, !ok2)
+	batch_release(&z)
+}

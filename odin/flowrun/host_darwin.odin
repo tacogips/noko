@@ -350,39 +350,15 @@ agent_job :: proc(job: ^Job, a: mem.Allocator) {
 		job_complete(job, .Timed_Out, nil)
 		return
 	}
-	idbuf: [20]u8
-	identity := adapter.Step_Identity {
-		workflow_execution_id = decimal(idbuf[:], rn.run_id),
-		step_id               = job.eff.step_id,
-		node_id               = job.eff.node_id,
-		execution_index       = job.eff.ticket.serial,
-	}
-	auth := adapter.authorize(identity, .Claude_Code, .Deny_All)
-	step := adapter.Step {
-		identity   = identity,
-		route      = .Claude_Code,
-		permission = .Deny_All,
-		model      = g.model,
-		prompt     = job.eff.input,
-		tools      = .NoTools,
-	}
-	env := [2]agent.Env_Entry{{"HOME", g.home}, {"PATH", CHILD_PATH}}
-	launch := adapter.Launch {
-		executable  = g.executable,
-		working_dir = g.working_dir,
-		env         = env[:],
-	}
-	limits := adapter.Limits {
-		deadline_ms      = remaining,
-		max_result_bytes = MAX_TEXT_BYTES,
-		max_stream_bytes = 1_048_576,
-		max_events       = 4096,
-	}
 	cancel := agent.Cancel {
 		ctx       = job,
 		requested = job_cancel_requested,
 	}
-	outcome := adapter.run_claude_step(step, &auth, launch, limits, {}, cancel, a)
+	outcome, launched := run_grant_step(job, g, job.eff, remaining, cancel, a)
+	if !launched {
+		job_complete(job, .Failed, nil)
+		return
+	}
 
 	status := map_outcome(&outcome)
 	if status == .Ok {
@@ -500,39 +476,15 @@ agent_job_run :: proc(rec: ^Agent_Rec) {
 		rec_complete(rec, .Timed_Out, nil)
 		return
 	}
-	idbuf: [20]u8
-	identity := adapter.Step_Identity {
-		workflow_execution_id = decimal(idbuf[:], job.owner.run_id),
-		step_id               = rec.effect.step_id,
-		node_id               = rec.effect.node_id,
-		execution_index       = rec.effect.ticket.serial,
-	}
-	auth := adapter.authorize(identity, .Claude_Code, .Deny_All)
-	step := adapter.Step {
-		identity   = identity,
-		route      = .Claude_Code,
-		permission = .Deny_All,
-		model      = g.model,
-		prompt     = rec.effect.input,
-		tools      = .NoTools,
-	}
-	env := [2]agent.Env_Entry{{"HOME", g.home}, {"PATH", CHILD_PATH}}
-	launch := adapter.Launch {
-		executable  = g.executable,
-		working_dir = g.working_dir,
-		env         = env[:],
-	}
-	limits := adapter.Limits {
-		deadline_ms      = remaining,
-		max_result_bytes = MAX_TEXT_BYTES,
-		max_stream_bytes = 1_048_576,
-		max_events       = 4096,
-	}
 	cancel := agent.Cancel {
 		ctx       = job,
 		requested = job_cancel_requested,
 	}
-	outcome := adapter.run_claude_step(step, &auth, launch, limits, {}, cancel, rec.a)
+	outcome, launched := run_grant_step(job, g, rec.effect, remaining, cancel, rec.a)
+	if !launched {
+		rec_complete(rec, .Failed, nil)
+		return
+	}
 	status := map_outcome(&outcome)
 	if status == .Ok {
 		rec_complete(rec, .Ok, bytes_of(outcome.result_text))

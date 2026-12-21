@@ -327,6 +327,10 @@ host_run :: proc(
 	cancel: agent.Cancel,
 	a: mem.Allocator,
 ) -> adapter.Step_Outcome {
+	if adapter.is_protocol_route(step.route) {
+		// No progress sink: the host reports one fixed status line afterwards.
+		return adapter.run_protocol_step(step, auth, limits, {}, cancel, a)
+	}
 	if step.route == .Codex {
 		if !codex_private_paths(launch.executable, launch.working_dir, launch.env[0].value) {
 			return adapter.Step_Outcome{reason = .Invalid_Working_Dir, category = .Invalid_Input}
@@ -359,6 +363,7 @@ process_main :: proc(argv: []string) -> int {
 		publish           = host_publish,
 		run               = host_run,
 		validate_codex    = codex_private_paths,
+		validate_protocol = adapter.validate_protocol_paths,
 	}
 	return execute(args, host, context.allocator)
 }

@@ -120,6 +120,174 @@ codex_model_valid :: proc(s: string) -> bool {
 	return len(s) > 0 && model_valid(s)
 }
 
+// Model grammar of the five protocol routes: nonempty, at most MAX_MODEL_BYTES,
+// components that start with an ASCII alphanumeric and continue with
+// alphanumerics or . _ - :, joined by slashes. Pi needs exactly one slash, an
+// ACP profile at most one. The defaults "pi", "muse" and "opencode" are refused
+// everywhere, so a concrete choice is always required.
+protocol_model_valid :: proc(route: Route, s: string) -> bool {
+	if !is_protocol_route(route) || len(s) == 0 || len(s) > MAX_MODEL_BYTES {
+		return false
+	}
+	if s == "pi" || s == "muse" || s == "opencode" {
+		return false
+	}
+	slashes := 0
+	component_start := true
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		alnum := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+		if ch == '/' {
+			if component_start {
+				return false
+			}
+			slashes += 1
+			component_start = true
+			continue
+		}
+		if component_start {
+			if !alnum {
+				return false
+			}
+			component_start = false
+		} else if !(alnum || ch == '.' || ch == '_' || ch == '-' || ch == ':') {
+			return false
+		}
+	}
+	if component_start {
+		return false
+	}
+	if route == .Pi_Rpc {
+		return slashes == 1
+	}
+	return slashes <= 1
+}
+
+// Admission of a protocol route, checks in order, first failure decides. Pure:
+// no allocation, no I/O, no driver call. Everything the child may see or do
+// comes from the grant; the Step only has to agree with it byte for byte.
+@(private)
+protocol_reason :: proc(
+	step: Step,
+	auth: ^Authorization,
+	launch: Launch,
+	limits: Limits,
+	cancel: agent.Cancel,
+	entry: bool,
+) -> Reason {
+	if !entry {
+		return .Unsupported_Route
+	}
+	g := auth.protocol
+	if !g.owned || g.route != step.route || auth.model_grant != "" {
+		return .Authorization_Mismatch
+	}
+	if step.permission == .Unspecified || auth.permission == .Unspecified {
+		return .Permission_Required
+	}
+	if step.permission != .Deny_All || auth.permission != .Deny_All {
+		return .Permission_Escalation
+	}
+	if step.tools != .NoTools {
+		return .Tools_Unavailable
+	}
+	// No effort of any kind (none included), system prompt, trust attestation or
+	// feature request exists on these routes.
+	if step.requested != {} || step.effort != .Unset || step.system_prompt != "" || launch.trusted_profile {
+		return .Unsupported_Feature
+	}
+	if !prompt_valid(step.prompt, "") {
+		return .Invalid_Prompt
+	}
+	if !protocol_model_valid(step.route, step.model) || !protocol_model_valid(step.route, g.model) {
+		return .Invalid_Model
+	}
+	if step.model != g.model {
+		return .Authorization_Mismatch
+	}
+	if launch.executable != g.executable || launch.working_dir != g.working_dir || launch.scratch_root != g.scratch_root {
+		return .Authorization_Mismatch
+	}
+	if len(launch.env) != 0 {
+		return .Environment_Not_Allowed
+	}
+	if !clean_abs(g.executable, MAX_WORKING_DIR_BYTES) || g.executable == g.working_dir || g.executable == g.scratch_root ||
+	   path_within(g.executable, g.working_dir) || path_within(g.executable, g.scratch_root) {
+		return .Invalid_Executable
+	}
+	if !clean_abs(g.working_dir, MAX_WORKING_DIR_BYTES) || !clean_abs(g.scratch_root, MAX_WORKING_DIR_BYTES) ||
+	   !paths_disjoint(g.scratch_root, g.working_dir) {
+		return .Invalid_Working_Dir
+	}
+	// Defense in depth: the same rule the argv decision applies, in one place.
+	if !protocol_paths_clean(g.executable, g.working_dir, g.scratch_root) {
+		return .Invalid_Working_Dir
+	}
+	if _, limits_ok := resolve_limits(limits); !limits_ok {
+		return .Invalid_Limits
+	}
+	if cancel.requested != nil && cancel.requested(cancel.ctx) {
+		return .Cancelled
+	}
+	return .None
+}
+
+// Pure path rule of a protocol grant: three clean bounded absolute paths, the
+// two directories disjoint and the launcher outside both.
+protocol_paths_clean :: proc(executable, working_dir, scratch_root: string) -> bool {
+	return clean_abs(executable, MAX_WORKING_DIR_BYTES) && clean_abs(working_dir, MAX_WORKING_DIR_BYTES) &&
+	       clean_abs(scratch_root, MAX_WORKING_DIR_BYTES) && paths_disjoint(working_dir, scratch_root) &&
+	       executable != working_dir && executable != scratch_root &&
+	       !path_within(executable, working_dir) && !path_within(executable, scratch_root)
+}
+
+// Which Miko driver carries a protocol route.
+Protocol_Driver :: enum u8 {
+	None,
+	Pi_Rpc,
+	Acp,
+}
+
+// The pure decision the real entry acts on: admission plus the one dispatch it
+// selects. A refusal carries no vendor, no driver and no model, so a refused
+// plan can never launch anything.
+Protocol_Plan :: struct {
+	reason: Reason,
+	vendor: agent.Vendor,
+	driver: Protocol_Driver,
+	model:  string, // the exact grant model, "" when refused
+}
+
+// Exhaustive over the five protocol routes; every other value is ok == false.
+protocol_vendor :: proc "contextless" (r: Route) -> (agent.Vendor, Protocol_Driver, bool) {
+	#partial switch r {
+	case .Pi_Rpc:       return .PiRpc, .Pi_Rpc, true
+	case .Cursor_Acp:   return .CursorAcp, .Acp, true
+	case .Kiro_Acp:     return .KiroAcp, .Acp, true
+	case .OpenCode_Acp: return .OpenCodeAcp, .Acp, true
+	case .Muse_Acp:     return .MuseAcp, .Acp, true
+	}
+	return .ClaudeCode, .None, false
+}
+
+plan_protocol :: proc(
+	step: Step,
+	auth: ^Authorization,
+	launch: Launch,
+	limits: Limits,
+	cancel: agent.Cancel,
+) -> Protocol_Plan {
+	reason := protocol_reason(step, auth, launch, limits, cancel, true)
+	vendor, driver, ok := protocol_vendor(step.route)
+	if reason == .None && !ok {
+		reason = .Unsupported_Route
+	}
+	if reason != .None {
+		return Protocol_Plan{reason = reason}
+	}
+	return Protocol_Plan{vendor = vendor, driver = driver, model = auth.protocol.model}
+}
+
 @(private)
 path_valid :: proc(s: string, limit: int) -> bool {
 	if len(s) < 1 || len(s) > limit || s[0] != '/' {
@@ -207,6 +375,7 @@ admission_reason :: proc(
 	limits: Limits,
 	cancel: agent.Cancel,
 	acp := false, // true only for the ACP entry point, which owns the driver
+	protocol := false, // true only for run_protocol_step, which owns the driver and the grant
 ) -> Reason {
 	if driver.open == nil || driver.prompt == nil || driver.close == nil {
 		return .Invalid_Driver
@@ -217,10 +386,13 @@ admission_reason :: proc(
 	if step.identity != auth.identity || step.route != auth.route {
 		return .Authorization_Mismatch
 	}
+	if is_protocol_route(step.route) {
+		return protocol_reason(step, auth, launch, limits, cancel, protocol)
+	}
 	if step.route != .Claude_Code && step.route != .Codex && !(step.route == .Antigravity && acp) {
 		return .Unsupported_Route
 	}
-	if step.route != .Antigravity && auth.model_grant != "" {
+	if (step.route != .Antigravity && auth.model_grant != "") || auth.protocol != (Protocol_Grant{}) {
 		return .Authorization_Mismatch
 	}
 	if step.permission == .Unspecified || auth.permission == .Unspecified {
@@ -311,6 +483,18 @@ admission_reason :: proc(
 // tools, no permission negotiation, no web search, no arguments, no provider
 // overrides, no session resume or reuse and exactly one attempt.
 make_session_config :: proc(step: Step, launch: Launch) -> agent.Session_Config {
+	if vendor, driver, ok := protocol_vendor(step.route); ok {
+		pcfg := agent.default_config(vendor)
+		pcfg.model = step.model
+		pcfg.working_dir = launch.working_dir
+		if driver == .Acp {
+			pcfg.executable = launch.executable // Pi's launcher is host-pinned in its Options
+		}
+		pcfg.retry = agent.Retry_Policy{max_attempts = 1}
+		pcfg.tool_policy = .NoTools
+		pcfg.permissions = .None
+		return pcfg // explicit Unset effort; no env, arguments, prompts, session or reuse
+	}
 	cfg := agent.default_config(.ClaudeCode)
 	if step.route == .Claude_Code {
 		cfg.effort = step.effort // Unset or Medium: admission refused every other value

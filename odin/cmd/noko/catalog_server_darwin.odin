@@ -1,0 +1,303 @@
+package main
+
+import catalog "../../catalog"
+import flowapi "../../flowapi"
+import "core:mem"
+import "core:fmt"
+import gql "../../../vendor/odin-graphql/graphql"
+
+// The root, caller, and caller principal are borrowed and must outlive the host.
+// The owner of the root remains responsible for catalog_close_root.
+Catalog_Server :: struct {
+ root: ^catalog.Verified_Root,
+ caller: ^catalog.Caller,
+ grants: flowapi.Catalog_Grants,
+}
+
+// command is selected by the local host, never taken from a request body.
+catalog_server_grants :: proc(command: string, caller: ^catalog.Caller) -> flowapi.Catalog_Grants {
+ if caller == nil || len(caller.principal) == 0 { return {} }
+ for descriptor in catalog.cli_descriptors {
+  if descriptor.name != command { continue }
+  allowed := false
+  #partial switch descriptor.grant {
+  case .Read: allowed = caller.read
+  case .Source: allowed = caller.read && caller.source
+  case .Author: allowed = caller.author
+  case .Delete: allowed = caller.delete
+  }
+  if !allowed { return {} }
+  #partial switch descriptor.grant {
+  case .Read: return {.Read}
+  case .Source: return {.Source}
+  case .Author: return {.Author}
+  case .Delete: return {.Delete}
+  }
+  return {}
+ }
+ return {}
+}
+
+catalog_server_init :: proc(server: ^Catalog_Server, root: ^catalog.Verified_Root, caller: ^catalog.Caller, command: string) -> bool {
+ if server == nil { return false }
+ server^ = {}
+ if root == nil || caller == nil { return false }
+ grants := catalog_server_grants(command, caller)
+ if grants == {} { return false }
+ server^ = {root = root, caller = caller, grants = grants}
+ return true
+}
+
+catalog_server_destroy :: proc(server: ^Catalog_Server) {
+ if server != nil { server^ = {} }
+}
+
+// The returned query borrows strings from args; args must outlive its use.
+catalog_server_query :: proc(action: flowapi.Catalog_Action, args: gql.Value) -> (catalog.Query, bool) {
+ if args.kind != .Object { return {}, false }
+ q := catalog.Query{limit = 25}
+ #partial switch action {
+ case .List: q.kind = .List
+ case .Versions: q.kind = .Versions
+ case .Receipt: q.kind = .Lookup
+ case: return {}, false
+ }
+ seen: [4]bool
+ for field in args.fields {
+  switch field.name {
+  case "limit":
+   if action == .Receipt || seen[0] || field.value.kind != .Int || field.value.i < 1 || field.value.i > i64(catalog.default_limits().max_page) { return {}, false }
+   seen[0] = true; q.limit = int(field.value.i)
+  case "id":
+   if action != .Versions || seen[1] || field.value.kind != .String || !catalog.valid_id(field.value.s) { return {}, false }
+   seen[1] = true; q.id = field.value.s
+  case "after", "beforeSnapshot":
+   if seen[2] || field.value.kind != .String || (field.name == "after" && action != .List) || (field.name == "beforeSnapshot" && action != .Versions) { return {}, false }
+   snap, ok := catalog.cli_snapshot(field.value.s); if !ok { return {}, false }
+   seen[2] = true; q.cursor.authority = snap.authority; q.cursor.id_len = len(snap.id); copy(q.cursor.id[:], snap.id)
+   if action == .List { q.cursor.commit = snap.sequence } else { q.cursor.sequence = snap.sequence }
+  case "request":
+   if action != .Receipt || seen[3] || field.value.kind != .String { return {}, false }
+   request, ok := catalog_decode_request_id(field.value.s); if !ok { return {}, false }
+   seen[3] = true; q.request = request
+  case: return {}, false
+  }
+ }
+ if action == .Versions && (!seen[1] || (seen[2] && string(q.cursor.id[:q.cursor.id_len]) != q.id)) { return {}, false }
+ if action == .Receipt && !seen[3] { return {}, false }
+ return q, true
+}
+
+// Decoded storage belongs to the caller and must be released with catalog_bridge_release.
+catalog_server_source :: proc(value: gql.Value, allocator: mem.Allocator) -> (Catalog_Source, bool) {
+ if value.kind != .String { return {}, false }
+ return catalog_decode_base64(value.s, allocator)
+}
+
+// Project a detail while its inline ID is valid. All returned storage belongs
+// to the supplied GraphQL allocator, independently of the detail lifetime.
+catalog_server_project_detail :: proc(detail: ^catalog.Detail, allocator: mem.Allocator) -> (gql.Value, bool) {
+ if detail == nil || detail.id_len < 1 || detail.id_len > len(detail.id) { return {}, false }
+ id := string(detail.id[:detail.id_len])
+ token_buf: [192]u8
+ token, ok := snapshot_token(token_buf[:], catalog.Snapshot{authority = detail.authority, id = id, sequence = detail.sequence})
+ if !ok { return {}, false }
+ fields, e := make([]gql.Field_Value, 2, allocator); if e != nil { return {}, false }
+ id_copy, ie := make([]u8, len(id), allocator); if ie != nil { delete(fields, allocator); return {}, false }
+ token_copy, te := make([]u8, len(token), allocator); if te != nil { delete(id_copy, allocator); delete(fields, allocator); return {}, false }
+ copy(id_copy, id); copy(token_copy, token)
+ fields[0] = {name = "id", value = gql.v_str(string(id_copy))}
+ fields[1] = {name = "snapshot", value = gql.v_str(string(token_copy))}
+ return gql.v_obj(fields), true
+}
+
+// Resolve paginated catalog reads and receipts using the authenticated host.
+// The result buffer belongs to the GraphQL request allocator.
+catalog_server_resolve :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: string, args: gql.Value, arena: mem.Allocator) -> (gql.Value, gql.Resolver_Error) {
+ if host == nil || principal == nil || (kind != .Query && kind != .Mutation) { return {}, .Failed }
+ server := cast(^Catalog_Server)host
+ if server.root == nil || server.caller == nil || principal != rawptr(server.caller) { return {}, .Failed }
+ action: flowapi.Catalog_Action
+ found := false
+ for descriptor in flowapi.CATALOG_FIELDS {
+  if descriptor.name == field && ((descriptor.kind == .Query && kind == .Query) || (descriptor.kind == .Mutation && kind == .Mutation)) && descriptor.grants != {} && descriptor.grants & server.grants == descriptor.grants {
+   action = descriptor.action; found = true; break
+  }
+ }
+ if !found || len(server.caller.principal) == 0 { return {}, .Failed }
+ if kind == .Mutation { return catalog_server_mutation(server, action, args, arena) }
+ if !server.caller.read { return {}, .Failed }
+ if action != .List && action != .Versions && action != .Receipt { return catalog_server_resolve_detail(server, action, args, arena) }
+ query, valid := catalog_server_query(action, args)
+ if !valid { return {}, .Failed }
+ owner, err := catalog.open(server.root^, .Existing, arena)
+ if err != .None { return {}, .Failed }
+ defer _ = catalog.close(&owner)
+ reply, read_err := catalog.read(&owner, server.caller^, query, arena)
+ if read_err != .None { return {}, .Failed }
+ defer catalog.release_reply(&reply)
+ buffer, alloc_err := make([]u8, 65536, arena)
+ if alloc_err != nil { return {}, .Failed }
+ encoded: string
+ ok: bool
+ if action == .Receipt { encoded, ok = receipt_json(buffer, reply.receipt) } else { encoded, ok = pages_json(buffer, reply, query.kind) }
+ if !ok { return {}, .Failed }
+ fields, fields_err := make([]gql.Field_Value, 1, arena)
+ if fields_err != nil { return {}, .Failed }
+ fields[0] = {name = "bytes", value = gql.v_str(encoded)}
+ return gql.v_obj(fields), .None
+}
+
+// Resolve source and detail requests after the descriptor grant has been checked.
+catalog_server_resolve_detail :: proc(server: ^Catalog_Server, action: flowapi.Catalog_Action, args: gql.Value, arena: mem.Allocator) -> (gql.Value, gql.Resolver_Error) {
+ if args.kind != .Object { return {}, .Failed }
+ if action != .Show && (!server.caller.source || !server.caller.read) { return {}, .Failed }
+ id: string
+ key, left, right: catalog.Snapshot
+ seen: [4]bool
+ for field in args.fields {
+  if field.value.kind != .String { return {}, .Failed }
+  switch field.name {
+  case "id":
+   if seen[0] || !catalog.valid_id(field.value.s) { return {}, .Failed }; seen[0] = true; id = field.value.s
+  case "snapshot":
+   if seen[1] || action == .Compare { return {}, .Failed }; seen[1] = true
+   parsed, ok := catalog.cli_snapshot(field.value.s); if !ok { return {}, .Failed }; key = parsed
+  case "left":
+   if seen[2] || action != .Compare { return {}, .Failed }; seen[2] = true
+   parsed, ok := catalog.cli_snapshot(field.value.s); if !ok { return {}, .Failed }; left = parsed
+  case "right":
+   if seen[3] || action != .Compare { return {}, .Failed }; seen[3] = true
+   parsed, ok := catalog.cli_snapshot(field.value.s); if !ok { return {}, .Failed }; right = parsed
+  case: return {}, .Failed
+  }
+ }
+ if !seen[0] || (seen[1] && key.id != id) || (action == .Compare && (!seen[2] || !seen[3] || left.id != id || right.id != id)) { return {}, .Failed }
+ owner, err := catalog.open(server.root^, .Existing, arena); if err != .None { return {}, .Failed }
+ defer _ = catalog.close(&owner)
+ buffer, alloc_err := make([]u8, 4*1024*1024, arena); if alloc_err != nil { return {}, .Failed }
+ encoded: string
+ ok: bool
+ #partial switch action {
+ case .Show, .Export:
+  detail, e := catalog.detail(&owner, server.caller^, id, key, action == .Export, arena); if e != .None { return {}, .Failed }
+  defer catalog.release_detail(&detail)
+  if action == .Show { encoded, ok = detail_json(buffer, detail) } else {
+   if detail.kind == .Delete { return {}, .Failed }
+   used := 0; ok = append_base64(buffer, &used, detail.bytes); encoded = string(buffer[:used])
+  }
+ case .Compare:
+  comparison, e := catalog.compare_snapshots(&owner, server.caller^, left, right, arena); if e != .None { return {}, .Failed }
+  defer catalog.release_comparison(&comparison)
+  encoded, ok = comparison_json(buffer, comparison)
+ case .Inspect, .Validate:
+  view, e := catalog.inspect(&owner, server.caller^, id, key, arena); if e != .None { return {}, .Failed }
+  if action == .Validate { encoded = "valid"; ok = true } else {
+   encoded = fmt.bprintf(buffer, "nodes=%d steps=%d edges=%d entry=%d", view.node_count, view.step_count, view.edge_count, view.entry); ok = true
+  }
+ case: return {}, .Failed
+ }
+ if !ok { return {}, .Failed }
+ fields, e := make([]gql.Field_Value, 1, arena); if e != nil { return {}, .Failed }
+ fields[0] = {name = "bytes", value = gql.v_str(encoded)}
+ return gql.v_obj(fields), .None
+}
+
+// A receipt holds at most eight snapshot tokens of under 200 bytes each; six
+// escaped bytes per receipt byte plus the envelope must fit the 65536 response budget.
+CATALOG_SERVER_RECEIPT_BYTES :: 2048
+
+// All inputs are validated before opening the owner. Decoded bytes live in the
+// request allocator and remain valid until apply returns.
+catalog_server_mutation :: proc(server: ^Catalog_Server, action: flowapi.Catalog_Action, args: gql.Value, arena: mem.Allocator) -> (gql.Value, gql.Resolver_Error) {
+ if args.kind != .Object { return {}, .Failed }
+ change: catalog.Change
+ #partial switch action {
+ case .Import: change.intent = .Import
+ case .Update: change.intent = .Update
+ case .Restore: change.intent = .Restore
+ case .Delete: change.intent = .Delete
+ case: return {}, .Failed
+ }
+ items: [8]catalog.Change_Item
+ sources: [8]Catalog_Source
+ defer for &source in sources { if source.bytes != nil { catalog_bridge_release(&source) } }
+ count := 1
+ seen: [7]bool
+ request: catalog.Request_ID
+ for field in args.fields {
+  switch field.name {
+  case "request":
+   if seen[0] || field.value.kind != .String { return {}, .Failed }; seen[0] = true
+   key, ok := catalog_decode_request_id(field.value.s); if !ok { return {}, .Failed }; request = key
+  case "reason":
+   if seen[1] || field.value.kind != .String { return {}, .Failed }; seen[1] = true; change.reason = field.value.s
+  case "id":
+   if seen[2] || action == .Import || field.value.kind != .String { return {}, .Failed }; seen[2] = true; items[0].id = field.value.s
+  case "expected":
+   if seen[3] || action == .Import || field.value.kind != .String { return {}, .Failed }; seen[3] = true
+   snap, ok := catalog.cli_snapshot(field.value.s); if !ok { return {}, .Failed }; items[0].expected = snap
+  case "target":
+   if seen[4] || action != .Restore || field.value.kind != .String { return {}, .Failed }; seen[4] = true
+   snap, ok := catalog.cli_snapshot(field.value.s); if !ok { return {}, .Failed }; items[0].target = snap
+  case "bytes":
+   if seen[5] || action != .Update { return {}, .Failed }; seen[5] = true
+   source, ok := catalog_server_source(field.value, arena); if !ok { return {}, .Failed }; sources[0] = source; items[0].bytes = source.bytes
+  case "items":
+   if seen[6] || action != .Import || field.value.kind != .List || len(field.value.items) == 0 || len(field.value.items) > len(items) { return {}, .Failed }; seen[6] = true
+   count = len(field.value.items)
+   for value, i in field.value.items {
+    if value.kind != .Object { return {}, .Failed }
+    id_seen, bytes_seen := false, false
+    for part in value.fields {
+     switch part.name {
+     case "id": if id_seen || part.value.kind != .String { return {}, .Failed }; id_seen = true; items[i].id = part.value.s
+     case "bytes":
+      if bytes_seen { return {}, .Failed }; bytes_seen = true
+      source, ok := catalog_server_source(part.value, arena); if !ok { return {}, .Failed }; sources[i] = source; items[i].bytes = source.bytes
+     case: return {}, .Failed
+     }
+    }
+    if !id_seen || !bytes_seen { return {}, .Failed }
+   }
+  case: return {}, .Failed
+  }
+ }
+ if !seen[0] || !seen[1] || (action == .Import && !seen[6]) || (action != .Import && (!seen[2] || !seen[3])) || (action == .Update && !seen[5]) || (action == .Restore && !seen[4]) { return {}, .Failed }
+ change.items = items[:count]
+ buffer, be := make([]u8, CATALOG_SERVER_RECEIPT_BYTES, arena); if be != nil { return {}, .Failed }
+ fields, fe := make([]gql.Field_Value, 1, arena); if fe != nil { return {}, .Failed }
+ owner, err := catalog.open(server.root^, .Existing, arena); if err != .None { return {}, .Failed }
+ // The store binds the authority at open, so admission follows open and precedes any write.
+ if catalog.validate_change_authority(owner.root.authority, server.caller^, request, change) != .None { _ = catalog.close(&owner); return {}, .Failed }
+ receipt, apply_err := catalog.apply(&owner, server.caller^, request, change, arena)
+ close_err := catalog.close(&owner)
+ if apply_err != .None { return {}, .Failed }
+ defer catalog.release_receipt(&receipt)
+ if close_err != .None { return {}, .Failed }
+ encoded, ok := receipt_json(buffer, receipt); if !ok { return {}, .Failed }
+ fields[0] = {name = "bytes", value = gql.v_str(encoded)}
+ return gql.v_obj(fields), .None
+}
+
+// Execute one request against the already authenticated, locally selected caller.
+// The mutation resolver emits only a receipt in its bytes field, backed by a
+// fixed CATALOG_SERVER_RECEIPT_BYTES buffer; admission reserves for its worst-case JSON escaping.
+catalog_server_execute :: proc(server: ^Catalog_Server, body: []byte, limits: gql.Limits, allocator := context.allocator) -> (gql.Response, bool) {
+ if server == nil || server.root == nil || server.caller == nil || len(server.caller.principal) == 0 || server.grants == {} { return {}, false }
+ bounds := flowapi.Catalog_Projection_Bounds{known = true, bytes = CATALOG_SERVER_RECEIPT_BYTES}
+ return flowapi.catalog_execute(rawptr(server.caller), server.grants, body, bounds, limits, rawptr(server), catalog_server_resolve, allocator)
+}
+
+// Production transport callback. ctx must be the Catalog_Server and principal
+// the caller it was initialized with; any other pair is refused before parsing.
+// Admission failure yields a typed rejected response, never a success body.
+catalog_server_execute_proc :: proc(ctx, principal: rawptr, body: []byte, limits: gql.Limits, allocator: mem.Allocator) -> (gql.Response, gql.Exec_Error) {
+ server := cast(^Catalog_Server)ctx
+ if server == nil || server.caller == nil || principal != rawptr(server.caller) {
+  return gql.error_response(.Unauthenticated, allocator = allocator), .None
+ }
+ response, ok := catalog_server_execute(server, body, limits, allocator)
+ if !ok { return gql.error_response(.Forbidden, allocator = allocator), .None }
+ return response, .None
+}

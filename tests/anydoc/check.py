@@ -1,0 +1,309 @@
+"""Gate for the local Anydoc connector: package boundary, Lean proofs, unit tests in both
+compile modes, a clean compiled consumer on real private files (checked, optimized and a
+race-injection build), allocator faults, Quint exploration and ITF replay against the
+production state machine, and negative controls that must each fail for the stated reason.
+Run through `.raven/raven builds run` so RAVEN_RUN_DIR is private scratch. Complete logs
+and a summary stay under .raven."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+PKG = ROOT / "odin/anydoc"
+LOCAL = PKG / "local"
+TESTS = ROOT / "tests/anydoc"
+SEEDS = 20
+STEPS = 14
+UNIT_CONTROLS = {
+    # mutant: unit test that must fail
+    "group_ok": "boundary_vectors",
+    "cancel_beats_done": "advance_policies",
+    "ignore_cancel": "advance_policies",
+    "no_stop": "advance_policies",
+}
+REPLAY_CONTROLS = {
+    # mutant: trace field that must differ
+    "cancel_beats_done": "st.phase",
+    "ignore_cancel": "st.phase",
+    "no_stop": "st.phase",
+}
+ALLOWED_PURE_IMPORTS = {"base:runtime", "core:unicode/utf8"}
+
+
+def main():
+    os.chdir(ROOT)
+    scratch_root = os.environ.get("RAVEN_RUN_DIR")
+    if not scratch_root:
+        sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
+    (ROOT / ".raven").mkdir(exist_ok=True)
+    evidence = Path(tempfile.mkdtemp(prefix="anydoc-check.", dir=ROOT / ".raven"))
+    work = Path(tempfile.mkdtemp(prefix="anydoc-bin.", dir=scratch_root))
+    print("evidence", evidence.relative_to(ROOT), flush=True)
+    summary = {"steps": []}
+    sys.path.insert(0, str(TESTS))
+    import fixtures
+
+    def run(name, argv, env=None, expect_fail=False, cwd=None, timeout=1800):
+        log = evidence / (name + ".log")
+        merged = dict(os.environ, **(env or {}))
+        with log.open("x") as output:
+            try:
+                result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
+                                        timeout=timeout, env=merged, cwd=cwd or ROOT)
+                code = result.returncode
+            except subprocess.TimeoutExpired:
+                code = None
+        text = log.read_text(errors="replace")
+        if code is None:
+            raise RuntimeError(name + " timed out (a timeout is never a passing negative control)\n" + text[-1500:])
+        ok = (code != 0) if expect_fail else (code == 0)
+        summary["steps"].append({"name": name, "exit": code, "expected_failure": expect_fail,
+                                 "log": str(log.relative_to(ROOT))})
+        print(name, "exit", code, "(expected failure)" if expect_fail else "", flush=True)
+        if not ok:
+            raise RuntimeError(name + " failed:\n" + text[-2500:])
+        return text
+
+    def require(ok, detail):
+        if not ok:
+            raise ValueError(detail)
+
+    def fresh_dir(label):
+        d = work / label
+        d.mkdir(mode=0o700)
+        os.chmod(d, 0o700)
+        return d
+
+    # ---- package boundary, including everything reachable transitively -------------------
+    deps = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
+    shared = ["--forbid", "odin/adapter", "--forbid", "vendor/miko", "--forbid", "odin/cmd",
+              "--forbid", "odin/aicli", "--forbid", "odin/flowapi", "--forbid", "odin/runhost",
+              "--forbid", "odin/runstore", "--forbid", "odin/runstate", "--forbid", "odin/tui",
+              "--forbid", "odin/planhost", "--forbid", "odin/pdfcli", "--forbid", "odin/workboard"]
+    run("deps-pure", [sys.executable, "-B", deps, PKG, "--forbid", LOCAL, "--forbid", "vendor",
+                     "--forbid-tests-under", PKG, *shared])
+    run("deps-local", [sys.executable, "-B", deps, LOCAL, "--require", PKG, "--require", "vendor/odin-pdf",
+                       "--forbid", "vendor/raven", "--forbid-tests-under", LOCAL, *shared])
+    run("deps-consumer", [sys.executable, "-B", deps, TESTS / "consumer", "--require", LOCAL, "--require", PKG,
+                          "--forbid", "vendor/raven",
+                          "--forbid-tests-under", PKG, "--forbid-tests-under", LOCAL, *shared])
+    run("deps-replay", [sys.executable, "-B", deps, PKG / "replay", "--require", PKG,
+                        "--require", "vendor/raven/quint-odin", "--forbid", LOCAL, "--forbid", "vendor/odin-pdf"])
+    for source in sorted(PKG.glob("*.odin")):
+        if source.name.endswith("_test.odin"):
+            continue
+        text = source.read_text()
+        require(re.search(r"^\s*foreign\s+(import|\w+\s*\{)", text, re.M) is None, f"{source.name} imports foreign code")
+        for imported in re.findall(r'^\s*import\s+(?:\w+\s+)?"([^"]+)"', text, re.M):
+            require(imported in ALLOWED_PURE_IMPORTS, f"{source.name} imports {imported}")
+    for source in sorted(LOCAL.glob("*.odin")):
+        text = source.read_text()
+        require(re.search(r"\bcore:(os|c/libc)\b|\bcore:sys/(?!posix)", text) is None, f"{source.name} uses a wider host surface")
+        for banned in ("posix.system", "posix.exec", "posix.fork", "posix.popen", "libc.system", "getenv"):
+            require(banned not in text, f"{source.name} uses {banned}")
+
+    # ---- independent evaluation of the shared boundary vectors ----------------------------
+    check_vectors(PKG / "proofs/vectors.txt", require)
+
+    # ---- Lean: no holes, no axioms, false theorem rejected, pristine rerun -------------------
+    lean = PKG / "proofs/Anydoc.lean"
+    code = "\n".join(line for line in lean.read_text().splitlines() if not line.lstrip().startswith("--"))
+    for banned in ("sorry", "admit", "axiom", "native_decide", "partial"):
+        require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
+    run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
+    false_dir = fresh_dir("lean-false")
+    false_copy = false_dir / "AnydocFalse.lean"
+    false_copy.write_text(lean.read_text() + "\nexample : Anydoc.charge 10 0 11 = some 11 := by decide\n")
+    text = run("lean-false-theorem", [ROOT / ".raven/raven", "lean", "prove", false_copy], expect_fail=True)
+    require("error" in text.lower() and "charge" in text, "false theorem was not rejected by the prover")
+    false_copy.write_text(lean.read_text().replace("charge_some", "charge_gone", 1) + "\n")
+    run("lean-broken-proof", [ROOT / ".raven/raven", "lean", "prove", false_copy], expect_fail=True)
+
+    # ---- unit tests of the pure package, both modes, bad memory fatal ------------------------
+    for mode in ("none", "speed"):
+        run("pure-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}",
+                             "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
+                             f"-out:{work}/pure-{mode}"])
+    for mutant, test in UNIT_CONTROLS.items():
+        text = run("pure-control-" + mutant, ["odin", "test", PKG, "-vet", "-o:none", f"-define:ANYDOC_MUTANT={mutant}",
+                                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-{mutant}"], expect_fail=True)
+        require(test in text, f"control {mutant} did not fail {test}")
+
+    # ---- compiled consumer on real private files -----------------------------------------------
+    flavors = (("none", ["-debug"], []), ("speed", [], []),
+               ("hooks", [], ["-define:ANYDOC_HOOKS=true"]))
+    for label, extra, defines in flavors:
+        mode = "none" if label == "none" else "speed"
+        binary = work / ("consumer-" + label)
+        run("consumer-build-" + label, ["odin", "build", TESTS / "consumer", "-vet",
+                                        "-vet-packages:main,anydoc,local", f"-o:{mode}", *extra, *defines,
+                                        f"-out:{binary}"])
+        private, public = prepare(work, label, fixtures)
+        out = run("consumer-run-" + label, [binary, private, public, TESTS])
+        require("anydoc consumer ok" in out, "consumer did not finish")
+    # The same real files with the seeded permission defect must be caught by the consumer.
+    mutant_bin = work / "consumer-mutant"
+    run("consumer-build-group_ok", ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main,anydoc,local",
+                                    "-o:speed", "-define:ANYDOC_MUTANT=group_ok", f"-out:{mutant_bin}"])
+    private, public = prepare(work, "mutant", fixtures)
+    text = run("consumer-run-group_ok", [mutant_bin, private, public, TESTS], expect_fail=True)
+    require("public.csv" in text, "the permission defect was not caught on public.csv")
+
+    # A changed golden byte must fail the driver.
+    shadow = work / "tests-shadow"
+    shutil.copytree(TESTS / "golden", shadow / "golden")
+    shutil.copy(TESTS / "cases.txt", shadow / "cases.txt")
+    golden = shadow / "golden/basic.out"
+    data = bytearray(golden.read_bytes())
+    data[data.index(b"alpha")] ^= 0x01
+    golden.write_bytes(bytes(data))
+    private, public = prepare(work, "golden", fixtures)
+    text = run("consumer-run-golden-mutation", [work / "consumer-speed", private, public, shadow], expect_fail=True)
+    require("basic.csv" in text, "golden mutation failed for the wrong reason")
+
+    # ---- negative compile controls: private symbols and closed tags -----------------------------
+    cases = {"private_parser": ("rtf_convert",), "private_meta": ("fd_meta",), "bad_mode": ("Operation", "string")}
+    for name, tokens in cases.items():
+        text = run("negative-" + name, ["odin", "check", TESTS / "negative" / (name + ".odin"), "-file", "-vet"],
+                   expect_fail=True)
+        require(any(token in text for token in tokens), f"{name} failed for the wrong reason")
+    run("negative-public-ok", ["odin", "check", TESTS / "negative/public_ok.odin", "-file", "-vet"])
+
+    # ---- Quint: model check, named witnesses, coverage, counterexamples ---------------------------
+    model = PKG / "model.qnt"
+    run("quint-check", [ROOT / ".raven/raven", "quint", "check", model])
+    witnesses = run("quint-witnesses", ["quint", "test", model, "--backend", "rust", "--match", "_run$",
+                                         "--out-itf", str(evidence / "{test}.itf.json")])
+    require("passing" in witnesses and "failing" not in witnesses, "witness runs did not all pass")
+    traces = sorted(evidence.glob("*_run*.itf.json"))
+    require(len(traces) >= 15, f"expected a trace per named witness, found {len(traces)}")
+    witness_count = len(traces)
+    for seed in range(1, SEEDS + 1):
+        target = evidence / f"seed-{seed}.itf.json"
+        run(f"quint-seed-{seed}", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
+                                    "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
+                                    "--out-itf", str(target)])
+        traces.append(target)
+    coverage(traces, require)
+    for bad in ("neverCancelled", "neverStopped", "failuresNeverCommit"):
+        text = run("quint-false-" + bad, ["quint", "run", model, "--backend", "rust", "--invariant", bad,
+                                           "--max-steps", "12", "--max-samples", "2000", "--seed", "7"],
+                   expect_fail=True, timeout=900)
+        low = text.lower()
+        require("violat" in low and re.search(r"QNT\d+", text) is None and "syntax" not in low,
+                f"{bad}: expected a real counterexample, got:\n{text[-800:]}")
+
+    # ---- replay through production advance; every control must fail on its field --------------------
+    clean = work / "replay-clean"
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
+    for mutant, field in REPLAY_CONTROLS.items():
+        binary = work / ("replay-" + mutant)
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", "-o:speed",
+                                         f"-define:ANYDOC_MUTANT={mutant}", f"-out:{binary}"])
+        failing = None
+        for trace in traces[:witness_count]:
+            log = evidence / f"control-{mutant}-{trace.stem}.log"
+            with log.open("x") as output:
+                result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
+                                        env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=900)
+            if result.returncode != 0 and field in log.read_text(errors="replace"):
+                failing = trace
+                break
+        require(failing is not None, f"replay control {mutant} never failed the {field} comparison")
+        run("replay-control-" + mutant + "-clean", [clean, failing], env={"RAVEN_RUN_DIR": str(work)})
+    # A changed expectation in a real trace is rejected by the clean build.
+    changed = work / "changed.itf.json"
+    source = next(t for t in traces if t.name.startswith("continue_run"))
+    doc = json.loads(source.read_text())
+    last = doc["states"][-1]["st"]["completed"]
+    doc["states"][-1]["st"]["completed"] = (
+        {"#bigint": str(int(last["#bigint"]) + 1)} if isinstance(last, dict) else last + 1)
+    changed.write_text(json.dumps(doc))
+    text = run("replay-changed-expectation", [clean, changed], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
+    require("st.completed" in text, "changed expectation failed for the wrong reason")
+    run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
+
+    # ---- pristine rerun of the proof and the unit tests after every control -----------------------------
+    run("lean-final", [ROOT / ".raven/raven", "lean", "prove", lean])
+    run("pure-final", ["odin", "test", PKG, "-vet", "-o:speed", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                       "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-final"])
+    summary["coverage"] = {"witnesses": witness_count, "seeds": SEEDS, "steps_per_seed": STEPS}
+    (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
+    print("anydoc check passed", (evidence / "summary.json").relative_to(ROOT))
+
+
+def prepare(work, label, fixtures):
+    private = work / ("fx-" + label)
+    private.mkdir(mode=0o700)
+    fixtures.build(private)
+    public = work / ("pub-" + label)
+    public.mkdir()
+    os.chmod(public, 0o755)
+    return private, public
+
+
+def int_of(value):
+    return int(value["#bigint"]) if isinstance(value, dict) else int(value)
+
+
+def coverage(traces, require):
+    totals, phases, policies = set(), set(), set()
+    cancelled_at = set()
+    for trace in traces:
+        for state in json.loads(trace.read_text())["states"]:
+            st = state["st"]
+            totals.add(int_of(st["total"]))
+            phases.add(st["phase"])
+            policies.add(st["policy"])
+            if st["phase"] == "Cancelled":
+                cancelled_at.add(int_of(st["completed"]) > 0)
+    require(totals >= {0, 1, 2, 3}, f"traces do not cover 0 to 3 items: {sorted(totals)}")
+    require(phases >= {"Idle", "Busy", "Done", "Stopped", "Cancelled"}, f"phases reached: {sorted(phases)}")
+    require(policies == {"Stop", "Continue"}, f"policies reached: {sorted(policies)}")
+    require(cancelled_at == {True, False}, "cancellation was not witnessed both before and after progress")
+
+
+def check_vectors(path, require):
+    """Python evaluation of the vector file with its own bit logic, never the Odin code."""
+    count = 0
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        f = line.split()
+        if f[0] == "charge":
+            cap, used, n = int(f[1]), int(f[2]), int(f[3])
+            ok = used <= cap and n <= cap - used
+            require(ok == (f[4] == "true") and (used + n if ok else used) == int(f[5]), "vector " + line)
+        elif f[0] == "read":
+            mode, uid, euid, links, dev, ddev = (int(f[1], 0), int(f[2]), int(f[3]), int(f[4]), int(f[5]), int(f[6]))
+            size, item_cap, batch_cap, used = int(f[7]), int(f[8]), int(f[9]), int(f[10])
+            kind = mode & 0o170000
+            if kind != 0o100000: verdict = "Not_Regular"
+            elif uid != euid: verdict = "Wrong_Owner"
+            elif mode & 0o077 or not mode & 0o400: verdict = "Not_Private"
+            elif links != 1: verdict = "Linked"
+            elif dev != ddev: verdict = "Other_Device"
+            elif size < 0: verdict = "Bad_Size"
+            elif size > item_cap: verdict = "Too_Large"
+            elif used > batch_cap or size > batch_cap - used: verdict = "Batch_Input"
+            else: verdict = "Ok"
+            require(verdict == f[11], "vector " + line + " -> " + verdict)
+        else:
+            require(False, "unknown vector " + line)
+        count += 1
+    require(count >= 30, "too few vectors")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, ValueError) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)

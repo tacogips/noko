@@ -13,12 +13,18 @@ usage:
   noko pdf info  FILE
   noko pdf pages [--pages SPEC] FILE
   noko pdf text  [--pages SPEC] [--max-text-bytes N] FILE
+  noko pdf outline FILE
   noko pdf --help | -h | noko pdf COMMAND --help
 
 commands:
   info   page count and PDF version
   pages  page number, displayed width and height in points, and rotation
   text   text of each selected page (UTF-8), blank pages give empty text
+  outline  bookmarks in document order: title (UTF-8), level and page; level is
+           the nesting depth from 0 (top) to 15; page is one-based, or null
+           when the destination is missing or does not name a page of this
+           file; a valid file without bookmarks gives an empty list; at most
+           20000 bookmarks and 16 MiB of titles; no action is run
 
 options:
   --pages SPEC          pages to report, in the order written, e.g. 3,1 or 1,3-5,8-
@@ -44,6 +50,7 @@ exit codes:
   2 usage error or page out of range    3 not a regular file
   4 empty, invalid PDF or unusable page size    5 over a limit
   6 encrypted document      7 the file could not be opened or read
+  (outline: 5 also when the outline exceeds its fixed limits)
 `
 
 // Static name of the option a diagnostic refers to, "" when there is none.

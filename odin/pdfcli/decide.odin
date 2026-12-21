@@ -43,6 +43,7 @@ command_of :: proc "contextless" (word: string) -> Command {
 	case "info":  return .Info
 	case "pages": return .Pages
 	case "text":  return .Text
+	case "outline": return .Outline
 	}
 	return .None
 }

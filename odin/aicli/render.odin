@@ -6,6 +6,7 @@ package aicli
 
 import "core:fmt"
 import "../adapter"
+import "../agentusage"
 import "../cliargs"
 import agent "../../vendor/miko/agent"
 
@@ -14,6 +15,9 @@ HELP_TEXT :: `noko ai run: one noninteractive, tool-free, local provider turn.
 usage:
   noko ai run --authorize-launch (--claude PATH | --codex PATH) --workdir DIR --home DIR
               [--model NAME] [--deadline-ms N] [--usage] (--prompt-stdin | -- PROMPT)
+  noko ai run --authorize-launch --protocol PROFILE --grant-launcher PROFILE --executable ABS
+              --workdir ABS --scratch-root ABS --model ID --grant-model ID
+              [--deadline-ms N] [--usage] (--prompt-stdin | -- PROMPT)
   noko --help | -h | ai --help | ai run --help
   noko --version
 
@@ -33,12 +37,25 @@ options:
   --usage             report usage on standard error after verified completion
   --prompt-stdin      read the prompt from standard input (at most 1048576 bytes)
   -- PROMPT           exactly one prompt argument, taken literally
+  --protocol PROFILE  local protocol turn: pi-rpc, cursor-acp, kiro-acp, opencode-acp or muse-acp
+  --grant-launcher P  host grant naming the same PROFILE as --protocol
+  --executable ABS    absolute launcher of the grant (a regular file you own, closed to group and
+                      other writers, outside --workdir and --scratch-root)
+  --scratch-root ABS  empty private directory you own, apart from --workdir, for Miko's per-turn state
+  --grant-model ID    host grant of the one model; it must equal --model (concrete, never a default)
   --help, -h          show this text; --version prints the version
 
 authority: no tools, no permission prompts, no retries. The child gets only
 Claude gets HOME and PATH=/usr/bin:/bin. Codex gets only HOME and CODEX_HOME,
 both set to the empty home directory. Codex workdir and home must be caller-owned,
 private and searchable; executable paths must be clean and executable files.
+Protocol routes (local, offline, single turn): --workdir must be an empty private directory you own
+and takes no --home, --trusted-profile or --effort of any kind. The grant attests a stable, reviewed,
+credential-free offline launcher confined to private inputs, with no user-file access, plugins, tools
+or network; the launcher gets no PATH and no inherited credential. Pi RPC models read vendor/model,
+ACP models one concrete id. Nothing can reuse a provider session, accept a secret or approve spend.
+Live use needs separate approval and confinement that this command does not provide. A completed turn
+adds one "noko protocol status" line on standard error. Antigravity stays library-only.
 The answer is printed only after a verified completion, followed by one newline.
 For files and devices, an in-flight stdout or stderr write may outlast the budget.
 
@@ -47,6 +64,47 @@ exit codes:
   2 usage error or rejected run  3 blocked by policy
   124 deadline expired           130 cancelled by SIGINT, SIGTERM or SIGHUP
 `
+
+// One field of a usage line: the decimal value, or "?" when the provider did not
+// report it. A reported zero stays "0".
+@(private)
+usage_field :: proc(dst: []u8, present: bool, v: u64) -> string {
+	if !present {
+		return "?"
+	}
+	return fmt.bprintf(dst, "%d", v)
+}
+
+// The usage line of a local protocol route, in the field order of the Claude and
+// Codex line, from one validated sample. Returns "" when dst is too small.
+render_protocol_usage :: proc(dst: []u8, route: adapter.Route, s: agentusage.Sample) -> string {
+	name := adapter.protocol_profile_name(route)
+	if name == "" {
+		return ""
+	}
+	f: [6][24]u8
+	cost: [40]u8
+	cost_text := "?"
+	if .Cost_USD in s.present {
+		cost_text = fmt.bprintf(cost[:], "%d.%09d", s.cost_nano / agentusage.NANO_SCALE, s.cost_nano % agentusage.NANO_SCALE)
+	}
+	line := fmt.bprintf(
+		dst,
+		"noko: %s usage serial=1 input=%s output=%s cached=%s total=%s reasoning=%s window=%s cost_usd=%s",
+		name,
+		usage_field(f[0][:], .Input in s.present, s.input_tokens),
+		usage_field(f[1][:], .Output in s.present, s.output_tokens),
+		usage_field(f[2][:], .Cached_Input in s.present, s.cached_input_tokens),
+		usage_field(f[3][:], .Total in s.present, s.total_tokens),
+		usage_field(f[4][:], .Reasoning_Output in s.present, s.reasoning_output_tokens),
+		usage_field(f[5][:], .Context_Window in s.present, s.context_window),
+		cost_text,
+	)
+	if len(line) >= len(dst) {
+		return ""
+	}
+	return line
+}
 
 // "noko <VERSION> (odin)" and LF.
 render_version :: proc(buf: []u8) -> string {

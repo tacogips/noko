@@ -52,6 +52,7 @@ Host :: struct {
 	load:     proc(ctx: rawptr, bytes: []u8, want_text: bool) -> (Doc, Doc_Facts),
 	geometry: proc(ctx: rawptr, doc: Doc, page: u32) -> (crop, media: Rect, angle: i32, ok: bool),
 	text:     proc(ctx: rawptr, doc: Doc, page: u32, max_units: u64, a: mem.Allocator) -> Page_Units,
+	outline:  proc(ctx: rawptr, doc: Doc, a: mem.Allocator) -> Outline_Result, // the result owns its rows
 	close:    proc(ctx: rawptr, doc: ^Doc),
 	write:    proc(ctx: rawptr, stream: Stream, data: string) -> bool, // all bytes or false
 }
@@ -239,7 +240,7 @@ render :: proc(
 		return render_pages(w, m, host, doc)
 	case .Text:
 		return render_text(w, m, req, host, doc, a)
-	case .None:
+	case .Outline, .None: // outline sizes its own writer in run_outline
 	}
 	return .Native_Failed
 }
@@ -263,7 +264,9 @@ execute :: proc(tail: []string, host: Host, a: mem.Allocator) -> int {
 			have_doc := facts.status == .Ok
 			if m.phase == .Ready {
 				status := Render_Status.No_Memory
-				if writer_init(&w, output_limit(d.request.command, m.selected, d.request.max_text_bytes), a) {
+				if d.request.command == .Outline {
+					status = run_outline(&w, &m, host, doc, a)
+				} else if writer_init(&w, output_limit(d.request.command, m.selected, d.request.max_text_bytes), a) {
 					status = render(&w, &m, d.request, facts, host, doc, a)
 				}
 				// A failed render leaves m.stdout at None: the buffer is never written.

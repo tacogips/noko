@@ -1,5 +1,5 @@
 #+build darwin
-package store
+package knowledgestore
 
 // Private Darwin storage for one knowledge directory. The caller supplies an
 // already opened private directory descriptor; this package never resolves a
@@ -51,6 +51,18 @@ ENOENT :: 2
 EEXIST :: 17
 @(private)
 EWOULDBLOCK :: 35
+@(private) EINTR_RETRIES :: 16
+
+// Darwin syscall constants for the private directory and durable image.
+@(private) ENOTSUP :: 45
+@(private) EOPNOTSUPP :: 102
+@(private) EINVAL :: 22
+@(private) ELOOP :: 62
+@(private) F_FULLFSYNC :: 51
+@(private) ACL_TYPE_EXTENDED :: 0x100
+@(private) LOCK_EX :: 2
+@(private) LOCK_NB :: 4
+@(private) LOCK_UN :: 8
 @(private)
 RENAME_EXCL :: u32(4)
 
@@ -78,20 +90,20 @@ to_meta :: proc(st: posix.stat_t) -> Meta {
 
 @(private)
 fd_meta :: proc(fd: i32) -> (m: Meta, ok: bool) {
-	for attempt in 0 ..= 16 {
+	for attempt in 0 ..= EINTR_RETRIES {
 		st: posix.stat_t
 		if posix.fstat(posix.FD(fd), &st) == .OK {
 			if st.st_size < 0 {return {}, false}
 			return to_meta(st), true
 		}
-		if sys_errno()^ != EINTR || attempt == 16 {return {}, false}
+		if sys_errno()^ != EINTR || attempt == EINTR_RETRIES {return {}, false}
 	}
 	return {}, false
 }
 
 @(private)
 named_meta :: proc(dir: i32, name: cstring) -> (m: Meta, found: bool, ok: bool) {
-	for attempt in 0 ..= 16 {
+	for attempt in 0 ..= EINTR_RETRIES {
 		st: posix.stat_t
 		if posix.fstatat(posix.FD(dir), name, &st, {.SYMLINK_NOFOLLOW}) == .OK {
 			if st.st_size < 0 {return {}, true, false}
@@ -99,7 +111,7 @@ named_meta :: proc(dir: i32, name: cstring) -> (m: Meta, found: bool, ok: bool) 
 		}
 		err := sys_errno()^
 		if err == ENOENT {return {}, false, true}
-		if err != EINTR || attempt == 16 {return {}, false, false}
+		if err != EINTR || attempt == EINTR_RETRIES {return {}, false, false}
 	}
 	return {}, false, false
 }
@@ -107,15 +119,15 @@ named_meta :: proc(dir: i32, name: cstring) -> (m: Meta, found: bool, ok: bool) 
 // No granting ACL on the descriptor. ENOENT is the only proof of absence.
 @(private)
 acl_private :: proc(fd: i32) -> bool {
-	for attempt in 0 ..= 16 {
-		acl := sys_acl_get(fd, 0x100)
+	for attempt in 0 ..= EINTR_RETRIES {
+		acl := sys_acl_get(fd, ACL_TYPE_EXTENDED)
 		if acl != nil {
 			sys_acl_free(acl)
 			return false
 		}
 		err := sys_errno()^
 		if err == ENOENT {return true}
-		if err != EINTR || attempt == 16 {return false}
+		if err != EINTR || attempt == EINTR_RETRIES {return false}
 	}
 	return false
 }
@@ -126,8 +138,13 @@ dir_ok :: proc(m: Meta) -> bool {
 }
 
 @(private)
+private_regular :: proc(m: Meta, device: u64, uid: u32) -> bool {
+	return m.mode == 0o100600 && m.uid == uid && m.device == device && m.inode != 0
+}
+
+@(private)
 file_ok :: proc(m: Meta, device: u64) -> bool {
-	return m.mode == 0o100600 && m.links == 1 && m.uid == u32(posix.geteuid()) && m.device == device && m.inode != 0
+	return private_regular(m, device, u32(posix.geteuid())) && m.links == 1
 }
 
 // Open an independent handle on a private 0700 directory the caller owns.
@@ -167,7 +184,7 @@ read_all :: proc(fd: i32, dst: []u8) -> bool {
 		remaining: int = len(dst) - done
 		n := posix.read(posix.FD(fd), raw_data(dst[done:]), c.size_t(uint(remaining)))
 		if n < 0 {
-			if sys_errno()^ != EINTR || interrupted >= 16 {return false}
+			if sys_errno()^ != EINTR || interrupted >= EINTR_RETRIES {return false}
 			interrupted += 1
 			continue
 		}
@@ -185,7 +202,7 @@ write_all :: proc(fd: i32, data: []u8) -> bool {
 		remaining: int = len(data) - done
 		n := posix.write(posix.FD(fd), raw_data(data[done:]), c.size_t(uint(remaining)))
 		if n < 0 {
-			if sys_errno()^ != EINTR || interrupted >= 16 {return false}
+			if sys_errno()^ != EINTR || interrupted >= EINTR_RETRIES {return false}
 			interrupted += 1
 			continue
 		}
@@ -198,9 +215,9 @@ write_all :: proc(fd: i32, data: []u8) -> bool {
 
 @(private)
 fullsync :: proc(fd: i32) -> kn.Reason {
-	if posix.fcntl(posix.FD(fd), transmute(posix.FCNTL_Cmd)i32(51)) == 0 {return .None}
+	if posix.fcntl(posix.FD(fd), transmute(posix.FCNTL_Cmd)i32(F_FULLFSYNC)) == 0 {return .None}
 	switch sys_errno()^ {
-	case 45, 102, 22: return .Unsupported
+	case ENOTSUP, EOPNOTSUPP, EINVAL: return .Unsupported
 	case: return .IO
 	}
 }
@@ -209,6 +226,18 @@ fullsync :: proc(fd: i32) -> kn.Reason {
 cut_here :: proc(s: ^Store) -> bool {
 	s.steps += 1
 	return s.cut != 0 && s.steps == s.cut
+}
+
+// A legitimate writer renames a new private image over the old one under its
+// exclusive lock. That is proven only when the held descriptor is still a
+// private regular file of this store (linked once, or already unlinked) and the
+// name now holds a different, fully valid private file. Anything else stays
+// unsafe. The held bytes are never accepted in either case.
+@(private)
+replaced :: proc(prev_inode: u64, held: Meta, now: Meta, now_found: bool, device: u64, uid: u32) -> bool {
+	held_ok := private_regular(held, device, uid) && held.links <= 1
+	now_ok := now_found && private_regular(now, device, uid) && now.links == 1
+	return held_ok && now_ok && now.inode != prev_inode
 }
 
 // Load the current complete image. A missing file is the empty version zero
@@ -222,12 +251,20 @@ load :: proc(s: ^Store, a: mem.Allocator) -> (state: kn.State, why: kn.Reason) {
 	if before.size > kn.MAX_IMAGE {return {}, .Corrupt}
 	fd := i32(posix.openat(posix.FD(s.dir), IMAGE_NAME, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {
-		if sys_errno()^ == 62 {return {}, .Unsafe_Path}
+		if sys_errno()^ == ELOOP {return {}, .Unsafe_Path}
 		return {}, .IO
 	}
 	defer posix.close(posix.FD(fd))
 	opened, mok := fd_meta(fd)
-	if !mok || !file_ok(opened, s.device) || opened.inode != before.inode || opened.size != before.size || !acl_private(fd) {
+	if !mok {return {}, .Unsafe_Path}
+	// A rename between the lookup and the open may leave the same inode
+	// unlinked (zero links) with unchanged size; that is a replacement too.
+	if opened.inode != before.inode || (opened.links == 0 && opened.size == before.size) {
+		cur, cfound, cok := named_meta(s.dir, IMAGE_NAME)
+		if cok && acl_private(fd) && replaced(before.inode, opened, cur, cfound, s.device, u32(posix.geteuid())) {return {}, .Busy}
+		return {}, .Unsafe_Path
+	}
+	if !file_ok(opened, s.device) || opened.size != before.size || !acl_private(fd) {
 		return {}, .Unsafe_Path
 	}
 	buf, err := make([]u8, int(before.size), a)
@@ -236,6 +273,10 @@ load :: proc(s: ^Store, a: mem.Allocator) -> (state: kn.State, why: kn.Reason) {
 	if !read_all(fd, buf) {return {}, .IO}
 	after, aok := fd_meta(fd)
 	named, nfound, nok := named_meta(s.dir, IMAGE_NAME)
+	if aok && nok && after.size == before.size && after.inode == opened.inode && after.device == opened.device &&
+	   replaced(opened.inode, after, named, nfound, s.device, u32(posix.geteuid())) {
+		return {}, .Busy
+	}
 	if !aok || !nok || !nfound || after.size != before.size || named.inode != opened.inode || named.device != opened.device || !file_ok(named, s.device) {
 		return {}, .Unsafe_Path
 	}
@@ -466,7 +507,7 @@ object_install :: proc(s: ^Store, digest: kn.Content_ID, data: []u8, a: mem.Allo
 @(private)
 lock :: proc(s: ^Store) -> kn.Reason {
 	if s.needs_reload {return .Indeterminate}
-	if sys_flock(s.dir, 2 | 4) != 0 {
+	if sys_flock(s.dir, LOCK_EX | LOCK_NB) != 0 {
 		if sys_errno()^ == EWOULDBLOCK {return .Busy}
 		return .IO
 	}
@@ -476,7 +517,7 @@ lock :: proc(s: ^Store) -> kn.Reason {
 
 @(private)
 unlock :: proc(s: ^Store) {
-	sys_flock(s.dir, 8)
+	sys_flock(s.dir, LOCK_UN)
 }
 
 // Encode the candidate and publish it. Anything but success returns the zero
@@ -663,4 +704,11 @@ tombstone :: proc(s: ^Store, grant: kn.Grant, id: kn.Note_ID, allocator := conte
 	if lrc != .None {return {}, lrc}
 	defer kn.state_release(&state)
 	return kn.tombstone_of(&state, grant, id, allocator)
+}
+
+// Verify every attachment object of one note against an already loaded state
+// (existence, length and digest) without reloading the image. Intended for a
+// caller that holds a snapshot from this store and exposes only note text.
+verify :: proc(s: ^Store, state: ^kn.State, id: kn.Note_ID, allocator := context.allocator) -> kn.Reason {
+	return verify_note(s, state, id, allocator)
 }

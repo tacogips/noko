@@ -1,0 +1,79 @@
+{
+  "vars": [
+    "decision",
+    "dispatches",
+    "driver",
+    "exposed",
+    "input",
+    "model",
+    "op",
+    "phase",
+    "reason",
+    "unknown",
+    "vendor"
+  ],
+  "states": [
+    {
+      "decision": "",
+      "dispatches": {
+        "#bigint": "0"
+      },
+      "driver": "",
+      "exposed": false,
+      "input": {
+        "cancelled": false,
+        "effort": "unset",
+        "env": false,
+        "feature": false,
+        "fresh": true,
+        "grant_model": "openai/gpt-4o",
+        "grant_route": "pi-rpc",
+        "kind": "complete",
+        "limits": true,
+        "model": "openai/gpt-4o",
+        "paths": "ok",
+        "permission": "deny",
+        "prompt": true,
+        "route": "pi-rpc",
+        "tools": "none"
+      },
+      "model": "",
+      "op": "init",
+      "phase": "idle",
+      "reason": "",
+      "unknown": false,
+      "vendor": ""
+    },
+    {
+      "decision": "admit",
+      "dispatches": {
+        "#bigint": "1"
+      },
+      "driver": "pi_rpc",
+      "exposed": false,
+      "input": {
+        "cancelled": false,
+        "effort": "unset",
+        "env": false,
+        "feature": false,
+        "fresh": true,
+        "grant_model": "openai/gpt-4o",
+        "grant_route": "pi-rpc",
+        "kind": "complete",
+        "limits": true,
+        "model": "openai/gpt-4o",
+        "paths": "ok",
+        "permission": "deny",
+        "prompt": true,
+        "route": "pi-rpc",
+        "tools": "none"
+      },
+      "model": "openai/gpt-4o",
+      "op": "admit",
+      "phase": "admitted",
+      "reason": "",
+      "unknown": false,
+      "vendor": "pirpc"
+    }
+  ]
+}

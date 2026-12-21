@@ -339,7 +339,7 @@ for args in (["--help"], ["-h"]):
     proc = run(args)
     expect(proc, 0, what=f"root help {args}")
     check(proc.stdout.startswith(b"noko: shipped operations"), f"root help {args}: starts with the index")
-    for needle in (b"noko.pdf.info", b"noko.pdf.pages", b"noko.pdf.text", b"noko pdf --help", b"noko.ai.run"):
+    for needle in (b"noko.pdf.info", b"noko.pdf.pages", b"noko.pdf.text", b"noko.pdf.outline", b"noko pdf --help", b"noko.ai.run"):
         check(needle in proc.stdout, f"root help {args}: lists {needle!r}")
     root.append(proc.stdout)
 check(len(set(root)) == 1, "both root aliases are identical")
@@ -515,6 +515,14 @@ for closed in ((), (0,), (1,), (2,), (0, 1), (0, 2), (1, 2), (0, 1, 2)):
             check((proc.stdout != b"") == (want == 0 and 1 not in closed), f"{tag}: stdout only on success")
 proc = run(["pdf", "info", DOC], env={})
 expect(proc, 0, what="empty environment", out=b'{"schema":"noko.pdf.info/1","pageCount":4,"version":"1.7"}\n')
+
+# --- outline: its own fixtures and expectations, same binary ------------------------------------
+
+outline_run = subprocess.run([sys.executable, "-B", str(HERE / "outline_check.py"), BIN],
+                             capture_output=True, text=True, timeout=900)
+sys.stdout.write(outline_run.stdout)
+sys.stderr.write(outline_run.stderr)
+check(outline_run.returncode == 0, "outline_check.py passes")
 
 # --- done -------------------------------------------------------------------------------------
 

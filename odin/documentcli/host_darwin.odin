@@ -1,0 +1,321 @@
+#+build darwin
+// Darwin host of `noko document`. The only code that touches paths, signals or stdio.
+//
+// Authority walk: from "/" by read-only directory descriptors, each opened without
+// following links and close-on-exec. The final descriptor must spell exactly as the
+// kernel spells it (F_GETPATH), sit on a local volume (MNT_LOCAL) and carry no extended
+// ACL; any failed or indeterminate check refuses. Existing children are checked by their
+// stored leaf spelling and ACL through descriptor-relative no-follow calls, never read.
+// The same pinned descriptor is lent to anydoc/local, which repeats admission.
+package documentcli
+
+import "base:intrinsics"
+import "base:runtime"
+import "core:c"
+import "core:sys/posix"
+import anydoc "../anydoc"
+import local "../anydoc/local"
+
+foreign import libc "system:c"
+
+@(default_calling_convention = "c")
+foreign libc {
+	@(private, link_name = "__error")
+	c_errno_loc :: proc() -> ^c.int ---
+	@(private, link_name = "acl_get_fd_np")
+	c_acl_get_fd :: proc(fd: c.int, kind: c.int) -> rawptr ---
+	@(private, link_name = "acl_free")
+	c_acl_free :: proc(acl: rawptr) -> c.int ---
+	@(private, link_name = "getattrlistat")
+	c_getattrlistat :: proc(fd: c.int, path: cstring, attrs: rawptr, buf: rawptr, size: c.size_t, options: c.ulong) -> c.int ---
+	@(private, link_name = "sigaction")
+	c_sigaction :: proc(sig: c.int, act: ^Sigaction, old: ^Sigaction) -> c.int ---
+	@(private, link_name = "dup")
+	c_dup :: proc(fd: c.int) -> c.int ---
+	@(private, link_name = "dup2")
+	c_dup2 :: proc(from: c.int, to: c.int) -> c.int ---
+	@(private, link_name = "write")
+	c_write :: proc(fd: c.int, buf: rawptr, n: c.size_t) -> c.ssize_t ---
+}
+
+when ODIN_ARCH == .arm64 {
+	@(default_calling_convention = "c")
+	foreign libc {
+		@(private, link_name = "fstatfs")
+		c_fstatfs :: proc(fd: c.int, buf: rawptr) -> c.int ---
+	}
+} else {
+	@(default_calling_convention = "c")
+	foreign libc {
+		@(private, link_name = "fstatfs$INODE64")
+		c_fstatfs :: proc(fd: c.int, buf: rawptr) -> c.int ---
+	}
+}
+
+@(private) EINTR :: 4
+@(private) EINTR_RETRIES :: 16
+@(private) ENOENT :: 2
+@(private) EAGAIN :: 35
+@(private) ELOOP :: 62
+@(private) SIGINT :: 2
+@(private) SIGPIPE :: 13
+@(private) SIG_IGN :: uintptr(1)
+@(private) F_GETPATH :: 50
+@(private) MNT_LOCAL :: 0x1000
+@(private) ACL_TYPE_EXTENDED :: 0x100
+@(private) FSOPT_NOFOLLOW :: 0x1
+@(private) ATTR_BIT_MAP_COUNT :: 5
+@(private) ATTR_CMN_NAME :: 0x1
+
+@(private)
+Sigaction :: struct {
+	handler: uintptr,
+	mask:    u32,
+	flags:   c.int,
+}
+
+@(private)
+Attrlist :: struct {
+	bitmapcount: u16,
+	reserved:    u16,
+	commonattr:  u32,
+	volattr:     u32,
+	dirattr:     u32,
+	fileattr:    u32,
+	forkattr:    u32,
+}
+
+// Latched by SIGINT, sampled by the probe before each item start.
+@(private)
+sigint_seen: u32
+
+@(private)
+on_sigint :: proc "c" (sig: c.int) {
+	intrinsics.atomic_store(&sigint_seen, 1)
+}
+
+@(private)
+probe_cancelled :: proc(ctx: rawptr) -> bool {
+	return intrinsics.atomic_load(&sigint_seen) != 0
+}
+
+@(private)
+errno :: proc() -> c.int {
+	return c_errno_loc()^
+}
+
+@(private)
+open_dir_at :: proc(parent: i32, name: string) -> (fd: i32, f: Root_Failure) {
+	buf: [anydoc.MAX_NAME_BYTES + 1]u8
+	if len(name) > anydoc.MAX_NAME_BYTES {return -1, .Open}
+	copy(buf[:], name)
+	for _ in 0 ..= EINTR_RETRIES {
+		r := i32(posix.openat(posix.FD(parent), cstring(&buf[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+		if r >= 0 {return r, .None}
+		e := errno()
+		if e == EINTR {continue}
+		if e == ELOOP {return -1, .Alias}
+		return -1, .Open
+	}
+	return -1, .Open
+}
+
+@(private)
+host_open_root :: proc(ctx: rawptr, root: string) -> (i32, Root_Failure) {
+	// The caller validated the spelling (root_ok); this walk never expands or normalizes.
+	cur := i32(posix.open("/", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+	if cur < 0 {return -1, .Open}
+	start := 1
+	for i in 1 ..= len(root) {
+		if i == len(root) || root[i] == '/' {
+			next, nf := open_dir_at(cur, root[start:i])
+			posix.close(posix.FD(cur))
+			if nf != .None {return -1, nf}
+			cur = next
+			start = i + 1
+		}
+	}
+	if vf := verify_root(cur, root); vf != .None {
+		posix.close(posix.FD(cur))
+		return -1, vf
+	}
+	return cur, .None
+}
+
+@(private)
+verify_root :: proc(fd: i32, root: string) -> Root_Failure {
+	// The kernel's spelling of the opened directory must equal the request exactly.
+	path: [1024]u8
+	if posix.fcntl(posix.FD(fd), transmute(posix.FCNTL_Cmd)i32(F_GETPATH), &path) != 0 {return .Indeterminate}
+	n := 0
+	for n < len(path) && path[n] != 0 {n += 1}
+	if n == len(path) || string(path[:n]) != root {return .Alias}
+	// Local volume only.
+	st: [4096]u8
+	if c_fstatfs(c.int(fd), &st[0]) != 0 {return .Indeterminate}
+	flags := u32(st[64]) | u32(st[65]) << 8 | u32(st[66]) << 16 | u32(st[67]) << 24
+	if flags & MNT_LOCAL == 0 {return .Not_Local}
+	return fd_acl(fd)
+}
+
+// No extended ACL, including deny-only ones. Absence is ENOENT; anything else refuses.
+@(private)
+fd_acl :: proc(fd: i32) -> Root_Failure {
+	for _ in 0 ..= EINTR_RETRIES {
+		acl := c_acl_get_fd(c.int(fd), ACL_TYPE_EXTENDED)
+		if acl != nil {
+			_ = c_acl_free(acl)
+			return .Acl
+		}
+		e := errno()
+		if e == ENOENT {return .None}
+		if e != EINTR {return .Indeterminate}
+	}
+	return .Indeterminate
+}
+
+// The leaf spelling stored in the directory entry, via descriptor-relative no-follow
+// attributes. ok is false when the call fails.
+@(private)
+stored_name :: proc(dir: i32, name: cstring, out: []u8) -> (n: int, ok: bool) {
+	attrs := Attrlist {
+		bitmapcount = ATTR_BIT_MAP_COUNT,
+		commonattr  = ATTR_CMN_NAME,
+	}
+	buf: [1024]u8
+	for _ in 0 ..= EINTR_RETRIES {
+		if c_getattrlistat(c.int(dir), name, &attrs, &buf[0], c.size_t(len(buf)), FSOPT_NOFOLLOW) == 0 {
+			// u32 length, then attrreference_t { i32 offset from itself, u32 length with NUL }.
+			total := int(u32(buf[0]) | u32(buf[1]) << 8 | u32(buf[2]) << 16 | u32(buf[3]) << 24)
+			off := int(i32(u32(buf[4]) | u32(buf[5]) << 8 | u32(buf[6]) << 16 | u32(buf[7]) << 24))
+			length := int(u32(buf[8]) | u32(buf[9]) << 8 | u32(buf[10]) << 16 | u32(buf[11]) << 24)
+			start := 4 + off
+			if total > len(buf) || length < 1 || off < 0 || start < 12 || start + length > len(buf) || length - 1 > len(out) {return 0, false}
+			copy(out, buf[start:start + length - 1])
+			return length - 1, true
+		}
+		if errno() != EINTR {return 0, false}
+	}
+	return 0, false
+}
+
+@(private)
+host_check_children :: proc(ctx: rawptr, fd: i32, names: []string) -> Root_Failure {
+	for name in names {
+		nbuf: [anydoc.MAX_NAME_BYTES + 1]u8
+		copy(nbuf[:], name)
+		cname := cstring(&nbuf[0])
+		st: posix.stat_t
+		r := posix.fstatat(posix.FD(fd), cname, &st, {.SYMLINK_NOFOLLOW})
+		if r != .OK {
+			if posix.errno() == .ENOENT {continue} // missing: normal per-item handling
+			return .Indeterminate
+		}
+		// Exact stored spelling, never a case or normalization alias.
+		stored: [anydoc.MAX_NAME_BYTES + 1]u8
+		n, ok := stored_name(fd, cname, stored[:])
+		if !ok {return .Indeterminate}
+		if string(stored[:n]) != name {return .Alias}
+		// Only regular files are opened (never a device or FIFO) and never read.
+		if u32(transmute(posix._mode_t)st.st_mode) & 0o170000 != 0o100000 {continue}
+		cfd := i32(posix.openat(posix.FD(fd), cname, {.NOFOLLOW, .NONBLOCK, .CLOEXEC}))
+		if cfd < 0 {
+			if posix.errno() == .ENOENT {continue}
+			return .Indeterminate
+		}
+		same: posix.stat_t
+		same_ok := posix.fstat(posix.FD(cfd), &same) == .OK && same.st_ino == st.st_ino && same.st_dev == st.st_dev
+		f := fd_acl(cfd) if same_ok else Root_Failure.Indeterminate
+		posix.close(posix.FD(cfd))
+		if f != .None {return f}
+	}
+	return .None
+}
+
+@(private)
+host_run :: proc(ctx: rawptr, req: ^anydoc.Request, fd: i32, allocator: runtime.Allocator) -> (anydoc.Batch, anydoc.Reject) {
+	grant := local.Grant {
+		dir  = fd,
+		read = true,
+	}
+	probe := local.Probe {
+		cancelled = probe_cancelled,
+	}
+	// SIGINT is latched only now: a signal before this point ends the process by default
+	// action with nothing on stdout.
+	act := Sigaction {
+		handler = transmute(uintptr)on_sigint,
+	}
+	_ = c_sigaction(SIGINT, &act, nil)
+	// Native PDF code logs to fd 2 even without CG_PDF_VERBOSE; stderr carries fixed
+	// reason codes only, so fd 2 points at a read-only /dev/null while the converter runs: its writes fail and print nothing.
+	saved := c.int(-1)
+	null := c.int(posix.open("/dev/null", {.CLOEXEC}))
+	if null >= 0 {
+		saved = c_dup(2)
+		if saved >= 0 && c_dup2(null, 2) < 0 {
+			posix.close(posix.FD(saved))
+			saved = -1
+		}
+		posix.close(posix.FD(null))
+	}
+	batch, reject := local.run(req, &grant, &probe, allocator)
+	if saved >= 0 {
+		_ = c_dup2(saved, 2)
+		posix.close(posix.FD(saved))
+	}
+	return batch, reject
+}
+
+@(private)
+host_close :: proc(ctx: rawptr, fd: i32) {
+	posix.close(posix.FD(fd))
+}
+
+// All bytes or false. Short writes and EINTR are retried; EAGAIN and every other
+// error stop. SIGPIPE is ignored, so a closed pipe is a write error.
+@(private)
+write_all :: proc(fd: c.int, data: []u8) -> bool {
+	done := 0
+	for done < len(data) {
+		n := c_write(fd, raw_data(data[done:]), c.size_t(len(data) - uint(done)))
+		if n > 0 {
+			done += int(n)
+			continue
+		}
+		if n < 0 && errno() == EINTR {continue}
+		return false
+	}
+	return true
+}
+
+@(private)
+host_write_out :: proc(ctx: rawptr, data: []u8) -> bool {
+	return write_all(1, data)
+}
+
+@(private)
+host_write_err :: proc(ctx: rawptr, text: string) {
+	_ = write_all(2, transmute([]u8)text)
+}
+
+real_host :: proc() -> Host {
+	return Host {
+		open_root      = host_open_root,
+		check_children = host_check_children,
+		run            = host_run,
+		close          = host_close,
+		write_out      = host_write_out,
+		write_err      = host_write_err,
+	}
+}
+
+// `tail` is argv after "document". SIGPIPE is ignored first; nothing else is touched
+// before the request is parsed and resolved.
+process_main :: proc(tail: []string) -> int {
+	ignore := Sigaction {
+		handler = SIG_IGN,
+	}
+	_ = c_sigaction(SIGPIPE, &ignore, nil)
+	return execute(tail, real_host(), context.allocator)
+}

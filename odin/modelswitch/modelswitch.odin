@@ -12,9 +12,13 @@ MAX_REQUESTS :: 64
 
 Mask :: [2]u64
 
+// Legacy mode uses Base and Alternate only. Profile mode names catalog
+// slots: Base is slot 0, Alternate slot 1 and Third slot 2 of the canonical
+// catalog. Membership is always checked against the mode's own bound.
 Target :: enum u8 {
 	Base,
 	Alternate,
+	Third,
 }
 
 Row :: struct {
@@ -25,9 +29,13 @@ Row :: struct {
 	target:          Target,
 }
 
+// default_target is the choice before any covering row. It is zero (Base)
+// in legacy mode; profile mode sets it to the catalog slot of the explicit
+// default profile.
 History :: struct {
-	count: u32,
-	rows:  [MAX_REQUESTS]Row,
+	count:          u32,
+	default_target: Target,
+	rows:           [MAX_REQUESTS]Row,
 }
 
 Refusal :: enum u8 {
@@ -96,7 +104,7 @@ mask_count :: proc "contextless" (m: Mask) -> int {
 
 // Desired assignment of a step after the first `upto` requests.
 desired_at :: proc "contextless" (h: History, step: u32, upto: u32) -> Target {
-	t := Target.Base
+	t := h.default_target
 	n := min(upto, h.count)
 	for i in 0 ..< n {
 		if mask_has(h.rows[i].mask, step) {
@@ -139,7 +147,7 @@ choose_index :: proc "contextless" (h: History, step: u32, d: u64) -> int {
 choose :: proc "contextless" (h: History, step: u32, d: u64) -> Target {
 	i := choose_index(h, step, d)
 	if i < 0 {
-		return .Base
+		return h.default_target
 	}
 	return h.rows[i].target
 }

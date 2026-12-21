@@ -1,0 +1,32 @@
+package knowledgecli
+
+// Pure help for exactly `noko knowledge --help` or `-h`. It names every
+// action with its syntax and gaps; it reads nothing and grants nothing.
+HELP :: "noko knowledge: local user notes in one private store directory (no daemon, no network)\n" +
+	"\n" +
+	"SCOPE (every action) = --store ABS --library L --notebook B and exactly one of --topic T | --topicless\n" +
+	"  ABS is the absolute path of an existing private (0700) directory you own, with no links in the path.\n" +
+	"  Notes are matched by literal scope and topic presence; other scopes, system and chat material are never visible.\n" +
+	"  ID, revision and version are canonical decimals; you choose a new note ID yourself.\n" +
+	"\n" +
+	"reads (optional --output text|json; output is escaped and token-looking secrets are redacted):\n" +
+	"  noko knowledge list SCOPE [--after ID] [--limit 1..100]\n" +
+	"  noko knowledge find SCOPE --title TEXT          first note whose title slug equals TEXT's\n" +
+	"  noko knowledge show SCOPE ID\n" +
+	"  noko knowledge related SCOPE ID                 outgoing links to notes you can read\n" +
+	"  noko knowledge export SCOPE ID --revision R --raw-stdout > FILE       Markdown bytes, unframed\n" +
+	"  noko knowledge read-attachment SCOPE ID --revision R --digest HEX --raw-stdout > FILE\n" +
+	"\n" +
+	"writes (each needs --actor user --version V --revision R and the matching --confirm):\n" +
+	"  CONSENT = --actor user --version V --revision R --confirm VERB user ID LIBRARY NOTEBOOK (topic T|topicless) V R [PEER P]\n" +
+	"  noko knowledge create SCOPE ID CONSENT (--file ABS | --stdin) [--tag CLASS:VALUE]...   R is 0\n" +
+	"  noko knowledge edit SCOPE ID CONSENT (--file ABS | --stdin) [--tag CLASS:VALUE]... | --clear-tags\n" +
+	"  noko knowledge attach SCOPE ID CONSENT --media-type TYPE/SUBTYPE (--file ABS | --stdin)\n" +
+	"  noko knowledge link SCOPE ID PEER CONSENT --peer-revision P        PEER P appears in --confirm\n" +
+	"  noko knowledge delete SCOPE ID CONSENT\n" +
+	"  V is the store version a list or show printed (0 for an empty store); R the note revision shown.\n" +
+	"  A stale version or revision changes nothing: refresh, then confirm again.\n" +
+	"\n" +
+	"limits: Markdown 16 MiB of NUL-free UTF-8, attachments 32 MiB, 64 tags, title query 1024 bytes, page 100.\n" +
+	"gaps: no chat or system notes, no body or ranked search, no indexes, no remote access, no topic moves.\n" +
+	"exit: 0 success, 1 failure (reason and retry advice on stderr), 2 usage.\n"

@@ -50,9 +50,18 @@ Seeded defects are compile-time (`WORKBOARD_MUTANT`, empty in production):
 each to fail its unit test and its specific replay comparison, shrinks the failing trace
 with `vendor/raven/quint-odin/shrink.py`, and requires the clean build to pass it.
 
+## Integration status
+
+The local operator path is written, not yet run: `noko work` (`odin/workcli`, planned by
+`odin/workplan`, projected by `odin/workview`) uses this package and `store` as its only
+authority. Its design is `impl-plans/noko-work-cli/design.md`, worked journeys are in
+`impl-plans/noko-work-cli/worked-examples.md`, and its gate is `mise run --jobs 1
+verify:work-operator`. Workboard tests and `verify:workboard` are unchanged. Result
+status is recorded here only after that gate passes.
+
 ## Open integration (not part of this slice)
 
-CLI help, usage, diagnostics and JSON; TUI rendering; API authorization; worker handback
+TUI rendering; API authorization; worker handback
 and attempt/evidence fencing against superseded completion; autonomous review lanes
 (`Proposed`, `PendingReview`, `ApprovedForMerge`, `VerifyingIntegration` stay reserved
 to fenced workflows). No service, provider, schedule or shared state is touched here.

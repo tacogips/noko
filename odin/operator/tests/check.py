@@ -40,13 +40,33 @@ HEADER = (
     "  ROOT   private store directory; N is the run id, a positive decimal\n"
     "  ABS    absolute path; $FILE, $ROOT, $WORK are your own local paths\n"
     "  PROFILES  existing private (0700) absolute directory of profiles; NAME is [a-z][a-z0-9_-]{0,31}\n"
+    "  DIR    private work board directory (absolute, mode 0700); TOPIC is topic:SLUG\n"
+    "  READ   --store DIR --topic TOPIC [--json]\n"
+    "  EDIT   READ options plus --profile local --target local --operation noko.work.ACTION --write --expected VERSION\n"
+    "  PGRANT --authorize-launch --workdir ABS --default-profile ID --profile ID EXECUTABLE PRIVATE_ROOT\n"
+    "         (repeat --profile for 1-3 distinct IDs from claude, codex, agy; never combined with GRANT)\n"
+    "  CAT    NOKO_CATALOG_CONFIG and NOKO_CATALOG_STORE: absolute private (0700) directories or paired _FD descriptors;\n"
+    "         FILE operands need NOKO_CATALOG_PROJECT or its _FD in the same mode; $KEY is 32 hex, $HEAD and $OLD are AUTHORITY/ID/N\n"
+    "  SCOPE  --store ABS --library L --notebook B (--topic T | --topicless); ABS is a private (0700) store directory, no links\n"
+    "  CONSENT  --confirm VERB user ID L B (topic T|topicless) V R [PEER P] equal to the command; V the store version, R the note revision\n"
     "  Durable runs may seal one distinct --allow-model with an explicit base model;\n"
     "  repeat the matching GRANT on resume to launch. Model set needs the current\n"
     "  revision and a sealed model, and never authorizes launch or redirects running work.\n"
+    "  Launch --profile ID (PGRANT, model set --profile) picks a provider, model and effort for durable steps;\n"
+    "  config --profile NAME only picks local settings under --profile-dir. Neither supplies the other's authority.\n"
+    "  A profile switch starts a fresh provider session at the next dispatch with the recorded predecessor outputs as\n"
+    "  context; no provider session is transferred, and resume needs the whole PGRANT again.\n"
+    "  Catalog verbs pass only their own right; run launches nothing and refuses agent steps. noko workflow serve --catalog\n"
+    "  is the loopback catalog host; noko workflow serve FILE stays the read-only file server.\n"
 )
 FOOTER = ("\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n"
-          "      noko config --help, noko environment --help, noko doctor --help\n")
+          "      noko config --help, noko environment --help, noko doctor --help, noko work --help,\n"
+          "      noko workflow catalog --help, noko workflow serve --catalog --help,\n      noko knowledge --help, noko search --help, noko document --help\n")
+ROOT_LIMIT = 65536
+DOCUMENT_GROUP = "local documents (read-only, untrusted output; explicit read authorization)"
 LOCAL_GROUP = "local profiles and readiness (this process only; no daemon contacted)"
+KNOWLEDGE_GROUP = "local user notes (one private store directory; no chat, system, index or remote access)"
+SEARCH_GROUP = "local search (committed stores you name; no network, no writes)"
 
 # group, id, label, syntax, examples, effect, auth, offline
 ROWS = [
@@ -73,10 +93,11 @@ ROWS = [
      "binds loopback and serves one immutable graph", "launcher secret on stdin, bearer on each request",
      'noko workflow inspect "$FILE"; noko workflow serve --help'),
     ("durable runs and sessions", "noko.workflow.run.durable", "run with durable saved state",
-     "noko workflow run --store ROOT --run-id N [GRANT] [--allow-model NAME] FILE",
-     ['noko workflow run --store "$ROOT" --run-id 7 GRANT "$FILE"'],
+     "noko workflow run --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] FILE",
+     ['noko workflow run --store "$ROOT" --run-id 7 GRANT "$FILE"',
+      'noko workflow run --store "$ROOT" --run-id 7 --authorize-launch --workdir "$WORK" --default-profile claude --profile claude "$CLAUDE" "$PRIVATE" "$FILE"'],
      "creates store state, launches agent steps",
-     "private ROOT; GRANT for agent steps; one distinct --allow-model needs an explicit base",
+     "private ROOT; GRANT (one distinct --allow-model needs an explicit base) or PGRANT, never both; the grant seals what later steps may use",
      'noko workflow validate --file "$FILE"; noko workflow run --help'),
     ("durable runs and sessions", "noko.workflow.status", "read a saved run status",
      "noko workflow status --store ROOT --run-id N", ['noko workflow status --store "$ROOT" --run-id 7'],
@@ -93,25 +114,32 @@ ROWS = [
      "records the request in the store", "private ROOT",
      'noko workflow status --store "$ROOT" --run-id 7; noko workflow cancel --help'),
     ("durable runs and sessions", "noko.workflow.resume", "continue saved work",
-     "noko workflow resume --store ROOT --run-id N [GRANT] [--allow-model NAME]",
-     ['noko workflow resume --store "$ROOT" --run-id 7 GRANT'],
-     "may write the store and launch agent steps", "private ROOT; repeat the matching GRANT to launch",
+     "noko workflow resume --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT]",
+     ['noko workflow resume --store "$ROOT" --run-id 7 GRANT',
+      'noko workflow resume --store "$ROOT" --run-id 7 --authorize-launch --workdir "$WORK" --default-profile claude --profile claude "$CLAUDE" "$PRIVATE"'],
+     "may write the store and launch agent steps in a new process; same run, journal and prior outputs",
+     "private ROOT; repeat the entire matching GRANT or PGRANT to launch",
      'noko workflow status --store "$ROOT" --run-id 7; noko workflow resume --help'),
-    ("durable runs and sessions", "noko.workflow.model.inspect", "read sealed model choices and history",
+    ("durable runs and sessions", "noko.workflow.model.inspect",
+     "read sealed models or profiles, desired versus last dispatched, and history",
      "noko workflow model inspect --store ROOT --run-id N", ['noko workflow model inspect --store "$ROOT" --run-id 7'],
-     "reads the store", "private ROOT", "itself"),
-    ("durable runs and sessions", "noko.workflow.model.set", "record a future per-step model choice",
-     "noko workflow model set --store ROOT --run-id N --if-revision R --step STEP [--step STEP] --model NAME",
-     ['noko workflow model set --store "$ROOT" --run-id 7 --if-revision 0 --step review --model "$MODEL"'],
-     "records a choice for future steps, never launches",
-     "private ROOT; current revision R; sealed base or alternate model",
+     "reads the store; works while a run owner is live", "private ROOT", "itself"),
+    ("durable runs and sessions", "noko.workflow.model.set", "record a future per-step model or launch-profile choice",
+     "noko workflow model set --store ROOT --run-id N --if-revision R --step STEP [--step STEP] (--model NAME | --profile ID)",
+     ['noko workflow model set --store "$ROOT" --run-id 7 --if-revision 0 --step review --model "$MODEL"',
+      'noko workflow model set --store "$ROOT" --run-id 7 --if-revision 0 --step review --step revision --profile codex'],
+     "records one atomic choice for future steps, never launches or changes dispatched work",
+     "private ROOT; current revision R; --model needs a sealed model, --profile ID needs a profile sealed by the run",
      'noko workflow model inspect --store "$ROOT" --run-id 7; noko workflow model set --help'),
     ("agent turns", "noko.ai.run", "run one authorized agent turn",
-     "noko ai run --authorize-launch --claude ABS --workdir ABS --home ABS [--model NAME] --prompt-stdin",
+     "noko ai run --authorize-launch --claude ABS --workdir ABS --home ABS [--model NAME] --prompt-stdin"
+     " | noko ai run --authorize-launch --protocol PROFILE --grant-launcher PROFILE --executable ABS"
+     " --workdir ABS --scratch-root ABS --model ID --grant-model ID --prompt-stdin",
      ['noko ai run --authorize-launch --claude "$CLAUDE" --workdir "$WORK" --home "$HOME_DIR" --prompt-stdin < "$PROMPT"',
       'noko ai run --authorize-launch --codex "$CODEX" --workdir "$WORK" --home "$WORK/empty-home" --model "$MODEL" --trusted-profile --prompt-stdin < "$PROMPT"'],
      "launches one agent turn, reads the prompt on stdin",
-     "GRANT with absolute paths; trust conditions in noko ai run --help", "noko ai run --help"),
+     "GRANT with absolute paths; PROFILE is pi-rpc, cursor-acp, kiro-acp, opencode-acp or muse-acp"
+     " with its own launcher and model grant; trust conditions in noko ai run --help", "noko ai run --help"),
     ("local PDF files", "noko.pdf.info", "read PDF metadata",
      "noko pdf info FILE", ['noko pdf info "$FILE"'], "reads FILE", "none", "itself"),
     ("local PDF files", "noko.pdf.pages", "read PDF page geometry",
@@ -119,8 +147,11 @@ ROWS = [
     ("local PDF files", "noko.pdf.text", "extract PDF text",
      "noko pdf text [--pages SPEC] [--max-text-bytes N] FILE", ['noko pdf text --pages 1-2 "$FILE"'],
      "reads FILE", "none", "itself"),
+    ("local PDF files", "noko.pdf.outline", "read PDF outline",
+     "noko pdf outline FILE", ['noko pdf outline "$FILE"'], "reads FILE", "none", "itself"),
 ]
-ORIGINAL_IDS = [r[1] for r in ROWS]
+ORIGINAL_IDS = [r[1] for r in ROWS[:-1]]
+check(ROWS[-1][1] == "noko.pdf.outline", "outline is the last PDF action")
 check(len(ORIGINAL_IDS) == 18 and len(set(ORIGINAL_IDS)) == 18, "reference holds the original 18 distinct IDs")
 P = '--profile-dir "$PROFILES" --profile dev'
 ROWS += [
@@ -163,9 +194,198 @@ ROWS += [
      "noko doctor --profile-dir PROFILES --profile NAME [--output text|json]", [f"noko doctor {P}"],
      "file metadata only; runs no program, no network, no credentials", "none", "itself; noko doctor --help"),
 ]
+# Local work board entries, authored independently of the registry.
+W_GROUP = "local work board"
+W_EDIT_FX = "one atomic edit of board.img in DIR; unchanged repeats keep the version"
+W_EDIT_AUTH = "private DIR; EDIT grant naming this exact operation and the current store VERSION"
+W_EDIT_OFF = "noko work list --store DIR --topic TOPIC; noko work ACTION --help"
+W_READ_FX = "reads board.img; never creates, locks or repairs"
+W_READ_AUTH = "private DIR; read only, no grant"
+G = "--profile local --target local --operation noko.work.%s --write --expected %s"
+
+
+def w_edit(action, label, syntax_tail, expected, tail):
+    ex = f'noko work {action} --store "$DIR" --topic topic:demo ' + (G % (action, expected)) + tail
+    return (W_GROUP, f"noko.work.{action}", label, f"noko work {action} EDIT{syntax_tail}", [ex],
+            W_EDIT_FX, W_EDIT_AUTH, W_EDIT_OFF)
+
+
+def w_read(action, label, syntax_tail, tail, off):
+    ex = f'noko work {action} --store "$DIR" --topic topic:demo' + tail
+    return (W_GROUP, f"noko.work.{action}", label, f"noko work {action} READ{syntax_tail}", [ex],
+            W_READ_FX, W_READ_AUTH, off)
+
+
+ROWS += [
+    w_edit("register", "register a topic without an anchor", "", "0", ""),
+    w_edit("create", "create a folder, project or task", " KIND TITLE [PARENT]", "1", ' project "Ship the board"'),
+    w_edit("retitle", "replace an item title", " TASK TITLE", "2", ' 2 "Ship the board v1"'),
+    w_edit("move", "replace or remove the primary placement", " TASK PARENT|none", "3", " 3 2"),
+    w_edit("locate", "add a placement", " TASK PARENT", "4", " 3 1"),
+    w_edit("unlocate", "remove a placement", " TASK PARENT", "5", " 3 1"),
+    w_edit("status", "move an item through the status policy", " TASK STATUS REVISION", "6", " 3 todo 0"),
+    w_edit("link", "add a directed link", " FROM TO", "7", " 3 2"),
+    w_edit("comment", "append a comment", " TASK BODY [REPLY]", "8", ' 3 "Split the docs work out"'),
+    w_edit("promote", "promote a comment to a backlog child", " TASK COMMENT", "9", " 3 1"),
+    w_read("list", "list a topic in ID order with its anchor", "", " --json", "itself; noko work list --help"),
+    w_read("lanes", "show the eleven status lanes with hierarchy", "", "", "itself; noko work lanes --help"),
+    w_read("show", "show one item with placements, comments and links", " TASK", " 3", "itself; noko work show --help"),
+]
+# register is the only edit whose example has no operands after the grant.
+check(len(ROWS) == 41, "the first 41 entries are unchanged in number")
+# Workflow catalog, authored independently of clispec and the registry.
+C_GROUP = "local workflow catalog (explicit private directories; offline, no provider)"
+CP = "noko workflow catalog "
+C_OFF = "itself; noko workflow catalog --help"
+C_FILE_OFF = 'noko workflow validate --file "$FILE"; noko workflow catalog --help'
+CATALOG_VERBS = ["init", "import", "update", "restore", "delete", "list", "versions", "show", "export", "compare",
+                 "receipt", "inspect", "validate", "run"]
+
+
+def c_row(verb, label, usage, examples, effect, auth, offline=C_OFF):
+    return (C_GROUP, f"noko.workflow.catalog.{verb}", label, CP + usage, [CP + e for e in examples], effect, auth, offline)
+
+
+ROWS += [
+    c_row("init", "initialize the private catalog explicitly", "init", ["init"],
+          "creates the catalog authority and database once; fails if present", "CAT; Admin right"),
+    c_row("import", "import 1-8 ID and FILE pairs atomically", "import ID FILE [ID FILE ...] --request KEY --reason TEXT",
+          ['import demo "$FILE" --request $KEY --reason "first import"'],
+          "reads each FILE, commits every pair or none", "CAT with PROJECT; Author right", C_FILE_OFF),
+    c_row("update", "replace the live head with a new FILE", "update ID FILE --expected SNAPSHOT --request KEY --reason TEXT",
+          ['update demo "$FILE" --expected $HEAD --request $KEY --reason "edit"'],
+          "reads FILE, appends it when the expected head is live", "CAT with PROJECT; Author right", C_FILE_OFF),
+    c_row("restore", "append a historical snapshot as the head", "restore ID SNAPSHOT --expected SNAPSHOT --request KEY --reason TEXT",
+          ['restore demo $OLD --expected $HEAD --request $KEY --reason "revert"'],
+          "appends the earlier content when the expected head is live", "CAT; Author right",
+          "noko workflow catalog show demo $OLD; noko workflow catalog --help"),
+    c_row("delete", "append a tombstone, keeping history", "delete ID --expected SNAPSHOT --request KEY --reason TEXT",
+          ['delete demo --expected $HEAD --request $KEY --reason "retire"'],
+          "appends a tombstone when the expected head is live; history kept", "CAT; Delete (independent of Author) right",
+          "noko workflow catalog show demo $HEAD; noko workflow catalog --help"),
+    c_row("list", "page the catalog heads", "list [--after CURSOR] [--limit N]", ["list --limit 25", "list --after $HEAD --limit 100"],
+          "reads heads; writes nothing, never creates a store", "CAT; Read right"),
+    c_row("versions", "page one ID's history", "versions ID [--before-snapshot SNAPSHOT] [--limit N]",
+          ["versions demo --limit 10", "versions demo --before-snapshot $HEAD"],
+          "reads one ID's history; writes nothing", "CAT; Read right"),
+    c_row("show", "show snapshot metadata without source", "show ID [SNAPSHOT]", ["show demo $HEAD"],
+          "reads metadata only, never the source; writes nothing", "CAT; Read right"),
+    c_row("export", "write the exact source bytes", "export ID [SNAPSHOT]", ["export demo $HEAD"],
+          "prints the exact source bytes, no added newline; refuses a tombstone", "CAT; Read and Source rights"),
+    c_row("compare", "compare two snapshots as byte edits", "compare ID SNAPSHOT SNAPSHOT", ["compare demo $OLD $HEAD"],
+          "prints common prefix and suffix with the removed and inserted bytes", "CAT; Read and Source rights"),
+    c_row("receipt", "recover a change receipt by request key", "receipt KEY", ["receipt $KEY"],
+          "reads the original receipt; writes nothing", "CAT; Read right"),
+    c_row("inspect", "preview node, step, edge and entry counts", "inspect ID [SNAPSHOT]", ["inspect demo"],
+          "reads admitted bytes, prints counts; never launches", "CAT; Read right"),
+    c_row("validate", "report an admitted snapshot valid", "validate ID [SNAPSHOT]", ["validate demo $HEAD"],
+          "prints valid for an admitted snapshot; never launches", "CAT; Read right"),
+    c_row("run", "run the expected live head from pinned bytes", "run ID --expected SNAPSHOT", ["run demo --expected $HEAD"],
+          "runs the live head from catalog bytes, no FILE reread; agent steps refused",
+          "CAT; Read for selection only; no launch right",
+          "noko workflow catalog inspect demo; noko workflow catalog --help"),
+    (C_GROUP, "noko.workflow.serve.catalog", "serve the catalog over loopback GraphQL, 12 fields",
+     "noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete]",
+     ['noko workflow serve --catalog --once --read --source < "$TOKEN"'],
+     "binds 127.0.0.1 only; changes need --author or --delete, none by default",
+     "CAT; 64-hex token on stdin, bearer on each request; at least one right flag, --source needs --read; no init or run field",
+     "noko workflow serve --catalog --help; the file server stays noko workflow serve FILE"),
+]
 WANT_IDS = [r[1] for r in ROWS]
-check(len(WANT_IDS) == 27 and len(set(WANT_IDS)) == 27 and WANT_IDS[:18] == ORIGINAL_IDS,
-      "reference holds 27 distinct IDs, the original 18 first and unchanged")
+check(len(WANT_IDS) == 56 and len(set(WANT_IDS)) == 56 and WANT_IDS[:18] == ORIGINAL_IDS,
+      "reference holds 56 distinct IDs, the original 18 first and unchanged")
+EXTRA_EXAMPLES = sum(len(r[4]) - 1 for r in ROWS)
+check(EXTRA_EXAMPLES == 6, "six entries carry a second example")
+
+S = '--store "$STORE" --library lib --notebook book --topicless'
+KS = "noko knowledge"
+# Authored here, apart from the registry: the eleven local note operations.
+ROWS += [
+    (KNOWLEDGE_GROUP, "noko.knowledge.create", "create a note from bounded Markdown",
+     "noko knowledge create SCOPE ID --actor user --version V --revision 0 CONSENT (--file ABS | --stdin) [--tag CLASS:VALUE]... [--output text|json]",
+     [f'{KS} create {S} 7 --actor user --version 0 --revision 0 --confirm create user 7 lib book topicless 0 0 --file "$NOTE"'],
+     "after admission reads one Markdown file or stdin, then writes the store once",
+     "private STORE; CONSENT equal to the command; V the current store version; ID unused and chosen by you",
+     f'{KS} list {S}; {KS} --help'),
+    (KNOWLEDGE_GROUP, "noko.knowledge.show", "show a note's metadata, tags and attachments",
+     "noko knowledge show SCOPE ID [--output text|json]", [f"{KS} show {S} 7 --output json"],
+     "reads the store, never the body", "private STORE; absent, hidden and deleted notes look the same",
+     "itself; noko knowledge --help"),
+    (KNOWLEDGE_GROUP, "noko.knowledge.export", "write a note's Markdown unchanged to stdout",
+     "noko knowledge export SCOPE ID --revision R --raw-stdout", [f'{KS} export {S} 7 --revision 1 --raw-stdout > "$OUT"'],
+     "reads the store, writes only raw bytes to stdout", "stdout is not a terminal; R is the current revision",
+     f"{KS} show {S} 7; {KS} --help"),
+    (KNOWLEDGE_GROUP, "noko.knowledge.list", "list notes of one scope and report the store version",
+     "noko knowledge list SCOPE [--after ID] [--limit N] [--output text|json]",
+     [f'{KS} list --store "$STORE" --library lib --notebook book --topic "東京" --limit 20 --output json'],
+     "reads titles and revisions, never bodies", "private STORE; always prints the version V for a first write",
+     "itself; noko knowledge --help"),
+    (KNOWLEDGE_GROUP, "noko.knowledge.find", "find the first note whose title slug matches",
+     "noko knowledge find SCOPE --title TEXT [--output text|json]", [f'{KS} find {S} --title "Weekly plan"'],
+     "reads titles in the scope", "title only: no body, ranked or indexed search", "itself; noko knowledge --help"),
+    (KNOWLEDGE_GROUP, "noko.knowledge.edit", "replace a note's Markdown, tags kept unless replaced or cleared",
+     "noko knowledge edit SCOPE ID --actor user --version V --revision R CONSENT (--file ABS | --stdin) [--tag CLASS:VALUE]... | --clear-tags [--output text|json]",
+     [f'{KS} edit {S} 7 --actor user --version 1 --revision 1 --confirm edit user 7 lib book topicless 1 1 --stdin < "$NOTE"'],
+     "after admission reads one Markdown file or stdin, then writes the store once",
+     "private STORE; CONSENT equal to the command; V and R current; the topic cannot move",
+     f"{KS} show {S} 7; {KS} --help"),
+    (KNOWLEDGE_GROUP, "noko.knowledge.attach", "attach immutable bytes to a note",
+     "noko knowledge attach SCOPE ID --actor user --version V --revision R CONSENT --media-type TYPE/SUBTYPE (--file ABS | --stdin) [--output text|json]",
+     [f'{KS} attach {S} 7 --actor user --version 2 --revision 2 --confirm attach user 7 lib book topicless 2 2 --media-type image/png --file "$IMAGE"'],
+     "after admission reads one file or stdin, stores the object, then writes the store once",
+     "private STORE; CONSENT equal to the command; V and R current; the same bytes again change nothing",
+     f"{KS} show {S} 7; {KS} --help"),
+    (KNOWLEDGE_GROUP, "noko.knowledge.read-attachment", "write verified attachment bytes unchanged to stdout",
+     "noko knowledge read-attachment SCOPE ID --revision R --digest HEX --raw-stdout",
+     [f'{KS} read-attachment {S} 7 --revision 3 --digest "$DIGEST" --raw-stdout > "$OUT"'],
+     "reads the store, writes only raw bytes to stdout",
+     "stdout is not a terminal; HEX is 64 lowercase digits listed by show; R current",
+     f"{KS} show {S} 7; {KS} --help"),
+    (KNOWLEDGE_GROUP, "noko.knowledge.link", "link a note to a peer note in the same scope",
+     "noko knowledge link SCOPE ID PEER --actor user --version V --revision R --peer-revision P CONSENT [--output text|json]",
+     [f"{KS} link {S} 7 8 --actor user --version 3 --revision 3 --peer-revision 1 --confirm link user 7 lib book topicless 3 3 PEER 8"],
+     "writes one directed edge to the store", "private STORE; CONSENT with PEER equal to the command; both revisions current",
+     f"{KS} related {S} 7; {KS} --help"),
+    (KNOWLEDGE_GROUP, "noko.knowledge.related", "list outgoing links to notes you can read",
+     "noko knowledge related SCOPE ID [--output text|json]", [f"{KS} related {S} 7"],
+     "reads the store", "unreadable peers are left out", "itself; noko knowledge --help"),
+    (KNOWLEDGE_GROUP, "noko.knowledge.delete", "permanently retire a note and its links",
+     "noko knowledge delete SCOPE ID --actor user --version V --revision R CONSENT [--output text|json]",
+     [f"{KS} delete {S} 7 --actor user --version 4 --revision 4 --confirm delete user 7 lib book topicless 4 4"],
+     "removes the note, its edges and bindings; the ID is never reused",
+     "private STORE; CONSENT equal to the command; V and R current",
+     f"{KS} show {S} 7; {KS} --help"),
+]
+# Authored here, apart from the registry: the local search operation.
+ROWS += [
+    (SEARCH_GROUP, "noko.search", "search committed tasks, comments and notes in stores you name",
+     "noko search [--board DIR --board-topic SLUG] [--knowledge DIR (--note-scope LIB BOOK TOPIC | --note-scope-none LIB BOOK)] [--scope all|tasks|comments|notes] [--topic NAME | --topicless] [--mode literal|word] [--limit N] [--output text|json] [--] QUERY...",
+     ['noko search --board "$BOARD" --board-topic ops --scope tasks quartzneedle',
+      'noko search --board "$BOARD" --board-topic ops --knowledge "$KNOWLEDGE" --note-scope lib book ops --output json -- -quartzneedle'],
+     "reads the named private store directories under shared locks; writes nothing, no network",
+     "private BOARD and KNOWLEDGE directories, exactly one binding per source the scope needs",
+     "itself; noko search --help"),
+]
+KNOWLEDGE_IDS = [row[1] for row in ROWS if row[0] == KNOWLEDGE_GROUP]
+check(len(KNOWLEDGE_IDS) == 11 and ROWS[-1][1] == "noko.search", "knowledge and search operations")
+PRIOR_IDS = [r[1] for r in ROWS]
+AUTH = "--authorize-read asserts DIR is an absolute private (0700) local directory in your exclusive custody"
+ROWS += [
+    (DOCUMENT_GROUP, "noko.document.detect", "classify local documents without converting",
+     "noko document detect --authorize-read --directory ABS --file LEAF [--file LEAF ...] [--policy stop|continue] [--max-input-kib N] [--output json]",
+     ['noko document detect --authorize-read --directory "$DIR" --file report.csv --file notes.pdf'],
+     "reads the first bytes of each LEAF inside DIR, never converts or follows links", AUTH,
+     "itself; noko document detect --help"),
+    (DOCUMENT_GROUP, "noko.document.convert", "convert local CSV, text, Markdown, RTF and PDF text to untrusted Markdown",
+     "noko document convert --authorize-read --directory ABS --file LEAF [--file LEAF ...] [--policy stop|continue] [--max-input-kib N] [--max-output-kib N] [--output json]",
+     ['noko document convert --authorize-read --directory "$DIR" --file report.csv --policy continue'],
+     "reads each LEAF inside DIR and prints bounded Markdown as untrusted data, never executes it", AUTH,
+     'noko document detect --authorize-read --directory "$DIR" --file report.csv; noko document convert --help'),
+]
+WANT_IDS = [r[1] for r in ROWS]
+check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 70
+      and WANT_IDS[:18] == ORIGINAL_IDS and WANT_IDS[-2:] == ["noko.document.detect", "noko.document.convert"],
+      "reference holds distinct IDs, the prior ones first and unchanged, then the two document operations")
 
 
 def block(row):
@@ -188,6 +408,7 @@ def expected_index():
 
 
 EXPECTED = expected_index()
+EXAMPLE_COUNT = sum(len(examples) for _, _, _, _, examples, *_ in ROWS)
 BLOCK = re.compile(rb"^  (noko\.[a-z.-]+)  ", re.M)
 
 
@@ -202,7 +423,7 @@ def structural(data):
     for field in (b"    syntax:  ", b"    effect:  ", b"    auth:    ", b"    offline: "):
         if data.count(field) != len(WANT_IDS):
             return field.decode()
-    if data.count(b"    example: ") != len(WANT_IDS) + 1:
+    if data.count(b"    example: ") != EXAMPLE_COUNT:
         return "example"
     return None
 
@@ -298,7 +519,8 @@ check(CANARY.encode() not in EXPECTED, "index must not echo the environment")
 # 2. Mutation controls: the checkers must reject each defect.
 
 first_end, pieces = blocks_of(EXPECTED)
-check(len(pieces) == 27, "27 blocks")
+check(len(pieces) == len(WANT_IDS), "one block per reference ID")
+check(len(EXPECTED) <= ROOT_LIMIT, f"expected index {len(EXPECTED)} bytes exceeds {ROOT_LIMIT}")
 for i, piece in enumerate(pieces):
     deleted = EXPECTED.replace(piece, b"", 1)
     check(deleted != EXPECTED and structural(deleted) is not None, f"deleting block {WANT_IDS[i]} accepted")
@@ -349,7 +571,7 @@ for args in (["unknown-verb"], ["--help=1"], ["--bogus"], ["-x"]):
 
 pdf = run(["pdf", "--help"])
 check(pdf.returncode == 0 and pdf.stderr == b"" and pdf.stdout.startswith(b"noko pdf:"), "pdf --help")
-for leaf in ("info", "pages", "text"):
+for leaf in ("info", "pages", "text", "outline"):
     proc = run(["pdf", leaf, "--help"])
     check(proc.returncode == 0 and proc.stdout == pdf.stdout and proc.stderr == b"", f"pdf {leaf} --help")
 check(run(["pdf", "-h"]).stdout == pdf.stdout, "pdf -h")
@@ -515,6 +737,90 @@ except ValueError:
     check(False, "version --output json is not JSON")
 check(os.listdir(HOME) == [] and os.listdir(CWD) == [], "documented flow wrote HOME or the working directory")
 check(not os.path.exists(SENTINEL), "documented flow launched a program")
+
+# --------------------------------------------------------------------------
+# 8. Catalog discovery: help is derived from the same table as the index, and
+#    refusals leave no trace. Execution of every example lives in
+#    odin/catalog/check_cli.py, which reads the examples back out of --help.
+
+CAT_HELP = ("Usage: noko workflow catalog <command>\n"
+            "Set NOKO_CATALOG_CONFIG and NOKO_CATALOG_STORE to absolute private directories.\n"
+            + "".join(f"  {r[3][len(CP):]}\n" for r in ROWS if r[1].startswith("noko.workflow.catalog.")))
+snapshot = tree(SCRATCH)
+proc = run(["workflow", "catalog", "--help"])
+check(proc.returncode == 0 and proc.stderr == b"" and proc.stdout == CAT_HELP.encode(), "catalog --help bytes")
+check(proc.stdout.count(b"\n  ") == 14, "catalog --help lists exactly fourteen verbs")
+for verb in CATALOG_VERBS:
+    check(f"\n  {verb} ".encode() in proc.stdout or f"\n  {verb}\n".encode() in proc.stdout, f"catalog --help lacks {verb}")
+check(run(["workflow", "catalog", "--help"]).stdout == proc.stdout, "catalog --help is deterministic")
+serve_help = run(["workflow", "serve", "--catalog", "--help"])
+check(serve_help.returncode == 0 and serve_help.stderr == b"" and
+      serve_help.stdout.startswith(b"usage: noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete]\n"),
+      "serve --catalog --help")
+check(serve_help.stdout != run(["workflow", "serve", "--help"]).stdout, "catalog host help differs from file server help")
+SNAP = "0123456789abcdef0123456789abcdef/demo/1"
+KEY = "0123456789abcdef0123456789abcdef"
+CAT_REFUSED = [
+    ["workflow", "catalog"],
+    ["workflow", "catalog", "bogus"],
+    ["workflow", "catalog", "INIT"],
+    ["workflow", "catalog", "init", "extra"],
+    ["workflow", "catalog", "init", "--request", KEY],
+    ["workflow", "catalog", "list", "--limit", "0"],
+    ["workflow", "catalog", "list", "--limit", "101"],
+    ["workflow", "catalog", "list", "--expected", SNAP],
+    ["workflow", "catalog", "versions", "demo", "--after", SNAP],
+    ["workflow", "catalog", "show", "demo", "other"],
+    ["workflow", "catalog", "export", "demo", "0123456789abcdef0123456789abcdef/other/1"],
+    ["workflow", "catalog", "compare", "demo", SNAP],
+    ["workflow", "catalog", "receipt", "0" * 32],
+    ["workflow", "catalog", "run", "demo"],
+    ["workflow", "catalog", "run", "demo", "--expected", SNAP, "--authorize-launch"],
+    ["workflow", "catalog", "run", "demo", "--expected", SNAP, "--profile", "claude"],
+    ["workflow", "catalog", "import", "demo", FILE, "--request", "0" * 32, "--reason", "r"],
+    ["workflow", "catalog", "import", "demo", FILE, "demo", FILE, "--request", KEY, "--reason", "r"],
+    ["workflow", "catalog", "update", "demo", FILE, "--expected", SNAP, "--request", KEY],
+    ["workflow", "catalog", "delete", "demo", "--expected", SNAP, "--request", KEY, "--reason", " "],
+    ["workflow", "catalog", "restore", "demo", SNAP, "--request", KEY, "--reason", "r"],
+    ["workflow", "serve", "--catalog"],
+    ["workflow", "serve", "--catalog", "--source"],
+    ["workflow", "serve", "--catalog", "--read", "--read"],
+    ["workflow", "serve", "--read", "--catalog"],
+    ["workflow", "serve", "--catalog", FILE, "--read"],
+    ["workflow", "serve", "--catalog", "--init"],
+    ["workflow", "serve", "--catalog", "--run"],
+]
+for args in CAT_REFUSED:
+    proc = run(args)
+    check(proc.returncode == 2 and proc.stdout == b"", f"{args[2:6]}: expected usage exit 2, got {proc.returncode}")
+    check(tree(SCRATCH) == snapshot, f"{args[2:6]}: refusal changed the scratch tree")
+    check(not os.path.exists(SENTINEL), f"{args[2:6]}: launched a program")
+    check(proc.stdout != EXPECTED, f"{args[2:6]}: rendered the index")
+# A well-formed read without the private directories is refused (exit 1) and
+# must never create a catalog.
+for args in (["workflow", "catalog", "list"], ["workflow", "catalog", "receipt", KEY],
+             ["workflow", "catalog", "run", "demo", "--expected", SNAP]):
+    proc = run(args)
+    check(proc.returncode == 1 and proc.stdout == b"", f"{args[2:4]}: unconfigured exit {proc.returncode}")
+    check(tree(SCRATCH) == snapshot, f"{args[2:4]}: unconfigured read changed the scratch tree")
+# 7. Knowledge help is pure and exact; every ID in the index is a real verb.
+
+snapshot = tree(SCRATCH)
+khelp = run(["knowledge", "--help"])
+check(khelp.returncode == 0 and khelp.stderr == b"" and khelp.stdout.startswith(b"noko knowledge:"),
+      f"knowledge --help: exit {khelp.returncode}")
+check(run(["knowledge", "-h"]).stdout == khelp.stdout, "knowledge -h equals --help")
+check(khelp.stdout != EXPECTED, "knowledge help is not the root index")
+for ident in KNOWLEDGE_IDS:
+    verb = ident.split(".", 2)[2]
+    check(f"noko knowledge {verb} ".encode() in khelp.stdout, f"knowledge help lacks {verb}")
+for args in (["knowledge"], ["knowledge", "--help", "extra"], ["knowledge", "-h", "-h"], ["knowledge", "list", "--help"],
+             ["knowledge", "bogus"], ["knowledge", "--help", "--help"]):
+    proc = run(args)
+    check(proc.returncode == 2 and proc.stdout == b"", f"{args}: usage exit {proc.returncode}")
+    check(proc.stdout != EXPECTED and proc.stdout != khelp.stdout, f"{args}: rendered help or index")
+check(tree(SCRATCH) == snapshot, "knowledge help or rejection changed the scratch tree")
+check(not os.path.exists(SENTINEL), "knowledge help launched a program")
 
 if FAILS:
     print(f"{len(FAILS)} discovery check(s) failed", file=sys.stderr)

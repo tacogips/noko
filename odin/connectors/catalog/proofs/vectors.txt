@@ -1,0 +1,21 @@
+# Boundary vectors shared by the catalog package test, tests/documentcli/check.py (an
+# independent Python evaluation) and the Lean examples in Document.lean. Written by hand
+# from the reviewed design: a per-item KiB override is a positive canonical decimal that
+# is at most floor(ceiling_bytes / 1024), checked before multiplying by 1024.
+# Ceilings: input 256,000,000 bytes -> 250000 KiB; Markdown 8,000,000 bytes -> 7812 KiB.
+#
+# kib <field: input|output> <n> <accepted>
+kib input 0 false
+kib input 1 true
+kib input 249999 true
+kib input 250000 true
+kib input 250001 false
+kib input 18014398509481984 false
+kib input 18446744073709551615 false
+kib output 0 false
+kib output 1 true
+kib output 7811 true
+kib output 7812 true
+kib output 7813 false
+kib output 18014398509481984 false
+kib output 18446744073709551615 false

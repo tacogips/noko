@@ -14,6 +14,7 @@ import "core:c"
 import "core:mem"
 import local "../../flowplan/local"
 import fr "../../flowrun"
+import fp "../../flowplan"
 
 foreign import libc "system:c"
 
@@ -145,4 +146,11 @@ validate_main :: proc(tail: []string) -> int {
 	ignore_sigpipe()
 	dctx := Darwin_Ctx{a = context.allocator}
 	return execute_validate(darwin_host(&dctx), tail, context.allocator)
+}
+
+// Execute the caller-owned admitted plan synchronously through the normal host.
+run_admitted_main :: proc(plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config) -> int {
+ ignore_sigpipe()
+ dctx := Darwin_Ctx{a = context.allocator}
+ return execute_admitted(darwin_host(&dctx), plan, caps, cfg, false, context.allocator)
 }

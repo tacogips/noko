@@ -89,6 +89,16 @@ replay mutation controls, checked and optimized native tests, and synthetic
 app-server CLI fixture. This is offline evidence, not a live provider test;
 the remaining R4 routes and capabilities are still pending.
 
+Run `mise run verify:protocol-routes` for the local Pi RPC, Cursor ACP, Kiro
+ACP, OpenCode ACP and Muse ACP turns of the same `noko ai run` operation
+(`impl-plans/noko-protocols/operations.md` states scope and limits). It covers
+package boundaries, a Lean proof of admission and dispatch, Quint replay through
+the production Odin decisions with tamper controls, an external adapter consumer
+and the real debug and speed CLIs against private synthetic launchers. It is
+offline evidence only: no provider, credential, account, network service or real
+launcher is involved, and live use needs a separate spend approval and
+confinement policy that this route does not provide.
+
 The local `noko ai run --usage` route reports the final selected usage snapshot
 on stderr before attempting the answer. Usage reporting is opt-in; existing Codex progress and terminal status remain independent of that flag. Absent fields are
 shown as unknown, independently of fields explicitly reported as zero. The

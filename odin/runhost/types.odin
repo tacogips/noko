@@ -7,6 +7,7 @@ package runhost
 // one-use Right minted from that owner's acknowledged Dispatch commit.
 
 import fr "../flowrun"
+import ms "../modelswitch"
 import rs "../runstate"
 import st "../runstore"
 import "core:mem"
@@ -33,7 +34,20 @@ HELP_MODEL_SET :: "usage: noko workflow model set --store ROOT --run-id ID --if-
 	"A request grants no launch right and never changes work already dispatched.\n" +
 	"seal:    noko workflow run --store \"$ROOT\" --run-id 7 --authorize-launch --claude \"$BIN\" --workdir \"$WD\" --home \"$HOME_DIR\" --model opus-5.5 --allow-model opus-5.5-medium \"$FILE\"\n" +
 	"example: noko workflow model set --store \"$ROOT\" --run-id 7 --if-revision 0 --step review --step revision --model opus-5.5-medium\n" +
-	"resume:  repeat the same grant with --allow-model on noko workflow resume\n"
+	"resume:  repeat the same grant with --allow-model on noko workflow resume\n" +
+	"\n" +
+	"Launch-profile mode (per-step provider and model): replace --model NAME with --profile ID.\n" +
+	"usage: noko workflow model set --store ROOT --run-id ID --if-revision N --step STEP [--step STEP ...] --profile ID\n" +
+	"IDs are exactly claude (Claude Code, claude-sonnet-5-5, medium), codex (Codex, gpt-6.3-astra, medium)\n" +
+	"and agy (Antigravity, gemini-4-neon). The ID must be in the catalog sealed by the run.\n" +
+	"seal:    noko workflow run --store \"$ROOT\" --run-id 7 --authorize-launch --workdir \"$WD\" --default-profile claude --profile claude \"$C\" \"$CH\" --profile codex \"$X\" \"$XH\" --profile agy \"$A\" \"$AS\" \"$FILE\"\n" +
+	"         --profile ID EXECUTABLE PRIVATE_ROOT is repeated one to three times with distinct IDs; PRIVATE_ROOT is a\n" +
+	"         stable private parent directory (mode 0700, owned by you); each dispatch uses a fresh child of it.\n" +
+	"         Codex needs PRIVATE_ROOT inside WD; agy needs an executable named agy and PRIVATE_ROOT disjoint from WD.\n" +
+	"example: noko workflow model set --store \"$ROOT\" --run-id 7 --if-revision 0 --step review --step revision --profile codex\n" +
+	"resume:  repeat the entire grant (--authorize-launch --workdir --default-profile and every --profile) on noko workflow resume\n" +
+	"limits:  at most 3 profiles, 64 successful requests and 128 step indices per run; a request applies only to dispatches\n" +
+	"         committed after its anchor, never to work already dispatched.\n"
 
 HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--max-steps N] [--deadline-ms N] [GRANT] FILE\n"
 HELP_STATUS :: "usage: noko workflow status --store ROOT --run-id ID\n"
@@ -42,6 +56,7 @@ HELP_RESUME :: "usage: noko workflow resume --store ROOT --run-id ID [GRANT]\n"
 
 BINDING_MAGIC :: "NOKOHST1"
 BINDING_MAGIC_V2 :: "NOKOHST2"
+BINDING_MAGIC_V3 :: "NOKOHST3"
 BINDING_BYTES :: 232
 POLICY_PREFIX :: "noko-local-v1/runhost-1/claude-code/deny-all/no-tools"
 
@@ -62,6 +77,13 @@ Request :: struct {
 	model:       string,
 	step_count:  int,
 	steps:       [MAX_MODEL_STEPS]string,
+	// Launch-profile mode (run/resume grant; model set selection).
+	profile_mode:  bool,
+	workdir:       string,
+	profile_count: int,
+	profiles:      [ms.MAX_PROFILES]Profile_Arg,
+	catalog:       ms.Catalog,
+	profile:       ms.Profile_ID, // Model_Set: --profile ID
 }
 
 Parse_Kind :: enum u8 {

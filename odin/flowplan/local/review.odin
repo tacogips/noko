@@ -101,7 +101,8 @@ review_attempt :: proc(s: ^Review_State, cfg: fr.Run_Config, driver: Review_Driv
   field = string(storage[offset:offset+n])
   offset += n
  }
- grant := fr.Grant{fields[0], fields[1], fields[2], fields[3]}
+ grant := g
+ grant.executable, grant.working_dir, grant.home, grant.model = fields[0], fields[1], fields[2], fields[3]
  if driver.cancelled(driver.ctx) {return config_error(.Denied, "cancelled")}
  now := driver.now_ms(driver.ctx)
  if now > max(u64)-cfg.deadline_ms {return config_error(.Usage, "deadline_ms")}

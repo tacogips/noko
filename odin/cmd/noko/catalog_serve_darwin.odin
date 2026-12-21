@@ -1,0 +1,296 @@
+#+build darwin
+package main
+
+// Opt-in catalog mode of `noko workflow serve`:
+//
+//   noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete]
+//
+// The mode is selected only by the literal --catalog flag. Any argv that
+// contains --catalog is parsed here and never falls back to the legacy serve
+// route. The project is the explicit local one selected by the host
+// environment (NOKO_CATALOG_CONFIG/STORE or their descriptors), never a path in
+// a request. Order: signals and the absolute 60 second deadline, the stdin
+// token, then the trusted root, then the listener. The token is the only
+// identification and is compared in constant time. Grants come from the flags
+// of the local operator and default to none. One transport call at a time,
+// at most 64 attempts (one with --once). Every exit closes the listener and the
+// root and clears the token.
+
+import "core:c"
+import "core:mem"
+import "core:net"
+import "core:time"
+import "core:sys/posix"
+import catalog "../../catalog"
+import flowapi "../../flowapi"
+import pdfcli "../../pdfcli"
+import "../../../vendor/odin-graphql/graphql/transport"
+
+foreign import catalog_libc "system:c"
+
+CATALOG_SERVE_TOKEN_BYTES :: 64
+CATALOG_SERVE_RUN_NS :: i64(60) * 1_000_000_000
+CATALOG_SERVE_POLL_MS :: 100
+CATALOG_SERVE_MAX_ATTEMPTS :: 64
+
+CATALOG_SERVE_USAGE :: "usage: noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete]\n"
+CATALOG_SERVE_HELP :: `usage: noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete]
+Serve the explicit local catalog on 127.0.0.1 over GraphQL. Grants default to
+none: at least one of --read, --source, --author or --delete is required, and
+--source needs --read. NOKO_CATALOG_CONFIG and NOKO_CATALOG_STORE (or the
+matching _FD variables) select the private project. stdin carries exactly 64
+lowercase hex characters and one LF, then EOF; requests send it as
+"Authorization: Bearer <secret>". On success stdout receives one line,
+http://127.0.0.1:PORT/graphql. At most 64 requests are served, or one with
+--once, and the server stops after 60 seconds.
+`
+
+@(private="file")
+Sigaction :: struct {
+ handler: uintptr,
+ mask:    u32,
+ flags:   c.int,
+}
+
+@(private="file")
+Pollfd :: struct {
+ fd:      c.int,
+ events:  c.short,
+ revents: c.short,
+}
+
+@(default_calling_convention = "c")
+foreign catalog_libc {
+ @(private="file", link_name = "__error")
+ serve_errno_loc :: proc() -> ^c.int ---
+ @(private="file", link_name = "sigaction")
+ serve_sigaction :: proc(sig: c.int, act: ^Sigaction, old: ^Sigaction) -> c.int ---
+ @(private="file", link_name = "sigprocmask")
+ serve_sigprocmask :: proc(how: c.int, set: ^u32, old: ^u32) -> c.int ---
+ @(private="file", link_name = "alarm")
+ serve_alarm :: proc(seconds: c.uint) -> c.uint ---
+ @(private="file", link_name = "_exit")
+ serve_exit :: proc(code: c.int) ---
+ @(private="file", link_name = "isatty")
+ serve_isatty :: proc(fd: c.int) -> c.int ---
+ @(private="file", link_name = "poll")
+ serve_poll :: proc(fds: ^Pollfd, nfds: c.uint, timeout: c.int) -> c.int ---
+ @(private="file", link_name = "read")
+ serve_read :: proc(fd: c.int, buf: rawptr, n: uint) -> int ---
+}
+
+@(private="file")
+serve_on_sigint :: proc "c" (sig: c.int) { serve_exit(130) }
+@(private="file")
+serve_on_sigterm :: proc "c" (sig: c.int) { serve_exit(143) }
+@(private="file")
+serve_on_sigalrm :: proc "c" (sig: c.int) { serve_exit(124) }
+
+// Handlers use only _exit; the kernel releases descriptors on those paths.
+@(private="file")
+catalog_serve_signals :: proc() -> bool {
+ SIG_IGN :: uintptr(1)
+ ign := Sigaction{handler = SIG_IGN}
+ if serve_sigaction(c.int(posix.SIGPIPE), &ign, nil) != 0 { return false }
+ hi := Sigaction{handler = transmute(uintptr)serve_on_sigint}
+ if serve_sigaction(c.int(posix.SIGINT), &hi, nil) != 0 { return false }
+ ht := Sigaction{handler = transmute(uintptr)serve_on_sigterm}
+ if serve_sigaction(c.int(posix.SIGTERM), &ht, nil) != 0 { return false }
+ ha := Sigaction{handler = transmute(uintptr)serve_on_sigalrm}
+ if serve_sigaction(c.int(posix.SIGALRM), &ha, nil) != 0 { return false }
+ empty: u32
+ return serve_sigprocmask(posix.SIG_SETMASK, &empty, nil) == 0
+}
+
+Catalog_Serve_Options :: struct {
+ once:   bool,
+ caller: catalog.Caller,
+}
+
+// Match the borrowed tail literally. help is true only for `--catalog --help`.
+// Duplicate, unknown or positional arguments, no grant, or --source without
+// --read are invalid.
+catalog_serve_parse :: proc(tail: []string) -> (opts: Catalog_Serve_Options, help: bool, ok: bool) {
+ if len(tail) == 2 && tail[0] == "--catalog" && tail[1] == "--help" { return {}, true, true }
+ if len(tail) < 1 || len(tail) > 6 || tail[0] != "--catalog" { return {}, false, false }
+ seen: [5]bool
+ for arg in tail[1:] {
+  index := -1
+  switch arg {
+  case "--once": index = 0
+  case "--read": index = 1
+  case "--source": index = 2
+  case "--author": index = 3
+  case "--delete": index = 4
+  case: return {}, false, false
+  }
+  if seen[index] { return {}, false, false }
+  seen[index] = true
+ }
+ if !(seen[1] || seen[2] || seen[3] || seen[4]) || (seen[2] && !seen[1]) { return {}, false, false }
+ opts.once = seen[0]
+ opts.caller = catalog.Caller{principal = "local", read = seen[1], source = seen[2], author = seen[3], delete = seen[4]}
+ return opts, false, true
+}
+
+// Capability-specific grants: exactly the union the local caller holds for the
+// descriptors the host exposes. Nothing is derived from a request.
+catalog_serve_grants :: proc(caller: ^catalog.Caller) -> flowapi.Catalog_Grants {
+ grants: flowapi.Catalog_Grants
+ for descriptor in catalog.cli_descriptors { grants |= catalog_server_grants(descriptor.name, caller) }
+ return grants
+}
+
+Catalog_Serve :: struct {
+ server:        Catalog_Server,
+ token:         [CATALOG_SERVE_TOKEN_BYTES]u8,
+ authority:     [32]u8,
+ authority_len: int,
+}
+
+@(private="file")
+catalog_serve_fold_equal :: proc(name, lower: string) -> bool {
+ if len(name) != len(lower) { return false }
+ for i in 0..<len(name) {
+  b := name[i]
+  if b >= 'A' && b <= 'Z' { b += 'a' - 'A' }
+  if b != lower[i] { return false }
+ }
+ return true
+}
+
+// Exactly one Authorization header `Bearer <token>`, exactly one Host header
+// equal to the bound loopback authority, constant-time token comparison.
+// The principal is the host-owned caller, never request supplied.
+catalog_serve_identify :: proc(ctx: rawptr, headers: []transport.Header, arena: mem.Allocator) -> (rawptr, bool) {
+ serve := cast(^Catalog_Serve)ctx
+ if serve == nil || serve.server.caller == nil || serve.authority_len == 0 { return nil, false }
+ auth_count, host_count := 0, 0
+ value, host: string
+ for header in headers {
+  if catalog_serve_fold_equal(header.name, "authorization") { auth_count += 1; value = header.value }
+  else if catalog_serve_fold_equal(header.name, "host") { host_count += 1; host = header.value }
+ }
+ if auth_count != 1 || host_count != 1 || host != string(serve.authority[:serve.authority_len]) { return nil, false }
+ for len(value) > 0 && (value[0] == ' ' || value[0] == '\t') { value = value[1:] }
+ for len(value) > 0 && (value[len(value)-1] == ' ' || value[len(value)-1] == '\t') { value = value[:len(value)-1] }
+ if len(value) != 7 + CATALOG_SERVE_TOKEN_BYTES || value[:7] != "Bearer " { return nil, false }
+ diff: u8
+ for i in 0..<CATALOG_SERVE_TOKEN_BYTES { diff |= value[7+i] ~ serve.token[i] }
+ if diff != 0 { return nil, false }
+ return rawptr(serve.server.caller), true
+}
+
+// Exactly 64 lowercase hex characters, one LF, then EOF; never a terminal.
+@(private="file")
+catalog_serve_secret :: proc(out: ^[CATALOG_SERVE_TOKEN_BYTES]u8) -> bool {
+ if serve_isatty(0) != 0 { return false }
+ stage: [CATALOG_SERVE_TOKEN_BYTES + 2]u8
+ defer mem.zero_explicit(raw_data(stage[:]), len(stage))
+ total := 0
+ for {
+  got := serve_read(0, rawptr(&stage[total]), uint(len(stage) - total))
+  if got > 0 {
+   total += got
+   if total > CATALOG_SERVE_TOKEN_BYTES + 1 { return false }
+   continue
+  }
+  if got == 0 { break }
+  e := serve_errno_loc()^
+  if e == 4 { continue }
+  if e == 35 { pfd := Pollfd{fd = 0, events = 1}; _ = serve_poll(&pfd, 1, CATALOG_SERVE_POLL_MS); continue }
+  return false
+ }
+ if total != CATALOG_SERVE_TOKEN_BYTES + 1 || stage[CATALOG_SERVE_TOKEN_BYTES] != '\n' { return false }
+ for b in stage[:CATALOG_SERVE_TOKEN_BYTES] { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+ copy(out[:], stage[:CATALOG_SERVE_TOKEN_BYTES])
+ return true
+}
+
+@(private="file")
+catalog_serve_fail :: proc(text: string, code: int) -> int {
+ _ = pdfcli.write_all(.Err, "noko: workflow serve: ")
+ _ = pdfcli.write_all(.Err, text)
+ _ = pdfcli.write_all(.Err, "\n")
+ return code
+}
+
+// Entry for argv after `workflow serve` when it contains --catalog. The
+// transport executor is catalog_server_execute_proc, the typed production
+// catalog executor.
+catalog_serve_main :: proc(tail: []string) -> int {
+ opts, help, ok := catalog_serve_parse(tail)
+ if !ok {
+  _ = pdfcli.write_all(.Err, CATALOG_SERVE_USAGE)
+  return 2
+ }
+ if help { return 0 if pdfcli.write_all(.Out, CATALOG_SERVE_HELP) else 1 }
+ start := time.tick_now()
+ if !catalog_serve_signals() { return catalog_serve_fail("signal", 1) }
+ _ = serve_alarm(61) // backstop for blocking reads; the loop enforces 60 seconds
+ return catalog_serve_run(opts, start)
+}
+
+@(private="file")
+catalog_serve_run :: proc(opts: Catalog_Serve_Options, start: time.Tick) -> int {
+ serve: Catalog_Serve
+ defer mem.zero_explicit(&serve, size_of(serve))
+ if !catalog_serve_secret(&serve.token) { return catalog_serve_fail("secret", 1) }
+
+ root, valid_root := catalog_read_root()
+ if !valid_root { return catalog_serve_fail("root", 1) }
+ defer catalog_close_root(root)
+ caller := opts.caller
+ grants := catalog_serve_grants(&caller)
+ if grants == {} { return catalog_serve_fail("grants", 1) }
+ serve.server = Catalog_Server{root = &root, caller = &caller, grants = grants}
+ defer catalog_server_destroy(&serve.server)
+
+ listener, port, lerr := transport.listen(0)
+ if lerr != nil { return catalog_serve_fail("bind", 1) }
+ defer transport.close_listener(listener)
+ ep, eerr := net.bound_endpoint(listener)
+ addr, is4 := ep.address.(net.IP4_Address)
+ if eerr != nil || !is4 || addr != net.IP4_Loopback || ep.port != port || port < 1 || port > 65535 { return catalog_serve_fail("bind", 1) }
+ serve.authority_len = catalog_serve_authority(serve.authority[:], port)
+ line: [64]u8
+ n := 0
+ for s in ([]string{"http://", string(serve.authority[:serve.authority_len]), "/graphql\n"}) { copy(line[n:], s); n += len(s) }
+ if !pdfcli.write_all(.Out, string(line[:n])) { return catalog_serve_fail("announce", 1) }
+
+ limits := flowapi.service_limits()
+ attempts := CATALOG_SERVE_MAX_ATTEMPTS
+ if opts.once { attempts = 1 }
+ code := 0
+ for served := 0; served < attempts; {
+  if i64(time.tick_since(start)) >= CATALOG_SERVE_RUN_NS { return 124 }
+  pfd := Pollfd{fd = c.int(listener), events = 1}
+  ready := serve_poll(&pfd, 1, CATALOG_SERVE_POLL_MS)
+  if ready < 0 { if serve_errno_loc()^ == 4 { continue }; return catalog_serve_fail("accept", 1) }
+  if ready == 0 { continue }
+  if pfd.revents & 1 == 0 { return catalog_serve_fail("accept", 1) }
+  _, serr := transport.serve_one_with_executor(listener, catalog_server_execute_proc, rawptr(&serve.server), catalog_serve_identify, rawptr(&serve), limits, context.allocator)
+  if serr != .None && serr != .Io { return catalog_serve_fail("serve", 1) }
+  code = 1 if serr == .Io else 0
+  served += 1
+ }
+ return code
+}
+
+// "127.0.0.1:PORT" into buf; returns its length.
+@(private)
+catalog_serve_authority :: proc(buf: []u8, port: int) -> int {
+ prefix := "127.0.0.1:"
+ copy(buf, prefix)
+ tmp: [8]u8
+ i := len(tmp)
+ v := port
+ for {
+  i -= 1
+  tmp[i] = u8('0' + v % 10)
+  v /= 10
+  if v == 0 { break }
+ }
+ copy(buf[len(prefix):], tmp[i:])
+ return len(prefix) + len(tmp) - i
+}

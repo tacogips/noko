@@ -213,7 +213,13 @@ model_load :: proc(s: ^Session) -> st.Reason {
 	if r != .None {
 		return r
 	}
-	h, ok := history_decode(buf[:n], s.identity, s.plan_mask)
+	h: ms.History
+	ok: bool
+	if s.profile_on {
+		h, ok = profile_history_decode(buf[:n], s.identity, s.pmanifest.catalog, s.plan_mask)
+	} else {
+		h, ok = history_decode(buf[:n], s.identity, s.plan_mask)
+	}
 	if !ok {
 		return .Corrupt
 	}
@@ -225,6 +231,28 @@ model_load :: proc(s: ^Session) -> st.Reason {
 		if row.anchor_revision == s.head.revision && row.anchor_digest != s.stamp.digest {
 			return .Corrupt
 		}
+	}
+	// Every anchor (old ones included) must name a revision of the committed
+	// journal prefix by digest, and the owner must match its selected head.
+	ctx := new(Model_Ctx, s.a)
+	if ctx == nil {
+		return .Limit
+	}
+	defer free(ctx, s.a)
+	ctx.hist = h
+	cheader, summary, cstatus := st.committed(s.root_fd, s.identity.run_id, nil, nil, observe_model, ctx)
+	if cstatus.reason != .None {
+		return cstatus.reason
+	}
+	if cheader != s.header || summary.identity != s.identity ||
+	   summary.revision != s.head.revision || summary.digest != s.stamp.digest {
+		return .Corrupt
+	}
+	if ctx.overflow {
+		return .Limit
+	}
+	if ctx.mismatch || ctx.matched != int(h.count) {
+		return .Corrupt
 	}
 	s.hist = h
 	return .None
@@ -252,6 +280,29 @@ model_open :: proc(s: ^Session, commitment: [32]u8) -> st.Reason {
 	return .None
 }
 
+// Open the sealed profile manifest (binding v3) and the permanent lock.
+@(private)
+profile_open :: proc(s: ^Session, commitment: [32]u8) -> st.Reason {
+	buf: [PROFILE_MANIFEST_MAX]u8
+	n, r := read_private_file(s.host_fd, MODEL_MANIFEST_NAME, buf[:], 0, s.device)
+	if r != .None {
+		return r
+	}
+	m, ok := profile_manifest_decode(buf[:n])
+	if !ok || profile_manifest_commitment(buf[:n]) != commitment {
+		return .Corrupt
+	}
+	fd, lr := open_lock_file(s.host_fd, MODEL_LOCK_NAME, s.device)
+	if lr != .None {
+		return lr
+	}
+	s.pmanifest = m
+	s.lock_fd = fd
+	s.model_on = true
+	s.profile_on = true
+	return .None
+}
+
 // ---------------------------------------------------------------------------
 // External inspect / set
 // ---------------------------------------------------------------------------
@@ -264,6 +315,8 @@ Dispatch_Entry :: struct {
 
 @(private)
 Model_Ctx :: struct {
+	profile:    bool,
+	pmanifest:  Profile_Manifest,
 	manifest:   Manifest,
 	hist:       ms.History,
 	dispatches: [rs.MAX_REVISION]Dispatch_Entry,
@@ -338,7 +391,37 @@ effect_name :: proc "contextless" (e: ms.Effect) -> string {
 
 @(private)
 bput_model_name :: proc(b: ^Builder, c: ^Model_Ctx, t: ms.Target) {
+	if c.profile {
+		bput_profile_tuple(b, c.pmanifest.catalog, t)
+		return
+	}
 	bput_qstr(b, manifest_model(&c.manifest, t))
+}
+
+// Public tuple only: profile ID, adapter, model and effort. Never a path,
+// environment value or fingerprint.
+@(private)
+bput_profile_tuple :: proc(b: ^Builder, cat: ms.Catalog, t: ms.Target) {
+	id, ok := ms.catalog_profile(cat, t)
+	spec, sok := ms.profile_spec(id)
+	if !ok || !sok {
+		bput(b, "null")
+		return
+	}
+	bput(b, "{\"profile\":")
+	bput_qstr(b, spec.id)
+	bput(b, ",\"adapter\":")
+	switch spec.adapter {
+	case .Claude_Code: bput_qstr(b, "claude_code")
+	case .Codex: bput_qstr(b, "codex")
+	case .Antigravity: bput_qstr(b, "antigravity")
+	case .None: bput_qstr(b, "none")
+	}
+	bput(b, ",\"model\":")
+	bput_qstr(b, spec.model)
+	bput(b, ",\"effort\":")
+	bput_qstr(b, "medium" if spec.effort == .Medium else "unset")
+	bput(b, "}")
 }
 
 @(private)
@@ -355,10 +438,24 @@ render_model_json :: proc(
 	bput(b, "true" if terminal else "false")
 	bput(b, ",\"model_revision\":\"")
 	bput_u64(b, u64(c.hist.count))
-	bput(b, "\",\"base\":")
-	bput_model_name(b, c, .Base)
-	bput(b, ",\"alternate\":")
-	bput_model_name(b, c, .Alternate)
+	if c.profile {
+		bput(b, "\",\"mode\":\"profiles\",\"default\":")
+		dt, _ := ms.catalog_target(c.pmanifest.catalog, c.pmanifest.catalog.default)
+		bput_model_name(b, c, dt)
+		bput(b, ",\"profiles\":[")
+		for i in 0 ..< int(c.pmanifest.catalog.count) {
+			if i > 0 {
+				bput(b, ",")
+			}
+			bput_model_name(b, c, ms.Target(i))
+		}
+		bput(b, "]")
+	} else {
+		bput(b, "\",\"base\":")
+		bput_model_name(b, c, .Base)
+		bput(b, ",\"alternate\":")
+		bput_model_name(b, c, .Alternate)
+	}
 	bput(b, ",\"steps\":[")
 	first := true
 	scratch: [rs.MAX_REVISION]u64
@@ -498,8 +595,15 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report) {
 		return
 	}
 	// Switching is never enabled retroactively on unsealed runs.
-	if !binding_is_v2(binding_buf[:n]) {
+	is_profile := binding_is_v3(binding_buf[:n])
+	if !binding_is_v2(binding_buf[:n]) && !is_profile {
 		report_error(out, "model_switch_unavailable")
+		return
+	}
+	// A request must name the mode the run was sealed in.
+	if (is_profile && req.op == .Model_Set && req.profile == .None) ||
+	   (!is_profile && req.op == .Model_Set && req.profile != .None) {
+		report_error(out, "wrong_selection_mode")
 		return
 	}
 	ctx, cerr := new(Model_Ctx, a)
@@ -511,18 +615,28 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report) {
 		mem.zero_explicit(ctx, size_of(Model_Ctx))
 		free(ctx, a)
 	}
-	mbuf: [MANIFEST_MAX]u8
+	mbuf: [PROFILE_MANIFEST_MAX]u8
 	mn, mreason := read_private_file(host_fd, MODEL_MANIFEST_NAME, mbuf[:], 0, device)
 	if mreason != .None {
 		set_store_error(out, mreason, .Read)
 		return
 	}
-	manifest, mok := manifest_decode(mbuf[:mn])
-	if !mok || manifest_commitment(mbuf[:mn]) != fp {
-		set_store_error(out, .Corrupt, .Validate)
-		return
+	if is_profile {
+		pmf, pok := profile_manifest_decode(mbuf[:mn])
+		if !pok || profile_manifest_commitment(mbuf[:mn]) != fp {
+			set_store_error(out, .Corrupt, .Validate)
+			return
+		}
+		ctx.profile = true
+		ctx.pmanifest = pmf
+	} else {
+		manifest, mok := manifest_decode(mbuf[:mn])
+		if !mok || manifest_commitment(mbuf[:mn]) != fp {
+			set_store_error(out, .Corrupt, .Validate)
+			return
+		}
+		ctx.manifest = manifest
 	}
-	ctx.manifest = manifest
 	source_buf, serr := make([]u8, fr.MAX_INPUT_BYTES, a)
 	if serr != nil {
 		report_error(out, "out_of_memory")
@@ -574,8 +688,16 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report) {
 			}
 			ms.mask_set(&set_mask, u32(idx))
 		}
-		// Only the two sealed model names are accepted, byte for byte.
-		if req.model == manifest_base(&ctx.manifest) {
+		// Only the two sealed model names are accepted, byte for byte. In
+		// profile mode only a catalog member is accepted.
+		if ctx.profile {
+			t, tok := ms.catalog_target(ctx.pmanifest.catalog, req.profile)
+			if !tok {
+				report_error(out, "unauthorized_profile")
+				return
+			}
+			target = t
+		} else if req.model == manifest_base(&ctx.manifest) {
 			target = .Base
 		} else if req.model == manifest_alt(&ctx.manifest) {
 			target = .Alternate
@@ -607,7 +729,13 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report) {
 		set_store_error(out, hreason2, .Read)
 		return
 	}
-	hist, hok := history_decode(hbuf[:hn], header.identity, pm)
+	hist: ms.History
+	hok: bool
+	if ctx.profile {
+		hist, hok = profile_history_decode(hbuf[:hn], header.identity, ctx.pmanifest.catalog, pm)
+	} else {
+		hist, hok = history_decode(hbuf[:hn], header.identity, pm)
+	}
 	if !hok {
 		set_store_error(out, .Corrupt, .Validate)
 		return
@@ -633,14 +761,28 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report) {
 	}
 	terminal := summary.terminal.cause != .None
 	if req.op == .Model_Set {
-		next, res := ms.propose(ctx.hist, req.if_revision, set_mask, target, summary.revision, summary.digest, pm, terminal)
+		next: ms.History
+		res: ms.Result
+		if ctx.profile {
+			next, res = ms.propose_profile(
+				ctx.hist, ctx.pmanifest.catalog, req.if_revision, set_mask, target,
+				summary.revision, summary.digest, pm, terminal,
+			)
+		} else {
+			next, res = ms.propose(ctx.hist, req.if_revision, set_mask, target, summary.revision, summary.digest, pm, terminal)
+		}
 		if res.outcome == .Refused {
 			report_error(out, refusal_code(res.refusal))
 			return
 		}
 		if res.outcome == .Appended {
 			enc: [HISTORY_MAX]u8
-			en := history_encode(header.identity, next, enc[:])
+			en: int
+			if ctx.profile {
+				en = profile_history_encode(header.identity, ctx.pmanifest.catalog, next, enc[:])
+			} else {
+				en = history_encode(header.identity, next, enc[:])
+			}
 			if en == 0 {
 				report_error(out, "internal")
 				return

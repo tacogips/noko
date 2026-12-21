@@ -1,0 +1,660 @@
+// Clean consumer and offline fixture driver for the local Anydoc connector. It imports
+// only the public API of odin/anydoc and odin/anydoc/local, reads synthetic files from a
+// private directory prepared by tests/anydoc/check.py, and compares exact bytes against
+// hand-written goldens. Usage: consumer <private dir> <public-mode dir> <tests/anydoc>.
+// Built with -define:ANYDOC_HOOKS=true it also injects filesystem races.
+package main
+
+import "core:fmt"
+import "core:mem"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+import anydoc "../../../odin/anydoc"
+import local "../../../odin/anydoc/local"
+
+failures: int
+
+check :: proc(ok: bool, format: string, args: ..any) {
+	if ok {return}
+	failures += 1
+	fmt.eprintf("FAIL: ")
+	fmt.eprintf(format, ..args)
+	fmt.eprintln()
+}
+
+read_file :: proc(path: string, a := context.allocator) -> ([]u8, bool) {
+	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	fd := posix.open(cpath, {})
+	if fd < 0 {return nil, false}
+	defer posix.close(fd)
+	st: posix.stat_t
+	if posix.fstat(fd, &st) != .OK {return nil, false}
+	buf := make([]u8, int(st.st_size), a)
+	done := 0
+	for done < len(buf) {
+		want := uint(len(buf)) - uint(done)
+		n := posix.read(fd, raw_data(buf[done:]), want)
+		if n <= 0 {
+			delete(buf, a)
+			return nil, false
+		}
+		done += int(n)
+	}
+	return buf, true
+}
+
+file_size :: proc(dir, name: string) -> u64 {
+	st: posix.stat_t
+	path := strings.clone_to_cstring(fmt.tprintf("%s/%s", dir, name), context.temp_allocator)
+	if posix.stat(path, &st) != .OK {return 0}
+	return u64(st.st_size)
+}
+
+open_dir :: proc(path: string) -> i32 {
+	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	return i32(posix.open(cpath, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+}
+
+count_fds :: proc() -> int {
+	n := 0
+	for fd in 0 ..< 256 {
+		if posix.fcntl(posix.FD(fd), .GETFD) != -1 {n += 1}
+	}
+	return n
+}
+
+Case :: struct {
+	name, format, failure, golden: string,
+}
+
+parse_cases :: proc(text: string) -> [dynamic]Case {
+	cases: [dynamic]Case
+	rest := text
+	for line in strings.split_lines_iterator(&rest) {
+		t := strings.trim_space(line)
+		if len(t) == 0 || t[0] == '#' {continue}
+		f := strings.fields(t, context.temp_allocator)
+		if len(f) != 4 {
+			check(false, "bad cases line %q", t)
+			continue
+		}
+		append(&cases, Case{f[0], f[1], f[2], f[3]})
+	}
+	return cases
+}
+
+base_limits :: proc() -> anydoc.Limits {
+	l := anydoc.DEFAULT_LIMITS
+	l.documents = 50
+	return l
+}
+
+run_batch :: proc(
+	dirfd: i32,
+	op: anydoc.Operation,
+	policy: anydoc.Policy,
+	names: []string,
+	limits: anydoc.Limits,
+	probe: ^local.Probe = nil,
+	allocator := context.allocator,
+) -> (
+	anydoc.Batch,
+	anydoc.Reject,
+) {
+	req := anydoc.Request {
+		operation = op,
+		policy    = policy,
+		limits    = limits,
+		names     = names,
+	}
+	grant := local.Grant {
+		dir  = dirfd,
+		read = true,
+	}
+	return local.run(&req, &grant, probe, allocator)
+}
+
+// A slot the run never reached is exactly the zero value.
+untouched :: proc(it: anydoc.Item) -> bool {
+	return it.format == .Unknown && it.failure == .None && it.input_bytes == 0 && it.markdown == nil && !it.truncated
+}
+
+Cancel_At :: struct {
+	polls, at: int,
+}
+
+cancel_at :: proc(ctx: rawptr) -> bool {
+	c := (^Cancel_At)(ctx)
+	c.polls += 1
+	return c.polls > c.at
+}
+
+// Largest prefix of `full` that is at most `cap` bytes and ends on a scalar boundary.
+boundary_prefix :: proc(full: []u8, cap: int) -> []u8 {
+	end := min(cap, len(full))
+	for end > 0 && end < len(full) && full[end] & 0xC0 == 0x80 {end -= 1}
+	return full[:end]
+}
+
+Env :: struct {
+	dir, pub, tests: string,
+	dirfd:           i32,
+}
+
+golden :: proc(env: Env, name: string) -> []u8 {
+	data, ok := read_file(fmt.tprintf("%s/golden/%s", env.tests, name), context.temp_allocator)
+	check(ok, "missing golden %s", name)
+	return data
+}
+
+// ---- scenario A: every case in order ---------------------------------------------------
+
+scenario_all :: proc(env: Env, cases: []Case) {
+	names := make([]string, len(cases), context.temp_allocator)
+	for c, i in cases {names[i] = c.name}
+	b, rej := run_batch(env.dirfd, .Convert, .Continue, names, base_limits())
+	defer anydoc.batch_release(&b)
+	check(rej == .None, "all: rejected %v", rej)
+	check(b.completed == len(cases) && b.reason == .Complete, "all: completed %d reason %v", b.completed, b.reason)
+	check(b.succeeded + b.failed == b.completed, "all: counts %d + %d != %d", b.succeeded, b.failed, b.completed)
+	for c, i in cases {
+		if i >= b.completed {break}
+		it := b.items[i]
+		check(fmt.tprint(it.format) == c.format, "%s: format %v want %s", c.name, it.format, c.format)
+		check(fmt.tprint(it.failure) == c.failure, "%s: failure %v want %s", c.name, it.failure, c.failure)
+		if c.golden == "-" {
+			check(len(it.markdown) == 0 && !it.truncated, "%s: failure carries output", c.name)
+		} else {
+			want := golden(env, c.golden)
+			check(string(it.markdown) == string(want), "%s: markdown %q want %q", c.name, string(it.markdown), string(want))
+			check(!it.truncated, "%s: unexpected truncation", c.name)
+			check(it.input_bytes == file_size(env.dir, c.name), "%s: input bytes %d", c.name, it.input_bytes)
+		}
+	}
+	failed := 0
+	for c in cases {if c.failure != "None" {failed += 1}}
+	check(b.failed == failed, "all: failed %d want %d", b.failed, failed)
+}
+
+// ---- scenario B/C/D/E: policy, detect and cancellation -----------------------------------
+
+scenario_order :: proc(env: Env) {
+	names := []string{"basic.csv", "missing.csv", "notes.txt"}
+	b, _ := run_batch(env.dirfd, .Convert, .Stop, names, base_limits())
+	check(b.completed == 2 && b.reason == .Stopped, "stop: completed %d reason %v", b.completed, b.reason)
+	check(b.succeeded == 1 && b.failed == 1, "stop: counts")
+	check(b.items[1].failure == .Io, "stop: item 1 %v", b.items[1].failure)
+	check(untouched(b.items[2]), "stop: suffix item was touched")
+	check(len(anydoc.batch_results(b)) == 2, "stop: result prefix")
+	anydoc.batch_release(&b)
+
+	b, _ = run_batch(env.dirfd, .Convert, .Continue, names, base_limits())
+	check(b.completed == 3 && b.reason == .Complete, "continue: completed %d", b.completed)
+	check(b.items[0].failure == .None && b.items[1].failure == .Io && b.items[2].failure == .None, "continue: failures")
+	check(string(b.items[2].markdown) == string(golden(env, "notes.out")), "continue: third item")
+	anydoc.batch_release(&b)
+
+	// Detect: classification without parsing, nothing converted.
+	dn := []string{"basic.csv", "three.pdf", "sample.rtf", "bad.rtf", "locked.pdf", "fake.pdf", "sheet.xlsx", "noext", "notes.txt", "readme.md", "zipped.txt"}
+	wf := []string{"Csv", "Pdf", "Rtf", "Rtf", "Pdf", "Pdf", "Unknown", "Unknown", "Text", "Markdown", "Unknown"}
+	wk := []string{"None", "None", "None", "None", "None", "None", "Unsupported", "Unsupported", "None", "None", "Unsupported"}
+	b, _ = run_batch(env.dirfd, .Detect, .Continue, dn, base_limits())
+	check(b.completed == len(dn), "detect: completed %d", b.completed)
+	check(len(b.arena) == 0, "detect: arena allocated")
+	for name, i in dn {
+		if i >= b.completed {break}
+		it := b.items[i]
+		check(fmt.tprint(it.format) == wf[i] && fmt.tprint(it.failure) == wk[i], "detect %s: %v %v", name, it.format, it.failure)
+		check(len(it.markdown) == 0, "detect %s: produced markdown", name)
+		if it.failure == .None {check(it.input_bytes == file_size(env.dir, name), "detect %s: size", name)}
+	}
+	anydoc.batch_release(&b)
+
+	// Cancellation: before the first item, between items, and never.
+	three := []string{"basic.csv", "readme.md", "notes.txt"}
+	Cancel_Case :: struct {
+		at, done: int,
+		reason:   anydoc.Reason,
+	}
+	for cc in ([?]Cancel_Case{{0, 0, .Cancelled}, {1, 1, .Cancelled}, {2, 2, .Cancelled}, {3, 3, .Complete}, {9, 3, .Complete}}) {
+		state := Cancel_At {
+			at = cc.at,
+		}
+		probe := local.Probe {
+			ctx       = &state,
+			cancelled = cancel_at,
+		}
+		b, _ = run_batch(env.dirfd, .Convert, .Continue, three, base_limits(), &probe)
+		check(b.completed == cc.done && b.reason == cc.reason, "cancel at %d: completed %d reason %v", cc.at, b.completed, b.reason)
+		for i in cc.done ..< len(three) {
+			check(untouched(b.items[i]), "cancel at %d: item %d was touched", cc.at, i)
+		}
+		anydoc.batch_release(&b)
+	}
+}
+
+// ---- scenario F: typed limits ------------------------------------------------------------
+
+scenario_limits :: proc(env: Env) {
+	one :: proc(e: Env, name: string, lim: anydoc.Limits) -> (anydoc.Item, bool) {
+		names := []string{name}
+		batch, rej := run_batch(e.dirfd, .Convert, .Stop, names, lim)
+		defer anydoc.batch_release(&batch)
+		if rej != .None || batch.completed != 1 {return {}, false}
+		it := batch.items[0]
+		it.markdown = nil // the batch is released on return; keep only the value fields
+		return it, true
+	}
+	notes := file_size(env.dir, "notes.txt")
+	l := base_limits()
+	l.input_bytes = notes
+	it, ok := one(env, "notes.txt", l)
+	check(ok && it.failure == .None, "input cap at size: %v", it.failure)
+	l.input_bytes = notes - 1
+	it, ok = one(env, "notes.txt", l)
+	check(ok && it.failure == .Limit, "input cap below size: %v", it.failure)
+
+	// Aggregate input: the second file does not fit the remaining allowance.
+	a, bsz := file_size(env.dir, "basic.csv"), file_size(env.dir, "readme.md")
+	pair := []string{"basic.csv", "readme.md"}
+	l = base_limits()
+	l.batch_input_bytes = a
+	b, _ := run_batch(env.dirfd, .Convert, .Continue, pair, l)
+	check(b.items[0].failure == .None && b.items[1].failure == .Limit, "batch input: %v %v", b.items[0].failure, b.items[1].failure)
+	anydoc.batch_release(&b)
+	l.batch_input_bytes = a + bsz
+	b, _ = run_batch(env.dirfd, .Convert, .Continue, pair, l)
+	check(b.items[0].failure == .None && b.items[1].failure == .None, "batch input exact: %v %v", b.items[0].failure, b.items[1].failure)
+	anydoc.batch_release(&b)
+
+	// Aggregate output: exhausted allowance is Limit; a remainder truncates on a scalar.
+	l = base_limits()
+	basic_out := golden(env, "basic.out")
+	l.batch_output_bytes = u64(len(basic_out))
+	b, _ = run_batch(env.dirfd, .Convert, .Continue, pair, l)
+	check(b.items[0].failure == .None && !b.items[0].truncated, "batch output: first")
+	check(b.items[1].failure == .Limit, "batch output exhausted: %v", b.items[1].failure)
+	anydoc.batch_release(&b)
+	l.batch_output_bytes = u64(len(basic_out)) + 5
+	b, _ = run_batch(env.dirfd, .Convert, .Continue, pair, l)
+	check(b.items[1].failure == .None && b.items[1].truncated && string(b.items[1].markdown) == "# Tit", "batch output remainder: %q", string(b.items[1].markdown))
+	check(string(b.items[0].markdown) == string(basic_out), "batch output: first item moved")
+	anydoc.batch_release(&b)
+
+	// Per-item output cap at every byte: always the longest whole-scalar prefix.
+	Cut :: struct {
+		name, golden_name: string,
+	}
+	for c in ([?]Cut{{"notes.txt", "notes.out"}, {"jp.txt", "jp.out"}, {"japanese.csv", "japanese.out"}, {"sample.rtf", "sample.out"}, {"basic.csv", "basic.out"}}) {
+		name := c.name
+		full := golden(env, c.golden_name)
+		for cap in 1 ..= len(full) + 1 {
+			l = base_limits()
+			l.markdown_bytes = u64(cap)
+			names := []string{name}
+			b, _ = run_batch(env.dirfd, .Convert, .Stop, names, l)
+			want := boundary_prefix(full, cap)
+			check(b.completed == 1 && b.items[0].failure == .None, "%s cap %d: %v", name, cap, b.items[0].failure)
+			check(string(b.items[0].markdown) == string(want), "%s cap %d: got %q want %q", name, cap, string(b.items[0].markdown), string(want))
+			check(b.items[0].truncated == (cap < len(full)), "%s cap %d: truncated %v", name, cap, b.items[0].truncated)
+			anydoc.batch_release(&b)
+		}
+	}
+
+	// Work and read-attempt caps.
+	l = base_limits()
+	l.work = notes - 1
+	it, ok = one(env, "notes.txt", l)
+	check(ok && it.failure == .Limit, "work below: %v", it.failure)
+	l.work = notes
+	it, ok = one(env, "notes.txt", l)
+	check(ok && it.failure == .None, "work at: %v", it.failure)
+	l = base_limits()
+	l.reads = 1
+	it, ok = one(env, "notes.txt", l)
+	check(ok && it.failure == .Limit, "reads below: %v", it.failure)
+	l.reads = 2
+	it, ok = one(env, "notes.txt", l)
+	check(ok && it.failure == .None, "reads at: %v", it.failure)
+}
+
+// ---- scenario G: rejection before any file access ----------------------------------------
+
+hook_calls: int
+
+scenario_reject :: proc(env: Env) {
+	valid := []string{"basic.csv"}
+	bad_last := []string{"basic.csv", "notes.txt", "a/b"}
+	dup := []string{"basic.csv", "basic.csv"}
+	before := hook_calls
+	// A descriptor that is not a directory: the grant looks present, so only the order of
+	// checks decides whether names or the directory are judged first.
+	filefd := i32(posix.open(strings.clone_to_cstring(fmt.tprintf("%s/basic.csv", env.dir), context.temp_allocator), {}))
+	check(filefd >= 0, "open the non-directory descriptor")
+	defer posix.close(posix.FD(filefd))
+	Rej_Case :: struct {
+		dirfd:   i32,
+		granted: bool,
+		names:   []string,
+		mutate:  proc(r: ^anydoc.Request),
+		want:    anydoc.Reject,
+	}
+	cases := [?]Rej_Case {
+		// An invalid directory and an invalid last name: the batch is rejected on its names,
+		// proving validation precedes any directory access.
+		{filefd, true, bad_last, nil, .Bad_Name},
+		{env.dirfd, false, valid, nil, .No_Grant},
+		{env.dirfd, true, dup, nil, .Duplicate_Name},
+		{env.dirfd, true, valid, proc(r: ^anydoc.Request) {r.overrides = {.Converter}}, .Override},
+		{env.dirfd, true, valid, proc(r: ^anydoc.Request) {r.overrides = {.Url}}, .Override},
+		{env.dirfd, true, valid, proc(r: ^anydoc.Request) {r.overrides = {.Shell}}, .Override},
+		{env.dirfd, true, valid, proc(r: ^anydoc.Request) {r.operation = anydoc.Operation(5)}, .Bad_Operation},
+		{env.dirfd, true, valid, proc(r: ^anydoc.Request) {r.policy = anydoc.Policy(5)}, .Bad_Policy},
+		{env.dirfd, true, valid, proc(r: ^anydoc.Request) {r.limits.input_bytes = 0}, .Bad_Limits},
+		{env.dirfd, true, valid, proc(r: ^anydoc.Request) {r.limits.markdown_bytes = 8_000_001}, .Bad_Limits},
+		{env.dirfd, true, valid, proc(r: ^anydoc.Request) {r.limits.documents = 51}, .Bad_Limits},
+		{env.dirfd, true, nil, nil, .Bad_Count},
+		{filefd, true, valid, nil, .Bad_Directory},
+		{-1, true, valid, nil, .No_Grant},
+	}
+	for c, i in cases {
+		req := anydoc.Request {
+			operation = .Convert,
+			policy    = .Stop,
+			limits    = base_limits(),
+			names     = c.names,
+		}
+		if c.mutate != nil {c.mutate(&req)}
+		grant := local.Grant {
+			dir  = c.dirfd,
+			read = c.granted,
+		}
+		b, rej := local.run(&req, &grant, nil)
+		check(rej == c.want, "reject case %d: got %v want %v", i, rej, c.want)
+		check(b.items == nil && b.arena == nil && b.completed == 0, "reject case %d: returned a batch", i)
+		anydoc.batch_release(&b)
+	}
+	// A nil grant, a public directory and a non-directory descriptor.
+	req := anydoc.Request {
+		operation = .Convert,
+		policy    = .Stop,
+		limits    = base_limits(),
+		names     = valid,
+	}
+	b, rej := local.run(&req, nil, nil)
+	check(rej == .No_Grant, "nil grant: %v", rej)
+	anydoc.batch_release(&b)
+	pubfd := open_dir(env.pub)
+	check(pubfd >= 0, "open public dir")
+	grant := local.Grant {
+		dir  = pubfd,
+		read = true,
+	}
+	b, rej = local.run(&req, &grant, nil)
+	check(rej == .Bad_Directory, "public directory: %v", rej)
+	anydoc.batch_release(&b)
+	posix.close(posix.FD(pubfd))
+	check(hook_calls == before, "a rejected batch reached a file (%d hook calls)", hook_calls - before)
+}
+
+// ---- scenario H/I: allocation faults, handle balance, no aliasing -------------------------
+
+Fail :: struct {
+	backing:  mem.Allocator,
+	seen:     int,
+	fail_at:  int,
+	injected: bool,
+}
+
+fail_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_ptr: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]byte,
+	mem.Allocator_Error,
+) {
+	f := (^Fail)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		f.seen += 1
+		if f.seen == f.fail_at {
+			f.injected = true
+			return nil, .Out_Of_Memory
+		}
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old_ptr, old_size, loc)
+}
+
+scenario_alloc :: proc(env: Env) {
+	names := []string{"basic.csv", "three.pdf", "notes.txt", "sample.rtf"}
+	want := []string{"basic.out", "three.out", "notes.out", "sample.out"}
+	fds_before := count_fds()
+	iterations := 0
+	for k in 1 ..= 400 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		fa := Fail {
+			backing = mem.tracking_allocator(&track),
+			fail_at = k,
+		}
+		allocator := mem.Allocator {
+			procedure = fail_proc,
+			data      = &fa,
+		}
+		b, rej := run_batch(env.dirfd, .Convert, .Continue, names, base_limits(), nil, allocator)
+		if rej != .None {
+			check(rej == .Allocation && fa.injected, "alloc %d: reject %v", k, rej)
+			check(b.items == nil && b.arena == nil, "alloc %d: rejected run kept memory", k)
+		} else {
+			check(b.completed == len(names) && b.reason == .Complete, "alloc %d: completed %d", k, b.completed)
+			for i in 0 ..< b.completed {
+				it := b.items[i]
+				if it.failure == .Allocation {
+					check(fa.injected && len(it.markdown) == 0, "alloc %d item %d: spurious allocation failure", k, i)
+				} else {
+					check(it.failure == .None && string(it.markdown) == string(golden(env, want[i])), "alloc %d item %d: wrong result after fault", k, i)
+				}
+			}
+		}
+		anydoc.batch_release(&b)
+		check(len(track.allocation_map) == 0, "alloc %d: %d leaked allocations", k, len(track.allocation_map))
+		check(len(track.bad_free_array) == 0, "alloc %d: bad free", k)
+		injected := fa.injected
+		mem.tracking_allocator_destroy(&track)
+		iterations += 1
+		if !injected {break}
+	}
+	check(iterations >= 6, "alloc: only %d allocation points exercised", iterations)
+	check(count_fds() == fds_before, "descriptor leak: %d before, %d after", fds_before, count_fds())
+
+	// Results stay valid after the scratch of a later run: copies borrow only their own batch.
+	first, _ := run_batch(env.dirfd, .Convert, .Continue, names[:2], base_limits())
+	snapshot := make([]string, 2, context.temp_allocator)
+	for i in 0 ..< 2 {snapshot[i] = strings.clone(string(first.items[i].markdown), context.temp_allocator)}
+	second, _ := run_batch(env.dirfd, .Convert, .Continue, names[2:], base_limits())
+	for i in 0 ..< 2 {
+		check(string(first.items[i].markdown) == snapshot[i] && snapshot[i] == string(golden(env, want[i])), "alias: item %d changed", i)
+	}
+	check(!ranges_overlap(first.arena, second.arena), "alias: two batches share an arena")
+	anydoc.batch_release(&second)
+	anydoc.batch_release(&first)
+}
+
+ranges_overlap :: proc(a, b: []u8) -> bool {
+	if len(a) == 0 || len(b) == 0 {return false}
+	a0, a1 := uintptr(raw_data(a)), uintptr(raw_data(a)) + uintptr(len(a))
+	b0, b1 := uintptr(raw_data(b)), uintptr(raw_data(b)) + uintptr(len(b))
+	return a0 < b1 && b0 < a1
+}
+
+// ---- scenario J: injected filesystem races (hook builds only) --------------------------------
+
+Race_Mode :: enum {
+	None,
+	Symlink_After_Precheck,
+	Fifo_After_Precheck,
+	Hardlink_After_Precheck,
+	Chmod_After_Precheck,
+	Swap_After_Precheck,
+	Grow_After_Open,
+	Shrink_After_Open,
+	Grow_After_Read,
+	Shrink_After_Read,
+	Chmod_After_Read,
+}
+
+Race :: struct {
+	mode:    Race_Mode,
+	dir:     string,
+	counter: int,
+	opens:   int,
+}
+
+race: Race
+
+path_in :: proc(name: string) -> cstring {
+	return strings.clone_to_cstring(fmt.tprintf("%s/%s", race.dir, name), context.temp_allocator)
+}
+
+write_new :: proc(name: string, content: string) -> bool {
+	fd := posix.open(path_in(name), {.CREAT, .EXCL, .WRONLY, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+	if fd < 0 {return false}
+	defer posix.close(fd)
+	data := transmute([]u8)content
+	return posix.write(fd, raw_data(data), uint(len(data))) == len(data)
+}
+
+// Replace swap.csv atomically with a fresh private regular file, never deleting.
+fresh_swap :: proc() -> bool {
+	race.counter += 1
+	tmp := fmt.tprintf("swap.new.%d", race.counter)
+	if !write_new(tmp, "a,b\n1,2\n") {return false}
+	return posix.rename(path_in(tmp), path_in("swap.csv")) == 0
+}
+
+race_hook :: proc(ctx: rawptr, stage: local.Stage, index: int) {
+	hook_calls += 1
+	if stage == .After_Open {race.opens += 1}
+	swap := path_in("swap.csv")
+	n := race.counter
+	switch race.mode {
+	case .None:
+	case .Symlink_After_Precheck:
+		if stage == .After_Precheck {
+			_ = posix.symlink("basic.csv", path_in(fmt.tprintf("swap.sym.%d", n)))
+			_ = posix.rename(path_in(fmt.tprintf("swap.sym.%d", n)), swap)
+		}
+	case .Fifo_After_Precheck:
+		if stage == .After_Precheck {
+			_ = posix.mkfifo(path_in(fmt.tprintf("swap.fifo.%d", n)), transmute(posix.mode_t)u16(0o600))
+			_ = posix.rename(path_in(fmt.tprintf("swap.fifo.%d", n)), swap)
+		}
+	case .Hardlink_After_Precheck:
+		if stage == .After_Precheck {_ = posix.link(swap, path_in(fmt.tprintf("swap.hard.%d", n)))}
+	case .Chmod_After_Precheck:
+		if stage == .After_Precheck {_ = posix.chmod(swap, transmute(posix.mode_t)u16(0o644))}
+	case .Swap_After_Precheck:
+		if stage == .After_Precheck {
+			_ = write_new(fmt.tprintf("swap.other.%d", n), "c,d\n3,4\n")
+			_ = posix.rename(path_in(fmt.tprintf("swap.other.%d", n)), swap)
+		}
+	case .Grow_After_Open:
+		if stage == .After_Open {append_byte(swap)}
+	case .Shrink_After_Open:
+		if stage == .After_Open {_ = posix.truncate(swap, 2)}
+	case .Grow_After_Read:
+		if stage == .After_Read {append_byte(swap)}
+	case .Shrink_After_Read:
+		if stage == .After_Read {_ = posix.truncate(swap, 2)}
+	case .Chmod_After_Read:
+		if stage == .After_Read {_ = posix.chmod(swap, transmute(posix.mode_t)u16(0o644))}
+	}
+}
+
+append_byte :: proc(path: cstring) {
+	fd := posix.open(path, {.WRONLY, .APPEND, .CLOEXEC})
+	if fd < 0 {return}
+	defer posix.close(fd)
+	x := [1]u8{'x'}
+	_ = posix.write(fd, &x[0], 1)
+}
+
+scenario_races :: proc(env: Env) {
+	_ = env
+	when local.HOOKS {
+		race.dir = env.dir
+		local.set_hook(local.Hook{ctx = nil, call = race_hook})
+		defer local.set_hook({})
+		Race_Case :: struct {
+			mode: Race_Mode,
+			want: anydoc.Failure,
+		}
+		table := [?]Race_Case {
+			{.None, .None},
+			{.Symlink_After_Precheck, .Denied},
+			{.Fifo_After_Precheck, .Denied},
+			{.Hardlink_After_Precheck, .Denied},
+			{.Chmod_After_Precheck, .Denied},
+			{.Swap_After_Precheck, .Io},
+			{.Grow_After_Open, .Io},
+			{.Shrink_After_Open, .Io},
+			{.Grow_After_Read, .Io},
+			{.Shrink_After_Read, .Io},
+			{.Chmod_After_Read, .Denied},
+		}
+		pair := []string{"swap.csv", "basic.csv"}
+		for c in table {
+			check(fresh_swap(), "race %v: cannot prepare swap.csv", c.mode)
+			race.mode = c.mode
+			b, rej := run_batch(env.dirfd, .Convert, .Continue, pair, base_limits())
+			check(rej == .None && b.completed == 2, "race %v: completed %d", c.mode, b.completed)
+			check(b.items[0].failure == c.want, "race %v: got %v want %v", c.mode, b.items[0].failure, c.want)
+			if c.want != .None {check(len(b.items[0].markdown) == 0, "race %v: converted a refused file", c.mode)}
+			if c.want == .None {check(string(b.items[0].markdown) == "| a | b |\n| --- | --- |\n| 1 | 2 |", "race none: %q", string(b.items[0].markdown))}
+			check(b.items[1].failure == .None && string(b.items[1].markdown) == string(golden(env, "basic.out")), "race %v: next item disturbed", c.mode)
+			anydoc.batch_release(&b)
+		}
+		race.mode = .None
+	}
+}
+
+main :: proc() {
+	if len(os.args) != 4 {
+		fmt.eprintln("usage: consumer <private dir> <public-mode dir> <tests/anydoc>")
+		os.exit(2)
+	}
+	env := Env {
+		dir   = os.args[1],
+		pub   = os.args[2],
+		tests = os.args[3],
+	}
+	env.dirfd = open_dir(env.dir)
+	if env.dirfd < 0 {
+		fmt.eprintln("cannot open the private directory")
+		os.exit(2)
+	}
+	defer posix.close(posix.FD(env.dirfd))
+	text, ok := read_file(fmt.tprintf("%s/cases.txt", env.tests), context.temp_allocator)
+	if !ok {
+		fmt.eprintln("cannot read cases.txt")
+		os.exit(2)
+	}
+	cases := parse_cases(string(text))
+	check(len(cases) >= 30, "only %d cases", len(cases))
+	scenario_all(env, cases[:])
+	scenario_order(env)
+	scenario_limits(env)
+	scenario_reject(env)
+	scenario_alloc(env)
+	scenario_races(env)
+	if failures > 0 {
+		fmt.eprintfln("anydoc consumer: %d failures", failures)
+		os.exit(1)
+	}
+	fmt.println("anydoc consumer ok")
+}

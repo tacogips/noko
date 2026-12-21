@@ -7,6 +7,7 @@ package runhost
 // verbatim for the run suffix and for grant-only parsing on resume.
 
 import fr "../flowrun"
+import ms "../modelswitch"
 import "core:unicode/utf8"
 
 @(private)
@@ -112,6 +113,9 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 	}
 	req.run_id = id
 	rest := tail[4:]
+	if (op == .Run || op == .Resume) && contains_profile_flag(rest) {
+		return parse_profile_grants(req, rest)
+	}
 	// The one authorized alternate model is carried by --allow-model and
 	// stripped before flowrun's grant grammar sees the remaining tokens.
 	strip_buf: [32]string
@@ -274,7 +278,7 @@ parse_model_request :: proc(sub: string, tail: []string) -> (Request, Parse_Kind
 		return req, .Help
 	}
 	i := 0
-	have_store, have_id, have_rev, have_model := false, false, false, false
+	have_store, have_id, have_rev, have_model, have_profile := false, false, false, false, false
 	for i < len(tail) {
 		name := tail[i]
 		if i + 1 >= len(tail) {
@@ -320,6 +324,13 @@ parse_model_request :: proc(sub: string, tail: []string) -> (Request, Parse_Kind
 			}
 			have_model = true
 			req.model = v
+		case "--profile":
+			pid, pok := ms.profile_parse(v)
+			if op != .Model_Set || have_profile || !pok {
+				return {}, .Usage
+			}
+			have_profile = true
+			req.profile = pid
 		case "--step":
 			if op != .Model_Set || !step_token_ok(v) || req.step_count >= MAX_MODEL_STEPS {
 				return {}, .Usage
@@ -339,7 +350,10 @@ parse_model_request :: proc(sub: string, tail: []string) -> (Request, Parse_Kind
 	if !have_store || !have_id {
 		return {}, .Usage
 	}
-	if op == .Model_Set && (!have_rev || !have_model || req.step_count == 0) {
+	if op == .Model_Set && have_model == have_profile {
+		return {}, .Usage // exactly one of --model (legacy) or --profile
+	}
+	if op == .Model_Set && (!have_rev || req.step_count == 0) {
 		return {}, .Usage
 	}
 	return req, .Ok

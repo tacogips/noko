@@ -4,6 +4,8 @@ import "core:mem"
 import "core:strings"
 import "core:testing"
 import local "../../flowplan/local"
+import fp "../../flowplan"
+import ph ".."
 import fr "../../flowrun"
 
 FANOUT :: `{"format":"noko-local-v1","id":"demo","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"copy","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"copy"},{"id":"end","nodeId":"copy"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`
@@ -213,4 +215,23 @@ test_normalize_strict_run_bounds :: proc(t: ^testing.T) {
 	testing.expect(t, ok2)
 	testing.expect_value(t, len(args2), 14)
 	testing.expect_value(t, args2[13], "f")
+}
+
+@(test)
+test_execute_admitted_borrows_selected_plan :: proc(t: ^testing.T) {
+	caps := ph.local_caps(false)
+	plan, diag := ph.open(transmute([]u8)string(FANOUT), nil, caps, context.allocator)
+	testing.expect_value(t, diag.code, fp.Code.None)
+	defer fp.release(&plan)
+	f := Fake{data = transmute([]u8)string(AGENT)}
+	strings.builder_init(&f.out, context.temp_allocator)
+	strings.builder_init(&f.err, context.temp_allocator)
+	h := Host{ctx = &f, snapshot_plain = fake_snap, snapshot_strict = fake_snap, write = fake_write,
+		arm = fake_arm, disarm = fake_disarm, driver = fake_driver}
+	cfg := fr.Run_Config{run_id = 1, max_steps = 4, deadline_ms = fr.DEFAULT_DEADLINE_MS}
+	testing.expect_value(t, execute_admitted(h, &plan, caps, cfg, true, context.allocator), 0)
+	testing.expect_value(t, f.snaps, 0)
+	testing.expect_value(t, strings.to_string(f.out), "[\"left\",\"right\"]\n")
+	_, ok := fp.summary(&plan)
+	testing.expect(t, ok)
 }

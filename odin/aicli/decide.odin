@@ -24,6 +24,13 @@ import agent "../../vendor/miko/agent"
 @(private) OPT_TRUST :: 9
 @(private) OPT_USAGE :: 10
 
+// Local protocol routes. Appended after the Claude and Codex options.
+@(private) OPT_PROTOCOL       :: 11
+@(private) OPT_GRANT_LAUNCHER :: 12
+@(private) OPT_EXECUTABLE     :: 13
+@(private) OPT_SCRATCH_ROOT   :: 14
+@(private) OPT_GRANT_MODEL    :: 15
+
 @(private) OPT_VERSION :: 0
 
 // Non-repeatable options and zero positionals give at most RUN_ITEMS items.
@@ -40,6 +47,11 @@ RUN_OPTIONS := [RUN_ITEMS]cliargs.Option_Spec {
 	{long = "effort", arity = .Value},
 	{long = "trusted-profile", arity = .Flag},
 	{long = "usage", arity = .Flag},
+	{long = "protocol", arity = .Value},
+	{long = "grant-launcher", arity = .Value},
+	{long = "executable", arity = .Value},
+	{long = "scratch-root", arity = .Value},
+	{long = "grant-model", arity = .Value},
 }
 
 @(private, rodata)
@@ -117,6 +129,15 @@ decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 	_, has_consent := find_item(p.items, OPT_AUTHORIZE)
 	if !has_consent {
 		return usage_decision(.Consent_Required)
+	}
+	if _, has_protocol := find_item(p.items, OPT_PROTOCOL); has_protocol {
+		return decide_protocol(p)
+	}
+	// A grant option without --protocol is a mixed route, never ignored.
+	for opt in ([4]int{OPT_GRANT_LAUNCHER, OPT_EXECUTABLE, OPT_SCRATCH_ROOT, OPT_GRANT_MODEL}) {
+		if _, present := find_item(p.items, opt); present {
+			return usage_decision(.Protocol_Grant_Invalid)
+		}
 	}
 	claude, has_claude := find_item(p.items, OPT_CLAUDE)
 	codex, has_codex := find_item(p.items, OPT_CODEX)
@@ -207,6 +228,91 @@ decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 		model       = model.value, // "" when absent: find_item returned a zero Item
 		deadline_ms = deadline_ms,
 		source      = .Stdin,
+	}
+	if p.has_terminator {
+		req.source = .Literal
+		req.prompt = p.rest[0]
+	}
+	return Decision{kind = .Run, request = req}
+}
+
+// The local protocol routes: noko ai run --authorize-launch --protocol PROFILE
+// --grant-launcher PROFILE --executable ABS --workdir ABS --scratch-root ABS
+// --model ID --grant-model ID [--deadline-ms N] [--usage] (--prompt-stdin | -- PROMPT).
+// Presence is tracked apart from value, and the first failing rule decides.
+// Nothing here reads stdin, the filesystem or the environment.
+@(private)
+decide_protocol :: proc(p: cliargs.Parsed) -> Decision {
+	_, has_claude := find_item(p.items, OPT_CLAUDE)
+	_, has_codex := find_item(p.items, OPT_CODEX)
+	if has_claude || has_codex {
+		return usage_decision(.Protocol_Conflict)
+	}
+	profile, _ := find_item(p.items, OPT_PROTOCOL)
+	route, known := adapter.parse_protocol_profile(profile.value)
+	if !known {
+		return usage_decision(.Protocol_Unknown)
+	}
+	_, has_home := find_item(p.items, OPT_HOME)
+	_, trusted := find_item(p.items, OPT_TRUST)
+	_, has_effort := find_item(p.items, OPT_EFFORT)
+	if has_home || trusted || has_effort {
+		return usage_decision(.Protocol_Option_Invalid)
+	}
+	grant, has_grant := find_item(p.items, OPT_GRANT_LAUNCHER)
+	exe, has_exe := find_item(p.items, OPT_EXECUTABLE)
+	scratch, has_scratch := find_item(p.items, OPT_SCRATCH_ROOT)
+	if !has_grant || !has_exe || !has_scratch || grant.value != profile.value {
+		return usage_decision(.Protocol_Grant_Invalid)
+	}
+	workdir, has_workdir := find_item(p.items, OPT_WORKDIR)
+	if !has_workdir {
+		return usage_decision(.Workdir_Required)
+	}
+	if !adapter.protocol_paths_clean(exe.value, workdir.value, scratch.value) {
+		return usage_decision(.Protocol_Path_Invalid)
+	}
+	model, has_model := find_item(p.items, OPT_MODEL)
+	grant_model, has_grant_model := find_item(p.items, OPT_GRANT_MODEL)
+	if !has_model || !has_grant_model || model.value != grant_model.value ||
+	   !adapter.protocol_model_valid(route, model.value) {
+		return usage_decision(.Protocol_Model_Invalid)
+	}
+	deadline_ms: u64 = DEFAULT_DEADLINE_MS
+	if deadline, has_deadline := find_item(p.items, OPT_DEADLINE); has_deadline {
+		ms, ok := parse_deadline(deadline.value)
+		if !ok {
+			return usage_decision(.Deadline_Invalid)
+		}
+		deadline_ms = ms
+	}
+	_, has_stdin := find_item(p.items, OPT_PROMPT_STDIN)
+	if has_stdin && p.has_terminator {
+		return usage_decision(.Prompt_Conflict)
+	}
+	if !has_stdin && !p.has_terminator {
+		return usage_decision(.Prompt_Required)
+	}
+	if p.has_terminator && len(p.rest) != 1 {
+		return usage_decision(.Prompt_Arity)
+	}
+	if p.has_terminator && len(p.rest[0]) > MAX_PROMPT_BYTES {
+		return usage_decision(.Prompt_Too_Large)
+	}
+	_, has_usage := find_item(p.items, OPT_USAGE)
+	// The only other place that writes Consent.Granted: the same parsed
+	// --authorize-launch item was required above.
+	req := Request {
+		consent      = .Granted,
+		usage        = has_usage,
+		executable   = exe.value,
+		route        = route,
+		working_dir  = workdir.value,
+		model        = model.value,
+		scratch_root = scratch.value,
+		grant_model  = grant_model.value,
+		deadline_ms  = deadline_ms,
+		source       = .Stdin,
 	}
 	if p.has_terminator {
 		req.source = .Literal

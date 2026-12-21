@@ -115,4 +115,119 @@ example : classify 64 64 false 64 = Kind.exhausted := by decide
 example : classify 2 3 false 64 = Kind.future := by decide
 example : classify 2 2 true 64 = Kind.terminal := by decide
 
+-- ---------------------------------------------------------------------------
+-- Profile mode (impl-plans/noko-profiles/design.md). Targets are catalog slots
+-- (`Nat`, below the catalog size `n`); the default applies before any covering
+-- row. Legacy `Target`, `choose` and `classify` above are untouched.
+-- ---------------------------------------------------------------------------
+
+structure PRow where
+  anchor : Nat
+  steps : List Nat
+  target : Nat
+  deriving DecidableEq, Repr
+
+def ppick (s d : Nat) (acc : Nat) (r : PRow) : Nat :=
+  if r.anchor < d ∧ s ∈ r.steps then r.target else acc
+
+def pchoose (h : List PRow) (s d dflt : Nat) : Nat :=
+  h.foldl (ppick s d) dflt
+
+theorem pchoose_nil (s d dflt : Nat) : pchoose [] s d dflt = dflt := by
+  simp [pchoose]
+
+-- Dispatch stability: a row anchored at or after `d` (including equality)
+-- never changes the choice for a Dispatch at `d`.
+theorem pchoose_append_late (h : List PRow) (r : PRow) (s d dflt : Nat) (hd : d ≤ r.anchor) :
+    pchoose (h ++ [r]) s d dflt = pchoose h s d dflt := by
+  have hn : ¬ r.anchor < d := Nat.not_lt.mpr hd
+  simp [pchoose, List.foldl_append, ppick, hn]
+
+-- Selection exactness: the latest row anchored below `d` that covers the step.
+theorem pchoose_append_selected (h : List PRow) (r : PRow) (s d dflt : Nat)
+    (ha : r.anchor < d) (hs : s ∈ r.steps) :
+    pchoose (h ++ [r]) s d dflt = r.target := by
+  simp [pchoose, List.foldl_append, ppick, ha, hs]
+
+-- Atomic mask: a row that does not cover a step leaves that step untouched.
+theorem pchoose_append_unselected (h : List PRow) (r : PRow) (s d dflt : Nat) (hs : s ∉ r.steps) :
+    pchoose (h ++ [r]) s d dflt = pchoose h s d dflt := by
+  simp [pchoose, List.foldl_append, ppick, hs]
+
+-- Membership: with a default and every row target inside the catalog, the
+-- choice is inside the catalog.
+theorem pchoose_member (n s d : Nat) :
+    ∀ (h : List PRow) (acc : Nat), (∀ r ∈ h, r.target < n) → acc < n →
+      h.foldl (ppick s d) acc < n := by
+  intro h
+  induction h with
+  | nil => intro acc _ ha; simpa using ha
+  | cons r rest ih =>
+    intro acc hall ha
+    simp only [List.foldl_cons]
+    apply ih
+    · intro x hx
+      exact hall x (List.mem_cons_of_mem r hx)
+    · unfold ppick
+      split
+      · exact hall r (by simp)
+      · exact ha
+
+-- Profile compare-and-set classification. `valid` covers the empty set, an
+-- unknown step and a target outside the catalog; `same` says the stored row at
+-- `exp` has the exact mask and target.
+inductive PKind where
+  | invalid
+  | duplicate
+  | stale
+  | future
+  | terminal
+  | exhausted
+  | append
+  deriving DecidableEq, Repr
+
+def pclassify (len exp : Nat) (valid same term : Bool) (max : Nat) : PKind :=
+  if valid = false then PKind.invalid
+  else if exp < len then (if same = true then PKind.duplicate else PKind.stale)
+  else if len < exp then PKind.future
+  else if term = true then PKind.terminal
+  else if max ≤ len then PKind.exhausted
+  else PKind.append
+
+-- Exact retry survives later rows, exhaustion and termination.
+theorem pclassify_duplicate (len exp max : Nat) (term : Bool) (h : exp < len) :
+    pclassify len exp true true term max = PKind.duplicate := by
+  simp [pclassify, h]
+
+theorem pclassify_stale (len exp max : Nat) (term : Bool) (h : exp < len) :
+    pclassify len exp true false term max = PKind.stale := by
+  simp [pclassify, h]
+
+theorem pclassify_append_only (len exp max : Nat) (valid same term : Bool)
+    (h : pclassify len exp valid same term max = PKind.append) :
+    valid = true ∧ exp = len ∧ term = false ∧ len < max := by
+  cases valid <;> cases term <;> cases same <;>
+    by_cases h1 : exp < len <;> by_cases h2 : len < exp <;> by_cases h3 : max ≤ len <;>
+    simp [pclassify, h1, h2, h3] at h ⊢ <;> first | omega | simp_all
+
+theorem pclassify_append_intro (len max : Nat) (h : len < max) :
+    pclassify len len true false false max = PKind.append := by
+  have h3 : ¬ max ≤ len := Nat.not_le.mpr h
+  simp [pclassify, h3]
+
+-- Witnesses and negative controls (a mutated choice at an equal anchor or a
+-- partial mask update is a different, provably unequal result).
+example : pchoose [] 3 7 2 = 2 := by decide
+example : pchoose [⟨7, [3], 0⟩] 3 7 2 = 2 := by decide
+example : pchoose [⟨6, [3], 0⟩] 3 7 2 = 0 := by decide
+example : pchoose [⟨6, [3], 0⟩] 4 7 2 = 2 := by decide
+example : pchoose [⟨2, [3], 0⟩, ⟨7, [3], 1⟩] 3 7 2 = 0 := by decide
+example : ¬ (pchoose [⟨7, [3], 0⟩] 3 7 2 = 0) := by decide
+example : ¬ (pchoose [⟨6, [3, 4], 0⟩] 4 7 2 = 2) := by decide
+example : pclassify 64 0 true true true 64 = PKind.duplicate := by decide
+example : pclassify 64 64 true false false 64 = PKind.exhausted := by decide
+example : pclassify 2 2 true false true 64 = PKind.terminal := by decide
+example : pclassify 2 3 true false false 64 = PKind.future := by decide
+example : pclassify 2 2 false false false 64 = PKind.invalid := by decide
+
 end Modelswitch

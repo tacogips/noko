@@ -28,6 +28,9 @@ MAX_TEXT_BYTES      :: 16 << 20
 MAX_DIMENSION_MILLI :: 1_000_000_000 // 1 000 000 pt
 HEADER_WINDOW       :: 1024
 ARG_BASE            :: 1 // "pdf" precedes the tail
+MAX_OUTLINE_ROWS    :: 20_000
+MAX_OUTLINE_TITLES  :: 16 << 20 // total raw title bytes
+MAX_OUTLINE_LEVEL   :: 15
 PDF_ITEMS           :: 3 // two value options and one positional at most
 
 Command :: enum u8 {
@@ -35,6 +38,7 @@ Command :: enum u8 {
 	Info,
 	Pages,
 	Text,
+	Outline,
 }
 
 // last == 0: open end ("N-").
@@ -97,6 +101,7 @@ Stop :: enum u8 {
 	Native_Failed,
 	Output_Failed,
 	Internal,
+	Outline_Limit, // the library stopped the outline at a fixed row, byte or work cap
 }
 
 // The zero value is Usage with stop None: a forgotten decision never runs.
@@ -142,12 +147,15 @@ Snapshot_Status :: enum u8 {
 }
 
 Load_Status :: pdf.Load_Status
+Outline_Status :: pdf.Outline_Status
+Outline_Result :: pdf.Outline_Result
 
 Render_Status :: enum u8 {
 	Ok,
 	Geometry_Invalid,
 	Native_Failed,
 	No_Memory,
+	Outline_Limit,
 }
 
 Text_Status :: pdf.Text_Status
@@ -189,7 +197,7 @@ exit_code :: proc "contextless" (s: Stop) -> int {
 		return 3
 	case .Input_Empty, .Invalid_Pdf, .Geometry_Invalid:
 		return 4
-	case .Input_Too_Large, .Too_Many_Pages, .Selection_Too_Large:
+	case .Input_Too_Large, .Too_Many_Pages, .Selection_Too_Large, .Outline_Limit:
 		return 5
 	case .Encrypted:
 		return 6
@@ -215,7 +223,7 @@ stop_message :: proc "contextless" (s: Stop) -> string {
 	case .None:                return "no error"
 	case .Help:                return "help"
 	case .Completed:           return "completed"
-	case .Command_Required:    return "a pdf command is required: info, pages or text"
+	case .Command_Required:    return "a pdf command is required: info, pages, text or outline"
 	case .Unknown_Command:     return "unknown pdf command"
 	case .Syntax:              return "invalid command line"
 	case .File_Required:       return "a file is required"
@@ -243,6 +251,7 @@ stop_message :: proc "contextless" (s: Stop) -> string {
 	case .Native_Failed:       return "the system PDF library failed"
 	case .Output_Failed:       return "writing the result failed"
 	case .Internal:            return "internal error"
+	case .Outline_Limit:       return "the outline is larger than the fixed outline limits"
 	}
 	return "internal error"
 }

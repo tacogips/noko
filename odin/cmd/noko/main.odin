@@ -1,19 +1,24 @@
 package main
 
 import tui "../../tui"
+import catalog "../../catalog"
 import "core:os"
 import aicli "../../aicli"
+import documentcli "../../documentcli"
 import flowapi "../../flowapi"
 import flowgraph "../../flowgraph"
 import flowrun "../../flowrun"
+import knowledgecli "../../knowledgecli"
 import operator "../../operator"
 import phcli "../../planhost/cli"
 import pdfcli "../../pdfcli"
 import runhost "../../runhost"
+import workcli "../../workcli"
+import searchcli "../../searchcli"
 
 // Root discovery is exactly one argument equal to --help or -h. It renders
 // the operator registry into a stack buffer and performs no other effect.
-ROOT_BUF :: 32768
+ROOT_BUF :: 65536
 
 root_help :: proc() -> int {
 	buf: [ROOT_BUF]u8
@@ -31,6 +36,10 @@ main :: proc() {
 	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
 		os.exit(root_help())
 	}
+	// Local lexical search over caller-named committed stores.
+	if len(args) >= 2 && args[1] == "search" {
+		os.exit(searchcli.process_main(args[2:]))
+	}
 	if len(args) >= 2 && args[1] == "session" {
 		os.exit(runhost.session_main(args[2:]))
 	}
@@ -41,8 +50,17 @@ main :: proc() {
 	if len(args) >= 2 && (args[1] == "config" || args[1] == "environment" || args[1] == "doctor" || args[1] == "version") {
 		os.exit(local_main(args[1], args[2:]))
 	}
+	// Local work board: exact `work` only, before the fallback.
+	if len(args) >= 2 && args[1] == "work" {
+		os.exit(workcli.process_main(args[2:]))
+	}
 	// The API server owns its cleanup before returning to os.exit.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "serve" {
+		// Any --catalog argument selects the catalog host; invalid forms
+		// exit 2 there and never reach the legacy file server.
+		for arg in args[3:] {
+			if arg == "--catalog" { os.exit(catalog_serve_main(args[3:])) }
+		}
 		os.exit(flowapi.process_main(args[3:]))
 	}
 	// Durable verbs branch before the workflow fallback: status/cancel/
@@ -71,11 +89,36 @@ main :: proc() {
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "validate" {
 		os.exit(phcli.validate_main(args[3:]))
 	}
+	if len(args) >= 3 && args[1] == "workflow" && args[2] == "catalog" {
+		tail := args[3:]
+		if len(tail) == 1 && tail[0] == "--help" {
+			if !pdfcli.write_all(.Out, "Usage: noko workflow catalog <command>\nSet NOKO_CATALOG_CONFIG and NOKO_CATALOG_STORE to absolute private directories.\n") {
+				os.exit(1)
+			}
+			for descriptor in catalog.cli_descriptors {
+				if !pdfcli.write_all(.Out, "  ") || !pdfcli.write_all(.Out, descriptor.usage) || !pdfcli.write_all(.Out, "\n") {
+					os.exit(1)
+				}
+			}
+			os.exit(0)
+		}
+		os.exit(catalog_dispatch(tail))
+	}
 	if len(args) >= 2 && args[1] == "workflow" {
 		os.exit(flowgraph.process_main(args[2:]))
 	}
 	if len(args) >= 2 && args[1] == "pdf" {
 		os.exit(pdfcli.process_main(args[2:]))
+	}
+	// Local user notes. SIGPIPE is ignored so a closed stdout is a reported
+	// write failure; the streams are the process descriptors.
+	if len(args) >= 2 && args[1] == "knowledge" {
+		flowrun.native_ignore_sigpipe()
+		os.exit(knowledgecli.run(args[2:], knowledgecli.Streams{in_fd = 0, out_fd = 1, err_fd = 2}, context.allocator))
+	}
+	// Local document detection and conversion; parsing and admission precede any path.
+	if len(args) >= 2 && args[1] == "document" {
+		os.exit(documentcli.process_main(args[2:]))
 	}
 	os.exit(aicli.process_main(args))
 }

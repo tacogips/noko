@@ -31,7 +31,7 @@ run_ok :: proc "contextless" (r: Request) -> bool {
 	if r.command == .None || r.max_text_bytes < 1 || r.max_text_bytes > MAX_TEXT_BYTES {
 		return false
 	}
-	if r.command == .Info {
+	if r.command == .Info || r.command == .Outline {
 		return r.selection.all && r.selection.count == 0
 	}
 	return selection_ok(r.selection)
@@ -112,7 +112,7 @@ machine_loaded :: proc "contextless" (m: ^Machine, status: Load_Status, page_cou
 			to_report(m, .Invalid_Pdf)
 		} else if page_count > MAX_DOC_PAGES {
 			to_report(m, .Too_Many_Pages)
-		} else if m.command == .Info {
+		} else if m.command == .Info || m.command == .Outline {
 			m.phase = .Ready
 			m.page_count = u32(page_count)
 			m.selected = 0
@@ -146,6 +146,8 @@ machine_rendered :: proc "contextless" (m: ^Machine, status: Render_Status) -> b
 		to_report(m, .Native_Failed)
 	case .No_Memory:
 		to_report(m, .No_Memory)
+	case .Outline_Limit:
+		to_report(m, .Outline_Limit)
 	}
 	return true
 }

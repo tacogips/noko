@@ -289,6 +289,7 @@ run_step_core :: proc(
 	configure: proc(rawptr, u64) = nil,
 	configure_ctx: rawptr = nil,
 	acp := false,
+	protocol := false,
 ) -> Step_Outcome {
 	r: Run
 	r.inner = driver
@@ -319,7 +320,7 @@ run_step_core :: proc(
 		// The clock is read once, after the reservation; the deadline never moves.
 		r.deadline_ms = limits.absolute_deadline_ms
         if r.deadline_ms == 0 { r.deadline_ms = deadline_at(read_clock(&r), resolved.deadline_ms) }
-		preflight = admission_reason(driver, step, auth, launch, limits, cancel, acp)
+		preflight = admission_reason(driver, step, auth, launch, limits, cancel, acp, protocol)
 	}
 
 	out: agent.Outcome
@@ -357,7 +358,7 @@ run_step_core :: proc(
 		result_utf8  = utf8.valid_string(out.result.result_text),
 	}
 	// Miko's ACP result may be empty. The adapter never publishes an empty answer.
-	if step.route == .Antigravity && report.err_kind == .None && len(out.result.result_text) == 0 {
+	if (step.route == .Antigravity || is_protocol_route(step.route)) && report.err_kind == .None && len(out.result.result_text) == 0 {
 		report.err_kind = .EmptyResponse
 	}
 	reason := r.m.reason
@@ -425,7 +426,7 @@ build_outcome :: proc(r: ^Run, reason: Reason, report: Core_Report, out: agent.O
 	if reason == .None {
 		return o
 	}
-	if r.route == .Antigravity {
+	if r.route == .Antigravity || is_protocol_route(r.route) {
 		// Uncertainty and retry advice come from the pure decision the replay drives.
 		o.unknown_outcome, o.retry_safe = acp_flags(
 			reason, r.m.counts.prompts, r.prompt_diag.kind, r.prompt_diag.unknown, out.err.unknown_outcome,

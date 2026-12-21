@@ -1,0 +1,37 @@
+# Ordered expectations for the all-files Continue batch, written by hand from contract.md.
+# name  format  failure  golden (- when no Markdown)
+# Failed items report Unknown: conversion failures publish no format.
+basic.csv         Csv       None         basic.out
+quoted.csv        Csv       None         quoted.out
+japanese.csv      Csv       None         japanese.out
+crlf_bom.csv      Csv       None         crlf_bom.out
+header_only.csv   Csv       None         header_only.out
+ragged.csv        Csv       None         ragged.out
+empty.csv         Csv       None         empty.out
+badquote.csv      Unknown   Malformed    -
+unterminated.csv  Unknown   Malformed    -
+control.txt       Unknown   Malformed    -
+cut_utf8.txt      Unknown   Malformed    -
+notes.txt         Text      None         notes.out
+readme.md         Markdown  None         readme.out
+sample.rtf        Rtf       None         sample.out
+bad.rtf           Unknown   Malformed    -
+fake.pdf          Unknown   Malformed    -
+three.pdf         Pdf       None         three.out
+locked.pdf        Unknown   Encrypted    -
+garbage.pdf       Unknown   Malformed    -
+sheet.xlsx        Unknown   Unsupported  -
+report.docx       Unknown   Unsupported  -
+book.epub         Unknown   Unsupported  -
+legacy.doc        Unknown   Unsupported  -
+noext             Unknown   Unsupported  -
+data.bin          Unknown   Unsupported  -
+zipped.txt        Unknown   Unsupported  -
+missing.csv       Unknown   Io           -
+link.csv          Unknown   Denied       -
+fifo.csv          Unknown   Denied       -
+hard_a.csv        Unknown   Denied       -
+hard_b.csv        Unknown   Denied       -
+public.csv        Unknown   Denied       -
+adir.csv          Unknown   Denied       -
+jp.txt            Text      None         jp.out

@@ -211,6 +211,16 @@ binding_is_v2 :: proc(bytes: []u8) -> bool {
 	return len(bytes) == BINDING_BYTES && string(bytes[:8]) == BINDING_MAGIC_V2
 }
 
+// Launch-profile runs: identical layout; the field commits the sealed profile
+// manifest (catalog, default and every launch fingerprint).
+build_binding_v3 :: proc(header: rs.Header, boot: [16]u8, commitment: [32]u8) -> ([BINDING_BYTES]u8, bool) {
+	return build_binding_magic(BINDING_MAGIC_V3, header, boot, commitment)
+}
+
+binding_is_v3 :: proc(bytes: []u8) -> bool {
+	return len(bytes) == BINDING_BYTES && string(bytes[:8]) == BINDING_MAGIC_V3
+}
+
 @(private)
 build_binding_magic :: proc(magic: string, header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> ([BINDING_BYTES]u8, bool) {
 	enc, ok := st.encode_header(header)
@@ -230,7 +240,8 @@ build_binding_magic :: proc(magic: string, header: rs.Header, boot: [16]u8, fing
 }
 
 decode_binding :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8, fingerprint: [32]u8, ok: bool) {
-	if len(bytes) != BINDING_BYTES || (string(bytes[:8]) != BINDING_MAGIC && string(bytes[:8]) != BINDING_MAGIC_V2) {
+	if len(bytes) != BINDING_BYTES || (string(bytes[:8]) != BINDING_MAGIC && string(bytes[:8]) != BINDING_MAGIC_V2 &&
+	   string(bytes[:8]) != BINDING_MAGIC_V3) {
 		return {}, {}, {}, false
 	}
 	digest := sha256(bytes[:200])

@@ -1,0 +1,42 @@
+# Boundary vectors shared by the Odin package test, tests/anydoc/check.py (an independent
+# Python evaluation) and the Lean examples in Anydoc.lean. Expected values were written
+# by hand from the contract, never produced by the implementation.
+#
+# charge <cap> <used> <n> <accepted> <used_after>
+charge 10 0 10 true 10
+charge 10 0 11 false 0
+charge 10 4 6 true 10
+charge 10 4 7 false 4
+charge 10 10 0 true 10
+charge 10 10 1 false 10
+charge 0 0 0 true 0
+charge 0 0 1 false 0
+charge 5 6 0 false 6
+charge 18446744073709551615 18446744073709551615 0 true 18446744073709551615
+charge 18446744073709551615 1 18446744073709551615 false 1
+charge 18446744073709551615 0 18446744073709551615 true 18446744073709551615
+#
+# read <mode> <uid> <euid> <links> <device> <dir_device> <size> <item_cap> <batch_cap> <batch_used> <verdict>
+read 0o100600 501 501 1 7 7 100 1000 5000 0 Ok
+read 0o100400 501 501 1 7 7 100 1000 5000 0 Ok
+read 0o100200 501 501 1 7 7 100 1000 5000 0 Not_Private
+read 0o100000 501 501 1 7 7 100 1000 5000 0 Not_Private
+read 0o100644 501 501 1 7 7 100 1000 5000 0 Not_Private
+read 0o100660 501 501 1 7 7 100 1000 5000 0 Not_Private
+read 0o100604 501 501 1 7 7 100 1000 5000 0 Not_Private
+read 0o040700 501 501 1 7 7 100 1000 5000 0 Not_Regular
+read 0o120777 501 501 1 7 7 100 1000 5000 0 Not_Regular
+read 0o010600 501 501 1 7 7 100 1000 5000 0 Not_Regular
+read 0o140600 501 501 1 7 7 100 1000 5000 0 Not_Regular
+read 0o100600 502 501 1 7 7 100 1000 5000 0 Wrong_Owner
+read 0o100600 501 501 2 7 7 100 1000 5000 0 Linked
+read 0o100600 501 501 0 7 7 100 1000 5000 0 Linked
+read 0o100600 501 501 1 8 7 100 1000 5000 0 Other_Device
+read 0o100600 501 501 1 7 7 -1 1000 5000 0 Bad_Size
+read 0o100600 501 501 1 7 7 0 1000 5000 0 Ok
+read 0o100600 501 501 1 7 7 1000 1000 5000 0 Ok
+read 0o100600 501 501 1 7 7 1001 1000 5000 0 Too_Large
+read 0o100600 501 501 1 7 7 100 1000 5000 4900 Ok
+read 0o100600 501 501 1 7 7 100 1000 5000 4901 Batch_Input
+read 0o100600 501 501 1 7 7 100 1000 5000 5000 Batch_Input
+read 0o100600 501 501 1 7 7 0 1000 5000 5000 Ok

@@ -13,3 +13,4 @@ native_load :: proc(bytes: []u8, want_text: bool) -> (Doc, Doc_Facts) {
 native_geometry :: pdf.geometry
 native_close :: pdf.close
 native_text :: pdf.text
+native_outline :: pdf.outline

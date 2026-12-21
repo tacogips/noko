@@ -41,11 +41,23 @@ Effect :: struct {
 }
 
 // Trusted caller authority. Never read from workflow data.
+Grant_Route :: enum u8 {
+	Claude_Code, // zero value: the legacy single-provider grant
+	Codex,
+	Antigravity,
+}
+
+// Profile-mode grants set `route` and `child_per_dispatch`; `home` is then the
+// validated stable PRIVATE_ROOT parent and every dispatch uses a fresh
+// exclusive child of it. The zero values keep the legacy behavior.
 Grant :: struct {
-	executable:  string,
-	working_dir: string,
-	home:        string,
-	model:       string,
+	executable:         string,
+	working_dir:        string,
+	home:               string,
+	model:              string,
+	route:              Grant_Route,
+	effort_medium:      bool, // Claude Code and Codex only
+	child_per_dispatch: bool,
 }
 
 Completion :: struct {
@@ -161,6 +173,12 @@ job_verified :: proc(job: ^Job) -> bool {
 // Full caller-authority validation used by every host before any effect.
 grant_valid :: proc(g: ^Grant) -> bool {
 	if g == nil {
+		return false
+	}
+	if u8(g.route) > u8(Grant_Route.Antigravity) ||
+	   (g.route == .Antigravity && (g.effort_medium || len(g.model) == 0)) ||
+	   (g.route != .Claude_Code && !g.child_per_dispatch) ||
+	   (g.child_per_dispatch && len(g.model) == 0) {
 		return false
 	}
 	return abs_path_ok(g.executable, MAX_PATH_BYTES) &&

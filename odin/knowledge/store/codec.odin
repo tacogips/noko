@@ -1,6 +1,6 @@
 // Durable image codec and Darwin storage for the knowledge store. The pure
 // domain lives in odin/knowledge; this package adds only bytes and private files.
-package store
+package knowledgestore
 
 import kn ".."
 import "core:crypto/sha2"

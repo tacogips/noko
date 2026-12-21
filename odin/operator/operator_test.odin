@@ -1,13 +1,15 @@
 package operator
 
+import clispec "../catalog/clispec"
 import "core:strings"
 import "core:testing"
+import catalog "../connectors/catalog"
 
 // Independently written reference order. It also pairs with
 // proofs/Operator.lean: a distinct reference equal to the table gives
 // unique occurrence and unambiguous exact lookup.
 @(private, rodata)
-REFERENCE := [18]string {
+REFERENCE := [19]string {
 	"noko.cli.version",
 	"noko.workflow.inspect",
 	"noko.workflow.validate",
@@ -26,9 +28,10 @@ REFERENCE := [18]string {
 	"noko.pdf.info",
 	"noko.pdf.pages",
 	"noko.pdf.text",
+	"noko.pdf.outline",
 }
 
-// Local profile and readiness operations, appended after the original 18.
+// Local profile and readiness operations, following the 18 previous actions and PDF outline.
 @(private, rodata)
 LOCAL_REFERENCE := [9]string {
 	"noko.config.path",
@@ -42,12 +45,188 @@ LOCAL_REFERENCE := [9]string {
 	"noko.doctor",
 }
 
+// Local user note operations, appended after the profile group. The order is
+// authored here, apart from the table.
+@(private, rodata)
+KNOWLEDGE_REFERENCE := [11]string {
+	"noko.knowledge.create",
+	"noko.knowledge.show",
+	"noko.knowledge.export",
+	"noko.knowledge.list",
+	"noko.knowledge.find",
+	"noko.knowledge.edit",
+	"noko.knowledge.attach",
+	"noko.knowledge.read-attachment",
+	"noko.knowledge.link",
+	"noko.knowledge.related",
+	"noko.knowledge.delete",
+}
+
+// Local search, appended after the note operations.
+@(private, rodata)
+SEARCH_REFERENCE := [1]string {
+	"noko.search",
+}
+
+// Document operations, projected from the connector catalog and appended after search.
+@(private, rodata)
+DOCUMENT_REFERENCE := [2]string {
+	"noko.document.detect",
+	"noko.document.convert",
+}
+
+@(private)
+total :: proc() -> int {
+	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE)
+}
+
 @(private)
 reference_id :: proc(i: int) -> string {
-	if i < len(REFERENCE) {
-		return REFERENCE[i]
+	offset := i
+	for group in ([][]string{
+		REFERENCE[:], LOCAL_REFERENCE[:], WORK_REFERENCE[:], CATALOG_REFERENCE[:],
+		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:],
+	}) {
+		if offset < len(group) {return group[offset]}
+		offset -= len(group)
 	}
-	return LOCAL_REFERENCE[i - len(REFERENCE)]
+	return ""
+}
+
+@(test)
+search_operation_reads_stores_only :: proc(t: ^testing.T) {
+	e, ok := lookup("noko.search")
+	testing.expect(t, ok)
+	testing.expect_value(t, e.group, Group.Search)
+	testing.expect_value(t, e.effect, Effects{.Reads_Store})
+	testing.expect_value(t, e.grant, Grant.None)
+	testing.expect(t, strings.contains(e.syntax, "--board") && strings.contains(e.syntax, "--knowledge"))
+	testing.expect(t, strings.contains(e.example, "--board-topic") && strings.contains(e.offline, "noko search --help"))
+	testing.expect(t, strings.contains(e.limit, "local lexical"))
+}
+
+@(test)
+knowledge_operations_are_honest_and_local :: proc(t: ^testing.T) {
+	testing.expect_value(t, REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE), total() - len(DOCUMENT_REFERENCE))
+	for id in KNOWLEDGE_REFERENCE {
+		e, ok := lookup(id)
+		testing.expectf(t, ok, "%s missing", id)
+		testing.expect_value(t, e.group, Group.Knowledge)
+		testing.expect(t, .Launches not_in e.effect && .Listens not_in e.effect && .Writes_Profile not_in e.effect)
+		writes := .Writes_Store in e.effect
+		testing.expect_value(t, e.grant == .Store_Write, writes)
+		testing.expect_value(t, writes, !(strings.contains(id, "show") || strings.contains(id, "export") || strings.contains(id, "list") || strings.contains(id, "find") || strings.contains(id, "read-attachment") || strings.contains(id, "related")))
+		testing.expect(t, strings.contains(e.syntax, "SCOPE") && strings.contains(e.example, "--store"))
+		// No entry promises chat, system, index, research or remote access.
+		for bad in ([]string{"chat", "system", "research", "remote"}) {
+			testing.expectf(t, !strings.contains(e.syntax, bad), "%s syntax mentions %s", id, bad)
+		}
+	}
+}
+
+@(test)
+document_operations_are_a_catalog_projection :: proc(t: ^testing.T) {
+	testing.expect_value(t, document_count(), len(DOCUMENT_REFERENCE))
+	for i in 0 ..< document_count() {
+		d, dok := catalog.at(i)
+		e, ok := lookup(DOCUMENT_REFERENCE[i])
+		testing.expect(t, dok && ok)
+		testing.expect_value(t, e.id, d.id)
+		testing.expect_value(t, e.syntax, d.syntax)
+		testing.expect_value(t, e.example, d.example)
+		testing.expect_value(t, e.effect_in, d.effect_in)
+		testing.expect_value(t, e.condition, d.authorization)
+		testing.expect_value(t, e.group, Group.Document)
+		testing.expect_value(t, e.grant, Grant.Read_Directory)
+		testing.expect_value(t, e.effect, Effects{.Reads_Local})
+		testing.expect_value(t, int(e.op), total() - len(DOCUMENT_REFERENCE) + i)
+		block: [4096]u8
+		out, bok := render_operation(e.id, block[:])
+		testing.expect(t, bok)
+		root: [65536]u8
+		text, rok := render_root(root[:])
+		testing.expect(t, rok && strings.contains(string(text), string(out)))
+	}
+	_, miss := render_operation("noko.document", nil)
+	testing.expect(t, !miss)
+
+}
+
+REFERENCE_COUNT :: 19 + 9 + 13 + 15
+
+// Written independently of clispec: the 14 verbs in descriptor order, then the host.
+@(private, rodata)
+CATALOG_REFERENCE := [15]string {
+	"noko.workflow.catalog.init",
+	"noko.workflow.catalog.import",
+	"noko.workflow.catalog.update",
+	"noko.workflow.catalog.restore",
+	"noko.workflow.catalog.delete",
+	"noko.workflow.catalog.list",
+	"noko.workflow.catalog.versions",
+	"noko.workflow.catalog.show",
+	"noko.workflow.catalog.export",
+	"noko.workflow.catalog.compare",
+	"noko.workflow.catalog.receipt",
+	"noko.workflow.catalog.inspect",
+	"noko.workflow.catalog.validate",
+	"noko.workflow.catalog.run",
+	"noko.workflow.serve.catalog",
+}
+
+@(test)
+reference_count_matches_parts :: proc(t: ^testing.T) {
+	testing.expect_value(t, REFERENCE_COUNT, len(REFERENCE) + len(LOCAL_REFERENCE) + len(WORK_REFERENCE) + len(CATALOG_REFERENCE))
+	testing.expect_value(t, count(), 70)
+}
+
+// Each catalog entry is built from the shared descriptor of the same verb, so
+// the registry cannot advertise a verb, syntax or right the parser lacks.
+@(test)
+catalog_entries_derive_from_the_shared_table :: proc(t: ^testing.T) {
+	table := clispec.TABLE
+	for verb in clispec.Verb {
+		d := table[verb]
+		e, ok := at(len(REFERENCE) + len(LOCAL_REFERENCE) + len(WORK_REFERENCE) + int(verb))
+		testing.expect(t, ok)
+		testing.expect_value(t, e.id, strings.concatenate({"noko.workflow.catalog.", d.name}, context.temp_allocator))
+		testing.expect_value(t, e.syntax, strings.concatenate({clispec.PREFIX, d.usage}, context.temp_allocator))
+		testing.expect_value(t, e.example, strings.concatenate({clispec.PREFIX, d.example}, context.temp_allocator))
+		testing.expect_value(t, e.label, d.label)
+		testing.expect_value(t, e.group, Group.Catalog)
+		testing.expect(t, .Launches not_in e.effect && .Listens not_in e.effect)
+		testing.expect_value(t, .Writes_Store in e.effect, d.writes)
+		testing.expect_value(t, .Reads_Local in e.effect, d.file)
+		testing.expect(t, strings.contains(e.condition, "CAT"))
+		testing.expect_value(t, d.verb, verb)
+		testing.expect(t, strings.has_prefix(d.usage, d.name))
+		testing.expect(t, strings.has_prefix(d.example, d.name))
+		// Only the delete verb names the Delete right.
+		testing.expect_value(t, strings.contains(e.condition, "Delete"), verb == .Delete)
+	}
+	host, ok := lookup("noko.workflow.serve.catalog")
+	testing.expect(t, ok && host.grant == .Loopback && .Listens in host.effect)
+	testing.expect(t, strings.contains(host.syntax, "--catalog"))
+	// Legacy file serving keeps its own entry and loses nothing.
+	file_serve, found := lookup("noko.workflow.serve")
+	testing.expect(t, found && !strings.contains(file_serve.syntax, "--catalog"))
+}
+
+// Profile selection reaches durable run, resume, model inspect and model set
+// in place, under their existing stable IDs.
+@(test)
+durable_entries_show_both_selection_forms :: proc(t: ^testing.T) {
+	for id in ([]string{"noko.workflow.run.durable", "noko.workflow.resume"}) {
+		e, ok := lookup(id)
+		testing.expect(t, ok)
+		testing.expect(t, strings.contains(e.syntax, "PGRANT") && strings.contains(e.syntax, "--allow-model"))
+		testing.expect(t, strings.contains(e.example2, "--default-profile") && strings.contains(e.example2, "--profile claude"))
+		testing.expect(t, !strings.contains(e.example2, "--model"))
+	}
+	set, ok := lookup("noko.workflow.model.set")
+	testing.expect(t, ok && strings.contains(set.syntax, "--model NAME | --profile ID") && strings.contains(set.example2, "--profile codex"))
+	_, ok = lookup("noko.workflow.model.inspect")
+	testing.expect(t, ok)
 }
 
 @(test)
@@ -65,9 +244,26 @@ local_operations_are_local_and_honest :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(e.syntax, "--version") && strings.contains(e.syntax, "noko version"))
 }
 
+@(private, rodata)
+WORK_REFERENCE := [13]string {
+	"noko.work.register",
+	"noko.work.create",
+	"noko.work.retitle",
+	"noko.work.move",
+	"noko.work.locate",
+	"noko.work.unlocate",
+	"noko.work.status",
+	"noko.work.link",
+	"noko.work.comment",
+	"noko.work.promote",
+	"noko.work.list",
+	"noko.work.lanes",
+	"noko.work.show",
+}
+
 @(test)
 table_matches_reference :: proc(t: ^testing.T) {
-	testing.expect_value(t, count(), len(REFERENCE) + len(LOCAL_REFERENCE))
+	testing.expect_value(t, count(), total())
 	for i in 0 ..< count() {
 		e, ok := at(i)
 		testing.expect(t, ok)
@@ -81,9 +277,9 @@ table_matches_reference :: proc(t: ^testing.T) {
 
 @(test)
 reference_is_distinct :: proc(t: ^testing.T) {
-	total := len(REFERENCE) + len(LOCAL_REFERENCE)
-	for a in 0 ..< total {
-		for b in a + 1 ..< total {
+	n := total()
+	for a in 0 ..< n {
+		for b in a + 1 ..< n {
 			testing.expect(t, reference_id(a) != reference_id(b))
 		}
 	}
@@ -91,7 +287,7 @@ reference_is_distinct :: proc(t: ^testing.T) {
 
 @(test)
 lookup_is_exact_and_unambiguous :: proc(t: ^testing.T) {
-	for i in 0 ..< len(REFERENCE) + len(LOCAL_REFERENCE) {
+	for i in 0 ..< total() {
 		id := reference_id(i)
 		e, ok := lookup(id)
 		testing.expect(t, ok)
@@ -103,7 +299,7 @@ lookup_is_exact_and_unambiguous :: proc(t: ^testing.T) {
 		_, hit = lookup(id[len(ID_PREFIX):])
 		testing.expect(t, !hit)
 	}
-	for key in ([]string{"", "noko", "noko.", "noko.workflow", "noko.workflow.", "noko.pdf", "NOKO.PDF.INFO", "noko.ai.run ", " noko.ai.run", "noko.workflow.run.durable.x", "noko.catalog.list", "preview a workflow topology"}) {
+	for key in ([]string{"", "noko", "noko.", "noko.workflow", "noko.workflow.", "noko.pdf", "NOKO.PDF.INFO", "noko.ai.run ", " noko.ai.run", "noko.workflow.run.durable.x", "noko.catalog.list", "noko.work", "noko.work.", "noko.work.edit", "NOKO.WORK.LIST", "preview a workflow topology"}) {
 		_, hit := lookup(key)
 		testing.expectf(t, !hit, "%q must miss", key)
 	}
@@ -125,7 +321,9 @@ grants_match_effects :: proc(t: ^testing.T) {
 		if .Launches in e.effect {
 			testing.expect(t, e.grant == .Launch || e.grant == .Store_Launch)
 		}
-		if .Writes_Store in e.effect && .Launches not_in e.effect {
+		// The catalog loopback host may carry author and delete fields, so its
+		// Listens grant outranks the plain store-write grant.
+		if .Writes_Store in e.effect && .Launches not_in e.effect && .Listens not_in e.effect {
 			testing.expect_value(t, e.grant, Grant.Store_Write)
 		}
 		if .Listens in e.effect {
@@ -140,7 +338,7 @@ grants_match_effects :: proc(t: ^testing.T) {
 @(test)
 render_fits_exactly_and_fails_one_byte_short :: proc(t: ^testing.T) {
 	size := root_size()
-	testing.expect(t, size > 0 && size <= 32768)
+	testing.expect(t, size > 0 && size <= 65536)
 	buf := make([]u8, size + 8)
 	defer delete(buf)
 	out, ok := render_root(buf[:size])
@@ -149,7 +347,7 @@ render_fits_exactly_and_fails_one_byte_short :: proc(t: ^testing.T) {
 	text := string(out)
 	// Table order, one block per ID, each ID listed exactly once.
 	at_pos := 0
-	for i in 0 ..< len(REFERENCE) + len(LOCAL_REFERENCE) {
+	for i in 0 ..< total() {
 		id := reference_id(i)
 		line := strings.concatenate({"\n  ", id, "  "}, context.temp_allocator)
 		first := strings.index(text[at_pos:], line)
@@ -178,7 +376,7 @@ render_fits_exactly_and_fails_one_byte_short :: proc(t: ^testing.T) {
 
 @(test)
 render_has_no_machine_paths :: proc(t: ^testing.T) {
-	buf: [32768]u8
+	buf: [65536]u8
 	out, ok := render_root(buf[:])
 	testing.expect(t, ok)
 	text := string(out)

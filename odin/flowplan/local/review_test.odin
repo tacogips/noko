@@ -45,8 +45,8 @@ Review_Fault :: enum {
 Review_Fake :: struct {
  t: ^testing.T,
  now: u64,
- starts, joins, stops, leases, accept_starts: int,
- always_reject, reject_once, cancelled: bool,
+ starts, joins, stops, leases, accept_starts, route_starts: int,
+ always_reject, reject_once, cancelled, want_route: bool,
  fault: Review_Fault,
  started: Review_Job,
  last: fr.Review_Identity,
@@ -70,6 +70,12 @@ review_fake_driver :: proc(f: ^Review_Fake) -> Review_Driver {
   start=proc(ctx: rawptr, job: ^Review_Job) -> bool {
    f := (^Review_Fake)(ctx)
    testing.expect_value(f.t, job.grant.executable, f.executable)
+   if f.want_route {
+    testing.expect_value(f.t, job.grant.route, fr.Grant_Route.Codex)
+    testing.expect(f.t, job.grant.effort_medium && job.grant.child_per_dispatch)
+    testing.expect_value(f.t, job.grant.model, "gpt-6.3-astra")
+    f.route_starts += 1
+   }
    testing.expect_value(f.t, job.id.device, u64(12))
    testing.expect_value(f.t, job.id.inode, u64(34))
    if job.id.ticket.serial == 1 {testing.expect_value(f.t, job.input, f.want_first)}
@@ -166,8 +172,29 @@ review_exhaust_pause_and_retry :: proc(t: ^testing.T) {
  }
 }
 
+// The review path re-allocates the grant strings per attempt; the profile
+// fields (route, effort, child-per-dispatch) must survive that copy.
 @(test)
-review_acceptance_uses_final_funded_ticket :: proc(t: ^testing.T) {
+review_attempt_keeps_profile_grant_fields :: proc(t: ^testing.T) {
+ p: fp.Plan
+ roles, ok := review_fixture(t, &p, 9)
+ if !ok {return}
+ defer fp.release(&p)
+ f := Review_Fake{t=t, want_first="v:seed", executable="/driver", want_route=true}
+ driver := review_fake_driver(&f)
+ g := fr.Grant{executable="/driver",working_dir="/work",home="/home",model="gpt-6.3-astra",
+               route=.Codex,effort_medium=true,child_per_dispatch=true}
+ cfg := fr.Run_Config{run_id=1,max_steps=fr.MAX_BUDGET,deadline_ms=100,grant=&g}
+ h, d := review_begin(&p, roles, review_test_caps, cfg, driver, context.allocator)
+ if !testing.expect_value(t, d.code, .None) {return}
+ defer review_release(h)
+ r := review_advance(h, fr.MAX_BUDGET)
+ testing.expect(t, r.cause == .Succeeded && r.accepted)
+ testing.expect(t, f.route_starts > 0 && f.route_starts == f.starts)
+}
+
+@(test)
+review_acceptance_uses_final_funded_ticket ::proc(t: ^testing.T) {
  for limit in ([?]u32{3,5,6,7}) {
   p: fp.Plan
   roles, ok := review_fixture(t, &p, 9)

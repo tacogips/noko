@@ -100,6 +100,16 @@ machine_fail :: proc "contextless" (m: ^Machine) -> bool {
 	return true
 }
 
+// A protocol launcher grant that does not match the filesystem: reported as a
+// usage-class refusal before any prompt is read and before any launch.
+machine_host_invalid :: proc "contextless" (m: ^Machine) -> bool {
+	if m.phase != .Need_Stdin && m.phase != .Ready {
+		return refuse(m)
+	}
+	to_report(m, .Protocol_Host_Invalid)
+	return true
+}
+
 // `go` is true exactly when launches was incremented: the only branch that may
 // call adapter.authorize and Host.run. Cancel is checked before the deadline.
 machine_dispatch :: proc "contextless" (m: ^Machine, cancelled: bool, budget_ms, elapsed_ms: u64) -> (limit_ms: u64, go: bool) {

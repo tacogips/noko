@@ -1,0 +1,91 @@
+# Anydoc local connector: contract and parity matrix
+
+Scope: local detection and conversion of CSV, text, Markdown, RTF and PDF text into
+untrusted Markdown, from direct children of one operator-lent directory. The connector
+catalog entry and the Noko CLI wiring are a separate integration.
+
+## Packages
+
+| Package | Role | Imports |
+| --- | --- | --- |
+| `odin/anydoc` | Values, admission, detection, converters, sink, charging, `advance` | `base:runtime`, `core:unicode/utf8` only |
+| `odin/anydoc/local` | Darwin run: descriptor I/O, PDF through pinned `vendor/odin-pdf` | `odin/anydoc`, `core:sys/posix`, `vendor/odin-pdf` |
+| `tests/anydoc` | Clean consumer, fixtures, goldens, negative controls, `check.py` | public API only |
+
+## Authority
+
+The host lends one directory descriptor opened without following links, with exclusive
+custody, no permissive ACLs, no concurrent writers or device creation. The request has no
+root and no path. Each leaf is resolved relative to the descriptor.
+
+Order of decisions: grant present with read permission, operation, policy, overrides,
+limits, count, every name, duplicates (the whole batch is rejected before any `stat`);
+then directory owner, type and mode; then per item `fstatat` without following links,
+`openat` with `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, `fstat` on the descriptor, identity and
+size comparison, bounded reads on that descriptor only, an extra read that must return
+EOF, and a final `fstat`. A refusal is never converted. Names are 1 to 255 bytes of
+strict UTF-8 with no `/`, `:`, controls (NUL included) or dot entries, and must be distinct.
+Overrides (converter, URL, provider, environment, shell) and unknown tags reject the
+batch. Nothing reads the working directory, configuration, environment, shell or network.
+
+Not promised: a snapshot against a hostile writer running as the same user, and
+modification-time checks (the recheck compares device, inode, size, link count, owner and
+permissions, not mtime). Both stay in the open list.
+
+## Limits
+
+Per item (default / ceiling): documents 10 / 50, input 25,000,000 / 256,000,000, Markdown
+1,000,000 / 8,000,000. Batch: input 256,000,000, output 8,000,000, work 1,024,000,000
+units, 16,384 read attempts, 1,000 PDF pages; all lowerable, never raisable. Every debit
+checks `n > cap - used` first. Input is reserved before reading and stays charged on
+failure; emitted bytes stay charged on rollback; a work or read debit that does not fit
+fails the item with `Limit`. One output arena is allocated up front and never grows.
+
+## Result ownership
+
+`Batch` owns `items` and the output arena. `markdown` slices borrow the arena. One
+`batch_release` with the recorded allocator frees both; copies borrow. Initial allocation
+failure returns a zero, releasable batch and `Reject.Allocation`. Failures carry only a
+closed `Failure` kind: no path, excerpt, OS or parser message.
+
+## Ordering
+
+`advance` (Quint model `model.qnt`, replayed in `replay/`): cancellation is sampled before
+the first item and between items; a started item always finishes and commits once, in
+order; under Stop the first error is committed and ends the batch; completion beats a later
+cancel; terminal states absorb every event; no suffix item is read.
+
+## Parity matrix
+
+| Area | Rust vector (a5e62e1) | Odin behavior | Status |
+| --- | --- | --- | --- |
+| CSV basic | `name,value\nalpha,42\n` → table | `\| name \| value \|\n\| --- \| --- \|\n\| alpha \| 42 \|` | same |
+| CSV header, no final LF | row only | header plus separator row | improved |
+| CSV quote in unquoted field | toggled quote state silently | `Malformed` | improved |
+| CSV text after a closing quote | accepted | `Malformed` | improved |
+| CSV unterminated quote | `Malformed` | `Malformed` | same |
+| CSV `\|` and `\` | pipe escaped, backslash raw | backslash escaped first, then pipe | improved |
+| CSV `\r` alone, BOM | `\r` kept inside cells, BOM kept | CR, CRLF → LF; one leading BOM removed | improved |
+| CSV controls, DEL, C1, bad UTF-8 | accepted or lossy | `Malformed` | improved |
+| CSV wide sparse rows | whole table in memory | two fixed-state passes; rendering stops at the cap | improved |
+| Text, Markdown | not a format | strict UTF-8, BOM, newline normalization, no escaping | new |
+| RTF fixture `synthetic-unicode.rtf` | `Café and ☃ é end\nSecond line` | identical bytes | same |
+| RTF binary, bad escape, overflow, unpaired surrogate, depth over 128, unsupported code page | partly accepted | `Malformed` | improved |
+| PDF text | header-only pseudo-PDF with `BT` text accepted | PDFKit through `odin-pdf` only; pseudo-PDF is `Malformed` | improved |
+| PDF locked / invalid | text scan | `Encrypted` / `Malformed` | improved |
+| Unknown or ZIP/OLE input | extension forced or lossy | `Unsupported`; never plaintext | improved |
+| Roots and path echo | ambient allowed roots, paths in output | one lent directory, leaf names, no paths | changed |
+
+## Open list (not implemented, not pretended)
+
+- Office (DOC, DOCX, ODT, PPT, PPTX, ODP), spreadsheets (XLS, XLSX, ODS), EPUB and other
+  archives: refused as `Unsupported`.
+- Full RTF (tables, fields, other code pages, `\bin` payloads, embedded objects).
+- PDF: OCR, raw stream scanning, outlines and forms; native framework time and memory are
+  not accounted by Odin; text beyond a truncation point is not decoded.
+- External converters, user-supplied binaries, providers, URLs and shell execution.
+- A snapshot against a same-user hostile writer, mtime checks, and non-Darwin adapters.
+- Root connector catalog, Noko CLI wiring, registry and workflow integration.
+- Explicit format forcing and legacy envelopes (dropped on purpose).
+- A header row for CSV is assumed (first record); no delimiter sniffing, only comma.
+- Semicolon or tab separated values, CSV records with ragged quoting recovery.
