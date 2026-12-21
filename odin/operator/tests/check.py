@@ -513,17 +513,58 @@ ROWS.append((HANDOVER_GROUP, "noko.work.handover-show", "show signing inputs and
              "noko work handover-show READ TASK", ['noko work handover-show --store "$DIR" --topic topic:demo 3'],
              "reads board.img; never creates, locks or repairs; offers a fresh nonce for an unbound store without writing",
              "private DIR; read only, no grant", "itself; noko work handover-show --help"))
+HANDOVER_PRIOR = [r[1] for r in ROWS]
+EVENTS_GROUP = "local event ledger (one explicit private store; offline, explicit requests only, no schedule, network or run state)"
+EVENTS_REPLAY = 'noko events replay --store "$ROOT" --instance local --source feed --event e1'
+ROWS += [
+    (EVENTS_GROUP, "noko.events.init", "create a local event ledger and bind its instance",
+     "noko events init --store ROOT --instance ID",
+     ['noko events init --store "$ROOT" --instance local'],
+     "creates the ledger, inbox and sink inside the empty private ROOT; never recreates or repairs",
+     "absolute private ROOT (0700) that is empty; the instance ID is bound for good",
+     "itself; noko events init --help"),
+    (EVENTS_GROUP, "noko.events.receive", "receive one event envelope from the private inbox",
+     "noko events receive --store ROOT --instance ID --source ID --event ID --cursor N --file NAME",
+     ['noko events receive --store "$ROOT" --instance local --source feed --event e1 --cursor 1 --file e1.env'],
+     "reads one file of ROOT/inbox, stores the pending event and its token; exact duplicates return the stored result",
+     "private ROOT; request and envelope agree on instance, source, event and next cursor",
+     EVENTS_REPLAY),
+    (EVENTS_GROUP, "noko.events.replay", "read one stored event with its phase, token and receipt",
+     "noko events replay --store ROOT --instance ID --source ID --event ID",
+     [EVENTS_REPLAY],
+     "reads the ledger only; never rereads the inbox, delivers, repairs or writes",
+     "private ROOT; the event was received",
+     "itself; noko events replay --help"),
+    (EVENTS_GROUP, "noko.events.deliver", "publish one pending event to the private sink once",
+     "noko events deliver --store ROOT --instance ID --source ID --event ID --cursor N --token TOKEN",
+     ['noko events deliver --store "$ROOT" --instance local --source feed --event e1 --cursor 1 --token "$TOKEN"'],
+     "issues the event, then publishes one framed file to ROOT/sink; an unconfirmed attempt is never repeated",
+     "private ROOT; the exact cursor and the token returned by receive; run completion is not an input",
+     EVENTS_REPLAY),
+    (EVENTS_GROUP, "noko.events.ack", "acknowledge one published event from verified sink evidence",
+     "noko events ack --store ROOT --instance ID --source ID --event ID --cursor N --token TOKEN",
+     ['noko events ack --store "$ROOT" --instance local --source feed --event e1 --cursor 1 --token "$TOKEN"'],
+     "reopens the sink file, compares the whole frame, then records one receipt and advances the cursor",
+     "private ROOT; the exact cursor and token; missing or altered sink evidence blocks the cursor",
+     EVENTS_REPLAY),
+]
 WANT_IDS = [r[1] for r in ROWS]
 check(len(FAMILY_PRIOR) == 83 and FAMILY_PRIOR[:79] == MEMORY_PRIOR
       and FAMILY_PRIOR[79:] == ["noko.workflow.run-child", "noko.workflow.resume-child", "noko.workflow.cancel-child", "noko.session.family"]
       and WANT_IDS[:83] == FAMILY_PRIOR,
       "the family IDs follow memory, the handover IDs follow family, and the prior 83 are unchanged")
+check(len(HANDOVER_PRIOR) == 91 and WANT_IDS[:91] == HANDOVER_PRIOR and WANT_IDS[91:] == [
+    "noko.events.init", "noko.events.receive", "noko.events.replay", "noko.events.deliver", "noko.events.ack"],
+      "the prior 91 IDs are unchanged and the five event ledger leaves follow in order at 91 to 95")
 check(len(MEMORY_PRIOR) == 79 and MEMORY_PRIOR[:78] == GIT_PRIOR and MEMORY_PRIOR[78] == "noko.memory"
       and WANT_IDS[:79] == MEMORY_PRIOR,
       "memory follows Git finalization and the prior 79 are unchanged")
-check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 91
-      and WANT_IDS[83:] == [f"noko.work.{a}" for a in (
+check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 96
+      and WANT_IDS[83:91] == [f"noko.work.{a}" for a in (
           "assign", "deliver", "reject", "retry", "supersede", "accept", "reopen", "handover-show")]
+      and WANT_IDS[91:] == [
+          "noko.events.init", "noko.events.receive", "noko.events.replay", "noko.events.deliver", "noko.events.ack"]
+      and WANT_IDS[:91] == HANDOVER_PRIOR and len(HANDOVER_PRIOR) == 91
       and WANT_IDS[:len(RUNTIME_PRIOR)] == RUNTIME_PRIOR and len(RUNTIME_PRIOR) == 75
       and WANT_IDS[:len(SESSION_PRIOR)] == SESSION_PRIOR and len(SESSION_PRIOR) == 76
       and WANT_IDS[:len(GIT_PRIOR)] == GIT_PRIOR and len(GIT_PRIOR) == 78 and WANT_IDS[78] == "noko.memory"
@@ -533,7 +574,7 @@ check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR
       and WANT_IDS[73] == "noko.session.result" and WANT_IDS[74] == "noko.session.events"
       and WANT_IDS[75] == "noko.session.diff"
       and WANT_IDS[76:78] == ["noko.workflow.git-finalize", "noko.workflow.git-finalize.status"],
-      "91 distinct IDs, the prior 76 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff at 75, git finalization at 76 and 77, memory at 78, family at 79 to 82, handover actions last at 83 to 90")
+      "96 distinct IDs, the prior 76 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff at 75, git finalization at 76 and 77, memory at 78, family at 79 to 82, handover actions at 83 to 90, event ledger leaves last at 91 to 95")
 
 
 def block(row):

@@ -117,6 +117,12 @@ Operation :: enum u8 {
 	Work_Accept,
 	Work_Reopen,
 	Work_Handover_Show,
+	// Offline local event ledger, appended after the handover reads: ordinals 91 to 95.
+	Events_Init,
+	Events_Receive,
+	Events_Replay,
+	Events_Deliver,
+	Events_Ack,
 }
 
 Group :: enum u8 {
@@ -141,6 +147,7 @@ Group :: enum u8 {
 	Memory,
 	Family,
 	Handover,
+	Events,
 }
 
 Effect :: enum u8 {
@@ -219,6 +226,7 @@ GROUP_TITLES := [Group]string {
 	.Memory   = "versioned durable memory (one private store directory; offline, no provider, nothing is ever deleted)",
 	.Family  = "local child reservations (one parent call of one child under one private journal; no agent, no provider)",
 	.Handover = "local task handover (signed by caller-held keys; the CLI never sees a private key)",
+	.Events   = "local event ledger (one explicit private store; offline, explicit requests only, no schedule, network or run state)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -804,6 +812,45 @@ TABLE := #partial [Operation]Entry {
 	.Work_Accept = ENTRY_WORK_ACCEPT,
 	.Work_Reopen = ENTRY_WORK_REOPEN,
 	.Work_Handover_Show = ENTRY_WORK_HANDOVER_SHOW,
+	.Events_Init = {
+		op = .Events_Init, id = "noko.events.init", group = .Events, label = "create a local event ledger and bind its instance",
+		syntax = "noko events init --store ROOT --instance ID", example = `noko events init --store "$ROOT" --instance local`,
+		effect = {.Writes_Store}, effect_in = "creates the ledger, inbox and sink inside the empty private ROOT; never recreates or repairs",
+		grant = .Store_Write, condition = "absolute private ROOT (0700) that is empty; the instance ID is bound for good",
+		offline = "itself; noko events init --help", limit = "ID is 1 to 64 ASCII letters, digits, dot, underscore or hyphen", result = .Json,
+	},
+	.Events_Receive = {
+		op = .Events_Receive, id = "noko.events.receive", group = .Events, label = "receive one event envelope from the private inbox",
+		syntax = "noko events receive --store ROOT --instance ID --source ID --event ID --cursor N --file NAME",
+		example = `noko events receive --store "$ROOT" --instance local --source feed --event e1 --cursor 1 --file e1.env`,
+		effect = {.Reads_Local, .Writes_Store}, effect_in = "reads one file of ROOT/inbox, stores the pending event and its token; exact duplicates return the stored result",
+		grant = .Store_Write, condition = "private ROOT; request and envelope agree on instance, source, event and next cursor",
+		offline = "noko events replay --store \"$ROOT\" --instance local --source feed --event e1", limit = "file at most 65536 bytes, payload at most 32768, cursor is the next positive decimal of its source", result = .Json,
+	},
+	.Events_Replay = {
+		op = .Events_Replay, id = "noko.events.replay", group = .Events, label = "read one stored event with its phase, token and receipt",
+		syntax = "noko events replay --store ROOT --instance ID --source ID --event ID",
+		example = `noko events replay --store "$ROOT" --instance local --source feed --event e1`,
+		effect = {.Reads_Store}, effect_in = "reads the ledger only; never rereads the inbox, delivers, repairs or writes",
+		grant = .None, condition = "private ROOT; the event was received",
+		offline = "itself; noko events replay --help", limit = "one event per request", result = .Json,
+	},
+	.Events_Deliver = {
+		op = .Events_Deliver, id = "noko.events.deliver", group = .Events, label = "publish one pending event to the private sink once",
+		syntax = "noko events deliver --store ROOT --instance ID --source ID --event ID --cursor N --token TOKEN",
+		example = `noko events deliver --store "$ROOT" --instance local --source feed --event e1 --cursor 1 --token "$TOKEN"`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "issues the event, then publishes one framed file to ROOT/sink; an unconfirmed attempt is never repeated",
+		grant = .Store_Write, condition = "private ROOT; the exact cursor and the token returned by receive; run completion is not an input",
+		offline = "noko events replay --store \"$ROOT\" --instance local --source feed --event e1", limit = "one event per request; an issued or uncertain event is never published again", result = .Json,
+	},
+	.Events_Ack = {
+		op = .Events_Ack, id = "noko.events.ack", group = .Events, label = "acknowledge one published event from verified sink evidence",
+		syntax = "noko events ack --store ROOT --instance ID --source ID --event ID --cursor N --token TOKEN",
+		example = `noko events ack --store "$ROOT" --instance local --source feed --event e1 --cursor 1 --token "$TOKEN"`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "reopens the sink file, compares the whole frame, then records one receipt and advances the cursor",
+		grant = .Store_Write, condition = "private ROOT; the exact cursor and token; missing or altered sink evidence blocks the cursor",
+		offline = "noko events replay --store \"$ROOT\" --instance local --source feed --event e1", limit = "exact retries return the same receipt", result = .Json,
+	},
 }
 
 // Number of shipped entries.

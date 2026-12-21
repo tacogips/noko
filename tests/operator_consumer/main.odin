@@ -102,13 +102,21 @@ WANT :: [?]string {
 	"noko.work.accept",
 	"noko.work.reopen",
 	"noko.work.handover-show",
+	"noko.events.init",
+	"noko.events.receive",
+	"noko.events.replay",
+	"noko.events.deliver",
+	"noko.events.ack",
 }
 
 // Pinned ordinals: the document operations keep 68 and 69; runtime is 70,
 // the work list host is 71, quota is 72, the explicit result export is 73, session events is 74,
 // session diff is 75, Git finalization is 76 and 77, memory is 78, the four family entries
-// are 79 to 82 and the eight signed handover entries are 83 to 90, last.
+// are 79 to 82, the eight signed handover entries are 83 to 90 and the five event ledger
+// leaves are 91 to 95, last.
 DOCUMENT_BASE :: 68
+EVENTS_ORDINAL :: HANDOVER_ORDINAL + HANDOVER_COUNT
+EVENTS_COUNT :: 5
 RUNTIME_ORDINAL :: 70
 WORK_SERVICE_ORDINAL :: 71
 QUOTA_ORDINAL :: 72
@@ -207,7 +215,7 @@ main :: proc() {
 	expect(operator.group_title(.Work_Service) == "local work list over loopback GraphQL", "work service group title")
 	q, q_ok := operator.at(QUOTA_ORDINAL)
 	expect(q_ok && q.id == "noko.ai.quota" && q.group == .Quota && q.grant == .None && int(q.op) == QUOTA_ORDINAL, "quota entry at %d", QUOTA_ORDINAL)
-	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == HANDOVER_ORDINAL + HANDOVER_COUNT, "quota ID is not at its pinned ordinal")
+	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == EVENTS_ORDINAL + EVENTS_COUNT, "quota ID is not at its pinned ordinal")
 	res, res_ok := operator.at(RESULT_ORDINAL)
 	expect(res_ok && res.id == "noko.session.result" && res.group == .Export && res.grant == .None && res.effect == {.Reads_Store} && int(res.op) == RESULT_ORDINAL, "result export entry")
 	expect(want[RESULT_ORDINAL] == "noko.session.result", "result export is not at its pinned ordinal")
@@ -216,13 +224,20 @@ main :: proc() {
 	diff, diff_ok := operator.at(DIFF_ORDINAL)
 	expect(diff_ok && diff.id == "noko.session.diff" && diff.group == .Compare && diff.grant == .None, "diff entry at %d", DIFF_ORDINAL)
 	expect(diff_ok && diff.effect == {.Reads_Store} && int(diff.op) == DIFF_ORDINAL, "diff effects or ordinal")
-	expect(want[DIFF_ORDINAL] == "noko.session.diff" && len(want) == HANDOVER_ORDINAL + HANDOVER_COUNT, "diff ID is not at its pinned ordinal")
-	expect(want[len(want) - 1] == "noko.work.handover-show" && want[HANDOVER_ORDINAL] == "noko.work.assign", "handover IDs are not last")
+	expect(want[DIFF_ORDINAL] == "noko.session.diff" && len(want) == EVENTS_ORDINAL + EVENTS_COUNT, "diff ID is not at its pinned ordinal")
+	expect(want[EVENTS_ORDINAL - 1] == "noko.work.handover-show" && want[HANDOVER_ORDINAL] == "noko.work.assign", "handover IDs do not precede the events leaves")
 	for i in 0 ..< HANDOVER_COUNT {
 		he, hok := operator.at(HANDOVER_ORDINAL + i)
 		expect(hok && he.id == want[HANDOVER_ORDINAL + i] && he.group == .Handover && int(he.op) == HANDOVER_ORDINAL + i, "handover entry %d", i)
 		expect(hok && (he.grant == .Store_Write) == (i < HANDOVER_COUNT - 1) && (.Writes_Store in he.effect) == (i < HANDOVER_COUNT - 1), "handover grant %d", i)
 	}
+	expect(want[len(want) - 1] == "noko.events.ack", "the events leaves are not last")
+	for i in 0 ..< EVENTS_COUNT {
+		leaf, leaf_ok := operator.at(EVENTS_ORDINAL + i)
+		expect(leaf_ok && leaf.id == want[EVENTS_ORDINAL + i] && leaf.group == .Events && int(leaf.op) == EVENTS_ORDINAL + i, "events leaf %d", i)
+		expect(leaf_ok && (leaf.grant == .None) == (leaf.id == "noko.events.replay"), "events leaf %d grant", i)
+	}
+	expect(operator.group_title(.Events) == "local event ledger (one explicit private store; offline, explicit requests only, no schedule, network or run state)", "events group title")
 	expect(operator.group_title(.Compare) == "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)", "compare group title")
 	gf, gf_ok := operator.at(GIT_FINALIZE_ORDINAL)
 	expect(gf_ok && gf.id == "noko.workflow.git-finalize" && gf.group == .Git_Final && gf.grant == .Store_Write && int(gf.op) == GIT_FINALIZE_ORDINAL, "git finalize entry at %d", GIT_FINALIZE_ORDINAL)

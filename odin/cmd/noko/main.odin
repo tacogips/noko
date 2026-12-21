@@ -40,6 +40,10 @@ main :: proc() {
 	if len(args) >= 2 && args[1] == "search" {
 		os.exit(searchcli.process_main(args[2:]))
 	}
+	// Offline local event ledger: exact `events` only, before the fallback.
+	if len(args) >= 2 && args[1] == "events" {
+		os.exit(events_main(args[2:]))
+	}
 	if len(args) >= 2 && args[1] == "session" {
 		os.exit(runhost.session_main(args[2:]))
 	}
