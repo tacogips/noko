@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -20,6 +21,7 @@ import fixtures  # noqa: E402  (tests/anydoc/fixtures.py: synthetic bytes only)
 
 ANYDOC = HERE.parent / "anydoc"
 CANARY = "CANARY-secret-4d2e"
+CHMOD = shutil.which("chmod") or "/bin/chmod"
 
 # ---- independent expectation of the help text ------------------------------------------
 
@@ -233,7 +235,10 @@ def suite(binary, work, label, only=None, log=None):
     def stderr_clean(proc, what, names=()):
         err = proc.stderr
         check(err == b"" or STDERR_OK.match(err) is not None, f"{what}: stderr not a fixed code: {err[:120]!r}")
-        for secret in (directory.encode(), CANARY.encode(), b"/Users", b"/Volumes", b"/private"):
+        # Runtime roots (the private temp, HOME and the resolved parents of each) plus the
+        # well-known macOS top-level directories.
+        roots = {str(p).encode() for p in (directory, home, tmp, Path(directory).resolve(), Path(tmp).resolve())}
+        for secret in (*sorted(roots), CANARY.encode(), b"/Users", b"/Volumes", b"/private"):
             check(secret not in err, f"{what}: stderr leaks {secret!r}")
         for n in names:
             check(len(n) < 3 or n.encode() not in err, f"{what}: stderr leaks the leaf {n!r}")
@@ -478,22 +483,22 @@ def suite(binary, work, label, only=None, log=None):
         acl_dir = make_private(base / "acl-dir")
         (acl_dir / "a.csv").write_bytes(b"a,b\n")
         os.chmod(acl_dir / "a.csv", 0o600)
-        r = subprocess.run(["/bin/chmod", "+a", "everyone deny delete", str(acl_dir)], capture_output=True)
+        r = subprocess.run([CHMOD,"+a", "everyone deny delete", str(acl_dir)], capture_output=True)
         check(r.returncode == 0, "could not create the ACL fixture on a directory")
         root_fail(doc("detect", ["a.csv"], d=os.path.realpath(acl_dir)), "ACL on the directory", codes=("acl",))
-        subprocess.run(["/bin/chmod", "-N", str(acl_dir)], capture_output=True)  # lets Raven remove the fixture
+        subprocess.run([CHMOD,"-N", str(acl_dir)], capture_output=True)  # lets Raven remove the fixture
         acl_child = make_private(base / "acl-child")
         (acl_child / "a.csv").write_bytes(b"a,b\n")
         os.chmod(acl_child / "a.csv", 0o600)
         (acl_child / "b.csv").write_bytes(b"a,b\n")
         os.chmod(acl_child / "b.csv", 0o600)
-        r = subprocess.run(["/bin/chmod", "+a", "everyone deny delete", str(acl_child / "b.csv")], capture_output=True)
+        r = subprocess.run([CHMOD,"+a", "everyone deny delete", str(acl_child / "b.csv")], capture_output=True)
         check(r.returncode == 0, "could not create the ACL fixture on a file")
         root_fail(doc("detect", ["a.csv", "b.csv"], d=os.path.realpath(acl_child)), "ACL on a later child", codes=("acl",))
         # The ACL check comes before any data is read: a clean prefix is not reported either.
         clean = run(doc("detect", ["a.csv"], d=os.path.realpath(acl_child)))
         check(clean.returncode == 0, "a child without an ACL is refused because of its sibling")
-        subprocess.run(["/bin/chmod", "-N", str(acl_child / "b.csv")], capture_output=True)  # lets Raven remove the fixture
+        subprocess.run([CHMOD,"-N", str(acl_child / "b.csv")], capture_output=True)  # lets Raven remove the fixture
         # Case or normalization alias of an existing child, when this volume folds case.
         folds = (fx / "BASIC.CSV").exists()
         p = run(doc("detect", ["BASIC.CSV"], "--policy", "continue"))

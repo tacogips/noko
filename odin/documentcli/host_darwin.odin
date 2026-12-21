@@ -68,6 +68,18 @@ when ODIN_ARCH == .arm64 {
 @(private) FSOPT_NOFOLLOW :: 0x1
 @(private) ATTR_BIT_MAP_COUNT :: 5
 @(private) ATTR_CMN_NAME :: 0x1
+// struct statfs: f_flags is a u32 at byte 64.
+@(private) STATFS_FLAGS_OFFSET :: 64
+// getattrlist reply: u32 total length, then attrreference_t { i32 offset from itself, u32 length with NUL }.
+@(private) ATTR_LENGTH_OFFSET :: 0
+@(private) ATTR_REF_OFFSET :: 4
+@(private) ATTR_REF_LENGTH_OFFSET :: 8
+@(private) ATTR_HEADER_BYTES :: 12
+
+@(private)
+read_u32_le :: proc(b: []u8) -> u32 {
+	return u32(b[0]) | u32(b[1]) << 8 | u32(b[2]) << 16 | u32(b[3]) << 24
+}
 
 @(private)
 Sigaction :: struct {
@@ -155,7 +167,7 @@ verify_root :: proc(fd: i32, root: string) -> Root_Failure {
 	// Local volume only.
 	st: [4096]u8
 	if c_fstatfs(c.int(fd), &st[0]) != 0 {return .Indeterminate}
-	flags := u32(st[64]) | u32(st[65]) << 8 | u32(st[66]) << 16 | u32(st[67]) << 24
+	flags := read_u32_le(st[STATFS_FLAGS_OFFSET:])
 	if flags & MNT_LOCAL == 0 {return .Not_Local}
 	return fd_acl(fd)
 }
@@ -188,11 +200,11 @@ stored_name :: proc(dir: i32, name: cstring, out: []u8) -> (n: int, ok: bool) {
 	for _ in 0 ..= EINTR_RETRIES {
 		if c_getattrlistat(c.int(dir), name, &attrs, &buf[0], c.size_t(len(buf)), FSOPT_NOFOLLOW) == 0 {
 			// u32 length, then attrreference_t { i32 offset from itself, u32 length with NUL }.
-			total := int(u32(buf[0]) | u32(buf[1]) << 8 | u32(buf[2]) << 16 | u32(buf[3]) << 24)
-			off := int(i32(u32(buf[4]) | u32(buf[5]) << 8 | u32(buf[6]) << 16 | u32(buf[7]) << 24))
-			length := int(u32(buf[8]) | u32(buf[9]) << 8 | u32(buf[10]) << 16 | u32(buf[11]) << 24)
-			start := 4 + off
-			if total > len(buf) || length < 1 || off < 0 || start < 12 || start + length > len(buf) || length - 1 > len(out) {return 0, false}
+			total := int(read_u32_le(buf[ATTR_LENGTH_OFFSET:]))
+			off := int(i32(read_u32_le(buf[ATTR_REF_OFFSET:])))
+			length := int(read_u32_le(buf[ATTR_REF_LENGTH_OFFSET:]))
+			start := ATTR_REF_OFFSET + off
+			if total > len(buf) || length < 1 || off < 0 || start < ATTR_HEADER_BYTES || start + length > len(buf) || length - 1 > len(out) {return 0, false}
 			copy(out, buf[start:start + length - 1])
 			return length - 1, true
 		}

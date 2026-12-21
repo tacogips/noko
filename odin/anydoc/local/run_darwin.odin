@@ -183,6 +183,8 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 	// Precheck relative to the directory, never following a link.
 	pre, found, ok := named_meta(c.dir, cname)
 	if !ok || !found {return {failure = .Io}}
+	// Detect reads only a bounded head and charges it below, so admission is checked against
+	// an empty budget and cannot refuse on earlier items' usage. Convert admits against the live budget.
 	admit_budget := b^
 	if detect_only {admit_budget = {}}
 	if v := anydoc.admit_read(facts_of(pre, c.euid, c.dir_device), l, admit_budget); v != .Ok {
@@ -238,25 +240,19 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 	offset := int(b.output)
 	out := c.batch.arena[offset:offset + int(allowance)]
 
-	length: int
-	truncated: bool
-	failure: anydoc.Failure
-	charged: int
+	res: anydoc.Convert_Result
 	#partial switch format {
 	case .Pdf:
-		res := convert_pdf(input, out, b, l, c.allocator)
-		length, truncated, failure, charged = res.length, res.truncated, res.failure, res.charged
+		res = convert_pdf(input, out, b, l, c.allocator)
 	case .Epub:
-		res := epub_convert(input, out, b, l, c.allocator)
-		length, truncated, failure, charged = res.length, res.truncated, res.failure, res.charged
+		res = epub_convert(input, out, b, l, c.allocator)
 	case:
-		res := anydoc.convert_textual(format, input, out, b, l)
-		length, truncated, failure, charged = res.length, res.truncated, res.failure, res.charged
+		res = anydoc.convert_textual(format, input, out, b, l)
 	}
 	// Emitted bytes stay charged even when the item fails and is rolled back.
-	_ = anydoc.charge(&b.output, l.batch_output_bytes, u64(charged))
-	if failure != .None {return {failure = failure}}
-	return anydoc.Item{format = format, input_bytes = size, markdown = c.batch.arena[offset:offset + length], truncated = truncated}
+	_ = anydoc.charge(&b.output, l.batch_output_bytes, u64(res.charged))
+	if res.failure != .None {return {failure = res.failure}}
+	return anydoc.Item{format = format, input_bytes = size, markdown = c.batch.arena[offset:offset + res.length], truncated = res.truncated}
 }
 
 // Fill dst completely or fail. Every attempt, including an interrupted one, is charged.
@@ -282,21 +278,13 @@ read_some :: proc(fd: i32, dst: []u8, b: ^anydoc.Budget, l: anydoc.Limits) -> (n
 	}
 }
 
-@(private)
-Pdf_Result :: struct {
-	length:    int,
-	charged:   int,
-	truncated: bool,
-	failure:   anydoc.Failure,
-}
-
 // Text only, through the pinned odin-pdf: open_bytes with encryption disallowed, one-based
 // pages in order, at most 1,000 pages per batch and 1,000,000 UTF-16 units per page. Each
 // text call is debited before dispatch and its units are freed before the next page. The
 // bytes stay live until close. No raw stream scanning and no OCR. Native framework time
 // and memory are outside this accounting.
 @(private)
-convert_pdf :: proc(input: []u8, out: []u8, b: ^anydoc.Budget, l: anydoc.Limits, allocator: runtime.Allocator) -> Pdf_Result {
+convert_pdf :: proc(input: []u8, out: []u8, b: ^anydoc.Budget, l: anydoc.Limits, allocator: runtime.Allocator) -> anydoc.Convert_Result {
 	if !anydoc.charge_work(b, l, u64(len(input))) {return {failure = .Limit}}
 	pages_left := anydoc.PDF_BATCH_PAGES - min(b.pages, anydoc.PDF_BATCH_PAGES)
 	if pages_left == 0 {return {failure = .Limit}}

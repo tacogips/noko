@@ -16,6 +16,14 @@ MUTANT :: #config(DOCUMENTCLI_MUTANT, "")
 MAX_ARGS :: 64
 MAX_FILES :: int(anydoc.CEILING_LIMITS.documents)
 MAX_ROOT_BYTES :: 1023
+FAIL_MSG_BUF_BYTES :: 160
+HELP_BUF_BYTES :: 16384
+OP_BLOCK_BYTES :: 4096
+
+@(private) EXIT_OK :: 0
+@(private) EXIT_FAIL :: 1
+@(private) EXIT_USAGE :: 2
+@(private) EXIT_CANCELLED :: 130
 
 Help :: enum u8 {
 	None,
@@ -232,7 +240,7 @@ root_ok :: proc(s: string) -> bool {
 
 @(private)
 fail :: proc(h: Host, class, code: string, exit_code: int, detail := "") -> int {
-	buf: [160]u8
+	buf: [FAIL_MSG_BUF_BYTES]u8
 	n := 0
 	parts := [?]string{"noko: document: ", class, ": ", code, len(detail) > 0 ? ": " : "", detail, "\n"}
 	for part in parts {
@@ -245,7 +253,7 @@ fail :: proc(h: Host, class, code: string, exit_code: int, detail := "") -> int 
 // Run one complete invocation. argv is the tail after `document`.
 execute :: proc(argv: []string, h: Host, allocator: runtime.Allocator = context.allocator) -> int {
 	p: Parsed
-	if !parse(argv, &p) {return fail(h, "usage", "syntax", 2)}
+	if !parse(argv, &p) {return fail(h, "usage", "syntax", EXIT_USAGE)}
 	if p.help != .None {return write_help(h, &p)}
 
 	storage: [MAX_FILES]string
@@ -260,19 +268,19 @@ execute :: proc(argv: []string, h: Host, allocator: runtime.Allocator = context.
 			if fd0, f0 := h.open_root(h.ctx, p.directory); f0 == .None {h.close(h.ctx, fd0)}
 		}
 		if res.refusal == .Rejected {
-			return fail(h, "refused", REFUSAL_NAMES[res.refusal], 2, REJECT_NAMES[res.reject])
+			return fail(h, "refused", REFUSAL_NAMES[res.refusal], EXIT_USAGE, REJECT_NAMES[res.reject])
 		}
-		return fail(h, "refused", REFUSAL_NAMES[res.refusal], 2)
+		return fail(h, "refused", REFUSAL_NAMES[res.refusal], EXIT_USAGE)
 	}
-	if !root_ok(p.directory) {return fail(h, "refused", "bad_directory", 2)}
+	if !root_ok(p.directory) {return fail(h, "refused", "bad_directory", EXIT_USAGE)}
 
 	// Admission is complete. Only now may a path be touched.
 	req := res.plan.batch
 	fd, rf := h.open_root(h.ctx, p.directory)
-	if rf != .None {return fail(h, "root", ROOT_NAMES[rf], 1)}
+	if rf != .None {return fail(h, "root", ROOT_NAMES[rf], EXIT_FAIL)}
 	if cf := h.check_children(h.ctx, fd, req.names); cf != .None {
 		h.close(h.ctx, fd)
-		return fail(h, "root", ROOT_NAMES[cf], 1)
+		return fail(h, "root", ROOT_NAMES[cf], EXIT_FAIL)
 	}
 	batch, reject := h.run(h.ctx, &req, fd, allocator)
 	h.close(h.ctx, fd)
@@ -280,23 +288,23 @@ execute :: proc(argv: []string, h: Host, allocator: runtime.Allocator = context.
 	#partial switch reject {
 	case .None:
 	case .Allocation:
-		return fail(h, "alloc", "allocation", 1)
+		return fail(h, "alloc", "allocation", EXIT_FAIL)
 	case .Bad_Directory:
-		return fail(h, "root", "bad_directory", 1)
+		return fail(h, "root", "bad_directory", EXIT_FAIL)
 	case:
-		return fail(h, "refused", "rejected", 2, REJECT_NAMES[reject])
+		return fail(h, "refused", "rejected", EXIT_USAGE,REJECT_NAMES[reject])
 	}
 
 	capacity := json_capacity(req.limits, len(req.names))
 	out, merr := make([]u8, capacity, allocator)
-	if merr != nil {return fail(h, "alloc", "allocation", 1)}
+	if merr != nil {return fail(h, "alloc", "allocation", EXIT_FAIL)}
 	defer delete(out, allocator)
 	text, ok := render_json(res.plan, batch, out)
-	if !ok {return fail(h, "output", "render", 1)}
-	if !h.write_out(h.ctx, text) {return fail(h, "output", "write", 1)}
-	if batch.reason == .Cancelled {return 130}
-	if batch.failed > 0 && MUTANT != "failure_exit_zero" {return 1}
-	return 0
+	if !ok {return fail(h, "output", "render", EXIT_FAIL)}
+	if !h.write_out(h.ctx, text) {return fail(h, "output", "write", EXIT_FAIL)}
+	if batch.reason == .Cancelled {return EXIT_CANCELLED}
+	if batch.failed > 0 && MUTANT != "failure_exit_zero" {return EXIT_FAIL}
+	return EXIT_OK
 }
 
 @(private)
@@ -323,9 +331,9 @@ AUTHORITY ::
 
 @(private)
 write_help :: proc(h: Host, p: ^Parsed) -> int {
-	buf: [16384]u8
+	buf: [HELP_BUF_BYTES]u8
 	j := Json{buf = buf[:], ok = true}
-	block: [4096]u8
+	block: [OP_BLOCK_BYTES]u8
 	put(&j, "noko document: detect and convert local documents (read-only)\n\n")
 	if p.help == .Overview {
 		for i in 0 ..< catalog.count() {
@@ -337,6 +345,6 @@ write_help :: proc(h: Host, p: ^Parsed) -> int {
 	}
 	put(&j, OPTIONS)
 	put(&j, AUTHORITY)
-	if !j.ok || !h.write_out(h.ctx, buf[:j.n]) {return fail(h, "output", "write", 1)}
-	return 0
+	if !j.ok || !h.write_out(h.ctx, buf[:j.n]) {return fail(h, "output", "write", EXIT_FAIL)}
+	return EXIT_OK
 }

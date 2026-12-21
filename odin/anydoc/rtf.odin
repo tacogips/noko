@@ -3,6 +3,12 @@ package anydoc
 @(private)
 RTF_HEADER :: "{\\rtf1"
 
+@(private)
+RTF_MAX_WORD_LEN :: 32
+
+@(private)
+RTF_MAX_PARAM_DIGITS :: 10
+
 // Plain-text extraction from one balanced `{\rtf1 ...}` group. Not a full RTF reader:
 // formatting is ignored and listed destinations are suppressed. Depth is at most 128.
 // Anything outside the contract in contract.md is Malformed, never guessed.
@@ -56,7 +62,7 @@ rtf_convert :: proc(input: []u8, s: ^Sink) -> Failure {
 		uc = 1,
 	}
 	if len(input) <= len(RTF_HEADER) || !has_prefix(input, RTF_HEADER) {return .Malformed}
-	if input[6] >= '0' && input[6] <= '9' {return .Malformed}
+	if input[len(RTF_HEADER)] >= '0' && input[len(RTF_HEADER)] <= '9' {return .Malformed}
 	for p.i < len(p.in_) {
 		b := p.in_[p.i]
 		p.i += 1
@@ -195,7 +201,7 @@ rtf_word :: proc(p: ^Rtf) -> Failure {
 		c := p.in_[p.i]
 		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {p.i += 1} else {break}
 	}
-	if p.i - start > 32 {return .Malformed}
+	if p.i - start > RTF_MAX_WORD_LEN {return .Malformed}
 	word := string(p.in_[start:p.i])
 	// Optional signed parameter. A lone minus is not part of the word.
 	has_num := false
@@ -208,7 +214,7 @@ rtf_word :: proc(p: ^Rtf) -> Failure {
 	}
 	digits := 0
 	for j < len(p.in_) && p.in_[j] >= '0' && p.in_[j] <= '9' {
-		if digits >= 10 {return .Malformed}
+		if digits >= RTF_MAX_PARAM_DIGITS {return .Malformed}
 		val = val * 10 + i64(p.in_[j] - '0')
 		digits += 1
 		j += 1
@@ -216,7 +222,7 @@ rtf_word :: proc(p: ^Rtf) -> Failure {
 	if digits > 0 {
 		has_num = true
 		if neg {val = -val}
-		if val > 2_147_483_647 || val < -2_147_483_648 {return .Malformed}
+		if val > i64(max(i32)) || val < i64(min(i32)) {return .Malformed}
 		p.i = j
 	}
 	if p.i < len(p.in_) && p.in_[p.i] == ' ' {p.i += 1}
@@ -234,10 +240,10 @@ rtf_word :: proc(p: ^Rtf) -> Failure {
 	if p.g[p.depth].skip {return .None}
 	switch word {
 	case "uc":
-		if !has_num || val < 0 || val > 255 {return .Malformed}
+		if !has_num || val < 0 || val > i64(max(u8)) {return .Malformed}
 		p.g[p.depth].uc = u8(val)
 	case "u":
-		if !has_num || val < -32768 || val > 32767 {return .Malformed}
+		if !has_num || val < i64(min(i16)) || val > i64(max(i16)) {return .Malformed}
 		unit := u16(i16(val))
 		switch {
 		case unit >= 0xD800 && unit <= 0xDBFF:
