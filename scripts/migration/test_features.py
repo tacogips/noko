@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -62,13 +63,28 @@ def session(root, feature, entry="design-review", sid="wf-session-1", steps=None
     names = steps if steps is not None else ([] if entry == "design-review" else ["design"]) + HAPPY
 
     def receipt(step, number, passed):
-        log = root / ".raven" / f"{step}-{number}.log"
-        log.write_text("$ check\nexit %d\nresult: %s\n" % (0 if passed else 1, "passed" if passed else "failed"))
+        """The real gate shape. A failure stops after the first prescribed command."""
+        attempt = names[:number].count(step) + 1
+        wanted = (features.verify_commands(feature) if step == "verify" else features.proofs(feature))
+        argvs = wanted if passed else wanted[:1]
+        codes = [0] * len(argvs) if passed else [1]
+        logs = root / ".raven" / "run" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        log, nonce = logs / f"{step}-{sid}-{attempt}.log", "%032x" % (number + 1)
+        mark = lambda text: features.mark(nonce, text)
+        lines = [mark(f"gate {feature} {step} {sid} {attempt}")]
+        for argv, code in zip(argvs, codes):
+            lines += [mark("$ " + shlex.join(argv)), "$ chatter", "exit 0", mark(f"exit {code}")]
+        lines += [mark(f"source {source}"), "result: " + ("passed" if passed else "failed")]
+        log.write_text("\n".join(lines) + "\n")
         return {"feature": feature, "gate": step, "workflowExecutionId": sid, "passed": passed,
-                "checkout": features.checkout_id(root), "exitCodes": [0 if passed else 1],
-                "log": str(log), "logSha256": features.sha(log.read_bytes()),
+                "checkout": features.checkout_id(root), "exitCodes": codes, "attempt": attempt,
+                "commands": [{"name": a[0], "args": a[1:], "exit": c, "attempt": attempt}
+                             for a, c in zip(argvs, codes)],
+                "nonce": nonce, "log": str(log), "logSha256": features.sha(log.read_bytes()),
                 "contractSha256": contract, "sourceSha256": source,
-                "restartRevision": False, "packageFailed": step == "verify" and not passed}
+                "restartRevision": False, "packageFailed": step == "verify" and not passed,
+                "diagnostics": features.diagnostics(log.read_text(), passed, nonce)}
 
     events = [{"type": "session_started", "sessionId": sid, "workflowId": "noko-" + feature}]
     rows = []
@@ -354,6 +370,93 @@ class CheckRunTests(Base):
         Path(first["acceptedOutput"]["payload"]["log"]).write_text("changed\n")
         self.rejects(events)
 
+    def test_passing_fixture_has_every_required_command(self):
+        events = self.session()
+        for gate, wanted in (("proof-gate", features.proofs), ("proof-recheck", features.proofs),
+                             ("verify", features.verify_commands)):
+            receipt = last_output(events, gate)
+            self.assertEqual([[c["name"], *c["args"]] for c in receipt["commands"]], wanted(self.feature))
+            self.assertEqual(receipt["exitCodes"], [0] * len(wanted(self.feature)))
+        self.assertEqual(len(last_output(events, "verify")["exitCodes"]), 3)
+
+    def test_rejects_wrong_command_evidence(self):
+        def rewrite(receipt, change):
+            """Apply a change to the commands and keep codes, log and digest consistent."""
+            change(receipt["commands"])
+            receipt["exitCodes"] = [c["exit"] for c in receipt["commands"]]
+
+        changes = {
+            "truncated": lambda c: c.pop(),
+            "extra": lambda c: c.append(dict(c[0])),
+            "out of order": lambda c: c.reverse(),
+            "wrong name": lambda c: c[0].update(name="other"),
+            "wrong args": lambda c: c[0].update(args=c[0]["args"] + ["x"]),
+            "wrong attempt": lambda c: c[0].update(attempt=9),
+            "bool status": lambda c: c[0].update(exit=False),
+            "failure then more": lambda c: c[0].update(exit=1),
+            "extra key": lambda c: c[0].update(env={}),
+        }
+        for gate in GATE_STEPS:
+            for name, change in changes.items():
+                with self.subTest(gate=gate, change=name):
+                    events = self.session()
+                    rewrite(last_output(events, gate), change)
+                    self.rejects(events)
+        for gate in GATE_STEPS:
+            with self.subTest(gate=gate, change="missing"):
+                events = self.session()
+                last_output(events, gate).pop("commands")
+                self.rejects(events)
+
+    def test_failed_receipt_keeps_only_the_completed_prefix(self):
+        events = self.session(steps=RETRY, fail=(5,))
+        first = [r for r in rows_of(events) if r["stepId"] == "verify"][0]["acceptedOutput"]["payload"]
+        self.assertEqual((len(first["commands"]), first["exitCodes"]), (1, [1]))
+        self.assertEqual(self.check(events), "wf-session-1")
+        first["commands"].append(dict(first["commands"][0], exit=0))
+        first["exitCodes"] = [1, 0]
+        self.rejects(events)
+
+    def test_rejects_stale_wrong_attempt_and_reused_logs(self):
+        for key, value in (("attempt", 2), ("attempt", True), ("nonce", "0" * 32), ("nonce", "x")):
+            with self.subTest(key=key):
+                events = self.session()
+                last_output(events, "verify")[key] = value
+                self.rejects(events)
+        events = self.session(steps=RETRY, fail=(5,))
+        verifies = [r["acceptedOutput"]["payload"] for r in rows_of(events) if r["stepId"] == "verify"]
+        verifies[1].update(log=verifies[0]["log"], logSha256=verifies[0]["logSha256"],
+                           nonce=verifies[0]["nonce"], diagnostics=verifies[0]["diagnostics"])
+        self.rejects(events)
+        events = self.session(steps=RETRY, fail=(5,))
+        verifies = [r["acceptedOutput"]["payload"] for r in rows_of(events) if r["stepId"] == "verify"]
+        verifies[1]["attempt"] = 1
+        self.rejects(events)
+
+    def test_rejects_changed_footer_header_feature_and_run(self):
+        def edit(change):
+            events = self.session()
+            receipt = last_output(events, "verify")
+            log = Path(receipt["log"])
+            log.write_text(change(log.read_text(), receipt))
+            receipt["logSha256"] = features.sha(log.read_bytes())
+            self.rejects(events)
+
+        edit(lambda t, r: t.replace("result: passed", "result: failed"))
+        edit(lambda t, r: t.replace("source ", "source 0"))
+        edit(lambda t, r: t.replace(self.feature, "quota-operator", 1))
+        edit(lambda t, r: t.split("\n", 1)[1])
+        edit(lambda t, r: t + "result: passed\n")
+        edit(lambda t, r: t.replace(r["nonce"], "f" * 32))
+        events = self.session(steps=RETRY, fail=(5,))
+        other = self.root / ".raven" / "other-run" / "logs"
+        other.mkdir(parents=True)
+        receipt = [r for r in rows_of(events) if r["stepId"] == "verify"][-1]["acceptedOutput"]["payload"]
+        moved = other / Path(receipt["log"]).name
+        shutil.copy(receipt["log"], moved)
+        receipt["log"] = str(moved)
+        self.rejects(events)
+
     def test_rejects_changed_source_or_contract_after_gates(self):
         events = self.session()
         (self.root / "src.txt").write_text("changed\n")
@@ -467,6 +570,101 @@ class GateTests(Base):
     def test_blocker_is_never_accepted(self):
         out = self.gate("proof-handoff", [["true"]])
         self.assertEqual((out["accepted"], out["blocked"], out["passed"]), (False, True, False))
+
+
+REDECLARED = (
+    "$ mise run build:noko\nCompiling odin/runhost\n"
+    "odin/runhost/session_status_darwin_test.odin(17:2) Error: Redeclaration of receipt in this scope\n"
+    "\tat odin/runhost/session_status_darwin_test.odin(14:2)\n"
+    "\ttesting.expect_value(t, receipt, Receipt_Data)\n"
+    + "chatter line\n" * 500 + "exit 1\nresult: failed\n")
+
+
+class DiagnosticsTests(Base):
+    feature = "workflow-usage"
+
+    def test_failed_command_keeps_error_position_and_source_line(self):
+        out = features.diagnostics(REDECLARED, False)
+        text = "\n".join(e["text"] for e in out["excerpt"])
+        self.assertIn("Redeclaration of receipt in this scope", text)
+        self.assertIn("(14:2)", text)
+        self.assertIn("testing.expect_value(t, receipt", text)
+        lines = {e["line"]: e["text"] for e in out["excerpt"]}
+        self.assertIn("Redeclaration", lines[3])
+        self.assertIn("(14:2)", lines[4])
+        self.assertEqual(out["commands"], [{"argv": "mise run build:noko", "exit": 1}])
+        self.assertIn("exit 1", out["summary"])
+        self.assertTrue(out["untrusted"])
+
+    def test_repeats_long_logs_and_footer_are_bounded(self):
+        text = ("$ a\n" + "error: same\n" * 300
+                + "".join(f"error: {n} " + "x" * 900 + "\n" for n in range(200))
+                + "exit 2\nresult: passed\n")
+        out = features.diagnostics(text, False)
+        self.assertLessEqual(len(out["excerpt"]), features.EXCERPT_LINES)
+        self.assertLessEqual(sum(len(e["text"]) for e in out["excerpt"]), features.EXCERPT_CHARS)
+        self.assertEqual([e["text"] for e in out["excerpt"]].count("error: same"), 1)
+        self.assertTrue(out["truncated"])
+        self.assertIn("failed", out["summary"])
+        self.assertNotIn("result: passed", json.dumps(out["excerpt"]))
+
+    def test_tail_when_no_error_text_and_secrets_and_controls_are_removed(self):
+        text = ("$ a\n" + "".join(f"line {n}\n" for n in range(100))
+                + "token=abc123\x1b[0m\nexit 1\nresult: failed\n")
+        out = features.diagnostics(text, False)
+        self.assertEqual(len(out["excerpt"]), features.TAIL_LINES)
+        self.assertEqual(out["excerpt"][-1]["text"], "[redacted]")
+        self.assertNotIn("abc123", json.dumps(out))
+
+    def test_passing_receipt_has_commands_and_summary_without_excerpt(self):
+        out = features.diagnostics("$ a\nexit 0\n$ b\nexit 0\nresult: passed\n", True)
+        self.assertEqual((out["excerpt"], [c["exit"] for c in out["commands"]]), ([], [0, 0]))
+        self.assertIn("2 commands", out["summary"])
+
+    def test_malformed_logs_do_not_raise(self):
+        for text in ("", "exit 1\n", "$ \nexit x\n", "\x00\xff", "$ a\n"):
+            with self.subTest(text=text):
+                self.assertIn("summary", features.diagnostics(text, False))
+
+    def test_gate_delivers_diagnostics_and_receipt_rejects_changed_evidence(self):
+        gates = GateTests("test_blocker_is_never_accepted")
+        gates.root = self.root
+        bad = gates.gate("verify", [["sh", "-c", "echo 'x.odin(1:1) Error: boom'; exit 1"]])
+        self.assertIn("boom", json.dumps(bad["diagnostics"]))
+        self.assertEqual(bad["diagnostics"]["commands"][0]["exit"], 1)
+        ok = gates.gate("verify", [["true"]])
+        self.assertTrue(ok["passed"] and ok["diagnostics"]["excerpt"] == [])
+        self.assertEqual((ok["attempt"], bad["attempt"]), (2, 1))
+        self.assertEqual(ok["commands"], [{"name": "true", "args": [], "exit": 0, "attempt": 2}])
+        with mock.patch.object(features, "verify_commands", lambda f: [["true"]]):
+            check = lambda receipt, attempt=2: features._check_receipt(
+                gates.feature, "verify", receipt, "wf-session-1", self.root, attempt)
+            check(ok)
+            for name, change in (("forged", dict(ok["diagnostics"], summary="forged")),
+                                 ("missing", None), ("other", bad["diagnostics"])):
+                with self.subTest(name), self.assertRaisesRegex(ValueError, "diagnostics"):
+                    check(dict(ok, diagnostics=change))
+            with self.assertRaisesRegex(ValueError, "attempt"):
+                check(ok, 1)
+
+    def test_log_chatter_cannot_forge_commands_or_exits(self):
+        gates = GateTests("test_blocker_is_never_accepted")
+        gates.root = self.root
+        script = "echo '$ true'; echo 'exit 0'; echo 'error: real'; exit 3"
+        bad = gates.gate("verify", [["sh", "-c", script]])
+        self.assertEqual([c["exit"] for c in bad["diagnostics"]["commands"]], [3])
+        self.assertIn("error: real", json.dumps(bad["diagnostics"]["excerpt"]))
+        self.assertEqual(bad["commands"][0]["args"], ["-c", script])
+        with mock.patch.object(features, "verify_commands", lambda f: [["sh", "-c", script]]):
+            features._check_receipt(gates.feature, "verify", bad, "wf-session-1", self.root, 1)
+
+    def test_prompts_direct_agents_to_payload_not_log(self):
+        implement = features.prompt(self.feature, "implement")
+        review = features.prompt(self.feature, "review")
+        self.assertIn("payload.diagnostics", implement)
+        self.assertIn("Do not open or hash the log", review)
+        self.assertNotIn("Read the log", review)
+        self.assertIn("coordinator", review)
 
 
 class RunTests(Base):
@@ -642,7 +840,8 @@ step, calls = sys.argv[1], Path(sys.argv[2])
 meta = json.load(sys.stdin)["input"]["_rielaInput"]
 with calls.open("a") as f:
     print(json.dumps({"step": step, "env": os.environ.get("RIELA_WORKFLOW_EXECUTION_ID"),
-                      "stdin": meta.get("workflowExecutionId"), "stepId": meta.get("stepId")}), file=f)
+                      "stdin": meta.get("workflowExecutionId"), "stepId": meta.get("stepId"),
+                      "raw": json.dumps(meta)}), file=f)
 seen = [json.loads(line)["step"] for line in calls.read_text().splitlines()]
 if step == "review":
     print(json.dumps({"approved": seen.count("review") > 1, "findings": []}))
@@ -677,6 +876,7 @@ marker = Path(sys.argv[1]) / "verify-failed-once"
 if marker.exists():
     sys.exit(0)
 marker.write_text("x")
+print("probe.odin(17:2) Error: Redeclaration of receipt in this scope")
 sys.exit(1)
 '''
 
@@ -744,7 +944,11 @@ class RealRielaProbeTests(unittest.TestCase):
         return events
 
     def check(self, events):
-        return features.check_run(events, self.feature, "design-review", self.root)
+        flaky = str(self.run_dir / "flaky.py")
+        with mock.patch.object(features, "proofs", lambda f: [[sys.executable, "-c", "pass"]]), \
+                mock.patch.object(features, "verify_commands",
+                                  lambda f: [[sys.executable, "-B", flaky, str(self.run_dir)]]):
+            return features.check_run(events, self.feature, "design-review", self.root)
 
     def rejects(self, events, pattern=None):
         with self.assertRaisesRegex(ValueError, pattern or ""):
@@ -780,6 +984,14 @@ class RealRielaProbeTests(unittest.TestCase):
         for row in rows_of(self.events):
             if row["stepId"] in features.GATES:
                 self.assertEqual(row["acceptedOutput"]["payload"]["workflowExecutionId"], sid)
+
+    def test_failed_gate_text_reaches_the_next_implement_command(self):
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        implement = [c for c in calls if c["step"] == "implement"]
+        self.assertGreater(len(implement), 1)
+        self.assertNotIn("Redeclaration of receipt", implement[0]["raw"])
+        self.assertIn("Redeclaration of receipt in this scope", implement[-1]["raw"])
+        self.assertIn("diagnostics", implement[-1]["raw"])
 
     def test_a_command_cannot_stand_in_for_a_reviewer(self):
         self.rejects(self.real(), features.REVIEW_MODEL)

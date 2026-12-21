@@ -106,6 +106,39 @@ verification command until the feature implements them.
    mixed, truncated or contradictory evidence, changed logs, skipped gates
    and synthetic completion.
 
+## Gate diagnostics
+
+Agents cannot read the external Raven home, so each gate payload carries
+`diagnostics` built by one function from the finished log. It holds a
+summary, every command with its argv and exit, and a bounded excerpt of
+numbered lines from the first failed command. Error lines come first with
+their neighbours, repeated lines are dropped, and a failure without error
+text keeps the tail. Control characters and secret-like assignments are
+removed, and the environment is never included. The implement prompt works
+from this payload and file tools. The review prompt judges source, evidence,
+required commands and P0/P1 regressions without opening or hashing a log.
+The excerpt is untrusted data and never authority. Acceptance recomputes
+`diagnostics` from the full log and rejects any difference, and the
+coordinator still checks the full log, all required argv and exit counts,
+digest, identity including attempt and source.
+
+Each receipt also carries `commands`, one record per completed invocation
+with `name`, `args`, `exit` and `attempt`, plus `attempt` and a random
+`nonce`. The attempt is the gate's own counter of earlier logs for that
+step and acceptance requires it to equal the ordinal of that step in the
+session. The log is named `<step>-<session>-<attempt>.log` inside a
+`logs` directory shared by every gate of the run, and no log repeats. Its
+header, command markers, exit markers and `source` footer all carry the
+nonce, so output text that looks like `$ cmd` or `exit 0` is plain body
+text and never changes a command or status. Acceptance requires the exact
+prescribed argv in order, which is the full proof list for `proof-gate`
+and `proof-recheck` and the full task list for `verify`. A failing gate
+may hold only the completed prefix with zero exits and one final nonzero
+exit, or the full sequence when sources or the contract changed. Missing,
+truncated, extra, reordered, retyped or misattributed commands, a changed
+header or footer, another feature and a log from another attempt or run
+are all rejected.
+
 ## Acceptance plan
 
 Use isolated unittest fixtures with real materialization, role checks and
