@@ -365,10 +365,14 @@ first (through `noko:raven` and `build:noko`). `odin/catalog/check_link.py`
 requires `sqlite3_open` defined in the binary, no SQLite dynamic library in
 `otool -L`, no unresolved SQLite symbol and the pinned source ID in the bytes.
 
-Status: source and tests are written; the independent gates have not yet been
-run by the author of this change. Open: a CLI for the knowledge store and for
-Hako workboard retrieval (both remain separate domain APIs for now, delivered
-elsewhere), and full-suite evidence.
+The Odin catalog uses local SQLite through Hako. The catalog does not require
+Turso. Verify the embedded library after building Noko with
+`python3 -B odin/catalog/check_link.py .raven/bin/noko`.
+
+The CLI now supports the local work board (`noko work`), user notes
+(`noko knowledge`) and lexical search (`noko search`). Search uses Hako over
+explicitly selected stores, including work board tasks and comments. See
+`odin/searchcli/execute_darwin.odin` for the implementation.
 
 ## Capability audit and remaining work
 
