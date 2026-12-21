@@ -208,7 +208,8 @@ build_binding_v2 :: proc(header: rs.Header, boot: [16]u8, commitment: [32]u8) ->
 }
 
 binding_is_v2 :: proc(bytes: []u8) -> bool {
-	return len(bytes) == BINDING_BYTES && string(bytes[:8]) == BINDING_MAGIC_V2
+	kind, _ := binding_class(bytes)
+	return kind == .Model
 }
 
 // Launch-profile runs: identical layout; the field commits the sealed profile
@@ -218,7 +219,8 @@ build_binding_v3 :: proc(header: rs.Header, boot: [16]u8, commitment: [32]u8) ->
 }
 
 binding_is_v3 :: proc(bytes: []u8) -> bool {
-	return len(bytes) == BINDING_BYTES && string(bytes[:8]) == BINDING_MAGIC_V3
+	kind, _ := binding_class(bytes)
+	return kind == .Profile
 }
 
 @(private)
@@ -240,8 +242,7 @@ build_binding_magic :: proc(magic: string, header: rs.Header, boot: [16]u8, fing
 }
 
 decode_binding :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8, fingerprint: [32]u8, ok: bool) {
-	if len(bytes) != BINDING_BYTES || (string(bytes[:8]) != BINDING_MAGIC && string(bytes[:8]) != BINDING_MAGIC_V2 &&
-	   string(bytes[:8]) != BINDING_MAGIC_V3) {
+	if kind, _ := binding_class(bytes); kind == .Invalid {
 		return {}, {}, {}, false
 	}
 	digest := sha256(bytes[:200])

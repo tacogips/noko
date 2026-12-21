@@ -18,6 +18,8 @@ Session :: struct {
 	req:         Request,
 	out:         ^Report,
 	plan:        ^fr.Plan,
+	admitted:    Admitted,
+	qplan:       ^fr.Plan, // durable question source (legacy contract, no pin)
 	source:      []u8, // exact create-path snapshot bytes, freed after staging
 	source_backing: []u8,
 	owner:       st.Owner,
@@ -32,6 +34,8 @@ Session :: struct {
 	boot:        [16]u8,
 	binding_fp:  [32]u8,
 	binding_bytes: [BINDING_BYTES]u8,
+	has_pin:     bool, // new-version binding with a committed instance pin
+	pin:         [32]u8,
 	binding:     st.Binding,
 	result_ctx:  Result_Ctx,
 	ws_a:        ^rs.Workspace,
@@ -221,9 +225,9 @@ cleanup_session :: proc(s: ^Session) {
 		close_fd(s.root_fd)
 		s.root_fd = -1
 	}
-	if s.plan != nil {
-		fr.plan_release(&s.plan)
-	}
+	s.plan = nil
+	admitted_release(&s.admitted)
+	question_release(&s.qplan)
 	if s.source_backing != nil {
 		mem.zero_explicit(raw_data(s.source_backing), len(s.source_backing))
 		delete(s.source_backing, a)
@@ -293,13 +297,16 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	s.source = snap.bytes
 	s.source_backing = snap.backing
-	plan, pcode := fr.plan_compile_durable(snap.bytes, s.a)
-	if pcode != .None {
-		report_error(out, fr.code_text(pcode))
+	supplied := req.has_grant || req.profile_mode
+	ad, qplan, acode := admit_or_question(snap.bytes, supplied, s.a)
+	if len(acode) != 0 {
+		report_error(out, acode)
 		return
 	}
+	s.admitted = ad
+	s.qplan = qplan
+	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
-	supplied := req.has_grant || req.profile_mode
 	if plan.agents > 0 && !supplied {
 		report_error(out, "denied")
 		return
@@ -422,12 +429,33 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	if profile_n > 0 {
 		fp = profile_manifest_commitment(profile_bytes[:profile_n])
 	}
-	policy := policy_digest(fp, boot, req.max_steps, now, req.deadline_ms, 0)
+	// The plan ceiling (maxIssues) bounds the effective limit and policy.
+	// A durable question source keeps the legacy contract: no ceiling, no pin.
+	legacy := s.qplan != nil
+	effective_limit := req.max_steps if legacy else min(req.max_steps, s.admitted.max_issues)
+	kind := Binding_Kind.Ordinary
+	if profile_n > 0 {
+		kind = .Profile
+	} else if manifest_n > 0 {
+		kind = .Model
+	}
+	base_policy := policy_digest(fp, boot, effective_limit, now, req.deadline_ms, 0)
+	policy := base_policy
+	if !legacy {
+		pok: bool
+		policy, pok = plan_policy_digest(kind, definition, s.admitted.instance, base_policy)
+		if !pok || s.admitted.revision != definition {
+			report_error(out, "internal_validate")
+			return
+		}
+		s.has_pin = true
+		s.pin = s.admitted.instance
+	}
 	s.identity = {run_id = req.run_id, definition = definition, policy = policy}
 	s.binding_fp = fp
 	header := rs.Header {
 		identity = s.identity,
-		limit = req.max_steps,
+		limit = effective_limit,
 		start_ms = now,
 		deadline_ms = req.deadline_ms,
 		stall_ms = 0,
@@ -440,7 +468,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	s.result_ctx = {host_fd = host_fd, device = device, identity = s.identity}
 	binding_bytes: [BINDING_BYTES]u8
 	bok: bool
-	if profile_n > 0 {
+	if !legacy {
+		binding_bytes, bok = build_binding_plan(kind, header, boot, fp)
+	} else if profile_n > 0 {
 		binding_bytes, bok = build_binding_v3(header, boot, fp)
 	} else if manifest_n > 0 {
 		binding_bytes, bok = build_binding_v2(header, boot, fp)
@@ -499,6 +529,12 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	if r := write_immutable(host_fd, "source", s.source, device); r != .None {
 		set_store_error(out, r, .Stage)
 		return
+	}
+	if !legacy {
+		if r := write_instance_pin(host_fd, device, &s.admitted); r != .None {
+			set_store_error(out, r, .Stage)
+			return
+		}
 	}
 	if r := write_immutable(host_fd, "binding", binding_bytes[:], device); r != .None {
 		set_store_error(out, r, .Stage)
@@ -611,18 +647,19 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		set_store_error(out, .Corrupt, .Read)
 		return
 	}
-	header, boot, fp, dok := decode_binding(binding_buf[:])
-	if !dok {
-		set_store_error(out, .Corrupt, .Validate)
+	info, pin, vreason := verify_binding(host_fd, device, binding_buf[:])
+	if vreason != .None {
+		set_store_error(out, vreason, .Validate)
 		return
 	}
+	header, boot, fp := info.header, info.boot, info.fingerprint
 	if header.identity.run_id != req.run_id {
 		set_store_error(out, .Identity_Mismatch, .Validate)
 		return
 	}
-	if policy_digest(fp, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms) != header.identity.policy {
-		set_store_error(out, .Policy, .Validate)
-		return
+	if stored, has := pin.?; has {
+		s.has_pin = true
+		s.pin = stored
 	}
 	s.boot = boot
 	s.binding_fp = fp
@@ -672,14 +709,36 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		structural(s, out, "corrupt_validate")
 		return
 	}
-	plan, pcode := fr.plan_compile_durable(source_buf[:sn], s.a)
+	ad, qplan, acode := admit_or_question(source_buf[:sn], true, s.a)
 	mem.zero_explicit(raw_data(source_buf), len(source_buf))
 	delete(source_buf, s.a)
-	if pcode != .None {
-		structural(s, out, fr.code_text(pcode))
+	if len(acode) != 0 {
+		structural(s, out, acode)
 		return
 	}
+	s.admitted = ad
+	s.qplan = qplan
+	// A question source only exists under a legacy binding and carries no pin.
+	if qplan != nil && (info.version != .Legacy || s.has_pin) {
+		structural(s, out, "corrupt_validate")
+		return
+	}
+	// Legacy bindings predate the ceiling and keep their stored limit.
+	if info.version == .Plan_1 && header.limit > s.admitted.max_issues {
+		structural(s, out, "corrupt_validate")
+		return
+	}
+	if pr := check_admitted_pin(info, pin, &s.admitted); pr != .None {
+		structural(s, out, store_reason_name(pr))
+		return
+	}
+	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
+	// Source and pin are frozen bytes. Recheck them once hydration is done.
+	if !recheck_plan_material(s) {
+		structural(s, out, "corrupt_validate")
+		return
+	}
 	s.plan_mask = agent_mask(plan)
 	s.binding = {plan = plan, identity = s.identity}
 	head, stamp, rst := st.rebuild(
@@ -907,8 +966,13 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 		set_store_error(out, breason, .Read)
 		return false
 	}
-	header, boot, fp, dok := decode_binding(binding_buf[:])
-	if !dok || header.identity.run_id != req.run_id {
+	info, _, vreason := verify_binding(host_fd, s.device, binding_buf[:])
+	if vreason != .None {
+		set_store_error(out, vreason, .Validate)
+		return false
+	}
+	header, boot, fp := info.header, info.boot, info.fingerprint
+	if header.identity.run_id != req.run_id {
 		set_store_error(out, .Corrupt, .Validate)
 		return false
 	}
@@ -916,10 +980,6 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 	s.binding_fp = fp
 	s.identity = header.identity
 	s.header = header
-	if policy_digest(fp, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms) != header.identity.policy {
-		set_store_error(out, .Policy, .Validate)
-		return false
-	}
 	// The matching journal directory must exist; the marker carries no
 	// authority to write the journal itself.
 	idname_s := string(idname[:])

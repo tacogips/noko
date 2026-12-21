@@ -13,6 +13,22 @@ Session_Read_Check :: struct {
  binding_size, receipt_size: u64,
  binding_bytes: [BINDING_BYTES]u8,
  receipt_bytes: [RECEIPT_BYTES]u8,
+ // Plan_1 runs also carry the immutable instance pin. Legacy runs never
+ // touch it.
+ has_pin: bool,
+ pin_fd: i32,
+ pin_bytes: [32]u8,
+}
+
+// Rechecks the Plan_1 instance pin by descriptor and by name.
+@(private)
+instance_pin_final_ok :: proc(host, pin_fd: i32, device: u64, want: [32]u8) -> bool {
+ _, _, _, ps, _, _, pok := fd_meta(pin_fd)
+ got: [32]u8
+ fd, r := session_open_file(host, INSTANCE_PIN_NAME, device, got[:])
+ if fd >= 0 {close_fd(fd)}
+ return pok && ps == 32 && r == .None && got == want &&
+  file_binding_size_ok(host, INSTANCE_PIN_NAME, pin_fd, device, 32)
 }
 
 @(private)
@@ -28,7 +44,8 @@ session_read_final_check :: proc "contextless" (ctx: rawptr) -> bool {
  if bfd >= 0 {close_fd(bfd)}
  rfd, rr := session_open_file(c.host, "receipt", c.device, receipt[:])
  if rfd >= 0 {close_fd(rfd)}
- return bok && rok && bs == c.binding_size && rs == c.receipt_size &&
+ pin_ok := !c.has_pin || instance_pin_final_ok(c.host, c.pin_fd, c.device, c.pin_bytes)
+ return pin_ok && bok && rok && bs == c.binding_size && rs == c.receipt_size &&
   br == .None && rr == .None &&
   binding == c.binding_bytes && receipt == c.receipt_bytes &&
   getpath_equals(c.root, c.root_path) && host_dir_ok(c.root, c.host, c.host_name, c.device) &&
@@ -82,13 +99,35 @@ session_status :: proc(receipt: Receipt_Data) -> Session_Status {
 // The binding and receipt checks shared by status and comparison. Both files
 // must decode, agree on the exact binding bytes and the requested ID, and the
 // stored policy digest must equal the recomputed one.
+// Every reader goes through verify_binding, so a Plan_1 binding must carry its
+// committed pin. The pin is held open in `check` and rechecked by the final
+// check. Callers release it with session_check_release. Legacy bindings never
+// touch the pin.
 @(private)
-session_pair_valid :: proc(binding: ^[BINDING_BYTES]u8, bytes: ^[RECEIPT_BYTES]u8, id: u64) -> (receipt: Receipt_Data, header: rs.Header, boot: [16]u8, fingerprint: [32]u8, ok: bool) {
- decoded, valid := decode_receipt(bytes[:])
- h, b, fp, binding_valid := decode_binding(binding[:])
- if !valid || !binding_valid || decoded.binding != binding^ || decoded.run_id != id || h.identity.run_id != id {return}
- if policy_digest(fp, b, h.limit, h.start_ms, h.deadline_ms, h.stall_ms) != h.identity.policy {return}
- return decoded, h, b, fp, true
+session_pair_verified :: proc(host: i32, device: u64, check: ^Session_Read_Check, id: u64) -> (receipt: Receipt_Data, info: Binding_Info, reason: st.Reason) {
+ decoded, valid := decode_receipt(check.receipt_bytes[:])
+ if !valid {return {}, {}, .Bad_Result}
+ binfo, pin, vr := verify_binding(host, device, check.binding_bytes[:])
+ if vr != .None {return {}, {}, vr}
+ if decoded.binding != check.binding_bytes || decoded.run_id != id || binfo.header.identity.run_id != id {return {}, {}, .Bad_Result}
+ if binfo.version == .Plan_1 {
+  want, has := pin.?
+  if !has {return {}, {}, .Corrupt}
+  pfd, pr := session_open_file(host, INSTANCE_PIN_NAME, device, check.pin_bytes[:])
+  if pr != .None {return {}, {}, pr}
+  check.pin_fd, check.has_pin = pfd, true
+  if check.pin_bytes != want {
+   session_check_release(check)
+   return {}, {}, .Corrupt
+  }
+ }
+ return decoded, binfo, .None
+}
+
+@(private)
+session_check_release :: proc(check: ^Session_Read_Check) {
+ if check.has_pin && check.pin_fd >= 0 {close_fd(check.pin_fd)}
+ check.has_pin, check.pin_fd = false, -1
 }
 
 // The selected stream must be exactly the one the receipt and binding name.
@@ -126,9 +165,11 @@ session_read_observed :: proc(root: string, id: u64, observe: st.Observer, obser
  rfd, er := session_open_file(host, "receipt", device, bytes[:])
  if er != .None {return {}, er}
  defer close_fd(rfd)
- receipt, header, _, _, valid := session_pair_valid(&binding, &bytes, id)
- if !valid {return {}, .Bad_Result}
- check := Session_Read_Check{root = root_fd, host = host, binding = bfd, receipt = rfd, device = device, root_path = root, host_name = host_name, binding_size = u64(len(binding)), receipt_size = u64(len(bytes)), binding_bytes = binding, receipt_bytes = bytes}
+ check := Session_Read_Check{root = root_fd, host = host, binding = bfd, receipt = rfd, device = device, root_path = root, host_name = host_name, binding_size = u64(len(binding)), receipt_size = u64(len(bytes)), binding_bytes = binding, receipt_bytes = bytes, pin_fd = -1}
+ receipt, info, pair_reason := session_pair_verified(host, device, &check, id)
+ if pair_reason != .None {return {}, pair_reason}
+ defer session_check_release(&check)
+ header := info.header
  selected, summary, status := st.committed(root_fd, id, session_read_final_check, &check, observe, observe_ctx)
  if status.reason != .None {return {}, status.reason}
  if !session_stream_matches(selected, summary, header, receipt) {return {}, .Bad_Result}

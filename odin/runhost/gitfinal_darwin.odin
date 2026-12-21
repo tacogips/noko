@@ -205,10 +205,14 @@ gf_rebuild :: proc(s: ^Session, id: u64, revision: u64, digest: [32]u8) -> st.Re
 	n, breason := read_private_file(s.host_fd, "binding", binding_buf[:], BINDING_BYTES, s.device)
 	if breason != .None {return breason}
 	if n != BINDING_BYTES {return .Corrupt}
-	header, boot, fp, dok := decode_binding(binding_buf[:])
-	if !dok {return .Corrupt}
+	info, pin, vreason := verify_binding(s.host_fd, s.device, binding_buf[:])
+	if vreason != .None {return vreason}
+	header, boot, fp := info.header, info.boot, info.fingerprint
 	if header.identity.run_id != id {return .Identity_Mismatch}
-	if policy_digest(fp, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms) != header.identity.policy {return .Policy}
+	if stored, has := pin.?; has {
+		s.has_pin = true
+		s.pin = stored
+	}
 	s.boot, s.binding_fp, s.binding_bytes, s.identity, s.header = boot, fp, binding_buf, header.identity, header
 	s.result_ctx = {host_fd = s.host_fd, device = s.device, identity = s.identity}
 	if binding_is_v2(binding_buf[:]) {
@@ -234,11 +238,18 @@ gf_rebuild :: proc(s: ^Session, id: u64, revision: u64, digest: [32]u8) -> st.Re
 		delete(source_buf, s.a)
 		return .Corrupt
 	}
-	plan, pcode := fr.plan_compile(source_buf[:sn], s.a)
+	ad, qplan, acode := admit_or_question(source_buf[:sn], true, s.a)
 	mem.zero_explicit(raw_data(source_buf), len(source_buf))
 	delete(source_buf, s.a)
-	if pcode != .None {return .Invalid}
+	if len(acode) != 0 {return .Invalid}
+	s.admitted = ad
+	s.qplan = qplan
+	if qplan != nil && (info.version != .Legacy || s.has_pin) {return .Corrupt}
+	if info.version == .Plan_1 && header.limit > s.admitted.max_issues {return .Corrupt}
+	if pr := check_admitted_pin(info, pin, &s.admitted); pr != .None {return pr}
+	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
+	if !recheck_plan_material(s) {return .Corrupt}
 	s.binding = {plan = plan, identity = s.identity}
 	head, stamp, rst := st.rebuild(
 		&s.owner, s.token, header, s.binding, summary.revision, summary.digest,
@@ -278,7 +289,7 @@ gf_guards :: proc(s: ^Session, f: ^Gf_Final, settled: bool) -> gf.Guards {
 	g.host_ok = host_dir_ok(s.root_fd, s.host_fd, string(hname_arr[:]), s.device)
 	binding: [BINDING_BYTES]u8
 	bn, br := read_private_file(s.host_fd, "binding", binding[:], BINDING_BYTES, s.device)
-	g.binding_ok = br == .None && bn == BINDING_BYTES && binding == f.binding
+	g.binding_ok = br == .None && bn == BINDING_BYTES && binding == f.binding && recheck_plan_material(s)
 	receipt: [RECEIPT_BYTES]u8
 	rn, rr := read_private_file(s.host_fd, "receipt", receipt[:], RECEIPT_BYTES, s.device)
 	g.receipt_ok = rr == .None && rn == RECEIPT_BYTES && receipt == f.receipt

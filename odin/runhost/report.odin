@@ -195,6 +195,12 @@ render_view_json :: proc(b: ^Builder, v: View) {
 	bput_u64(b, v.revision)
 	bput(b, "\",\"digest\":\"")
 	bput_hex32(b, v.digest)
+	if v.has_plan {
+		bput(b, "\",\"planRevision\":\"")
+		bput_hex32(b, v.plan_revision)
+		bput(b, "\",\"planInstance\":\"")
+		bput_hex32(b, v.plan_instance)
+	}
 	bput(b, "\",\"used\":\"")
 	bput_u64(b, u64(v.used))
 	bput(b, "\",\"highest_attempt\":\"")

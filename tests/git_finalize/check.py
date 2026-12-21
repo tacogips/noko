@@ -234,7 +234,7 @@ def cli_cases(binary, mode, work, require, summary, driver):
     class Fix:
         """One private repository, one store and one successful offline run bound to them."""
 
-        def __init__(self, sink=None, commit="child", bound_c=None):
+        def __init__(self, sink=None, commit="child", bound_c=None, durable=False):
             counter[0] += 1
             self.id = counter[0]
             self.dir = base / f"fix{self.id}"
@@ -262,7 +262,12 @@ def cli_cases(binary, mode, work, require, summary, driver):
             text = sink if sink is not None else f"noko-git-v1 {self.w} {REF} {self.p} {self.bound_c}"
             plan = {"format": "noko-local-v1", "id": "gf", "entryStepId": "start", "nodes": [{"id": "seed", "kind": "literal", "text": text}],
                     "steps": [{"id": "start", "nodeId": "seed"}], "transitions": []}
-            path = self.dir / "wf.json"
+            if durable:
+                # Explicit noko-plan-1 plan: one literal sink node, no agent step and no launch grant.
+                plan = {"format": "noko-plan-1", "id": "root", "extends": "base", "parameters": [], "steps": [],
+                        "bases": [{"id": "base", "entryStepId": "seed", "nodes": [{"id": "n", "kind": "literal", "text": text}],
+                                   "steps": [{"id": "seed", "nodeId": "n"}], "transitions": []}]}
+            path =self.dir / "wf.json"
             path.write_text(json.dumps(plan))
             r = noko(["workflow", "run", "--store", str(self.store), "--run-id", "7", str(path)])
             require(r.returncode == 0, f"[{mode}] sink run failed: {r.stderr!r}")
@@ -345,6 +350,78 @@ def cli_cases(binary, mode, work, require, summary, driver):
     expect("exact replay", (r.returncode, r.stdout, r.stderr), (0, f.done_line().encode(), b""))
     expect("replay leaves the ref", f.ref(), f.c)
     expect("record files", f.files(), ["gf-done", "gf-intent"])
+
+    # ---- durable noko-plan-1 pin: finalize, reopen and settle refuse a lost or substituted pin ------------------------------
+    def pin_state(fx):
+        return {n: sha((fx.host / n).read_bytes()) for n in ("binding", "instance", "source") if (fx.host / n).exists()}
+
+    def pin_refused(label, fx, ref_after):
+        before = pin_state(fx)
+        r = noko(fx.args())
+        require(r.returncode != 0 and r.stdout == b"" and r.stderr.startswith(b"noko workflow git-finalize: error: "),
+                f"[{mode}] {label}: not refused: {(r.returncode, r.stdout, r.stderr)!r}")
+        expect(label + " ref", fx.ref(), ref_after)
+        expect(label + " pin evidence untouched", pin_state(fx), before)
+
+    def damage(fx, how):
+        pin = fx.host / "instance"
+        good = pin.read_bytes()
+        if how == "tampered":
+            os.chmod(pin, 0o600)
+            pin.write_bytes(bytes([good[0] ^ 1]) + good[1:])
+        else:
+            pin.unlink()
+        return pin, good
+
+    f = Fix(durable=True)
+    require((f.host / "binding").read_bytes()[:8] == b"NOKOPLN1" and (f.host / "instance").exists(), f"[{mode}] durable run has a plan binding and pin")
+    expect("durable status absent", noko(f.status_args()).stdout,
+           ('{"gitFinalize":{"runId":"7","revision":"%s","digest":"%s","phase":"absent"}}\n' % (f.rev, f.dig)).encode())
+    r = noko(f.args())
+    expect("durable finalize", (r.returncode, r.stdout, r.stderr), (0, f.done_line().encode(), b""))
+    expect("durable ref advanced by CAS", f.ref(), f.c)
+    expect("durable status done", noko(f.status_args()).stdout, f.done_line().encode())
+    expect("durable replay", noko(f.args()).stdout, f.done_line().encode())
+    expect("durable record files", f.files(), ["gf-done", "gf-intent"])
+    # Reopen after settlement with a tampered, then a missing pin: refused, ref kept.
+    pin, good = damage(f, "tampered")
+    pin_refused("settled reopen with tampered pin", f, f.c)
+    pin.unlink()
+    pin_refused("settled reopen with missing pin", f, f.c)
+
+    for how in ("tampered", "missing"):
+        f = Fix(durable=True)
+        pin, good = damage(f, how)
+        pin_refused(f"finalize with {how} pin", f, f.p)
+        expect(f"{how} pin left no record", f.files(), [])
+        pin.write_bytes(good)
+        os.chmod(pin, 0o600)
+        r = noko(f.args())
+        expect(f"restored pin finalizes after {how}", (r.returncode, r.stdout), (0, f.done_line().encode()))
+        expect(f"restored ref after {how}", f.ref(), f.c)
+
+    if driver is not None:
+        for how in ("tampered", "missing"):
+            # Reopen of a pending intent (cut before the CAS): a lost pin must not let the ref move.
+            f = Fix(durable=True)
+            r = noko(f.args(), extra_env={"GF_CRASH_POINT": "prepared"}, bin_path=driver)
+            expect(f"durable crash prepared ({how}) exit", r.returncode, 42)
+            f.wait_unlocked()
+            pin, good = damage(f, how)
+            pin_refused(f"reopen pending with {how} pin", f, f.p)
+            pin.write_bytes(good)
+            os.chmod(pin, 0o600)
+            r = noko(f.args())
+            expect(f"restored pin completes after {how}", (r.returncode, r.stdout), (0, f.done_line().encode()))
+            expect(f"restored pending ref after {how}", f.ref(), f.c)
+            # Settlement after the CAS: a lost pin must not write done.
+            f = Fix(durable=True)
+            r = noko(f.args(), extra_env={"GF_CRASH_POINT": "cas"}, bin_path=driver)
+            expect(f"durable crash cas ({how}) exit", r.returncode, 42)
+            f.wait_unlocked()
+            pin, good = damage(f, how)
+            pin_refused(f"settle with {how} pin", f, f.c)
+            require("gf-done" not in f.files(), f"[{mode}] settle with {how} pin wrote done")
 
     # ---- usage is refused before any IO ----------------------------------------------------------------------------------
     f = Fix()

@@ -11,6 +11,7 @@ import fr "../flowrun"
 import ms "../modelswitch"
 import rs "../runstate"
 import st "../runstore"
+import "base:runtime"
 import "core:mem"
 import "core:sys/posix"
 
@@ -328,6 +329,31 @@ Model_Ctx :: struct {
 	result:     ms.Result,
 }
 
+// Final checkpoint for model operations. It rechecks the host directory and
+// the binding bytes, and for Plan_1 runs the instance pin. Legacy runs never
+// touch the pin.
+Model_Final :: struct {
+	root, host: i32,
+	device:     u64,
+	host_name:  string,
+	binding:    [BINDING_BYTES]u8,
+	has_pin:    bool,
+	pin_fd:     i32,
+	pin:        [32]u8,
+}
+
+@(private)
+model_final_check :: proc "contextless" (ctx: rawptr) -> bool {
+	context = runtime.default_context()
+	c := (^Model_Final)(ctx)
+	if c == nil {return false}
+	got: [BINDING_BYTES]u8
+	fd, r := session_open_file(c.host, "binding", c.device, got[:])
+	if fd >= 0 {close_fd(fd)}
+	if r != .None || got != c.binding || !host_dir_ok(c.root, c.host, c.host_name, c.device) {return false}
+	return !c.has_pin || instance_pin_final_ok(c.host, c.pin_fd, c.device, c.pin)
+}
+
 @(private)
 observe_model :: proc(ctx: rawptr, revision: u64, digest: st.Digest, record: ^rs.Record) {
 	c := cast(^Model_Ctx)ctx
@@ -587,17 +613,14 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report) {
 		set_store_error(out, breason, .Read)
 		return
 	}
-	header, boot, fp, dok := decode_binding(binding_buf[:n])
-	if !dok {
-		set_store_error(out, .Corrupt, .Validate)
+	info, pin, vreason := verify_binding(host_fd, device, binding_buf[:n])
+	if vreason != .None {
+		set_store_error(out, vreason, .Validate)
 		return
 	}
+	header, fp := info.header, info.fingerprint
 	if header.identity.run_id != req.run_id {
 		set_store_error(out, .Identity_Mismatch, .Validate)
-		return
-	}
-	if policy_digest(fp, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms) != header.identity.policy {
-		set_store_error(out, .Policy, .Validate)
 		return
 	}
 	// Switching is never enabled retroactively on unsealed runs.
@@ -659,14 +682,25 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report) {
 		set_store_error(out, reason, .Validate)
 		return
 	}
-	plan, pcode := fr.plan_compile_durable(source_buf[:sn], a)
+	admitted, qplan, acode := admit_or_question(source_buf[:sn], true, a)
 	mem.zero_explicit(raw_data(source_buf), len(source_buf))
 	delete(source_buf, a)
-	if pcode != .None {
-		report_error(out, fr.code_text(pcode))
+	if len(acode) != 0 {
+		report_error(out, acode)
 		return
 	}
-	defer fr.plan_release(&plan)
+	defer admitted_release(&admitted)
+	defer question_release(&qplan)
+	// A question source only exists under a legacy binding and carries no pin.
+	if qplan != nil && info.version != .Legacy {
+		set_store_error(out, .Corrupt, .Validate)
+		return
+	}
+	if pr := check_admitted_pin(info, pin, &admitted); pr != .None {
+		set_store_error(out, pr, .Validate)
+		return
+	}
+	plan := qplan if qplan != nil else admitted_plan(&admitted)
 	pm := agent_mask(plan)
 
 	// Resolve the request before touching any lock or file.
@@ -747,7 +781,27 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report) {
 		return
 	}
 	ctx.hist = hist
-	cheader, summary, cstatus := st.committed(root_fd, req.run_id, nil, nil, observe_model, ctx, req.op == .Model_Set)
+	final := new(Model_Final, a)
+	if final == nil {
+		report_error(out, "out_of_memory")
+		return
+	}
+	defer {
+		if final.pin_fd >= 0 {close_fd(final.pin_fd)}
+		mem.zero_explicit(final, size_of(Model_Final))
+		free(final, a)
+	}
+	final^ = Model_Final{root = root_fd, host = host_fd, device = device, host_name = string(hname_arr[:]), binding = binding_buf, pin_fd = -1}
+	if info.version == .Plan_1 {
+		pfd, pr := session_open_file(host_fd, INSTANCE_PIN_NAME, device, final.pin[:])
+		if pr != .None || final.pin != pin.? {
+			if pfd >= 0 {close_fd(pfd)}
+			set_store_error(out, .Corrupt, .Validate)
+			return
+		}
+		final.has_pin, final.pin_fd = true, pfd
+	}
+	cheader, summary, cstatus := st.committed(root_fd, req.run_id, model_final_check, final, observe_model, ctx, req.op == .Model_Set)
 	if cstatus.reason != .None {
 		set_store_error(out, cstatus.reason, cstatus.phase)
 		return

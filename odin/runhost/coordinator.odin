@@ -7,6 +7,7 @@ package runhost
 // only on a definite committed successor. advance() is the only path that
 // exposes a one-use launch decision, minted from the acknowledged Dispatch.
 
+import fpl "../flowplan"
 import fr "../flowrun"
 import ms "../modelswitch"
 import rs "../runstate"
@@ -344,6 +345,13 @@ fill_view :: proc(s: ^Session, out: ^Report) {
 	v.digest = s.stamp.digest
 	v.used = s.head.scheduler.used
 	v.highest_attempt = s.head.highest_attempt
+	// Only a committed pin on a new-version binding reports plan fields; a
+	// legacy store keeps its pre-change status bytes.
+	if s.admitted.has && s.has_pin {
+		v.has_plan = true
+		v.plan_revision = s.admitted.revision
+		v.plan_instance = s.admitted.instance
+	}
 	act := rs.active_view(s.head)
 	v.active_count = min(len(act), len(v.active))
 	for i in 0 ..< v.active_count {
@@ -448,7 +456,8 @@ recheck_binding :: proc(s: ^Session) -> bool {
 			return false
 		}
 	}
-	return true
+	// The frozen source and instance pin must still match the admitted pair.
+	return recheck_plan_material(s)
 }
 
 @(private)
@@ -614,12 +623,25 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 		report_error(out, "internal")
 		return false
 	}
-	if len(input) > len(s.input_copy) {
-		report_error(out, "internal")
-		return false
+	// Agents receive the flowplan projection of the exact ticket step and the
+	// reconstructed incoming bytes. Nonagents keep the raw input. A projection
+	// failure aborts before Dispatch is proposed, so nothing launches.
+	input_n := 0
+	if kind == .Agent && s.qplan == nil {
+		pn, pok := project_into(&s.admitted.handle, fpl.Step_Index(key.ticket.step), input, s.input_copy[:])
+		if !pok {
+			report_error(out, "internal")
+			return false
+		}
+		input_n = pn
+	} else {
+		if len(input) > len(s.input_copy) {
+			report_error(out, "internal")
+			return false
+		}
+		input_n = copy(s.input_copy[:], input)
 	}
-	copy(s.input_copy[:], input)
-	input_copy := string(s.input_copy[:len(input)])
+	input_copy := string(s.input_copy[:input_n])
 	// Model choice is decided under the short lock before the Dispatch is
 	// sampled and proposed, and frozen for this key through join. A request
 	// anchored at or after the Dispatch revision can never alter it.

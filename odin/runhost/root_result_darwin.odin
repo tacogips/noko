@@ -86,12 +86,12 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 	rfd, er := session_open_file(host, "receipt", device, bytes[:])
 	if er != .None {return {}, er}
 	defer close_fd(rfd)
-	receipt, valid := decode_receipt(bytes[:])
-	header, boot, fp, binding_valid := decode_binding(binding[:])
-	if !valid || !binding_valid || receipt.binding != binding || receipt.run_id != id || header.identity.run_id != id {return {}, .Bad_Result}
-	if policy_digest(fp, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms) != header.identity.policy {return {}, .Bad_Result}
+	check := Session_Read_Check{root = root_fd, host = host, binding = bfd, receipt = rfd, device = device, root_path = root, host_name = host_name, binding_size = u64(len(binding)), receipt_size = u64(len(bytes)), binding_bytes = binding, receipt_bytes = bytes, pin_fd = -1}
+	receipt, info, pair_reason := session_pair_verified(host, device, &check, id)
+	if pair_reason != .None {return {}, pair_reason}
+	defer session_check_release(&check)
+	header := info.header
 	if receipt.terminal.cause != .Succeeded {return {}, .Bad_Result}
-	check := Session_Read_Check{root = root_fd, host = host, binding = bfd, receipt = rfd, device = device, root_path = root, host_name = host_name, binding_size = u64(len(binding)), receipt_size = u64(len(bytes)), binding_bytes = binding, receipt_bytes = bytes}
 
 	// The frozen source, never the original file, supplies the plan.
 	source, serr := make([]u8, fr.MAX_INPUT_BYTES, a)
@@ -103,9 +103,15 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 	sn, sreason := read_private_file(host, "source", source, 0, device)
 	if sreason != .None {return {}, sreason}
 	if sha256(source[:sn]) != header.identity.definition {return {}, .Corrupt}
-	plan, pcode := fr.plan_compile_durable(source[:sn], a)
-	if pcode != .None {return {}, .Bad_Result}
-	defer fr.plan_release(&plan)
+	admitted, qplan, acode := admit_or_question(source[:sn], true, a)
+	if len(acode) != 0 {return {}, .Bad_Result}
+	defer admitted_release(&admitted)
+	defer question_release(&qplan)
+	if qplan != nil && info.version != .Legacy {return {}, .Corrupt}
+	pin: Maybe([32]u8)
+	if check.has_pin {pin = check.pin_bytes}
+	if pr := check_admitted_pin(info, pin, &admitted); pr != .None {return {}, pr}
+	plan := qplan if qplan != nil else admitted_plan(&admitted)
 
 	ws_a, aerr := new(rs.Workspace, a)
 	if aerr != nil {return {}, .IO}

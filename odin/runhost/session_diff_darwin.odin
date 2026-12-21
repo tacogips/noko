@@ -82,16 +82,15 @@ diff_side_close :: proc(s: ^Diff_Side) {
 		if fd >= 0 {close_fd(fd)}
 	}
 	s.journal, s.run, s.binding, s.receipt, s.host = -1, -1, -1, -1, -1
+	session_check_release(&s.check)
 }
 
 @(private)
 binding_kind :: proc(bytes: ^[BINDING_BYTES]u8) -> u8 {
-	switch string(bytes[:8]) {
-	case BINDING_MAGIC: return 1
-	case BINDING_MAGIC_V2: return 2
-	case BINDING_MAGIC_V3: return 3
-	}
-	return 0
+	// Ordinary, Model and Profile map to 1, 2 and 3 for legacy and plan
+	// bindings alike. An unknown magic is 0.
+	kind, _ := binding_class(bytes[:])
+	return u8(kind)
 }
 
 @(private)
@@ -131,11 +130,12 @@ diff_side_open :: proc(s: ^Diff_Side, root_fd: i32, device: u64, root: string, i
 	if reason != .None {return reason}
 	s.receipt, reason = session_open_file(s.host, "receipt", device, s.check.receipt_bytes[:])
 	if reason != .None {return reason}
-	pair_valid: bool
-	s.receipt_data, s.header, _, _, pair_valid = session_pair_valid(&s.check.binding_bytes, &s.check.receipt_bytes, id)
-	if !pair_valid {return .Bad_Result}
-	_, _, fingerprint, _ := decode_binding(s.check.binding_bytes[:])
-	s.policy = sd.Policy{kind = binding_kind(&s.check.binding_bytes), fingerprint = fingerprint, limit = s.header.limit,
+	s.check.pin_fd = -1
+	info: Binding_Info
+	s.receipt_data, info, reason = session_pair_verified(s.host, device, &s.check, id)
+	if reason != .None {return reason}
+	s.header = info.header
+	s.policy = sd.Policy{kind = binding_kind(&s.check.binding_bytes), fingerprint = info.fingerprint, limit = s.header.limit,
 		deadline_ms = s.header.deadline_ms, stall_ms = s.header.stall_ms}
 	s.run, reason = open_named_dir(root_fd, string(s.run_name[:]))
 	if reason != .None {return reason}
@@ -151,7 +151,8 @@ diff_side_open :: proc(s: ^Diff_Side, root_fd: i32, device: u64, root: string, i
 	s.journal_device, s.journal_inode, s.journal_size = jdev, jino, jsize
 	s.check = Session_Read_Check{root = root_fd, host = s.host, binding = s.binding, receipt = s.receipt, device = device,
 		root_path = root, host_name = string(s.host_name[:]), binding_size = BINDING_BYTES, receipt_size = RECEIPT_BYTES,
-		binding_bytes = s.check.binding_bytes, receipt_bytes = s.check.receipt_bytes}
+		binding_bytes = s.check.binding_bytes, receipt_bytes = s.check.receipt_bytes,
+		has_pin = s.check.has_pin, pin_fd = s.check.pin_fd, pin_bytes = s.check.pin_bytes}
 	return diff_staging_clean(s)
 }
 
