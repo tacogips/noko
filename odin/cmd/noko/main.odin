@@ -83,6 +83,11 @@ main :: proc() {
 	   (args[2] == "status" || args[2] == "cancel" || args[2] == "resume" || args[2] == "continue") {
 		os.exit(runhost.process_main(args[2], args[3:]))
 	}
+	// Local child reservations: one parent call of one child under one journal.
+	if len(args) >= 3 && args[1] == "workflow" &&
+	   (args[2] == "run-child" || args[2] == "resume-child" || args[2] == "cancel-child") {
+		os.exit(runhost.family_main(args[2], args[3:]))
+	}
 	// In-place model selection for durable runs (inspect | set).
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "model" {
 		os.exit(runhost.model_main(args[3:]))

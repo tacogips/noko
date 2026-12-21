@@ -101,6 +101,12 @@ Operation :: enum u8 {
 	Git_Finalize_Status,
 	// Versioned durable memory in one private store, appended after Git: ordinal 78.
 	Memory,
+	// Local child reservations, appended last: Workflow_Run_Child 79,
+	// Workflow_Resume_Child 80, Workflow_Cancel_Child 81, Session_Family 82.
+	Workflow_Run_Child,
+	Workflow_Resume_Child,
+	Workflow_Cancel_Child,
+	Session_Family,
 }
 
 Group :: enum u8 {
@@ -123,6 +129,7 @@ Group :: enum u8 {
 	Compare,
 	Git_Final,
 	Memory,
+	Family,
 }
 
 Effect :: enum u8 {
@@ -198,6 +205,7 @@ GROUP_TITLES := [Group]string {
 	.Compare  = "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)",
 	.Git_Final = "local Git finalization (one explicit request, one private local repository, one fixed branch update)",
 	.Memory   = "versioned durable memory (one private store directory; offline, no provider, nothing is ever deleted)",
+	.Family  = "local child reservations (one parent call of one child under one private journal; no agent, no provider)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -746,6 +754,34 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Local, .Reads_Store, .Writes_Store}, effect_in = "put and update read one value from stdin then append once to DIR; get, history and diff only read", grant = .Store_Write,
 		condition = "private DIR with mode 0700; only put may initialize it; EXPECTED must equal the current version; a repeated DELIVERY replays",
 		offline = `noko memory history --store "$DIR" --scope a --key k; noko memory --help`, limit = "values up to 65536 bytes, history limit 1..100 default 32, nothing is deleted", result = .Report,
+	},
+	.Workflow_Run_Child = {
+		op = .Workflow_Run_Child, id = "noko.workflow.run-child", group = .Family, label = "run a parent workflow whose second step calls one child workflow",
+		syntax = "noko workflow run-child --store ROOT --run-id N [--max-steps K] [--deadline-ms D] PARENT CHILD",
+		example = `noko workflow run-child --store "$ROOT" --run-id 7 "$PARENT" "$CHILD"`,
+		effect = {.Reads_Local, .Reads_Store, .Writes_Store}, effect_in = "reads PARENT and CHILD once, creates one journal that holds both, starts no agent", grant = .Store_Write,
+		condition = "private ROOT; two different noko-local-v1 workflows of pass steps; one call, depth one",
+		offline = `noko workflow validate --file "$PARENT"; noko workflow run-child --help`, limit = "run id N is a positive decimal; at most 256 steps in all", result = .Report,
+	},
+	.Workflow_Resume_Child = {
+		op = .Workflow_Resume_Child, id = "noko.workflow.resume-child", group = .Family, label = "continue a saved child reservation run",
+		syntax = "noko workflow resume-child --store ROOT --run-id N", example = `noko workflow resume-child --store "$ROOT" --run-id 7`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "continues the saved journal from its checked prefix; takes no new input, budget or deadline", grant = .Store_Write,
+		condition = "private ROOT",
+		offline = `noko session family 7 --store "$ROOT"; noko workflow resume-child --help`, limit = "run id N is a positive decimal", result = .Report,
+	},
+	.Workflow_Cancel_Child = {
+		op = .Workflow_Cancel_Child, id = "noko.workflow.cancel-child", group = .Family, label = "stop a saved child reservation run",
+		syntax = "noko workflow cancel-child --store ROOT --run-id N", example = `noko workflow cancel-child --store "$ROOT" --run-id 7`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "commits one root stop that freezes both members", grant = .Store_Write,
+		condition = "private ROOT",
+		offline = `noko session family 7 --store "$ROOT"; noko workflow cancel-child --help`, limit = "run id N is a positive decimal", result = .Report,
+	},
+	.Session_Family = {
+		op = .Session_Family, id = "noko.session.family", group = .Family, label = "read the confirmed root and child rows of a saved run",
+		syntax = "noko session family N --store ROOT [--output json]", example = `noko session family 7 --store "$ROOT" --output json`,
+		effect = {.Reads_Store}, effect_in = "reads the store; at most one root row and one child row", grant = .None, condition = "private ROOT",
+		offline = "itself; noko session family --help", limit = "run id N is a positive decimal; at most 4096 bytes", result = .Json,
 	},
 }
 

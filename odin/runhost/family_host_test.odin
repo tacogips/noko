@@ -1,0 +1,361 @@
+#+build darwin
+#+test
+package runhost
+
+// Focused host tests for the child reservation family. The store-backed cases
+// drive the real coordinator, the real runstore and the real confirmed read
+// with injected clock and capture. Process level discovery lives elsewhere.
+
+import "core:mem"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+import fr "../flowrun"
+import rs "../runstate"
+import st "../runstore"
+
+@(private="file")
+PARENT_DOC :: `{"format":"noko-local-v1","id":"parent","entryStepId":"a","nodes":[{"id":"lit","kind":"literal","text":"seed"},{"id":"p","kind":"pass"}],"steps":[{"id":"a","nodeId":"lit"},{"id":"b","nodeId":"p"},{"id":"c","nodeId":"p"}],"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b"}},{"fromStepId":"b","target":{"kind":"local","toStepId":"c"}}]}`
+@(private="file")
+CHILD_OK_DOC :: `{"format":"noko-local-v1","id":"child","entryStepId":"a","nodes":[{"id":"p","kind":"pass"},{"id":"lit","kind":"literal","text":"child-sink"}],"steps":[{"id":"a","nodeId":"p"},{"id":"b","nodeId":"lit"}],"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b"}}]}`
+@(private="file")
+CHILD_FAIL_DOC :: `{"format":"noko-local-v1","id":"child","entryStepId":"a","nodes":[{"id":"p","kind":"pass"},{"id":"f","kind":"fail"}],"steps":[{"id":"a","nodeId":"p"},{"id":"b","nodeId":"f"}],"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b"}}]}`
+@(private="file")
+SAME_ID_DOC :: `{"format":"noko-local-v1","id":"parent","entryStepId":"a","nodes":[{"id":"p","kind":"pass"},{"id":"lit","kind":"literal","text":"child-sink"}],"steps":[{"id":"a","nodeId":"p"},{"id":"b","nodeId":"lit"}],"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b"}}]}`
+
+@(private="file")
+Fam_Ctx :: struct {
+	cap:          Cap2,
+	parent_doc:   string,
+	child_doc:    string,
+}
+
+@(private="file")
+fam_write :: proc(ctx: rawptr, stream: fr.Stream, data: string) -> bool {
+	return cap2_write(&(^Fam_Ctx)(ctx).cap, stream, data)
+}
+
+// The path names the document. "child" selects the child, anything else the parent.
+@(private="file")
+fam_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot {
+	c := (^Fam_Ctx)(ctx)
+	doc := c.child_doc if path == "child" else c.parent_doc
+	buf, err := make([]u8, len(doc), a)
+	if err != nil {return {status = .Out_Of_Memory}}
+	copy(buf, doc)
+	return {status = .Ok, bytes = buf, backing = buf}
+}
+
+@(private="file")
+fam_platform :: proc(c: ^Fam_Ctx) -> Platform {
+	return {
+		ctx = c, write = fam_write, snapshot = fam_snapshot, arm = fake_arm, disarm = fake_disarm,
+		signalled = fake_signalled, wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+	}
+}
+
+@(private="file")
+fam_run :: proc(c: ^Fam_Ctx, argv: []string) -> int {
+	verb := argv[0]
+	req, kind := parse_family_request(verb, argv[1:])
+	if kind != .Ok {return -1}
+	c.cap.out_n, c.cap.err_n = 0, 0
+	return family_execute(req, fam_platform(c), context.allocator)
+}
+
+@(private="file")
+fam_stdout :: proc(c: ^Fam_Ctx) -> string {
+	return string(c.cap.out_buf[:c.cap.out_n])
+}
+
+@(test)
+family_parse_is_closed :: proc(t: ^testing.T) {
+	req, kind := parse_family_request("run-child", {"--store", "/tmp/s", "--run-id", "7", "p.json", "c.json"})
+	testing.expect(t, kind == .Ok && req.run_id == 7 && req.parent == "p.json" && req.child == "c.json" &&
+		req.max_steps == fr.MAX_BUDGET && req.deadline_ms == fr.DEFAULT_DEADLINE_MS)
+	req, kind = parse_family_request("run-child", {"--store", "/tmp/s", "--run-id", "7", "--deadline-ms", "900", "--max-steps", "6", "p", "c"})
+	testing.expect(t, kind == .Ok && req.max_steps == 6 && req.deadline_ms == 900)
+	_, kind = parse_family_request("run-child", {"--help"})
+	testing.expect(t, kind == .Help)
+	bad := [?][]string{
+		{"--store", "/tmp/s", "--run-id", "7", "p"},
+		{"--store", "/tmp/s", "--run-id", "7", "p", "c", "x"},
+		{"--store", "/tmp/s", "--run-id", "7", "--max-steps", "0", "p", "c"},
+		{"--store", "/tmp/s", "--run-id", "7", "--max-steps", "257", "p", "c"},
+		{"--store", "/tmp/s", "--run-id", "7", "--max-steps", "6", "--max-steps", "6", "p", "c"},
+		{"--store", "/tmp/s", "--run-id", "7", "--deadline-ms", "86399001", "p", "c"},
+		{"--store", "/tmp/s", "--run-id", "07", "p", "c"},
+		{"--store", "relative", "--run-id", "7", "p", "c"},
+		{"--store", "/tmp/s", "--run-id", "7", "-p", "c"},
+	}
+	for tail in bad {
+		_, kind = parse_family_request("run-child", tail)
+		testing.expect(t, kind == .Usage)
+	}
+	for verb in ([2]string{"resume-child", "cancel-child"}) {
+		req, kind = parse_family_request(verb, {"--store", "/tmp/s", "--run-id", "9"})
+		testing.expect(t, kind == .Ok && req.run_id == 9)
+		_, kind = parse_family_request(verb, {"--store", "/tmp/s", "--run-id", "9", "--max-steps", "3"})
+		testing.expect(t, kind == .Usage)
+		_, kind = parse_family_request(verb, {"--store", "/tmp/s", "--run-id", "9", "p"})
+		testing.expect(t, kind == .Usage)
+	}
+	_, kind = parse_family_request("run-children", {"--help"})
+	testing.expect(t, kind == .Usage)
+}
+
+@(test)
+family_workflow_ids_are_top_level :: proc(t: ^testing.T) {
+	id, ok := workflow_id_of(transmute([]u8)string(PARENT_DOC))
+	testing.expect(t, ok && string(id) == "parent")
+	testing.expect(t, family_ids_differ(transmute([]u8)string(PARENT_DOC), transmute([]u8)string(CHILD_OK_DOC)))
+	testing.expect(t, !family_ids_differ(transmute([]u8)string(PARENT_DOC), transmute([]u8)string(SAME_ID_DOC)))
+	_, ok = workflow_id_of(transmute([]u8)string(`{"nodes":[{"id":"x"}]}`))
+	testing.expect(t, !ok)
+}
+
+@(private="file")
+fam_header :: proc() -> st.Family_Image_Header {
+	input := ref_of(transmute([]u8)string("seed"))
+	pins := st.Family_Pins{device = 3, inode = 4, boot = 5, policy_version = st.FAMILY_POLICY_VERSION, parent_length = 100, child_length = 90}
+	return family_bind(7, transmute([]u8)string(PARENT_DOC), transmute([]u8)string(CHILD_OK_DOC), input, 1, 6, 1000, 2000, pins)
+}
+
+@(test)
+family_receipt_is_canonical :: proc(t: ^testing.T) {
+	header := fam_header()
+	encoded, ok := st.encode_family_header(header)
+	testing.expect(t, ok)
+	r := Family_Receipt{binding = encoded, revision = 4, chain = arr32(9), phase = .Started}
+	bytes, enc_ok := encode_family_receipt(r)
+	testing.expect(t, enc_ok)
+	back, dec_ok := decode_family_receipt(bytes[:])
+	testing.expect(t, dec_ok && back == r)
+	// Every single byte change is rejected.
+	for i in 0 ..< len(bytes) {
+		mutated := bytes
+		mutated[i] ~= 1
+		_, accepted := decode_family_receipt(mutated[:])
+		testing.expect(t, !accepted)
+	}
+	_, short := decode_family_receipt(bytes[:len(bytes) - 1])
+	testing.expect(t, !short)
+	// A terminal for another identity is not encodable.
+	r.terminal = {cause = .Failed, identity = {run_id = 8}}
+	_, enc_ok = encode_family_receipt(r)
+	testing.expect(t, !enc_ok)
+	r.terminal, r.revision = {}, 0
+	_, enc_ok = encode_family_receipt(r)
+	testing.expect(t, !enc_ok)
+}
+
+@(test)
+family_rows_render_bounded_and_explicit :: proc(t: ^testing.T) {
+	row := Family_Row{
+		family = true, id = 7, revision = 5, digest = arr32(1), definition = arr32(2), child_definition = arr32(3),
+		terminal = .None, link = {phase = .Reserved, key = {attempt = 2}, ordinal = 1},
+	}
+	buf: [FAMILY_OUTPUT_BYTES]u8
+	n, ok := render_family_rows(buf[:], row, false)
+	text := string(buf[:n])
+	testing.expect(t, ok && strings.has_suffix(text, "\n") && strings.has_prefix(text, "root sessionId=7 revision=5 digest=01"))
+	testing.expect(t, strings.contains(text, "link=reserved terminal=-\nchild sessionId=7 ordinal=1 parent=7 definition=03"))
+	testing.expect(t, strings.contains(text, "attempt=2 phase=reserved terminal=-\n"))
+	n, ok = render_family_rows(buf[:], row, true)
+	json := string(buf[:n])
+	testing.expect(t, ok && strings.has_prefix(json, "{\"rows\":[{\"sessionId\":\"7\",\"role\":\"root\"") && strings.has_suffix(json, "}]}\n"))
+	testing.expect(t, strings.contains(json, "\"terminal\":null"))
+	// A singleton and a family without a call show one row.
+	row.family = false
+	n, ok = render_family_rows(buf[:], row, true)
+	testing.expect(t, ok && !strings.contains(string(buf[:n]), "\"child\"") && strings.contains(string(buf[:n]), "\"link\":null"))
+	row.family, row.link = true, {}
+	n, ok = render_family_rows(buf[:], row, true)
+	testing.expect(t, ok && !strings.contains(string(buf[:n]), "\"child\"") && strings.contains(string(buf[:n]), "\"link\":\"none\""))
+	small: [16]u8
+	_, ok = render_family_rows(small[:], row, true)
+	testing.expect(t, !ok)
+}
+
+@(private="file")
+fam_store :: proc(t: ^testing.T, tmpl: ^[posix.PATH_MAX + 1]u8) -> string {
+	return fixture_store(t, tmpl, "/rh-family-XXXXXX")
+}
+
+@(test)
+family_run_reads_back_consumed_success :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fam_store(t, &tmpl)
+	c := new(Fam_Ctx)
+	defer free(c)
+	c.parent_doc, c.child_doc = PARENT_DOC, CHILD_OK_DOC
+	code := fam_run(c, {"run-child", "--store", root, "--run-id", "7", "--max-steps", "6", "parent", "child"})
+	testing.expect(t, code == 0)
+	out := fam_stdout(c)
+	testing.expect(t, strings.contains(out, "\"link\":\"consumed\""))
+	testing.expect(t, strings.contains(out, "\"terminal\":\"succeeded\""))
+	testing.expect(t, strings.contains(out, "\"phase\":\"consumed\""))
+	// The child ordinal is independent and starts at 1.
+	testing.expect(t, strings.contains(out, "\"ordinal\":\"1\""))
+	// The link stores the PARENT reservation: the literal step is parent
+	// reservation 1 and the call is parent reservation 2.
+	testing.expect(t, strings.contains(out, "\"attempt\":\"2\""))
+	testing.expect(t, !strings.contains(out, "\"attempt\":\"1\""))
+	// Confirmed read agrees with the live report and exposes no payload bytes.
+	row, reason := family_read(root, 7)
+	testing.expect(t, reason == .None)
+	testing.expect(t, row.family)
+	testing.expect(t, row.link.phase == .Consumed)
+	testing.expect(t, row.terminal == .Succeeded)
+	testing.expect(t, row.link.cause == .Succeeded)
+	testing.expect(t, row.link.ordinal == 1)
+	testing.expect(t, row.link.key.attempt == 2)
+	testing.expect(t, row.link.key.ticket.serial == 2)
+	testing.expect(t, !strings.contains(out, "child-sink") && !strings.contains(out, "seed"))
+	// Resume of a settled run changes nothing and reports the same view.
+	before := strings.clone(out, context.temp_allocator)
+	code = fam_run(c, {"resume-child", "--store", root, "--run-id", "7"})
+	testing.expect(t, code == 0 && fam_stdout(c) == before)
+	// A terminal run cannot be cancelled.
+	code = fam_run(c, {"cancel-child", "--store", root, "--run-id", "7"})
+	testing.expect(t, code == 1)
+	again, again_reason := family_read(root, 7)
+	testing.expect(t, again_reason == .None && again == row)
+	// A repeated run id is refused before any write.
+	code = fam_run(c, {"run-child", "--store", root, "--run-id", "7", "parent", "child"})
+	testing.expect(t, code == 1 && strings.contains(string(c.cap.err_buf[:c.cap.err_n]), "stale"))
+}
+
+@(test)
+family_credit_five_stops_and_six_succeeds :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fam_store(t, &tmpl)
+	c := new(Fam_Ctx)
+	defer free(c)
+	c.parent_doc, c.child_doc = PARENT_DOC, CHILD_OK_DOC
+	code := fam_run(c, {"run-child", "--store", root, "--run-id", "5", "--max-steps", "5", "parent", "child"})
+	testing.expect(t, code == 1)
+	row, reason := family_read(root, 5)
+	testing.expect(t, reason == .None && row.family && row.terminal == .Step_Limit && row.link.phase == .Consumed)
+	code = fam_run(c, {"run-child", "--store", root, "--run-id", "6", "--max-steps", "6", "parent", "child"})
+	testing.expect(t, code == 0)
+	row, reason = family_read(root, 6)
+	testing.expect(t, reason == .None && row.terminal == .Succeeded)
+	// One unit fewer than the child start leaves a stopped root with no child.
+	code = fam_run(c, {"run-child", "--store", root, "--run-id", "3", "--max-steps", "2", "parent", "child"})
+	testing.expect(t, code == 1)
+	row, reason = family_read(root, 3)
+	testing.expect(t, reason == .None && row.terminal == .Step_Limit && row.link.phase == .Reserved)
+}
+
+@(test)
+family_failed_child_fails_the_call :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fam_store(t, &tmpl)
+	c := new(Fam_Ctx)
+	defer free(c)
+	c.parent_doc, c.child_doc = PARENT_DOC, CHILD_FAIL_DOC
+	code := fam_run(c, {"run-child", "--store", root, "--run-id", "8", "parent", "child"})
+	testing.expect(t, code == 1)
+	row, reason := family_read(root, 8)
+	// The call settled as failed, was consumed once and the last step never ran.
+	testing.expect(t, reason == .None && row.family && row.link.cause == .Failed && row.link.phase == .Consumed && row.terminal == .Failed)
+}
+
+@(test)
+family_admission_writes_nothing_on_a_bad_pair :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fam_store(t, &tmpl)
+	c := new(Fam_Ctx)
+	defer free(c)
+	c.parent_doc, c.child_doc = PARENT_DOC, SAME_ID_DOC
+	code := fam_run(c, {"run-child", "--store", root, "--run-id", "4", "parent", "child"})
+	testing.expect(t, code == 1 && strings.contains(string(c.cap.err_buf[:c.cap.err_n]), "invalid_family"))
+	// A shape the family cannot run: the child equals the single literal.
+	c.child_doc = `{"format":"noko-local-v1","id":"solo","entryStepId":"a","nodes":[{"id":"lit","kind":"literal","text":"x"}],"steps":[{"id":"a","nodeId":"lit"}],"transitions":[]}`
+	code = fam_run(c, {"run-child", "--store", root, "--run-id", "4", "parent", "child"})
+	testing.expect(t, code == 1)
+	_, reason := family_read(root, 4)
+	testing.expect(t, reason != .None)
+	// Resume of a missing run reports a store error and creates nothing.
+	code = fam_run(c, {"resume-child", "--store", root, "--run-id", "4"})
+	testing.expect(t, code == 1)
+	_, reason = family_read(root, 4)
+	testing.expect(t, reason != .None)
+}
+
+@(test)
+family_read_falls_back_only_for_a_version_one_run :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fam_store(t, &tmpl)
+	c := new(Fam_Ctx)
+	defer free(c)
+	c.parent_doc, c.child_doc = PARENT_DOC, CHILD_OK_DOC
+	req, kind := parse_request("run", {"--store", root, "--run-id", "9", "parent"})
+	testing.expect(t, kind == .Ok)
+	out: Report
+	code := execute(req, fam_platform(c), context.allocator, &out)
+	testing.expect(t, code == 0)
+	row, reason := family_read(root, 9)
+	testing.expect(t, reason == .None && !row.family && row.terminal == .Succeeded && row.revision > 1)
+	// The singleton status path still works and a family never answers it.
+	_, status_reason := session_read(root, 9)
+	testing.expect(t, status_reason == .None)
+	code = fam_run(c, {"run-child", "--store", root, "--run-id", "10", "parent", "child"})
+	testing.expect(t, code == 0)
+	_, status_reason = session_read(root, 10)
+	testing.expect(t, status_reason != .None)
+	_, reason = family_read(root, 11)
+	testing.expect(t, reason != .None)
+}
+
+@(test)
+family_read_rejects_altered_host_evidence :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fam_store(t, &tmpl)
+	c := new(Fam_Ctx)
+	defer free(c)
+	c.parent_doc, c.child_doc = PARENT_DOC, CHILD_OK_DOC
+	testing.expect(t, fam_run(c, {"run-child", "--store", root, "--run-id", "12", "parent", "child"}) == 0)
+	_, reason := family_read(root, 12)
+	testing.expect(t, reason == .None)
+	// A removed receipt blocks the read. Nothing is repaired by reading.
+	dir := strings.clone_to_cstring(strings.concatenate({root, "/h-000000000000000c"}, context.temp_allocator), context.temp_allocator)
+	path := strings.clone_to_cstring(strings.concatenate({string(dir), "/", FAMILY_FILE_RECEIPT}, context.temp_allocator), context.temp_allocator)
+	testing.expect(t, posix.unlink(path) == .OK)
+	_, reason = family_read(root, 12)
+	testing.expect(t, reason != .None)
+	_, reason = family_read(root, 12)
+	testing.expect(t, reason != .None)
+	// Resume republishes the receipt from the validated history.
+	testing.expect(t, fam_run(c, {"resume-child", "--store", root, "--run-id", "12"}) == 0)
+	_, reason = family_read(root, 12)
+	testing.expect(t, reason == .None)
+	// Altering the immutable child bytes fails the pinned digest on reopen.
+	child_path := strings.clone_to_cstring(strings.concatenate({string(dir), "/", FAMILY_FILE_CHILD}, context.temp_allocator), context.temp_allocator)
+	fd := posix.open(child_path, {.WRONLY})
+	testing.expect(t, fd >= 0)
+	if fd >= 0 {
+		flip := [1]u8{'X'}
+		_ = posix.write(fd, &flip[0], 1)
+		posix.close(fd)
+	}
+	testing.expect(t, fam_run(c, {"resume-child", "--store", root, "--run-id", "12"}) == 1)
+}
+
+@(test)
+family_binding_pins_the_store_and_policy :: proc(t: ^testing.T) {
+	header := fam_header()
+	testing.expect(t, st.family_image_header_valid(header))
+	moved := header
+	moved.pins.inode += 1
+	testing.expect(t, !st.family_image_header_valid(moved))
+	drift := header
+	drift.family.root.limit = 5
+	testing.expect(t, !st.family_image_header_valid(drift))
+	rebound := drift
+	st.family_bind_policy(&rebound.family, rebound.pins)
+	testing.expect(t, st.family_image_header_valid(rebound) && rebound.family.root.identity.policy != header.family.root.identity.policy)
+	testing.expect(t, header.family.child_policy != header.family.root.identity.policy)
+	testing.expect(t, rs.family_header_valid(header.family))
+}

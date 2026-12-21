@@ -187,6 +187,7 @@ Parser :: struct {
 	rt:   [MAX_TRANSITIONS]Raw_Trans,
 	n_rt: int,
 	durable: bool, // accepts the fanoutDecl question member (question.odin)
+	entry:   Entry_Mode, // Seeded accepts a pass entry step
 }
 
 @(private) ROOT_KEYS   := [?]string{"format", "id", "entryStepId", "nodes", "steps", "transitions"}
@@ -201,8 +202,22 @@ plan_compile :: proc(data: []u8, a: mem.Allocator) -> (plan: ^Plan, code: Code) 
 	return compile(data, a, false)
 }
 
+// Same closed grammar as plan_compile, except the entry step may be a pass.
+// Only the versioned family operation seeds that pass with pinned input.
+// Never use this plan with the ordinary scheduler entry points. It does not
+// accept the durable question member.
+plan_compile_seeded :: proc(data: []u8, a: mem.Allocator) -> (plan: ^Plan, code: Code) {
+	return compile(data, a, false, .Seeded)
+}
+
 @(private)
-compile :: proc(data: []u8, a: mem.Allocator, durable: bool) -> (plan: ^Plan, code: Code) {
+Entry_Mode :: enum {
+	Ordinary,
+	Seeded,
+}
+
+@(private)
+compile :: proc(data: []u8, a: mem.Allocator, durable: bool, entry: Entry_Mode = .Ordinary) -> (plan: ^Plan, code: Code) {
 	if len(data) == 0 {
 		return nil, .Invalid_Json
 	}
@@ -231,6 +246,7 @@ compile :: proc(data: []u8, a: mem.Allocator, durable: bool) -> (plan: ^Plan, co
 		d = data,
 		p = p,
 		durable = durable,
+		entry = entry,
 	}
 	if !parse_root(&ps) || !build(&ps) {
 		delete(p.pool, a)
@@ -926,7 +942,7 @@ build :: proc(ps: ^Parser) -> bool {
 	}
 	entry := &p.steps[p.entry]
 	ekind := p.nodes[entry.node].kind
-	if entry.role != .Ordinary || (ekind != .Literal && ekind != .Fail) {
+	if entry.role != .Ordinary || (ekind != .Literal && ekind != .Fail && !(ps.entry == .Seeded && ekind == .Pass)) {
 		return false
 	}
 

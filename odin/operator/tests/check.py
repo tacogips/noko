@@ -67,6 +67,7 @@ ROOT_LIMIT = 65536
 DOCUMENT_GROUP = "local documents (read-only, untrusted output; explicit read authorization)"
 QUOTA_GROUP = "offline quota inspection (one response on stdin; no provider, no model start)"
 GIT_FINAL_GROUP = "local Git finalization (one explicit request, one private local repository, one fixed branch update)"
+FAMILY_GROUP = "local child reservations (one parent call of one child under one private journal; no agent, no provider)"
 LOCAL_GROUP = "local profiles and readiness (this process only; no daemon contacted)"
 KNOWLEDGE_GROUP = "local user notes (one private store directory; no chat, system, index or remote access)"
 RUNTIME_GROUP = "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)"
@@ -469,8 +470,31 @@ ROWS += [
      "private DIR with mode 0700; only put may initialize it; EXPECTED must equal the current version; a repeated DELIVERY replays",
      'noko memory history --store "$DIR" --scope a --key k; noko memory --help'),
 ]
+MEMORY_PRIOR = [r[1] for r in ROWS]
+ROWS += [
+    (FAMILY_GROUP, "noko.workflow.run-child", "run a parent workflow whose second step calls one child workflow",
+     "noko workflow run-child --store ROOT --run-id N [--max-steps K] [--deadline-ms D] PARENT CHILD",
+     ['noko workflow run-child --store "$ROOT" --run-id 7 "$PARENT" "$CHILD"'],
+     "reads PARENT and CHILD once, creates one journal that holds both, starts no agent",
+     "private ROOT; two different noko-local-v1 workflows of pass steps; one call, depth one",
+     'noko workflow validate --file "$PARENT"; noko workflow run-child --help'),
+    (FAMILY_GROUP, "noko.workflow.resume-child", "continue a saved child reservation run",
+     "noko workflow resume-child --store ROOT --run-id N", ['noko workflow resume-child --store "$ROOT" --run-id 7'],
+     "continues the saved journal from its checked prefix; takes no new input, budget or deadline",
+     "private ROOT", 'noko session family 7 --store "$ROOT"; noko workflow resume-child --help'),
+    (FAMILY_GROUP, "noko.workflow.cancel-child", "stop a saved child reservation run",
+     "noko workflow cancel-child --store ROOT --run-id N", ['noko workflow cancel-child --store "$ROOT" --run-id 7'],
+     "commits one root stop that freezes both members",
+     "private ROOT", 'noko session family 7 --store "$ROOT"; noko workflow cancel-child --help'),
+    (FAMILY_GROUP, "noko.session.family", "read the confirmed root and child rows of a saved run",
+     "noko session family N --store ROOT [--output json]", ['noko session family 7 --store "$ROOT" --output json'],
+     "reads the store; at most one root row and one child row", "private ROOT", "itself; noko session family --help"),
+]
 WANT_IDS = [r[1] for r in ROWS]
-check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 79
+check(len(MEMORY_PRIOR) == 79 and MEMORY_PRIOR[:78] == GIT_PRIOR and MEMORY_PRIOR[78] == "noko.memory"
+      and WANT_IDS[:79] == MEMORY_PRIOR and WANT_IDS[79:] == ["noko.workflow.run-child", "noko.workflow.resume-child", "noko.workflow.cancel-child", "noko.session.family"],
+      "the family IDs follow memory, last, and the prior 79 are unchanged")
+check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 83
       and WANT_IDS[:len(RUNTIME_PRIOR)] == RUNTIME_PRIOR and len(RUNTIME_PRIOR) == 75
       and WANT_IDS[:len(SESSION_PRIOR)] == SESSION_PRIOR and len(SESSION_PRIOR) == 76
       and WANT_IDS[:len(GIT_PRIOR)] == GIT_PRIOR and len(GIT_PRIOR) == 78 and WANT_IDS[78] == "noko.memory"
@@ -480,7 +504,7 @@ check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR
       and WANT_IDS[73] == "noko.session.result" and WANT_IDS[74] == "noko.session.events"
       and WANT_IDS[75] == "noko.session.diff"
       and WANT_IDS[76:78] == ["noko.workflow.git-finalize", "noko.workflow.git-finalize.status"],
-      "79 distinct IDs, the prior 76 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff at 75, git finalization at 76 and 77, memory last at 78")
+      "83 distinct IDs, the prior 76 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff at 75, git finalization at 76 and 77, memory at 78, family last at 79 to 82")
 
 
 def block(row):

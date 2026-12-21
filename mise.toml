@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -1233,4 +1233,45 @@ for mode in none speed; do
   (cd "$legacy_src" && odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/noko-legacy-$mode")
   python -B odin/runhost/tests/durable_plan_check.py "$work/noko-$mode" --driver "$work/noko-driver-$mode" --legacy "$work/noko-legacy-$mode"
 done
+'''
+
+[tasks."verify:run-family"]
+description = "Verify local child reservations: package boundaries, focused native suites in both compile modes, and the real debug and speed noko CLIs with deterministic crash cuts in a separate driver build"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/runstore --forbid odin/runhost --forbid odin/operator --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstore --require odin/runstate --forbid odin/runhost --forbid odin/operator --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstate/family_replay --require odin/runstate --require vendor/raven/quint-odin --forbid odin/runstore --forbid odin/runhost --forbid odin/operator --forbid odin/flowapi --forbid odin/cmd
+python -B "$deps" odin/runhost --require odin/runstore --forbid odin/operator --forbid odin/cmd
+python -B "$deps" odin/operator --forbid odin/runstate --forbid odin/runstore --forbid odin/runhost --forbid odin/flowrun --forbid odin/cmd --forbid vendor
+python -B "$deps" tests/operator_consumer --require odin/operator --forbid odin/runstate --forbid odin/runstore --forbid odin/runhost --forbid odin/flowrun --forbid vendor
+.raven/raven quint check odin/runstate/family_model.qnt
+python -B odin/runstate/family_coverage.py
+python -B odin/runstate/family_check.py
+work="$RAVEN_RUN_DIR"
+state_names=runstate.test_family_success_and_replay,runstate.test_family_order_uniqueness_and_stale_claims,runstate.test_family_budget_limit_five_and_six,runstate.test_family_stop_blocks_delivery_and_child_failure,runstate.test_family_deadline_stops_both_members,runstate.test_family_child_failure_prevents_last_step,runstate.test_family_different_child_changes_sink_and_shape_rejections
+store_names=runstore.family_create_selects_reads_and_splits_versions,runstore.family_reopen_cuts_reach_the_committed_sink,runstore.family_orphaned_dispatch_freezes_without_redispatch,runstore.family_rejects_wrong_binding_stale_cursor_and_wrong_plans,runstore.family_rejects_altered_links_records_and_bytes,runstore.family_unknown_publication_resolves_after_reopen
+host_names=runhost.family_parse_is_closed,runhost.family_workflow_ids_are_top_level,runhost.family_receipt_is_canonical,runhost.family_rows_render_bounded_and_explicit,runhost.family_run_reads_back_consumed_success,runhost.family_credit_five_stops_and_six_succeeds,runhost.family_failed_child_fails_the_call,runhost.family_admission_writes_nothing_on_a_bad_pair,runhost.family_read_falls_back_only_for_a_version_one_run,runhost.family_read_rejects_altered_host_evidence,runhost.family_binding_pins_the_store_and_policy
+state_package="$(pwd -P)/odin/runstate"
+store_package="$(pwd -P)/odin/runstore"
+host_package="$(pwd -P)/odin/runhost"
+mkdir "$work/none" "$work/speed"
+for mode in none speed; do
+  odin test odin/runstate -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$state_names" -out:"$work/$mode/runstate"
+  odin test odin/operator -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode/operator"
+  fixture=$(mktemp -d "$work/family-store.XXXXXXXX")
+  mkdir "$fixture/.raven"
+  (cd "$fixture" && odin test "$store_package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$store_names" -out:"$work/$mode/runstore")
+  fixture=$(mktemp -d "$work/family-host.XXXXXXXX")
+  mkdir "$fixture/.raven"
+  (cd "$fixture" && odin test "$host_package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$host_names" -out:"$work/$mode/runhost")
+  odin build tests/operator_consumer -vet -vet-packages:main -o:"$mode" -out:"$work/$mode/consumer"
+  "$work/$mode/consumer"
+  odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator -o:"$mode" -out:"$work/$mode/noko"
+  odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/noko-driver"
+done
+python -B tests/run_family/check.py "$work/none/noko" "$work/speed/noko" "$work/none/noko-driver" "$work/speed/noko-driver"
 '''

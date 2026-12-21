@@ -62,6 +62,7 @@ session_main :: proc(args: []string) -> int {
 	if len(args) >= 1 && args[0] == "diff" {
 		return session_diff_main(args)
 	}
+	if len(args) > 0 && args[0] == "family" {return session_family_main(args)}
 	valid := len(args) == 4 || len(args) == 6
 	if valid {
 		_, id_ok := canonical_run_id(args[1])
