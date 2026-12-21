@@ -20,6 +20,7 @@ usage:
               [--deadline-ms N] [--usage] (--prompt-stdin | -- PROMPT)
   noko --help | -h | ai --help | ai run --help
   noko --version
+  noko ai quota --help  (separate offline command, never starts a model)
 
 options:
   --authorize-launch  required consent to start the local process (flag)

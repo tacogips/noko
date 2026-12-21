@@ -62,9 +62,10 @@ HEADER = (
 )
 FOOTER = ("\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n"
           "      noko config --help, noko environment --help, noko doctor --help, noko work --help, noko work serve --help,\n"
-          "      noko workflow catalog --help, noko workflow serve --catalog --help, noko workflow serve --runtime --help,\n      noko knowledge --help, noko search --help, noko document --help\n")
+          "      noko workflow catalog --help, noko workflow serve --catalog --help, noko workflow serve --runtime --help,\n      noko knowledge --help, noko search --help, noko document --help, noko ai quota --help\n")
 ROOT_LIMIT = 65536
 DOCUMENT_GROUP = "local documents (read-only, untrusted output; explicit read authorization)"
+QUOTA_GROUP = "offline quota inspection (one response on stdin; no provider, no model start)"
 LOCAL_GROUP = "local profiles and readiness (this process only; no daemon contacted)"
 KNOWLEDGE_GROUP = "local user notes (one private store directory; no chat, system, index or remote access)"
 RUNTIME_GROUP = "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)"
@@ -399,11 +400,26 @@ ROWS += [
      "private DIR (0700) and one TOPIC fixed at launch; 64-hex token on stdin, bearer on the one request; workList only",
      'noko work list --store "$DIR" --topic topic:ops --json; noko work serve --help'),
 ]
+RUNTIME_PRIOR_IDS = [r[1] for r in ROWS]
+check(len(RUNTIME_PRIOR_IDS) == 72 and RUNTIME_PRIOR_IDS[:len(PRIOR_IDS)] == PRIOR_IDS
+      and RUNTIME_PRIOR_IDS[68:70] == ["noko.document.detect", "noko.document.convert"]
+      and RUNTIME_PRIOR_IDS[70] == "noko.workflow.serve.runtime" and RUNTIME_PRIOR_IDS[71] == "noko.work.serve",
+      "the prior 72 IDs are frozen in order, documents pinned at 68 and 69, runtime at 70, work service at 71")
+ROWS += [
+    (QUOTA_GROUP, "noko.ai.quota", "inspect one provider quota response from stdin, offline and read-only",
+     "noko ai quota --route ROUTE --source SOURCE < RESPONSE",
+     ['noko ai quota --route kiro --source text < "$RESPONSE"',
+      r"""printf '%s\n' '{"five_hour":{"utilization":0}}' | noko ai quota --route claude --source oauth"""],
+     "reads one bounded response from stdin and writes one JSON line; no file, environment, process or network",
+     "none; the caller asserts the route and source of the response, which grants no model access",
+     "itself; noko ai quota --help"),
+]
 WANT_IDS = [r[1] for r in ROWS]
-check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 72
+check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 73
       and WANT_IDS[:18] == ORIGINAL_IDS and WANT_IDS[68:70] == ["noko.document.detect", "noko.document.convert"]
-      and WANT_IDS[70] == "noko.workflow.serve.runtime" and WANT_IDS[71] == "noko.work.serve",
-      "reference holds distinct IDs, the prior ones first and unchanged, documents pinned at 68 and 69, runtime at 70, work service last at 71")
+      and WANT_IDS[:72] == RUNTIME_PRIOR_IDS and WANT_IDS[70] == "noko.workflow.serve.runtime"
+      and WANT_IDS[71] == "noko.work.serve" and WANT_IDS[72] == "noko.ai.quota",
+      "73 distinct IDs, the prior 72 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota last at 72")
 
 
 def block(row):

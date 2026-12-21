@@ -88,6 +88,8 @@ Operation :: enum u8 {
 	// Serve_Work 71. New entries are only ever appended.
 	Serve_Runtime,
 	Serve_Work,
+	// Appended last so the earlier IDs keep their positions (Ai_Quota 72).
+	Ai_Quota,
 }
 
 Group :: enum u8 {
@@ -104,6 +106,7 @@ Group :: enum u8 {
 	Document,
 	Runtime,
 	Work_Service,
+	Quota,
 }
 
 Effect :: enum u8 {
@@ -170,6 +173,7 @@ GROUP_TITLES := [Group]string {
 	.Document = "local documents (read-only, untrusted output; explicit read authorization)",
 	.Runtime  = "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)",
 	.Work_Service = "local work list over loopback GraphQL",
+	.Quota    = "offline quota inspection (one response on stdin; no provider, no model start)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -665,6 +669,15 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store, .Listens}, effect_in = "binds 127.0.0.1 only; reads one committed snapshot of the one named topic once; never writes, creates or launches", grant = .Loopback,
 		condition = "private DIR (0700) and one TOPIC fixed at launch; 64-hex token on stdin, bearer on the one request; workList only",
 		offline = `noko work list --store "$DIR" --topic topic:ops --json; noko work serve --help`, limit = "one request, 60 seconds, first 6 rows, 64 KiB response", result = .Stream,
+	},
+	.Ai_Quota = {
+		op = .Ai_Quota, id = "noko.ai.quota", group = .Quota, label = "inspect one provider quota response from stdin, offline and read-only",
+		syntax = "noko ai quota --route ROUTE --source SOURCE < RESPONSE",
+		example = `noko ai quota --route kiro --source text < "$RESPONSE"`,
+		example2 = `printf '%s\n' '{"five_hour":{"utilization":0}}' | noko ai quota --route claude --source oauth`,
+		effect = {.Reads_Local}, effect_in = "reads one bounded response from stdin and writes one JSON line; no file, environment, process or network", grant = .None,
+		condition = "none; the caller asserts the route and source of the response, which grants no model access",
+		offline = "itself; noko ai quota --help", limit = "65536 bytes, 10000 ms to read, results older than 300000 ms are stale", result = .Json,
 	},
 }
 

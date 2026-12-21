@@ -83,13 +83,15 @@ WANT :: [?]string {
 	"noko.document.convert",
 	"noko.workflow.serve.runtime",
 	"noko.work.serve",
+	"noko.ai.quota",
 }
 
-// Pinned ordinals: the document operations keep 68 and 69; runtime is 70 and
-// the work list host is 71, last.
+// Pinned ordinals: the document operations keep 68 and 69; runtime is 70,
+// the work list host is 71 and quota is 72, last.
 DOCUMENT_BASE :: 68
 RUNTIME_ORDINAL :: 70
 WORK_SERVICE_ORDINAL :: 71
+QUOTA_ORDINAL :: 72
 
 // The fourteen catalog verbs, written here independently of the registry.
 CATALOG_VERBS :: [14]string{"init", "import", "update", "restore", "delete", "list", "versions", "show", "export", "compare", "receipt", "inspect", "validate", "run"}
@@ -166,13 +168,16 @@ main :: proc() {
 	rt, rt_ok := operator.at(RUNTIME_ORDINAL)
 	expect(rt_ok && rt.id == "noko.workflow.serve.runtime" && rt.group == .Runtime && rt.grant == .Loopback, "runtime entry at %d", RUNTIME_ORDINAL)
 	expect(rt_ok && rt.effect == {.Reads_Store, .Listens} && int(rt.op) == RUNTIME_ORDINAL, "runtime effects or ordinal")
-	expect(want[RUNTIME_ORDINAL] == "noko.workflow.serve.runtime", "runtime ID is not at its ordinal")
+	expect(want[RUNTIME_ORDINAL] == "noko.workflow.serve.runtime", "runtime ID is not at its pinned ordinal")
 	ws, ws_ok := operator.at(WORK_SERVICE_ORDINAL)
 	expect(ws_ok && ws.id == "noko.work.serve" && ws.group == .Work_Service && ws.grant == .Loopback, "work service entry at %d", WORK_SERVICE_ORDINAL)
 	expect(ws_ok && ws.effect == {.Reads_Store, .Listens} && int(ws.op) == WORK_SERVICE_ORDINAL, "work service effects or ordinal")
 	expect(ws_ok && ws.syntax == "noko work serve --store ROOT --topic TOPIC --once", "work service syntax")
-	expect(want[len(want) - 1] == "noko.work.serve" && len(want) == WORK_SERVICE_ORDINAL + 1, "work service ID is not last")
+	expect(want[WORK_SERVICE_ORDINAL] == "noko.work.serve", "work service ID is not at its pinned ordinal")
 	expect(operator.group_title(.Work_Service) == "local work list over loopback GraphQL", "work service group title")
+	q, q_ok := operator.at(QUOTA_ORDINAL)
+	expect(q_ok && q.id == "noko.ai.quota" && q.group == .Quota && q.grant == .None && int(q.op) == QUOTA_ORDINAL, "quota entry at %d", QUOTA_ORDINAL)
+	expect(want[len(want) - 1] == "noko.ai.quota" && len(want) == QUOTA_ORDINAL + 1, "quota ID is not last")
 	expect(operator.group_title(.Runtime) == "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)", "runtime group title")
 	size := operator.root_size()
 	expect(size > 0 && size <= ROOT_LIMIT, "root index %d bytes exceeds %d", size, ROOT_LIMIT)

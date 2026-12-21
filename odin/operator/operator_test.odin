@@ -75,7 +75,7 @@ DOCUMENT_REFERENCE := [2]string {
 	"noko.document.convert",
 }
 
-// Runtime host, appended last after the document operations.
+// Runtime host, appended after the document operations.
 @(private, rodata)
 RUNTIME_REFERENCE := [1]string {
 	"noko.workflow.serve.runtime",
@@ -87,15 +87,47 @@ WORK_SERVICE_REFERENCE := [1]string {
 	"noko.work.serve",
 }
 
+// Offline quota inspection, appended last after the work list host.
+@(private, rodata)
+QUOTA_REFERENCE := [1]string {
+	"noko.ai.quota",
+}
+
 // Pinned ordinals: the document operations keep 68 and 69, runtime is 70,
-// the work list host is 71.
+// the work list host is 71, quota is 72.
 DOCUMENT_BASE :: 68
 RUNTIME_BASE :: 70
 WORK_SERVICE_BASE :: 71
+QUOTA_BASE :: 72
 
 @(private)
 total :: proc() -> int {
-	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE)
+	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE) + len(QUOTA_REFERENCE)
+}
+
+@(test)
+quota_operation_is_offline_and_reads_stdin_only :: proc(t: ^testing.T) {
+	e, ok := lookup("noko.ai.quota")
+	testing.expect(t, ok)
+	testing.expect_value(t, e.group, Group.Quota)
+	testing.expect_value(t, e.effect, Effects{.Reads_Local})
+	testing.expect_value(t, e.grant, Grant.None)
+	testing.expect_value(t, e.result, Result.Json)
+	testing.expect_value(t, int(e.op), QUOTA_BASE)
+	testing.expect_value(t, int(e.op), total() - 1)
+	testing.expect_value(t, e.syntax, "noko ai quota --route ROUTE --source SOURCE < RESPONSE")
+	testing.expect(t, strings.contains(e.offline, "noko ai quota --help"))
+	testing.expect(t, strings.contains(e.limit, "65536"))
+	// The document projection never claims it.
+	testing.expect_value(t, document_count(), len(DOCUMENT_REFERENCE))
+	run, rok := lookup("noko.ai.run")
+	testing.expect(t, rok && run.grant == .Launch && int(run.op) == 14)
+	block: [4096]u8
+	out, bok := render_operation("noko.ai.quota", block[:])
+	root: [65536]u8
+	text, rok2 := render_root(root[:])
+	testing.expect(t, bok && rok2 && strings.contains(string(text), string(out)))
+	testing.expect(t, strings.contains(string(text), "noko ai quota --help"))
 }
 
 @(private)
@@ -103,7 +135,7 @@ reference_id :: proc(i: int) -> string {
 	offset := i
 	for group in ([][]string{
 		REFERENCE[:], LOCAL_REFERENCE[:], WORK_REFERENCE[:], CATALOG_REFERENCE[:],
-		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:],
+		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:],
 	}) {
 		if offset < len(group) {return group[offset]}
 		offset -= len(group)
@@ -195,11 +227,13 @@ CATALOG_REFERENCE := [15]string {
 @(test)
 reference_count_matches_parts :: proc(t: ^testing.T) {
 	testing.expect_value(t, REFERENCE_COUNT, len(REFERENCE) + len(LOCAL_REFERENCE) + len(WORK_REFERENCE) + len(CATALOG_REFERENCE))
-	testing.expect_value(t, count(), 72)
+	testing.expect_value(t, count(), 73)
+	testing.expect_value(t, count(), total())
 	testing.expect_value(t, int(Operation.Serve_Work), WORK_SERVICE_BASE)
 	testing.expect_value(t, int(Operation.Document_Detect), 68)
 	testing.expect_value(t, int(Operation.Document_Convert), 69)
 	testing.expect_value(t, int(Operation.Serve_Runtime), RUNTIME_BASE)
+	testing.expect_value(t, int(Operation.Ai_Quota), QUOTA_BASE)
 }
 
 @(test)
@@ -218,7 +252,7 @@ runtime_operation_is_a_loopback_read_with_exact_text :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(text, "\nlocal workflow runtime (one loopback GraphQL read of one saved run; no launch, no write):\n  noko.workflow.serve.runtime  "))
 	testing.expect(t, strings.contains(text, "\n  RUNTIME  N is the run id, ROOT a private store; token and bearer as for --catalog\n"))
 	testing.expect(t, strings.contains(text, "noko workflow serve --catalog --help, noko workflow serve --runtime --help,\n"))
-	// The runtime group follows the documents and the work list host is last.
+	// The runtime group follows the documents and the work list host follows the runtime.
 	testing.expect(t, strings.index(text, "noko.workflow.serve.runtime  ") > strings.index(text, "noko.document.convert  "))
 	// The work list host, appended at 71 with its own group, grant and exact text.
 	w, wok := lookup(WORK_SERVICE_REFERENCE[0])
@@ -233,6 +267,8 @@ runtime_operation_is_a_loopback_read_with_exact_text :: proc(t: ^testing.T) {
 	testing.expect(t, strings.index(text, "noko.work.serve  ") > strings.index(text, "noko.workflow.serve.runtime  "))
 	testing.expect(t, strings.contains(text, "noko work --help, noko work serve --help,\n"))
 	testing.expect(t, strings.contains(w.offline, "noko work list --store"))
+	// The quota group is last, after the work list host.
+	testing.expect(t, strings.index(text, "noko.ai.quota  ") > strings.index(text, "noko.work.serve  "))
 }
 
 // Each catalog entry is built from the shared descriptor of the same verb, so
