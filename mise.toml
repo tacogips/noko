@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -270,6 +270,37 @@ python -B odin/operator/tests/check.py .raven/bin/noko
 # catalog example runs against a private fixture through the real CLI.
 python -B odin/catalog/check_link.py .raven/bin/noko
 python -B odin/catalog/check_cli.py "$PWD/.raven/bin/noko"
+'''
+
+[tasks."verify:graphql-runtime"]
+description = "Verify noko workflow serve --runtime: one-read session wrapper (Lean, Quint replay, off-by-one controls), native tests, and real loopback acceptance against checked and optimized executables"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/cmd/noko --require odin/runtimesession --require odin/runhost --require odin/flowapi --require odin/operator
+work="$RAVEN_RUN_DIR"
+package="$(pwd -P)/odin/runhost"
+# The wrapper package: boundary, Lean, native tests, Quint, replay and mutation controls.
+python -B odin/runtimesession/check.py
+# Native tests of the host and the shared receipt projection, each with an exact count so a
+# renamed or filtered test cannot pass silently.
+for mode in none speed; do
+  fixture=$(mktemp -d "$work/runhost-fixture.XXXXXXXX")
+  mkdir "$fixture/.raven"
+  out=$(cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES=runhost.session_status_projects_only_id_revision_and_cause -out:"$work/runhost-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 1 tests?"
+  names=main.runtime_help_matches_the_independent_oracle,main.runtime_serve_parse_accepts_only_the_exact_form,main.runtime_serve_identify_needs_the_launch_bearer_and_wrapper_acceptance,main.runtime_group_is_registered_and_pinned,main.confirmed_nonterminal_receipt_has_null_terminal,main.confirmed_terminal_receipt_exposes_only_the_cause,main.unavailable_receipt_is_a_resolver_error_with_null_data,main.rejected_requests_perform_no_read,main.malformed_oversized_and_variable_bodies_perform_no_read,main.foreign_principal_and_missing_identity_perform_no_read,main.at_most_one_read_per_session,main.allocation_failure_never_reports_a_receipt,main.limits_allow_exactly_one_root_field
+  out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 13 tests"
+  mkdir "$work/$mode"
+  odin build odin/cmd/noko -vet -vet-packages:main,operator,runtimesession -o:"$mode" -out:"$work/$mode/noko"
+done
+# Real executables over real private stores and ephemeral loopback sockets.
+python -B tests/graphql_runtime/check.py "$work/none/noko" "$work/speed/noko"
 '''
 
 [tasks."verify:work-operator"]

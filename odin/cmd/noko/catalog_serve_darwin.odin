@@ -87,7 +87,7 @@ serve_on_sigterm :: proc "c" (sig: c.int) { serve_exit(143) }
 serve_on_sigalrm :: proc "c" (sig: c.int) { serve_exit(124) }
 
 // Handlers use only _exit; the kernel releases descriptors on those paths.
-@(private="file")
+// Shared with the runtime host, which has the same signal and deadline contract.
 catalog_serve_signals :: proc() -> bool {
  SIG_IGN :: uintptr(1)
  ign := Sigaction{handler = SIG_IGN}
@@ -148,7 +148,6 @@ Catalog_Serve :: struct {
  authority_len: int,
 }
 
-@(private="file")
 catalog_serve_fold_equal :: proc(name, lower: string) -> bool {
  if len(name) != len(lower) { return false }
  for i in 0..<len(name) {
@@ -161,28 +160,33 @@ catalog_serve_fold_equal :: proc(name, lower: string) -> bool {
 
 // Exactly one Authorization header `Bearer <token>`, exactly one Host header
 // equal to the bound loopback authority, constant-time token comparison.
-// The principal is the host-owned caller, never request supplied.
-catalog_serve_identify :: proc(ctx: rawptr, headers: []transport.Header, arena: mem.Allocator) -> (rawptr, bool) {
- serve := cast(^Catalog_Serve)ctx
- if serve == nil || serve.server.caller == nil || serve.authority_len == 0 { return nil, false }
+// Shared by the catalog and runtime hosts: one contract, one implementation.
+serve_bearer_ok :: proc(headers: []transport.Header, authority: string, token: ^[CATALOG_SERVE_TOKEN_BYTES]u8) -> bool {
+ if len(authority) == 0 { return false }
  auth_count, host_count := 0, 0
  value, host: string
  for header in headers {
   if catalog_serve_fold_equal(header.name, "authorization") { auth_count += 1; value = header.value }
   else if catalog_serve_fold_equal(header.name, "host") { host_count += 1; host = header.value }
  }
- if auth_count != 1 || host_count != 1 || host != string(serve.authority[:serve.authority_len]) { return nil, false }
+ if auth_count != 1 || host_count != 1 || host != authority { return false }
  for len(value) > 0 && (value[0] == ' ' || value[0] == '\t') { value = value[1:] }
  for len(value) > 0 && (value[len(value)-1] == ' ' || value[len(value)-1] == '\t') { value = value[:len(value)-1] }
- if len(value) != 7 + CATALOG_SERVE_TOKEN_BYTES || value[:7] != "Bearer " { return nil, false }
+ if len(value) != 7 + CATALOG_SERVE_TOKEN_BYTES || value[:7] != "Bearer " { return false }
  diff: u8
- for i in 0..<CATALOG_SERVE_TOKEN_BYTES { diff |= value[7+i] ~ serve.token[i] }
- if diff != 0 { return nil, false }
+ for i in 0..<CATALOG_SERVE_TOKEN_BYTES { diff |= value[7+i] ~ token[i] }
+ return diff == 0
+}
+
+// The principal is the host-owned caller, never request supplied.
+catalog_serve_identify :: proc(ctx: rawptr, headers: []transport.Header, arena: mem.Allocator) -> (rawptr, bool) {
+ serve := cast(^Catalog_Serve)ctx
+ if serve == nil || serve.server.caller == nil || serve.authority_len == 0 { return nil, false }
+ if !serve_bearer_ok(headers, string(serve.authority[:serve.authority_len]), &serve.token) { return nil, false }
  return rawptr(serve.server.caller), true
 }
 
 // Exactly 64 lowercase hex characters, one LF, then EOF; never a terminal.
-@(private="file")
 catalog_serve_secret :: proc(out: ^[CATALOG_SERVE_TOKEN_BYTES]u8) -> bool {
  if serve_isatty(0) != 0 { return false }
  stage: [CATALOG_SERVE_TOKEN_BYTES + 2]u8
@@ -207,7 +211,6 @@ catalog_serve_secret :: proc(out: ^[CATALOG_SERVE_TOKEN_BYTES]u8) -> bool {
  return true
 }
 
-@(private="file")
 catalog_serve_fail :: proc(text: string, code: int) -> int {
  _ = pdfcli.write_all(.Err, "noko: workflow serve: ")
  _ = pdfcli.write_all(.Err, text)
@@ -227,8 +230,24 @@ catalog_serve_main :: proc(tail: []string) -> int {
  if help { return 0 if pdfcli.write_all(.Out, CATALOG_SERVE_HELP) else 1 }
  start := time.tick_now()
  if !catalog_serve_signals() { return catalog_serve_fail("signal", 1) }
- _ = serve_alarm(61) // backstop for blocking reads; the loop enforces 60 seconds
+ catalog_serve_arm_backstop()
  return catalog_serve_run(opts, start)
+}
+
+// The hard alarm behind blocking reads; the loop enforces the 60 second lifetime.
+catalog_serve_arm_backstop :: proc() { _ = serve_alarm(61) }
+
+Serve_Wait :: enum u8 { Ready, Idle, Expired, Failed }
+
+// One bounded wait for a connection: the lifetime check, then a poll slice.
+// Shared by both hosts so their deadline and accept behavior cannot drift.
+catalog_serve_wait :: proc(listener: net.TCP_Socket, start: time.Tick) -> Serve_Wait {
+ if i64(time.tick_since(start)) >= CATALOG_SERVE_RUN_NS { return .Expired }
+ pfd := Pollfd{fd = c.int(listener), events = 1}
+ ready := serve_poll(&pfd, 1, CATALOG_SERVE_POLL_MS)
+ if ready < 0 { return .Idle if serve_errno_loc()^ == 4 else .Failed }
+ if ready == 0 { return .Idle }
+ return .Ready if pfd.revents & 1 != 0 else .Failed
 }
 
 @(private="file")
@@ -263,12 +282,12 @@ catalog_serve_run :: proc(opts: Catalog_Serve_Options, start: time.Tick) -> int 
  if opts.once { attempts = 1 }
  code := 0
  for served := 0; served < attempts; {
-  if i64(time.tick_since(start)) >= CATALOG_SERVE_RUN_NS { return 124 }
-  pfd := Pollfd{fd = c.int(listener), events = 1}
-  ready := serve_poll(&pfd, 1, CATALOG_SERVE_POLL_MS)
-  if ready < 0 { if serve_errno_loc()^ == 4 { continue }; return catalog_serve_fail("accept", 1) }
-  if ready == 0 { continue }
-  if pfd.revents & 1 == 0 { return catalog_serve_fail("accept", 1) }
+  switch catalog_serve_wait(listener, start) {
+  case .Expired: return 124
+  case .Failed: return catalog_serve_fail("accept", 1)
+  case .Idle: continue
+  case .Ready:
+  }
   _, serr := transport.serve_one_with_executor(listener, catalog_server_execute_proc, rawptr(&serve.server), catalog_serve_identify, rawptr(&serve), limits, context.allocator)
   if serr != .None && serr != .Io { return catalog_serve_fail("serve", 1) }
   code = 1 if serr == .Io else 0

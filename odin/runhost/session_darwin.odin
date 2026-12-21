@@ -23,13 +23,14 @@ session_main :: proc(args: []string) -> int {
 		_ = fr.native_write(.Err, "noko session: error: confirmed receipt unavailable\n")
 		return 1
 	}
+	status := session_status(receipt)
 	header, _, _, _ := decode_binding(receipt.binding[:])
 	storage: [1 << 17]u8
 	b := Builder{buf = storage[:], ok = true}
 	if len(args) == 6 {bput(&b, "{\"session\":{\"sessionId\":\"")} else {bput(&b, "sessionId: ")}
-	bput_u64(&b, receipt.run_id)
+	bput_u64(&b, status.session_id)
 	if len(args) == 6 {bput(&b, "\",\"revision\":\"")} else {bput(&b, "\nrevision: ")}
-	bput_u64(&b, receipt.revision)
+	bput_u64(&b, status.revision)
 	if len(args) == 6 {bput(&b, "\",\"definition\":\"")} else {bput(&b, "\ndefinition: ")}
 	bput_hex32(&b, header.identity.definition)
 	if len(args) == 6 {bput(&b, "\",\"policy\":\"")} else {bput(&b, "\npolicy: ")}
@@ -37,7 +38,7 @@ session_main :: proc(args: []string) -> int {
 	if len(args) == 6 {bput(&b, "\",\"digest\":\"")} else {bput(&b, "\ndigest: ")}
 	bput_hex32(&b, receipt.chain)
 	if len(args) == 6 {bput(&b, "\",\"terminal\":" )} else {bput(&b, "\nterminal: ")}
-	if receipt.terminal.cause == .None {bput(&b, "null")} else {bput_terminal(&b, receipt.terminal, false)}
+	if !status.terminal {bput(&b, "null")} else {bput_terminal(&b, receipt.terminal, false)}
 	if len(args) == 6 {bput(&b, "}}")}
 	bput(&b, "\n")
 	if !b.ok || !fr.native_write(.Out, string(storage[:b.n])) {

@@ -44,6 +44,7 @@ HEADER :: "noko: shipped operations (noko --help | noko -h)\n" +
 	"         FILE operands need NOKO_CATALOG_PROJECT or its _FD in the same mode; $KEY is 32 hex, $HEAD and $OLD are AUTHORITY/ID/N\n" +
 	"  SCOPE  --store ABS --library L --notebook B (--topic T | --topicless); ABS is a private (0700) store directory, no links\n" +
 	"  CONSENT  --confirm VERB user ID L B (topic T|topicless) V R [PEER P] equal to the command; V the store version, R the note revision\n" +
+	"  RUNTIME  N is the run id, ROOT a private store; token and bearer as for --catalog\n" +
 	"  Durable runs may seal one distinct --allow-model with an explicit base model;\n" +
 	"  repeat the matching GRANT on resume to launch. Model set needs the current\n" +
 	"  revision and a sealed model, and never authorizes launch or redirects running work.\n" +
@@ -87,7 +88,7 @@ render_all :: proc "contextless" (w: ^Writer) {
 		}
 		render_entry(w, e)
 	}
-	put(w, "\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n      noko config --help, noko environment --help, noko doctor --help, noko work --help,\n      noko workflow catalog --help, noko workflow serve --catalog --help,\n      noko knowledge --help, noko search --help, noko document --help\n")
+	put(w, "\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n      noko config --help, noko environment --help, noko doctor --help, noko work --help,\n      noko workflow catalog --help, noko workflow serve --catalog --help, noko workflow serve --runtime --help,\n      noko knowledge --help, noko search --help, noko document --help\n")
 }
 
 // Renders one operation block, the same text as its block in the root index, into

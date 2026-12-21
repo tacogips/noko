@@ -49,6 +49,7 @@ HEADER = (
     "         FILE operands need NOKO_CATALOG_PROJECT or its _FD in the same mode; $KEY is 32 hex, $HEAD and $OLD are AUTHORITY/ID/N\n"
     "  SCOPE  --store ABS --library L --notebook B (--topic T | --topicless); ABS is a private (0700) store directory, no links\n"
     "  CONSENT  --confirm VERB user ID L B (topic T|topicless) V R [PEER P] equal to the command; V the store version, R the note revision\n"
+    "  RUNTIME  N is the run id, ROOT a private store; token and bearer as for --catalog\n"
     "  Durable runs may seal one distinct --allow-model with an explicit base model;\n"
     "  repeat the matching GRANT on resume to launch. Model set needs the current\n"
     "  revision and a sealed model, and never authorizes launch or redirects running work.\n"
@@ -61,12 +62,13 @@ HEADER = (
 )
 FOOTER = ("\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n"
           "      noko config --help, noko environment --help, noko doctor --help, noko work --help,\n"
-          "      noko workflow catalog --help, noko workflow serve --catalog --help,\n      noko knowledge --help, noko search --help, noko document --help\n")
+          "      noko workflow catalog --help, noko workflow serve --catalog --help, noko workflow serve --runtime --help,\n      noko knowledge --help, noko search --help, noko document --help\n")
 ROOT_LIMIT = 65536
 DOCUMENT_GROUP = "local documents (read-only, untrusted output; explicit read authorization)"
 LOCAL_GROUP = "local profiles and readiness (this process only; no daemon contacted)"
 KNOWLEDGE_GROUP = "local user notes (one private store directory; no chat, system, index or remote access)"
-SEARCH_GROUP = "local search (committed stores you name; no network, no writes)"
+RUNTIME_GROUP = "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)"
+SEARCH_GROUP ="local search (committed stores you name; no network, no writes)"
 
 # group, id, label, syntax, examples, effect, auth, offline
 ROWS = [
@@ -382,10 +384,19 @@ ROWS += [
      "reads each LEAF inside DIR and prints bounded Markdown as untrusted data, never executes it", AUTH,
      'noko document detect --authorize-read --directory "$DIR" --file report.csv; noko document convert --help'),
 ]
+ROWS += [
+    (RUNTIME_GROUP, "noko.workflow.serve.runtime", "serve one confirmed session receipt over loopback GraphQL",
+     "noko workflow serve --runtime N --store ROOT --once",
+     ['noko workflow serve --runtime 7 --store "$ROOT" --once < "$TOKEN"'],
+     "binds 127.0.0.1 only; reads one saved run's confirmed receipt once; never launches or writes",
+     "private ROOT; 64-hex token on stdin, bearer on the one request; sessionStatus only",
+     'noko session status 7 --store "$ROOT" --output json; noko workflow serve --runtime --help'),
+]
 WANT_IDS = [r[1] for r in ROWS]
-check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 70
-      and WANT_IDS[:18] == ORIGINAL_IDS and WANT_IDS[-2:] == ["noko.document.detect", "noko.document.convert"],
-      "reference holds distinct IDs, the prior ones first and unchanged, then the two document operations")
+check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 71
+      and WANT_IDS[:18] == ORIGINAL_IDS and WANT_IDS[68:70] == ["noko.document.detect", "noko.document.convert"]
+      and WANT_IDS[70] == "noko.workflow.serve.runtime",
+      "reference holds distinct IDs, the prior ones first and unchanged, documents pinned at 68 and 69, runtime last at 70")
 
 
 def block(row):

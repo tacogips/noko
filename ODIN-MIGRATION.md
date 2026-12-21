@@ -321,7 +321,8 @@ does neither. Both workflow commands still verify the proof independently.
 
 ## Integrated catalog, launch profiles and the SQLite link
 
-`noko --help` (or `-h`) now lists 70 operations. The first 41 keep their
+`noko --help` (or `-h`) lists 71 operations: these 70 and the runtime host
+described in the next section. The first 41 keep their
 order and stable IDs (18 original, `noko.pdf.outline`, nine local profile and
 readiness operations, 13 work board operations). Fifteen follow in a
 `local workflow catalog` group: `noko.workflow.catalog.VERB` for each of the
@@ -373,6 +374,36 @@ The CLI now supports the local work board (`noko work`), user notes
 (`noko knowledge`) and lexical search (`noko search`). Search uses Hako over
 explicitly selected stores, including work board tasks and comments. See
 `odin/searchcli/execute_darwin.odin` for the implementation.
+
+## Reading one confirmed session over GraphQL
+
+`noko --help` now lists 71 operations. The document operations keep ordinals 68
+and 69; `noko.workflow.serve.runtime` is the last one (70), in its own
+`local workflow runtime` group, with a `RUNTIME` line in the key and its help
+command in the footer.
+
+    noko workflow serve --runtime N --store ROOT --once < "$TOKEN"
+    noko workflow serve --runtime --help
+
+This is the first R6 increment of [the runtime plan](docs/migration/graphql-runtime.md).
+One loopback listener, bound to 127.0.0.1 on an ephemeral port, grants one
+authenticated read of the run `N` in the private store `ROOT`. The
+argument order and `--once` are required; mixed modes, duplicates and invalid
+operands exit 2 before stdin is read. stdin carries 64 lowercase hex characters
+and one LF, then EOF; the request sends them as `Authorization: Bearer ...`.
+On success stdout receives `http://127.0.0.1:PORT/graphql` and one request is
+served within 60 seconds. The only query root is `sessionStatus`:
+
+    { sessionStatus { sessionId revision terminal { cause } } }
+
+`sessionId` and `revision` are decimal strings equal to
+`noko session status N --store ROOT --output json`; `terminal` is null for a
+confirmed nonterminal receipt, otherwise its CLI cause. The host never creates,
+repairs, resumes, launches or writes a run. A missing, denied, corrupt or stale
+receipt returns the `RESOLVER` error with null data, the equivalent of the CLI's
+exit 1 for an unavailable receipt. The one-read bound lives in the pure
+`odin/runtimesession` wrapper over `flowapi.Session`, which is unchanged.
+Verify with `mise run --jobs 1 verify:graphql-runtime` (also part of `mise run test`).
 
 ## Capability audit and remaining work
 

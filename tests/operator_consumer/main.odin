@@ -81,7 +81,12 @@ WANT :: [?]string {
 	"noko.search",
 	"noko.document.detect",
 	"noko.document.convert",
+	"noko.workflow.serve.runtime",
 }
+
+// Pinned ordinals: the document operations keep 68 and 69; runtime is 70, last.
+DOCUMENT_BASE :: 68
+RUNTIME_ORDINAL :: 70
 
 // The fourteen catalog verbs, written here independently of the registry.
 CATALOG_VERBS :: [14]string{"init", "import", "update", "restore", "delete", "list", "versions", "show", "export", "compare", "receipt", "inspect", "validate", "run"}
@@ -146,15 +151,20 @@ main :: proc() {
 	again, _ := operator.at(0)
 	expect(again.id == want[0], "entry copy aliased the table")
 
-	// The document operations are exactly the catalog's, in the catalog's order, at the tail.
-	first := operator.count() - catalog.count()
+	// The document operations are exactly the catalog's, in the catalog's order, at the pinned base.
+	first := DOCUMENT_BASE
 	for i in 0 ..< catalog.count() {
 		d, dok := catalog.at(i)
 		pe, eok := operator.at(first + i)
 		expect(dok && eok && pe.id == d.id && pe.syntax == d.syntax && pe.condition == d.authorization, "catalog %d not projected", i)
 		expect(eok && pe.effect == {.Reads_Local} && pe.grant == .Read_Directory && pe.group == .Document, "document grant or effect of %q", d.id)
-		expect(first + i == len(want) - catalog.count() + i, "catalog %d is not at the tail", i)
+		expect(first + i == 68 + i && want[first + i] == d.id, "catalog %d is not at its pinned ordinal", i)
 	}
+	rt, rt_ok := operator.at(RUNTIME_ORDINAL)
+	expect(rt_ok && rt.id == "noko.workflow.serve.runtime" && rt.group == .Runtime && rt.grant == .Loopback, "runtime entry at %d", RUNTIME_ORDINAL)
+	expect(rt_ok && rt.effect == {.Reads_Store, .Listens} && int(rt.op) == RUNTIME_ORDINAL, "runtime effects or ordinal")
+	expect(want[len(want) - 1] == "noko.workflow.serve.runtime" && len(want) == RUNTIME_ORDINAL + 1, "runtime ID is not last")
+	expect(operator.group_title(.Runtime) == "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)", "runtime group title")
 	size := operator.root_size()
 	expect(size > 0 && size <= ROOT_LIMIT, "root index %d bytes exceeds %d", size, ROOT_LIMIT)
 	buf := make([]u8, size)

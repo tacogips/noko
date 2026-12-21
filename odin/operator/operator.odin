@@ -84,6 +84,8 @@ Operation :: enum u8 {
 	// Projected from odin/connectors/catalog; never listed in TABLE.
 	Document_Detect,
 	Document_Convert,
+	// Pinned ordinals: Document_Detect 68, Document_Convert 69, Serve_Runtime 70.
+	Serve_Runtime,
 }
 
 Group :: enum u8 {
@@ -98,6 +100,7 @@ Group :: enum u8 {
 	Knowledge,
 	Search,
 	Document,
+	Runtime,
 }
 
 Effect :: enum u8 {
@@ -162,6 +165,7 @@ GROUP_TITLES := [Group]string {
 	.Knowledge = "local user notes (one private store directory; no chat, system, index or remote access)",
 	.Search   = "local search (committed stores you name; no network, no writes)",
 	.Document = "local documents (read-only, untrusted output; explicit read authorization)",
+	.Runtime  = "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -644,6 +648,13 @@ TABLE := #partial [Operation]Entry {
 		condition = "private BOARD and KNOWLEDGE directories, exactly one binding per source the scope needs",
 		offline = "itself; noko search --help", limit = "query 1..4096 bytes, limit 1..50, local lexical coverage only", result = .Report,
 	},
+	.Serve_Runtime = {
+		op = .Serve_Runtime, id = "noko.workflow.serve.runtime", group = .Runtime, label = "serve one confirmed session receipt over loopback GraphQL",
+		syntax = "noko workflow serve --runtime N --store ROOT --once", example = `noko workflow serve --runtime 7 --store "$ROOT" --once < "$TOKEN"`,
+		effect = {.Reads_Store, .Listens}, effect_in = "binds 127.0.0.1 only; reads one saved run's confirmed receipt once; never launches or writes", grant = .Loopback,
+		condition = "private ROOT; 64-hex token on stdin, bearer on the one request; sessionStatus only",
+		offline = `noko session status 7 --store "$ROOT" --output json; noko workflow serve --runtime --help`, limit = "one request, 60 seconds, 64 KiB response", result = .Stream,
+	},
 }
 
 // Number of shipped entries.
@@ -659,7 +670,7 @@ at :: proc "contextless" (index: int) -> (e: Entry, ok: bool) {
 		return {}, false
 	}
 	op := Operation(index)
-	if op >= .Document_Detect {
+	if op >= .Document_Detect && op <= .Document_Convert {
 		return project(op, index - int(Operation.Document_Detect))
 	}
 	return TABLE[op], true

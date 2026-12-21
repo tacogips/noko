@@ -58,6 +58,26 @@ session_open_file :: proc(dir: i32, name: string, device: u64, dst: []u8) -> (fd
  return fd, .None
 }
 
+// The confirmed-receipt decision shared by `noko session status` and the
+// runtime GraphQL host: a receipt is confirmed only when session_read accepts
+// it, and this projection is the only data either surface derives from it.
+// `terminal` is false for a confirmed nonterminal head; otherwise `cause` is
+// the static CLI cause name. Nothing here depends on request or store bytes.
+Session_Status :: struct {
+ session_id, revision: u64,
+ terminal: bool,
+ cause: string,
+}
+
+session_status :: proc(receipt: Receipt_Data) -> Session_Status {
+ status := Session_Status{session_id = receipt.run_id, revision = receipt.revision}
+ if receipt.terminal.cause != .None {
+  status.terminal = true
+  status.cause = cause_name(receipt.terminal.cause)
+ }
+ return status
+}
+
 // Read a receipt only when it identifies the selected committed journal.
 session_read :: proc(root: string, id: u64) -> (projection: Receipt_Data, reason: st.Reason) {
  if id == 0 {return {}, .Invalid}

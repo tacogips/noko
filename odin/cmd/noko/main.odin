@@ -61,6 +61,9 @@ main :: proc() {
 		for arg in args[3:] {
 			if arg == "--catalog" { os.exit(catalog_serve_main(args[3:])) }
 		}
+		// A leading --runtime selects the one-read runtime host; its tail is
+		// validated there and invalid forms exit 2 before stdin or bind.
+		if len(args) >= 4 && args[3] == "--runtime" { os.exit(runtime_serve_main(args[3:])) }
 		os.exit(flowapi.process_main(args[3:]))
 	}
 	// Durable verbs branch before the workflow fallback: status/cancel/

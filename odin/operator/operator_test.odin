@@ -75,9 +75,19 @@ DOCUMENT_REFERENCE := [2]string {
 	"noko.document.convert",
 }
 
+// Runtime host, appended last after the document operations.
+@(private, rodata)
+RUNTIME_REFERENCE := [1]string {
+	"noko.workflow.serve.runtime",
+}
+
+// Pinned ordinals: the document operations keep 68 and 69, runtime is 70.
+DOCUMENT_BASE :: 68
+RUNTIME_BASE :: 70
+
 @(private)
 total :: proc() -> int {
-	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE)
+	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE)
 }
 
 @(private)
@@ -85,7 +95,7 @@ reference_id :: proc(i: int) -> string {
 	offset := i
 	for group in ([][]string{
 		REFERENCE[:], LOCAL_REFERENCE[:], WORK_REFERENCE[:], CATALOG_REFERENCE[:],
-		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:],
+		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:],
 	}) {
 		if offset < len(group) {return group[offset]}
 		offset -= len(group)
@@ -107,7 +117,7 @@ search_operation_reads_stores_only :: proc(t: ^testing.T) {
 
 @(test)
 knowledge_operations_are_honest_and_local :: proc(t: ^testing.T) {
-	testing.expect_value(t, REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE), total() - len(DOCUMENT_REFERENCE))
+	testing.expect_value(t, REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE), DOCUMENT_BASE)
 	for id in KNOWLEDGE_REFERENCE {
 		e, ok := lookup(id)
 		testing.expectf(t, ok, "%s missing", id)
@@ -139,7 +149,7 @@ document_operations_are_a_catalog_projection :: proc(t: ^testing.T) {
 		testing.expect_value(t, e.group, Group.Document)
 		testing.expect_value(t, e.grant, Grant.Read_Directory)
 		testing.expect_value(t, e.effect, Effects{.Reads_Local})
-		testing.expect_value(t, int(e.op), total() - len(DOCUMENT_REFERENCE) + i)
+		testing.expect_value(t, int(e.op), DOCUMENT_BASE + i)
 		block: [4096]u8
 		out, bok := render_operation(e.id, block[:])
 		testing.expect(t, bok)
@@ -177,7 +187,30 @@ CATALOG_REFERENCE := [15]string {
 @(test)
 reference_count_matches_parts :: proc(t: ^testing.T) {
 	testing.expect_value(t, REFERENCE_COUNT, len(REFERENCE) + len(LOCAL_REFERENCE) + len(WORK_REFERENCE) + len(CATALOG_REFERENCE))
-	testing.expect_value(t, count(), 70)
+	testing.expect_value(t, count(), 71)
+	testing.expect_value(t, int(Operation.Document_Detect), 68)
+	testing.expect_value(t, int(Operation.Document_Convert), 69)
+	testing.expect_value(t, int(Operation.Serve_Runtime), RUNTIME_BASE)
+}
+
+@(test)
+runtime_operation_is_a_loopback_read_with_exact_text :: proc(t: ^testing.T) {
+	e, ok := lookup(RUNTIME_REFERENCE[0])
+	testing.expect(t, ok)
+	testing.expect_value(t, e.group, Group.Runtime)
+	testing.expect_value(t, e.effect, Effects{.Reads_Store, .Listens})
+	testing.expect_value(t, e.grant, Grant.Loopback)
+	testing.expect_value(t, e.syntax, "noko workflow serve --runtime N --store ROOT --once")
+	testing.expect_value(t, group_title(.Runtime), "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)")
+	buf: [65536]u8
+	out, rok := render_root(buf[:])
+	testing.expect(t, rok)
+	text := string(out)
+	testing.expect(t, strings.contains(text, "\nlocal workflow runtime (one loopback GraphQL read of one saved run; no launch, no write):\n  noko.workflow.serve.runtime  "))
+	testing.expect(t, strings.contains(text, "\n  RUNTIME  N is the run id, ROOT a private store; token and bearer as for --catalog\n"))
+	testing.expect(t, strings.contains(text, "noko workflow serve --catalog --help, noko workflow serve --runtime --help,\n"))
+	// The runtime group is the last section, after the documents.
+	testing.expect(t, strings.index(text, "noko.workflow.serve.runtime  ") > strings.index(text, "noko.document.convert  "))
 }
 
 // Each catalog entry is built from the shared descriptor of the same verb, so
