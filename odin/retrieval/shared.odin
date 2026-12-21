@@ -25,7 +25,7 @@ encode_literal_limit :: proc(text: string, max_scalars: int, allocator: mem.Allo
 	for r in text {
 		v := u32(r)
 		buf[at] = LITERAL_MARKER
-		for k in 0 ..< 6 {
+		for k in 0 ..< CODE_BYTES - 1 {
 			shift := u32(20 - 4 * k)
 			buf[at + 1 + k] = DIGIT_SYMBOLS[(v >> shift) & 0xF]
 		}

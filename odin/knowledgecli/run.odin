@@ -182,15 +182,8 @@ topic_text :: proc(v: ^View, m: ^kn.Summary) {
 
 @(private)
 tag_class_name :: proc(t: kn.Tag) -> string {
-	switch t.class {
-	case .Topic: return "topic"
-	case .Category: return "category"
-	case .Decision: return "decision"
-	case .Person: return "person"
-	case .Event: return "event"
-	case .Custom: return t.custom
-	}
-	return ""
+	if t.class == .Custom {return t.custom}
+	return TAG_CLASS_NAMES[t.class]
 }
 
 // One visible page scan shared by list and find. Pages stay alive until the

@@ -62,7 +62,7 @@ class Fixture(unittest.TestCase):
         (ROOT / ".raven").mkdir(exist_ok=True)
         self.evidence = Path(tempfile.mkdtemp(prefix="lq-evidence.", dir=ROOT / ".raven"))
 
-    def verify(self, scenarios, expect="reachable", invariant="neverReturn", timeout=60, allocate=None):
+    def verify(self, scenarios, expect="reachable", invariant="neverReturn", timeout=60, allocate=None, step="step"):
         calls = []
         fake = self.work / "fake.py"
         fake.write_text(FAKE)
@@ -73,7 +73,7 @@ class Fixture(unittest.TestCase):
             return [sys.executable, "-B", str(fake), json.dumps(scenario), str(port)]
         kwargs = {"allocate": allocate} if allocate else {}
         try:
-            return lq.verify(MODEL, invariant, 8, expect, self.work, self.evidence, "step", timeout=timeout,
+            return lq.verify(MODEL, invariant, 8, expect, self.work, self.evidence, step, timeout=timeout,
                              argv_builder=builder, **kwargs), calls
         except lq.LocalQuintError as error:
             return error, calls
@@ -251,26 +251,22 @@ class SupervisedAttempts(Fixture):
     def test_existing_server_and_failed_launch_with_plausible_output_fail_without_retry(self):
         reuse = reach_lines("neverReturn")
         reuse.insert(0, "[debug] Reusing existing Apalache server")
-        for scenario in ({"lines": reuse, "code": 1},
-                         {"lines": reach_lines("neverReturn"), "code": 1, "apalache": False},
-                         {"lines": ["Connection refused", *reach_lines("neverReturn")], "code": 1}):
-            error, calls = self.verify([scenario])
+        scenarios = ({"lines": reuse, "code": 1},
+                     {"lines": reach_lines("neverReturn"), "code": 1, "apalache": False},
+                     {"lines": ["Connection refused", *reach_lines("neverReturn")], "code": 1})
+        for i, scenario in enumerate(scenarios):
+            error, calls = self.verify([scenario], step=f"case{i}")
             self.assertIsInstance(error, lq.LocalQuintError)
             self.assertEqual(len(calls), 1)
-            self.assertTrue((self.evidence / "step-attempt1.log").read_text())
-            (self.evidence / "step-attempt1.log").rename(self.evidence / f"kept-{len(list(self.evidence.iterdir()))}.log")
-            (self.evidence / "step.attempts.json").unlink()
+            self.assertTrue((self.evidence / f"case{i}-attempt1.log").read_text())
 
     def test_signal_timeout_and_missing_executable(self):
-        error, _ = self.verify([{"lines": reach_lines("neverReturn"), "code": 1, "signal": True}])
+        error, _ = self.verify([{"lines": reach_lines("neverReturn"), "code": 1, "signal": True}], step="sig")
         self.assertIn("signal", str(error.records[0]["verdict"]))
-        (self.evidence / "step-attempt1.log").rename(self.evidence / "sig.log")
-        (self.evidence / "step.attempts.json").rename(self.evidence / "sig.json")
-        error, _ = self.verify([{"lines": reach_lines("neverReturn"), "code": 1, "sleep": 30}], timeout=1)
+        error, _ = self.verify([{"lines": reach_lines("neverReturn"), "code": 1, "sleep": 30}], timeout=1,
+                               step="timeout")
         self.assertTrue(error.records[0]["timeout"])
         self.assertEqual(error.records[0]["verdict"], "timeout")
-        (self.evidence / "step-attempt1.log").rename(self.evidence / "to.log")
-        (self.evidence / "step.attempts.json").rename(self.evidence / "to.json")
         with self.assertRaises(lq.LocalQuintError) as caught:
             lq.verify(MODEL, "safe", 8, "safe", self.work, self.evidence, "step",
                       argv_builder=lambda *a: [str(self.work / "missing-binary")])
@@ -336,29 +332,31 @@ class RunDirectoryResolution(unittest.TestCase):
 
 class ManyConcurrentCallers(Fixture):
     def test_eight_overlapping_callers_get_distinct_endpoints_logs_and_directories(self):
+        callers = 8
+        depth = 8
         scenario = {"lines": reach_lines("neverReturn"), "code": 1, "sleep": 1}
         fake = self.work / "fake.py"
         fake.write_text(FAKE)
         outcomes = {}
-        barrier = threading.Barrier(8)
+        barrier = threading.Barrier(callers)
 
         def work(index):
             barrier.wait()
             try:
                 outcomes[index] = lq.verify(
-                    MODEL, "neverReturn", 8, "reachable", self.work, self.evidence, f"many{index}",
+                    MODEL, "neverReturn", depth, "reachable", self.work, self.evidence, f"many{index}",
                     argv_builder=lambda m, i, d, p: [sys.executable, "-B", str(fake), json.dumps(scenario), str(p)])
             except Exception as error:  # reported below
                 outcomes[index] = error
-        threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(callers)]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
         records = [r for o in outcomes.values() for r in (o if isinstance(o, list) else [])]
-        self.assertEqual(len(records), 8, outcomes)
-        self.assertEqual(len({r["endpoint"] for r in records}), 8)
-        self.assertEqual(len({r["cwd"] for r in records}), 8)
+        self.assertEqual(len(records), callers, outcomes)
+        self.assertEqual(len({r["endpoint"] for r in records}), callers)
+        self.assertEqual(len({r["cwd"] for r in records}), callers)
         self.assertNotIn(str(lq.DEFAULT_APALACHE_PORT), {r["endpoint"].split(":")[1] for r in records})
         self.assertLess(max(r["started"] for r in records), min(r["ended"] for r in records))
 

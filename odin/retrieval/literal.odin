@@ -18,36 +18,14 @@ LITERAL_MARKER :: u8('~')
 @(private)
 DIGIT_SYMBOLS := [16]u8{'!', '#', '$', '%', '&', '(', ')', '*', '+', ',', '-', '.', '/', ':', ';', '='}
 
-// Byte length of the encoding, or false on overflow beyond one field.
-encoded_len :: proc(text: string) -> (n: int, ok: bool) {
-	count := 0
-	for _ in text {count += 1}
-	if count > wbmax_scalars() {return 0, false}
-	return count * CODE_BYTES, true
-}
-
 @(private)
 wbmax_scalars :: proc() -> int {
 	return MAX_FIELD_BYTES / CODE_BYTES
 }
 
+// Encodes one field, or reports false when it exceeds the field bound.
 encode_literal :: proc(text: string, allocator: mem.Allocator) -> (out: string, ok: bool) {
-	n, fits := encoded_len(text)
-	if !fits {return "", false}
-	if n == 0 {return "", true}
-	buf, err := make([]u8, n, allocator)
-	if err != .None {return "", false}
-	at := 0
-	for r in text {
-		v := u32(r)
-		buf[at] = LITERAL_MARKER
-		for k in 0 ..< 6 {
-			shift := u32(20 - 4 * k)
-			buf[at + 1 + k] = DIGIT_SYMBOLS[(v >> shift) & 0xF]
-		}
-		at += CODE_BYTES
-	}
-	return string(buf), true
+	return encode_literal_limit(text, wbmax_scalars(), allocator)
 }
 
 // Inverse of encode_literal for well-formed input. Used by tests to prove the
@@ -61,7 +39,7 @@ decode_literal :: proc(code: string, allocator: mem.Allocator) -> (out: string, 
 			return "", false
 		}
 		v: u32
-		for k in 1 ..= 6 {
+		for k in 1 ..< CODE_BYTES {
 			d := -1
 			for sym, i in DIGIT_SYMBOLS {
 				if sym == code[at + k] {d = i}

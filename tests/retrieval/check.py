@@ -180,14 +180,14 @@ def main():
     # Depth-eight exploration with two authorities, revisions, grants and competing attempts,
     # then reachability: each goal must be a genuine Quint counterexample to that invariant.
     # Every call gets a fresh loopback endpoint and its own scratch directory (local_quint).
-    for name, invariant, expect in (("quint-depth8", "safe", "safe"),
-                                    *(("quint-reach-" + goal, goal, "reachable") for goal in
-                                      ("neverPublish", "neverReturn", "neverRevoked", "neverInterrupted",
-                                       "neverStale"))):
+    quint_checks = [("quint-depth8", "safe", "safe"),
+                    *(("quint-reach-" + goal, goal, "reachable") for goal in
+                      ("neverPublish", "neverReturn", "neverRevoked", "neverInterrupted", "neverStale"))]
+    for name, invariant, expect in quint_checks:
         verify_quint(model.resolve(), invariant, 8, expect, work, evidence, name, sink=summary["quint_verify"])
         print(name, "accepted", flush=True)
     accepted = {r["step"] for r in summary["quint_verify"] if r["accepted"]}
-    require(len(accepted) == 6, "not all six Quint checks were accepted")
+    require(len(accepted) == len(quint_checks), f"not all {len(quint_checks)} Quint checks were accepted")
 
     # Replay through production lifecycle code; clean first, then each control.
     clean = work / "replay-clean"

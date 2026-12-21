@@ -71,12 +71,8 @@ lookup_flag :: proc(token: string) -> (f: Flag, ok: bool) {
 
 @(private)
 tag_class_of :: proc(name: string) -> (kn.Tag_Class, bool) {
-	switch name {
-	case "topic": return .Topic, true
-	case "category": return .Category, true
-	case "decision": return .Decision, true
-	case "person": return .Person, true
-	case "event": return .Event, true
+	for fixed, class in TAG_CLASS_NAMES {
+		if class != .Custom && fixed == name {return class, true}
 	}
 	return .Custom, false
 }

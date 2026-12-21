@@ -51,7 +51,10 @@ ENOENT :: 2
 EEXIST :: 17
 @(private)
 EWOULDBLOCK :: 35
-@(private) EINTR_RETRIES :: 16
+@(private)
+EINTR_RETRIES :: 16
+@(private)
+MAX_STAGE_ATTEMPTS :: 16
 
 // Darwin syscall constants for the private directory and durable image.
 @(private) ENOTSUP :: 45
@@ -462,9 +465,9 @@ object_install :: proc(s: ^Store, digest: kn.Content_ID, data: []u8, a: mem.Allo
 	name_buf: [128]u8
 	fd: i32 = -1
 	stage: cstring
-	for _ in 0 ..< 16 {
+	for _ in 0 ..< MAX_STAGE_ATTEMPTS {
 		s.stage_seq += 1
-		stage = num_name(&name_buf, OBJECT_STAGE, u64(posix.getpid()), s.stage_seq)
+		stage =num_name(&name_buf, OBJECT_STAGE, u64(posix.getpid()), s.stage_seq)
 		fd = i32(posix.openat(posix.FD(objfd), stage, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
 		if fd >= 0 {break}
 		if sys_errno()^ != EEXIST {return .IO}

@@ -21,8 +21,14 @@ foreign kc_libc {
 
 @(private)
 EINTR :: 4
-@(private) IO_RETRIES :: 16
-@(private) COMPONENT_BUFFER_SIZE :: 256
+@(private)
+IO_RETRIES :: 16
+@(private)
+EINTR_RETRIES :: 8
+@(private)
+EAGAIN_SPINS :: 100_000
+@(private)
+MAX_COMPONENT :: 255
 @(private)
 EAGAIN :: 35
 @(private)
@@ -45,25 +51,25 @@ identity_of :: proc(st: posix.stat_t) -> Identity {
 
 @(private)
 fd_identity :: proc(fd: i32) -> (id: Identity, ok: bool) {
-	for attempt in 0 ..= 8 {
+	for attempt in 0 ..= EINTR_RETRIES {
 		st: posix.stat_t
 		if posix.fstat(posix.FD(fd), &st) == .OK {
 			if st.st_size < 0 {return {}, false}
 			return identity_of(st), true
 		}
-		if kc_errno()^ != EINTR || attempt == 8 {return {}, false}
+		if kc_errno()^ != EINTR || attempt == EINTR_RETRIES {return {}, false}
 	}
 	return {}, false
 }
 
 @(private)
 leaf_identity :: proc(dir: i32, name: cstring) -> (id: Identity, ok: bool) {
-	for attempt in 0 ..= 8 {
+	for attempt in 0 ..= EINTR_RETRIES {
 		st: posix.stat_t
 		if posix.fstatat(posix.FD(dir), name, &st, {.SYMLINK_NOFOLLOW}) == .OK {
 			return identity_of(st), true
 		}
-		if kc_errno()^ != EINTR || attempt == 8 {return {}, false}
+		if kc_errno()^ != EINTR || attempt == EINTR_RETRIES {return {}, false}
 	}
 	return {}, false
 }
@@ -81,7 +87,7 @@ component :: proc(path: string, at: ^int) -> (name: string, last: bool, ok: bool
 	end := start
 	for end < len(path) && path[end] != '/' {end += 1}
 	name = path[start:end]
-	if len(name) == 0 || len(name) > 255 || name == "." || name == ".." {return "", false, false}
+	if len(name) == 0 || len(name) > MAX_COMPONENT || name == "." || name == ".." {return "", false, false}
 	last = end == len(path)
 	at^ = end + 1
 	return name, last, true
@@ -89,10 +95,10 @@ component :: proc(path: string, at: ^int) -> (name: string, last: bool, ok: bool
 
 @(private)
 open_component :: proc(dir: i32, name: string, directory: bool) -> i32 {
-	buf: [COMPONENT_BUFFER_SIZE]u8
+	buf: [MAX_COMPONENT + 1]u8
 	copy(buf[:], name)
 	buf[len(name)] = 0
-	for _ in 0 ..= 8 {
+	for _ in 0 ..= EINTR_RETRIES {
 		fd: i32
 		if directory {
 			fd = i32(posix.openat(posix.FD(dir), cstring(raw_data(buf[:])), {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
@@ -162,7 +168,7 @@ read_file :: proc(path: string, limit: int, a: mem.Allocator) -> (data: []u8, t:
 	parent, leaf, ok := walk_parent(path)
 	if !ok {return nil, .Unsafe}
 	defer close_fd(parent)
-	name: [COMPONENT_BUFFER_SIZE]u8
+	name: [MAX_COMPONENT + 1]u8
 	copy(name[:], leaf)
 	cname := cstring(raw_data(name[:]))
 	fd := open_component(parent, leaf, false)
@@ -260,7 +266,7 @@ write_all :: proc(fd: i32, data: []u8) -> bool {
 				interrupted += 1
 				continue
 			}
-			if err == EAGAIN && blocked < 100000 {
+			if err == EAGAIN && blocked < EAGAIN_SPINS {
 				blocked += 1
 				continue
 			}

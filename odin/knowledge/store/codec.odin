@@ -8,6 +8,20 @@ import "core:mem"
 
 MAGIC :: "NKKN0001"
 
+// Smallest encoded size of each row kind, matching the fixed parts of
+// kn.note_bytes, kn.tomb_bytes and kn.binding_bytes. They bound row counts
+// against the data length before anything is allocated.
+@(private)
+LIBRARY_FIXED_BYTES :: 2
+@(private)
+NOTEBOOK_FIXED_BYTES :: 4 + 2
+@(private)
+NOTE_FIXED_BYTES :: 8 + 4 + 1 + 3 + 8 + 4 + 1
+@(private)
+TOMB_FIXED_BYTES :: 8 + 4 + 1 + 8
+@(private)
+BINDING_FIXED_BYTES :: 8 + 32 + 8 + 1
+
 @(private)
 Reader :: struct {
 	data: []u8,
@@ -47,6 +61,71 @@ get_text :: proc(r: ^Reader, width: int, max: int, a: mem.Allocator) -> (s: stri
 	return out, .None
 }
 
+// One note row. On any failure the partly built row is released here, so the
+// caller only releases the state.
+@(private)
+decode_note :: proc(r: ^Reader, s: ^kn.State, a: mem.Allocator) -> (n: kn.Note, why: kn.Reason) {
+	defer if why != .None {kn.note_release(&n, a)}
+	n.id = kn.Note_ID(get_uint(r, 8))
+	nbi := int(get_uint(r, 4))
+	flag := get_uint(r, 1)
+	if r.bad || nbi >= len(s.notebooks) || flag > 1 {return n, .Corrupt}
+	n.has_topic = flag == 1
+	if n.has_topic {
+		n.topic = get_text(r, 2, kn.MAX_TOPIC, a) or_return
+	}
+	n.category = kn.Category(get_uint(r, 1))
+	n.provenance = kn.Provenance(get_uint(r, 1))
+	read_only := get_uint(r, 1)
+	n.revision = get_uint(r, 8)
+	if r.bad || read_only > 1 {return n, .Corrupt}
+	n.read_only = read_only == 1
+	n.markdown = get_text(r, 4, kn.MAX_MARKDOWN, a) or_return
+	ntags := int(get_uint(r, 1))
+	if r.bad || ntags > kn.MAX_TAGS {return n, .Corrupt}
+	if ntags > 0 {
+		tags, err := make([]kn.Tag, ntags, a)
+		if err != .None {return n, .Out_Of_Memory}
+		n.tags = tags // zeroed rows release as empty until filled
+		for &tag in n.tags {
+			class := get_uint(r, 1)
+			custom, custom_why := get_text(r, 1, kn.MAX_CUSTOM_CLASS, a)
+			value, value_why := get_text(r, 2, kn.MAX_NAME, a)
+			tag = kn.Tag{kn.Tag_Class(class), custom, value}
+			if custom_why == .Out_Of_Memory || value_why == .Out_Of_Memory {return n, .Out_Of_Memory}
+			if custom_why != .None || value_why != .None || r.bad {return n, .Corrupt}
+		}
+	}
+	ok: bool
+	n.library, ok = kn.dup(s.libraries[s.notebooks[nbi].library], a)
+	if ok {n.notebook, ok = kn.dup(s.notebooks[nbi].name, a)}
+	if ok {n.title, ok = kn.dup(kn.derive_title(n.markdown), a)}
+	if !ok {return n, .Out_Of_Memory}
+	return n, .None
+}
+
+// One tombstone row, released on failure like decode_note.
+@(private)
+decode_tombstone :: proc(r: ^Reader, s: ^kn.State, a: mem.Allocator) -> (t: kn.Tombstone, why: kn.Reason) {
+	defer if why != .None {kn.tombstone_release(&t, a)}
+	t.id = kn.Note_ID(get_uint(r, 8))
+	nbi := int(get_uint(r, 4))
+	flag := get_uint(r, 1)
+	if r.bad || nbi >= len(s.notebooks) || flag > 1 {return t, .Corrupt}
+	t.has_topic = flag == 1
+	if t.has_topic {
+		t.topic = get_text(r, 2, kn.MAX_TOPIC, a) or_return
+	}
+	t.revision = get_uint(r, 8)
+	library := int(s.notebooks[nbi].library)
+	if r.bad || library >= len(s.libraries) {return t, .Corrupt}
+	ok: bool
+	t.library, ok = kn.dup(s.libraries[library], a)
+	if ok {t.notebook, ok = kn.dup(s.notebooks[nbi].name, a)}
+	if !ok {return t, .Out_Of_Memory}
+	return t, .None
+}
+
 decode :: proc(data: []u8, a := context.allocator) -> (s: kn.State, why: kn.Reason) {
 	if len(data) > kn.MAX_IMAGE || len(data) < kn.HEADER_BYTES + kn.CHECKSUM_BYTES {return {}, .Corrupt}
 	body := data[:len(data) - kn.CHECKSUM_BYTES]
@@ -62,7 +141,9 @@ decode :: proc(data: []u8, a := context.allocator) -> (s: kn.State, why: kn.Reas
 	nl, nn, nk, nt, ne, nb, nc := counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6]
 	if nk + nt > kn.MAX_IDS || ne > kn.MAX_EDGES || nb > kn.MAX_BINDINGS || nc > kn.MAX_CHANGES || nl > kn.MAX_CONTAINERS || nn > kn.MAX_CONTAINERS {return {}, .Corrupt}
 	// Every row needs at least its fixed bytes, so counts cannot outrun the data.
-	if nl * 2 + nn * 6 + nk * 25 + nt * 21 + ne * kn.EDGE_BYTES + nb * 49 + nc * kn.CHANGE_BYTES > len(body) {return {}, .Corrupt}
+	fixed := nl * LIBRARY_FIXED_BYTES + nn * NOTEBOOK_FIXED_BYTES + nk * NOTE_FIXED_BYTES + nt * TOMB_FIXED_BYTES
+	fixed += ne * kn.EDGE_BYTES + nb * BINDING_FIXED_BYTES + nc * kn.CHANGE_BYTES
+	if fixed > len(body) {return {}, .Corrupt}
 
 	s = kn.state_init(a)
 	s.version = version
@@ -92,90 +173,13 @@ decode :: proc(data: []u8, a := context.allocator) -> (s: kn.State, why: kn.Reas
 		append(&s.notebooks, kn.Notebook{u32(lib), name})
 	}
 	for _ in 0 ..< nk {
-		n: kn.Note
-		n.id = kn.Note_ID(get_uint(&r, 8))
-		nbi := int(get_uint(&r, 4))
-		flag := get_uint(&r, 1)
-		if r.bad || nbi >= len(s.notebooks) || flag > 1 {return failed(&s, .Corrupt)}
-		ok := true
-		rc := kn.Reason.None
-		n.has_topic = flag == 1
-		if n.has_topic {
-			n.topic, rc = get_text(&r, 2, kn.MAX_TOPIC, a)
-			if rc != .None {return failed(&s, rc)}
-		}
-		n.category = kn.Category(get_uint(&r, 1))
-		n.provenance = kn.Provenance(get_uint(&r, 1))
-		ro := get_uint(&r, 1)
-		n.revision = get_uint(&r, 8)
-		if r.bad || ro > 1 {
-			kn.note_release(&n, a)
-			return failed(&s, .Corrupt)
-		}
-		n.read_only = ro == 1
-		n.markdown, rc = get_text(&r, 4, kn.MAX_MARKDOWN, a)
-		if rc != .None {
-			kn.note_release(&n, a)
-			return failed(&s, rc)
-		}
-		ntags := int(get_uint(&r, 1))
-		if r.bad || ntags > kn.MAX_TAGS {
-			kn.note_release(&n, a)
-			return failed(&s, .Corrupt)
-		}
-		if ntags > 0 {
-			tags, err := make([]kn.Tag, ntags, a)
-			if err != .None {
-				kn.note_release(&n, a)
-				return failed(&s, .Out_Of_Memory)
-			}
-			n.tags = tags // zeroed rows release as empty until filled
-			for i in 0 ..< ntags {
-				cls := get_uint(&r, 1)
-				custom, crc := get_text(&r, 1, kn.MAX_CUSTOM_CLASS, a)
-				value, vrc := get_text(&r, 2, kn.MAX_NAME, a)
-				n.tags[i] = kn.Tag{kn.Tag_Class(cls), custom, value}
-				if crc != .None || vrc != .None || r.bad {
-					kn.note_release(&n, a)
-					if crc == .Out_Of_Memory || vrc == .Out_Of_Memory {return failed(&s, .Out_Of_Memory)}
-					return failed(&s, .Corrupt)
-				}
-			}
-		}
-		n.library, ok = kn.dup(s.libraries[s.notebooks[nbi].library], a)
-		if ok {n.notebook, ok = kn.dup(s.notebooks[nbi].name, a)}
-		if ok {n.title, ok = kn.dup(kn.derive_title(n.markdown), a)}
-		if !ok {
-			kn.note_release(&n, a)
-			return failed(&s, .Out_Of_Memory)
-		}
+		n, rc := decode_note(&r, &s, a)
+		if rc != .None {return failed(&s, rc)}
 		append(&s.notes, n)
 	}
 	for _ in 0 ..< nt {
-		t: kn.Tombstone
-		t.id = kn.Note_ID(get_uint(&r, 8))
-		nbi := int(get_uint(&r, 4))
-		flag := get_uint(&r, 1)
-		if r.bad || nbi >= len(s.notebooks) || flag > 1 {return failed(&s, .Corrupt)}
-		t.has_topic = flag == 1
-		rc := kn.Reason.None
-		if t.has_topic {
-			t.topic, rc = get_text(&r, 2, kn.MAX_TOPIC, a)
-			if rc != .None {return failed(&s, rc)}
-		}
-		t.revision = get_uint(&r, 8)
-		ok := true
-		li := int(s.notebooks[nbi].library)
-		if r.bad || li >= len(s.libraries) {
-			kn.tombstone_release(&t, a)
-			return failed(&s, .Corrupt)
-		}
-		t.library, ok = kn.dup(s.libraries[li], a)
-		if ok {t.notebook, ok = kn.dup(s.notebooks[nbi].name, a)}
-		if !ok {
-			kn.tombstone_release(&t, a)
-			return failed(&s, .Out_Of_Memory)
-		}
+		t, rc := decode_tombstone(&r, &s, a)
+		if rc != .None {return failed(&s, rc)}
 		append(&s.tombs, t)
 	}
 	for _ in 0 ..< ne {

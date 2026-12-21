@@ -40,6 +40,17 @@ VERB_NAMES := [Verb]string {
 	.Delete          = "delete",
 }
 
+// Fixed tag class names. Custom carries its own name, so its entry is empty.
+@(private, rodata)
+TAG_CLASS_NAMES := [kn.Tag_Class]string {
+	.Topic    = "topic",
+	.Category = "category",
+	.Decision = "decision",
+	.Person   = "person",
+	.Event    = "event",
+	.Custom   = "",
+}
+
 verb_name :: proc(v: Verb) -> string {
 	return VERB_NAMES[v]
 }

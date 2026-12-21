@@ -53,6 +53,26 @@ parse_accepts_every_verb :: proc(t: ^testing.T) {
 }
 
 @(test)
+parse_maps_each_fixed_tag_class_name_and_keeps_custom_names :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	fixed := [kn.Tag_Class]string {
+		.Topic    = "topic",
+		.Category = "category",
+		.Decision = "decision",
+		.Person   = "person",
+		.Event    = "event",
+		.Custom   = "x-y",
+	}
+	for class in kn.Tag_Class {
+		tag := strings.concatenate({fixed[class], ":v"}, context.temp_allocator)
+		req, why := parse(cat([]string{"create", "7"}, SCOPE_ARGS, WRITE_ARGS("create", "7", "0", "0"), []string{"--stdin", "--tag", tag}))
+		testing.expectf(t, why == .None && req.tag_count == 1, "%v: %v", class, why)
+		testing.expect_value(t, req.tags[0].class, class)
+		testing.expect_value(t, tag_class_name(req.tags[0]), fixed[class])
+	}
+}
+
+@(test)
 parse_refuses_bad_forms :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	long := strings.repeat("a", MAX_ARG + 1, context.temp_allocator)

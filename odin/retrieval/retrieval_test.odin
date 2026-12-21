@@ -65,6 +65,30 @@ literal_encoding_round_trips_and_is_tokenless :: proc(t: ^testing.T) {
 }
 
 @(test)
+literal_encoding_matches_the_limited_form_and_rejects_one_scalar_over :: proc(t: ^testing.T) {
+	text := "検索 a~"
+	plain, pok := encode_literal(text, context.allocator)
+	defer delete(plain)
+	limited, lok := encode_literal_limit(text, MAX_FIELD_BYTES / CODE_BYTES, context.allocator)
+	defer delete(limited)
+	testing.expect(t, pok && lok)
+	testing.expect_value(t, plain, limited)
+
+	empty, eok := encode_literal("", context.allocator)
+	testing.expect(t, eok)
+	testing.expect_value(t, empty, "")
+
+	over := make([]u8, wb.MAX_TEXT + 1)
+	defer delete(over)
+	for &b in over {b = 'x'}
+	rejected, rok := encode_literal(string(over), context.allocator)
+	testing.expect(t, !rok)
+	testing.expect_value(t, rejected, "")
+	_, tight := encode_literal_limit("abc", 2, context.allocator)
+	testing.expect(t, !tight)
+}
+
+@(test)
 display_text_is_bounded_on_scalar_boundaries :: proc(t: ^testing.T) {
 	long := make([dynamic]u8)
 	defer delete(long)
