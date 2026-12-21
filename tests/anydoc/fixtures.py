@@ -5,8 +5,11 @@ directory (mode 0700) with owner-only files, plus the hostile special files (sym
 FIFO, hard links, public mode, directory). Expected outputs live in tests/anydoc/golden
 and are written by hand; nothing here is derived from the implementation."""
 import hashlib
+import io
 import os
 from pathlib import Path
+import struct
+import zipfile
 
 
 def build_pdf(objects, header=b"%PDF-1.7\n", trailer=b""):
@@ -91,6 +94,126 @@ def locked_pdf(user_password=b"user-secret"):
     return build_pdf(objs, trailer=b"/Encrypt 5 0 R /ID [<%s><%s>] " % (ident, ident))
 
 
+# ---- EPUB ------------------------------------------------------------------------------
+# Deterministic ZIP books: fixed timestamps, stored `mimetype` first, no extra fields, no
+# data descriptors. The shape follows the pinned reader's own producer (a Japanese
+# directory, a nav or NCX table, spine rows that repeat). Nothing is taken from the Odin code.
+EPUB_MIME = b"application/epub+zip"
+EPUB_STAMP = (1980, 1, 1, 0, 0, 0)
+EPUB_DIR = "本/"
+EPUB_CONTAINER = ('<?xml version="1.0"?><container><rootfiles><rootfile full-path="本/book.opf" '
+                  'media-type="application/oebps-package+xml"/></rootfiles></container>')
+EPUB_NAV = ('<nav epub:type="toc"><ol><li><a href="a.xhtml">One</a></li>'
+            '<li><a href="b.xhtml">Two</a></li></ol></nav>')
+EPUB_NCX = ('<ncx><navMap>'
+            '<navPoint id="a"><navLabel><text>One</text></navLabel><content src="a.xhtml"/></navPoint>'
+            '<navPoint id="b"><navLabel><text>Two</text></navLabel><content src="b.xhtml"/></navPoint>'
+            '</navMap></ncx>')
+CHAPTER_A = "<p>春</p>"
+CHAPTER_B = "<p>海</p>"
+
+
+def epub_opf(spine, ncx=False):
+    items = ('<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>'
+             '<item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>')
+    toc = ""
+    if ncx:
+        items += '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
+        toc = ' toc="ncx"'
+    else:
+        items += '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+    refs = "".join('<itemref idref="%s"/>' % ref for ref in spine)
+    return '<package version="3.0"><manifest>%s</manifest><spine%s>%s</spine></package>' % (items, toc, refs)
+
+
+def build_epub(spine=("a", "b", "a"), a=CHAPTER_A, b=CHAPTER_B, ncx=False, body=zipfile.ZIP_DEFLATED,
+               container=EPUB_CONTAINER, mime=EPUB_MIME):
+    """Archive order is container, OPF, B, A, table: B comes before A while the spine is A, B, A."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        def put(name, data, method):
+            info = zipfile.ZipInfo(name, EPUB_STAMP)
+            info.create_system = 3
+            z.writestr(info, data, method)
+        put("mimetype", mime, zipfile.ZIP_STORED)
+        put("META-INF/container.xml", container, body)
+        put(EPUB_DIR + "book.opf", epub_opf(spine, ncx), body)
+        put(EPUB_DIR + "b.xhtml", b, body)
+        put(EPUB_DIR + "a.xhtml", a, body)
+        put(EPUB_DIR + ("toc.ncx" if ncx else "nav.xhtml"), EPUB_NCX if ncx else EPUB_NAV, body)
+    return out.getvalue()
+
+
+def zip_members(data):
+    """Central directory rows: name -> (central flag offset, local flag offset)."""
+    end = data.rindex(b"PK\x05\x06")
+    count, = struct.unpack_from("<H", data, end + 10)
+    pos, = struct.unpack_from("<I", data, end + 16)
+    rows = {}
+    for _ in range(count):
+        name_len, extra_len, comment_len = struct.unpack_from("<HHH", data, pos + 28)
+        local, = struct.unpack_from("<I", data, pos + 42)
+        name = data[pos + 46:pos + 46 + name_len].decode()
+        rows[name] = (pos + 8, local + 6)
+        pos += 46 + name_len + extra_len + comment_len
+    return rows
+
+
+def with_flags(data, member, flags):
+    """Set the general purpose flags of one member in both its local and central headers."""
+    patched = bytearray(data)
+    for at in zip_members(data)[member]:
+        struct.pack_into("<H", patched, at, flags)
+    return bytes(patched)
+
+
+def stored_book(**kwargs):
+    return build_epub(body=zipfile.ZIP_STORED, **kwargs)
+
+
+def corrupt_chapter_crc(data):
+    """Same-length edit of a stored chapter body, so the member CRC no longer matches."""
+    target = "<p>海</p>".encode()
+    assert data.count(target) == 1
+    return data.replace(target, "<p>洋</p>".encode())
+
+
+def long_book(units=2000):
+    return build_epub(spine=("a",), a="<p>" + "あ" * units + "</p>")
+
+
+SPRING = build_epub()
+EPUB_FILES = {
+    "春.epub": SPRING,
+    "Mixed.EpUb": SPRING,
+    "ncx.epub": stored_book(ncx=True),
+    "renamed.zip": SPRING,
+    "renamed.txt": SPRING,
+    "plain.epub": b"plain text with a book suffix\n",
+    "pk8.epub": b"PK\x03\x04" + bytes(4),
+    "pk57.epub": SPRING[:57],
+    "spoof.epub": build_epub(mime=b"application/epub+zi!"),
+    "flags1.epub": with_flags(SPRING, "mimetype", 0x0001),
+    "flags8.epub": with_flags(SPRING, "mimetype", 0x0008),
+    "flags800.epub": with_flags(SPRING, "mimetype", 0x0800),
+    "badopf.epub": build_epub(spine=("a", "missing", "a")),
+    "traversal.epub": build_epub(container=EPUB_CONTAINER.replace("本/book.opf", "../book.opf")),
+    "encrypted.epub": with_flags(SPRING, EPUB_DIR + "b.xhtml", 0x0001),
+    "badcrc.epub": corrupt_chapter_crc(stored_book()),
+    "empty.epub": build_epub(a="<p></p>", b="<p></p>"),
+    "long.epub": long_book(),
+    # Occurrence limit: 1,024 rows convert, 1,025 are refused before any import is priced.
+    "rows1024.epub": build_epub(spine=("a",) * 1024),
+    "rows1025.epub": build_epub(spine=("a",) * 1025),
+    # High expansion from a few kilobytes: 200 repeats of one 1 MiB chapter exceed the
+    # 128 MiB summed spine limit, and one 20 MiB chapter exceeds the 8 MiB chapter limit.
+    "over_spine.epub": build_epub(spine=("a",) * 200, a="<p>" + "x" * ((1 << 20) - 7) + "</p>"),
+    "bomb.epub": build_epub(spine=("a",), a="<p>" + "x" * (20 << 20) + "</p>"),
+}
+for _ in range(10):
+    EPUB_FILES["ten-%d.epub" % _] = SPRING
+
+
 SAMPLE_RTF = (b"{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}{\\colortbl;\\red255\\green0\\blue0;}"
               b"{\\stylesheet{\\s0 hidden;}}{\\info{\\title Secret}}{\\*\\generator Hidden;}"
               b"Caf\\'e9 and \\u9731? \\uc2\\u233?? end\\par Second line}")
@@ -131,7 +254,7 @@ FILES = {
 def build(directory):
     d = Path(directory)
     os.chmod(d, 0o700)
-    for name, data in FILES.items():
+    for name, data in {**FILES, **EPUB_FILES}.items():
         p = d / name
         p.write_bytes(data)
         os.chmod(p, 0o600)

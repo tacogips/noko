@@ -33,6 +33,22 @@ REPLAY_CONTROLS = {
     "no_stop": "st.phase",
 }
 ALLOWED_PURE_IMPORTS = {"base:runtime", "core:unicode/utf8"}
+EPUB_VENDOR = "vendor/odin-epub"
+EPUB_URL = "https://github.com/tacogips/odin-epub.git"
+EPUB_PIN = "629fb4686afa48e00027ef21fee653dc909ba47a"
+
+
+def check_epub_pin(run, require):
+    """The reader is a declared submodule at one gitlink whose checkout is that exact, clean commit."""
+    modules = (ROOT / ".gitmodules").read_text()
+    section = re.search(r'\[submodule "%s"\]\s+path = %s\s+url = (\S+)' % (re.escape(EPUB_VENDOR), re.escape(EPUB_VENDOR)), modules)
+    require(section is not None and section.group(1) == EPUB_URL, "vendor/odin-epub is not declared with the pinned URL")
+    link = run("epub-gitlink", ["git", "ls-files", "-s", "--", EPUB_VENDOR])
+    require(link.split()[:2] == ["160000", EPUB_PIN], "gitlink is not the pinned commit: " + link.strip())
+    head = run("epub-checkout", ["git", "-C", EPUB_VENDOR, "rev-parse", "HEAD"])
+    require(head.strip() == EPUB_PIN, "checkout is not the pinned commit: " + head.strip())
+    dirty = run("epub-clean", ["git", "-C", EPUB_VENDOR, "status", "--porcelain", "--ignored=no"])
+    require(dirty.strip() == "", "pinned checkout has local changes:\n" + dirty)
 
 
 def main():
@@ -79,8 +95,11 @@ def main():
         os.chmod(d, 0o700)
         return d
 
+    # ---- the pinned EPUB reader: declared submodule, exact gitlink, matching checkout --------
+    check_epub_pin(run, require)
+
     # ---- package boundary, including everything reachable transitively -------------------
-    deps = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
+    deps =ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
     shared = ["--forbid", "odin/adapter", "--forbid", "vendor/miko", "--forbid", "odin/cmd",
               "--forbid", "odin/aicli", "--forbid", "odin/flowapi", "--forbid", "odin/runhost",
               "--forbid", "odin/runstore", "--forbid", "odin/runstate", "--forbid", "odin/tui",
@@ -88,12 +107,13 @@ def main():
     run("deps-pure", [sys.executable, "-B", deps, PKG, "--forbid", LOCAL, "--forbid", "vendor",
                      "--forbid-tests-under", PKG, *shared])
     run("deps-local", [sys.executable, "-B", deps, LOCAL, "--require", PKG, "--require", "vendor/odin-pdf",
-                       "--forbid", "vendor/raven", "--forbid-tests-under", LOCAL, *shared])
+                       "--require", EPUB_VENDOR, "--forbid", "vendor/raven", "--forbid-tests-under", LOCAL, *shared])
     run("deps-consumer", [sys.executable, "-B", deps, TESTS / "consumer", "--require", LOCAL, "--require", PKG,
-                          "--forbid", "vendor/raven",
+                          "--require", EPUB_VENDOR, "--forbid", "vendor/raven",
                           "--forbid-tests-under", PKG, "--forbid-tests-under", LOCAL, *shared])
     run("deps-replay", [sys.executable, "-B", deps, PKG / "replay", "--require", PKG,
-                        "--require", "vendor/raven/quint-odin", "--forbid", LOCAL, "--forbid", "vendor/odin-pdf"])
+                        "--require", "vendor/raven/quint-odin", "--forbid", LOCAL, "--forbid", "vendor/odin-pdf",
+                        "--forbid", EPUB_VENDOR])
     for source in sorted(PKG.glob("*.odin")):
         if source.name.endswith("_test.odin"):
             continue
@@ -134,6 +154,13 @@ def main():
                                               "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-{mutant}"], expect_fail=True)
         require(test in text, f"control {mutant} did not fail {test}")
 
+    # ---- in-package seams of the local adapter: page writer, bounded allocator, reader codes --------
+    # (@(test) procedures in _test.odin files; the production closure above forbids them.)
+    for mode in ("none", "speed"):
+        run("local-" + mode, ["odin", "test", LOCAL, "-vet", "-vet-packages:anydoc,anydoc_local,local", f"-o:{mode}",
+                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
+                              f"-out:{work}/local-{mode}"])
+
     # ---- compiled consumer on real private files -----------------------------------------------
     flavors = (("none", ["-debug"], []), ("speed", [], []),
                ("hooks", [], ["-define:ANYDOC_HOOKS=true"]))
@@ -158,6 +185,7 @@ def main():
     shadow = work / "tests-shadow"
     shutil.copytree(TESTS / "golden", shadow / "golden")
     shutil.copy(TESTS / "cases.txt", shadow / "cases.txt")
+    shutil.copy(TESTS / "stress_cases.txt", shadow / "stress_cases.txt")
     golden = shadow / "golden/basic.out"
     data = bytearray(golden.read_bytes())
     data[data.index(b"alpha")] ^= 0x01
@@ -234,6 +262,11 @@ def main():
     run("pure-final", ["odin", "test", PKG, "-vet", "-o:speed", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                        "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-final"])
     summary["coverage"] = {"witnesses": witness_count, "seeds": SEEDS, "steps_per_seed": STEPS}
+    # The witnesses replay the unchanged batch state machine only. EPUB parsing, native
+    # allocation, Unicode and the admission prices are held by the consumer, the in-package
+    # tests and the Lean arithmetic above, never by Quint.
+    require("epub" not in model.read_text().lower(), "the batch model must stay independent of EPUB")
+    summary["quint_scope"] = "batch phase, policy, cancellation and counts; no format, parser or pricing"
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("anydoc check passed", (evidence / "summary.json").relative_to(ROOT))
 
@@ -295,6 +328,12 @@ def check_vectors(path, require):
             elif used > batch_cap or size > batch_cap - used: verdict = "Batch_Input"
             else: verdict = "Ok"
             require(verdict == f[11], "vector " + line + " -> " + verdict)
+        elif f[0] == "epub_open":
+            size = int(f[1])
+            require(4 * size + min(48 * 2**20, 32 * size) == int(f[2]), "vector " + line)
+        elif f[0] == "epub_import":
+            size, occ = int(f[1]), int(f[2])
+            require(min(128 * 2**20, 32 * size + 4096 * occ) == int(f[3]), "vector " + line)
         else:
             require(False, "unknown vector " + line)
         count += 1

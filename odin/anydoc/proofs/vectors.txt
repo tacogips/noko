@@ -40,3 +40,21 @@ read 0o100600 501 501 1 7 7 100 1000 5000 4900 Ok
 read 0o100600 501 501 1 7 7 100 1000 5000 4901 Batch_Input
 read 0o100600 501 501 1 7 7 100 1000 5000 5000 Batch_Input
 read 0o100600 501 501 1 7 7 0 1000 5000 5000 Ok
+#
+# EPUB admission prices, written by hand from docs/migration/epub.md (S = archive bytes):
+# epub_open <S> <units>          4*S + min(50331648, 32*S)
+# epub_import <S> <occ> <units>  min(134217728, 32*S + 4096*occ)
+epub_open 0 0
+epub_open 1 36
+epub_open 1000000 36000000
+epub_open 1500000 54000000
+epub_open 1572864 56623104
+epub_open 4000000 66331648
+epub_open 25000000 150331648
+epub_open 256000000 1074331648
+epub_import 0 1 4096
+epub_import 1000000 1024 36194304
+epub_import 4000000 1024 132194304
+epub_import 4194304 0 134217728
+epub_import 4194304 1 134217728
+epub_import 25000000 1024 134217728

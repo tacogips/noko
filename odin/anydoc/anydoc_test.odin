@@ -400,6 +400,15 @@ boundary_vectors :: proc(t: ^testing.T) {
 			l.batch_input_bytes = batch_cap
 			got := admit_read(facts, l, Budget{input = batch_used})
 			testing.expectf(t, fmt.tprint(got) == f[11], "vector %q got %v", text, got)
+		case "epub_open":
+			size, _ := strconv.parse_u64_maybe_prefixed(f[1])
+			want, _ := strconv.parse_u64_maybe_prefixed(f[2])
+			testing.expectf(t, epub_open_price(size) == want, "vector %q got %d", text, epub_open_price(size))
+		case "epub_import":
+			size, _ := strconv.parse_u64_maybe_prefixed(f[1])
+			occ, _ := strconv.parse_u64_maybe_prefixed(f[2])
+			want, _ := strconv.parse_u64_maybe_prefixed(f[3])
+			testing.expectf(t, epub_import_price(size, occ) == want, "vector %q got %d", text, epub_import_price(size, occ))
 		case:
 			testing.expectf(t, false, "unknown vector %q", text)
 		}

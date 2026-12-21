@@ -44,7 +44,7 @@ magic_matches :: proc(f: Format, input: []u8) -> bool {
 		return has_prefix(input, "{\\rtf1")
 	case .Csv, .Text, .Markdown:
 		return true
-	case .Unknown:
+	case .Epub, .Unknown:
 		return false
 	}
 	return false

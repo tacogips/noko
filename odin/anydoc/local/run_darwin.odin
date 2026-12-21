@@ -207,39 +207,32 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 	if detect_only {
 		want := min(size, anydoc.DETECT_HEAD_BYTES)
 		if !anydoc.charge_input(b, l, want) || !anydoc.charge_work(b, l, want) {return {failure = .Limit}}
-		head: [anydoc.DETECT_HEAD_BYTES]u8
+		head: [anydoc.EPUB_MARKER_BYTES]u8 // the early marker read extends the same buffer
 		got, f := read_exact(fd, head[:int(want)], b, l)
 		if f != .None {return {failure = f}}
 		if u64(got) != want {return {failure = .Io}}
+		if anydoc.epub_candidate(name, head[:int(want)]) {
+			return detect_epub(c, index, fd, opened, head[:], int(want))
+		}
 		format, df := anydoc.detect(name, head[:int(want)])
 		return {format = format, failure = df, input_bytes = size}
 	}
 
-	// Reserve the input before reading; retain the charge on failure.
-	if !anydoc.charge_input(b, l, size) {return {failure = .Limit}}
-	input, merr := make([]u8, int(size), c.allocator)
-	if merr != nil {return {failure = .Allocation}}
+	input, lf := load_input(c, index, fd, opened, admit_budget, nil)
 	defer delete(input, c.allocator)
-	got, rf := read_exact(fd, input, b, l)
-	if rf != .None {return {failure = rf}}
-	if u64(got) != size {return {failure = .Io}}
-	fire(.After_Read, index)
-	// Growth, shrink, swap or permission change since the open is a failure.
-	probe_byte: [1]u8
-	extra, ef := read_some(fd, probe_byte[:], b, l)
-	if ef != .None {return {failure = ef}}
-	if extra != 0 {return {failure = .Io}}
-	last, lok := fd_meta(fd)
-	if !lok {return {failure = .Io}}
-	if v := anydoc.admit_read(facts_of(last, c.euid, c.dir_device), l, admit_budget); v != .Ok {
-		return {failure = anydoc.verdict_failure(v)}
-	}
-	if last.device != opened.device || last.inode != opened.inode || last.size != opened.size {return {failure = .Io}}
+	if lf != .None {return {failure = lf}}
 
 	head := input[:min(len(input), anydoc.DETECT_HEAD_BYTES)]
-	format, df := anydoc.detect(name, head)
-	if df != .None {return {failure = df}}
-	if !anydoc.magic_matches(format, input) {return {failure = .Malformed}}
+	format: anydoc.Format
+	if anydoc.epub_candidate(name, head) {
+		if f := convert_marker(input, b, l); f != .None {return {failure = f}}
+		format = .Epub
+	} else {
+		df: anydoc.Failure
+		format, df = anydoc.detect(name, head)
+		if df != .None {return {failure = df}}
+		if !anydoc.magic_matches(format, input) {return {failure = .Malformed}}
+	}
 	allowance := anydoc.output_allowance(l, b^)
 	if allowance == 0 {return {failure = .Limit}}
 	offset := int(b.output)
@@ -249,10 +242,14 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 	truncated: bool
 	failure: anydoc.Failure
 	charged: int
-	if format == .Pdf {
+	#partial switch format {
+	case .Pdf:
 		res := convert_pdf(input, out, b, l, c.allocator)
 		length, truncated, failure, charged = res.length, res.truncated, res.failure, res.charged
-	} else {
+	case .Epub:
+		res := epub_convert(input, out, b, l, c.allocator)
+		length, truncated, failure, charged = res.length, res.truncated, res.failure, res.charged
+	case:
 		res := anydoc.convert_textual(format, input, out, b, l)
 		length, truncated, failure, charged = res.length, res.truncated, res.failure, res.charged
 	}

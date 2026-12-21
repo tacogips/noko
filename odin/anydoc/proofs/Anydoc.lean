@@ -200,4 +200,78 @@ example : admitRead good 1000 5000 4901 = Verdict.batchInput := by decide
 example : admitRead good 1000 5000 5000 = Verdict.batchInput := by decide
 example : admitRead { good with size := 0 } 1000 5000 5000 = Verdict.ok := by decide
 
+/-! ## 5. EPUB admission prices (docs/migration/epub.md)
+
+Encoded from the design table, not from the Odin constants: 50331648 = 48 MiB,
+134217728 = 128 MiB, scale 32, 4096 per occurrence, 1024 occurrences, marker 58 bytes. -/
+
+def epubOpen (s : Nat) : Nat := 4 * s + min 50331648 (32 * s)
+
+def epubImport (s occ : Nat) : Nat := min 134217728 (32 * s + 4096 * occ)
+
+-- Prices never wrap a 64-bit counter for any admissible archive (ceiling 256000000).
+theorem epub_open_no_wrap (s : Nat) (h : s ≤ 256000000) : epubOpen s < 2 ^ 64 := by
+  unfold epubOpen
+  have h1 : 4 * s + min 50331648 (32 * s) ≤ 4 * 256000000 + 50331648 := by omega
+  have h2 : 4 * 256000000 + 50331648 < 2 ^ 64 := by decide
+  exact Nat.lt_of_le_of_lt h1 h2
+
+theorem epub_import_no_wrap (s occ : Nat) : epubImport s occ < 2 ^ 64 := by
+  unfold epubImport
+  have h1 : min 134217728 (32 * s + 4096 * occ) ≤ 134217728 := Nat.min_le_left _ _
+  have h2 : 134217728 < 2 ^ 64 := by decide
+  exact Nat.lt_of_le_of_lt h1 h2
+
+-- The import price is bounded by the reader's summed spine limit.
+theorem epub_import_le_cap (s occ : Nat) : epubImport s occ ≤ 134217728 := by
+  unfold epubImport
+  omega
+
+-- The open price scales with compressed size and never exceeds 36 units per byte.
+theorem epub_open_le_scaled (s : Nat) : epubOpen s ≤ 36 * s := by
+  unfold epubOpen
+  omega
+
+-- Prices do not shrink as the archive grows.
+theorem epub_open_mono (s t : Nat) (h : s ≤ t) : epubOpen s ≤ epubOpen t := by
+  unfold epubOpen
+  omega
+
+theorem epub_import_mono (s t occ : Nat) (h : s ≤ t) : epubImport s occ ≤ epubImport t occ := by
+  unfold epubImport
+  omega
+
+-- One book: marker bytes, open, import, page validation, page bytes plus two-byte separators.
+def epubBook (s occ pages : Nat) : Nat :=
+  min s 58 + epubOpen s + epubImport s occ + pages + (pages + 2 * occ)
+
+theorem epub_book_fit (s occ pages : Nat) (hs : s ≤ 1000000) (ho : occ ≤ 1024) (hp : pages ≤ 500000) :
+    epubBook s occ pages ≤ 73196410 := by
+  unfold epubBook epubOpen epubImport
+  omega
+
+-- Ten such books fit one default batch work budget of 1024000000 units.
+theorem epub_ten_books_fit (s occ pages : Nat) (hs : s ≤ 1000000) (ho : occ ≤ 1024) (hp : pages ≤ 500000) :
+    10 * epubBook s occ pages ≤ 1024000000 := by
+  have := epub_book_fit s occ pages hs ho hp
+  omega
+
+-- A larger book is priced out: one book of 4000000 bytes costs about 200 million units.
+example : epubBook 4000000 1024 500000 = 199528058 := by decide
+
+example : epubOpen 0 = 0 := by decide
+example : epubOpen 1 = 36 := by decide
+example : epubOpen 1000000 = 36000000 := by decide
+example : epubOpen 1500000 = 54000000 := by decide
+example : epubOpen 1572864 = 56623104 := by decide
+example : epubOpen 4000000 = 66331648 := by decide
+example : epubOpen 25000000 = 150331648 := by decide
+example : epubOpen 256000000 = 1074331648 := by decide
+example : epubImport 0 1 = 4096 := by decide
+example : epubImport 1000000 1024 = 36194304 := by decide
+example : epubImport 4000000 1024 = 132194304 := by decide
+example : epubImport 4194304 0 = 134217728 := by decide
+example : epubImport 4194304 1 = 134217728 := by decide
+example : epubImport 25000000 1024 = 134217728 := by decide
+
 end Anydoc

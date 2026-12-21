@@ -22,6 +22,7 @@ FORMAT_NAMES := [anydoc.Format]string {
 	.Markdown = "markdown",
 	.Rtf      = "rtf",
 	.Pdf      = "pdf",
+	.Epub     = "epub",
 }
 
 @(private, rodata)

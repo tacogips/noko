@@ -7,6 +7,7 @@ isolated working directory and HOME against exact oracles in both compile modes 
 build:noko binary), and targeted negative controls between pristine passes. Run through
 `.raven/raven builds run` so RAVEN_RUN_DIR is private scratch. Complete logs and a summary
 stay under .raven. No shell, no network, no account, no desktop."""
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -87,8 +88,14 @@ def main():
         d.mkdir(mode=0o700)
         return d
 
+    # ---- the pinned EPUB reader, checked by the one shared gate ---------------------------------------
+    gate_spec = importlib.util.spec_from_file_location("anydoc_gate", ROOT / "tests/anydoc/check.py")
+    gate = importlib.util.module_from_spec(gate_spec)
+    gate_spec.loader.exec_module(gate)
+    gate.check_epub_pin(run, require)
+
     # ---- package boundaries, everything reachable transitively --------------------------------------
-    deps = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
+    deps =ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
     host_side = ["--forbid", "odin/anydoc/local", "--forbid", "odin/documentcli", "--forbid", "odin/cmd",
                  "--forbid", "odin/adapter", "--forbid", "vendor", "--forbid", "odin/aicli", "--forbid", "odin/pdfcli",
                  "--forbid", "odin/flowapi", "--forbid", "odin/flowrun", "--forbid", "odin/runhost",
@@ -101,7 +108,7 @@ def main():
                           "--forbid", "odin/runhost", "--forbid", "odin/tui"])
     run("deps-documentcli", [sys.executable, "-B", deps, CLI, "--require", CATALOG, "--require", OPERATOR,
                              "--require", "odin/anydoc/local", "--require", "vendor/odin-pdf",
-                             "--forbid", "vendor/raven", "--forbid", "odin/adapter", "--forbid", "vendor/miko",
+                             "--require", "vendor/odin-epub", "--forbid", "vendor/raven", "--forbid", "odin/adapter", "--forbid", "vendor/miko",
                              "--forbid", "odin/aicli", "--forbid", "odin/flowapi", "--forbid", "odin/runhost",
                              "--forbid", "odin/runstore", "--forbid", "odin/planhost", "--forbid", "odin/tui",
                              "--forbid", "odin/pdfcli", "--forbid-tests-under", CLI])
@@ -110,7 +117,8 @@ def main():
                           "--forbid", "vendor", "--forbid-tests-under", CATALOG])
     run("deps-replay", [sys.executable, "-B", deps, CLI / "replay", "--require", CLI, "--require", CATALOG,
                         "--require", "odin/anydoc", "--require", "vendor/raven/quint-odin"])
-    run("deps-noko", [sys.executable, "-B", deps, ROOT / "odin/cmd/noko", "--require", CLI, "--require", OPERATOR])
+    run("deps-noko", [sys.executable, "-B", deps, ROOT / "odin/cmd/noko", "--require", CLI, "--require", OPERATOR,
+                      "--require", "vendor/odin-epub"])
 
     # ---- source rules: no foreign code in the pure packages, a narrow host surface ----------------------------
     pure_allowed = {CATALOG: {"../../anydoc"}, OPERATOR: {"../connectors/catalog", "../catalog/clispec"}}

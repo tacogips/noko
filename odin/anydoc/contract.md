@@ -9,7 +9,7 @@ catalog entry and the Noko CLI wiring are a separate integration.
 | Package | Role | Imports |
 | --- | --- | --- |
 | `odin/anydoc` | Values, admission, detection, converters, sink, charging, `advance` | `base:runtime`, `core:unicode/utf8` only |
-| `odin/anydoc/local` | Darwin run: descriptor I/O, PDF through pinned `vendor/odin-pdf` | `odin/anydoc`, `core:sys/posix`, `vendor/odin-pdf` |
+| `odin/anydoc/local` | Darwin run: descriptor I/O, PDF through pinned `vendor/odin-pdf`, EPUB through pinned `vendor/odin-epub` (the only importer) | `odin/anydoc`, `core:sys/posix`, `vendor/odin-pdf`, `vendor/odin-epub` |
 | `tests/anydoc` | Clean consumer, fixtures, goldens, negative controls, `check.py` | public API only |
 
 ## Authority
@@ -74,12 +74,18 @@ cancel; terminal states absorb every event; no suffix item is read.
 | PDF text | header-only pseudo-PDF with `BT` text accepted | PDFKit through `odin-pdf` only; pseudo-PDF is `Malformed` | improved |
 | PDF locked / invalid | text scan | `Encrypted` / `Malformed` | improved |
 | Unknown or ZIP/OLE input | extension forced or lossy | `Unsupported`; never plaintext | improved |
+| EPUB (local exception to the ZIP refusal) | not supported | Pure `detect` still refuses every ZIP. The local adapter selects a `.epub` suffix (ASCII case-insensitive) with a `PK 03 04` head, requires the exact 58-byte first member (stored `mimetype`, flags only `0x0800`, sizes 20, no extra field), then reads the bytes already admitted through `odin-epub` (in memory, one bounded allocator, no member extraction). Detect opens and indexes only; Convert imports every spine occurrence once, joins non-empty pages with two LF bytes and publishes a bounded scalar prefix. Reader failures are `Malformed`, `Limit` or `Allocation`; `Unsupported` comes only from dispatch and the marker | new |
 | Roots and path echo | ambient allowed roots, paths in output | one lent directory, leaf names, no paths | changed |
 
 ## Open list (not implemented, not pretended)
 
-- Office (DOC, DOCX, ODT, PPT, PPTX, ODP), spreadsheets (XLS, XLSX, ODS), EPUB and other
-  archives: refused as `Unsupported`.
+- Office (DOC, DOCX, ODT, PPT, PPTX, ODP), spreadsheets (XLS, XLSX, ODS) and other
+  archives: refused as `Unsupported`. An EPUB without the canonical first member, or
+  renamed away from `.epub`, is also `Unsupported`.
+- EPUB: admission prices are conservative units, not measured work; the reader's own
+  physical limits (16 MiB per member, 128 MiB summed spine, 384 MiB live heap) bound a
+  hostile book's real cost. Images, links, ZIP encryption detection and per-member preflight
+  are not exposed.
 - Full RTF (tables, fields, other code pages, `\bin` payloads, embedded objects).
 - PDF: OCR, raw stream scanning, outlines and forms; native framework time and memory are
   not accounted by Odin; text beyond a truncation point is not decoded.

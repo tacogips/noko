@@ -1,0 +1,3 @@
+# The truncated EPUB goldens intentionally end with a chapter separator (double LF) at the byte limit.
+/spring_6.out -text whitespace=-blank-at-eof
+/spring_10.out -text whitespace=-blank-at-eof

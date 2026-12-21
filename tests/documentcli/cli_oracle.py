@@ -178,7 +178,7 @@ def build_fixtures(fx):
         p = fx / name
         p.write_bytes(data)
         os.chmod(p, 0o600)
-    return {**fixtures.FILES, **extras}
+    return {**fixtures.FILES, **fixtures.EPUB_FILES, **extras}
 
 
 # ---- the suite --------------------------------------------------------------------------------
@@ -273,6 +273,8 @@ def suite(binary, work, label, only=None, log=None):
             (["document", "frobnicate", "--authorize-read", *base_args], "noko: document: usage: syntax"),
             (["document", "convert", *base_args], "noko: document: refused: no_grant"),
             (["document", "detect", *base_args], "noko: document: refused: no_grant"),
+            (["document", "detect", "--directory", missing_dir, "--file", "春.epub"], "noko: document: refused: no_grant"),
+            (["document", "convert", "--directory", missing_dir, "--file", "春.epub"], "noko: document: refused: no_grant"),
             (["document", "convert", "--authorize-read", "--authorize-read", *base_args], "noko: document: usage: syntax"),
             (["document", "convert", "--authorize-read", "--directory", missing_dir], "noko: document: refused: batch_length"),
             (["document", "convert", "--authorize-read", "--file", "a.csv"], "noko: document: usage: syntax"),
@@ -354,6 +356,16 @@ def suite(binary, work, label, only=None, log=None):
                                            ("md", "csv", len(files["japanese.csv"]), "| 名前 | 値 |\n| --- | --- |\n| 日本語 | 42 |".encode(), False)])
         p = run(doc("convert", ["sample.rtf"]))
         success(p, "sample.rtf", "convert", [("md", "rtf", len(files["sample.rtf"]), "Café and ☃ é end\nSecond line".encode(), False)])
+        # EPUB: the literal contract text of the spring book (spine A, B, A; B stored first).
+        p = run(doc("convert", ["春.epub"]))
+        success(p, "春.epub", "convert", [("md", "epub", len(files["春.epub"]), "春\n\n海\n\n春".encode(), False)], names=["春.epub"])
+        # A failing book is a closed item failure at exit 1, with no parser text or leaf name.
+        for name, code in (("badopf.epub", "malformed"), ("flags1.epub", "unsupported"), ("empty.epub", "missing_text")):
+            p = run(doc("convert", [name]))
+            success(p, name, "convert", [("fail", code)], reason="stopped", exit_code=1, names=[name])
+            stderr_clean(p, name, [name])
+            for leak in (b"container", b"mimetype", b"opf", b"xhtml", b"zip"):
+                check(leak not in p.stdout.lower(), f"{name}: stdout leaks {leak!r}")
         # Escaping: tab, quote, backslash and a control character survive as data.
         p = run(doc("convert", ["quoted.csv"]))
         got = json.loads(p.stdout.decode()) if p.returncode == 0 else {}
@@ -371,6 +383,14 @@ def suite(binary, work, label, only=None, log=None):
         success(p, "detect batch", "detect", items, exit_code=1, names=names)
         check(b"markdown\":" not in p.stdout.replace(b'"format":"markdown"', b""), "detect printed converted content")
         check(b"untrusted" not in p.stdout, "detect printed a conversion marker")
+        # A book is classified without conversion; a spoofed or flagged first member is unsupported.
+        names = ["春.epub", "Mixed.EpUb", "badcrc.epub", "book.epub", "flags8.epub", "renamed.txt", "badopf.epub"]
+        p = run(doc("detect", names, "--policy", "continue"))
+        items = [("ok", "epub", len(files["春.epub"])), ("ok", "epub", len(files["Mixed.EpUb"])), ("ok", "epub", len(files["badcrc.epub"])),
+                 ("fail", "unsupported"), ("fail", "unsupported"), ("fail", "unsupported"), ("fail", "malformed")]
+        success(p, "detect books", "detect", items, exit_code=1, names=names)
+        check(b"untrusted" not in p.stdout and b'"markdown"' not in p.stdout, "detect printed book content")
+        stderr_clean(p, "detect books", names)
 
     # ---- policy -----------------------------------------------------------------------------------------------
     if "policy" in only:
@@ -403,6 +423,11 @@ def suite(binary, work, label, only=None, log=None):
         success(cut, "output at 1 KiB + 1", "convert", [("md", "text", 1025, b"a" * 1024, True)])
         utf = run(doc("convert", ["jp400.txt"], "--max-output-kib", "1"))
         success(utf, "UTF-8 cut on a scalar boundary", "convert", [("md", "text", 1200, ("日" * 341).encode(), True)])
+        # A longer book is cut on a scalar boundary at the output cap and marked truncated.
+        book_cut = run(doc("convert", ["long.epub"], "--max-output-kib", "1"))
+        success(book_cut, "book at 1 KiB output", "convert", [("md", "epub", len(files["long.epub"]), ("あ" * 341).encode(), True)])
+        book_full = run(doc("convert", ["long.epub"]))
+        success(book_full, "book at the default output", "convert", [("md", "epub", len(files["long.epub"]), ("あ" * 2000).encode(), False)])
         top = run(doc("detect", ["a1024.txt"], "--max-input-kib", "250000"))
         check(top.returncode == 0, "the input ceiling in KiB is accepted")
 

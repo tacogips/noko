@@ -16,6 +16,7 @@ Format :: enum u8 {
 	Markdown,
 	Rtf,
 	Pdf,
+	Epub, // produced only by the local Darwin adapter, never by the pure layer
 }
 
 Operation :: enum u8 {

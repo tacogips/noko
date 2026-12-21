@@ -8,6 +8,7 @@ package main
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import anydoc "../../../odin/anydoc"
@@ -511,6 +512,7 @@ Race_Mode :: enum {
 Race :: struct {
 	mode:    Race_Mode,
 	dir:     string,
+	target:  string, // the leaf the hook attacks
 	counter: int,
 	opens:   int,
 }
@@ -529,18 +531,20 @@ write_new :: proc(name: string, content: string) -> bool {
 	return posix.write(fd, raw_data(data), uint(len(data))) == len(data)
 }
 
-// Replace swap.csv atomically with a fresh private regular file, never deleting.
-fresh_swap :: proc() -> bool {
+// Replace `target` atomically with a fresh private regular file, never deleting.
+fresh_file :: proc(target, content: string) -> bool {
 	race.counter += 1
 	tmp := fmt.tprintf("swap.new.%d", race.counter)
-	if !write_new(tmp, "a,b\n1,2\n") {return false}
-	return posix.rename(path_in(tmp), path_in("swap.csv")) == 0
+	if !write_new(tmp, content) {return false}
+	return posix.rename(path_in(tmp), path_in(target)) == 0
 }
+
+fresh_swap :: proc() -> bool {return fresh_file("swap.csv", "a,b\n1,2\n")}
 
 race_hook :: proc(ctx: rawptr, stage: local.Stage, index: int) {
 	hook_calls += 1
 	if stage == .After_Open {race.opens += 1}
-	swap := path_in("swap.csv")
+	swap := path_in(race.target)
 	n := race.counter
 	switch race.mode {
 	case .None:
@@ -588,6 +592,7 @@ scenario_races :: proc(env: Env) {
 	_ = env
 	when local.HOOKS {
 		race.dir = env.dir
+		race.target = "swap.csv"
 		local.set_hook(local.Hook{ctx = nil, call = race_hook})
 		defer local.set_hook({})
 		Race_Case :: struct {
@@ -623,6 +628,254 @@ scenario_races :: proc(env: Env) {
 	}
 }
 
+// ---- scenario K: EPUB ---------------------------------------------------------------------
+// Prices are written here again from docs/migration/epub.md, never read from the package.
+
+MIB :: u64(1 << 20)
+EPUB_MARKER :: u64(58)
+OPEN_SCALE :: u64(32)
+OPEN_CAP :: 48 * MIB
+IMPORT_CAP :: 128 * MIB
+OCCURRENCE :: u64(4096)
+
+eval_term :: proc(term: string, size: u64) -> (value: i64, ok: bool) {
+	switch {
+	case term == "size":
+		return i64(size), true
+	case term == "marker":
+		return i64(min(size, EPUB_MARKER)), true
+	case term == "open":
+		return i64(4 * size + min(OPEN_CAP, OPEN_SCALE * size)), true
+	case strings.has_prefix(term, "import:"):
+		occ, parsed := strconv.parse_u64(term[len("import:"):])
+		return i64(min(IMPORT_CAP, OPEN_SCALE * size + OCCURRENCE * occ)), parsed
+	}
+	return strconv.parse_i64(term)
+}
+
+// Integers and the terms above joined by + and -, evaluated left to right.
+eval :: proc(expr: string, size: u64) -> (total: i64, ok: bool) {
+	sign := i64(1)
+	start := 0
+	for i in 0 ..= len(expr) {
+		if i < len(expr) && expr[i] != '+' && expr[i] != '-' {continue}
+		if i > start {
+			value, parsed := eval_term(expr[start:i], size)
+			if !parsed {return 0, false}
+			total += sign * value
+		}
+		if i < len(expr) {sign = 1 if expr[i] == '+' else -1}
+		start = i + 1
+	}
+	return total, true
+}
+
+// One batch per row of stress_cases.txt, with explicit limits and exact budget checks.
+scenario_stress :: proc(env: Env, text: string) {
+	rest := text
+	rows := 0
+	for line in strings.split_lines_iterator(&rest) {
+		t := strings.trim_space(line)
+		if len(t) == 0 || t[0] == '#' {continue}
+		f := strings.fields(t, context.temp_allocator)
+		if len(f) != 12 {
+			check(false, "bad stress line %q", t)
+			continue
+		}
+		rows += 1
+		label := fmt.tprintf("stress %s %s work=%s md=%s", f[1], f[0], f[2], f[3])
+		size := file_size(env.dir, f[0])
+		check(size > 0, "%s: missing fixture", label)
+		l := base_limits()
+		if f[2] != "-" {
+			v, ok := eval(f[2], size)
+			check(ok && v > 0, "%s: bad work cap", label)
+			l.work = u64(v)
+		}
+		if f[3] != "-" {
+			v, ok := eval(f[3], size)
+			check(ok && v > 0, "%s: bad output cap", label)
+			l.markdown_bytes = u64(v)
+		}
+		op := anydoc.Operation.Convert
+		if f[1] == "Detect" {op = .Detect}
+		b, rej := run_batch(env.dirfd, op, .Continue, []string{f[0]}, l)
+		check(rej == .None && b.completed == 1, "%s: rejected %v completed %d", label, rej, b.completed)
+		if b.completed == 1 {
+			it := b.items[0]
+			check(fmt.tprint(it.format) == f[4], "%s: format %v want %s", label, it.format, f[4])
+			check(fmt.tprint(it.failure) == f[5], "%s: failure %v want %s", label, it.failure, f[5])
+			check(fmt.tprint(it.truncated) == f[6], "%s: truncated %v want %s", label, it.truncated, f[6])
+			used := [4]u64{b.budget.input, b.budget.work, b.budget.reads, b.budget.output}
+			names := [4]string{"input", "work", "reads", "output"}
+			for k in 0 ..< 4 {
+				if f[7 + k] == "-" {continue}
+				want, ok := eval(f[7 + k], size)
+				check(ok && u64(want) == used[k], "%s: %s %d want %s (%d)", label, names[k], used[k], f[7 + k], want)
+			}
+			switch f[11] {
+			case "-":
+				check(len(it.markdown) == 0, "%s: markdown %q want empty", label, string(it.markdown))
+			case "*":
+			case:
+				want := golden(env, f[11])
+				check(string(it.markdown) == string(want), "%s: markdown %q want %q", label, string(it.markdown), string(want))
+			}
+			if f[5] != "None" {check(len(it.markdown) == 0, "%s: failure carries output", label)}
+		}
+		anydoc.batch_release(&b)
+	}
+	check(rows >= 40, "only %d stress rows", rows)
+}
+
+scenario_epub_batches :: proc(env: Env) {
+	spring := string(golden(env, "spring.out"))
+	size := file_size(env.dir, "ten-0.epub")
+	each, ok := eval("marker+open+import:3+9+13", size)
+	check(ok, "ten books: bad expression")
+
+	// Ten small books fit one default batch.
+	ten: [10]string
+	for i in 0 ..< len(ten) {ten[i] = fmt.tprintf("ten-%d.epub", i)}
+	limits := anydoc.DEFAULT_LIMITS
+	b, rej := run_batch(env.dirfd, .Convert, .Continue, ten[:], limits)
+	check(rej == .None && b.completed == 10 && b.succeeded == 10 && b.reason == .Complete, "ten: rejected %v completed %d succeeded %d", rej, b.completed, b.succeeded)
+	for i in 0 ..< b.completed {
+		check(b.items[i].format == .Epub && string(b.items[i].markdown) == spring, "ten %d: %v %q", i, b.items[i].format, string(b.items[i].markdown))
+	}
+	check(b.budget.work == 10 * u64(each) && b.budget.work <= limits.work, "ten: work %d want %d", b.budget.work, 10 * each)
+	check(b.budget.input == 10 * size && b.budget.reads == 20 && b.budget.output == 130, "ten: budget %v", b.budget)
+	anydoc.batch_release(&b)
+
+	// Mixed order: failures neither move nor disturb the neighbours' Markdown.
+	mixed := []string{"春.epub", "badopf.epub", "flags1.epub", "Mixed.EpUb", "plain.epub"}
+	want := [5]anydoc.Failure{.None, .Malformed, .Unsupported, .None, .Unsupported}
+	b, _ = run_batch(env.dirfd, .Convert, .Continue, mixed, base_limits())
+	check(b.completed == 5 && b.succeeded == 2 && b.failed == 3, "mixed: completed %d succeeded %d", b.completed, b.succeeded)
+	for i in 0 ..< b.completed {
+		check(b.items[i].failure == want[i], "mixed %d: %v want %v", i, b.items[i].failure, want[i])
+		expected := spring if want[i] == .None else ""
+		check(string(b.items[i].markdown) == expected, "mixed %d: markdown %q", i, string(b.items[i].markdown))
+	}
+	check(b.budget.output == 26, "mixed: output %d", b.budget.output)
+	anydoc.batch_release(&b)
+
+	// Stop commits the failing item and leaves the suffix untouched.
+	b, _ = run_batch(env.dirfd, .Convert, .Stop, mixed, base_limits())
+	check(b.completed == 2 && b.reason == .Stopped && b.items[1].failure == .Malformed, "stop: completed %d reason %v", b.completed, b.reason)
+	for i in 2 ..< len(mixed) {check(untouched(b.items[i]), "stop: item %d was touched", i)}
+	anydoc.batch_release(&b)
+
+	// Cancellation between books keeps the finished prefix.
+	state := Cancel_At {
+		at = 1,
+	}
+	probe := local.Probe {
+		ctx       = &state,
+		cancelled = cancel_at,
+	}
+	b, _ = run_batch(env.dirfd, .Convert, .Continue, ten[:3], base_limits(), &probe)
+	check(b.completed == 1 && b.reason == .Cancelled, "cancel: completed %d reason %v", b.completed, b.reason)
+	check(string(b.items[0].markdown) == spring, "cancel: first book %q", string(b.items[0].markdown))
+	for i in 1 ..< 3 {check(untouched(b.items[i]), "cancel: item %d was touched", i)}
+	anydoc.batch_release(&b)
+}
+
+// Fail every allocation of one book in turn: a closed failure or a correct result, never a leak.
+scenario_epub_alloc :: proc(env: Env) {
+	spring := string(golden(env, "spring.out"))
+	fds_before := count_fds()
+	for op in ([?]anydoc.Operation{.Detect, .Convert}) {
+		injected_points := 0
+		for k in 1 ..= 4000 {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			fa := Fail {
+				backing = mem.tracking_allocator(&track),
+				fail_at = k,
+			}
+			allocator := mem.Allocator {
+				procedure = fail_proc,
+				data      = &fa,
+			}
+			b, rej := run_batch(env.dirfd, op, .Continue, []string{"春.epub"}, base_limits(), nil, allocator)
+			if rej != .None {
+				check(rej == .Allocation && fa.injected, "epub alloc %v %d: reject %v", op, k, rej)
+			} else {
+				it := b.items[0]
+				if it.failure == .Allocation {
+					check(fa.injected && len(it.markdown) == 0, "epub alloc %v %d: spurious allocation failure", op, k)
+				} else {
+					// Any other outcome must be the full correct result, never a remapped failure.
+					check(it.failure == .None && it.format == .Epub, "epub alloc %v %d: %v", op, k, it.failure)
+					if op == .Convert {check(string(it.markdown) == spring, "epub alloc %v %d: result %q", op, k, string(it.markdown))}
+				}
+			}
+			anydoc.batch_release(&b)
+			check(len(track.allocation_map) == 0, "epub alloc %v %d: %d leaked allocations", op, k, len(track.allocation_map))
+			check(len(track.bad_free_array) == 0, "epub alloc %v %d: bad free", op, k)
+			injected := fa.injected
+			mem.tracking_allocator_destroy(&track)
+			if !injected {break}
+			injected_points += 1
+		}
+		check(injected_points >= 10, "epub alloc %v: only %d allocation points", op, injected_points)
+	}
+	check(count_fds() == fds_before, "epub alloc: descriptor leak")
+}
+
+// Filesystem races against a book through both operations (hook builds only).
+scenario_epub_races :: proc(env: Env) {
+	_ = env
+	when local.HOOKS {
+		spring := string(golden(env, "spring.out"))
+		book, ok := read_file(fmt.tprintf("%s/春.epub", env.dir), context.temp_allocator)
+		check(ok, "epub races: cannot read the book")
+		race.dir = env.dir
+		race.target = "swap.epub"
+		local.set_hook(local.Hook{ctx = nil, call = race_hook})
+		defer {
+			local.set_hook({})
+			race.target = "swap.csv"
+			race.mode = .None
+		}
+		Race_Case :: struct {
+			mode: Race_Mode,
+			want: anydoc.Failure,
+		}
+		table := [?]Race_Case {
+			{.None, .None},
+			{.Symlink_After_Precheck, .Denied},
+			{.Fifo_After_Precheck, .Denied},
+			{.Hardlink_After_Precheck, .Denied},
+			{.Chmod_After_Precheck, .Denied},
+			{.Swap_After_Precheck, .Io},
+			{.Grow_After_Open, .Io},
+			{.Shrink_After_Open, .Io},
+			{.Grow_After_Read, .Io},
+			{.Shrink_After_Read, .Io},
+			{.Chmod_After_Read, .Denied},
+		}
+		pair := []string{"swap.epub", "春.epub"}
+		for op in ([?]anydoc.Operation{.Detect, .Convert}) {
+			for c in table {
+				check(fresh_file("swap.epub", string(book)), "epub race %v: cannot prepare swap.epub", c.mode)
+				race.mode = c.mode
+				b, rej := run_batch(env.dirfd, op, .Continue, pair, base_limits())
+				check(rej == .None && b.completed == 2, "epub race %v %v: completed %d", op, c.mode, b.completed)
+				check(b.items[0].failure == c.want, "epub race %v %v: got %v want %v", op, c.mode, b.items[0].failure, c.want)
+				if c.want != .None {check(len(b.items[0].markdown) == 0, "epub race %v %v: converted a refused file", op, c.mode)}
+				if c.want == .None {
+					check(b.items[0].format == .Epub, "epub race %v none: format %v", op, b.items[0].format)
+					if op == .Convert {check(string(b.items[0].markdown) == spring, "epub race none: %q", string(b.items[0].markdown))}
+				}
+				check(b.items[1].failure == .None && b.items[1].format == .Epub, "epub race %v %v: next item disturbed", op, c.mode)
+				anydoc.batch_release(&b)
+			}
+		}
+	}
+}
+
 main :: proc() {
 	if len(os.args) != 4 {
 		fmt.eprintln("usage: consumer <private dir> <public-mode dir> <tests/anydoc>")
@@ -652,6 +905,15 @@ main :: proc() {
 	scenario_reject(env)
 	scenario_alloc(env)
 	scenario_races(env)
+	stress, stress_ok := read_file(fmt.tprintf("%s/stress_cases.txt", env.tests), context.temp_allocator)
+	if !stress_ok {
+		fmt.eprintln("cannot read stress_cases.txt")
+		os.exit(2)
+	}
+	scenario_stress(env, string(stress))
+	scenario_epub_batches(env)
+	scenario_epub_alloc(env)
+	scenario_epub_races(env)
 	if failures > 0 {
 		fmt.eprintfln("anydoc consumer: %d failures", failures)
 		os.exit(1)

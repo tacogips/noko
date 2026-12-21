@@ -35,3 +35,7 @@ hard_b.csv        Unknown   Denied       -
 public.csv        Unknown   Denied       -
 adir.csv          Unknown   Denied       -
 jp.txt            Text      None         jp.out
+春.epub           Epub      None         spring.out
+Mixed.EpUb        Epub      None         spring.out
+ncx.epub          Epub      None         spring.out
+flags800.epub     Epub      None         spring.out
