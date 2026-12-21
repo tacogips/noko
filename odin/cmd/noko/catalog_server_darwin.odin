@@ -53,38 +53,42 @@ catalog_server_destroy :: proc(server: ^Catalog_Server) {
 }
 
 // The returned query borrows strings from args; args must outlive its use.
+Catalog_Query_Field :: enum { Limit, Id, Cursor, Request }
+Catalog_Detail_Field :: enum { Id, Snapshot, Left, Right }
+Catalog_Mutation_Field :: enum { Request, Reason, Id, Expected, Target, Bytes, Items }
+
 catalog_server_query :: proc(action: flowapi.Catalog_Action, args: gql.Value) -> (catalog.Query, bool) {
  if args.kind != .Object { return {}, false }
- q := catalog.Query{limit = 25}
+ q := catalog.Query{limit = CATALOG_DEFAULT_PAGE_LIMIT}
  #partial switch action {
  case .List: q.kind = .List
  case .Versions: q.kind = .Versions
  case .Receipt: q.kind = .Lookup
  case: return {}, false
  }
- seen: [4]bool
+ seen: bit_set[Catalog_Query_Field]
  for field in args.fields {
   switch field.name {
   case "limit":
-   if action == .Receipt || seen[0] || field.value.kind != .Int || field.value.i < 1 || field.value.i > i64(catalog.default_limits().max_page) { return {}, false }
-   seen[0] = true; q.limit = int(field.value.i)
+   if action == .Receipt || .Limit in seen || field.value.kind != .Int || field.value.i < 1 || field.value.i > i64(catalog.default_limits().max_page) { return {}, false }
+   seen += {.Limit}; q.limit = int(field.value.i)
   case "id":
-   if action != .Versions || seen[1] || field.value.kind != .String || !catalog.valid_id(field.value.s) { return {}, false }
-   seen[1] = true; q.id = field.value.s
+   if action != .Versions || .Id in seen || field.value.kind != .String || !catalog.valid_id(field.value.s) { return {}, false }
+   seen += {.Id}; q.id = field.value.s
   case "after", "beforeSnapshot":
-   if seen[2] || field.value.kind != .String || (field.name == "after" && action != .List) || (field.name == "beforeSnapshot" && action != .Versions) { return {}, false }
+   if .Cursor in seen || field.value.kind != .String || (field.name == "after" && action != .List) || (field.name == "beforeSnapshot" && action != .Versions) { return {}, false }
    snap, ok := catalog.cli_snapshot(field.value.s); if !ok { return {}, false }
-   seen[2] = true; q.cursor.authority = snap.authority; q.cursor.id_len = len(snap.id); copy(q.cursor.id[:], snap.id)
+   seen += {.Cursor}; q.cursor.authority = snap.authority; q.cursor.id_len = len(snap.id); copy(q.cursor.id[:], snap.id)
    if action == .List { q.cursor.commit = snap.sequence } else { q.cursor.sequence = snap.sequence }
   case "request":
-   if action != .Receipt || seen[3] || field.value.kind != .String { return {}, false }
+   if action != .Receipt || .Request in seen || field.value.kind != .String { return {}, false }
    request, ok := catalog_decode_request_id(field.value.s); if !ok { return {}, false }
-   seen[3] = true; q.request = request
+   seen += {.Request}; q.request = request
   case: return {}, false
   }
  }
- if action == .Versions && (!seen[1] || (seen[2] && string(q.cursor.id[:q.cursor.id_len]) != q.id)) { return {}, false }
- if action == .Receipt && !seen[3] { return {}, false }
+ if action == .Versions && (.Id not_in seen || (.Cursor in seen && string(q.cursor.id[:q.cursor.id_len]) != q.id)) { return {}, false }
+ if action == .Receipt && .Request not_in seen { return {}, false }
  return q, true
 }
 
@@ -136,7 +140,7 @@ catalog_server_resolve :: proc(host, principal: rawptr, kind: gql.Op_Kind, field
  reply, read_err := catalog.read(&owner, server.caller^, query, arena)
  if read_err != .None { return {}, .Failed }
  defer catalog.release_reply(&reply)
- buffer, alloc_err := make([]u8, 65536, arena)
+ buffer, alloc_err := make([]u8, CATALOG_PAGE_BUF_BYTES, arena)
  if alloc_err != nil { return {}, .Failed }
  encoded: string
  ok: bool
@@ -154,28 +158,28 @@ catalog_server_resolve_detail :: proc(server: ^Catalog_Server, action: flowapi.C
  if action != .Show && (!server.caller.source || !server.caller.read) { return {}, .Failed }
  id: string
  key, left, right: catalog.Snapshot
- seen: [4]bool
+ seen: bit_set[Catalog_Detail_Field]
  for field in args.fields {
   if field.value.kind != .String { return {}, .Failed }
   switch field.name {
   case "id":
-   if seen[0] || !catalog.valid_id(field.value.s) { return {}, .Failed }; seen[0] = true; id = field.value.s
+   if .Id in seen || !catalog.valid_id(field.value.s) { return {}, .Failed }; seen += {.Id}; id = field.value.s
   case "snapshot":
-   if seen[1] || action == .Compare { return {}, .Failed }; seen[1] = true
+   if .Snapshot in seen || action == .Compare { return {}, .Failed }; seen += {.Snapshot}
    parsed, ok := catalog.cli_snapshot(field.value.s); if !ok { return {}, .Failed }; key = parsed
   case "left":
-   if seen[2] || action != .Compare { return {}, .Failed }; seen[2] = true
+   if .Left in seen || action != .Compare { return {}, .Failed }; seen += {.Left}
    parsed, ok := catalog.cli_snapshot(field.value.s); if !ok { return {}, .Failed }; left = parsed
   case "right":
-   if seen[3] || action != .Compare { return {}, .Failed }; seen[3] = true
+   if .Right in seen || action != .Compare { return {}, .Failed }; seen += {.Right}
    parsed, ok := catalog.cli_snapshot(field.value.s); if !ok { return {}, .Failed }; right = parsed
   case: return {}, .Failed
   }
  }
- if !seen[0] || (seen[1] && key.id != id) || (action == .Compare && (!seen[2] || !seen[3] || left.id != id || right.id != id)) { return {}, .Failed }
+ if .Id not_in seen || (.Snapshot in seen && key.id != id) || (action == .Compare && (.Left not_in seen || .Right not_in seen || left.id != id || right.id != id)) { return {}, .Failed }
  owner, err := catalog.open(server.root^, .Existing, arena); if err != .None { return {}, .Failed }
  defer _ = catalog.close(&owner)
- buffer, alloc_err := make([]u8, 4*1024*1024, arena); if alloc_err != nil { return {}, .Failed }
+ buffer, alloc_err := make([]u8, CATALOG_LARGE_BUF_BYTES, arena); if alloc_err != nil { return {}, .Failed }
  encoded: string
  ok: bool
  #partial switch action {
@@ -205,7 +209,7 @@ catalog_server_resolve_detail :: proc(server: ^Catalog_Server, action: flowapi.C
 
 // A receipt holds at most eight snapshot tokens of under 200 bytes each; six
 // escaped bytes per receipt byte plus the envelope must fit the 65536 response budget.
-CATALOG_SERVER_RECEIPT_BYTES :: 2048
+CATALOG_SERVER_RECEIPT_BYTES :: CATALOG_RECEIPT_BUF_BYTES
 
 // All inputs are validated before opening the owner. Decoded bytes live in the
 // request allocator and remain valid until apply returns.
@@ -219,32 +223,32 @@ catalog_server_mutation :: proc(server: ^Catalog_Server, action: flowapi.Catalog
  case .Delete: change.intent = .Delete
  case: return {}, .Failed
  }
- items: [8]catalog.Change_Item
- sources: [8]Catalog_Source
+ items: [CATALOG_MAX_BATCH_ITEMS]catalog.Change_Item
+ sources: [CATALOG_MAX_BATCH_ITEMS]Catalog_Source
  defer for &source in sources { if source.bytes != nil { catalog_bridge_release(&source) } }
  count := 1
- seen: [7]bool
+ seen: bit_set[Catalog_Mutation_Field]
  request: catalog.Request_ID
  for field in args.fields {
   switch field.name {
   case "request":
-   if seen[0] || field.value.kind != .String { return {}, .Failed }; seen[0] = true
+   if .Request in seen || field.value.kind != .String { return {}, .Failed }; seen += {.Request}
    key, ok := catalog_decode_request_id(field.value.s); if !ok { return {}, .Failed }; request = key
   case "reason":
-   if seen[1] || field.value.kind != .String { return {}, .Failed }; seen[1] = true; change.reason = field.value.s
+   if .Reason in seen || field.value.kind != .String { return {}, .Failed }; seen += {.Reason}; change.reason = field.value.s
   case "id":
-   if seen[2] || action == .Import || field.value.kind != .String { return {}, .Failed }; seen[2] = true; items[0].id = field.value.s
+   if .Id in seen || action == .Import || field.value.kind != .String { return {}, .Failed }; seen += {.Id}; items[0].id = field.value.s
   case "expected":
-   if seen[3] || action == .Import || field.value.kind != .String { return {}, .Failed }; seen[3] = true
+   if .Expected in seen || action == .Import || field.value.kind != .String { return {}, .Failed }; seen += {.Expected}
    snap, ok := catalog.cli_snapshot(field.value.s); if !ok { return {}, .Failed }; items[0].expected = snap
   case "target":
-   if seen[4] || action != .Restore || field.value.kind != .String { return {}, .Failed }; seen[4] = true
+   if .Target in seen || action != .Restore || field.value.kind != .String { return {}, .Failed }; seen += {.Target}
    snap, ok := catalog.cli_snapshot(field.value.s); if !ok { return {}, .Failed }; items[0].target = snap
   case "bytes":
-   if seen[5] || action != .Update { return {}, .Failed }; seen[5] = true
+   if .Bytes in seen || action != .Update { return {}, .Failed }; seen += {.Bytes}
    source, ok := catalog_server_source(field.value, arena); if !ok { return {}, .Failed }; sources[0] = source; items[0].bytes = source.bytes
   case "items":
-   if seen[6] || action != .Import || field.value.kind != .List || len(field.value.items) == 0 || len(field.value.items) > len(items) { return {}, .Failed }; seen[6] = true
+   if .Items in seen || action != .Import || field.value.kind != .List || len(field.value.items) == 0 || len(field.value.items) > len(items) { return {}, .Failed }; seen += {.Items}
    count = len(field.value.items)
    for value, i in field.value.items {
     if value.kind != .Object { return {}, .Failed }
@@ -263,7 +267,14 @@ catalog_server_mutation :: proc(server: ^Catalog_Server, action: flowapi.Catalog
   case: return {}, .Failed
   }
  }
- if !seen[0] || !seen[1] || (action == .Import && !seen[6]) || (action != .Import && (!seen[2] || !seen[3])) || (action == .Update && !seen[5]) || (action == .Restore && !seen[4]) { return {}, .Failed }
+ required: bit_set[Catalog_Mutation_Field] = {.Request, .Reason}
+ #partial switch action {
+ case .Import: required += {.Items}
+ case .Update: required += {.Id, .Expected, .Bytes}
+ case .Restore: required += {.Id, .Expected, .Target}
+ case .Delete: required += {.Id, .Expected}
+ }
+ if seen & required != required { return {}, .Failed }
  change.items = items[:count]
  buffer, be := make([]u8, CATALOG_SERVER_RECEIPT_BYTES, arena); if be != nil { return {}, .Failed }
  fields, fe := make([]gql.Field_Value, 1, arena); if fe != nil { return {}, .Failed }

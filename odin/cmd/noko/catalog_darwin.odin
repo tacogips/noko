@@ -10,6 +10,16 @@ import "core:os"
 import "core:fmt"
 import "core:sys/posix"
 
+// Shared catalog command and server sizes. A receipt holds at most eight
+// snapshot tokens, so the receipt buffer covers its worst-case JSON escaping.
+CATALOG_MAX_BATCH_ITEMS :: 8
+CATALOG_DEFAULT_PAGE_LIMIT :: 25
+CATALOG_RECEIPT_BUF_BYTES :: 2048
+CATALOG_PAGE_BUF_BYTES :: 65536
+CATALOG_LARGE_BUF_BYTES :: 4 * 1024 * 1024
+CATALOG_PATH_MAX :: 4096
+CATALOG_MAX_DESCRIPTOR :: i64(max(i32))
+
 // Only the caller may own the final directory. Ancestors may also belong to root.
 @(private)
 catalog_directory_allowed :: proc(st: posix.stat_t, final: bool) -> bool {
@@ -22,7 +32,7 @@ catalog_directory_allowed :: proc(st: posix.stat_t, final: bool) -> bool {
 
 // The environment is host configuration, never a catalog request field.
 catalog_directory :: proc(path: string) -> i32 {
- if len(path) < 2 || len(path) > 4096 || path[0] != '/' { return -1 }
+ if len(path) < 2 || len(path) > CATALOG_PATH_MAX|| path[0] != '/' { return -1 }
  fd := i32(posix.open("/", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
  if fd < 0 { return -1 }
  start := 1
@@ -90,7 +100,7 @@ catalog_mutate :: proc(args: []string) -> int {
  // Delete alone for delete. Neither implies the other.
  rights := clispec.rights_of(parsed.descriptor.verb)
  caller := catalog.Caller{principal = "local", author = rights.author, delete = rights.delete}
- items: [8]catalog.Change_Item
+ items: [CATALOG_MAX_BATCH_ITEMS]catalog.Change_Item
  count := 1
  intent: catalog.Intent
  #partial switch parsed.descriptor.verb {
@@ -128,7 +138,7 @@ catalog_mutate :: proc(args: []string) -> int {
  receipt, apply_err := catalog.apply(&owner, caller, parsed.request, catalog.Change{intent = intent, items = items[:count], reason = parsed.reason}, context.allocator)
  if apply_err != .None { return catalog_exit(apply_err) }
  defer release_receipt(&receipt)
- output: [2048]u8
+ output: [CATALOG_RECEIPT_BUF_BYTES]u8
  response, valid := receipt_json(output[:], receipt)
  if !valid || !pdfcli.write_all(.Out, response) { return 1 }
  return 0
@@ -153,7 +163,7 @@ catalog_receipt :: proc(args: []string) -> int {
  reply, read_err := catalog.read(&owner, catalog.Caller{principal = "local", read = true}, catalog.Query{kind = .Lookup, request = request}, context.allocator)
  if read_err != .None { return catalog_exit(read_err) }
  defer catalog.release_reply(&reply)
- output: [2048]u8
+ output: [CATALOG_RECEIPT_BUF_BYTES]u8
  response, encoded := receipt_json(output[:], reply.receipt)
  if !encoded || !pdfcli.write_all(.Out, response) { return 1 }
  return 0
@@ -220,15 +230,17 @@ catalog_descriptor :: proc(value: string) -> i32 {
  for c in value {
   if c < '0' || c > '9' { return -1 }
   n = n * 10 + i64(c - '0')
-  if n > 2147483647 { return -1 }
+  if n > CATALOG_MAX_DESCRIPTOR { return -1 }
  }
  if n < 3 { return -1 }
  before, after: posix.stat_t
- if posix.fstat(posix.FD(n), &before) != {} || !posix.S_ISDIR(before.st_mode) || before.st_uid != posix.geteuid() || transmute(u16)before.st_mode & 0o7777 != 0o700 { return -1 }
+ if posix.fstat(posix.FD(n), &before) != .OK { return -1 }
+ if !catalog_directory_allowed(before, true) { return -1 }
  fd := i32(posix.openat(posix.FD(n), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
  if fd < 0 { return -1 }
- if posix.fstat(posix.FD(fd), &after) != {} || before.st_dev != after.st_dev || before.st_ino != after.st_ino || !posix.S_ISDIR(after.st_mode) || after.st_uid != posix.geteuid() || transmute(u16)after.st_mode & 0o7777 != 0o700 {
-  _ = posix.close(posix.FD(fd)); return -1
+ if posix.fstat(posix.FD(fd), &after) != .OK || before.st_dev != after.st_dev || before.st_ino != after.st_ino || !catalog_directory_allowed(after, true) {
+  _ = posix.close(posix.FD(fd))
+  return -1
  }
  return fd
 }
@@ -287,7 +299,7 @@ catalog_pages :: proc(args: []string) -> int {
  parsed, ok := catalog.cli_parse(args, {.Read})
  if !ok || !(parsed.descriptor.verb in bit_set[catalog.CLI_Verb]{.List, .Versions}) { return 2 }
  q := catalog.Query{kind = .List, limit = parsed.limit}
- if q.limit == 0 { q.limit = 25 }
+ if q.limit == 0 { q.limit = CATALOG_DEFAULT_PAGE_LIMIT }
  if parsed.descriptor.verb == .Versions { q.kind = .Versions; q.id = parsed.positional[0] }
  snap := parsed.before
  if parsed.after != "" { snap, ok = catalog.cli_snapshot(parsed.after); if !ok { return 2 } }
@@ -302,7 +314,7 @@ catalog_pages :: proc(args: []string) -> int {
  reply, re := catalog.read(&owner, catalog.Caller{principal="local", read=true}, q, context.allocator)
  if re != .None { return catalog_exit(re) }
  defer catalog.release_reply(&reply)
- output: [65536]u8
+ output: [CATALOG_PAGE_BUF_BYTES]u8
  response, encoded := pages_json(output[:], reply, q.kind)
  if !encoded || !pdfcli.write_all(.Out, response) { return 1 }
  return 0
@@ -317,7 +329,7 @@ catalog_detail :: proc(args: []string) -> int {
  d, e := catalog.detail(&owner, catalog.Caller{principal="local", read=true}, parsed.positional[0], key, false, context.allocator)
  ce := catalog.close(&owner); if e != .None { return catalog_exit(e) }; defer catalog.release_detail(&d)
  if ce != .None { return catalog_exit(ce) }
- buf: [65536]u8
+ buf: [CATALOG_PAGE_BUF_BYTES]u8
  result, encoded := detail_json(buf[:], d)
  if !encoded || !pdfcli.write_all(.Out, result) { return 1 }; return 0
 }
@@ -330,7 +342,7 @@ catalog_compare :: proc(args: []string) -> int {
  c, e := catalog.compare_snapshots(&owner, catalog.Caller{principal="local", read=true, source=true}, left, right, context.allocator)
  ce := catalog.close(&owner); if e != .None { return catalog_exit(e) }; defer catalog.release_comparison(&c)
  if ce != .None { return catalog_exit(ce) }
- buf := make([]u8, 4*1024*1024, context.allocator); defer delete(buf)
+ buf := make([]u8, CATALOG_LARGE_BUF_BYTES, context.allocator); defer delete(buf)
  result, encoded := comparison_json(buf, c)
  if !encoded || !pdfcli.write_all(.Out, result) { return 1 }; return 0
 }

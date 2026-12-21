@@ -33,6 +33,22 @@ catalog_server_query_invalid_test :: proc(t: ^testing.T) {
 }
 
 @(test)
+catalog_server_query_required_fields_test :: proc(t: ^testing.T) {
+ q, ok := catalog_server_query(.List, gql.v_obj(nil))
+ testing.expect(t, ok && q.kind == .List && q.limit == CATALOG_DEFAULT_PAGE_LIMIT)
+ // Versions requires an id, and the id is the only field that satisfies it.
+ _, no_id := catalog_server_query(.Versions, gql.v_obj(nil)); testing.expect(t, !no_id)
+ id := [1]gql.Field_Value{{name = "id", value = gql.v_str("demo")}}
+ v, with_id := catalog_server_query(.Versions, gql.v_obj(id[:]))
+ testing.expect(t, with_id && v.id == "demo" && v.kind == .Versions)
+ // An id is refused for list, where it names nothing.
+ _, list_id := catalog_server_query(.List, gql.v_obj(id[:])); testing.expect(t, !list_id)
+ // Fields owned by another action never satisfy a receipt lookup.
+ limit := [1]gql.Field_Value{{name = "limit", value = gql.v_int(1)}}
+ _, receipt_limit := catalog_server_query(.Receipt, gql.v_obj(limit[:])); testing.expect(t, !receipt_limit)
+}
+
+@(test)
 catalog_server_project_detail_test :: proc(t: ^testing.T) {
  d := catalog.Detail{id_len = 1, sequence = 7}
  d.id[0] = 'a'; d.authority[0] = 1
