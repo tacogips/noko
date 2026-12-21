@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/topics"
 TESTS = ROOT / "tests/topics"
 SEEDS = 20
+# Fixed extra seed kept as a pinned regression run beyond the 1..SEEDS sweep.
+EXTRA_SEEDS = (5162887,)
 STEPS = 30
 CONTROLS = {
     # mutant: (unit test that must fail, replay comparison label that must differ)
@@ -135,17 +137,12 @@ def main():
     require("passing" in witnesses and "failing" not in witnesses, "witness runs did not all pass")
     traces = sorted(evidence.glob("*_run*.itf.json")) or sorted(evidence.glob("*.itf.json"))
     require(len(traces) >= 12, "expected a trace per named witness")
-    for seed in range(1, SEEDS + 1):
+    for seed in (*range(1, SEEDS + 1), *EXTRA_SEEDS):
         target = evidence / f"seed-{seed}.itf.json"
         run(f"quint-seed-{seed}", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
                                     "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
                                     "--out-itf", str(target)])
         traces.append(target)
-    target = evidence / "seed-5162887.itf.json"
-    run("quint-seed-5162887", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
-                                "--max-steps", str(STEPS), "--max-samples", "1", "--seed", "5162887",
-                                "--out-itf", str(target)])
-    traces.append(target)
 
     # Replay against the real implementation; clean first, then each control.
     clean = work / "replay-clean"
@@ -180,7 +177,8 @@ def main():
                                      f"-o:{mode}", f"-out:{worker}"])
     process_tests(work / "worker-speed", work, evidence, require, summary)
 
-    summary["coverage"] = {"witnesses": len(traces) - SEEDS - 1, "seeds": SEEDS + 1, "steps_per_seed": STEPS}
+    seed_count = SEEDS + len(EXTRA_SEEDS)
+    summary["coverage"] = {"witnesses": len(traces) - seed_count, "seeds": seed_count, "steps_per_seed": STEPS}
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("topics check passed", (evidence / "summary.json").relative_to(ROOT))
 

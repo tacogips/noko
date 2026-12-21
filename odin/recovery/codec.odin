@@ -369,7 +369,7 @@ validate :: proc(e: ^Engine) -> bool {
 	} else if e.next != .None || e.allowance_used != 0 {
 		return false
 	}
-	last_rev: u64 = 2
+	last_rev: u64 = INIT_REVISION + 1
 	for i in 0 ..< int(e.receipt_n) {
 		r := &e.receipts[i]
 		if r.id == 0 || r.intent.id != r.id || !canonical(r.intent) || r.revision < last_rev ||

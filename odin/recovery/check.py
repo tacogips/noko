@@ -28,6 +28,7 @@ PKG = ROOT / 'odin' / 'recovery'
 SEED = 12345
 SEEDED_TRACES = 200
 SEEDED_DEPTH = 20
+MIN_NATIVE_TESTS = 20
 DIRECTED = ['rc3_local_run', 'rc3_provider_run', 'rc3_exhaust_run', 'heartbeat_run',
             'handover_run', 'progress_run', 'uncertain_run', 'teardown_run',
             'cancel_run', 'deadline_run']
@@ -213,7 +214,7 @@ def main():
                 '-out:' + str(work / f'native-{mode}')])
             m = re.search(r'Finished (\d+) tests', result.stdout)
             note(result.returncode == 0 and 'All tests were successful' in result.stdout and
-                 m is not None and int(m.group(1)) >= 20, f'native suite {mode}')
+                 m is not None and int(m.group(1)) >= MIN_NATIVE_TESTS, f'native suite {mode}')
             binary = work / f'consumer-{mode}'
             built = run(f'consumer-build-{mode}', ['odin', 'build', 'tests/recovery/consumer', '-vet',
                                                    '-o:' + mode, '-out:' + str(binary)])

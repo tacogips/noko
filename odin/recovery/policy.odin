@@ -116,7 +116,7 @@ init :: proc(e: ^Engine, h: rs.Header, p: Policy, first: rs.Key, head_revision, 
 	e.first = first
 	e.policy = p
 	e.digest = policy_digest(p)
-	e.revision = 1
+	e.revision = INIT_REVISION
 	e.head = head_revision
 	e.last_ms = now_ms
 	return .Ok

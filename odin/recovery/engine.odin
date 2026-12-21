@@ -70,7 +70,7 @@ Field_Bit :: enum u8 {Key, Parent, Seq, Input, Bytes, Auth, Progress, Outcome, N
 // Only the fields an operation owns may be nonzero.
 @(private)
 canonical :: proc(r: Request) -> bool {
-	if r.id == 0 || u8(r.op) > u8(Op.Usage) {return false}
+	if r.id == 0 || u8(r.op) > u8(max(Op)) {return false}
 	allow: bit_set[Field_Bit]
 	switch r.op {
 	case .None: return false
@@ -81,14 +81,14 @@ canonical :: proc(r: Request) -> bool {
 		if r.seq == 0 {return false}
 	case .Progress:
 		allow = {.Key, .Seq, .Progress}
-		if r.seq == 0 || r.progress == .None || u8(r.progress) > u8(Progress_Kind.Workspace) {return false}
+		if r.seq == 0 || r.progress == .None || u8(r.progress) > u8(max(Progress_Kind)) {return false}
 	case .Tick: allow = {.Auth}
 	case .Nudge_Result:
 		allow = {.Key, .Ordinal, .Nudge}
-		if r.ordinal == 0 || r.nudge == .None || u8(r.nudge) > u8(Nudge_Result.Unknown) {return false}
+		if r.ordinal == 0 || r.nudge == .None || u8(r.nudge) > u8(max(Nudge_Result)) {return false}
 	case .Complete:
 		allow = {.Key, .Seq, .Outcome}
-		if r.seq == 0 || r.outcome == .None || u8(r.outcome) > u8(Outcome.Refused) {return false}
+		if r.seq == 0 || r.outcome == .None || u8(r.outcome) > u8(max(Outcome)) {return false}
 	case .Stop_Confirmed: allow = {.Key}
 	case .Usage:
 		allow = {.Key, .Cost}

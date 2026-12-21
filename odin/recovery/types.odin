@@ -19,6 +19,7 @@ SETTLE_RESERVE :: 8
 DEFAULT_FINAL_BYTES :: 262144
 MAX_FINAL_BYTES :: 1 << 26
 MAX_REVISION :: max(u64) - 1
+INIT_REVISION :: 1
 
 Strategy :: enum u8 {Nudge, Rerun}
 Toggle :: enum u8 {Unset, Enabled, Disabled}
