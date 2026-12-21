@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -602,6 +602,25 @@ RAVEN_RUNNER=odin/runhost/replay .raven/raven quint test odin/runhost/model.qnt 
 python -B tests/runhost_visibility.py
 python -B odin/runhost/check.py
 sh scripts/verify-design.sh runhost check
+'''
+
+[tasks."verify:run-wait"]
+description = "Verify the durable boolean question: plan grammar, real debug and speed CLI binaries with crash cuts, Lean proof, Quint model, production replay and mutants"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+work="$RAVEN_RUN_DIR"
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/runstore --forbid odin/runhost --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstate/wait_replay --require odin/runstate --require vendor/raven/quint-odin --forbid odin/runstore --forbid odin/runhost
+for mode in none speed; do
+  odin test odin/flowrun -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -custom-attribute:raven_checked,raven_wrap -out:"$work/flowrun-wait-$mode"
+  odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/noko-wait-$mode"
+  odin build odin/cmd/noko -vet -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/noko-wait-driver-$mode"
+  python -B odin/runhost/tests/wait_check.py "$work/noko-wait-$mode" "$work/noko-wait-driver-$mode"
+done
+python -B odin/runstate/wait_check.py
 '''
 
 [tasks."test:launch-profiles"]

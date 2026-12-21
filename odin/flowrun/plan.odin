@@ -57,6 +57,11 @@ Step :: struct {
 	n_items: u32,
 	conc:    u32,
 	follow:  u32, // Worker only: its join step
+	// Durable plans only: the one optional boolean question of a serial
+	// agent fanout. Zero for every standalone plan (see question.odin).
+	has_q:    bool,
+	q_item:   u32,
+	q_prompt: Span,
 }
 
 // One heap object. Contents are opaque by convention: use the accessors below.
@@ -168,6 +173,9 @@ Raw_Trans :: struct {
 	items:   [MAX_ITEMS]Span,
 	n_items: u32,
 	conc:    u32,
+	has_q:    bool,
+	q_item:   u32,
+	q_prompt: Span,
 }
 
 @(private)
@@ -178,6 +186,7 @@ Parser :: struct {
 	rs:   [MAX_STEPS]Raw_Step,
 	rt:   [MAX_TRANSITIONS]Raw_Trans,
 	n_rt: int,
+	durable: bool, // accepts the fanoutDecl question member (question.odin)
 }
 
 @(private) ROOT_KEYS   := [?]string{"format", "id", "entryStepId", "nodes", "steps", "transitions"}
@@ -185,10 +194,15 @@ Parser :: struct {
 @(private) STEP_KEYS   := [?]string{"id", "nodeId"}
 @(private) TRANS_KEYS  := [?]string{"fromStepId", "target"}
 @(private) TARGET_KEYS := [?]string{"kind", "toStepId", "equals", "otherwise", "targetStepId", "joinStepId", "fanoutDecl"}
-@(private) DECL_KEYS   := [?]string{"items", "concurrency"}
+@(private) DECL_KEYS   := [?]string{"items", "concurrency", "question"}
 
 // Allocation or compile failure publishes no plan.
 plan_compile :: proc(data: []u8, a: mem.Allocator) -> (plan: ^Plan, code: Code) {
+	return compile(data, a, false)
+}
+
+@(private)
+compile :: proc(data: []u8, a: mem.Allocator, durable: bool) -> (plan: ^Plan, code: Code) {
 	if len(data) == 0 {
 		return nil, .Invalid_Json
 	}
@@ -216,6 +230,7 @@ plan_compile :: proc(data: []u8, a: mem.Allocator) -> (plan: ^Plan, code: Code) 
 	ps := Parser {
 		d = data,
 		p = p,
+		durable = durable,
 	}
 	if !parse_root(&ps) || !build(&ps) {
 		delete(p.pool, a)
@@ -699,14 +714,19 @@ parse_decl :: proc(ps: ^Parser, t: ^Raw_Trans) -> bool {
 	}
 	seen: u32
 	for {
-		k, st := pnext_key(ps, DECL_KEYS[:], &seen)
+		names := DECL_KEYS[:] if ps.durable else DECL_KEYS[:2]
+		k, st := pnext_key(ps, names, &seen)
 		if st == .Bad {
 			return false
 		}
 		if st == .End {
 			break
 		}
-		if k == 0 {
+		if k == 2 {
+			if !parse_question(ps, t) {
+				return false
+			}
+		} else if k == 0 {
 			if !popen(ps, '[') {
 				return false
 			}
@@ -730,7 +750,7 @@ parse_decl :: proc(ps: ^Parser, t: ^Raw_Trans) -> bool {
 			}
 		}
 	}
-	return seen == 3 && t.n_items >= 1 && t.conc <= t.n_items
+	return seen & 3 == 3 && t.n_items >= 1 && t.conc <= t.n_items
 }
 
 // ---------------------------------------------------------------------------
@@ -858,6 +878,9 @@ build :: proc(ps: ^Parser) -> bool {
 				p.steps[w].follow = j
 				st.succ, st.a, st.b = .Fanout, w, j
 				st.items, st.n_items, st.conc = t.items, t.n_items, t.conc
+				if t.has_q && !bind_question(ps, st, t, w) {
+					return false
+				}
 			}
 		case 2:
 			x, y := &ps.rt[slot[s][0]], &ps.rt[slot[s][1]]

@@ -70,7 +70,7 @@ Session :: struct {
 // before any allocation or store touch.
 @(private)
 validate_request :: proc(req: Request) -> bool {
-	if u8(req.op) > u8(Operation.Resume) {
+	if u8(req.op) > u8(Operation.Continue) {
 		return false
 	}
 	if req.verb != operation_name(req.op) {
@@ -88,7 +88,7 @@ validate_request :: proc(req: Request) -> bool {
 	if req.profile_mode {
 		// Profile grants are exclusive with the legacy group and only for
 		// run or resume; the catalog must match the supplied entries.
-		if req.has_grant || len(req.allow_model) != 0 || (req.op != .Run && req.op != .Resume) ||
+		if req.has_grant || len(req.allow_model) != 0 || (req.op != .Run && req.op != .Resume && req.op != .Continue) ||
 		   !ms.catalog_valid(req.catalog) || req.profile_count != int(req.catalog.count) ||
 		   !root_spelling_ok(req.workdir) {
 			return false
@@ -103,7 +103,7 @@ validate_request :: proc(req: Request) -> bool {
 	if len(req.allow_model) != 0 {
 		alt := req.grant
 		alt.model = req.allow_model
-		if (req.op != .Run && req.op != .Resume) || !req.has_grant || len(req.grant.model) == 0 ||
+		if (req.op != .Run && req.op != .Resume && req.op != .Continue) || !req.has_grant || len(req.grant.model) == 0 ||
 		   req.allow_model == req.grant.model || !fr.grant_valid(&alt) {
 			return false
 		}
@@ -121,6 +121,11 @@ validate_request :: proc(req: Request) -> bool {
 		}
 	case .Resume:
 		if len(req.file) != 0 {
+			return false
+		}
+	case .Continue:
+		if len(req.file) != 0 || !question_id_ok(req.question_id) || req.if_revision == 0 ||
+		   req.if_revision > rs.MAX_REVISION {
 			return false
 		}
 	case .Status, .Cancel:
@@ -176,7 +181,7 @@ execute :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report
 	switch req.op {
 	case .Run:
 		execute_run(s, out)
-	case .Status, .Cancel, .Resume:
+	case .Status, .Cancel, .Resume, .Continue:
 		execute_reopen(s, out)
 	case .Model_Inspect, .Model_Set:
 		report_error(out, "usage")
@@ -288,7 +293,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	s.source = snap.bytes
 	s.source_backing = snap.backing
-	plan, pcode := fr.plan_compile(snap.bytes, s.a)
+	plan, pcode := fr.plan_compile_durable(snap.bytes, s.a)
 	if pcode != .None {
 		report_error(out, fr.code_text(pcode))
 		return
@@ -667,7 +672,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		structural(s, out, "corrupt_validate")
 		return
 	}
-	plan, pcode := fr.plan_compile(source_buf[:sn], s.a)
+	plan, pcode := fr.plan_compile_durable(source_buf[:sn], s.a)
 	mem.zero_explicit(raw_data(source_buf), len(source_buf))
 	delete(source_buf, s.a)
 	if pcode != .None {
@@ -690,6 +695,11 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	s.stamp = stamp
 	s.scratch = s.ws_b if head == s.ws_a else s.ws_a
 	if is_terminal(s) {
+		if req.op == .Continue {
+			// A finished run has no question left. Nothing is committed.
+			report_error(out, "stale_question")
+			return
+		}
 		if req.op != .Status {
 			if reason := ensure_receipt(s); reason != .None {
 				set_store_error(out, reason, .Acknowledge)
@@ -703,6 +713,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		fill_view(s, out)
 		return
 	}
+	if req.op == .Continue && !question_matches(s) {
+		report_error(out, "stale_question")
+		return
+	}
 	if req.op == .Cancel {
 		s.force_cancel = true
 	}
@@ -714,7 +728,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	sample: rs.Sample
 	lost := false
 	have_sample := false
-	if req.op == .Resume {
+	if req.op == .Resume || req.op == .Continue {
 		sample, lost = current_sample(s)
 		have_sample = true
 		safety := safety_only(s, sample, lost)
@@ -739,6 +753,22 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		}
 		if plan.agents == 0 && supplied {
 			report_error(out, "denied")
+			return
+		}
+		// Launch consent is checked before the answer is consumed. A
+		// continue always launches, so it never takes the safety exception.
+		if req.op == .Continue && !grant_matches {
+			report_error(out, "denied")
+			return
+		}
+		// A live pending wait with no winning stop is only redisplayed: no
+		// grant is needed and nothing is committed.
+		if req.op == .Resume && rs.wait_is_pending(s.head) && !safety {
+			if supplied && !grant_matches {
+				report_error(out, "denied")
+				return
+			}
+			fill_view(s, out)
 			return
 		}
 		if plan.agents > 0 && !safety && !grant_matches {
@@ -828,6 +858,17 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	if is_terminal(s) {
 		fill_view(s, out)
 		return
+	}
+	if req.op == .Continue {
+		// Consume exactly once. The answer commit makes one reservation
+		// eligible. The ordinary coordinator then dispatches it.
+		if !answer_one(s, out) {
+			return
+		}
+		if is_terminal(s) {
+			fill_view(s, out)
+			return
+		}
 	}
 	drive(s, out)
 }

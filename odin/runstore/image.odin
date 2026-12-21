@@ -93,7 +93,7 @@ canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Head
 	switch e.op {
 	case .Reserve, .Stop, .Poll, .Recover:
 		if e.key != (rs.Key{}) {return false}
-	case .Dispatch, .Progress, .Complete:
+	case .Dispatch, .Progress, .Complete, .Park, .Answer_True, .Answer_False:
 		if !canonical_key(e.key, header, revision) {return false}
 	case: return false
 	}

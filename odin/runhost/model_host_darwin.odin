@@ -653,7 +653,7 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report) {
 		set_store_error(out, reason, .Validate)
 		return
 	}
-	plan, pcode := fr.plan_compile(source_buf[:sn], a)
+	plan, pcode := fr.plan_compile_durable(source_buf[:sn], a)
 	mem.zero_explicit(raw_data(source_buf), len(source_buf))
 	delete(source_buf, a)
 	if pcode != .None {

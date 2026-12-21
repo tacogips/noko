@@ -21,6 +21,8 @@ close_entry :: proc(s: ^Workspace, r: ^Record, i: int, disposition: Disposition,
 	key := s.active[i].key
 	item := Receipt{key.ticket, key.attempt, r.revision, disposition, output, failure}
 	s.receipts[key.ticket.serial-1] = item
+	// Closure ends the wait of this ticket, so an answer is never reused.
+	if s.wait.phase != .None && s.wait.park.ticket == key.ticket {s.wait = {}}
 	// Keep receipts in ticket order even when the later sibling failed first.
 	pos := int(r.closed_count)
 	for pos > 0 && r.closed[pos-1].ticket.serial > item.ticket.serial {
@@ -129,14 +131,24 @@ settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8
 
 @(private)
 check_command :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
-	if u8(c.op) > u8(Operation.Recover) || u8(c.outcome) > u8(Outcome.Lost) ||
+	if u8(c.op) > u8(Operation.Answer_False) || u8(c.outcome) > u8(Outcome.Lost) ||
 	   u8(c.reason) > u8(Stop_Reason.Exhausted) {return 0, .Invalid}
 	if (c.op == .Stop) != (c.reason != .None) || (c.op == .Complete) != (c.outcome != .None) ||
 	   (c.reason == .Exhausted && (!replay || s.revision != MAX_REVISION-1)) {return 0, .Invalid}
+	if c.op == .Park || c.op == .Answer_True || c.op == .Answer_False {
+		if len(c.payload) != 0 {return 0, .Invalid}
+		i, ok := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], c.key, .Reserved)
+		if !ok {return 0, .Stale}
+		if c.op == .Park {
+			if !wait_may_park(s, plan, c.key) {return 0, .Stale}
+		} else if !wait_may_answer(s, c.key) {return 0, .Stale}
+		return i, .Prepared
+	}
 	if c.op == .Dispatch || c.op == .Progress || c.op == .Complete {
 		want := Active_Phase.Reserved if c.op == .Dispatch else Active_Phase.Dispatched
 		i, ok := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], c.key, want)
 		if !ok {return 0, .Stale}
+		if c.op == .Dispatch && wait_blocks_dispatch(s, plan, c.key) {return 0, .Stale}
 		if c.op == .Complete && c.outcome == .Success && fr.plan_node_kind(plan, c.key.ticket.step) == .Fail {return 0, .Invalid}
 		if len(c.payload) != 0 && (c.outcome != .Success || fr.plan_node_kind(plan, c.key.ticket.step) != .Agent) {
 			return 0, .Invalid
@@ -175,7 +187,8 @@ propose :: proc(
 	entries := current.active[:current.active_n]
 	guard := decide_priority(current.header, current.last_ms, entries, tick, lost, command.op == .Recover)
 	if guard.priority == .Proceed {
-		if command.op == .Poll || (command.op == .Recover && len(entries) == 0) ||
+		// A pending question is recovered as Idle: the attempt never rotates.
+		if command.op == .Poll || (command.op == .Recover && (len(entries) == 0 || current.wait.phase == .Pending)) ||
 		   (command.op == .Progress && tick.now_ms <= entries[i].last_progress_ms) {
 			return {status = .Idle}
 		}
@@ -225,6 +238,10 @@ propose :: proc(
 			s.active[i].dispatch_revision = r.revision
 			s.active[i].last_progress_ms = tick.now_ms
 		case .Progress: s.active[i].last_progress_ms = tick.now_ms
+		case .Park: s.wait = Wait{phase = .Pending, park = command.key, revision = r.revision}
+		case .Answer_True, .Answer_False:
+			s.wait.phase = .Answered
+			s.wait.answer = command.op == .Answer_True
 		case .Complete:
 			if !settle(s, plan, &r, i, command.payload) {return {}}
 		case .Stop:

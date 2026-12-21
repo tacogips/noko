@@ -103,7 +103,7 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 	sn, sreason := read_private_file(host, "source", source, 0, device)
 	if sreason != .None {return {}, sreason}
 	if sha256(source[:sn]) != header.identity.definition {return {}, .Corrupt}
-	plan, pcode := fr.plan_compile(source[:sn], a)
+	plan, pcode := fr.plan_compile_durable(source[:sn], a)
 	if pcode != .None {return {}, .Bad_Result}
 	defer fr.plan_release(&plan)
 

@@ -18,6 +18,8 @@ Fold :: struct {
 	done:     bool,
 	failed:   bool,
 	terminal: rs.Terminal,
+	wait:     rs.Wait_Phase,
+	park:     rs.Key,
 	proj:     Projection,
 }
 
@@ -207,7 +209,7 @@ fold_step_inner :: proc(f: ^Fold, revision: u64, rec: ^rs.Record) -> bool {
 		return true
 	}
 	if revision < 2 || rec.revision != revision || rec.expected != revision - 1 || rec.identity != f.header.identity ||
-	   rec.issued_count > 2 || rec.closed_count > 2 || u8(rec.event.op) > u8(rs.Operation.Recover) {return false}
+	   rec.issued_count > 2 || rec.closed_count > 2 || u8(rec.event.op) > u8(rs.Operation.Answer_False) {return false}
 	for i in int(rec.issued_count) ..< len(rec.issued) {
 		if !key_zero(rec.issued[i]) {return false}
 	}
@@ -217,7 +219,8 @@ fold_step_inner :: proc(f: ^Fold, revision: u64, rec: ^rs.Record) -> bool {
 	terminal := rec.terminal.cause != .None
 	if !terminal && rec.terminal != (rs.Terminal{}) {return false}
 	op := rec.event.op
-	keyed := op == .Dispatch || op == .Progress || op == .Complete
+	keyed := op == .Dispatch || op == .Progress || op == .Complete || op == .Park || op == .Answer_True ||
+		op == .Answer_False
 	if !keyed && !key_zero(rec.event.key) {return false}
 	if (op == .Complete) != (rec.event.outcome != .None) || (op == .Stop) != (rec.event.reason != .None) {return false}
 	if terminal {
@@ -227,9 +230,9 @@ fold_step_inner :: proc(f: ^Fold, revision: u64, rec: ^rs.Record) -> bool {
 		case .Reserve:
 			if rec.issued_count != 1 || !issue_new(f, rec.issued[0]) {return false}
 		case .Recover:
-			if !reissue(f, rec) {return false}
+			if f.wait == .Pending || !reissue(f, rec) {return false}
 		case .Dispatch:
-			if rec.issued_count != 0 || rec.closed_count != 0 {return false}
+			if rec.issued_count != 0 || rec.closed_count != 0 || f.wait == .Pending {return false}
 			row, ok := live_row(f, rec.event.key, .Reserved)
 			if !ok {return false}
 			row.state = .Dispatched
@@ -238,6 +241,17 @@ fold_step_inner :: proc(f: ^Fold, revision: u64, rec: ^rs.Record) -> bool {
 			if _, ok := live_row(f, rec.event.key, .Dispatched); !ok {return false}
 		case .Complete:
 			if rec.issued_count != 0 || rec.closed_count != 1 {return false}
+		case .Park:
+			// One park per run, only for the sole live reservation. The row stays Reserved.
+			if rec.issued_count != 0 || rec.closed_count != 0 || f.wait != .None || f.live_n != 1 {return false}
+			if _, ok := live_row(f, rec.event.key, .Reserved); !ok {return false}
+			f.wait = .Pending
+			f.park = rec.event.key
+		case .Answer_True, .Answer_False:
+			if rec.issued_count != 0 || rec.closed_count != 0 || f.wait != .Pending || f.live_n != 1 ||
+			   rec.event.key != f.park {return false}
+			if _, ok := live_row(f, rec.event.key, .Reserved); !ok {return false}
+			f.wait = .Answered
 		case .Stop, .Poll:
 			return false
 		}

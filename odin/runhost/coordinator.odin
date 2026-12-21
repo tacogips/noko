@@ -197,6 +197,8 @@ do_append :: proc(
 		case .Reserve: hit_barrier(s, .After_Reserve)
 		case .Dispatch: hit_barrier(s, .After_Dispatch)
 		case .Complete: hit_barrier(s, .After_Receipt_Commit)
+		case .Park: hit_barrier(s, .After_Park)
+		case .Answer_True, .Answer_False: hit_barrier(s, .After_Answer)
 		case .Poll, .Progress, .Stop, .Recover:
 		}
 		return .Committed, result
@@ -363,6 +365,13 @@ fill_view :: proc(s: ^Session, out: ^Report) {
 	term, has := rs.terminal_view(s.head)
 	v.terminal = term
 	v.has_terminal = has
+	if q, pending := rs.pending_question(s.head, s.plan); pending {
+		v.has_pending = true
+		v.pending_key = q.key
+		v.pending_revision = q.revision
+		v.pending_prompt_len = min(len(q.prompt), len(v.pending_prompt))
+		copy(v.pending_prompt[:v.pending_prompt_len], q.prompt)
+	}
 	out.view = v
 	out.kind = .View_Report
 }
@@ -469,6 +478,12 @@ drive :: proc(s: ^Session, out: ^Report) {
 			fill_view(s, out)
 			return
 		}
+		// A parked question holds the only reservation: report it and stop.
+		// No worker is live and no launch right exists in this state.
+		if rs.wait_is_pending(s.head) {
+			fill_view(s, out)
+			return
+		}
 		// Settle a ready worker before filling further slots.
 		if job := fr.effect_pool_take_ready(s.pool); job != nil {
 			slot_idx := -1
@@ -519,6 +534,12 @@ drive :: proc(s: ^Session, out: ^Report) {
 			}
 		}
 		if has_reserved {
+			if rs.park_due(s.head, s.plan, reserved_key) {
+				if !park_one(s, reserved_key, out) {
+					return
+				}
+				continue
+			}
 			if !dispatch_one(s, reserved_key, out) {
 				return
 			}

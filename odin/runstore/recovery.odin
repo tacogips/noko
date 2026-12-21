@@ -16,7 +16,8 @@ prepare_recovery :: proc(current: ^rs.Workspace, binding: Binding, sample: rs.Sa
  #partial switch decision.status {
  case .Prepared: return decision, .None
  case .Idle:
-  if current.active_n != 0 {return {}, .Invalid}
+  // A pending durable question parks its sole reservation. Recovery is Idle.
+  if current.active_n != 0 && current.wait.phase != .Pending {return {}, .Invalid}
   return decision, .None
  case .Frozen: return decision, .Frozen
  case: return {}, .Invalid

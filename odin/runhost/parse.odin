@@ -84,6 +84,9 @@ verb_operation :: proc(verb: string) -> (Operation, bool) {
 }
 
 parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
+	if verb == "continue" {
+		return parse_continue_request(tail)
+	}
 	op, known := verb_operation(verb)
 	if !known {
 		return {}, .Usage
@@ -129,7 +132,7 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 		allow = a
 	}
 	switch op {
-	case .Model_Inspect, .Model_Set:
+	case .Model_Inspect, .Model_Set, .Continue:
 		return {}, .Usage
 	case .Status, .Cancel:
 		if len(rest) != 0 {

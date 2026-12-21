@@ -73,7 +73,7 @@ main :: proc() {
 	// `workflow run` tail (including `run --help` and malformed standalone
 	// tails) stays on the existing standalone runner below.
 	if len(args) >= 3 && args[1] == "workflow" &&
-	   (args[2] == "status" || args[2] == "cancel" || args[2] == "resume") {
+	   (args[2] == "status" || args[2] == "cancel" || args[2] == "resume" || args[2] == "continue") {
 		os.exit(runhost.process_main(args[2], args[3:]))
 	}
 	// In-place model selection for durable runs (inspect | set).

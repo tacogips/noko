@@ -6,7 +6,7 @@ import fr "../flowrun"
 
 // Wire tags are fixed by design.md independent of Odin enum ordering. Fail
 // compilation if a runstate/flowrun enum is ever reordered.
-#assert(u8(rs.Operation.Reserve) == 0 && u8(rs.Operation.Dispatch) == 1 && u8(rs.Operation.Progress) == 2 && u8(rs.Operation.Complete) == 3 && u8(rs.Operation.Stop) == 4 && u8(rs.Operation.Poll) == 5 && u8(rs.Operation.Recover) == 6)
+#assert(u8(rs.Operation.Reserve) == 0 && u8(rs.Operation.Dispatch) == 1 && u8(rs.Operation.Progress) == 2 && u8(rs.Operation.Complete) == 3 && u8(rs.Operation.Stop) == 4 && u8(rs.Operation.Poll) == 5 && u8(rs.Operation.Recover) == 6 && u8(rs.Operation.Park) == 7 && u8(rs.Operation.Answer_True) == 8 && u8(rs.Operation.Answer_False) == 9)
 #assert(u8(rs.Outcome.None) == 0 && u8(rs.Outcome.Success) == 1 && u8(rs.Outcome.Failed) == 2 && u8(rs.Outcome.Internal) == 3 && u8(rs.Outcome.Out_Of_Memory) == 4 && u8(rs.Outcome.Cancelled) == 5 && u8(rs.Outcome.Timeout) == 6 && u8(rs.Outcome.Lost) == 7)
 #assert(u8(rs.Stop_Reason.None) == 0 && u8(rs.Stop_Reason.Cancel) == 1 && u8(rs.Stop_Reason.Clock_Lost) == 2 && u8(rs.Stop_Reason.Internal) == 3 && u8(rs.Stop_Reason.Out_Of_Memory) == 4 && u8(rs.Stop_Reason.Exhausted) == 5)
 #assert(u8(rs.Cause.None) == 0 && u8(rs.Cause.Succeeded) == 1 && u8(rs.Cause.Failed) == 2 && u8(rs.Cause.Step_Limit) == 3 && u8(rs.Cause.Timeout) == 4 && u8(rs.Cause.Cancelled) == 5 && u8(rs.Cause.Stalled) == 6 && u8(rs.Cause.Ambiguous) == 7 && u8(rs.Cause.Exhausted) == 8 && u8(rs.Cause.Internal) == 9 && u8(rs.Cause.Out_Of_Memory) == 10)
@@ -158,7 +158,7 @@ write_record_body :: proc "contextless" (v: rs.Record) -> (out: [1042]u8) {
 // record's semantic and canonical constraints before accepting it.
 @(private)
 read_record_body :: proc "contextless" (src: []u8) -> (v: rs.Record, ok: bool) {
-	if len(src) != 1042 || src[96] > u8(rs.Operation.Recover) ||
+	if len(src) != 1042 || src[96] > u8(rs.Operation.Answer_False) ||
 	   src[201] > u8(rs.Outcome.Lost) || src[202] > u8(rs.Stop_Reason.Exhausted) ||
 	   get_le(src[411:415]) > 2 || get_le(src[571:575]) > 2 ||
 	   src[575] > 1 || src[576] > u8(fr.Route_Kind.Fanout) {return {}, false}

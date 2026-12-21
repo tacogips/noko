@@ -246,6 +246,9 @@ render_view_json :: proc(b: ^Builder, v: View) {
 	} else {
 		bput(b, "null")
 	}
+	if v.has_pending {
+		render_pending(b, v)
+	}
 	bput(b, "}\n")
 }
 
@@ -283,7 +286,7 @@ exit_for_report :: proc(out: ^Report) -> int {
 	case .Model_Report:
 		return 0
 	case .View_Report:
-		if out.op == .Status {
+		if out.op == .Status || (out.view.has_pending && out.op != .Cancel) {
 			return 0
 		}
 		cause := rs.Cause.None

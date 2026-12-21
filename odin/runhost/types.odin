@@ -19,6 +19,7 @@ Operation :: enum u8 {
 	Resume,
 	Model_Inspect,
 	Model_Set,
+	Continue,
 }
 
 MAX_MODEL_STEPS :: 128
@@ -53,6 +54,10 @@ HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--max-steps N
 HELP_STATUS :: "usage: noko workflow status --store ROOT --run-id ID\n"
 HELP_CANCEL :: "usage: noko workflow cancel --store ROOT --run-id ID\n"
 HELP_RESUME :: "usage: noko workflow resume --store ROOT --run-id ID [GRANT]\n"
+HELP_CONTINUE :: "usage: noko workflow continue --store ROOT --run-id ID --question-id Q --if-revision N --answer true|false GRANT\n" +
+	"Answers the pending boolean question of a durable run exactly once, then resumes the run.\n" +
+	"Q and N come from the pending_question object of the run, status or resume view.\n" +
+	"GRANT is the complete grant that sealed the run, as for noko workflow resume.\n"
 
 BINDING_MAGIC :: "NOKOHST1"
 BINDING_MAGIC_V2 :: "NOKOHST2"
@@ -72,7 +77,11 @@ Request :: struct {
 	has_grant:   bool,
 	grant:       fr.Grant,
 	allow_model: string, // Run/Resume: the one authorized alternate model token
-	// Model_Set only. Strings borrow argv.
+	// Continue only. question_id borrows argv; if_revision is shared with
+	// Model_Set below.
+	question_id: string,
+	answer:      bool,
+	// Model_Set and Continue. Strings borrow argv.
 	if_revision: u32,
 	model:       string,
 	step_count:  int,
@@ -104,6 +113,7 @@ operation_name :: proc "contextless" (op: Operation) -> string {
 	case .Resume: return "resume"
 	case .Model_Inspect: return "model inspect"
 	case .Model_Set: return "model set"
+	case .Continue: return "continue"
 	}
 	return "run"
 }
@@ -116,6 +126,7 @@ help_text :: proc "contextless" (op: Operation) -> string {
 	case .Resume: return HELP_RESUME
 	case .Model_Inspect: return HELP_MODEL_INSPECT
 	case .Model_Set: return HELP_MODEL_SET
+	case .Continue: return HELP_CONTINUE
 	}
 	return HELP_RUN
 }
@@ -173,6 +184,13 @@ View :: struct {
 	receipt_count:   int,
 	terminal:        rs.Terminal,
 	has_terminal:    bool,
+	// Pending durable question (wait.odin). The prompt is copied from the
+	// pinned plan so the view outlives the session.
+	has_pending:     bool,
+	pending_key:     rs.Key,
+	pending_revision: u64,
+	pending_prompt:  [128]u8,
+	pending_prompt_len: int,
 }
 
 Report_Kind :: enum u8 {
@@ -215,6 +233,8 @@ Barrier_Point :: enum u8 {
 	After_Result_Sync,
 	After_Receipt_Commit,
 	Before_Initial_Receipt,
+	After_Park,
+	After_Answer,
 }
 
 // Borrowed effect context. Production binds the native Darwin operations;

@@ -35,7 +35,8 @@ Terminal :: struct {
 	uncertain_count: u32,
 }
 
-Operation :: enum u8 {Reserve, Dispatch, Progress, Complete, Stop, Poll, Recover}
+// Park and the two answers are wire tags 7, 8 and 9 (see wait.odin).
+Operation :: enum u8 {Reserve, Dispatch, Progress, Complete, Stop, Poll, Recover, Park, Answer_True, Answer_False}
 Outcome :: enum u8 {None, Success, Failed, Internal, Out_Of_Memory, Cancelled, Timeout, Lost}
 Stop_Reason :: enum u8 {None, Cancel, Clock_Lost, Internal, Out_Of_Memory, Exhausted}
 
@@ -84,6 +85,7 @@ Workspace :: struct {
 	receipts: [fr.MAX_BUDGET]Receipt,
 	terminal: Terminal,
 	source_step: u32,
+	wait: Wait,
 	input: Ref,
 	slots: [fr.MAX_ITEMS]Ref,
 	text: [fr.MAX_JOINED_BYTES]u8,
@@ -122,13 +124,16 @@ result_ref :: proc(data: []u8) -> (result: Ref) {
 reservation_input :: proc(s: ^Workspace, plan: ^fr.Plan, key: Key) -> (kind: fr.Node_Kind, input: string, ok: bool) {
 	if s == nil || s.revision == 0 || plan == nil || !plan.admitted || s.active_n < 0 || s.active_n > len(s.active) || s.input.size > len(s.text) {return {}, "", false}
 	_, live := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], key, .Reserved)
-	if !live {return {}, "", false}
+	if !live || wait_blocks_dispatch(s, plan, key) {return {}, "", false}
 	return fr.plan_node_kind(plan, key.ticket.step), input_for(s, plan, key.ticket), true
 }
 
 @(private)
 input_for :: proc(s: ^Workspace, plan: ^fr.Plan, t: fr.Ticket) -> string {
-	if t.wave != 0 {return fr.plan_item(plan, s.source_step, t.item)}
+	if t.wave != 0 {
+		if answer, ok := answer_for(s, t); ok {return "true" if answer else "false"}
+		return fr.plan_item(plan, s.source_step, t.item)
+	}
 	return string(s.text[:s.input.size])
 }
 

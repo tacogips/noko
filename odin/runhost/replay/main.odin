@@ -310,7 +310,7 @@ prod_join_out :: proc() -> string {
 	prod_join_done = true
 	a := context.allocator
 	src := transmute([]u8)string(`{"format":"noko-local-v1","id":"t","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"copy","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"copy"},{"id":"end","nodeId":"copy"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`)
-	plan, pcode := fr.plan_compile(src, a)
+	plan, pcode := fr.plan_compile_durable(src, a)
 	if pcode != .None || plan == nil {
 		return ""
 	}

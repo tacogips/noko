@@ -136,6 +136,9 @@ event_kind_name :: proc "contextless" (o: rs.Operation) -> string {
 	case .Stop: return "stop"
 	case .Poll: return "poll"
 	case .Recover: return "recover"
+	case .Park: return "park"
+	case .Answer_True: return "answer_true"
+	case .Answer_False: return "answer_false"
 	}
 	return "reserve"
 }
