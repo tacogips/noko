@@ -22,7 +22,8 @@ import time
 
 DEFAULT_APALACHE_PORT = 8822
 DEFAULT_TIMEOUT = 1800
-MAX_ATTEMPTS = 2  # one try plus one retry, only for an unambiguous bind conflict
+DIAGNOSTIC_LIMIT = 160  # characters of an offending line kept in a verdict reason
+MAX_ATTEMPTS = 2# one try plus one retry, only for an unambiguous bind conflict
 HOST = "127.0.0.1"
 CHECKOUT = Path(__file__).resolve().parents[1]
 
@@ -108,15 +109,15 @@ def classify(text, returncode, invariant, expect, port, apalache_ran, timed_out=
     if returncode is None or returncode < 0:
         return verdict(False, f"terminated by signal {-returncode}" if returncode else "no exit status")
     lines = [ANSI.sub("", line).rstrip() for line in text.splitlines()]
-    oks = [l for l in lines if l.startswith("[ok]")]
-    violations = [l for l in lines if l.startswith("[violation]")]
-    names = [l for l in lines if l.lstrip().startswith("❌")]
+    oks = [line for line in lines if line.startswith("[ok]")]
+    violations = [line for line in lines if line.startswith("[violation]")]
+    names = [line for line in lines if line.lstrip().startswith("❌")]
     has_result = bool(oks or violations)
     if BIND_CONFLICT.search("\n".join(lines)) and returncode != 0 and not has_result:
         return verdict(False, "bind conflict on the chosen endpoint", bind=True)
     for line in lines:
         stripped = line.strip()
-        diagnostic = stripped[:160]
+        diagnostic = stripped[:DIAGNOSTIC_LIMIT]
         if BENIGN_WARNING.match(stripped):
             continue
         if INFRASTRUCTURE.search(line):
@@ -125,10 +126,11 @@ def classify(text, returncode, invariant, expect, port, apalache_ran, timed_out=
             return verdict(False, "bind conflict alongside a result: " + diagnostic)
         if EXISTING_SERVER.search(line):
             return verdict(False, "an existing server was reused: " + diagnostic)
-    launched = any(LAUNCH.search(l) and re.search(r"(?<!\d)%d(?!\d)" % port, l) for l in lines)
+    endpoint_port = re.compile(r"(?<!\d)%d(?!\d)" % port)
+    launched = any(LAUNCH.search(line) and endpoint_port.search(line) for line in lines)
     if not launched:
         return verdict(False, "no launch evidence for the chosen endpoint")
-    if not any(PID.search(l) for l in lines):
+    if not any(PID.search(line) for line in lines):
         return verdict(False, "no child pid evidence")
     if not apalache_ran:
         return verdict(False, "no fresh local Apalache run evidence")
@@ -141,7 +143,7 @@ def classify(text, returncode, invariant, expect, port, apalache_ran, timed_out=
             return verdict(False, f"unexpected exit {returncode}")
         if len(oks) != 1 or not SAFE_OK.match(oks[0]):
             return verdict(False, "missing exact no-violation line")
-        if names or any(l.strip() == COUNTEREXAMPLE or l.lstrip().startswith("error") for l in lines):
+        if names or any(line.strip() == COUNTEREXAMPLE or line.lstrip().startswith("error") for line in lines):
             return verdict(False, "violation or error alongside success")
         return verdict(True, "no violation found")
     if returncode != 1:
@@ -155,11 +157,11 @@ def classify(text, returncode, invariant, expect, port, apalache_ran, timed_out=
     found = FAILED_NAME.match(names[0])
     if not found or found.group(1) != invariant:
         return verdict(False, "counterexample is for a different invariant: " + names[0][:80])
-    if sum(1 for l in lines if l.strip() == COUNTEREXAMPLE) != 1:
+    if sum(1 for line in lines if line.strip() == COUNTEREXAMPLE) != 1:
         return verdict(False, "missing counterexample message")
     if not (lines.index(violations[0]) < lines.index(names[0])):
         return verdict(False, "violation and name out of order")
-    if not any(STATE.match(l) for l in lines):
+    if not any(STATE.match(line) for line in lines):
         return verdict(False, "empty state trace")
     return verdict(True, "counterexample to " + invariant)
 

@@ -194,6 +194,38 @@ class Classification(unittest.TestCase):
         self.assertEqual(self.judge(reach_lines("neverReturn"), None, timed_out=True)["reason"], "timeout")
         self.assertIn("launch failure", self.judge([], None, launch_error="OSError")["reason"])
 
+    def test_diagnostic_is_cut_at_the_named_limit(self):
+        self.assertEqual(lq.DIAGNOSTIC_LIMIT, 160)
+        prefix = "Connection refused "
+        exact = prefix + "x" * (lq.DIAGNOSTIC_LIMIT - len(prefix))
+        over = exact + "TAIL"
+        good = reach_lines("neverReturn")
+        verdicts = {}
+        for label, line in (("exact", exact), ("over", over)):
+            verdicts[label] = self.judge([*good, line], 1)
+            self.assertFalse(verdicts[label]["accepted"], label)
+        self.assertEqual(verdicts["exact"]["reason"], "infrastructure failure: " + exact)
+        self.assertEqual(verdicts["over"]["reason"], "infrastructure failure: " + exact)
+        self.assertNotIn("TAIL", verdicts["over"]["reason"])
+
+    def test_partial_port_on_either_side_is_not_launch_evidence(self):
+        for label, other in (("digit before", f"1{self.port}"), ("digit after", f"{self.port}7")):
+            lines = [f"[debug] Launching Apalache server on 127.0.0.1:{other}", "[debug] Apalache child pid 4242",
+                     *reach_lines("neverReturn")[2:]]
+            result = self.judge(lines, 1)
+            self.assertFalse(result["accepted"], label)
+            self.assertEqual(result["reason"], "no launch evidence for the chosen endpoint", label)
+
+    def test_partial_port_does_not_excuse_a_reused_server(self):
+        for other in (f"1{self.port}", f"{self.port}7"):
+            reuse = f"[debug] Reusing existing Apalache server on 127.0.0.1:{other}"
+            partial = [f"[debug] Launching Apalache server on 127.0.0.1:{other}", "[debug] Apalache child pid 4242"]
+            for lines in ([reuse, *reach_lines("neverReturn")], [reuse, *partial, *reach_lines("neverReturn")[2:]]):
+                result = self.judge(lines, 1)
+                self.assertFalse(result["accepted"], other)
+                self.assertFalse(result["bind_conflict"], other)
+                self.assertIn("existing server was reused", result["reason"])
+
     def test_only_unambiguous_bind_conflict_is_retryable(self):
         bind = self.judge(["Address already in use"], 1)
         self.assertTrue(bind["bind_conflict"] and not bind["accepted"])
