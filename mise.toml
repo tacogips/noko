@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -1161,4 +1161,28 @@ for mode in none speed; do
   odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,searchcli,workcli,workplan,workview,catalog,planhost -o:"$mode" -out:"$work/$mode/noko"
 done
 python -B tests/catalog_admission/check.py "$work/none/noko" "$work/speed/noko"
+'''
+
+[tasks."verify:graphql-diff"]
+description = "Verify noko workflow serve --session-diff: pure grant and publication package (Lean with negative controls, Quint witnesses, production replay and mutants, external consumer and private probe), native host tests, and real loopback acceptance against checked and optimized executables over private stores"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/cmd/noko --require odin/diffgraph --require odin/runtimesession --require odin/runhost --require odin/sessiondiff --require odin/flowapi --require odin/operator
+work="$RAVEN_RUN_DIR"
+# The pure package: boundary, Lean with negative controls, native tests, consumer, Quint witnesses, replay and mutants.
+python -B odin/diffgraph/check.py
+# Native tests of the host, each with an exact count so a renamed or filtered test cannot pass silently.
+for mode in none speed; do
+  names=main.diff_help_matches_the_independent_oracle,main.diff_serve_parse_accepts_only_the_exact_form,main.diff_serve_identify_needs_the_launch_bearer_and_wrapper_acceptance,main.diff_valid_query_reads_once_and_projects_every_field,main.diff_incompatible_projects_null_counts,main.diff_rejected_requests_perform_no_read,main.diff_aliases_directives_and_other_operations_perform_no_read,main.diff_foreign_principal_and_missing_identity_perform_no_read,main.diff_mismatched_owner_never_publishes,main.diff_unavailable_read_is_a_resolver_error_with_null_data,main.diff_at_most_one_read_per_session,main.diff_allocation_failure_never_publishes,main.diff_maximum_response_fits_every_budget,main.diff_unrepresentable_counts_fail_the_projection,main.diff_cause_spellings_match_the_cli,main.diff_limits_allow_exactly_one_root_field,main.diff_projection_keeps_order_and_refuses_unknown_labels
+  out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/diff-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 17 tests"
+  mkdir "$work/diff-$mode"
+  odin build odin/cmd/noko -vet -vet-packages:main,operator,runtimesession,diffgraph -o:"$mode" -out:"$work/diff-$mode/noko"
+done
+# Real executables over real private stores and ephemeral loopback sockets: the debug and optimized CLI builds.
+python -B tests/graphql_diff/check.py "$work/diff-none/noko" "$work/diff-speed/noko"
 '''
