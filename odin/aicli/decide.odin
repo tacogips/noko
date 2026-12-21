@@ -35,6 +35,15 @@ import agent "../../vendor/miko/agent"
 @(private) OPT_CURSOR  :: 16
 @(private) OPT_TMP_DIR :: 17
 
+// HTTP provider routes, appended after the Cursor options.
+@(private) OPT_HTTP           :: 18
+@(private) OPT_GRANT_PROVIDER :: 19
+@(private) OPT_ENDPOINT       :: 20
+@(private) OPT_GRANT_ENDPOINT :: 21
+@(private) OPT_CREDENTIAL_FD  :: 22
+@(private) OPT_REVOKE_FD      :: 23
+@(private) OPT_TEST_LOOPBACK  :: 24
+
 @(private) OPT_VERSION :: 0
 
 // Non-repeatable options and zero positionals give at most RUN_ITEMS items.
@@ -58,6 +67,14 @@ RUN_OPTIONS := [RUN_ITEMS]cliargs.Option_Spec {
 	{long = "grant-model", arity = .Value},
 	{long = "cursor", arity = .Value},
 	{long = "tmp-dir", arity = .Value},
+	// HTTP provider routes, appended after the protocol options.
+	{long = "http", arity = .Value},
+	{long = "grant-provider", arity = .Value},
+	{long = "endpoint", arity = .Value},
+	{long = "grant-endpoint", arity = .Value},
+	{long = "credential-fd", arity = .Value},
+	{long = "revoke-fd", arity = .Value},
+	{long = "test-loopback", arity = .Flag},
 }
 
 @(private, rodata)
@@ -137,11 +154,21 @@ decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 		return usage_decision(.Consent_Required)
 	}
 	_, has_cursor := find_item(p.items, OPT_CURSOR)
-	if _, has_tmp := find_item(p.items, OPT_TMP_DIR); has_tmp && !has_cursor {
+	_, has_http := find_item(p.items, OPT_HTTP)
+	if _, has_tmp := find_item(p.items, OPT_TMP_DIR); has_tmp && !has_cursor && !has_http {
 		return usage_decision(.Cursor_Option_Invalid)
 	}
 	if has_cursor {
 		return decide_cursor(p)
+	}
+	if has_http {
+		return decide_http(p)
+	}
+	// An HTTP option without --http is a mixed route, never ignored.
+	for opt in ([6]int{OPT_GRANT_PROVIDER, OPT_ENDPOINT, OPT_GRANT_ENDPOINT, OPT_CREDENTIAL_FD, OPT_REVOKE_FD, OPT_TEST_LOOPBACK}) {
+		if _, present := find_item(p.items, opt); present {
+			return usage_decision(.Http_Grant_Invalid)
+		}
 	}
 	if _, has_protocol := find_item(p.items, OPT_PROTOCOL); has_protocol {
 		return decide_protocol(p)
@@ -340,7 +367,7 @@ decide_protocol :: proc(p: cliargs.Parsed) -> Decision {
 // decides. Nothing here reads stdin, the filesystem or the environment.
 @(private)
 decide_cursor :: proc(p: cliargs.Parsed) -> Decision {
-	for opt in ([3]int{OPT_CLAUDE, OPT_CODEX, OPT_PROTOCOL}) {
+	for opt in ([4]int{OPT_CLAUDE, OPT_CODEX, OPT_PROTOCOL, OPT_HTTP}) {
 		if _, present := find_item(p.items, opt); present {
 			return usage_decision(.Cursor_Conflict)
 		}
@@ -348,6 +375,12 @@ decide_cursor :: proc(p: cliargs.Parsed) -> Decision {
 	for opt in ([4]int{OPT_EFFORT, OPT_GRANT_LAUNCHER, OPT_EXECUTABLE, OPT_SCRATCH_ROOT}) {
 		if _, present := find_item(p.items, opt); present {
 			return usage_decision(.Cursor_Option_Invalid)
+		}
+	}
+	// An HTTP-only option on the Cursor route is a mixed route, never ignored.
+	for opt in ([6]int{OPT_GRANT_PROVIDER, OPT_ENDPOINT, OPT_GRANT_ENDPOINT, OPT_CREDENTIAL_FD, OPT_REVOKE_FD, OPT_TEST_LOOPBACK}) {
+		if _, present := find_item(p.items, opt); present {
+			return usage_decision(.Http_Grant_Invalid)
 		}
 	}
 	exe, _ := find_item(p.items, OPT_CURSOR)
@@ -416,6 +449,134 @@ decide_cursor :: proc(p: cliargs.Parsed) -> Decision {
 		grant_model     = grant_model.value,
 		deadline_ms     = deadline_ms,
 		source          = .Stdin,
+	}
+	if p.has_terminator {
+		req.source = .Literal
+		req.prompt = p.rest[0]
+	}
+	return Decision{kind = .Run, request = req}
+}
+
+// A descriptor number the operator inherited: canonical decimal 3 through
+// 65535, so never standard input, output or error and never signed.
+@(private)
+parse_fd :: proc "contextless" (s: string) -> (fd: i32, ok: bool) {
+	if len(s) == 0 || len(s) > 5 || s[0] == '0' {
+		return 0, false
+	}
+	v: i32
+	for k in 0 ..< len(s) {
+		c := s[k]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v * 10 + i32(c - '0')
+	}
+	if v < 3 || v > 65535 {
+		return 0, false
+	}
+	return v, true
+}
+
+// The HTTP provider routes: noko ai run --authorize-launch --http PROVIDER
+// --grant-provider PROVIDER --model ID --grant-model ID --endpoint BASE
+// --grant-endpoint BASE (--credential-fd FD | --test-loopback) [--revoke-fd FD]
+// [--deadline-ms N] [--usage] (--prompt-stdin | -- PROMPT). Presence is tracked
+// apart from value, and the first failing rule decides. Nothing here reads
+// stdin, a descriptor, the filesystem or the environment, and nothing is
+// derived from a default, a catalog or a model prefix.
+@(private)
+decide_http :: proc(p: cliargs.Parsed) -> Decision {
+	_, has_claude := find_item(p.items, OPT_CLAUDE)
+	_, has_codex := find_item(p.items, OPT_CODEX)
+	_, has_protocol := find_item(p.items, OPT_PROTOCOL)
+	if has_claude || has_codex || has_protocol {
+		return usage_decision(.Http_Conflict)
+	}
+	provider, _ := find_item(p.items, OPT_HTTP)
+	route, known := adapter.parse_http_provider(provider.value)
+	if !known {
+		return usage_decision(.Http_Unknown)
+	}
+	for opt in ([8]int{OPT_TMP_DIR, OPT_HOME, OPT_TRUST, OPT_EFFORT, OPT_WORKDIR, OPT_EXECUTABLE, OPT_SCRATCH_ROOT, OPT_GRANT_LAUNCHER}) {
+		if _, present := find_item(p.items, opt); present {
+			return usage_decision(.Http_Option_Invalid)
+		}
+	}
+	grant_provider, has_grant_provider := find_item(p.items, OPT_GRANT_PROVIDER)
+	if !has_grant_provider || grant_provider.value != provider.value {
+		return usage_decision(.Http_Grant_Invalid)
+	}
+	model, has_model := find_item(p.items, OPT_MODEL)
+	grant_model, has_grant_model := find_item(p.items, OPT_GRANT_MODEL)
+	if !has_model || !has_grant_model || model.value != grant_model.value ||
+	   !adapter.http_model_valid(route, model.value) {
+		return usage_decision(.Http_Model_Invalid)
+	}
+	endpoint, has_endpoint := find_item(p.items, OPT_ENDPOINT)
+	grant_endpoint, has_grant_endpoint := find_item(p.items, OPT_GRANT_ENDPOINT)
+	if !has_endpoint || !has_grant_endpoint || len(endpoint.value) == 0 || endpoint.value != grant_endpoint.value {
+		return usage_decision(.Http_Endpoint_Invalid)
+	}
+	credential, has_credential := find_item(p.items, OPT_CREDENTIAL_FD)
+	_, loopback := find_item(p.items, OPT_TEST_LOOPBACK)
+	if has_credential == loopback {
+		return usage_decision(.Http_Credential_Invalid)
+	}
+	credential_fd: i32 = -1
+	if has_credential {
+		fd, ok := parse_fd(credential.value)
+		if !ok {
+			return usage_decision(.Http_Credential_Invalid)
+		}
+		credential_fd = fd
+	}
+	revoke_fd: i32 = -1
+	if revoke, has_revoke := find_item(p.items, OPT_REVOKE_FD); has_revoke {
+		fd, ok := parse_fd(revoke.value)
+		if !ok || fd == credential_fd {
+			return usage_decision(.Http_Credential_Invalid)
+		}
+		revoke_fd = fd
+	}
+	deadline_ms: u64 = DEFAULT_DEADLINE_MS
+	if deadline, has_deadline := find_item(p.items, OPT_DEADLINE); has_deadline {
+		ms, ok := parse_deadline(deadline.value)
+		if !ok {
+			return usage_decision(.Deadline_Invalid)
+		}
+		deadline_ms = ms
+	}
+	_, has_stdin := find_item(p.items, OPT_PROMPT_STDIN)
+	if has_stdin && p.has_terminator {
+		return usage_decision(.Prompt_Conflict)
+	}
+	if !has_stdin && !p.has_terminator {
+		return usage_decision(.Prompt_Required)
+	}
+	if p.has_terminator && len(p.rest) != 1 {
+		return usage_decision(.Prompt_Arity)
+	}
+	if p.has_terminator && len(p.rest[0]) > MAX_PROMPT_BYTES {
+		return usage_decision(.Prompt_Too_Large)
+	}
+	_, has_usage := find_item(p.items, OPT_USAGE)
+	// The only other place that writes Consent.Granted for an HTTP route: the same
+	// parsed --authorize-launch item was required in decide_run.
+	req := Request {
+		consent        = .Granted,
+		usage          = has_usage,
+		route          = route,
+		model          = model.value,
+		grant_model    = grant_model.value,
+		grant_provider = grant_provider.value,
+		endpoint       = endpoint.value,
+		grant_endpoint = grant_endpoint.value,
+		credential_fd  = credential_fd,
+		revoke_fd      = revoke_fd,
+		test_loopback  = loopback,
+		deadline_ms    = deadline_ms,
+		source         = .Stdin,
 	}
 	if p.has_terminator {
 		req.source = .Literal

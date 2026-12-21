@@ -19,7 +19,7 @@ VERSION :: #config(NOKO_VERSION, "0.0.0-dev")
 DEFAULT_DEADLINE_MS :: 300_000
 CHILD_PATH :: "/usr/bin:/bin"
 STDIN_SLICE_MS :: 20
-RUN_ITEMS :: 18
+RUN_ITEMS :: 25
 MAX_PROMPT_BYTES :: adapter.MAX_PROMPT_BYTES
 
 Consent :: enum u8 {
@@ -54,6 +54,32 @@ Request :: struct {
 	grant_model:  string,
 	// Standalone Cursor route only. `executable` is the --cursor launcher.
 	tmp_dir: string,
+	// HTTP provider routes only (route is one of the five). Borrowed from argv.
+	// `model` and `grant_model` carry the request and the independent grant.
+	endpoint:       string,
+	grant_provider: string,
+	grant_endpoint: string,
+	credential_fd:  i32, // -1 when absent
+	revoke_fd:      i32, // -1 when absent
+	test_loopback:  bool, // explicit synthetic loopback run, no credential
+}
+
+// What a host reports before the prompt is read. The host sees every grant
+// field, never the prompt.
+Http_Check :: enum u8 {
+	Ok,
+	Invalid, // grant, endpoint or descriptor is not what the command names: usage class
+	Blocked, // a valid binding the host will not serve: policy class
+}
+
+// Bounded, payload-free facts of one HTTP turn for the status line.
+Http_Facts :: struct {
+	status:         u16,
+	fault:          string, // static enum name of the first observed fault, "None" for none
+	client_error:   int,
+	client_phase:   int,
+	possible_write: bool,
+	sends, dials, writes, heads, chunks: int,
 }
 
 Stop :: enum u8 {
@@ -113,6 +139,19 @@ Stop :: enum u8 {
 	Cursor_Trust_Required,
 	Cursor_Model_Invalid,
 	Cursor_Path_Invalid,
+	// HTTP provider routes, appended so no earlier value is renumbered. All but
+	// Http_Host_Invalid and Http_Host_Blocked are usage errors decided from argv.
+	Http_Unknown,
+	Http_Conflict,
+	Http_Option_Invalid,
+	Http_Grant_Invalid,
+	Http_Model_Invalid,
+	Http_Endpoint_Invalid,
+	Http_Credential_Invalid,
+	// After argv, before stdin: the endpoint or descriptor is not valid (exit 2).
+	Http_Host_Invalid,
+	// After argv, before stdin: a valid binding this host does not serve (exit 3).
+	Http_Host_Blocked,
 }
 
 // Zero value is Usage with stop None: a forgotten decision never runs.
@@ -195,9 +234,11 @@ exit_code :: proc "contextless" (s: Stop) -> int {
 	     .Deadline_Invalid, .Prompt_Conflict, .Prompt_Required, .Prompt_Arity, .Prompt_Too_Large,
 	     .Stdin_Terminal, .Run_Rejected, .Protocol_Unknown, .Protocol_Conflict, .Protocol_Option_Invalid,
 	     .Protocol_Grant_Invalid, .Protocol_Model_Invalid, .Protocol_Path_Invalid, .Protocol_Host_Invalid,
-	     .Cursor_Conflict, .Cursor_Option_Invalid, .Cursor_Trust_Required, .Cursor_Model_Invalid, .Cursor_Path_Invalid:
+	     .Cursor_Conflict, .Cursor_Option_Invalid, .Cursor_Trust_Required, .Cursor_Model_Invalid, .Cursor_Path_Invalid,
+	     .Http_Unknown, .Http_Conflict, .Http_Option_Invalid, .Http_Grant_Invalid, .Http_Model_Invalid,
+	     .Http_Endpoint_Invalid, .Http_Credential_Invalid, .Http_Host_Invalid:
 		return 2
-	case .Run_Blocked:
+	case .Run_Blocked, .Http_Host_Blocked:
 		return 3
 	case .Timed_Out:
 		return 124
@@ -217,7 +258,9 @@ usage_stop :: proc "contextless" (s: Stop) -> bool {
 	     .Deadline_Invalid, .Prompt_Conflict, .Prompt_Required, .Prompt_Arity, .Prompt_Too_Large,
 	     .Internal, .Protocol_Unknown, .Protocol_Conflict, .Protocol_Option_Invalid,
 	     .Protocol_Grant_Invalid, .Protocol_Model_Invalid, .Protocol_Path_Invalid,
-	     .Cursor_Conflict, .Cursor_Option_Invalid, .Cursor_Trust_Required, .Cursor_Model_Invalid, .Cursor_Path_Invalid:
+	     .Cursor_Conflict, .Cursor_Option_Invalid, .Cursor_Trust_Required, .Cursor_Model_Invalid, .Cursor_Path_Invalid,
+	     .Http_Unknown, .Http_Conflict, .Http_Option_Invalid, .Http_Grant_Invalid, .Http_Model_Invalid,
+	     .Http_Endpoint_Invalid, .Http_Credential_Invalid:
 		return true
 	}
 	return false
@@ -272,11 +315,20 @@ stop_message :: proc "contextless" (s: Stop) -> string {
 	case .Protocol_Model_Invalid:  return "--model and --grant-model must be the same valid concrete model"
 	case .Protocol_Path_Invalid:   return "--executable, --workdir and --scratch-root must be clean, separate absolute paths"
 	case .Protocol_Host_Invalid:   return "the launcher grant does not match the filesystem"
-	case .Cursor_Conflict:         return "--cursor cannot be combined with --claude, --codex or --protocol"
+	case .Cursor_Conflict:        return "--cursor cannot be combined with --claude, --codex or --protocol"
 	case .Cursor_Option_Invalid:   return "--cursor accepts no --effort, --executable, --grant-launcher or --scratch-root, and --tmp-dir requires --cursor"
 	case .Cursor_Trust_Required:   return "--trusted-profile is required for --cursor"
 	case .Cursor_Model_Invalid:    return "--model and --grant-model must be the same valid Cursor model"
 	case .Cursor_Path_Invalid:     return "--cursor, --workdir, --home and --tmp-dir must be clean, separate absolute paths"
+	case .Http_Unknown:            return "--http must be cursor-api, openai, anthropic, gemini or openrouter"
+	case .Http_Conflict:           return "--http cannot be combined with --claude, --codex or --protocol"
+	case .Http_Option_Invalid:     return "HTTP routes accept no --home, --workdir, --executable, --scratch-root, --trusted-profile or --effort"
+	case .Http_Grant_Invalid:      return "--grant-provider must name the same provider as --http, with --grant-endpoint"
+	case .Http_Model_Invalid:      return "--model and --grant-model must be the same valid concrete model"
+	case .Http_Endpoint_Invalid:   return "--endpoint and --grant-endpoint must be the same exact base"
+	case .Http_Credential_Invalid: return "choose exactly one of --credential-fd FD or --test-loopback, and --revoke-fd needs a distinct FD"
+	case .Http_Host_Invalid:       return "the endpoint or descriptor is not valid for this provider"
+	case .Http_Host_Blocked:       return "the endpoint is not served by this host"
 	}
 	return "internal error"
 }

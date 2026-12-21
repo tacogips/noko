@@ -41,6 +41,17 @@ Run_Proc :: #type proc(
 	a: mem.Allocator,
 ) -> adapter.Step_Outcome
 
+// One HTTP provider turn. The host builds the sealed grant from the command's
+// independent grant fields, never from the prompt. The prompt is borrowed.
+Http_Run_Proc :: #type proc(
+	ctx: rawptr,
+	req: Request,
+	prompt: string,
+	limits: adapter.Limits,
+	cancel: agent.Cancel,
+	a: mem.Allocator,
+) -> (adapter.Step_Outcome, Http_Facts)
+
 Host :: struct {
 	ctx:               rawptr,
 	arm:               proc(ctx: rawptr) -> bool, // install signal handlers
@@ -60,6 +71,10 @@ Host :: struct {
 	// Standalone Cursor route: launcher reviewed and the three directories empty
 	// and private. Inspects only. A nil proc refuses every Cursor run.
 	validate_cursor: proc(executable, workdir, home, tmp_dir: string) -> bool,
+	// HTTP provider routes: classify the binding before the prompt is read. A nil
+	// proc refuses every HTTP run, as does a nil run_http.
+	validate_http: proc(ctx: rawptr, req: Request) -> Http_Check,
+	run_http:      Http_Run_Proc,
 }
 
 @(private)
@@ -158,7 +173,7 @@ settle :: proc(m: ^Machine, ledger: ^agentusage.Ledger, route: adapter.Route, us
 	if m.phase != .Running || m.launches != 1 { return "" }
 	_ = machine_outcome(m, view_of(outcome), late)
 	if m.stop != .Completed { return "" }
-	if adapter.is_protocol_route(route) || route == .Cursor {
+	if adapter.is_protocol_route(route) || route == .Cursor || adapter.is_http_route(route) {
 		// The sample is validated and rendered here, never through a Claude or
 		// Codex ledger key. An invalid sample or an overflow fails closed.
 		sample, status := agentusage.canonical_sample(outcome.usage)
@@ -267,6 +282,20 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 	cursor := d.request.route == .Cursor
 	cursor_auth: adapter.Authorization
 	cursor_ok: bool
+	http := adapter.is_http_route(d.request.route)
+	http_facts: Http_Facts
+
+	// An HTTP binding is classified before stdin is read, a descriptor is read
+	// or anything is armed, so a denied endpoint costs no input and no effect.
+	if http && (m.phase == .Need_Stdin || m.phase == .Ready) {
+		check := Http_Check.Invalid
+		if host.validate_http != nil && host.run_http != nil {
+			check = host.validate_http(host.ctx, d.request)
+		}
+		if check != .Ok {
+			_ = machine_http_refused(&m, check)
+		}
+	}
 
 	// The grant must match the filesystem before stdin is read or anything is
 	// armed, so a mismatched launcher costs no input and no resource.
@@ -349,6 +378,16 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 				}
 				limit, go := machine_dispatch(&m, cancel_requested(host), d.request.deadline_ms, elapsed)
 				if go {
+					if http {
+						// One sealed turn: the host copies the grant, binds the one
+						// destination and returns a settled outcome. No local launch.
+						hl := adapter.Limits {
+							deadline_ms          = limit,
+							absolute_deadline_ms = t0 + min(d.request.deadline_ms, max(u64) - t0),
+							clock                = adapter.Clock{ctx = host.ctx, now_ms = host.now_ms},
+						}
+						outcome, http_facts = host.run_http(host.ctx, d.request, prompt, hl, host.cancel, a)
+					} else {
 					auth := adapter.authorize(identity(), d.request.route, .Deny_All)
 					step := adapter.Step {
 						identity   = identity(),
@@ -400,6 +439,7 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 						auth_ptr = &cursor_auth
 					}
 					outcome = host.run(host.ctx, step, auth_ptr, launch, limits, host.cancel, a)
+					}
 					// Keep handlers installed through reporting.
 					late := cancel_requested(host)
 					detail = Detail {
@@ -475,6 +515,27 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 			"noko cursor status stop=%v turn=%s reason=%v kind=%v code=%d unknown_outcome=%v cleanup=%v cleanup_kind=%v cleanup_code=%d cleanup_failed=%v publication=%s\n",
 			m.stop, turn, outcome.reason, outcome.miko_kind, outcome.code, outcome.unknown_outcome,
 			outcome.cleanup, outcome.cleanup_kind, outcome.cleanup_code, outcome.cleanup_failed, publication,
+		)
+		_ = host.write(host.ctx, .Err, status)
+	}
+
+	// One fixed status line for a dispatched HTTP turn: static labels, enum names
+	// and numbers only. Never a URL, header, credential, prompt, body or raw
+	// provider error. `partial` is exposure of events before the final verdict.
+	if http && m.launches > 0 {
+		hbuf: [768]u8
+		fault := http_facts.fault
+		if fault == "" {
+			fault = "None"
+		}
+		status := fmt.bprintf(
+			hbuf[:],
+			"noko http status provider=%s stop=%v publication=%s reason=%v kind=%v code=%d http_status=%d fault=%s client_error=%d client_phase=%d possible_write=%v partial=%v unknown_outcome=%v retry_safe=%v sends=%d dials=%d writes=%d heads=%d chunks=%d cleanup=%v cleanup_kind=%v cleanup_code=%d cleanup_failed=%v\n",
+			adapter.http_provider_name(d.request.route), m.stop, publication, outcome.reason, outcome.miko_kind,
+			outcome.code, http_facts.status, fault, http_facts.client_error, http_facts.client_phase,
+			http_facts.possible_write, outcome.counts.delivered > 0, outcome.unknown_outcome, outcome.retry_safe,
+			http_facts.sends, http_facts.dials, http_facts.writes, http_facts.heads, http_facts.chunks,
+			outcome.cleanup, outcome.cleanup_kind, outcome.cleanup_code, outcome.cleanup_failed,
 		)
 		_ = host.write(host.ctx, .Err, status)
 	}

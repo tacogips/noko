@@ -25,6 +25,56 @@ Route :: enum u8 {
 	// The standalone local Cursor CLI driver. Appended: values 0 to 8 are frozen
 	// and the Cursor ACP profile above keeps its own value.
 	Cursor,
+	// Explicitly granted HTTP provider routes. Appended: no earlier value is renumbered.
+	Cursor_Api,
+	OpenAi,
+	Anthropic,
+	Gemini,
+	OpenRouter,
+}
+
+// True exactly for the five HTTP provider routes.
+is_http_route :: proc "contextless" (r: Route) -> bool {
+	#partial switch r {
+	case .Cursor_Api, .OpenAi, .Anthropic, .Gemini, .OpenRouter:
+		return true
+	}
+	return false
+}
+
+// The operator-visible provider ID of each HTTP route; "" for the others.
+// The same strings are the Miko vendor identifiers of the HTTP catalog rows.
+http_provider_name :: proc "contextless" (r: Route) -> string {
+	#partial switch r {
+	case .Cursor_Api: return "cursor-api"
+	case .OpenAi:     return "openai"
+	case .Anthropic:  return "anthropic"
+	case .Gemini:     return "gemini"
+	case .OpenRouter: return "openrouter"
+	}
+	return ""
+}
+
+// Exact byte match of a provider ID. No alias, case folding or trimming.
+parse_http_provider :: proc "contextless" (id: string) -> (Route, bool) {
+	for r in ([5]Route{.Cursor_Api, .OpenAi, .Anthropic, .Gemini, .OpenRouter}) {
+		if http_provider_name(r) == id {
+			return r, true
+		}
+	}
+	return .Unspecified, false
+}
+
+// The Miko vendor that carries an HTTP route.
+http_vendor :: proc "contextless" (r: Route) -> (agent.Vendor, bool) {
+	#partial switch r {
+	case .Cursor_Api: return .CursorApi, true
+	case .OpenAi:     return .OpenAi, true
+	case .Anthropic:  return .Anthropic, true
+	case .Gemini:     return .Gemini, true
+	case .OpenRouter: return .OpenRouter, true
+	}
+	return .ClaudeCode, false
 }
 
 // True exactly for the five local protocol routes.
@@ -102,6 +152,8 @@ Authorization :: struct {
 	protocol: Protocol_Grant,
 	// Trusted Cursor CLI grant, the Cursor route only. Zero on every other route.
 	cursor: Cursor_Grant,
+	// Trusted HTTP grant, HTTP routes only. Zero on every other route.
+	http: Http_Grant,
 }
 
 // One host grant for the standalone Cursor CLI route: the launcher, the three
@@ -160,6 +212,61 @@ free_cursor_authorization :: proc(auth: ^Authorization, a: mem.Allocator) {
 		agent.free_string(auth.cursor.model, a)
 	}
 	auth.cursor = {}
+}
+
+// One host grant for an HTTP provider route: the route, its provider ID, the one
+// model and the one exact endpoint base it may use. The three strings are copies
+// owned by the allocator given to authorize_http. The grant holds no credential.
+Http_Grant :: struct {
+	route:    Route,
+	provider: string,
+	model:    string,
+	base:     string,
+	owned:    bool,
+}
+
+// Builds a Fresh authorization for one HTTP dispatch. The grant strings are
+// copied with `a`. On any failure nothing stays allocated and the returned value
+// is already Spent, so it can never be dispatched.
+authorize_http :: proc(
+	identity: Step_Identity,
+	route: Route,
+	provider, model, base: string,
+	a: mem.Allocator,
+) -> (
+	auth: Authorization,
+	ok: bool,
+) {
+	auth = Authorization{identity = identity, route = route, permission = .Deny_All, state = .Spent}
+	if !is_http_route(route) {
+		return auth, false
+	}
+	g := Http_Grant{route = route}
+	p_ok, m_ok, b_ok: bool
+	g.provider, p_ok = agent.dup_string(provider, a)
+	g.model, m_ok = agent.dup_string(model, a)
+	g.base, b_ok = agent.dup_string(base, a)
+	if !(p_ok && m_ok && b_ok) {
+		agent.free_string(g.provider, a)
+		agent.free_string(g.model, a)
+		agent.free_string(g.base, a)
+		return auth, false
+	}
+	g.owned = true
+	auth.http = g
+	auth.state = .Fresh
+	return auth, true
+}
+
+// Releases the copies made by authorize_http with the same allocator and zeroes
+// the grant. Safe on a value that owns nothing.
+free_http_authorization :: proc(auth: ^Authorization, a: mem.Allocator) {
+	if auth.http.owned {
+		agent.free_string(auth.http.provider, a)
+		agent.free_string(auth.http.model, a)
+		agent.free_string(auth.http.base, a)
+	}
+	auth.http = {}
 }
 
 // One host grant for a local protocol route: the vendor, the launcher and its

@@ -110,6 +110,24 @@ machine_host_invalid :: proc "contextless" (m: ^Machine) -> bool {
 	return true
 }
 
+// An HTTP binding the host refuses before any prompt is read, any descriptor is
+// read or any dial: an invalid endpoint or descriptor is a usage-class refusal
+// (exit 2), a valid binding the host does not serve is a policy block (exit 3).
+machine_http_refused :: proc "contextless" (m: ^Machine, check: Http_Check) -> bool {
+	if m.phase != .Need_Stdin && m.phase != .Ready {
+		return refuse(m)
+	}
+	switch check {
+	case .Ok:
+		return refuse(m)
+	case .Invalid:
+		to_report(m, .Http_Host_Invalid)
+	case .Blocked:
+		to_report(m, .Http_Host_Blocked)
+	}
+	return true
+}
+
 // `go` is true exactly when launches was incremented: the only branch that may
 // call adapter.authorize and Host.run. Cancel is checked before the deadline.
 machine_dispatch :: proc "contextless" (m: ^Machine, cancelled: bool, budget_ms, elapsed_ms: u64) -> (limit_ms: u64, go: bool) {

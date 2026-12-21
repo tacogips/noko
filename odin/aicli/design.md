@@ -865,3 +865,21 @@ provider, no credentials.
   the `STATE_MISMATCH` diagnostic used by the existing replays.
 - `scripts/verify-design.sh` and `scripts/check-replay-mutation.py` already
   name `aicli`, `Aicli.lean`, `success_run` and `launches`.
+
+## 16. HTTP provider routes
+
+`noko ai run --http PROVIDER` is a separate additive route for cursor-api,
+openai, anthropic, gemini and openrouter. It is not cursor-cli or cursor-acp.
+The design is `docs/migration/noko-http-turns.md`. The package is
+`odin/httpturns` and its model and proofs are under `tests/http_turns`.
+
+The pure decision `decide_http` checks in order the conflicts with the local
+routes, the provider, local-only options, the provider grant, the model grant,
+the endpoint grant and the credential source. Every refusal is a usage stop
+with exit 2. A public base is a policy block with exit 3, because this build has
+no checked public transport. Only `--test-loopback` runs a turn, and only
+against `http://127.0.0.1:PORT` plus the provider base path.
+
+A dispatched turn adds one `noko http status` line on standard error. Old
+routes keep their output unchanged. The durable workflow policy for HTTP routes
+is a separate follow-up and stays blocked in `agentpolicy`.

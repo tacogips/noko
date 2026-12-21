@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -120,7 +120,7 @@ run = "bin/raven ir build-worker"
 [tasks."noko:raven"]
 # Every noko gate compiles or imports the catalog, which links Hako's pinned
 # SQLite archive. The locked build is a no-op when the archive is current.
-depends = ["builds:prepare", "build:hako-sqlite"]
+depends = ["builds:prepare", "build:hako-sqlite", "build:http-tls"]
 run = '''
 set -eu
 mkdir -p .raven
@@ -235,7 +235,7 @@ run = [
 ]
 
 [tasks."build:noko"]
-depends = ["builds:prepare", "build:hako-sqlite"]
+depends = ["builds:prepare", "build:hako-sqlite", "build:http-tls"]
 description = "Build the macOS Noko command"
 run = '''
 set -eu
@@ -1283,4 +1283,36 @@ shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 python -B tests/workhandover/check.py
+'''
+
+[tasks."build:http-tls"]
+description = "Prepare the pinned Odin TLS package for the vendored HTTP client under its .raven"
+depends = ["builds:prepare"]
+run = "python -B vendor/odin-http-client/scripts/prepare_tls.py"
+
+[tasks."verify:http-turns"]
+description = "Verify HTTP provider turns of noko ai run: boundaries, Lean, Quint replay with mutants, unit tests and the real debug and speed CLIs against a loopback server"
+depends = ["noko:raven", "build:http-tls", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/httpturns --require vendor/odin-http-client --require vendor/miko/httpturn --require odin/adapter --forbid odin/aicli --forbid odin/cmd --forbid odin/cliargs
+python -B "$deps" odin/adapter --forbid vendor/odin-http-client --forbid odin/httpturns
+python -B "$deps" odin/agentusage --forbid vendor/odin-http-client --forbid odin/httpturns
+python -B "$deps" odin/agentpolicy --forbid vendor/odin-http-client --forbid odin/httpturns
+work="$RAVEN_RUN_DIR"
+mkdir "$work/none" "$work/speed"
+odin test odin/httpturns -vet -define:ODIN_TEST_THREADS=1
+for mode in none speed; do
+  odin build odin/cmd/noko -vet -vet-packages:main,aicli,httpturns,pdfcli,flowgraph,flowapi,flowrun,operator -o:"$mode" -out:"$work/$mode/noko"
+done
+.raven/raven lean prove tests/http_turns/Turn.lean
+.raven/raven quint check tests/http_turns/Turn.qnt
+python -B tests/http_turns/replay.py
+for mode in none speed; do
+  odin build tests/http_turns/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/consumer-$mode"
+  python -B tests/http_turns/consumer/check.py "$work/consumer-$mode"
+done
+python -B tests/http_turns/check.py "$work/cli" "$work/none/noko" "$work/speed/noko"
 '''

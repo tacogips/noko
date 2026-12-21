@@ -411,7 +411,7 @@ Probe :: struct {
 	stale_ready:   bool,
 	fail_stdout:   bool,
 	read_fails:    bool,
-	out:           [8192]u8,
+	out:           [16384]u8,
 	out_n:         int,
 	err:           [1024]u8,
 	err_n:         int,
@@ -514,11 +514,13 @@ p_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
 	if p.fail_stdout {
 		return false
 	}
+	// Overflow fails the write so a probe never truncates silently.
+	if p.out_n + len(data) > len(p.out) {
+		return false
+	}
 	for k in 0 ..< len(data) {
-		if p.out_n < len(p.out) {
-			p.out[p.out_n] = data[k]
-			p.out_n += 1
-		}
+		p.out[p.out_n] = data[k]
+		p.out_n += 1
 	}
 	return true
 }

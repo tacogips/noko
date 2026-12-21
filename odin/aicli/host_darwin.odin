@@ -15,8 +15,10 @@ package aicli
 import "base:intrinsics"
 import "core:c"
 import "core:mem"
+import "core:reflect"
 import "core:sys/posix"
 import "../adapter"
+import "../httpturns"
 import agent "../../vendor/miko/agent"
 
 foreign import libc "system:c"
@@ -345,6 +347,103 @@ host_run :: proc(
 	return adapter.run_claude_step(step, auth, launch, limits, {}, cancel, a)
 }
 
+// The HTTP binding classified before the prompt is read. Pure checks first, then
+// the one descriptor probe. Nothing is read from a descriptor and nothing dials.
+@(private)
+host_validate_http :: proc(ctx: rawptr, req: Request) -> Http_Check {
+	mode := httpturns.Mode.Public
+	if req.test_loopback {
+		mode = .Loopback
+	}
+	switch httpturns.check_binding(
+		req.route, adapter.http_provider_name(req.route), req.grant_provider, req.model, req.grant_model,
+		req.endpoint, req.grant_endpoint, mode,
+	) {
+	case .Ok:
+	case .Public_Unavailable:
+		return .Blocked
+	case .Unknown_Provider, .Provider_Mismatch, .Model_Mismatch, .Model_Invalid, .Endpoint_Mismatch, .Endpoint_Invalid:
+		return .Invalid
+	}
+	for fd in ([2]i32{req.credential_fd, req.revoke_fd}) {
+		if fd >= 0 && posix.fcntl(posix.FD(fd), .GETFD) < 0 {
+			return .Invalid
+		}
+	}
+	return .Ok
+}
+
+// The only production caller of the HTTP host. The credential, when one is
+// needed, lives in this frame and is wiped before return.
+@(private)
+host_run_http :: proc(
+	ctx: rawptr,
+	req: Request,
+	prompt: string,
+	limits: adapter.Limits,
+	cancel: agent.Cancel,
+	a: mem.Allocator,
+) -> (adapter.Step_Outcome, Http_Facts) {
+	mode := httpturns.Mode.Public
+	if req.test_loopback {
+		mode = .Loopback
+	}
+	probe := httpturns.Fd_Probe{fd = c.int(req.revoke_fd)}
+	defer httpturns.fd_close(&probe)
+	revoke: httpturns.Revoke
+	if req.revoke_fd >= 0 {
+		revoke = httpturns.Revoke{ctx = &probe, revoked = httpturns.fd_revoked}
+	}
+	secret: [httpturns.MAX_CREDENTIAL_BYTES + 1]u8
+	defer _ = mem.zero_explicit(raw_data(secret[:]), len(secret))
+	credential: string
+	if mode == .Public {
+		got, ok := httpturns.read_credential(
+			c.int(req.credential_fd), secret[:], nil, host_cancel_requested, host_now_ms, limits.absolute_deadline_ms,
+		)
+		_ = c_close_fd(req.credential_fd)
+		if !ok {
+			return adapter.Step_Outcome{reason = .Invalid_Environment, category = .Invalid_Input}, {}
+		}
+		credential = string(secret[:got])
+	}
+	out, f := httpturns.run(
+		httpturns.Run_Input {
+			route      = req.route,
+			identity   = identity(),
+			provider   = adapter.http_provider_name(req.route),
+			model      = req.model,
+			endpoint   = req.endpoint,
+			grant      = httpturns.Grant_Input{provider = req.grant_provider, model = req.grant_model, endpoint = req.grant_endpoint},
+			mode       = mode,
+			prompt     = prompt,
+			credential = credential,
+			revoke     = revoke,
+			limits     = limits,
+		},
+		{},
+		cancel,
+		a,
+	)
+	return out, Http_Facts {
+		status         = f.status,
+		fault          = reflect.enum_string(f.latch),
+		client_error   = f.client_error,
+		client_phase   = f.client_phase,
+		possible_write = f.possible_write,
+		sends          = f.counts.sends,
+		dials          = f.counts.dials,
+		writes         = f.counts.writes,
+		heads          = f.counts.heads,
+		chunks         = f.counts.chunks,
+	}
+}
+
+@(private)
+c_close_fd :: proc(fd: i32) -> bool {
+	return posix.close(posix.FD(fd)) == .OK
+}
+
 // argv includes the program name, which is never read.
 process_main :: proc(argv: []string) -> int {
 	ignore := Sigaction{handler = SIG_IGN}
@@ -369,6 +468,8 @@ process_main :: proc(argv: []string) -> int {
 		validate_codex    = codex_private_paths,
 		validate_protocol = adapter.validate_protocol_paths,
 		validate_cursor   = adapter.validate_cursor_paths,
+		validate_http     = host_validate_http,
+		run_http          = host_run_http,
 	}
 	return execute(args, host, context.allocator)
 }

@@ -20,6 +20,9 @@ usage:
   noko ai run --authorize-launch --protocol PROFILE --grant-launcher PROFILE --executable ABS
               --workdir ABS --scratch-root ABS --model ID --grant-model ID
               [--deadline-ms N] [--usage] (--prompt-stdin | -- PROMPT)
+  noko ai run --authorize-launch --http PROVIDER --grant-provider PROVIDER --model ID --grant-model ID
+              --endpoint BASE --grant-endpoint BASE --credential-fd FD [--revoke-fd FD]
+              [--deadline-ms N] [--usage] (--prompt-stdin | -- PROMPT)
   noko --help | -h | ai --help | ai run --help
   noko --version
   noko ai quota --help  (separate offline command, never starts a model)
@@ -46,10 +49,18 @@ options:
                       other writers, outside --workdir and --scratch-root)
   --scratch-root ABS  empty private directory you own, apart from --workdir, for Miko's per-turn state
   --grant-model ID    host grant of the one model; it must equal --model (concrete, never a default)
-  --cursor ABS        local Cursor CLI turn: absolute launcher you own, closed to group and other writers,
+  --cursor ABS       local Cursor CLI turn: absolute launcher you own, closed to group and other writers,
                       outside --workdir, --home and --tmp-dir; needs --trusted-profile, --model and
                       --grant-model (the same ID) and takes no --effort or protocol grant options
   --tmp-dir ABS       empty private TMPDIR you own for --cursor, apart from --workdir and --home
+  --http PROVIDER     HTTP provider turn: cursor-api, openai, anthropic, gemini or openrouter
+  --grant-provider P  host grant naming the same PROVIDER as --http
+  --endpoint BASE     exact approved HTTPS base of the provider, never a default
+  --grant-endpoint B  host grant of the one endpoint; it must equal --endpoint
+  --credential-fd FD  inherited private pipe (FD 3 to 65535) with one visible ASCII token to EOF
+  --revoke-fd FD      optional inherited pipe; data or closure revokes the grant mid-turn
+  --test-loopback     synthetic runs only: replaces --credential-fd, serves
+                      http://127.0.0.1:PORT plus the provider base path, uses a fixed dummy key
   --help, -h          show this text; --version prints the version
 
 authority: no tools, no permission prompts, no retries. The child gets only
@@ -68,6 +79,10 @@ The prompt becomes a child argument and is visible to local process listings, so
 input. The grant attests a reviewed offline launcher with no tools, hooks, network, credentials or
 spending. Path checks cannot confine arbitrary code. The child gets only HOME and TMPDIR. A dispatched
 turn adds one "noko cursor status" line on standard error.
+HTTP routes (one grant, one prompt, one POST to one exact base, no redirect, retry, proxy or fallback):
+the key never appears in an argument, a body or a diagnostic. This build sends nothing to a public
+endpoint yet, so a public base exits 3 before any key is read or any connection is made. The
+supported synthetic mode is --test-loopback. A turn adds one "noko http status" line on standard error.
 The answer is printed only after a verified completion, followed by one newline.
 For files and devices, an in-flight stdout or stderr write may outlast the budget.
 
@@ -91,6 +106,10 @@ usage_field :: proc(dst: []u8, present: bool, v: u64) -> string {
 // Codex line, from one validated sample. Returns "" when dst is too small.
 render_protocol_usage :: proc(dst: []u8, route: adapter.Route, s: agentusage.Sample) -> string {
 	name := adapter.protocol_profile_name(route)
+	if name == "" {
+		// An HTTP route has its own provider label, never a Claude or Codex one.
+		name = adapter.http_provider_name(route)
+	}
 	if name == "" {
 		return ""
 	}

@@ -216,7 +216,7 @@ cursor_reason :: proc(
 		return .Unsupported_Route
 	}
 	g := auth.cursor
-	if !g.owned || auth.model_grant != "" || auth.protocol != (Protocol_Grant{}) {
+	if !g.owned || auth.model_grant != "" || auth.protocol != (Protocol_Grant{}) || auth.http != (Http_Grant{}) {
 		return .Authorization_Mismatch
 	}
 	if step.permission == .Unspecified || auth.permission == .Unspecified {
@@ -276,7 +276,8 @@ protocol_reason :: proc(
 		return .Unsupported_Route
 	}
 	g := auth.protocol
-	if !g.owned || g.route != step.route || auth.model_grant != "" || auth.cursor != (Cursor_Grant{}) {
+	if !g.owned || g.route != step.route || auth.model_grant != "" || auth.cursor != (Cursor_Grant{}) ||
+	   auth.http != (Http_Grant{}) {
 		return .Authorization_Mismatch
 	}
 	if step.permission == .Unspecified || auth.permission == .Unspecified {
@@ -337,6 +338,92 @@ protocol_paths_clean :: proc(executable, working_dir, scratch_root: string) -> b
 	       clean_abs(scratch_root, MAX_WORKING_DIR_BYTES) && paths_disjoint(working_dir, scratch_root) &&
 	       executable != working_dir && executable != scratch_root &&
 	       !path_within(executable, working_dir) && !path_within(executable, scratch_root)
+}
+
+// Model grammar of the five HTTP routes: nonempty, at most MAX_MODEL_BYTES,
+// segments of ASCII letters, digits, dot, underscore or hyphen, never empty and
+// never "." or "..". Slash separates segments on OpenRouter only. The segment
+// rule matches the one Miko applies before it builds a request target.
+http_model_valid :: proc "contextless" (route: Route, s: string) -> bool {
+	if !is_http_route(route) || len(s) == 0 || len(s) > MAX_MODEL_BYTES {
+		return false
+	}
+	seg_start := 0
+	for i in 0 ..= len(s) {
+		if i == len(s) || s[i] == '/' {
+			if i < len(s) && route != .OpenRouter {
+				return false
+			}
+			seg := s[seg_start:i]
+			if len(seg) == 0 || seg == "." || seg == ".." {
+				return false
+			}
+			seg_start = i + 1
+			continue
+		}
+		ch := s[i]
+		ok := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// Admission of an HTTP route, checks in order, first failure decides. Pure: no
+// allocation, no I/O, no driver call. The provider, model and endpoint come from
+// the grant. The Step only has to agree with it byte for byte, and an HTTP turn
+// carries no launcher, directory, environment, tool, effort or feature.
+@(private)
+http_reason :: proc(
+	step: Step,
+	auth: ^Authorization,
+	launch: Launch,
+	limits: Limits,
+	cancel: agent.Cancel,
+	entry: bool,
+) -> Reason {
+	if !entry {
+		return .Unsupported_Route
+	}
+	g := auth.http
+	if !g.owned || g.route != step.route || auth.model_grant != "" || auth.protocol != (Protocol_Grant{}) ||
+	   auth.cursor != (Cursor_Grant{}) || g.provider != http_provider_name(step.route) || len(g.base) == 0 {
+		return .Authorization_Mismatch
+	}
+	if step.permission == .Unspecified || auth.permission == .Unspecified {
+		return .Permission_Required
+	}
+	if step.permission != .Deny_All || auth.permission != .Deny_All {
+		return .Permission_Escalation
+	}
+	if step.tools != .NoTools {
+		return .Tools_Unavailable
+	}
+	if step.requested != {} || step.effort != .Unset || step.system_prompt != "" || launch.trusted_profile ||
+	   launch.executable != "" || launch.working_dir != "" || launch.scratch_root != "" ||
+	   launch.home != "" || launch.tmp_dir != "" {
+		return .Unsupported_Feature
+	}
+	if len(launch.env) != 0 {
+		return .Environment_Not_Allowed
+	}
+	if !prompt_valid(step.prompt, "") {
+		return .Invalid_Prompt
+	}
+	if !http_model_valid(step.route, step.model) || !http_model_valid(step.route, g.model) {
+		return .Invalid_Model
+	}
+	if step.model != g.model {
+		return .Authorization_Mismatch
+	}
+	if _, limits_ok := resolve_limits(limits); !limits_ok {
+		return .Invalid_Limits
+	}
+	if cancel.requested != nil && cancel.requested(cancel.ctx) {
+		return .Cancelled
+	}
+	return .None
 }
 
 // Which Miko driver carries a protocol route.
@@ -475,6 +562,7 @@ admission_reason :: proc(
 	acp := false, // true only for the ACP entry point, which owns the driver
 	protocol := false, // true only for run_protocol_step, which owns the driver and the grant
 	cursor := false, // true only for run_cursor_step, which owns the driver and the grant
+	http := false, // true only for run_http_step, which owns the driver and the grant
 ) -> Reason {
 	if driver.open == nil || driver.prompt == nil || driver.close == nil {
 		return .Invalid_Driver
@@ -491,11 +579,14 @@ admission_reason :: proc(
 	if step.route == .Cursor {
 		return cursor_reason(step, auth, launch, limits, cancel, cursor)
 	}
+	if is_http_route(step.route) {
+		return http_reason(step, auth, launch, limits, cancel, http)
+	}
 	if step.route != .Claude_Code && step.route != .Codex && !(step.route == .Antigravity && acp) {
 		return .Unsupported_Route
 	}
 	if (step.route != .Antigravity && auth.model_grant != "") || auth.protocol != (Protocol_Grant{}) ||
-	   auth.cursor != (Cursor_Grant{}) {
+	   auth.cursor != (Cursor_Grant{}) || auth.http != (Http_Grant{}) {
 		return .Authorization_Mismatch
 	}
 	if launch.home != "" || launch.tmp_dir != "" {
@@ -598,6 +689,17 @@ make_session_config :: proc(step: Step, launch: Launch) -> agent.Session_Config 
 		ccfg.tool_policy = .NoTools
 		ccfg.permissions = .None
 		return ccfg // explicit Unset effort; no env, arguments, prompts, session or reuse
+	}
+	if vendor, ok := http_vendor(step.route); ok {
+		// Provider and base come from the grant, applied by the HTTP entry. No
+		// credential field, launch field, search, tool, override or second attempt.
+		hcfg := agent.default_config(vendor)
+		hcfg.model = step.model
+		hcfg.retry = agent.Retry_Policy{max_attempts = 1}
+		hcfg.tool_policy = .NoTools
+		hcfg.permissions = .None
+		hcfg.web_search = false
+		return hcfg
 	}
 	if vendor, driver, ok := protocol_vendor(step.route); ok {
 		pcfg := agent.default_config(vendor)

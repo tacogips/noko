@@ -296,6 +296,7 @@ run_step_core :: proc(
 	acp := false,
 	protocol := false,
 	cursor := false,
+	http := false,
 ) -> Step_Outcome {
 	r: Run
 	r.inner = driver
@@ -326,7 +327,7 @@ run_step_core :: proc(
 		// The clock is read once, after the reservation; the deadline never moves.
 		r.deadline_ms = limits.absolute_deadline_ms
         if r.deadline_ms == 0 { r.deadline_ms = deadline_at(read_clock(&r), resolved.deadline_ms) }
-		preflight = admission_reason(driver, step, auth, launch, limits, cancel, acp, protocol, cursor)
+		preflight = admission_reason(driver, step, auth, launch, limits, cancel, acp, protocol, cursor, http)
 	}
 
 	out: agent.Outcome
@@ -340,7 +341,7 @@ run_step_core :: proc(
 		wrapped := agent.Driver{ctx = &r, open = wrap_open, prompt = wrap_prompt, close = wrap_close}
 		out = core(
 			wrapped,
-			make_session_config(step, launch),
+			session_config(step, launch, auth, http),
 			make_turn_input(step),
 			agent.Event_Sink{ctx = &r, emit = wrap_host_emit},
 			agent.Cancel{ctx = &r, requested = wrap_cancel},
@@ -364,7 +365,7 @@ run_step_core :: proc(
 		result_utf8  = utf8.valid_string(out.result.result_text),
 	}
 	// Miko's ACP result may be empty. The adapter never publishes an empty answer.
-	if (step.route == .Antigravity || step.route == .Cursor || is_protocol_route(step.route)) && report.err_kind == .None && len(out.result.result_text) == 0 {
+	if (step.route == .Antigravity || step.route == .Cursor || is_protocol_route(step.route) || is_http_route(step.route)) && report.err_kind == .None && len(out.result.result_text) == 0 {
 		report.err_kind = .EmptyResponse
 	}
 	reason := r.m.reason
@@ -390,6 +391,18 @@ run_step_core :: proc(
 	}
 	agent.free_outcome(&out, a)
 	return o
+}
+
+// The plan handed to Miko. An HTTP session also carries the granted provider and
+// base, which admission proved owned, equal to the route and nonempty.
+@(private = "file")
+session_config :: proc(step: Step, launch: Launch, auth: ^Authorization, http: bool) -> agent.Session_Config {
+	config := make_session_config(step, launch)
+	if http {
+		config.provider_name = auth.http.provider
+		config.base_url = auth.http.base
+	}
+	return config
 }
 
 @(private = "file")
