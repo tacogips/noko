@@ -1,6 +1,7 @@
 #+build darwin
 package runhost
 
+import rs "../runstate"
 import st "../runstore"
 import "base:runtime"
 import "core:sys/posix"
@@ -78,6 +79,24 @@ session_status :: proc(receipt: Receipt_Data) -> Session_Status {
  return status
 }
 
+// The binding and receipt checks shared by status and comparison. Both files
+// must decode, agree on the exact binding bytes and the requested ID, and the
+// stored policy digest must equal the recomputed one.
+@(private)
+session_pair_valid :: proc(binding: ^[BINDING_BYTES]u8, bytes: ^[RECEIPT_BYTES]u8, id: u64) -> (receipt: Receipt_Data, header: rs.Header, boot: [16]u8, fingerprint: [32]u8, ok: bool) {
+ decoded, valid := decode_receipt(bytes[:])
+ h, b, fp, binding_valid := decode_binding(binding[:])
+ if !valid || !binding_valid || decoded.binding != binding^ || decoded.run_id != id || h.identity.run_id != id {return}
+ if policy_digest(fp, b, h.limit, h.start_ms, h.deadline_ms, h.stall_ms) != h.identity.policy {return}
+ return decoded, h, b, fp, true
+}
+
+// The selected stream must be exactly the one the receipt and binding name.
+@(private)
+session_stream_matches :: proc(selected: rs.Header, summary: st.Summary, header: rs.Header, receipt: Receipt_Data) -> bool {
+ return selected == header && summary.identity == header.identity && summary.revision == receipt.revision && summary.digest == receipt.chain && summary.terminal == receipt.terminal
+}
+
 // Read a receipt only when it identifies the selected committed journal.
 session_read :: proc(root: string, id: u64) -> (projection: Receipt_Data, reason: st.Reason) {
  return session_read_observed(root, id, nil, nil)
@@ -107,13 +126,11 @@ session_read_observed :: proc(root: string, id: u64, observe: st.Observer, obser
  rfd, er := session_open_file(host, "receipt", device, bytes[:])
  if er != .None {return {}, er}
  defer close_fd(rfd)
- receipt, valid := decode_receipt(bytes[:])
- header, boot, fp, binding_valid := decode_binding(binding[:])
- if !valid || !binding_valid || receipt.binding != binding || receipt.run_id != id || header.identity.run_id != id {return {}, .Bad_Result}
- if policy_digest(fp, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms) != header.identity.policy {return {}, .Bad_Result}
+ receipt, header, _, _, valid := session_pair_valid(&binding, &bytes, id)
+ if !valid {return {}, .Bad_Result}
  check := Session_Read_Check{root = root_fd, host = host, binding = bfd, receipt = rfd, device = device, root_path = root, host_name = host_name, binding_size = u64(len(binding)), receipt_size = u64(len(bytes)), binding_bytes = binding, receipt_bytes = bytes}
  selected, summary, status := st.committed(root_fd, id, session_read_final_check, &check, observe, observe_ctx)
  if status.reason != .None {return {}, status.reason}
- if selected != header || summary.identity != header.identity || summary.revision != receipt.revision || summary.digest != receipt.chain || summary.terminal != receipt.terminal {return {}, .Bad_Result}
+ if !session_stream_matches(selected, summary, header, receipt) {return {}, .Bad_Result}
  return receipt, .None
 }

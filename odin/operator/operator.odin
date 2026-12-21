@@ -94,6 +94,8 @@ Operation :: enum u8 {
 	Session_Result,
 	// Explicit read-only page of confirmed session events, appended: ordinal 74.
 	Session_Events,
+	// Read-only comparison of two confirmed saved runs, appended last: ordinal 75.
+	Session_Diff,
 }
 
 Group :: enum u8 {
@@ -113,6 +115,7 @@ Group :: enum u8 {
 	Quota,
 	Export,
 	History,
+	Compare,
 }
 
 Effect :: enum u8 {
@@ -181,10 +184,11 @@ GROUP_TITLES := [Group]string {
 	.Search   = "local search (committed stores you name; no network, no writes)",
 	.Document = "local documents (read-only, untrusted output; explicit read authorization)",
 	.Runtime  = "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)",
-	.Work_Service = "local work list over loopback GraphQL",
+	.Work_Service ="local work list over loopback GraphQL",
 	.Quota    = "offline quota inspection (one response on stdin; no provider, no model start)",
 	.Export   = "explicit stored result export (one private store; writes only stdout)",
 	.History  = "confirmed session history (read-only event pages from a private store; no launch, no write)",
+	.Compare  = "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -702,6 +706,13 @@ TABLE := #partial [Operation]Entry {
 		syntax = "noko session events N --store ROOT [--after N] [--limit N]", example = `noko session events 7 --store "$ROOT" --after 1 --limit 8`,
 		effect = {.Reads_Store}, effect_in = "reads the store; redacted structural rows only", grant = .None, condition = "private ROOT",
 		offline = "noko session status 7 --store \"$ROOT\"", limit = "run id N is a positive decimal; after 0 to 4096; limit 1 to 64, default 32", result = .Json,
+	},
+	.Session_Diff = {
+		op = .Session_Diff, id = "noko.session.diff", group = .Compare, label = "compare two confirmed saved runs",
+		syntax = "noko session diff LEFT RIGHT --store ROOT [--output json]", example = `noko session diff 7 8 --store "$ROOT" --output json`,
+		effect = {.Reads_Store}, effect_in = "reads two saved runs under one shared store lock; redacted result, never launches or writes", grant = .None,
+		condition = "private ROOT; LEFT and RIGHT are run ids; both runs confirmed under one lock, no live writer",
+		offline = `noko session status 7 --store "$ROOT" --output json`, limit = "run ids are positive decimals; every difference listed, no truncation", result = .Json,
 	},
 }
 

@@ -70,6 +70,7 @@ LOCAL_GROUP = "local profiles and readiness (this process only; no daemon contac
 KNOWLEDGE_GROUP = "local user notes (one private store directory; no chat, system, index or remote access)"
 RUNTIME_GROUP = "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)"
 WORK_SERVICE_GROUP = "local work list over loopback GraphQL"
+COMPARE_GROUP = "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)"
 SEARCH_GROUP ="local search (committed stores you name; no network, no writes)"
 
 # group, id, label, syntax, examples, effect, auth, offline
@@ -431,13 +432,24 @@ ROWS += [
      "reads the store; redacted structural rows only", "private ROOT",
      'noko session status 7 --store "$ROOT"'),
 ]
+RUNTIME_PRIOR = [r[1] for r in ROWS]
+ROWS += [
+    (COMPARE_GROUP, "noko.session.diff", "compare two confirmed saved runs",
+     "noko session diff LEFT RIGHT --store ROOT [--output json]",
+     ['noko session diff 7 8 --store "$ROOT" --output json'],
+     "reads two saved runs under one shared store lock; redacted result, never launches or writes",
+     "private ROOT; LEFT and RIGHT are run ids; both runs confirmed under one lock, no live writer",
+     'noko session status 7 --store "$ROOT" --output json'),
+]
 WANT_IDS = [r[1] for r in ROWS]
-check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 75
+check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 76
+      and WANT_IDS[:len(RUNTIME_PRIOR)] == RUNTIME_PRIOR and len(RUNTIME_PRIOR) == 75
       and WANT_IDS[:18] == ORIGINAL_IDS and WANT_IDS[68:70] == ["noko.document.detect", "noko.document.convert"]
       and WANT_IDS[:72] == RUNTIME_PRIOR_IDS and WANT_IDS[70] == "noko.workflow.serve.runtime"
       and WANT_IDS[71] == "noko.work.serve" and WANT_IDS[72] == "noko.ai.quota"
-      and WANT_IDS[73] == "noko.session.result" and WANT_IDS[74] == "noko.session.events",
-      "75 distinct IDs, the prior 72 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events last at 74")
+      and WANT_IDS[73] == "noko.session.result" and WANT_IDS[74] == "noko.session.events"
+      and WANT_IDS[75] == "noko.session.diff",
+      "76 distinct IDs, the prior 75 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff last at 75")
 
 
 def block(row):

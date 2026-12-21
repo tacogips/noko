@@ -86,16 +86,19 @@ WANT :: [?]string {
 	"noko.ai.quota",
 	"noko.session.result",
 	"noko.session.events",
+	"noko.session.diff",
 }
 
 // Pinned ordinals: the document operations keep 68 and 69; runtime is 70,
-// the work list host is 71, quota is 72 and the explicit result export is 73, session events is 74, last.
+// the work list host is 71, quota is 72, the explicit result export is 73, session events is 74
+// and session diff is 75, last.
 DOCUMENT_BASE :: 68
 RUNTIME_ORDINAL :: 70
 WORK_SERVICE_ORDINAL :: 71
 QUOTA_ORDINAL :: 72
 RESULT_ORDINAL :: 73
 HISTORY_ORDINAL :: 74
+DIFF_ORDINAL :: 75
 
 // The fourteen catalog verbs, written here independently of the registry.
 CATALOG_VERBS :: [14]string{"init", "import", "update", "restore", "delete", "list", "versions", "show", "export", "compare", "receipt", "inspect", "validate", "run"}
@@ -181,12 +184,17 @@ main :: proc() {
 	expect(operator.group_title(.Work_Service) == "local work list over loopback GraphQL", "work service group title")
 	q, q_ok := operator.at(QUOTA_ORDINAL)
 	expect(q_ok && q.id == "noko.ai.quota" && q.group == .Quota && q.grant == .None && int(q.op) == QUOTA_ORDINAL, "quota entry at %d", QUOTA_ORDINAL)
-	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == HISTORY_ORDINAL + 1, "quota ID is not at its pinned ordinal")
+	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == DIFF_ORDINAL + 1, "quota ID is not at its pinned ordinal")
 	res, res_ok := operator.at(RESULT_ORDINAL)
 	expect(res_ok && res.id == "noko.session.result" && res.group == .Export && res.grant == .None && res.effect == {.Reads_Store} && int(res.op) == RESULT_ORDINAL, "result export entry")
 	expect(want[RESULT_ORDINAL] == "noko.session.result", "result export is not at its pinned ordinal")
 	ev, ev_ok := operator.at(HISTORY_ORDINAL)
-	expect(ev_ok && ev.id == "noko.session.events" && ev.group == .History && ev.effect == {.Reads_Store} && ev.grant == .None && int(ev.op) == HISTORY_ORDINAL && want[len(want) - 1] == ev.id, "session events entry")
+	expect(ev_ok && ev.id == "noko.session.events" && ev.group == .History && ev.effect == {.Reads_Store} && ev.grant == .None && int(ev.op) == HISTORY_ORDINAL && want[HISTORY_ORDINAL] == ev.id, "session events entry")
+	diff, diff_ok := operator.at(DIFF_ORDINAL)
+	expect(diff_ok && diff.id == "noko.session.diff" && diff.group == .Compare && diff.grant == .None, "diff entry at %d", DIFF_ORDINAL)
+	expect(diff_ok && diff.effect == {.Reads_Store} && int(diff.op) == DIFF_ORDINAL, "diff effects or ordinal")
+	expect(want[len(want) - 1] == "noko.session.diff" && len(want) == DIFF_ORDINAL + 1, "diff ID is not last")
+	expect(operator.group_title(.Compare) == "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)", "compare group title")
 	expect(operator.group_title(.Runtime) == "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)", "runtime group title")
 	size := operator.root_size()
 	expect(size > 0 && size <= ROOT_LIMIT, "root index %d bytes exceeds %d", size, ROOT_LIMIT)

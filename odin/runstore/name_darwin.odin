@@ -28,6 +28,12 @@ verified_basename :: proc "contextless" (fd: i32, expected: string) -> bool {
  return exact_basename(string(path[:]), expected)
 }
 
+// Public spelling of the run directory name for verified opens in other
+// packages. It grants no authority. Callers must verify the opened directory.
+run_directory_name :: proc "contextless" (id: u64) -> (name: [16]u8, ok: bool) {
+ return run_name(id)
+}
+
 // A run directory name has exactly sixteen lowercase hexadecimal digits.
 @(private)
 run_name :: proc "contextless" (id: u64) -> (name: [16]u8, ok: bool) {
