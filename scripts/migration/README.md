@@ -131,3 +131,24 @@ kept under its run directory and is never retried. Missing future `verify:*`
 tasks fail verification until implemented. The tool makes no commit, merge or
 index change. Test with
 `python3 -B -m unittest discover -s scripts/migration -p test_features.py -v`.
+
+## Parallel feature runs
+
+`parallel.py` prepares one private checkout per named feature at a single
+committed local HEAD and runs `features.py --run` in each with a bounded pool.
+The design is in [parallel-run.md](../../docs/migration/parallel-run.md).
+
+```sh
+python3 -B scripts/migration/parallel.py --jobs 2 graphql-runtime quota-operator
+python3 -B scripts/migration/parallel.py --prepare-only graphql-runtime quota-operator
+```
+
+Jobs default to 2 and `--jobs 1` serializes. Duplicate or unknown names and
+invalid jobs are rejected before anything is created. Candidates live under the
+`odin_paths.py` build directory and pinned submodules are cloned from the local
+source checkouts without a network. `--prepare-only` validates the real
+definitions with Riela and never starts a model. A failed job never retries or
+affects siblings. The batch record `batch.json` lists each state, workspace,
+bundle, run directory and log. Accepted jobs still await separate integration
+and every workspace is kept. Test with
+`python3 -B -m unittest discover -s scripts/migration -p test_parallel.py -v`.
