@@ -73,9 +73,11 @@ meta_of :: proc(s: posix.stat_t) -> Meta {
 	}
 }
 
+@(private) EINTR_RETRIES :: 16
+
 @(private)
 fd_meta :: proc(fd: i32) -> (m: Meta, ok: bool) {
-	for _ in 0 ..= 16 {
+	for _ in 0 ..= EINTR_RETRIES {
 		s: posix.stat_t
 		if posix.fstat(posix.FD(fd), &s) == .OK {return meta_of(s), true}
 		if posix.errno() != .EINTR {return {}, false}
@@ -86,7 +88,7 @@ fd_meta :: proc(fd: i32) -> (m: Meta, ok: bool) {
 // found=false with ok=true means the name does not exist.
 @(private)
 named_meta :: proc(dir: i32, name: cstring) -> (m: Meta, found: bool, ok: bool) {
-	for _ in 0 ..= 16 {
+	for _ in 0 ..= EINTR_RETRIES {
 		s: posix.stat_t
 		if posix.fstatat(posix.FD(dir), name, &s, {.SYMLINK_NOFOLLOW}) == .OK {
 			return meta_of(s), true, true

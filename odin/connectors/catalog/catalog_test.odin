@@ -78,6 +78,8 @@ malformed_tables_are_refused :: proc(t: ^testing.T) {
 		{"route swapped", proc(d: ^[2]Descriptor) {d[0].op = .Convert}, .Route_Mismatch},
 		{"missing request tag", proc(d: ^[2]Descriptor) {d[0].request = .None}, .Bad_Tag},
 		{"result tag of other route", proc(d: ^[2]Descriptor) {d[0].result = .Markdown}, .Bad_Tag},
+		{"request tag of other route", proc(d: ^[2]Descriptor) {d[0].request = .Convert_Request}, .Bad_Tag},
+		{"convert with detect tags", proc(d: ^[2]Descriptor) {d[1].request, d[1].result = .Detect_Request, .Classification}, .Bad_Tag},
 		{"streaming delivery", proc(d: ^[2]Descriptor) {d[0].delivery = .Streaming}, .Bad_Delivery},
 		{"no platform", proc(d: ^[2]Descriptor) {d[0].platforms = {}}, .Bad_Platform},
 		{"no effect", proc(d: ^[2]Descriptor) {d[0].effect = {}}, .Bad_Effect},

@@ -332,7 +332,7 @@ AUTHORITY ::
 @(private)
 write_help :: proc(h: Host, p: ^Parsed) -> int {
 	buf: [HELP_BUF_BYTES]u8
-	j := Json{buf = buf[:], ok = true}
+	j := Buf_Writer{buf = buf[:], ok = true}
 	block: [OP_BLOCK_BYTES]u8
 	put(&j, "noko document: detect and convert local documents (read-only)\n\n")
 	if p.help == .Overview {

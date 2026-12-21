@@ -266,8 +266,8 @@ host_run :: proc(ctx: rawptr, req: ^anydoc.Request, fd: i32, allocator: runtime.
 	saved := c.int(-1)
 	null := c.int(posix.open("/dev/null", {.CLOEXEC}))
 	if null >= 0 {
-		saved = c_dup(2)
-		if saved >= 0 && c_dup2(null, 2) < 0 {
+		saved = c_dup(STDERR_FD)
+		if saved >= 0 && c_dup2(null, STDERR_FD) < 0 {
 			posix.close(posix.FD(saved))
 			saved = -1
 		}
@@ -275,7 +275,7 @@ host_run :: proc(ctx: rawptr, req: ^anydoc.Request, fd: i32, allocator: runtime.
 	}
 	batch, reject := local.run(req, &grant, &probe, allocator)
 	if saved >= 0 {
-		_ = c_dup2(saved, 2)
+		_ = c_dup2(saved, STDERR_FD)
 		posix.close(posix.FD(saved))
 	}
 	return batch, reject

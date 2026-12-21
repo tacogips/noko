@@ -8,7 +8,10 @@ import catalog "../connectors/catalog"
 // id, version, result, reason, completed, succeeded, failed, usage, items.
 // Converted Markdown is data: it is escaped, marked untrusted and never interpreted.
 
-Json :: struct {
+Json :: Buf_Writer
+
+// Bounded byte writer shared by the JSON result and the plain-text help.
+Buf_Writer :: struct {
 	buf: []u8,
 	n:   int,
 	ok:  bool,
@@ -62,7 +65,7 @@ json_capacity :: proc(limits: anydoc.Limits, count: int) -> int {
 	return 6 * int(anydoc.arena_bytes(limits, count)) + JSON_SLACK
 }
 
-put :: proc(j: ^Json, s: string) {
+put :: proc(j: ^Buf_Writer, s: string) {
 	if !j.ok {return}
 	if len(s) > len(j.buf) - j.n {
 		j.ok = false
@@ -73,7 +76,7 @@ put :: proc(j: ^Json, s: string) {
 }
 
 @(private)
-put_byte :: proc(j: ^Json, c: u8) {
+put_byte :: proc(j: ^Buf_Writer, c: u8) {
 	if !j.ok {return}
 	if j.n >= len(j.buf) {
 		j.ok = false
@@ -84,7 +87,7 @@ put_byte :: proc(j: ^Json, c: u8) {
 }
 
 @(private)
-put_u64 :: proc(j: ^Json, v: u64) {
+put_u64 :: proc(j: ^Buf_Writer, v: u64) {
 	digits: [20]u8
 	i := len(digits)
 	x := v
@@ -98,7 +101,7 @@ put_u64 :: proc(j: ^Json, v: u64) {
 }
 
 @(private)
-put_bool :: proc(j: ^Json, b: bool) {
+put_bool :: proc(j: ^Buf_Writer, b: bool) {
 	put(j, b ? "true" : "false")
 }
 
@@ -107,7 +110,7 @@ HEX := [16]u8{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', '
 // A JSON string of valid UTF-8. Quote, backslash, controls and DEL are escaped;
 // everything else, including multibyte text, is preserved. Invalid UTF-8 fails the render.
 @(private)
-put_string :: proc(j: ^Json, s: string) {
+put_string :: proc(j: ^Buf_Writer, s: string) {
 	if !utf8.valid_string(s) {
 		j.ok = false
 		return
@@ -140,7 +143,7 @@ put_string :: proc(j: ^Json, s: string) {
 // Serialize a returned batch for its plan. ok is false when the encoded text does not
 // fit storage or any string is not valid UTF-8; nothing is then publishable.
 render_json :: proc(plan: catalog.Plan, b: anydoc.Batch, storage: []u8) -> (out: []u8, ok: bool) {
-	j := Json {
+	j := Buf_Writer {
 		buf = storage,
 		ok  = true,
 	}

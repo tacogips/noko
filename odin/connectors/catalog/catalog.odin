@@ -165,14 +165,14 @@ validate :: proc (table: []Descriptor) -> Table_Error {
 		case .Detect:
 			if d.verb != "detect" || seen_detect {return .Route_Mismatch}
 			seen_detect = true
+			if d.request != .Detect_Request || d.result != .Classification {return .Bad_Tag}
 		case .Convert:
 			if d.verb != "convert" || seen_convert {return .Route_Mismatch}
 			seen_convert = true
+			if d.request != .Convert_Request || d.result != .Markdown {return .Bad_Tag}
 		case:
 			return .Route_Mismatch
 		}
-		if d.request == .None || d.result == .None {return .Bad_Tag}
-		if (d.op == .Detect) != (d.request == .Detect_Request) || (d.op == .Detect) != (d.result == .Classification) {return .Bad_Tag}
 		for j in 0 ..< i {
 			if table[j].request == d.request || table[j].result == d.result {return .Shared_Tag}
 		}

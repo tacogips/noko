@@ -182,13 +182,10 @@ csv_run :: proc(input: []u8, s: ^Sink, width_in: u64) -> (width: u64, f: Failure
 			case '"':
 				state = .Quoted
 			case ',':
-				cur += 1
-				if render {sink_put_string(s, " | ")}
+				csv_next_field(s, &cur, render)
 			case '\n':
-				width = max(width, cur + 1)
-				if render {finish(s, cur, width_in, rows)}
-				rows += 1
-				cur, started = 0, false
+				csv_end_row(s, &width, &cur, &rows, render, width_in)
+				started = false
 			case:
 				state = .Unquoted
 				if render {csv_char(s, c, raw)}
@@ -198,14 +195,11 @@ csv_run :: proc(input: []u8, s: ^Sink, width_in: u64) -> (width: u64, f: Failure
 			case '"':
 				return 0, .Malformed
 			case ',':
-				cur += 1
+				csv_next_field(s, &cur, render)
 				state = .Start_Field
-				if render {sink_put_string(s, " | ")}
 			case '\n':
-				width = max(width, cur + 1)
-				if render {finish(s, cur, width_in, rows)}
-				rows += 1
-				cur, started, state = 0, false, .Start_Field
+				csv_end_row(s, &width, &cur, &rows, render, width_in)
+				started, state = false, .Start_Field
 			case:
 				if render {csv_char(s, c, raw)}
 			}
@@ -221,14 +215,11 @@ csv_run :: proc(input: []u8, s: ^Sink, width_in: u64) -> (width: u64, f: Failure
 				state = .Quoted
 				if render {sink_put_string(s, "\"")}
 			case ',':
-				cur += 1
+				csv_next_field(s, &cur, render)
 				state = .Start_Field
-				if render {sink_put_string(s, " | ")}
 			case '\n':
-				width = max(width, cur + 1)
-				if render {finish(s, cur, width_in, rows)}
-				rows += 1
-				cur, started, state = 0, false, .Start_Field
+				csv_end_row(s, &width, &cur, &rows, render, width_in)
+				started, state = false, .Start_Field
 			case:
 				return 0, .Malformed
 			}
@@ -242,6 +233,22 @@ csv_run :: proc(input: []u8, s: ^Sink, width_in: u64) -> (width: u64, f: Failure
 	}
 	if render {return width_in, .None}
 	return width, .None
+}
+
+// Complete one field of the current record.
+@(private)
+csv_next_field :: proc(s: ^Sink, cur: ^u64, render: bool) {
+	cur^ += 1
+	if render {sink_put_string(s, " | ")}
+}
+
+// Complete the current record at a line feed.
+@(private)
+csv_end_row :: proc(s: ^Sink, width, cur, rows: ^u64, render: bool, width_in: u64) {
+	width^ = max(width^, cur^ + 1)
+	if render {finish(s, cur^, width_in, rows^)}
+	rows^ += 1
+	cur^ = 0
 }
 
 @(private)
