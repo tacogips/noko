@@ -6,6 +6,7 @@ verifier (Lean through scripts/verify-design.sh) and the real coordinator run
 unchanged. Package tests in the branched verify script use an ``odin`` shim
 because no product build is allowed; Lean is never simulated.
 """
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,9 @@ import unittest
 import test_proof_real as proof_real
 
 ROOT = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location('riela_recovery_coordinator', ROOT / 'scripts/migration/run_workflow.py')
+coordinator = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(coordinator)
 
 WORKER = r'''import hashlib, json, os, sys
 from pathlib import Path
@@ -179,7 +183,50 @@ class RielaRecoveryTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, f'{log}\n{result.stdout}\n{result.stderr}\n{runs}')
         return result
 
+    def assert_real_trace(self, workflow, skipped):
+        """The captured offline trace passes, survives U+2028 framing, and rejects mutations."""
+        runs = sorted((self.work / '.raven' / 'workflow-runs').glob('*.jsonl'),
+                      key=lambda path: path.stat().st_mtime_ns)
+        events = coordinator.read_jsonl(runs[-1])
+        self.assertEqual(coordinator.check_session(events, workflow, False, 'accepted'),
+                         events[0]['sessionId'])
+        marked = [dict(events[0], note='a b c\u0085d')] + events[1:]
+        copy = self.work / '.raven' / 'marked-trace.jsonl'
+        copy.write_bytes(''.join(json.dumps(e, ensure_ascii=False) + '\n' for e in marked).encode('utf-8'))
+        self.assertEqual(coordinator.check_session(coordinator.read_jsonl(copy), workflow, False, 'accepted'),
+                         events[0]['sessionId'])
+        for step in skipped:
+            ids = {e['executionId'] for e in events
+                   if e.get('type') == 'step_started' and e.get('currentStepId') == step}
+            self.assertTrue(ids, step)
+            last = [e for e in events if e.get('executionId') in ids]
+            with self.subTest(dropped=step), self.assertRaises(ValueError):
+                coordinator.check_session([e for e in events if e not in last], workflow, False, 'accepted')
+            with self.subTest(unfinished=step), self.assertRaises(ValueError):
+                coordinator.check_session([e for e in events if e is not last[-1]], workflow, False, 'accepted')
+        failed = [dict(e, status='failed') if e.get('type') == 'session_completed' else e for e in events]
+        with self.assertRaises(ValueError):
+            coordinator.check_session(failed, workflow, False, 'accepted')
+
     # Linear workflows -------------------------------------------------
+
+    def test_real_linear_trace_matches_the_acceptance_model(self):
+        self.prepare('noko-adapter', 'missing-proof')
+        self.accepted('noko-adapter')
+        self.assert_real_trace('noko-adapter', ['proof-recheck', 'review'])
+
+    def test_real_branched_trace_matches_the_acceptance_model(self):
+        self.prepare('noko-flowapi', 'unsealed-repair')
+        self.accepted('noko-flowapi')
+        self.assert_real_trace('noko-flowapi', ['proof-recheck', 'verify', 'accepted'])
+
+    def test_worker_nodes_still_receive_json_on_stdin(self):
+        self.prepare('noko-adapter', 'missing-proof')
+        self.accepted('noko-adapter')
+        dumps = sorted(self.work.glob('stdin-*.json'))
+        self.assertTrue(dumps)
+        for dump in dumps:
+            self.assertIn('input', json.loads(dump.read_text()))
 
     def test_linear_missing_proof_is_created_by_revision_and_never_by_review(self):
         package = self.prepare('noko-adapter', 'missing-proof')
