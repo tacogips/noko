@@ -42,13 +42,13 @@ key_for :: proc(run_id: u64, s: fr.Usage_Snapshot) -> (au.Key, bool) {
 		wave       = s.ticket.wave,
 		item       = s.ticket.item,
 	}
-	switch s.route {
+	#partial switch s.route {
 	case .Claude_Code:
 		k.provider, k.transport = .Claude_Code, .Claude_Stream
 	case .Codex:
 		k.provider, k.transport = .Codex, .Codex_App_Server
 	case .Antigravity, .Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp:
-		return {}, false
+		return {}, false // never relabeled
 	}
 	return k, true
 }

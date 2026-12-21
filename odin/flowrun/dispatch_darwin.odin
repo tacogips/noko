@@ -155,13 +155,20 @@ run_grant_step :: proc(
 		execution_index       = eff.ticket.serial,
 	}
 	route: adapter.Route
-	switch g.route {
+	proto_route, is_protocol := grant_adapter_route(g.route)
+	#partial switch g.route {
 	case .Claude_Code: route = .Claude_Code
 	case .Codex: route = .Codex
 	case .Antigravity: route = .Antigravity
 	case .Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp:
-		route, _ = grant_adapter_route(g.route)
+		route = proto_route
 	}
+	if is_protocol && (!g.child_per_dispatch || g.effort_medium) {
+		return {}, false
+	}
+	// The protocol model is the operator's exact grant: the standalone model
+	// when bound, otherwise the durable profile model. Never both, never authored.
+	proto_model := g.standalone.model if g.standalone.active else g.model
 	home := g.home
 	cbuf: [posix.PATH_MAX]u8
 	created := false
@@ -193,7 +200,7 @@ run_grant_step :: proc(
 		max_stream_bytes = 1_048_576,
 		max_events       = 4096,
 	}
-	switch g.route {
+	#partial switch g.route {
 	case .Claude_Code:
 		auth := adapter.authorize(identity, .Claude_Code, .Deny_All)
 		env := [2]agent.Env_Entry{{"HOME", home}, {"PATH", CHILD_PATH}}
@@ -220,12 +227,12 @@ run_grant_step :: proc(
 		launch := adapter.Launch{executable = g.executable, working_dir = g.working_dir, scratch_root = home}
 		return adapter.run_antigravity_step(step, &auth, launch, limits, {}, cancel, a), true
 	case .Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp:
-		// The model is the operator's exact grant, never anything authored.
+		// The exclusive child must be a private empty directory before launch.
 		if !adapter.validate_protocol_paths(g.executable, g.working_dir, home) {
 			return {}, false
 		}
-		step.model = g.standalone.model
-		auth, aok := adapter.authorize_protocol(identity, route, g.executable, g.working_dir, home, g.standalone.model, a)
+		step.model = proto_model
+		auth, aok := adapter.authorize_protocol(identity, route, g.executable, g.working_dir, home, proto_model, a)
 		if !aok {
 			// Copy failure is an allocation failure, not a refusal. Nothing launched.
 			return adapter.Step_Outcome{reason = .Out_Of_Memory}, true

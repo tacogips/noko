@@ -392,7 +392,7 @@ effect_name :: proc "contextless" (e: ms.Effect) -> string {
 @(private)
 bput_model_name :: proc(b: ^Builder, c: ^Model_Ctx, t: ms.Target) {
 	if c.profile {
-		bput_profile_tuple(b, c.pmanifest.catalog, t)
+		bput_profile_tuple(b, &c.pmanifest, t)
 		return
 	}
 	bput_qstr(b, manifest_model(&c.manifest, t))
@@ -401,10 +401,11 @@ bput_model_name :: proc(b: ^Builder, c: ^Model_Ctx, t: ms.Target) {
 // Public tuple only: profile ID, adapter, model and effort. Never a path,
 // environment value or fingerprint.
 @(private)
-bput_profile_tuple :: proc(b: ^Builder, cat: ms.Catalog, t: ms.Target) {
-	id, ok := ms.catalog_profile(cat, t)
+bput_profile_tuple :: proc(b: ^Builder, m: ^Profile_Manifest, t: ms.Target) {
+	id, ok := ms.catalog_profile(m.catalog, t)
 	spec, sok := ms.profile_spec(id)
-	if !ok || !sok {
+	model, mok := profile_manifest_model(m, int(t))
+	if !ok || !sok || !mok {
 		bput(b, "null")
 		return
 	}
@@ -415,10 +416,15 @@ bput_profile_tuple :: proc(b: ^Builder, cat: ms.Catalog, t: ms.Target) {
 	case .Claude_Code: bput_qstr(b, "claude_code")
 	case .Codex: bput_qstr(b, "codex")
 	case .Antigravity: bput_qstr(b, "antigravity")
+	case .Pi_Rpc: bput_qstr(b, "pi_rpc")
+	case .Cursor_Acp: bput_qstr(b, "cursor_acp")
+	case .Kiro_Acp: bput_qstr(b, "kiro_acp")
+	case .OpenCode_Acp: bput_qstr(b, "opencode_acp")
+	case .Muse_Acp: bput_qstr(b, "muse_acp")
 	case .None: bput_qstr(b, "none")
 	}
 	bput(b, ",\"model\":")
-	bput_qstr(b, spec.model)
+	bput_qstr(b, model)
 	bput(b, ",\"effort\":")
 	bput_qstr(b, "medium" if spec.effort == .Medium else "unset")
 	bput(b, "}")

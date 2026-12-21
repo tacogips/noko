@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -934,6 +934,40 @@ done
 .raven/raven quint check tests/standalone_profiles/Select.qnt
 python -B tests/standalone_profiles/replay.py
 python -B tests/standalone_profiles/check.py "$work/cli" "$work/none/noko" "$work/speed/noko"
+'''
+
+[tasks."verify:durable-routes"]
+description = "Verify durable explicit grants of the five protocol routes: boundaries, checked-memory unit suites, Lean, Quint and the real debug and speed CLIs against isolated fake peers"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/modelswitch --forbid odin/adapter --forbid odin/flowrun --forbid odin/runhost --forbid odin/cmd --forbid vendor/miko
+python -B "$deps" odin/flowrun --require odin/adapter --forbid odin/runhost --forbid odin/cmd --forbid odin/aicli
+python -B "$deps" odin/runhost --require odin/modelswitch --require odin/adapter --forbid odin/cmd --forbid odin/aicli
+python -B "$deps" tests/durable_routes/consumer --require odin/runhost --require odin/modelswitch --forbid odin/cmd --forbid odin/aicli
+python -B "$deps" tests/durable_routes/replay --require odin/runhost --require odin/modelswitch --forbid odin/cmd --forbid odin/aicli
+work="$RAVEN_RUN_DIR"
+package="$(pwd -P)/odin/runhost"
+mkdir "$work/none" "$work/speed"
+for mode in none speed; do
+  odin build tests/durable_routes/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/$mode/consumer"
+  odin test odin/modelswitch -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode/modelswitch"
+  fixture=$(mktemp -d "$work/durable-fixture.XXXXXXXX")
+  mkdir "$fixture/.raven"
+  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode/runhost")
+  odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/$mode/noko"
+done
+RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove tests/durable_routes/Grants.lean
+model=tests/durable_routes/Grants.qnt
+.raven/raven quint check "$model"
+quint test "$model" --backend rust --match '_run$'
+RAVEN_RUNNER=tests/durable_routes/replay .raven/raven quint test "$model" safe 1000 60 12345
+odin build tests/durable_routes/replay -vet -out:"$work/durable-replay"
+python -B tests/durable_routes/replay_check.py "$work/durable-replay" "$work"
+python -B tests/durable_routes/consumer_check.py "$work/consumer" "$work/none/consumer" "$work/speed/consumer"
+python -B tests/durable_routes/check.py "$work/cli" "$work/none/noko" "$work/speed/noko"
 '''
 
 [tasks."verify:anydoc"]

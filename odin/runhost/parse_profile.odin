@@ -20,6 +20,7 @@ Profile_Arg :: struct {
 	id:           ms.Profile_ID,
 	executable:   string, // borrows argv
 	private_root: string, // borrows argv
+	model:        string, // borrows argv; --grant-model of a protocol profile, else empty
 }
 
 @(private)
@@ -115,9 +116,24 @@ parse_profile_grants :: proc(req: Request, rest: []string) -> (Request, Parse_Ki
 					return {}, .Usage
 				}
 			}
-			out.profiles[out.profile_count] = Profile_Arg{id, rest[i + 2], rest[i + 3]}
+			arg := Profile_Arg{id = id, executable = rest[i + 2], private_root = rest[i + 3]}
+			used := 4
+			spec, _ := ms.profile_spec(id)
+			if spec.explicit_model {
+				// The grant supplies the sole concrete model, immediately
+				// after the triple. A model name never selects a profile.
+				if i + 5 >= len(rest) || rest[i + 4] != "--grant-model" || !no_nul(rest[i + 5]) {
+					return {}, .Usage
+				}
+				if _, mok := profile_model_resolve(id, rest[i + 5]); !mok {
+					return {}, .Usage
+				}
+				arg.model = rest[i + 5]
+				used = 6
+			}
+			out.profiles[out.profile_count] = arg
 			out.profile_count += 1
-			i += 4
+			i += used
 		case "--max-steps", "--deadline-ms":
 			if out.op != .Run || i + 1 >= len(rest) {
 				return {}, .Usage

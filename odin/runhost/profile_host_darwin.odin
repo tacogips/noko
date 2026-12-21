@@ -9,6 +9,7 @@ package runhost
 // parent only; it is never required to be empty, because each dispatch uses a
 // fresh exclusive child (flowrun.run_grant_step). Nothing here launches.
 
+import "../adapter"
 import fr "../flowrun"
 import ms "../modelswitch"
 import "core:crypto/sha2"
@@ -131,11 +132,68 @@ base_name :: proc(path: string) -> string {
 	return path
 }
 
+// The preflight half of the adapter's reviewed-launcher rule: a regular file
+// owned by the caller that no group or other writer can change.
+@(private)
+exe_reviewed_ok :: proc(path: string) -> bool {
+	buf: [posix.PATH_MAX]u8
+	if len(path) == 0 || len(path) >= len(buf) {
+		return false
+	}
+	copy(buf[:], path)
+	fd := posix.open(cstring(raw_data(buf[:])), {.CLOEXEC, .NOFOLLOW})
+	if fd < 0 {
+		return false
+	}
+	defer posix.close(fd)
+	st: posix.stat_t
+	if posix.fstat(fd, &st) != .OK {
+		return false
+	}
+	mode := transmute(posix._mode_t)st.st_mode
+	return st.st_uid == posix.geteuid() && mode & 0o170000 == 0o100000 && mode & 0o022 == 0
+}
+
+// True when the directory has no entry. The actual exclusive child is checked
+// again by the adapter before each launch.
+@(private)
+dir_empty_ok :: proc(path: string) -> bool {
+	buf: [posix.PATH_MAX]u8
+	if len(path) == 0 || len(path) >= len(buf) {
+		return false
+	}
+	copy(buf[:], path)
+	fd := posix.open(cstring(raw_data(buf[:])), {.DIRECTORY, .CLOEXEC, .NOFOLLOW})
+	if fd < 0 {
+		return false
+	}
+	dir := posix.fdopendir(fd)
+	if dir == nil {
+		posix.close(fd)
+		return false
+	}
+	defer posix.closedir(dir)
+	for {
+		posix.set_errno(.NONE)
+		entry := posix.readdir(dir)
+		if entry == nil {
+			return posix.errno() == .NONE
+		}
+		name := string(cstring(raw_data(entry.d_name[:])))
+		if name != "." && name != ".." {
+			return false
+		}
+	}
+}
+
 // Route-specific placement rules for one profile.
 @(private)
 route_paths_ok :: proc(id: ms.Profile_ID, executable, workdir, root: string) -> bool {
 	if root == workdir || executable == root {
 		return false
+	}
+	if _, protocol := profile_adapter_route(id); protocol {
+		return adapter.protocol_paths_clean(executable, workdir, root) && exe_reviewed_ok(executable)
 	}
 	#partial switch id {
 	case .Codex:
@@ -147,21 +205,61 @@ route_paths_ok :: proc(id: ms.Profile_ID, executable, workdir, root: string) -> 
 }
 
 @(private)
-grant_for :: proc(spec: ms.Profile_Spec, executable, workdir, root: string) -> fr.Grant {
-	route := fr.Grant_Route.Claude_Code
-	#partial switch spec.adapter {
-	case .Codex: route = .Codex
-	case .Antigravity: route = .Antigravity
-	}
+grant_for :: proc(id: ms.Profile_ID, spec: ms.Profile_Spec, executable, workdir, root, model: string) -> fr.Grant {
+	route, _ := profile_grant_route(id)
 	return fr.Grant {
 		executable         = executable,
 		working_dir        = workdir,
 		home               = root,
-		model              = spec.model,
+		model              = model,
 		route              = route,
 		effort_medium      = spec.effort == .Medium,
 		child_per_dispatch = true,
 	}
+}
+
+@(private)
+paths_overlap :: proc(a, b: string) -> bool {
+	return a == b || has_dir_prefix(a, b) || has_dir_prefix(b, a)
+}
+
+// The durable store root must be disjoint from the workdir and from every
+// protocol private root, in its spelling and in its resolved form. A missing
+// store keeps its spelling. An overlap would let a child scratch tree sit in
+// or around durable state.
+@(private)
+store_separate_ok :: proc(req: Request) -> bool {
+	any_protocol := false
+	for slot in 0 ..< int(req.catalog.count) {
+		if _, protocol := profile_adapter_route(req.catalog.ids[slot]); protocol {
+			any_protocol = true
+		}
+	}
+	if len(req.root) == 0 || !any_protocol { // legacy-only catalogs keep their rules
+		return true
+	}
+	resolved := req.root
+	buf: [posix.PATH_MAX]u8
+	if len(req.root) < posix.PATH_MAX {
+		in_buf: [posix.PATH_MAX]u8
+		copy(in_buf[:], req.root)
+		if r := posix.realpath(cstring(raw_data(in_buf[:])), raw_data(buf[:])); r != nil {
+			resolved = string(r)
+		}
+	}
+	if paths_overlap(req.root, req.workdir) || paths_overlap(resolved, req.workdir) {
+		return false
+	}
+	for k in 0 ..< req.profile_count {
+		if _, protocol := profile_adapter_route(req.profiles[k].id); !protocol {
+			continue
+		}
+		root := req.profiles[k].private_root
+		if paths_overlap(req.root, root) || paths_overlap(resolved, root) {
+			return false
+		}
+	}
+	return true
 }
 
 // Validate every supplied entry (including unused ones) and fill the per-slot
@@ -170,11 +268,17 @@ profile_preflight :: proc(
 	req: Request, pg: ^[ms.MAX_PROFILES]Profile_Grant, gr: ^[ms.MAX_PROFILES]fr.Grant,
 ) -> bool {
 	if !req.profile_mode || !ms.catalog_valid(req.catalog) || req.profile_count != int(req.catalog.count) ||
-	   !dir_owned_ok(req.workdir, false) {
+	   !dir_owned_ok(req.workdir, false) || !store_separate_ok(req) {
 		return false
 	}
 	for slot in 0 ..< int(req.catalog.count) {
 		if req.catalog.ids[slot] == .Codex && !codex_workdir_ok(req.workdir) {
+			return false
+		}
+		// A protocol profile needs a private, empty workdir. A Codex root
+		// under it, or any other entry, makes the mixture incompatible.
+		if _, protocol := profile_adapter_route(req.catalog.ids[slot]); protocol &&
+		   (!codex_workdir_ok(req.workdir) || !dir_empty_ok(req.workdir)) {
 			return false
 		}
 	}
@@ -189,7 +293,8 @@ profile_preflight :: proc(
 			}
 		}
 		spec, sok := ms.profile_spec(id)
-		if !found || !sok || !route_paths_ok(id, arg.executable, req.workdir, arg.private_root) ||
+		model, mok := profile_model_resolve(id, arg.model)
+		if !found || !sok || !mok || !route_paths_ok(id, arg.executable, req.workdir, arg.private_root) ||
 		   !dir_owned_ok(arg.private_root, true) {
 			return false
 		}
@@ -203,8 +308,9 @@ profile_preflight :: proc(
 			exe_digest   = digest,
 			working_dir  = req.workdir,
 			private_root = arg.private_root,
+			model        = arg.model,
 		}
-		gr[slot] = grant_for(spec, arg.executable, req.workdir, arg.private_root)
+		gr[slot] = grant_for(id, spec, arg.executable, req.workdir, arg.private_root, model)
 		g := gr[slot]
 		if !fr.grant_valid(&g) {
 			return false
@@ -218,14 +324,17 @@ profile_seal :: proc(
 	req: Request, pg: ^[ms.MAX_PROFILES]Profile_Grant,
 ) -> (m: Profile_Manifest, ok: bool) {
 	fps: [ms.MAX_PROFILES][32]u8
+	models: [ms.MAX_PROFILES]string
 	for slot in 0 ..< int(req.catalog.count) {
 		fp, fok := profile_fingerprint(pg[slot])
 		if !fok {
 			return {}, false
 		}
 		fps[slot] = fp
+		models[slot] = pg[slot].model
 	}
-	return profile_manifest_make(req.catalog, fps[:int(req.catalog.count)])
+	n := int(req.catalog.count)
+	return profile_manifest_make_models(req.catalog, fps[:n], models[:n])
 }
 
 // Resume authority: the whole grant must reproduce the sealed catalog,
@@ -249,8 +358,12 @@ profile_slot_ok :: proc(m: ^Profile_Manifest, pg: ^[ms.MAX_PROFILES]Profile_Gran
 	if g.id == .Codex && !codex_workdir_ok(g.working_dir) {
 		return false
 	}
-	if g.id != m.catalog.ids[slot] || !route_paths_ok(g.id, g.executable, g.working_dir, g.private_root) ||
-	   !dir_owned_ok(g.private_root, true) {
+	sealed, sok := profile_manifest_model(m, slot)
+	if !sok || g.id != m.catalog.ids[slot] || (ms_explicit(g.id) && g.model != sealed) ||
+	   !route_paths_ok(g.id, g.executable, g.working_dir, g.private_root) || !dir_owned_ok(g.private_root, true) {
+		return false
+	}
+	if _, protocol := profile_adapter_route(g.id); protocol && !codex_workdir_ok(g.working_dir) {
 		return false
 	}
 	d, ok := hash_executable(g.executable)

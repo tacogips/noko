@@ -20,17 +20,40 @@ PROFILE_HISTORY_MAGIC   :: "NOKOPHS1"
 PROFILE_HISTORY_MAX     :: HISTORY_HEAD + ms.MAX_REQUESTS * HISTORY_ROW + 32
 
 Profile_Manifest :: struct {
-	catalog: ms.Catalog,
-	fps:     [ms.MAX_PROFILES][32]u8, // aligned with catalog.ids
+	catalog:    ms.Catalog,
+	fps:        [ms.MAX_PROFILES][32]u8, // aligned with catalog.ids
+	// Explicit models of protocol profiles, owned bytes with lengths. Fixed
+	// profiles keep length zero.
+	model_lens: [ms.MAX_PROFILES]u8,
+	models:     [ms.MAX_PROFILES][fr.MAX_MODEL_BYTES]u8,
+}
+
+// The sealed model of one slot. Fixed profiles use the closed table. The
+// result borrows `m` and is only valid until `m` moves or changes.
+profile_manifest_model :: proc(m: ^Profile_Manifest, slot: int) -> (string, bool) {
+	if slot < 0 || slot >= int(m.catalog.count) {
+		return "", false
+	}
+	spec, ok := ms.profile_spec(m.catalog.ids[slot])
+	if !ok {
+		return "", false
+	}
+	if !spec.explicit_model {
+		return spec.model, true
+	}
+	n := int(m.model_lens[slot])
+	return string(m.models[slot][:n]), n > 0
 }
 
 // Inputs bound into one profile's launch fingerprint. Strings are borrowed.
+// `model` is the explicit choice of a protocol profile and empty otherwise.
 Profile_Grant :: struct {
 	id:           ms.Profile_ID,
 	executable:   string,
 	exe_digest:   [32]u8, // SHA-256 of the executable content
 	working_dir:  string,
 	private_root: string,
+	model:        string,
 }
 
 @(private)
@@ -47,7 +70,8 @@ frame :: proc(ctx: ^sha2.Context_256, field: []u8) {
 // launch policy, executable path and content, workdir and private root.
 profile_fingerprint :: proc(g: Profile_Grant) -> (fp: [32]u8, ok: bool) {
 	spec, sok := ms.profile_spec(g.id)
-	if !sok || len(g.executable) == 0 || len(g.working_dir) == 0 || len(g.private_root) == 0 {
+	model, mok := profile_model_resolve(g.id, g.model)
+	if !sok || !mok || len(g.executable) == 0 || len(g.working_dir) == 0 || len(g.private_root) == 0 {
 		return {}, false
 	}
 	ctx: sha2.Context_256
@@ -55,7 +79,7 @@ profile_fingerprint :: proc(g: Profile_Grant) -> (fp: [32]u8, ok: bool) {
 	sha2.update(&ctx, transmute([]u8)string(PROFILE_FP_DOMAIN))
 	route := [2]u8{u8(spec.adapter), u8(spec.effort)}
 	frame(&ctx, route[:])
-	frame(&ctx, transmute([]u8)spec.model)
+	frame(&ctx, transmute([]u8)model)
 	frame(&ctx, transmute([]u8)spec.id)
 	policy := "deny-all/no-tools/fresh-turn/private-child/empty-env"
 	frame(&ctx, transmute([]u8)policy)
@@ -68,13 +92,32 @@ profile_fingerprint :: proc(g: Profile_Grant) -> (fp: [32]u8, ok: bool) {
 	return fp, true
 }
 
+// Fixed profiles only (legacy catalogs). A catalog with a protocol profile
+// needs its explicit models and goes through profile_manifest_make_models.
 profile_manifest_make :: proc(c: ms.Catalog, fps: [][32]u8) -> (m: Profile_Manifest, ok: bool) {
-	if !ms.catalog_valid(c) || len(fps) != int(c.count) {
+	return profile_manifest_make_models(c, fps, nil)
+}
+
+// `models` is aligned with the catalog slots, or empty when no slot is explicit.
+profile_manifest_make_models :: proc(
+	c: ms.Catalog, fps: [][32]u8, models: []string,
+) -> (m: Profile_Manifest, ok: bool) {
+	if !ms.catalog_valid(c) || len(fps) != int(c.count) || (len(models) != 0 && len(models) != int(c.count)) {
 		return {}, false
 	}
 	m.catalog = c
 	for i in 0 ..< int(c.count) {
 		m.fps[i] = fps[i]
+		supplied := models[i] if len(models) != 0 else ""
+		model, mok := profile_model_resolve(c.ids[i], supplied)
+		if !mok {
+			return {}, false
+		}
+		spec, _ := ms.profile_spec(c.ids[i])
+		if spec.explicit_model {
+			m.model_lens[i] = u8(len(model))
+			copy(m.models[i][:], model)
+		}
 	}
 	return m, true
 }
@@ -83,6 +126,7 @@ profile_manifest_encode :: proc(m: Profile_Manifest, out: []u8) -> int {
 	if len(out) < PROFILE_MANIFEST_MAX || !ms.catalog_valid(m.catalog) {
 		return 0
 	}
+	mm := m
 	n := copy(out, PROFILE_MANIFEST_MAGIC)
 	out[n] = m.catalog.count
 	n += 1
@@ -90,13 +134,17 @@ profile_manifest_encode :: proc(m: Profile_Manifest, out: []u8) -> int {
 	n += 1
 	for i in 0 ..< int(m.catalog.count) {
 		spec, _ := ms.profile_spec(m.catalog.ids[i])
+		model, mok := profile_manifest_model(&mm, i)
+		if !mok {
+			return 0
+		}
 		out[n] = u8(m.catalog.ids[i])
 		out[n + 1] = u8(spec.adapter)
 		out[n + 2] = u8(spec.effort)
 		n += 3
-		put_le(out[n:n + 4], u64(len(spec.model)))
+		put_le(out[n:n + 4], u64(len(model)))
 		n += 4
-		n += copy(out[n:], spec.model)
+		n += copy(out[n:], model)
 		fp := m.fps[i]
 		n += copy(out[n:], fp[:])
 	}
@@ -123,15 +171,29 @@ profile_manifest_decode :: proc(data: []u8) -> (m: Profile_Manifest, ok: bool) {
 		if n + 3 + 4 > len(data) {
 			return {}, false
 		}
+		if !ms.profile_id_known(data[n]) {
+			return {}, false
+		}
 		id := ms.Profile_ID(data[n])
 		spec, sok := ms.profile_spec(id)
 		if !sok || data[n + 1] != u8(spec.adapter) || data[n + 2] != u8(spec.effort) {
 			return {}, false
 		}
 		n += 3
-		ml := int(get_le(data[n:n + 4]))
+		mlen := get_le(data[n:n + 4])
 		n += 4
-		if ml != len(spec.model) || n + ml + 32 > len(data) || string(data[n:n + ml]) != spec.model {
+		if mlen > u64(fr.MAX_MODEL_BYTES) || n + int(mlen) + 32 > len(data) {
+			return {}, false
+		}
+		ml := int(mlen)
+		if spec.explicit_model {
+			// Same rule as input: the typed adapter grammar, never empty.
+			if _, mok := profile_model_resolve(id, string(data[n:n + ml])); !mok {
+				return {}, false
+			}
+			m.model_lens[i] = u8(ml)
+			copy(m.models[i][:], data[n:n + ml])
+		} else if ml != len(spec.model) || string(data[n:n + ml]) != spec.model {
 			return {}, false
 		}
 		n += ml
@@ -162,7 +224,13 @@ profile_manifest_decode :: proc(data: []u8) -> (m: Profile_Manifest, ok: bool) {
 	return m, true
 }
 
-profile_manifest_commitment :: proc(encoded: []u8) -> [32]u8 {
+@(private)
+ms_explicit :: proc(id: ms.Profile_ID) -> bool {
+	spec, ok := ms.profile_spec(id)
+	return ok && spec.explicit_model
+}
+
+profile_manifest_commitment ::proc(encoded: []u8) -> [32]u8 {
 	ctx: sha2.Context_256
 	out: [32]u8
 	sha2.init_256(&ctx)
@@ -182,8 +250,9 @@ profile_manifest_authorizes :: proc(m: ^Profile_Manifest, default: ms.Profile_ID
 		found := false
 		for g in grants {
 			if g.id == m.catalog.ids[i] {
+				sealed, sok := profile_manifest_model(m, i)
 				fp, ok := profile_fingerprint(g)
-				if !ok || fp != m.fps[i] {
+				if !ok || !sok || fp != m.fps[i] || (ms_explicit(g.id) && g.model != sealed) {
 					return false
 				}
 				found = true

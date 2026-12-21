@@ -113,14 +113,15 @@ standalone_admit :: proc(g: ^Grant, agent_nodes: []string) -> bool {
 	if g == nil || !g.standalone.active || !grant_valid(g) {
 		return false
 	}
+	ar, is_protocol := grant_adapter_route(g.route)
 	offer := Offer {
 		route       = g.route,
 		complete    = true,
 		node_id     = g.standalone.node_id,
-		model       = g.model if !grant_protocol_route(g.route) else g.standalone.model,
+		model       = g.standalone.model if is_protocol else g.model,
 		grant_model = g.standalone.model,
 	}
-	if ar, is_protocol := grant_adapter_route(g.route); is_protocol {
+	if is_protocol {
 		offer.launcher = adapter.protocol_profile_name(ar)
 	}
 	offers := [1]Offer{offer}
@@ -144,7 +145,9 @@ standalone_effect_ok :: proc(g: ^Grant, eff: Effect) -> bool {
 standalone_fields_valid :: proc(g: ^Grant) -> bool {
 	st := g.standalone
 	if !st.active {
-		return len(st.node_id) == 0 && len(st.model) == 0 && !grant_protocol_route(g.route)
+		// A durable profile protocol grant carries its model in Grant.model and
+		// no standalone binding; the route requirements are checked in grant_valid.
+		return len(st.node_id) == 0 && len(st.model) == 0
 	}
 	if g.route == .Claude_Code || !g.child_per_dispatch || !node_ok(st.node_id) {
 		return false

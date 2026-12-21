@@ -45,6 +45,8 @@ HELP_MODEL_SET :: "usage: noko workflow model set --store ROOT --run-id ID --if-
 	"         --profile ID EXECUTABLE PRIVATE_ROOT is repeated one to three times with distinct IDs; PRIVATE_ROOT is a\n" +
 	"         stable private parent directory (mode 0700, owned by you); each dispatch uses a fresh child of it.\n" +
 	"         Codex needs PRIVATE_ROOT inside WD; agy needs an executable named agy and PRIVATE_ROOT disjoint from WD.\n" +
+	"         pi-rpc, cursor-acp, kiro-acp, opencode-acp and muse-acp each need --grant-model MODEL right after the triple,\n" +
+	"         an empty private WD and a PRIVATE_ROOT disjoint from WD. The grant names the only model; there is no default.\n" +
 	"example: noko workflow model set --store \"$ROOT\" --run-id 7 --if-revision 0 --step review --step revision --profile codex\n" +
 	"resume:  repeat the entire grant (--authorize-launch --workdir --default-profile and every --profile) on noko workflow resume\n" +
 	"limits:  at most 3 profiles, 64 successful requests and 128 step indices per run; a request applies only to dispatches\n" +

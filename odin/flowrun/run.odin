@@ -20,6 +20,7 @@ package flowrun
 
 import "base:intrinsics"
 import "core:mem"
+import "../adapter"
 
 Status :: enum u8 {
 	Ok,
@@ -45,7 +46,8 @@ Grant_Route :: enum u8 {
 	Claude_Code, // zero value: the legacy single-provider grant
 	Codex,
 	Antigravity,
-	// Standalone protocol launchers. Always carried with an active Standalone.
+	// Local protocol routes: durable profile grants (model in Grant.model) or
+	// standalone launchers (model in Standalone.model). Appended after Antigravity.
 	Pi_Rpc,
 	Cursor_Acp,
 	Kiro_Acp,
@@ -205,10 +207,18 @@ grant_valid :: proc(g: ^Grant) -> bool {
 	   (g.child_per_dispatch && len(g.model) == 0 && len(g.standalone.model) == 0) {
 		return false
 	}
+	model_good := len(g.model) == 0 || model_ok(g.model)
+	if route, protocol := grant_adapter_route(g.route); protocol {
+		// The one typed model rule of the five routes, with no effort. The
+		// model sits in exactly one slot: Standalone.model when bound,
+		// otherwise Grant.model (standalone_fields_valid rejects both).
+		model := g.standalone.model if g.standalone.active else g.model
+		model_good = !g.effort_medium && adapter.protocol_model_valid(route, model)
+	}
 	return abs_path_ok(g.executable, MAX_PATH_BYTES) &&
 	       abs_path_ok(g.working_dir, MAX_WORKDIR_BYTES) &&
 	       abs_path_ok(g.home, MAX_HOME_BYTES) &&
-	       (len(g.model) == 0 || model_ok(g.model))
+	       model_good
 }
 
 job_stop_requested :: proc(job: ^Job) -> bool {

@@ -14,6 +14,19 @@ Profile_ID :: enum u8 {
 	Claude,
 	Codex,
 	Agy,
+	// Explicit-model protocol routes. Appended: no earlier tag is renumbered.
+	Pi_Rpc,
+	Cursor_Acp,
+	Kiro_Acp,
+	OpenCode_Acp,
+	Muse_Acp,
+}
+
+PROFILE_ID_LAST :: Profile_ID.Muse_Acp
+
+// A raw tag is checked before it becomes an index or an enum value.
+profile_id_known :: proc "contextless" (tag: u8) -> bool {
+	return tag >= u8(Profile_ID.Claude) && tag <= u8(PROFILE_ID_LAST)
 }
 
 Adapter_Kind :: enum u8 {
@@ -21,6 +34,11 @@ Adapter_Kind :: enum u8 {
 	Claude_Code,
 	Codex,
 	Antigravity,
+	Pi_Rpc,
+	Cursor_Acp,
+	Kiro_Acp,
+	OpenCode_Acp,
+	Muse_Acp,
 }
 
 Effort :: enum u8 {
@@ -29,28 +47,37 @@ Effort :: enum u8 {
 }
 
 Profile_Spec :: struct {
-	id:      string,
-	adapter: Adapter_Kind,
-	model:   string,
-	effort:  Effort,
+	id:             string,
+	adapter:        Adapter_Kind,
+	model:          string, // "" for an explicit-model profile
+	effort:         Effort,
+	// True when the grant supplies the sole concrete model. There is no fixed
+	// production model for these routes.
+	explicit_model: bool,
 }
 
-// The only tuples that exist in profile mode.
+// The only tuples that exist in profile mode (one authoritative table).
 profile_spec :: proc "contextless" (id: Profile_ID) -> (Profile_Spec, bool) {
 	switch id {
-	case .Claude: return Profile_Spec{"claude", .Claude_Code, "claude-sonnet-5-5", .Medium}, true
-	case .Codex: return Profile_Spec{"codex", .Codex, "gpt-6.3-astra", .Medium}, true
-	case .Agy: return Profile_Spec{"agy", .Antigravity, "gemini-4-neon", .Unset}, true
+	case .Claude: return Profile_Spec{"claude", .Claude_Code, "claude-sonnet-5-5", .Medium, false}, true
+	case .Codex: return Profile_Spec{"codex", .Codex, "gpt-6.3-astra", .Medium, false}, true
+	case .Agy: return Profile_Spec{"agy", .Antigravity, "gemini-4-neon", .Unset, false}, true
+	case .Pi_Rpc: return Profile_Spec{"pi-rpc", .Pi_Rpc, "", .Unset, true}, true
+	case .Cursor_Acp: return Profile_Spec{"cursor-acp", .Cursor_Acp, "", .Unset, true}, true
+	case .Kiro_Acp: return Profile_Spec{"kiro-acp", .Kiro_Acp, "", .Unset, true}, true
+	case .OpenCode_Acp: return Profile_Spec{"opencode-acp", .OpenCode_Acp, "", .Unset, true}, true
+	case .Muse_Acp: return Profile_Spec{"muse-acp", .Muse_Acp, "", .Unset, true}, true
 	case .None:
 	}
 	return {}, false
 }
 
 profile_parse :: proc "contextless" (s: string) -> (Profile_ID, bool) {
-	switch s {
-	case "claude": return .Claude, true
-	case "codex": return .Codex, true
-	case "agy": return .Agy, true
+	for v in 1 ..= int(PROFILE_ID_LAST) {
+		spec, _ := profile_spec(Profile_ID(v))
+		if spec.id == s {
+			return Profile_ID(v), true
+		}
 	}
 	return .None, false
 }
@@ -66,17 +93,17 @@ catalog_make :: proc "contextless" (ids: []Profile_ID, default: Profile_ID) -> (
 	if len(ids) < 1 || len(ids) > MAX_PROFILES {
 		return {}, false
 	}
-	present: [4]bool
+	present: [int(PROFILE_ID_LAST) + 1]bool
 	for id in ids {
-		if id == .None || u8(id) > u8(Profile_ID.Agy) || present[u8(id)] {
+		if !profile_id_known(u8(id)) || present[u8(id)] {
 			return {}, false
 		}
 		present[u8(id)] = true
 	}
-	if default == .None || u8(default) > u8(Profile_ID.Agy) || !present[u8(default)] {
+	if !profile_id_known(u8(default)) || !present[u8(default)] {
 		return {}, false
 	}
-	for v in 1 ..= 3 {
+	for v in 1 ..= int(PROFILE_ID_LAST) {
 		if present[v] {
 			c.ids[c.count] = Profile_ID(v)
 			c.count += 1
@@ -93,7 +120,7 @@ catalog_valid :: proc "contextless" (c: Catalog) -> bool {
 	prev := Profile_ID.None
 	has_default := false
 	for i in 0 ..< int(c.count) {
-		if c.ids[i] <= prev || u8(c.ids[i]) > u8(Profile_ID.Agy) {
+		if c.ids[i] <= prev || !profile_id_known(u8(c.ids[i])) {
 			return false
 		}
 		prev = c.ids[i]
