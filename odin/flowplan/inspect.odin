@@ -72,7 +72,9 @@ edge :: proc(p: ^Plan, i: Edge_Index) -> (Edge_View,bool) {
 	b := backing(p)
 	if b == nil || u32(i) >= b.graph.n_edges {return {},false}
 	e := &b.graph.edges[i]
-	return {e.source,e.destination,e.ordinal,e.equals.size,e.count != 0,e.join,e.count,e.concurrency},true
+	// A window edge reports zero legacy items so a legacy consumer rejects it.
+	// Use window_edge for its mode, count and operands.
+	return {e.source,e.destination,e.ordinal,e.equals.size,e.count != 0 || e.window,e.join,e.count,e.concurrency},true
 }
 
 item :: proc(p: ^Plan, i: Edge_Index, k: u32) -> (u32,bool) {

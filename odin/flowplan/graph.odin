@@ -12,7 +12,7 @@ Projection :: enum u8 {Incoming, Prefix, Constant}
 Graph_Code :: enum u8 {
 	None, Missing_Entry, Missing_Node, Unused_Node, Missing_Source, Ambiguous_Route,
 	Invalid_Guard, Missing_Target, Role_Conflict, Invalid_Entry, Unsupported,
-	Cycle, Unreachable, Projection_Limit, Invalid_Policy,
+	Cycle, Unreachable, Projection_Limit, Invalid_Policy, Count_Limit,
 }
 
 @(private)
@@ -48,6 +48,10 @@ Graph_Edge :: struct {
 	join: Step_Index,
 	items: [8]Span,
 	count, concurrency: u32,
+	// A window edge never uses items or count. Its operands are the range
+	// [window_first, window_first+window_count) of Graph.window_items.
+	window: bool,
+	window_first, window_count: u32,
 }
 
 @(private)
@@ -58,6 +62,9 @@ Graph :: struct {
 	edges: [256]Graph_Edge,
 	n_nodes, n_steps, n_edges: u32,
 	max_issues: u32, // zero means no authored limit and cycles forbidden
+	// Flat plan-owned operand spans shared by every window edge in edge order.
+	window_items: [WINDOW_MAX_ITEMS]Span,
+	n_window: u32,
 }
 
 #assert(size_of(Graph) <= 64*1024)
@@ -166,7 +173,17 @@ group_edges :: proc(p: ^Preparation, g: ^Graph, src: Step_Index, group: Source_G
 		}
 		decl := lookup_member(s,target,"fanoutDecl")
 		items := lookup_member(s,decl,"items")
+		// The schema pass admits the window key only for an opted in compile.
+		edge.window = lookup_member(s,decl,"window") != 0
+		edge.window_first = g.n_window
 		for item := items+1; item < s.tape[items].next; item = s.tape[item].next {
+			if edge.window {
+				if g.n_window == WINDOW_MAX_ITEMS {return graph_fault(s,.Count_Limit,item)}
+				g.window_items[g.n_window] = resolved_text(p,item)
+				g.n_window += 1
+				edge.window_count += 1
+				continue
+			}
 			edge.items[edge.count] = resolved_text(p,item)
 			edge.count += 1
 		}

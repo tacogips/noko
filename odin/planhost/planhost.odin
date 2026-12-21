@@ -19,7 +19,25 @@ local_caps :: proc(check_agent: bool) -> fp.Capabilities {
 // dispatch from a denied handle. On success the sole owner moves to the
 // caller, who defers fp.release.
 open :: proc(source: []u8, bindings: []fp.Binding, caps: fp.Capabilities, a: mem.Allocator) -> (fp.Plan, fp.Diagnostic) {
-	plan, d := fp.compile(source, bindings, a)
+	return open_in_mode(source, bindings, caps, a, false)
+}
+
+// Explicit opt-in for the checked window form. Identical to open for every
+// source without a window declaration. Only a caller that can execute a
+// window may use it. The sole owner moves to the caller as with open.
+open_checked :: proc(source: []u8, bindings: []fp.Binding, caps: fp.Capabilities, a: mem.Allocator) -> (fp.Plan, fp.Diagnostic) {
+	return open_in_mode(source, bindings, caps, a, true)
+}
+
+@(private)
+open_in_mode :: proc(source: []u8, bindings: []fp.Binding, caps: fp.Capabilities, a: mem.Allocator, checked: bool) -> (fp.Plan, fp.Diagnostic) {
+	plan: fp.Plan
+	d: fp.Diagnostic
+	if checked {
+		plan, d = fp.compile_checked(source, bindings, a)
+	} else {
+		plan, d = fp.compile(source, bindings, a)
+	}
 	if d.code != .None {
 		return nil, d
 	}

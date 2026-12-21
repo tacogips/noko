@@ -14,6 +14,8 @@ Schema :: struct {
 	source, pool: []u8,
 	tape: []Token,
 	extended: bool,
+	window: bool, // the caller opted in to checked window declarations
+	window_items: u32, // operands of window declarations seen so far
 	err: Schema_Error,
 	layers: [16]Layer,
 	definitions: u32,
@@ -195,15 +197,28 @@ schema_edge :: proc(s: ^Schema, i: u32) -> bool {
 	if !fields(s,target,{"kind","targetStepId","joinStepId","fanoutDecl"},4,&f) ||
 	   !id_field(s,f.values[1]) || !id_field(s,f.values[2]) {return false}
 	wave := f.values[3]
-	if !fields(s,wave,{"items","concurrency"},2,&f) {return false}
-	items := f.values[0]
+	// The window key is only a member for an opted in noko-plan-1 source.
+	// Otherwise it is an unknown key exactly as before.
+	names := []string{"items","concurrency","window"}
+	if !fields(s,wave,names[:3 if s.window && s.extended else 2],2,&f) {return false}
+	items, flag := f.values[0], f.values[2]
+	windowed := false
+	if flag != 0 {
+		if s.tape[flag].kind == .False {return reject(s,flag,.Invalid_Value)}
+		if s.tape[flag].kind != .True {return reject(s,flag,.Wrong_Type)}
+		windowed = true
+	}
 	if s.tape[items].kind != .Array {return reject(s,items,.Wrong_Type)}
 	count: u32
 	for j := items+1; j < s.tape[items].next; j = s.tape[j].next {
-		if count == 8 {return reject(s,j,.Count_Limit)}
+		if windowed {
+			if count == WINDOW_MAX_ITEMS || s.window_items == WINDOW_MAX_ITEMS {return reject(s,j,.Count_Limit)}
+		} else if count == 8 {return reject(s,j,.Count_Limit)}
 		if !schema_operand(s,j) {return false}
 		count += 1
+		if windowed {s.window_items += 1}
 	}
+	if windowed {return positive(s,f.values[1],WINDOW_MAX_CONCURRENCY)}
 	if count == 0 {return reject(s,items,.Count_Limit)}
 	return positive(s,f.values[1],min(count,2))
 }

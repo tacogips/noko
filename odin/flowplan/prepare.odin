@@ -122,7 +122,7 @@ bind_parameters :: proc(p: ^Preparation, bindings: []Binding, used: u32) -> Prep
 }
 
 @(private)
-prepare :: proc(source: []u8, bindings: []Binding, a: mem.Allocator, diagnostic: ^Diagnostic = nil) -> (result_owner: ^Preparation, problem: Prepare_Error) {
+prepare :: proc(source: []u8, bindings: []Binding, a: mem.Allocator, diagnostic: ^Diagnostic = nil, window := false) -> (result_owner: ^Preparation, problem: Prepare_Error) {
 	if len(source) > 1048576 {return nil,{phase=.Limit}}
 	if len(source) == 0 {return nil,{phase=.Invalid_Json}}
 	p, err := new(Preparation,a)
@@ -134,6 +134,7 @@ prepare :: proc(source: []u8, bindings: []Binding, a: mem.Allocator, diagnostic:
 		discard(&p)
 	}
 	s := &p.schema
+	s.window = window
 	s.source,err = make([]u8,len(source),a)
 	if err != nil {return nil,{phase=.Out_Of_Memory}}
 	copy(s.source,source)

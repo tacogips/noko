@@ -31,6 +31,7 @@ Backing :: struct {
 	params: [64]Stored_Id,
 	param_sizes: [64]u32,
 	n_deps, n_params: u32,
+	mode: Plan_Mode,
 }
 
 #assert(size_of(Backing) <= 2*1024*1024)
@@ -109,7 +110,7 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 	if err := resolve_graph(p,&b.graph); err.code != .None {
 		codes := [?]Code{.None,.Missing_Entry,.Missing_Node,.Unused_Node,.Missing_Source,.Ambiguous_Route,
 		                 .Invalid_Guard,.Missing_Target,.Role_Conflict,.Invalid_Entry,.Unsupported,
-		                 .Cycle,.Unreachable,.Projection_Limit,.Invalid_Policy}
+		                 .Cycle,.Unreachable,.Projection_Limit,.Invalid_Policy,.Count_Limit}
 		d := Diagnostic{code=codes[err.code],phase=.Graph,at=locate(s,err.offset),has_related=err.has_related}
 		if err.has_related {d.related = locate(s,err.related)}
 		return d
@@ -120,11 +121,22 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 // Publish only after complete validation. The tape and all temporary borrowed
 // strings die here. The retained graph uses dense indices and byte spans only.
 compile :: proc(source: []u8, bindings: []Binding, a: mem.Allocator) -> (Plan,Diagnostic) {
+	return compile_in_mode(source,bindings,a,.Legacy)
+}
+
+// Explicit opt-in. Behaves exactly like compile for every source without a
+// window declaration, and additionally accepts the checked window form.
+compile_checked :: proc(source: []u8, bindings: []Binding, a: mem.Allocator) -> (Plan,Diagnostic) {
+	return compile_in_mode(source,bindings,a,.Checked_Window)
+}
+
+@(private)
+compile_in_mode :: proc(source: []u8, bindings: []Binding, a: mem.Allocator, mode: Plan_Mode) -> (Plan,Diagnostic) {
 	if len(source) > 1048576 {return nil,{code=.Limit,phase=.Syntax}}
 	if len(source) == 0 {return nil,{code=.Invalid_Json,phase=.Syntax}}
 	if a.procedure == nil {return nil,{code=.Out_Of_Memory,phase=.Syntax}}
 	d: Diagnostic
-	p, err := prepare(source,bindings,a,&d)
+	p, err := prepare(source,bindings,a,&d,mode == .Checked_Window)
 	if p == nil {
 		if err.phase == .Out_Of_Memory {return nil,{code=.Out_Of_Memory,phase=.Resolution}}
 		return nil,d
@@ -137,7 +149,7 @@ compile :: proc(source: []u8, bindings: []Binding, a: mem.Allocator) -> (Plan,Di
 		free(b,a)
 		return nil,problem
 	}
-	b.allocator,b.source,b.pool = a,p.schema.source,p.pool
+	b.allocator,b.source,b.pool,b.mode = a,p.schema.source,p.pool,mode
 	p.schema.source,p.pool = nil,nil
 	return Plan(rawptr(b)),{}
 }

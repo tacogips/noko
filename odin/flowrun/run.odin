@@ -171,6 +171,11 @@ Runner :: struct {
 	wave_src:  u32, // step whose fanout declares the live wave
 	final:     []u8, // owned by the caller on success
 	final_len: int,
+	wset:      ^Window_Set, // borrowed, nil unless run_windows opted in
+	win:       Window,
+	win_res:   []u8, // owned, one text slot per window operand
+	win_len:   [WINDOW_MAX_ITEMS]u32,
+	win_limit: bool, // the stop was the escaped join ceiling
 }
 
 // Worker side: copy the outcome into the job and publish it. A result larger
@@ -269,35 +274,40 @@ emit :: proc(dst: []u8, pos: ^int, b: u8) -> bool {
 	return true
 }
 
+// One quoted and escaped JSON string. Shared by every join encoder.
+@(private)
+emit_string :: proc(dst: []u8, pos: ^int, text: []u8) -> bool {
+	hex := "0123456789abcdef"
+	emit(dst, pos, '"') or_return
+	for b in text {
+		switch {
+		case b == '"' || b == '\\':
+			emit(dst, pos, '\\') or_return
+			emit(dst, pos, b) or_return
+		case b < 0x20:
+			emit(dst, pos, '\\') or_return
+			emit(dst, pos, 'u') or_return
+			emit(dst, pos, '0') or_return
+			emit(dst, pos, '0') or_return
+			emit(dst, pos, hex[b >> 4]) or_return
+			emit(dst, pos, hex[b & 15]) or_return
+		case:
+			emit(dst, pos, b) or_return
+		}
+	}
+	return emit(dst, pos, '"')
+}
+
 // Compact JSON array of n child texts. The capacity is checked before every
 // append, so the worst case of 196 633 bytes either fits or fails cleanly.
 join_array :: proc(slots: ^[MAX_ITEMS][MAX_TEXT_BYTES]u8, lens: ^[MAX_ITEMS]int, n: int, dst: []u8) -> (size: int, ok: bool) {
-	hex := "0123456789abcdef"
 	pos := 0
 	emit(dst, &pos, '[') or_return
 	for i in 0 ..< n {
 		if i > 0 {
 			emit(dst, &pos, ',') or_return
 		}
-		emit(dst, &pos, '"') or_return
-		for k in 0 ..< lens[i] {
-			b := slots[i][k]
-			switch {
-			case b == '"' || b == '\\':
-				emit(dst, &pos, '\\') or_return
-				emit(dst, &pos, b) or_return
-			case b < 0x20:
-				emit(dst, &pos, '\\') or_return
-				emit(dst, &pos, 'u') or_return
-				emit(dst, &pos, '0') or_return
-				emit(dst, &pos, '0') or_return
-				emit(dst, &pos, hex[b >> 4]) or_return
-				emit(dst, &pos, hex[b & 15]) or_return
-			case:
-				emit(dst, &pos, b) or_return
-			}
-		}
-		emit(dst, &pos, '"') or_return
+		emit_string(dst, &pos, slots[i][:lens[i]]) or_return
 	}
 	emit(dst, &pos, ']') or_return
 	return pos, true
@@ -335,9 +345,14 @@ settle :: proc(rn: ^Runner, c: Completion) -> bool {
 		}
 		accepted := sched_settle_fail(&rn.sched, t, cause)
 		if accepted {
+			window_halt(rn, Window_Stop.Failed)
 			signal_stop(rn) // reach every sibling
 		}
 		return accepted
+	}
+
+	if window_owns(rn, t) {
+		return window_settle_worker(rn, c)
 	}
 
 	if t.wave != 0 {
@@ -363,6 +378,11 @@ settle :: proc(rn: ^Runner, c: Completion) -> bool {
 	}
 
 	route := plan_route(rn.plan, t.step, c.data)
+	if route.kind == .Fanout {
+		if row, tagged := window_row(rn, t.step); tagged {
+			return window_settle_source(rn, c, row)
+		}
+	}
 	if !sched_settle_success(&rn.sched, t, route) {
 		return false
 	}
@@ -409,6 +429,8 @@ dispatch :: proc(rn: ^Runner, t: Ticket) {
 	input: string
 	if t.wave == 0 {
 		input = string(rn.cur[rn.cur_idx][:rn.cur_len])
+	} else if window_owns(rn, t) {
+		input = window_input(rn, t)
 	} else {
 		input = plan_item(p, rn.wave_src, t.item)
 	}
@@ -444,6 +466,7 @@ dispatch :: proc(rn: ^Runner, t: Ticket) {
 			// The ticket is consumed and never retried.
 			job.used = false
 			_ = sched_settle_fail(&rn.sched, t, .Internal)
+			window_halt(rn, Window_Stop.Internal)
 			signal_stop(rn)
 		}
 	}
@@ -455,6 +478,25 @@ issue_ready :: proc(rn: ^Runner) -> bool {
 	for {
 		boundary(rn)
 		if terminal(rn) {
+			return progressed
+		}
+		if rn.win.phase == .Running {
+			wt, issued := window_next(rn)
+			if !issued {
+				if terminal(rn) {
+					signal_stop(rn)
+				}
+				return progressed
+			}
+			progressed = true
+			dispatch(rn, wt)
+			if terminal(rn) {
+				return progressed
+			}
+			continue
+		}
+		if window_short(rn) {
+			signal_stop(rn)
 			return progressed
 		}
 		t, ok := sched_issue(&rn.sched)
@@ -563,6 +605,11 @@ drain :: proc(rn: ^Runner) {
 // Run an admitted plan to a terminal state. Never retries, never launches
 // after the first terminal decision, and joins every worker before returning.
 run :: proc(plan: ^Plan, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res: Run_Result) {
+	return run_with(plan, nil, cfg, host, a)
+}
+
+@(private)
+run_with :: proc(plan: ^Plan, set: ^Window_Set, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res: Run_Result) {
 	res.a = a
 	if plan == nil || !plan.admitted || cfg.run_id == 0 || host.now_ms == nil {
 		res.code = .Internal
@@ -591,6 +638,10 @@ run :: proc(plan: ^Plan, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res:
 			return
 		}
 	}
+	if set != nil && !window_set_valid(plan, set) {
+		res.code = .Internal
+		return
+	}
 	rn, err := new(Runner, a)
 	if err != nil {
 		res.code = .Out_Of_Memory
@@ -598,6 +649,14 @@ run :: proc(plan: ^Plan, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res:
 	}
 	final, ferr := make([]u8, MAX_JOINED_BYTES, a)
 	if ferr != nil {
+		free(rn, a)
+		res.code = .Out_Of_Memory
+		return
+	}
+	if set != nil && !window_reserve(rn, set, a) {
+		mem.zero_explicit(raw_data(final), len(final))
+		delete(final, a)
+		mem.zero_explicit(rn, size_of(Runner))
 		free(rn, a)
 		res.code = .Out_Of_Memory
 		return
@@ -615,6 +674,9 @@ run :: proc(plan: ^Plan, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res:
 
 	res.term = rn.sched.cause
 	res.code = term_code(rn.sched.cause)
+	if rn.win_limit && res.term == .Failed {
+		res.code = .Limit
+	}
 	res.used = rn.sched.used
 	if rn.sched.cause == .Succeeded {
 		res.output, res.len = rn.final, rn.final_len
@@ -622,6 +684,7 @@ run :: proc(plan: ^Plan, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res:
 		mem.zero_explicit(raw_data(final), len(final))
 		delete(final, a)
 	}
+	window_free(rn, a)
 	mem.zero_explicit(rn, size_of(Runner))
 	free(rn, a)
 	return

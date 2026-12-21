@@ -45,7 +45,7 @@ put :: proc(v: ^View, s: string) -> (fr.Span, bool) {
 
 // Builds from checked accessors only. A failure never publishes an admitted view.
 @(private)
-make_view :: proc(source: ^fp.Plan, a: mem.Allocator) -> (v: View, code: fp.Code) {
+make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: View, code: fp.Code) {
 	v.a = a
 	s, ok := fp.summary(source)
 	if !ok || s.nodes > fr.MAX_NODES || s.steps > fr.MAX_STEPS {return v, .Internal}
@@ -114,7 +114,19 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator) -> (v: View, code: fp.Code
 				if !success {release_view(&v); return v, .Internal}
 				row.eq = span
 			case .Fanout:
-				if !e.wave || u32(e.join) >= s.steps || e.items == 0 || e.items > fr.MAX_ITEMS || e.concurrency == 0 || e.concurrency > fr.MAX_CONCURRENCY || e.concurrency > e.items {release_view(&v); return v, .Internal}
+				// A window source keeps zero legacy items. Its operands live in the
+					// companion table and only an opted in caller may project it.
+					w, known := fp.window_edge(source, st.first)
+					if !known {release_view(&v); return v, .Internal}
+					if w.tagged {
+						if !windows || !e.wave || e.items != 0 || u32(e.join) >= s.steps ||
+						   w.count > fp.WINDOW_MAX_ITEMS || w.concurrency == 0 || w.concurrency > fr.MAX_CONCURRENCY {
+							release_view(&v); return v, .Internal
+						}
+						row.succ, row.b, row.conc = .Fanout, u32(e.join), w.concurrency
+						break
+					}
+					if !e.wave || u32(e.join) >= s.steps || e.items == 0 || e.items > fr.MAX_ITEMS || e.concurrency == 0 || e.concurrency > fr.MAX_CONCURRENCY || e.concurrency > e.items {release_view(&v); return v, .Internal}
 				row.succ, row.b, row.n_items, row.conc = .Fanout, u32(e.join), e.items, e.concurrency
 				for k in 0 ..< e.items {
 					value, d := fp.item_text(source, st.first, k)

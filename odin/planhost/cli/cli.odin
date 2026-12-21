@@ -139,8 +139,19 @@ diag_fail_run :: proc(h: Host, d: fp.Diagnostic, strict: bool) -> int {
 	return report_run_code(h, compact_fr_code(d))
 }
 
-// `tail` is argv after `workflow run`.
+// `tail` is argv after `workflow run`. Closed to the checked window form.
 execute_run :: proc(h: Host, full_tail: []string, a: mem.Allocator) -> int {
+	return run_body(h, full_tail, a, false)
+}
+
+// Additive explicit opt in for the standalone run path. Same pipeline as
+// execute_run with the checked window compile and the window execute entry.
+execute_run_windows :: proc(h: Host, full_tail: []string, a: mem.Allocator) -> int {
+	return run_body(h, full_tail, a, true)
+}
+
+@(private)
+run_body :: proc(h: Host, full_tail: []string, a: mem.Allocator, windows: bool) -> int {
 	usage_args: [MAX_STANDALONE_USAGE_TAIL]string
 	tail, want_usage, usage_ok := strip_usage(full_tail, usage_args[:])
 	if !usage_ok { return report_run_code(h, .Usage) }
@@ -193,7 +204,7 @@ execute_run :: proc(h: Host, full_tail: []string, a: mem.Allocator) -> int {
 	if snap.status != .Ok { return snap_fail_run(h, snap.status, strict) }
 
 	caps := ph.local_caps(req.has_grant)
-	plan, diag := ph.open(snap.bytes, nil, caps, a)
+	plan, diag := open_for(snap.bytes, caps, a, windows)
 	wipe_snapshot(snap, a)
 	if diag.code != .None { return diag_fail_run(h, diag, strict) }
 	defer fp.release(&plan)
@@ -207,15 +218,39 @@ execute_run :: proc(h: Host, full_tail: []string, a: mem.Allocator) -> int {
 		if h.check_grant == nil || !h.check_grant(h.ctx, gp) { return report_run_code(h, .Denied) }
 	}
 	cfg := fr.Run_Config{run_id = 1, max_steps = req.max_steps, deadline_ms = req.deadline_ms, grant = gp, usage = collector}
-	return execute_admitted(h, &plan, caps, cfg, strict, a)
+	return admitted_body(h, &plan, caps, cfg, strict, a, windows)
+}
+
+// The one place that picks the compile mode. A grant never selects it.
+@(private)
+open_for :: proc(source: []u8, caps: fp.Capabilities, a: mem.Allocator, windows: bool) -> (fp.Plan, fp.Diagnostic) {
+	if windows { return ph.open_checked(source, nil, caps, a) }
+	return ph.open(source, nil, caps, a)
 }
 
 // The caller retains ownership of plan and keeps it alive through execution.
+// Closed to tagged window plans, which local.execute refuses.
 execute_admitted :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, strict: bool, a: mem.Allocator) -> int {
+	return admitted_body(h, plan, caps, cfg, strict, a, false)
+}
+
+// Additive entry for a plan opened with planhost.open_checked.
+execute_admitted_windows :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, strict: bool, a: mem.Allocator) -> int {
+	return admitted_body(h, plan, caps, cfg, strict, a, true)
+}
+
+@(private)
+admitted_body :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, strict: bool, a: mem.Allocator, windows: bool) -> int {
 	driver := h.driver(h.ctx, cfg.grant)
 	if !h.arm(h.ctx) { return report_run_code(h, .Io) }
 	observations: local.Observations
-	res, ediag := local.execute(plan, caps, cfg, driver, &observations, a)
+	res: fr.Run_Result
+	ediag: fp.Diagnostic
+	if windows {
+		res, ediag = local.execute_windows(plan, caps, cfg, driver, &observations, a)
+	} else {
+		res, ediag = local.execute(plan, caps, cfg, driver, &observations, a)
+	}
 	h.disarm(h.ctx)
 	if ediag.code != .None { return diag_fail_run(h, ediag, strict) }
 
@@ -244,8 +279,18 @@ execute_admitted :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr
 	return 0
 }
 
-// `tail` is argv after `workflow validate`.
+// `tail` is argv after `workflow validate`. Closed to the checked window form.
 execute_validate :: proc(h: Host, tail: []string, a: mem.Allocator) -> int {
+	return validate_body(h, tail, a, false)
+}
+
+// Additive explicit opt in for the standalone validate path.
+execute_validate_windows :: proc(h: Host, tail: []string, a: mem.Allocator) -> int {
+	return validate_body(h, tail, a, true)
+}
+
+@(private)
+validate_body :: proc(h: Host, tail: []string, a: mem.Allocator, windows: bool) -> int {
 	if len(tail) == 1 && tail[0] == "--help" {
 		if !write_all(h, .Out, VALIDATE_HELP_TEXT) { return workflow_line(h, "write_failed", 1) }
 		return 0
@@ -261,7 +306,7 @@ execute_validate :: proc(h: Host, tail: []string, a: mem.Allocator) -> int {
 	case .Out_Of_Memory: return workflow_line(h, "out_of_memory", 1)
 	case .Limit:         return strict_line(h, ph.limit_diagnostic())
 	}
-	plan, diag := ph.open(snap.bytes, nil, ph.local_caps(check_agent), a)
+	plan, diag := open_for(snap.bytes, ph.local_caps(check_agent), a, windows)
 	wipe_snapshot(snap, a)
 	if diag.code != .None { return strict_line(h, diag) }
 

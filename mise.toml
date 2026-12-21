@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -1074,4 +1074,32 @@ shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 python -B tests/git_finalize/check.py
+'''
+
+[tasks."verify:fanout-window"]
+description = "Verify the sliding fanout window in debug and speed: kernel, flowplan, local, planhost and CLI tests plus real process acceptance, then the compiled Window.lean proof, Quint witnesses and the production ITF replay with mutants (independent review remains open, see docs/migration/noko-fanout-window.md)"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+work="$RAVEN_RUN_DIR"
+test -f odin/flowrun/window.odin
+test -f odin/flowrun/window_test.odin
+names="flowrun.window_room_counts_source_workers_and_join,flowrun.window_refills_before_the_slowest_sibling_settles,flowrun.window_empty_has_zero_workers_and_one_join,flowrun.window_open_fails_on_shortage_without_state,flowrun.window_rejects_duplicate_start_and_stale_receipts,flowrun.window_failure_drains_and_never_joins,flowrun.window_cancel_racing_last_success_is_not_a_join,flowrun.window_refused_start_has_no_phantom_join,flowrun.window_budget_bounds_every_debit,flowrun.window_join_bytes_stop_at_the_exact_ceiling,flowrun.window_schedules_agree_for_254_items_in_any_completion_order"
+for mode in none speed; do
+  odin test odin/flowrun -vet -o:"$mode" -custom-attribute:raven_checked,raven_wrap -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/window-$mode"
+  # Every test of the touched packages, including the new window tests.
+  odin test odin/flowrun -vet -o:"$mode" -custom-attribute:raven_checked,raven_wrap -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/flowrun-$mode"
+  for suite in flowplan flowplan/local planhost planhost/cli; do
+    odin test "odin/$suite" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$(basename "$suite")-$mode"
+  done
+done
+# Real debug and optimized executables against offline fixtures and private directories.
+mkdir "$work/debug" "$work/speed"
+odin build odin/cmd/noko -vet -vet-packages:main,tui -debug -out:"$work/debug/noko"
+odin build odin/cmd/noko -vet -vet-packages:main,tui -o:speed -out:"$work/speed/noko"
+python -B tests/fanout_window/check.py "$work/debug/noko" "$work/speed/noko"
+# Compiled Window.lean, the Quint model with ITF witnesses and seeded traces, replay through
+# the public production decisions, six isolated mutants, consumer and dependency defenses.
+python -B odin/flowrun/window_replay/check.py
 '''

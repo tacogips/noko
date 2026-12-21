@@ -57,7 +57,7 @@ safe_field :: proc(key: string) -> string {
 		"format","id","entryStepId","nodes","steps","transitions","extends","parameters","requires","bases",
 		"maxIssues","name","type","default","nodeId","input","failurePolicy","kind","placement","role","text",
 		"param","value","fromStepId","target","toStepId","equals","otherwise","targetStepId","joinStepId",
-		"fanoutDecl","items","concurrency",
+		"fanoutDecl","items","concurrency","window",
 	}) {
 		if name == key {return name}
 	}

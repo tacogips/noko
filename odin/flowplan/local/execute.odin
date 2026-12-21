@@ -101,6 +101,18 @@ bridge_wait :: proc(ctx: rawptr, ms: u64) {b := (^Bridge)(ctx); b.driver.wait(b.
 bridge_cancelled :: proc(ctx: rawptr) -> bool {b := (^Bridge)(ctx); return b.driver.cancelled(b.driver.ctx)}
 
 execute :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, driver: Driver, observations: ^Observations, a: mem.Allocator) -> (fr.Run_Result, fp.Diagnostic) {
+ return execute_body(p, caps, cfg, driver, observations, a, false)
+}
+
+// Explicit opt in for checked window plans. Same body, bridge, prompt
+// projection, recovery and driver as execute. A plan without a tagged source
+// behaves exactly like execute. execute itself never accepts a tagged source.
+execute_windows :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, driver: Driver, observations: ^Observations, a: mem.Allocator) -> (fr.Run_Result, fp.Diagnostic) {
+ return execute_body(p, caps, cfg, driver, observations, a, true)
+}
+
+@(private)
+execute_body :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, driver: Driver, observations: ^Observations, a: mem.Allocator, windows: bool) -> (fr.Run_Result, fp.Diagnostic) {
  if observations != nil {observations^ = {}}
  // Preserve the reviewed order without invoking any callbacks.
  check := fr.Host{now_ms=driver.now_ms}
@@ -109,9 +121,18 @@ execute :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, driver: 
  d := preflight(p, caps, cfg, check)
  if d.code != .None {return {}, d}
  if a.procedure == nil {return {}, {code=.Out_Of_Memory, phase=.Execution}}
- v, code := make_view(p, a)
+ v, code := make_view(p, a, windows)
  if code != .None {return {}, {code=code, phase=.Execution}}
  defer release_view(&v)
+ table: Window_Table
+ set: fr.Window_Set
+ defer release_window_table(&table)
+ if windows {
+  table, code = make_window_table(p, &v, a)
+  if code != .None {return {}, {code=code, phase=.Execution}}
+  if !window_paired(&table, &v) {return {}, {code=.Internal, phase=.Execution}}
+  set = window_set(&table)
+ }
  b, err := new(Bridge, a)
  if err != nil {return {}, {code=.Out_Of_Memory, phase=.Execution}}
  defer {mem.zero_explicit(b, size_of(Bridge)); free(b, a)}
@@ -123,5 +144,6 @@ execute :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, driver: 
  effective := cfg
  effective.max_steps = min(cfg.max_steps, s.max_issues)
  v.plan.admitted = true
+ if windows {return fr.run_windows(v.plan, &set, effective, host, a), {}}
  return fr.run(v.plan, effective, host, a), {}
 }
