@@ -388,57 +388,59 @@ execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
 						}
 						outcome, http_facts = host.run_http(host.ctx, d.request, prompt, hl, host.cancel, a)
 					} else {
-					auth := adapter.authorize(identity(), d.request.route, .Deny_All)
-					step := adapter.Step {
-						identity   = identity(),
-						route      = d.request.route,
-						permission = .Deny_All,
-						model      = d.request.model,
-						effort     = d.request.effort,
-						prompt     = prompt,
-						tools      = .NoTools,
-					}
-					env := [2]agent.Env_Entry{{"HOME", d.request.home}, {"PATH", CHILD_PATH}}
-					if d.request.route == .Codex {
-						env[1] = agent.Env_Entry{"CODEX_HOME", d.request.home}
-					}
-					launch := adapter.Launch {
-						executable  = d.request.executable,
-						working_dir = d.request.working_dir,
-						env         = env[:],
-						trusted_profile = d.request.trusted_profile,
-					}
-					limits := adapter.Limits{deadline_ms = limit}
-                    if d.request.route == .Codex {
-                        limits.absolute_deadline_ms = t0 + min(d.request.deadline_ms, max(u64) - t0)
-                        limits.clock = adapter.Clock{ctx = host.ctx, now_ms = host.now_ms}
-                    }
-					auth_ptr := &auth
-					if protocol {
-						// The launcher, directories and model come from the frozen
-						// grant only: no environment, home, trust or effort exists.
-						launch = adapter.Launch {
-							executable   = d.request.executable,
-							working_dir  = d.request.working_dir,
-							scratch_root = d.request.scratch_root,
+						step := adapter.Step {
+							identity   = identity(),
+							route      = d.request.route,
+							permission = .Deny_All,
+							model      = d.request.model,
+							effort     = d.request.effort,
+							prompt     = prompt,
+							tools      = .NoTools,
 						}
-						auth_ptr = &protocol_auth
-					}
-					if cursor {
-						// Launcher, directories and model come from the frozen grant only.
-						// One monotonic deadline runs from before stdin.
-						launch = adapter.Launch {
-							executable      = d.request.executable,
-							working_dir     = d.request.working_dir,
-							home            = d.request.home,
-							tmp_dir         = d.request.tmp_dir,
-							trusted_profile = true,
+						auth: adapter.Authorization
+						env: [2]agent.Env_Entry
+						launch: adapter.Launch
+						limits := adapter.Limits{deadline_ms = limit}
+						auth_ptr: ^adapter.Authorization
+						if protocol {
+							// The launcher, directories and model come from the frozen
+							// grant only: no environment, home, trust or effort exists.
+							launch = adapter.Launch {
+								executable   = d.request.executable,
+								working_dir  = d.request.working_dir,
+								scratch_root = d.request.scratch_root,
+							}
+							auth_ptr = &protocol_auth
+						} else if cursor {
+							// Launcher, directories and model come from the frozen grant only.
+							// One monotonic deadline runs from before stdin.
+							launch = adapter.Launch {
+								executable      = d.request.executable,
+								working_dir     = d.request.working_dir,
+								home            = d.request.home,
+								tmp_dir         = d.request.tmp_dir,
+								trusted_profile = true,
+							}
+							limits.absolute_deadline_ms = t0 + min(d.request.deadline_ms, max(u64) - t0)
+							limits.clock = adapter.Clock{ctx = host.ctx, now_ms = host.now_ms}
+							auth_ptr = &cursor_auth
+						} else {
+							auth = adapter.authorize(identity(), d.request.route, .Deny_All)
+							env = [2]agent.Env_Entry{{"HOME", d.request.home}, {"PATH", CHILD_PATH}}
+							if d.request.route == .Codex {
+								env[1] = agent.Env_Entry{"CODEX_HOME", d.request.home}
+								limits.absolute_deadline_ms = t0 + min(d.request.deadline_ms, max(u64) - t0)
+								limits.clock = adapter.Clock{ctx = host.ctx, now_ms = host.now_ms}
+							}
+							launch = adapter.Launch {
+								executable      = d.request.executable,
+								working_dir     = d.request.working_dir,
+								env             = env[:],
+								trusted_profile = d.request.trusted_profile,
+							}
+							auth_ptr = &auth
 						}
-						limits.absolute_deadline_ms = t0 + min(d.request.deadline_ms, max(u64) - t0)
-						limits.clock = adapter.Clock{ctx = host.ctx, now_ms = host.now_ms}
-						auth_ptr = &cursor_auth
-					}
-					outcome = host.run(host.ctx, step, auth_ptr, launch, limits, host.cancel, a)
+						outcome = host.run(host.ctx, step, auth_ptr, launch, limits, host.cancel, a)
 					}
 					// Keep handlers installed through reporting.
 					late := cancel_requested(host)

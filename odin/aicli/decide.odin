@@ -230,35 +230,15 @@ decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 			}
 		}
 	}
-	deadline_ms: u64 = DEFAULT_DEADLINE_MS
-	deadline, has_deadline := find_item(p.items, OPT_DEADLINE)
-	if has_deadline {
-		ms, ok := parse_deadline(deadline.value)
-		if !ok {
-			return usage_decision(.Deadline_Invalid)
-		}
-		deadline_ms = ms
+	common, common_stop, common_ok := common_request(p)
+	if !common_ok {
+		return usage_decision(common_stop)
 	}
-	_, has_stdin := find_item(p.items, OPT_PROMPT_STDIN)
-	if has_stdin && p.has_terminator {
-		return usage_decision(.Prompt_Conflict)
-	}
-	if !has_stdin && !p.has_terminator {
-		return usage_decision(.Prompt_Required)
-	}
-	if p.has_terminator && len(p.rest) != 1 {
-		return usage_decision(.Prompt_Arity)
-	}
-	if p.has_terminator && len(p.rest[0]) > MAX_PROMPT_BYTES {
-		return usage_decision(.Prompt_Too_Large)
-	}
-
-	_, has_usage := find_item(p.items, OPT_USAGE)
 
 	// The only place that writes Consent.Granted.
 	req := Request {
 		consent     = .Granted,
-		usage       = has_usage,
+		usage       = common.usage,
 		executable  = exe,
 		route       = has_codex ? .Codex : .Claude_Code,
 		effort      = effort,
@@ -266,14 +246,54 @@ decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 		working_dir = workdir.value,
 		home        = home.value,
 		model       = model.value, // "" when absent: find_item returned a zero Item
-		deadline_ms = deadline_ms,
-		source      = .Stdin,
-	}
-	if p.has_terminator {
-		req.source = .Literal
-		req.prompt = p.rest[0]
+		deadline_ms = common.deadline_ms,
+		source      = common.source,
+		prompt      = common.prompt,
 	}
 	return Decision{kind = .Run, request = req}
+}
+
+// Deadline, --usage and prompt source, arity and size shared by every run
+// route. The first failing rule decides: deadline, prompt conflict, requirement,
+// arity, then size.
+@(private)
+Common_Request :: struct {
+	deadline_ms: u64,
+	usage:       bool,
+	source:      Prompt_Source,
+	prompt:      string,
+}
+
+@(private)
+common_request :: proc(p: cliargs.Parsed) -> (c: Common_Request, stop: Stop, ok: bool) {
+	c.deadline_ms = DEFAULT_DEADLINE_MS
+	if deadline, has_deadline := find_item(p.items, OPT_DEADLINE); has_deadline {
+		ms, parsed := parse_deadline(deadline.value)
+		if !parsed {
+			return c, .Deadline_Invalid, false
+		}
+		c.deadline_ms = ms
+	}
+	_, has_stdin := find_item(p.items, OPT_PROMPT_STDIN)
+	if has_stdin && p.has_terminator {
+		return c, .Prompt_Conflict, false
+	}
+	if !has_stdin && !p.has_terminator {
+		return c, .Prompt_Required, false
+	}
+	if p.has_terminator && len(p.rest) != 1 {
+		return c, .Prompt_Arity, false
+	}
+	if p.has_terminator && len(p.rest[0]) > MAX_PROMPT_BYTES {
+		return c, .Prompt_Too_Large, false
+	}
+	_, c.usage = find_item(p.items, OPT_USAGE)
+	c.source = .Stdin
+	if p.has_terminator {
+		c.source = .Literal
+		c.prompt = p.rest[0]
+	}
+	return c, .None, true
 }
 
 // The local protocol routes: noko ai run --authorize-launch --protocol PROFILE
@@ -318,45 +338,24 @@ decide_protocol :: proc(p: cliargs.Parsed) -> Decision {
 	   !adapter.protocol_model_valid(route, model.value) {
 		return usage_decision(.Protocol_Model_Invalid)
 	}
-	deadline_ms: u64 = DEFAULT_DEADLINE_MS
-	if deadline, has_deadline := find_item(p.items, OPT_DEADLINE); has_deadline {
-		ms, ok := parse_deadline(deadline.value)
-		if !ok {
-			return usage_decision(.Deadline_Invalid)
-		}
-		deadline_ms = ms
+	common, common_stop, common_ok := common_request(p)
+	if !common_ok {
+		return usage_decision(common_stop)
 	}
-	_, has_stdin := find_item(p.items, OPT_PROMPT_STDIN)
-	if has_stdin && p.has_terminator {
-		return usage_decision(.Prompt_Conflict)
-	}
-	if !has_stdin && !p.has_terminator {
-		return usage_decision(.Prompt_Required)
-	}
-	if p.has_terminator && len(p.rest) != 1 {
-		return usage_decision(.Prompt_Arity)
-	}
-	if p.has_terminator && len(p.rest[0]) > MAX_PROMPT_BYTES {
-		return usage_decision(.Prompt_Too_Large)
-	}
-	_, has_usage := find_item(p.items, OPT_USAGE)
 	// The only other place that writes Consent.Granted: the same parsed
 	// --authorize-launch item was required above.
 	req := Request {
 		consent      = .Granted,
-		usage        = has_usage,
+		usage        = common.usage,
 		executable   = exe.value,
 		route        = route,
 		working_dir  = workdir.value,
 		model        = model.value,
 		scratch_root = scratch.value,
 		grant_model  = grant_model.value,
-		deadline_ms  = deadline_ms,
-		source       = .Stdin,
-	}
-	if p.has_terminator {
-		req.source = .Literal
-		req.prompt = p.rest[0]
+		deadline_ms  = common.deadline_ms,
+		source       = common.source,
+		prompt       = common.prompt,
 	}
 	return Decision{kind = .Run, request = req}
 }
@@ -413,32 +412,14 @@ decide_cursor :: proc(p: cliargs.Parsed) -> Decision {
 	if !has_model || !has_grant_model || model.value != grant_model.value || !adapter.cursor_model_valid(model.value) {
 		return usage_decision(.Cursor_Model_Invalid)
 	}
-	deadline_ms: u64 = DEFAULT_DEADLINE_MS
-	if deadline, has_deadline := find_item(p.items, OPT_DEADLINE); has_deadline {
-		ms, ok := parse_deadline(deadline.value)
-		if !ok {
-			return usage_decision(.Deadline_Invalid)
-		}
-		deadline_ms = ms
+	common, common_stop, common_ok := common_request(p)
+	if !common_ok {
+		return usage_decision(common_stop)
 	}
-	_, has_stdin := find_item(p.items, OPT_PROMPT_STDIN)
-	if has_stdin && p.has_terminator {
-		return usage_decision(.Prompt_Conflict)
-	}
-	if !has_stdin && !p.has_terminator {
-		return usage_decision(.Prompt_Required)
-	}
-	if p.has_terminator && len(p.rest) != 1 {
-		return usage_decision(.Prompt_Arity)
-	}
-	if p.has_terminator && len(p.rest[0]) > MAX_PROMPT_BYTES {
-		return usage_decision(.Prompt_Too_Large)
-	}
-	_, has_usage := find_item(p.items, OPT_USAGE)
 	// The third place that writes Consent.Granted: --authorize-launch was required above.
 	req := Request {
 		consent         = .Granted,
-		usage           = has_usage,
+		usage           = common.usage,
 		executable      = exe.value,
 		route           = .Cursor,
 		trusted_profile = true,
@@ -447,12 +428,9 @@ decide_cursor :: proc(p: cliargs.Parsed) -> Decision {
 		tmp_dir         = tmp.value,
 		model           = model.value,
 		grant_model     = grant_model.value,
-		deadline_ms     = deadline_ms,
-		source          = .Stdin,
-	}
-	if p.has_terminator {
-		req.source = .Literal
-		req.prompt = p.rest[0]
+		deadline_ms     = common.deadline_ms,
+		source          = common.source,
+		prompt          = common.prompt,
 	}
 	return Decision{kind = .Run, request = req}
 }

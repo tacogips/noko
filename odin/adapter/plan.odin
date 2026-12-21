@@ -318,10 +318,6 @@ protocol_reason :: proc(
 	   !paths_disjoint(g.scratch_root, g.working_dir) {
 		return .Invalid_Working_Dir
 	}
-	// Defense in depth: the same rule the argv decision applies, in one place.
-	if !protocol_paths_clean(g.executable, g.working_dir, g.scratch_root) {
-		return .Invalid_Working_Dir
-	}
 	if _, limits_ok := resolve_limits(limits); !limits_ok {
 		return .Invalid_Limits
 	}
