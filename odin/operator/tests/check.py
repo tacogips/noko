@@ -490,11 +490,40 @@ ROWS += [
      "noko session family N --store ROOT [--output json]", ['noko session family 7 --store "$ROOT" --output json'],
      "reads the store; at most one root row and one child row", "private ROOT", "itself; noko session family --help"),
 ]
+FAMILY_PRIOR = [r[1] for r in ROWS]
+HANDOVER_GROUP = "local task handover (signed by caller-held keys; the CLI never sees a private key)"
+HANDOVER_AUTH = ("private DIR; EDIT grant naming this exact operation and the current store VERSION; HEX is lowercase hex, "
+                 "--request the canonical signed request, --signature its 64 byte detached Ed25519 signature made offline "
+                 "by the key the action requires")
+HANDOVER_EFFECT = "one atomic signed edit of board.img in DIR; history is append only and payload bytes stay in the store"
+HANDOVER_OFFLINE = "noko work handover-show --store DIR --topic TOPIC TASK; noko work ACTION --help"
+for action, label in (("assign", "enroll the owner and assign a worker and reviewer"),
+                      ("deliver", "seal one delivery for review"),
+                      ("reject", "return a delivery to its worker with a finding"),
+                      ("retry", "restart rejected work with a fresh attempt"),
+                      ("supersede", "replace the current attempt with a new assignment"),
+                      ("accept", "accept a verified delivery and close the task"),
+                      ("reopen", "reopen closed work with a new assignment")):
+    ROWS.append((HANDOVER_GROUP, f"noko.work.{action}", label,
+                 f"noko work {action} EDIT --request HEX --signature HEX",
+                 [f'noko work {action} --store "$DIR" --topic topic:demo --profile local --target local '
+                  f'--operation noko.work.{action} --write --expected 3 --request "$REQUEST" --signature "$SIGNATURE"'],
+                 HANDOVER_EFFECT, HANDOVER_AUTH, HANDOVER_OFFLINE))
+ROWS.append((HANDOVER_GROUP, "noko.work.handover-show", "show signing inputs and signed history of one task",
+             "noko work handover-show READ TASK", ['noko work handover-show --store "$DIR" --topic topic:demo 3'],
+             "reads board.img; never creates, locks or repairs; offers a fresh nonce for an unbound store without writing",
+             "private DIR; read only, no grant", "itself; noko work handover-show --help"))
 WANT_IDS = [r[1] for r in ROWS]
+check(len(FAMILY_PRIOR) == 83 and FAMILY_PRIOR[:79] == MEMORY_PRIOR
+      and FAMILY_PRIOR[79:] == ["noko.workflow.run-child", "noko.workflow.resume-child", "noko.workflow.cancel-child", "noko.session.family"]
+      and WANT_IDS[:83] == FAMILY_PRIOR,
+      "the family IDs follow memory, the handover IDs follow family, and the prior 83 are unchanged")
 check(len(MEMORY_PRIOR) == 79 and MEMORY_PRIOR[:78] == GIT_PRIOR and MEMORY_PRIOR[78] == "noko.memory"
-      and WANT_IDS[:79] == MEMORY_PRIOR and WANT_IDS[79:] == ["noko.workflow.run-child", "noko.workflow.resume-child", "noko.workflow.cancel-child", "noko.session.family"],
-      "the family IDs follow memory, last, and the prior 79 are unchanged")
-check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 83
+      and WANT_IDS[:79] == MEMORY_PRIOR,
+      "memory follows Git finalization and the prior 79 are unchanged")
+check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 91
+      and WANT_IDS[83:] == [f"noko.work.{a}" for a in (
+          "assign", "deliver", "reject", "retry", "supersede", "accept", "reopen", "handover-show")]
       and WANT_IDS[:len(RUNTIME_PRIOR)] == RUNTIME_PRIOR and len(RUNTIME_PRIOR) == 75
       and WANT_IDS[:len(SESSION_PRIOR)] == SESSION_PRIOR and len(SESSION_PRIOR) == 76
       and WANT_IDS[:len(GIT_PRIOR)] == GIT_PRIOR and len(GIT_PRIOR) == 78 and WANT_IDS[78] == "noko.memory"
@@ -504,7 +533,7 @@ check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR
       and WANT_IDS[73] == "noko.session.result" and WANT_IDS[74] == "noko.session.events"
       and WANT_IDS[75] == "noko.session.diff"
       and WANT_IDS[76:78] == ["noko.workflow.git-finalize", "noko.workflow.git-finalize.status"],
-      "83 distinct IDs, the prior 76 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff at 75, git finalization at 76 and 77, memory at 78, family last at 79 to 82")
+      "91 distinct IDs, the prior 76 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff at 75, git finalization at 76 and 77, memory at 78, family at 79 to 82, handover actions last at 83 to 90")
 
 
 def block(row):

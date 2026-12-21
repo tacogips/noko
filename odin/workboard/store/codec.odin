@@ -6,6 +6,12 @@ import wb ".."
 import "core:mem"
 
 MAGIC :: "NKWB0001"
+// Managed handover schema. Only the private snapshot path reads it and only
+// the private image encoder writes it.
+@(private)
+MAGIC_MANAGED :: "NKWB0002"
+@(private)
+MAX_REQUEST :: 1024 + 2 * wb.MAX_TEXT
 
 // Private cursor over borrowed bytes. Every read checks the bound first.
 @(private)
@@ -76,10 +82,18 @@ get_text :: proc(r: ^Reader, allocator: mem.Allocator) -> (s: string, why: wb.Re
 // Decode and validate a complete image. The input is only borrowed. On any
 // failure everything allocated here is released.
 decode :: proc(data: []u8, allocator := context.allocator) -> (s: wb.State, why: wb.Reason) {
+	return decode_image(data, allocator, false)
+}
+
+// Shared by the public unmanaged decoder and the private snapshot path. Only
+// the latter accepts the managed handover schema.
+@(private)
+decode_image :: proc(data: []u8, allocator: mem.Allocator, managed_ok: bool) -> (s: wb.State, why: wb.Reason) {
 	if len(data) > wb.MAX_IMAGE {return {}, .Corrupt}
 	r := Reader{data = data}
 	magic := take(&r, len(MAGIC))
-	if magic == nil || string(magic) != MAGIC {return {}, .Corrupt}
+	managed := managed_ok && magic != nil && string(magic) == MAGIC_MANAGED
+	if magic == nil || (string(magic) != MAGIC && !managed) {return {}, .Corrupt}
 	s = wb.state_init(allocator)
 	failed :: proc(state: ^wb.State, reason: wb.Reason) -> (wb.State, wb.Reason) {
 		wb.state_release(state)
@@ -158,8 +172,51 @@ decode :: proc(data: []u8, allocator := context.allocator) -> (s: wb.State, why:
 		prev = u64(l.id)
 		append(&s.links, l)
 	}
+	if managed {
+		if hwhy := get_handover(&r, &s, allocator); hwhy != .None {return failed(&s, hwhy)}
+	}
 	if r.bad || r.at != len(data) {return failed(&s, .Corrupt)}
+	if managed {
+		if vwhy := wb.handover_validate(&s); vwhy != .None {return failed(&s, vwhy)}
+	}
 	return s, .None
+}
+
+// Managed extension: nonce, directory identity, then every signed request in
+// order. Each canonical request must be strict, so it re-encodes identically.
+@(private)
+get_handover :: proc(r: ^Reader, s: ^wb.State, allocator: mem.Allocator) -> wb.Reason {
+	h := &s.handover
+	nonce := take(r, 16)
+	if nonce == nil {return .Corrupt}
+	copy(h.nonce[:], nonce)
+	h.device, h.inode = get_u64(r), get_u64(r)
+	count := int(get_u32(r))
+	if r.bad || count < 1 || count > wb.MAX_HISTORY || h.device == 0 || h.inode == 0 {return .Corrupt}
+	if h.nonce == ([16]u8{}) {return .Corrupt}
+	h.bound = true
+	h.next_attempt = 1
+	context.allocator = allocator
+	if reserve(&h.log, count) != .None {return .Out_Of_Memory}
+	for _ in 0 ..< count {
+		n := int(get_u32(r))
+		if r.bad || n < 1 || n > MAX_REQUEST {return .Corrupt}
+		canon := take(r, n)
+		sigb := take(r, 64)
+		if canon == nil || sigb == nil {return .Corrupt}
+		req, ok := wb.request_parse(canon)
+		if !ok {return .Corrupt}
+		again := wb.request_canonical(&req, context.temp_allocator)
+		same := string(again) == string(canon)
+		delete(again, context.temp_allocator)
+		if !same {return .Corrupt}
+		sig: wb.Signature
+		copy(sig[:], sigb)
+		e, eok := wb.entry_make(req, sig, allocator)
+		if !eok {return .Out_Of_Memory}
+		append(&h.log, e)
+	}
+	return .None
 }
 
 @(private)
@@ -208,13 +265,35 @@ encoded_size :: proc(s: ^wb.State) -> int {
 	return n
 }
 
+// Public unmanaged encoder. It never emits the managed handover schema, and a
+// state that carries a signed history is refused rather than downgraded.
 encode :: proc(s: ^wb.State, allocator := context.allocator) -> (out: []u8, why: wb.Reason) {
+	if s.handover.bound {return nil, .Unsupported}
+	return encode_image(s, allocator)
+}
+
+// Size of the managed extension: nonce, identity, count and every request.
+@(private)
+handover_size :: proc(s: ^wb.State) -> int {
+	n := 16 + 8 + 8 + 4
+	for &e in s.handover.log {
+		canon := wb.request_canonical(&e.req, context.temp_allocator)
+		n += 4 + len(canon) + 64
+		delete(canon, context.temp_allocator)
+	}
+	return n
+}
+
+@(private)
+encode_image :: proc(s: ^wb.State, allocator: mem.Allocator) -> (out: []u8, why: wb.Reason) {
+	managed := s.handover.bound
 	size := encoded_size(s)
+	if managed {size += handover_size(s)}
 	if size > wb.MAX_IMAGE {return nil, .Overflow}
 	buf, err := make([]u8, size, allocator)
 	if err != .None {return nil, .Out_Of_Memory}
 	at := 0
-	put_bytes(buf, &at, MAGIC)
+	put_bytes(buf, &at, managed ? MAGIC_MANAGED : MAGIC)
 	put_u64(buf, &at, s.version)
 	put_u64(buf, &at, s.next_task)
 	put_u64(buf, &at, s.next_comment)
@@ -251,6 +330,23 @@ encode :: proc(s: ^wb.State, allocator := context.allocator) -> (out: []u8, why:
 		put_u64(buf, &at, u64(l.id))
 		put_u64(buf, &at, u64(l.from))
 		put_u64(buf, &at, u64(l.to))
+	}
+	if managed {
+		h := &s.handover
+		copy(buf[at:], h.nonce[:])
+		at += 16
+		put_u64(buf, &at, h.device)
+		put_u64(buf, &at, h.inode)
+		put_u32(buf, &at, u32(len(h.log)))
+		for &e in h.log {
+			canon := wb.request_canonical(&e.req, context.temp_allocator)
+			put_u32(buf, &at, u32(len(canon)))
+			copy(buf[at:], canon)
+			at += len(canon)
+			delete(canon, context.temp_allocator)
+			copy(buf[at:], e.sig[:])
+			at += 64
+		}
 	}
 	if at != size {
 		delete(buf, allocator)

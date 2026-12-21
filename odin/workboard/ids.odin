@@ -64,6 +64,7 @@ state_release :: proc(s: ^State) {
 	delete(s.tasks)
 	delete(s.comments)
 	delete(s.links)
+	handover_release(&s.handover, s.allocator)
 	s^ = {}
 }
 
@@ -190,6 +191,11 @@ state_digest :: proc(s: ^State) -> u64 {
 		mix(&h, u64(l.from))
 		mix(&h, u64(l.to))
 	}
+	mix(&h, s.handover.bound ? 1 : 0)
+	for b in s.handover.nonce {mix(&h, u64(b))}
+	for e in s.handover.log {
+		for b in e.id {mix(&h, u64(b))}
+	}
 	return h
 }
 
@@ -224,6 +230,7 @@ state_clone :: proc(s: ^State, allocator := context.allocator) -> (out: State, o
 		}
 	}
 	if !failed {append(&out.links, ..s.links[:])}
+	if !failed {failed = !handover_clone(&s.handover, &out.handover, allocator)}
 	if failed || len(out.tasks) != len(s.tasks) || len(out.comments) != len(s.comments) {
 		state_release(&out)
 		return {}, false

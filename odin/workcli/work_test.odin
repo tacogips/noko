@@ -18,7 +18,7 @@ registry_matches_workplan :: proc(t: ^testing.T) {
 		id := strings.concatenate({wp.OP_PREFIX, wp.op_name(op)}, context.temp_allocator)
 		e, ok := operator.lookup(id)
 		testing.expectf(t, ok, "%s missing from the registry", id)
-		testing.expect_value(t, e.group, operator.Group.Work)
+		testing.expect_value(t, e.group, wp.operation_action(op) != .None || op == .Handover_Show ? operator.Group.Handover : operator.Group.Work)
 		edit := wp.is_edit(op)
 		testing.expect_value(t, .Writes_Store in e.effect, edit)
 		testing.expect_value(t, .Reads_Store in e.effect, true)

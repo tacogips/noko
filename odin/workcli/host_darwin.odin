@@ -12,6 +12,7 @@ import wb "../workboard"
 import wp "../workplan"
 import wv "../workview"
 import "core:c"
+import "core:crypto"
 import "core:sys/posix"
 
 foreign import work_libc "system:c"
@@ -143,6 +144,13 @@ run_store :: proc(p: ^Parsed, cap: wp.Capability, rep: ^Report, out: ^Buffer) ->
 		wb.state_release(&state)
 		res := store.apply(st, d.expected, d.command, context.allocator)
 		return report_apply(res, rep, p.json, out)
+	case wp.Signed_Dispatch:
+		wb.state_release(&state)
+		// The store verifies the signature, identity, fences and evidence
+		// again under its writer lock. Nothing is trusted from this snapshot.
+		res := store.handover_apply(st, d.expected, d.req, d.sig, context.allocator)
+		if res.reason == .None && res.changed {attach_fence(st, d, res, rep)}
+		return report_apply(res, rep, p.json, out)
 	}
 	wb.state_release(&state)
 	rep.outcome, rep.reason = .Rejected, "invalid"
@@ -189,8 +197,42 @@ read_list :: proc(root: string, topic: wb.Topic_ID, ctx: rawptr, consume: List_C
 	return good
 }
 
+// Read the fences of a committed handover edit from a fresh snapshot. They are
+// reported only when that snapshot is exactly the committed version and holds
+// the committed history entry, so a newer writer never leaks into the result.
+@(private)
+attach_fence :: proc(st: ^store.Store, d: wp.Signed_Dispatch, res: wb.Result, rep: ^Report) {
+	req := d.req
+	entry := wb.entry_id(&req, d.sig)
+	snap, why := store.snapshot(st, context.allocator)
+	if why != .None {return}
+	defer wb.state_release(&snap)
+	if f, ok := fence_of(&snap, res.version, res.task, entry); ok {
+		rep.has_fence, rep.fence = true, f
+	}
+}
+
+// Report the signing inputs of one task. An unbound store gets a fresh random
+// nonce offer that is never written.
+@(private)
+run_handover_show :: proc(state: ^wb.State, q: wp.Query, rep: ^Report, json: bool, out: ^Buffer) -> int {
+	offer: [16]u8
+	if !state.handover.bound {crypto.rand_bytes(offer[:])}
+	view, ok := handover_view_make(state, q.task, offer)
+	if !ok {
+		rep.outcome, rep.reason = .Missing_Task, "missing_task"
+		return finish(rep, json, out)
+	}
+	rep.outcome = .Ok
+	rep.handover = &view
+	code := finish(rep, json, out)
+	rep.handover = nil
+	return code
+}
+
 @(private)
 run_query :: proc(state: ^wb.State, q: wp.Query, rep: ^Report, json: bool, out: ^Buffer) -> int {
+	if q.op == .Handover_Show {return run_handover_show(state, q, rep, json, out)}
 	vq := wv.Query{topic = q.topic, task = q.task}
 	#partial switch q.op {
 	case .List: vq.kind = .List
@@ -236,7 +278,7 @@ report_apply :: proc(res: wb.Result, rep: ^Report, json: bool, out: ^Buffer) -> 
 	case .Indeterminate:
 		rep.has_version = false
 		set_reason(rep, .Indeterminate)
-	case .Stale_Version, .Stale_Revision, .Invalid_Topic, .Invalid_Text, .Invalid_Kind, .Invalid_ID, .Invalid_Status, .Missing_Topic, .No_Anchor, .Missing_Task, .Missing_Comment, .Invalid_Parent, .Cycle, .Location_Cap, .Not_Located, .Illegal_Transition, .Self_Link, .Duplicate_Link, .Link_Cycle, .Scope_Mismatch, .Already_Promoted, .Table_Full, .Overflow, .Corrupt_Graph, .Out_Of_Memory, .Invalid, .IO, .Corrupt, .Unsupported, .Busy, .Unsafe_Path:
+	case .Stale_Version, .Stale_Revision, .Invalid_Topic, .Invalid_Text, .Invalid_Kind, .Invalid_ID, .Invalid_Status, .Missing_Topic, .No_Anchor, .Missing_Task, .Missing_Comment, .Invalid_Parent, .Cycle, .Location_Cap, .Not_Located, .Illegal_Transition, .Self_Link, .Duplicate_Link, .Link_Cycle, .Scope_Mismatch, .Already_Promoted, .Table_Full, .Overflow, .Corrupt_Graph, .Out_Of_Memory, .Invalid, .IO, .Corrupt, .Unsupported, .Busy, .Unsafe_Path, .Stale_Generation, .Stale_Attempt, .Stale_History, .Not_Authorized, .Bad_Signature, .Bad_Evidence, .Foreign_Store, .Managed_Task:
 		rep.has_version, rep.version = true, res.version
 		set_reason(rep, res.reason)
 	}

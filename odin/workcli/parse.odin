@@ -24,6 +24,11 @@ Usage :: enum u8 {
 	Invalid_Status,
 	Invalid_Text,
 	Write_Option_On_Read,
+	Missing_Request,
+	Missing_Signature,
+	Invalid_Request,
+	Invalid_Signature,
+	Out_Of_Memory,
 }
 
 usage_text :: proc(u: Usage) -> string {
@@ -45,6 +50,11 @@ usage_text :: proc(u: Usage) -> string {
 	case .Invalid_Status: return "unknown status"
 	case .Invalid_Text: return "text must be 1-4096 bytes of UTF-8 without control characters"
 	case .Write_Option_On_Read: return "write options are not accepted by a read action"
+	case .Missing_Request: return "missing --request"
+	case .Missing_Signature: return "missing --signature"
+	case .Invalid_Request: return "--request must be lowercase hex of one canonical signed request for this action"
+	case .Invalid_Signature: return "--signature must be 128 lowercase hex digits"
+	case .Out_Of_Memory: return "out of memory"
 	}
 	return "usage error"
 }
@@ -57,6 +67,7 @@ Parsed :: struct {
 	store:    string, // borrowed from argv
 	request:  wp.Request,
 	cap:      wp.Capability, // store stays false until the host binds a descriptor
+	wire:     [dynamic]u8, // decoded signed request, owned; payload and finding borrow it
 }
 
 MAX_PATH :: 1024
@@ -131,6 +142,8 @@ Opt :: enum u8 {
 	Expected,
 	Json,
 	Write,
+	Request,
+	Signature,
 }
 
 @(private)
@@ -144,6 +157,8 @@ opt_of :: proc(arg: string) -> (Opt, bool, bool) { 	// option, takes value, know
 	case "--expected": return .Expected, true, true
 	case "--json": return .Json, false, true
 	case "--write": return .Write, false, true
+	case "--request": return .Request, true, true
+	case "--signature": return .Signature, true, true
 	}
 	return .Json, false, false
 }
@@ -156,7 +171,8 @@ arity :: proc(op: wp.Operation) -> (lo, hi: int) {
 	case .Retitle, .Move, .Locate, .Unlocate, .Link, .Promote: return 2, 2
 	case .Status: return 3, 3
 	case .Comment: return 2, 3
-	case .Show: return 1, 1
+	case .Show, .Handover_Show: return 1, 1
+	case .Assign, .Deliver, .Reject, .Retry, .Supersede, .Accept, .Reopen: return 0, 0
 	}
 	return 0, 0
 }
@@ -181,7 +197,7 @@ parse :: proc(args: []string) -> (p: Parsed, why: Usage) {
 		p.help = true
 		return
 	}
-	seen: bit_set[Opt;u8]
+	seen: bit_set[Opt;u16]
 	values: [Opt]string
 	i := 1
 	for i < len(args) {
@@ -217,7 +233,13 @@ parse :: proc(args: []string) -> (p: Parsed, why: Usage) {
 	if len(pos) < lo || len(pos) > hi {return {}, .Wrong_Arguments}
 
 	edit := wp.is_edit(op)
-	if !edit && (seen & {.Profile, .Target, .Operation, .Expected, .Write}) != {} {return {}, .Write_Option_On_Read}
+	if !edit && (seen & {.Profile, .Target, .Operation, .Expected, .Write, .Request, .Signature}) != {} {return {}, .Write_Option_On_Read}
+	signed_edit := wp.operation_action(op) != .None
+	if !signed_edit && (seen & {.Request, .Signature}) != {} {return {}, .Unknown_Option}
+	if signed_edit {
+		if .Request not_in seen {return {}, .Missing_Request}
+		if .Signature not_in seen {return {}, .Missing_Signature}
+	}
 
 	// Authority is built from explicit flags only; missing or mismatched
 	// authority is a denial decided by workplan, not a usage error.
@@ -246,6 +268,17 @@ parse :: proc(args: []string) -> (p: Parsed, why: Usage) {
 		task, ok := parse_id(pos[0])
 		if !ok {return {}, .Invalid_Number}
 		p.request = wp.Show_Req{topic, wb.Task_ID(task)}
+	case .Handover_Show:
+		task, ok := parse_id(pos[0])
+		if !ok {return {}, .Invalid_Number}
+		p.request = wp.Handover_Show_Req{topic, wb.Task_ID(task)}
+	case .Assign, .Deliver, .Reject, .Retry, .Supersede, .Accept, .Reopen:
+		signed, swhy := parse_signed(op, values[.Request], values[.Signature], &p.wire)
+		if swhy != .None {
+			parsed_release(&p)
+			return {}, swhy
+		}
+		p.request = signed
 	case .Create:
 		kind: wb.Kind
 		switch pos[0] {

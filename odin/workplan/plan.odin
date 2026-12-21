@@ -22,6 +22,16 @@ Operation :: enum u8 {
 	List,
 	Lanes,
 	Show,
+	// Signed handover actions and the read of their signing inputs. Appended
+	// so the earlier ordinals keep their values.
+	Assign,
+	Deliver,
+	Reject,
+	Retry,
+	Supersede,
+	Accept,
+	Reopen,
+	Handover_Show,
 }
 
 @(rodata)
@@ -39,6 +49,14 @@ OP_NAMES := [Operation]string {
 	.List     = "list",
 	.Lanes    = "lanes",
 	.Show     = "show",
+	.Assign   = "assign",
+	.Deliver  = "deliver",
+	.Reject   = "reject",
+	.Retry    = "retry",
+	.Supersede = "supersede",
+	.Accept   = "accept",
+	.Reopen   = "reopen",
+	.Handover_Show = "handover-show",
 }
 
 op_name :: proc "contextless" (op: Operation) -> string {
@@ -63,7 +81,8 @@ op_parse_id :: proc "contextless" (id: string) -> (Operation, bool) {
 is_edit :: proc "contextless" (op: Operation) -> bool {
 	switch op {
 	case .Register, .Create, .Retitle, .Move, .Locate, .Unlocate, .Status, .Link, .Comment, .Promote: return true
-	case .List, .Lanes, .Show: return false
+	case .Assign, .Deliver, .Reject, .Retry, .Supersede, .Accept, .Reopen: return true
+	case .List, .Lanes, .Show, .Handover_Show: return false
 	}
 	return false
 }
@@ -144,11 +163,13 @@ Request :: union {
 	List_Req,
 	Lanes_Req,
 	Show_Req,
+	Handover_Req,
+	Handover_Show_Req,
 }
 
 // The operation is derived from the tag alone, never from a grant.
 operation_of :: proc(req: Request) -> (Operation, bool) {
-	switch _ in req {
+	switch r in req {
 	case Register_Req: return .Register, true
 	case Create_Req: return .Create, true
 	case Retitle_Req: return .Retitle, true
@@ -162,6 +183,8 @@ operation_of :: proc(req: Request) -> (Operation, bool) {
 	case List_Req: return .List, true
 	case Lanes_Req: return .Lanes, true
 	case Show_Req: return .Show, true
+	case Handover_Req: return action_operation(r.signed.action)
+	case Handover_Show_Req: return .Handover_Show, true
 	}
 	return .Register, false
 }
@@ -181,6 +204,8 @@ topic_of :: proc(req: Request) -> (wb.Topic_ID, bool) {
 	case List_Req: return r.topic, true
 	case Lanes_Req: return r.topic, true
 	case Show_Req: return r.topic, true
+	case Handover_Req: return r.signed.topic, true
+	case Handover_Show_Req: return r.topic, true
 	}
 	return {}, false
 }
@@ -273,6 +298,7 @@ Decision :: union {
 	Reject,
 	Query,
 	Dispatch,
+	Signed_Dispatch,
 }
 
 // Static admission, evaluated before any store is opened.
@@ -315,6 +341,10 @@ decide :: proc(req: Request, cap: Capability, facts: Facts) -> Decision {
 	if !is_edit(op) {
 		q := Query{op = op, topic = topic}
 		if s, ok := req.(Show_Req); ok {q.task = s.task}
+		if s, ok := req.(Handover_Show_Req); ok {
+			if why := handover_show_refusal(facts); why != .None {return Reject{op, why}}
+			q.task = s.task
+		}
 		return q
 	}
 	if is_stale(facts, cap) {return Reject{op, .Stale_Store}}
@@ -346,7 +376,8 @@ decide :: proc(req: Request, cap: Capability, facts: Facts) -> Decision {
 		case .Open:
 		}
 		cmd = wb.Promote{topic = r.topic, task = r.task, comment = r.comment}
-	case List_Req, Lanes_Req, Show_Req: return Reject{op, .Denied_Operation}
+	case Handover_Req: return Signed_Dispatch{op = op, req = r.signed, sig = r.sig, expected = cap.expected}
+	case List_Req, Lanes_Req, Show_Req, Handover_Show_Req: return Reject{op, .Denied_Operation}
 	}
 	return Dispatch{op = op, command = cmd, expected = cap.expected}
 }
@@ -376,6 +407,8 @@ facts_of :: proc(s: ^wb.State, req: Request) -> Facts {
 	case List_Req:
 	case Lanes_Req:
 	case Show_Req: f.a = task_ref(s, topic, r.task)
+	case Handover_Req: f.a = task_ref(s, topic, r.signed.task)
+	case Handover_Show_Req: f.a = task_ref(s, topic, r.task)
 	}
 	return f
 }

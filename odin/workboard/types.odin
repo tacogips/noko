@@ -84,6 +84,15 @@ Reason :: enum u8 {
 	Busy,
 	Unsafe_Path,
 	Indeterminate,
+	// Handover reasons are produced by handover_apply and the store.
+	Stale_Generation,
+	Stale_Attempt,
+	Stale_History,
+	Not_Authorized,
+	Bad_Signature,
+	Bad_Evidence,
+	Foreign_Store,
+	Managed_Task,
 }
 
 Location :: struct {
@@ -130,6 +139,7 @@ State :: struct {
 	tasks:        [dynamic]Task,
 	comments:     [dynamic]Comment,
 	links:        [dynamic]Link,
+	handover:     Handover,
 }
 
 Register_Topic :: struct {

@@ -94,11 +94,20 @@ WANT :: [?]string {
 	"noko.workflow.resume-child",
 	"noko.workflow.cancel-child",
 	"noko.session.family",
+	"noko.work.assign",
+	"noko.work.deliver",
+	"noko.work.reject",
+	"noko.work.retry",
+	"noko.work.supersede",
+	"noko.work.accept",
+	"noko.work.reopen",
+	"noko.work.handover-show",
 }
 
 // Pinned ordinals: the document operations keep 68 and 69; runtime is 70,
 // the work list host is 71, quota is 72, the explicit result export is 73, session events is 74,
-// session diff is 75, Git finalization is 76 and 77, memory is 78, and the four family entries follow, last.
+// session diff is 75, Git finalization is 76 and 77, memory is 78, the four family entries
+// are 79 to 82 and the eight signed handover entries are 83 to 90, last.
 DOCUMENT_BASE :: 68
 RUNTIME_ORDINAL :: 70
 WORK_SERVICE_ORDINAL :: 71
@@ -110,6 +119,9 @@ GIT_FINALIZE_ORDINAL :: 76
 // Versioned durable memory is appended after Git finalization at 78.
 MEMORY_ORDINAL :: GIT_FINALIZE_ORDINAL + 2
 FAMILY_ORDINAL :: MEMORY_ORDINAL + 1
+// Signed task handover entries follow the four family entries, last.
+HANDOVER_ORDINAL :: FAMILY_ORDINAL + 4
+HANDOVER_COUNT :: 8
 
 // The fourteen catalog verbs, written here independently of the registry.
 CATALOG_VERBS :: [14]string{"init", "import", "update", "restore", "delete", "list", "versions", "show", "export", "compare", "receipt", "inspect", "validate", "run"}
@@ -195,7 +207,7 @@ main :: proc() {
 	expect(operator.group_title(.Work_Service) == "local work list over loopback GraphQL", "work service group title")
 	q, q_ok := operator.at(QUOTA_ORDINAL)
 	expect(q_ok && q.id == "noko.ai.quota" && q.group == .Quota && q.grant == .None && int(q.op) == QUOTA_ORDINAL, "quota entry at %d", QUOTA_ORDINAL)
-	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == FAMILY_ORDINAL + 4, "quota ID is not at its pinned ordinal")
+	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == HANDOVER_ORDINAL + HANDOVER_COUNT, "quota ID is not at its pinned ordinal")
 	res, res_ok := operator.at(RESULT_ORDINAL)
 	expect(res_ok && res.id == "noko.session.result" && res.group == .Export && res.grant == .None && res.effect == {.Reads_Store} && int(res.op) == RESULT_ORDINAL, "result export entry")
 	expect(want[RESULT_ORDINAL] == "noko.session.result", "result export is not at its pinned ordinal")
@@ -204,7 +216,13 @@ main :: proc() {
 	diff, diff_ok := operator.at(DIFF_ORDINAL)
 	expect(diff_ok && diff.id == "noko.session.diff" && diff.group == .Compare && diff.grant == .None, "diff entry at %d", DIFF_ORDINAL)
 	expect(diff_ok && diff.effect == {.Reads_Store} && int(diff.op) == DIFF_ORDINAL, "diff effects or ordinal")
-	expect(want[DIFF_ORDINAL] == "noko.session.diff" && len(want) == FAMILY_ORDINAL + 4, "diff ID is not at its pinned ordinal")
+	expect(want[DIFF_ORDINAL] == "noko.session.diff" && len(want) == HANDOVER_ORDINAL + HANDOVER_COUNT, "diff ID is not at its pinned ordinal")
+	expect(want[len(want) - 1] == "noko.work.handover-show" && want[HANDOVER_ORDINAL] == "noko.work.assign", "handover IDs are not last")
+	for i in 0 ..< HANDOVER_COUNT {
+		he, hok := operator.at(HANDOVER_ORDINAL + i)
+		expect(hok && he.id == want[HANDOVER_ORDINAL + i] && he.group == .Handover && int(he.op) == HANDOVER_ORDINAL + i, "handover entry %d", i)
+		expect(hok && (he.grant == .Store_Write) == (i < HANDOVER_COUNT - 1) && (.Writes_Store in he.effect) == (i < HANDOVER_COUNT - 1), "handover grant %d", i)
+	}
 	expect(operator.group_title(.Compare) == "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)", "compare group title")
 	gf, gf_ok := operator.at(GIT_FINALIZE_ORDINAL)
 	expect(gf_ok && gf.id == "noko.workflow.git-finalize" && gf.group == .Git_Final && gf.grant == .Store_Write && int(gf.op) == GIT_FINALIZE_ORDINAL, "git finalize entry at %d", GIT_FINALIZE_ORDINAL)
@@ -214,7 +232,7 @@ main :: proc() {
 	entry, entry_ok := operator.at(MEMORY_ORDINAL)
 	expect(entry_ok && entry.id == "noko.memory" && entry.group == .Memory && entry.grant == .Store_Write && int(entry.op) == MEMORY_ORDINAL, "memory entry at %d", MEMORY_ORDINAL)
 	expect(want[MEMORY_ORDINAL] == "noko.memory" && FAMILY_ORDINAL == MEMORY_ORDINAL + 1, "memory is not directly before the family entries")
-	expect(want[len(want) - 1] == "noko.session.family" && len(want) == FAMILY_ORDINAL + 4, "family IDs do not follow git finalization")
+	expect(want[HANDOVER_ORDINAL - 1] == "noko.session.family" && HANDOVER_ORDINAL == FAMILY_ORDINAL + 4, "family IDs do not follow git finalization")
 	for id, i in ([]string{"noko.workflow.run-child", "noko.workflow.resume-child", "noko.workflow.cancel-child", "noko.session.family"}) {
 		f, f_ok := operator.at(FAMILY_ORDINAL + i)
 		expect(f_ok && f.id == id && f.group == .Family && int(f.op) == FAMILY_ORDINAL + i, "family entry %q at %d", id, FAMILY_ORDINAL + i)

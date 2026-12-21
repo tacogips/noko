@@ -48,6 +48,7 @@ Store :: struct {
 	allocator:    mem.Allocator,
 	dir:          i32,
 	device:       u64,
+	inode:        u64,
 	// Test control for the real publication path: fail at the nth boundary of
 	// the next write (zero disables). Boundaries one to four leave the old
 	// image; five to seven report Indeterminate.
@@ -135,7 +136,7 @@ open :: proc(dir_fd: i32, allocator := context.allocator) -> (s: ^Store, why: wb
 		posix.close(posix.FD(own))
 		return nil, .Out_Of_Memory
 	}
-	st^ = Store{allocator = allocator, dir = own, device = m.device}
+	st^ = Store{allocator = allocator, dir = own, device = m.device, inode = m.inode}
 	return st, .None
 }
 
@@ -197,7 +198,11 @@ fullsync :: proc(fd: i32) -> wb.Reason {
 load :: proc(s: ^Store, allocator: mem.Allocator) -> (state: wb.State, why: wb.Reason) {
 	before, found, ok := named_meta(s.dir, IMAGE_NAME)
 	if !ok {return {}, .IO}
-	if !found {return wb.state_init(allocator), .None}
+	if !found {
+		empty := wb.state_init(allocator)
+		empty.handover.device, empty.handover.inode = s.device, s.inode
+		return empty, .None
+	}
 	if !file_ok(before, s.device) {return {}, .Unsafe_Path}
 	if before.size > wb.MAX_IMAGE {return {}, .Corrupt}
 	fd := i32(posix.openat(posix.FD(s.dir), IMAGE_NAME, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
@@ -219,7 +224,23 @@ load :: proc(s: ^Store, allocator: mem.Allocator) -> (state: wb.State, why: wb.R
 	if !aok || !nok || !nfound || after.size != before.size || named.inode != opened.inode || named.device != opened.device || !file_ok(named, s.device) {
 		return {}, .Unsafe_Path
 	}
-	return decode(buf, allocator)
+	state, why = decode_image(buf, allocator, true)
+	if why != .None {return}
+	// A managed image is bound to one directory. A copy elsewhere is refused.
+	if state.handover.bound {
+		if state.handover.device != s.device || state.handover.inode != s.inode {
+			wb.state_release(&state)
+			return {}, .Foreign_Store
+		}
+	} else {
+		state.handover.device, state.handover.inode = s.device, s.inode
+	}
+	return state, .None
+}
+
+// Directory identity of the open store, for signing offline.
+identity :: proc(s: ^Store) -> (device, inode: u64) {
+	return s.device, s.inode
 }
 
 // Reload the committed image as a caller-owned state. Clears a pending
@@ -376,6 +397,27 @@ publish :: proc(s: ^Store, image: []u8, version: u64) -> wb.Reason {
 // Apply one command under the directory writer lock. A stale expected
 // version is detected on the freshly loaded image, before any edit.
 apply :: proc(s: ^Store, expected_version: u64, cmd: wb.Command, allocator := context.allocator) -> (r: wb.Result) {
+	return run_edit(s, Edit{expected = expected_version, cmd = cmd}, allocator)
+}
+
+// Apply one signed handover request under the same lock, reload, validation
+// and publication path. The signature, identity, fences and evidence bytes
+// are all checked inside the decision on the freshly loaded image.
+handover_apply :: proc(s: ^Store, expected_version: u64, req: wb.Request, sig: wb.Signature, allocator := context.allocator) -> (r: wb.Result) {
+	return run_edit(s, Edit{expected = expected_version, req = req, sig = sig, signed = true}, allocator)
+}
+
+@(private)
+Edit :: struct {
+	expected: u64,
+	cmd:      wb.Command,
+	req:      wb.Request,
+	sig:      wb.Signature,
+	signed:   bool,
+}
+
+@(private)
+run_edit :: proc(s: ^Store, edit: Edit, allocator: mem.Allocator) -> (r: wb.Result) {
 	if s.needs_reload {
 		r.reason = .Indeterminate
 		return
@@ -392,9 +434,13 @@ apply :: proc(s: ^Store, expected_version: u64, cmd: wb.Command, allocator := co
 		return
 	}
 	defer wb.state_release(&state)
-	r = wb.apply(&state, expected_version, cmd)
+	if edit.signed {
+		r = wb.handover_apply(&state, edit.expected, edit.req, edit.sig)
+	} else {
+		r = wb.apply(&state, edit.expected, edit.cmd)
+	}
 	if r.reason != .None || !r.changed {return}
-	image, ierr := encode(&state, allocator)
+	image, ierr := encode_image(&state, allocator)
 	if ierr != .None {
 		r.reason = ierr
 		r.changed = false

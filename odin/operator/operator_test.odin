@@ -127,6 +127,21 @@ HISTORY_BASE :: 74
 COMPARE_BASE :: 75
 GIT_FINALIZE_BASE :: 76
 FAMILY_BASE :: 79
+HANDOVER_BASE :: 83
+
+// Signed task handover actions and the signing-input read, appended after
+// session comparison. The order is authored here, apart from the table.
+@(private, rodata)
+HANDOVER_REFERENCE := [8]string {
+	"noko.work.assign",
+	"noko.work.deliver",
+	"noko.work.reject",
+	"noko.work.retry",
+	"noko.work.supersede",
+	"noko.work.accept",
+	"noko.work.reopen",
+	"noko.work.handover-show",
+}
 
 // Session events, appended after result export.
 @(private, rodata)
@@ -149,7 +164,7 @@ MEMORY_BASE :: GIT_FINALIZE_BASE + len(GIT_FINALIZE_REFERENCE)
 
 @(private)
 total :: proc() -> int {
-	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE) + len(QUOTA_REFERENCE) + len(RESULT_REFERENCE) + len(HISTORY_REFERENCE) + len(COMPARE_REFERENCE) + len(GIT_FINALIZE_REFERENCE) + len(MEMORY_REFERENCE) + len(FAMILY_REFERENCE)
+	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE) + len(QUOTA_REFERENCE) + len(RESULT_REFERENCE) + len(HISTORY_REFERENCE) + len(COMPARE_REFERENCE) + len(GIT_FINALIZE_REFERENCE) + len(MEMORY_REFERENCE) + len(FAMILY_REFERENCE) + len(HANDOVER_REFERENCE)
 }
 
 @(test)
@@ -166,7 +181,7 @@ git_finalize_operations_are_appended_and_scoped :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(status.op), GIT_FINALIZE_BASE + 1)
 	testing.expect_value(t, status.effect, Effects{.Reads_Store})
 	testing.expect_value(t, status.grant, Grant.None)
-	testing.expect_value(t, int(status.op), total() - 2 - len(FAMILY_REFERENCE))
+	testing.expect_value(t, int(status.op), total() - 2 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE))
 	testing.expect_value(t, int(status.op) + 1, MEMORY_BASE)
 	// The quota and durable run entries keep their ordinals.
 	testing.expect_value(t, int(Operation.Ai_Quota), QUOTA_BASE)
@@ -182,7 +197,7 @@ quota_operation_is_offline_and_reads_stdin_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, e.grant, Grant.None)
 	testing.expect_value(t, e.result, Result.Json)
 	testing.expect_value(t, int(e.op), QUOTA_BASE)
-	testing.expect_value(t, int(e.op), total() - 7 - len(FAMILY_REFERENCE))
+	testing.expect_value(t, int(e.op), total() - 7 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE))
 	testing.expect_value(t, e.syntax, "noko ai quota --route ROUTE --source SOURCE < RESPONSE")
 	testing.expect(t, strings.contains(e.offline, "noko ai quota --help"))
 	testing.expect(t, strings.contains(e.limit, "65536"))
@@ -203,7 +218,7 @@ reference_id :: proc(i: int) -> string {
 	offset := i
 	for group in ([][]string{
 		REFERENCE[:], LOCAL_REFERENCE[:], WORK_REFERENCE[:], CATALOG_REFERENCE[:],
-		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:], RESULT_REFERENCE[:], HISTORY_REFERENCE[:], COMPARE_REFERENCE[:], GIT_FINALIZE_REFERENCE[:], MEMORY_REFERENCE[:], FAMILY_REFERENCE[:],
+		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:], RESULT_REFERENCE[:], HISTORY_REFERENCE[:], COMPARE_REFERENCE[:], GIT_FINALIZE_REFERENCE[:], MEMORY_REFERENCE[:], FAMILY_REFERENCE[:], HANDOVER_REFERENCE[:],
 	}) {
 		if offset < len(group) {return group[offset]}
 		offset -= len(group)
@@ -295,8 +310,10 @@ CATALOG_REFERENCE := [15]string {
 @(test)
 reference_count_matches_parts :: proc(t: ^testing.T) {
 	testing.expect_value(t, REFERENCE_COUNT, len(REFERENCE) + len(LOCAL_REFERENCE) + len(WORK_REFERENCE) + len(CATALOG_REFERENCE))
-	testing.expect_value(t, count(), 83)
+	testing.expect_value(t, count(), 91)
 	testing.expect_value(t, count(), total())
+	testing.expect_value(t, int(Operation.Work_Assign), HANDOVER_BASE)
+	testing.expect_value(t, int(Operation.Work_Handover_Show), HANDOVER_BASE + len(HANDOVER_REFERENCE) - 1)
 	testing.expect_value(t, int(Operation.Serve_Work), WORK_SERVICE_BASE)
 	testing.expect_value(t, int(Operation.Session_Events), HISTORY_BASE)
 	testing.expect_value(t, int(Operation.Session_Diff), COMPARE_BASE)
@@ -316,7 +333,7 @@ memory_operation_is_a_private_store_writer_without_launch :: proc(t: ^testing.T)
 	testing.expect_value(t, e.effect, Effects{.Reads_Local, .Reads_Store, .Writes_Store})
 	testing.expect_value(t, e.grant, Grant.Store_Write)
 	testing.expect(t, strings.contains(e.offline, "noko memory --help"))
-	testing.expect_value(t, int(e.op), total() - 1 - len(FAMILY_REFERENCE))
+	testing.expect_value(t, int(e.op), total() - 1 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE))
 	testing.expect_value(t, int(e.op), MEMORY_BASE)
 }
 
@@ -344,7 +361,7 @@ session_diff_is_a_read_only_store_comparison_after_every_earlier_id :: proc(t: ^
 	testing.expect_value(t, e.grant, Grant.None)
 	testing.expect_value(t, e.syntax, "noko session diff LEFT RIGHT --store ROOT [--output json]")
 	testing.expect_value(t, int(e.op), COMPARE_BASE)
-	testing.expect_value(t, int(e.op), total() - 4 - len(FAMILY_REFERENCE))
+	testing.expect_value(t, int(e.op), total() - 4 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE))
 	// The status operation and its exact text are unchanged.
 	status, status_ok := lookup("noko.session.status")
 	testing.expect(t, status_ok && status.syntax == "noko session status N --store ROOT [--output json]")
@@ -360,7 +377,8 @@ session_diff_is_a_read_only_store_comparison_after_every_earlier_id :: proc(t: ^
 @(test)
 family_operations_are_appended_after_git_finalization :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(Operation.Workflow_Run_Child), FAMILY_BASE)
-	testing.expect_value(t, int(Operation.Session_Family), total() - 1)
+	testing.expect_value(t, int(Operation.Session_Family), HANDOVER_BASE - 1)
+	testing.expect_value(t, int(Operation.Work_Assign), total() - len(HANDOVER_REFERENCE))
 	testing.expect_value(t, int(Operation.Memory), FAMILY_BASE - 1)
 	testing.expect_value(t, int(Operation.Git_Finalize_Status), FAMILY_BASE - 2)
 }

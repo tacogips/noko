@@ -203,6 +203,14 @@ REASON_SLUGS := [wb.Reason]string {
 	.Busy               = "busy",
 	.Unsafe_Path        = "unsafe_store",
 	.Indeterminate      = "indeterminate",
+	.Stale_Generation   = "stale_generation",
+	.Stale_Attempt      = "stale_attempt",
+	.Stale_History      = "stale_history",
+	.Not_Authorized     = "not_authorized",
+	.Bad_Signature      = "bad_signature",
+	.Bad_Evidence       = "bad_evidence",
+	.Foreign_Store      = "foreign_store",
+	.Managed_Task       = "managed_task",
 }
 
 @(rodata)
@@ -229,7 +237,8 @@ outcome_of_reason :: proc(r: wb.Reason) -> Outcome {
 	switch r {
 	case .None: return .Ok
 	case .Stale_Version: return .Stale_Store
-	case .Stale_Revision: return .Stale_Task
+	case .Stale_Revision, .Stale_Generation, .Stale_Attempt, .Stale_History: return .Stale_Task
+	case .Not_Authorized, .Bad_Signature, .Bad_Evidence, .Foreign_Store, .Managed_Task: return .Denied
 	case .Missing_Topic: return .Missing_Topic
 	case .No_Anchor: return .No_Anchor
 	case .Missing_Task: return .Missing_Task
@@ -275,6 +284,9 @@ Report :: struct {
 	has_rev:     bool,
 	revision:    u64,
 	view:        ^wv.View,
+	has_fence:   bool,
+	fence:       Fence, // committed fences of a handover edit
+	handover:    ^Handover_View, // signing inputs of handover-show
 }
 
 @(rodata)
@@ -361,6 +373,7 @@ render_human :: proc(r: ^Report, b: ^Buffer) {
 	if r.has_rev {line_u64(b, "revision", r.revision)}
 	if r.has_comment {line_u64(b, "comment", r.comment)}
 	if r.has_link {line_u64(b, "link", r.link)}
+	if r.has_fence {human_fence(&r.fence, b)}
 	switch r.outcome {
 	case .No_Anchor: put(b, "next: noko work create adds the first item and the anchor\n")
 	case .Missing_Topic: put(b, "next: noko work register or noko work create adds the topic\n")
@@ -369,6 +382,7 @@ render_human :: proc(r: ^Report, b: ^Buffer) {
 	case .Ok, .Unchanged, .Empty, .Missing_Task, .Denied, .Unsupported, .Stale_Task, .Busy, .Unsafe, .Corrupt, .Rejected, .Io:
 	}
 	if r.view != nil {human_view(r.view, b)}
+	if r.handover != nil {human_handover(r.handover, b)}
 }
 
 @(private)
@@ -502,6 +516,16 @@ render_json :: proc(r: ^Report, b: ^Buffer) {
 	j_opt(b, "link", r.has_link, r.link)
 	put(b, `,"view":`)
 	if r.view != nil && r.view.status == .Ok {json_view(r.view, b)} else {put(b, "null")}
+	// Handover keys appear only for handover results, so every earlier
+	// result keeps its exact bytes.
+	if r.has_fence {
+		put(b, `,"fence":`)
+		json_fence(&r.fence, b)
+	}
+	if r.handover != nil {
+		put(b, `,"handover":`)
+		json_handover(r.handover, b)
+	}
 	put(b, "}\n")
 }
 

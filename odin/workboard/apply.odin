@@ -21,6 +21,10 @@ apply :: proc(s: ^State, expected_version: u64, cmd: Command) -> (r: Result) {
 		r.reason = why != .None ? why : .Corrupt_Graph
 		return
 	}
+	if generic_blocked(s, cmd) {
+		r.reason = .Managed_Task
+		return
+	}
 	switch c in cmd {
 	case Register_Topic: do_register(s, c, &r)
 	case Create: do_create(s, c, &r)
@@ -39,6 +43,21 @@ apply :: proc(s: ^State, expected_version: u64, cmd: Command) -> (r: Result) {
 		r.version = s.version
 	}
 	return
+}
+
+// Generic edits that change a managed task's revision, status or placement
+// would bypass the signed table or invalidate a signed fence.
+@(private)
+generic_blocked :: proc(s: ^State, cmd: Command) -> bool {
+	if len(s.handover.tasks) == 0 {return false}
+	#partial switch c in cmd {
+	case Retitle: return is_managed(s, c.id)
+	case Move: return is_managed(s, c.id)
+	case Locate: return is_managed(s, c.id)
+	case Unlocate: return is_managed(s, c.id)
+	case Set_Status: return is_managed(s, c.id)
+	}
+	return false
 }
 
 @(private)

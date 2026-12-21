@@ -12,7 +12,11 @@ WORK_HEADER :: "noko work: local work board actions (noko work --help | noko wor
 	"DIR is an existing private directory (mode 0700, yours); nothing is created or repaired.\n" +
 	"Reads (list, lanes, show) need no grant. Each edit also needs\n" +
 	"  --profile local --target local --operation noko.work.ACTION --write --expected VERSION\n" +
-	"where VERSION is the store version from a read. Options precede positionals.\n\n"
+	"where VERSION is the store version from a read. Options precede positionals.\n" +
+	"The signed handover actions (assign deliver reject retry supersede accept reopen) also take\n" +
+	"  --request HEX --signature HEX\n" +
+	"made offline with a key you hold. noko work handover-show reads their signing inputs.\n" +
+	"The CLI never reads or stores a private key.\n\n"
 
 put_entry :: proc(b: ^Buffer, e: operator.Entry, full: bool) {
 	put(b, "  ")

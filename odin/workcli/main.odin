@@ -19,6 +19,7 @@ execute :: proc(args: []string, out: ^Buffer) -> (code: int, to_err: bool) {
 		put(out, "\nTry: noko work --help\n")
 		return 2, true
 	}
+	defer parsed_release(&p)
 	if p.help {
 		if !render_help(out, p.any_help, p.op) {return 1, true}
 		return 0, false

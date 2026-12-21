@@ -118,7 +118,7 @@ apply_init :: proc(s: ^Replay_State, a: Action) -> bool {
 request_of :: proc(a: Action) -> (req: wp.Request, ok: bool) {
 	topic := topic_of(a.topic)
 	t1, t2 := wb.Task_ID(a.t1), wb.Task_ID(a.t2)
-	switch wp.Operation(a.op) {
+	#partial switch wp.Operation(a.op) {
 	case .Register: req = wp.Register_Req{topic}
 	case .Create: req = wp.Create_Req{topic, wb.Kind(a.t1), "t", t2}
 	case .Retitle: req = wp.Retitle_Req{topic, t1, "t"}
@@ -189,7 +189,8 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 	if !ok {return false}
 	out := blank()
 	d := wp.decide(req, capability_of(a), facts_of(a))
-	switch v in d {
+	// Signed handover dispatches are outside the replayed Quint model.
+	#partial switch v in d {
 	case wp.Reject:
 		out.kind, out.why, out.op = "reject", fmt.tprintf("%v", v.why), u64(v.op)
 	case wp.Query:

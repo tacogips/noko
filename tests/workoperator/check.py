@@ -372,12 +372,14 @@ def offline_stage(j, exe_label):
         require(proc.returncode == 0 and proc.stderr == b"", "work help")
         text = proc.stdout.decode()
         for action in ("register", "create", "retitle", "move", "locate", "unlocate", "status", "link", "comment",
-                       "promote", "list", "lanes", "show"):
+                       "promote", "list", "lanes", "show", "assign", "deliver", "reject", "retry", "supersede", "accept",
+                       "reopen", "handover-show"):
             require(f"noko.work.{action}" in text, f"work help lacks {action}")
         require(text == j.run(["work", flag]).stdout.decode(), "help is deterministic")
         require(proc.stdout == j.run(["work", "--help"]).stdout, "-h equals --help")
     for action in ("register", "create", "retitle", "move", "locate", "unlocate", "status", "link", "comment",
-                   "promote", "list", "lanes", "show"):
+                   "promote", "list", "lanes", "show", "assign", "deliver", "reject", "retry", "supersede", "accept",
+                   "reopen", "handover-show"):
         proc = j.run(["work", action, "--help"])
         require(proc.returncode == 0 and proc.stderr == b"" and f"noko.work.{action}".encode() in proc.stdout
                 and b"example:" in proc.stdout, f"{action} --help")

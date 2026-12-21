@@ -107,6 +107,16 @@ Operation :: enum u8 {
 	Workflow_Resume_Child,
 	Workflow_Cancel_Child,
 	Session_Family,
+	// Signed local task handover actions and the read of their signing inputs,
+	// appended last: ordinals 83 to 90.
+	Work_Assign,
+	Work_Deliver,
+	Work_Reject,
+	Work_Retry,
+	Work_Supersede,
+	Work_Accept,
+	Work_Reopen,
+	Work_Handover_Show,
 }
 
 Group :: enum u8 {
@@ -130,6 +140,7 @@ Group :: enum u8 {
 	Git_Final,
 	Memory,
 	Family,
+	Handover,
 }
 
 Effect :: enum u8 {
@@ -206,6 +217,7 @@ GROUP_TITLES := [Group]string {
 	.Git_Final = "local Git finalization (one explicit request, one private local repository, one fixed branch update)",
 	.Memory   = "versioned durable memory (one private store directory; offline, no provider, nothing is ever deleted)",
 	.Family  = "local child reservations (one parent call of one child under one private journal; no agent, no provider)",
+	.Handover = "local task handover (signed by caller-held keys; the CLI never sees a private key)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -783,6 +795,14 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store}, effect_in = "reads the store; at most one root row and one child row", grant = .None, condition = "private ROOT",
 		offline = "itself; noko session family --help", limit = "run id N is a positive decimal; at most 4096 bytes", result = .Json,
 	},
+	.Work_Assign = ENTRY_WORK_ASSIGN,
+	.Work_Deliver = ENTRY_WORK_DELIVER,
+	.Work_Reject = ENTRY_WORK_REJECT,
+	.Work_Retry = ENTRY_WORK_RETRY,
+	.Work_Supersede = ENTRY_WORK_SUPERSEDE,
+	.Work_Accept = ENTRY_WORK_ACCEPT,
+	.Work_Reopen = ENTRY_WORK_REOPEN,
+	.Work_Handover_Show = ENTRY_WORK_HANDOVER_SHOW,
 }
 
 // Number of shipped entries.
