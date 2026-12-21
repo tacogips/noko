@@ -9,7 +9,9 @@ import wb "../workboard"
 // Test-only seeded defects for the negative controls. Empty in production.
 MUTANT :: #config(SEARCHCLI_MUTANT, "")
 
-SOURCE_COUNT :: 2 // board, then notes: the one lock and capture order
+SOURCE_BOARD :: 0 // board, then notes: the one lock and capture order
+SOURCE_NOTES :: 1
+SOURCE_COUNT :: 2
 
 // What a final recheck found for one source, read under the held lock.
 // complete is false when the source could not be read again at all.

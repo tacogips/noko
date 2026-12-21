@@ -73,9 +73,13 @@ has_values :: proc(args: []string, at, count: int) -> bool {
 	return true
 }
 
+// Enough decimal digits for MAX_LIMIT with room for a leading zero.
+@(private)
+MAX_LIMIT_DIGITS :: 4
+
 @(private)
 parse_limit :: proc(s: string) -> (int, bool) {
-	if len(s) == 0 || len(s) > 4 {return 0, false}
+	if len(s) == 0 || len(s) > MAX_LIMIT_DIGITS {return 0, false}
 	v := 0
 	for i in 0 ..< len(s) {
 		if s[i] < '0' || s[i] > '9' {return 0, false}
@@ -190,7 +194,6 @@ parse_into :: proc(p: ^Parsed, argv: []string) -> Parse_Failure {
 			}
 			t, ok := own(p, argv[i])
 			if !ok {return .Allocation}
-			if len(t) == 0 {return .Usage}
 			append(&p.classes, t)
 			i += 1
 		case "--mode":

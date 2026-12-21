@@ -57,15 +57,35 @@ pinned_release :: proc(p: ^Pinned) {
 	p^ = pinned_none()
 }
 
+// Bounded EINTR retries for fstat and fstatat.
 @(private)
-fd_ident :: proc(fd: i32) -> (dev, ino, size: u64, mode, uid, links: u32, ok: bool) {
-	for attempt in 0 ..= 16 {
+MAX_STAT_RETRIES :: 16
+
+// Identity and ownership of an open file. ok is false when it cannot be read.
+@(private)
+File_Ident :: struct {
+	dev, ino, size:   u64,
+	mode, uid, links: u32,
+	ok:               bool,
+}
+
+@(private)
+fd_ident :: proc(fd: i32) -> (id: File_Ident) {
+	for attempt in 0 ..= MAX_STAT_RETRIES {
 		st: posix.stat_t
 		if posix.fstat(posix.FD(fd), &st) == .OK {
 			if st.st_size < 0 {return}
-			return u64(u32(st.st_dev)), u64(st.st_ino), u64(st.st_size), u32(transmute(posix._mode_t)st.st_mode), u32(st.st_uid), u32(st.st_nlink), true
+			return File_Ident{
+				dev = u64(u32(st.st_dev)),
+				ino = u64(st.st_ino),
+				size = u64(st.st_size),
+				mode = u32(transmute(posix._mode_t)st.st_mode),
+				uid = u32(st.st_uid),
+				links = u32(st.st_nlink),
+				ok = true,
+			}
 		}
-		if sc_errno()^ != EINTR || attempt == 16 {return}
+		if sc_errno()^ != EINTR || attempt == MAX_STAT_RETRIES {return}
 	}
 	return
 }
@@ -73,7 +93,7 @@ fd_ident :: proc(fd: i32) -> (dev, ino, size: u64, mode, uid, links: u32, ok: bo
 // The named entry of dir without following links. found is false only on ENOENT.
 @(private)
 named_ident :: proc(dir: i32, name: cstring) -> (dev, ino, size: u64, found: bool, ok: bool) {
-	for attempt in 0 ..= 16 {
+	for attempt in 0 ..= MAX_STAT_RETRIES {
 		st: posix.stat_t
 		if posix.fstatat(posix.FD(dir), name, &st, {.SYMLINK_NOFOLLOW}) == .OK {
 			if st.st_size < 0 {return 0, 0, 0, true, false}
@@ -81,7 +101,7 @@ named_ident :: proc(dir: i32, name: cstring) -> (dev, ino, size: u64, found: boo
 		}
 		err := sc_errno()^
 		if err == ENOENT {return 0, 0, 0, false, true}
-		if err != EINTR || attempt == 16 {return 0, 0, 0, false, false}
+		if err != EINTR || attempt == MAX_STAT_RETRIES {return 0, 0, 0, false, false}
 	}
 	return 0, 0, 0, false, false
 }
@@ -133,12 +153,12 @@ pin_source :: proc(path: string, image_name: cstring) -> (p: Pinned, f: Failure)
 	fd, wf := walk_dir(path)
 	if wf != .None {return pinned_none(), wf}
 	p.dir_fd = fd
-	dev, ino, _, mode, uid, _, ok := fd_ident(fd)
-	if !ok || mode != 0o040700 || uid != u32(posix.geteuid()) {
+	dir := fd_ident(fd)
+	if !dir.ok || dir.mode != 0o040700 || dir.uid != u32(posix.geteuid()) {
 		pinned_release(&p)
 		return pinned_none(), .Inaccessible
 	}
-	p.dir_dev, p.dir_ino = dev, ino
+	p.dir_dev, p.dir_ino = dir.dev, dir.ino
 	if sc_flock(fd, LOCK_SH | LOCK_NB) != 0 {
 		busy := sc_errno()^ == EWOULDBLOCK
 		pinned_release(&p)
@@ -160,12 +180,12 @@ pin_source :: proc(path: string, image_name: cstring) -> (p: Pinned, f: Failure)
 		return pinned_none(), .Inaccessible
 	}
 	p.image_fd = img
-	idev, iino, isize, imode, iuid, ilinks, iok := fd_ident(img)
-	if !iok || imode != 0o100600 || ilinks != 1 || iuid != u32(posix.geteuid()) {
+	image := fd_ident(img)
+	if !image.ok || image.mode != 0o100600 || image.links != 1 || image.uid != u32(posix.geteuid()) {
 		pinned_release(&p)
 		return pinned_none(), .Inaccessible
 	}
-	p.img_dev, p.img_ino, p.img_size = idev, iino, isize
+	p.img_dev, p.img_ino, p.img_size = image.dev, image.ino, image.size
 	p.used = true
 	return p, .None
 }
@@ -175,15 +195,15 @@ pin_source :: proc(path: string, image_name: cstring) -> (p: Pinned, f: Failure)
 pinned_unchanged :: proc(p: ^Pinned, path: string, image_name: cstring) -> (path_same, image_same: bool) {
 	fd, wf := walk_dir(path)
 	if wf == .None {
-		dev, ino, _, _, _, _, ok := fd_ident(fd)
-		path_same = ok && dev == p.dir_dev && ino == p.dir_ino
+		dir := fd_ident(fd)
+		path_same = dir.ok && dir.dev == p.dir_dev && dir.ino == p.dir_ino
 		posix.close(posix.FD(fd))
 	}
 	dev, ino, size, found, ok := named_ident(p.dir_fd, image_name)
 	image_same = ok && found && dev == p.img_dev && ino == p.img_ino && size == p.img_size
 	if image_same {
-		fdev, fino, fsize, _, _, links, fok := fd_ident(p.image_fd)
-		image_same = fok && fdev == p.img_dev && fino == p.img_ino && fsize == p.img_size && links == 1
+		cur := fd_ident(p.image_fd)
+		image_same = cur.ok && cur.dev == p.img_dev && cur.ino == p.img_ino && cur.size == p.img_size && cur.links == 1
 	}
 	return
 }

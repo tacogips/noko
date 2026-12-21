@@ -220,38 +220,39 @@ open_sources :: proc(r: ^Run) -> Failure {
 	for i in 0 ..< SOURCE_COUNT {r.pins[i] = pinned_none()}
 	// Host bindings are authority and may exceed the request: a source the scope
 	// does not need is never opened. A needed source must be bound.
-	if _, ok := r.host.bindings.board.?; r.want[0] && !ok {return .Usage}
-	if _, ok := r.host.bindings.notes.?; r.want[1] && !ok {return .Usage}
-	if b, ok := r.host.bindings.board.?; ok && r.want[0] {
+	if _, ok := r.host.bindings.board.?; r.want[SOURCE_BOARD] && !ok {return .Usage}
+	if _, ok := r.host.bindings.notes.?; r.want[SOURCE_NOTES] && !ok {return .Usage}
+	if b, ok := r.host.bindings.board.?; ok && r.want[SOURCE_BOARD] {
 		p, f := pin_source(b.dir, BOARD_IMAGE)
 		if f != .None {return f}
-		r.pins[0] = p
+		r.pins[SOURCE_BOARD] = p
 	}
-	if n, ok := r.host.bindings.notes.?; ok && r.want[1] {
+	if n, ok := r.host.bindings.notes.?; ok && r.want[SOURCE_NOTES] {
 		// Two names for one directory are refused before the image is looked up.
-		if r.pins[0].used {
+		if r.pins[SOURCE_BOARD].used {
 			nfd, wf := walk_dir(n.dir)
 			if wf == .None {
-				dev, ino, _, _, _, _, iok := fd_ident(nfd)
+				dir := fd_ident(nfd)
 				posix.close(posix.FD(nfd))
-				if iok && dev == r.pins[0].dir_dev && ino == r.pins[0].dir_ino {return .Inaccessible}
+				if dir.ok && dir.dev == r.pins[SOURCE_BOARD].dir_dev && dir.ino == r.pins[SOURCE_BOARD].dir_ino {return .Inaccessible}
 			}
 		}
 		p, f := pin_source(n.dir, NOTES_IMAGE)
 		if f != .None {return f}
-		r.pins[1] = p
+		r.pins[SOURCE_NOTES] = p
 	}
 	// Two names for one directory would double the evidence of one source.
-	if r.pins[0].used && r.pins[1].used && r.pins[0].dir_dev == r.pins[1].dir_dev && r.pins[0].dir_ino == r.pins[1].dir_ino {
+	pb, pn := &r.pins[SOURCE_BOARD], &r.pins[SOURCE_NOTES]
+	if pb.used && pn.used && pb.dir_dev == pn.dir_dev && pb.dir_ino == pn.dir_ino {
 		return .Inaccessible
 	}
-	if r.pins[0].used {
-		s, f := open_board_store(&r.pins[0])
+	if pb.used {
+		s, f := open_board_store(pb)
 		if f != .None {return f}
 		r.bstore = s
 	}
-	if r.pins[1].used {
-		s, f := open_notes_store(&r.pins[1])
+	if pn.used {
+		s, f := open_notes_store(pn)
 		if f != .None {return f}
 		r.nstore = s
 	}
@@ -366,14 +367,14 @@ put_row :: proc(r: ^Run, kind: Key_Kind, id: u64, title, body: string) -> Failur
 }
 
 @(private)
-build_board_rows :: proc(r: ^Run, kinds: [2]bool) -> Failure {
+build_board_rows :: proc(r: ^Run, include_comments, include_tasks: bool) -> Failure {
 	b, bok := r.host.bindings.board.?
 	if !bok || !r.have_b {return .None}
 	if !filter_admits(topic_filter_of(r.req), b.topic, true) {return .None}
 	view := rt.View{kinds = {.Task, .Comment}, mode = r.req.mode}
 	g := &r.auth.board
 	allocator := context.allocator
-	if kinds[0] {
+	if include_comments {
 		// Comments first: their keys sort before items.
 		for &c in r.bstate.comments {
 			if cancelled(r) {return .Interrupted}
@@ -387,7 +388,7 @@ build_board_rows :: proc(r: ^Run, kinds: [2]bool) -> Failure {
 			if f != .None {return f}
 		}
 	}
-	if kinds[1] {
+	if include_tasks {
 		for &t in r.bstate.tasks {
 			if cancelled(r) {return .Interrupted}
 			if !rt.task_indexed(g, view, &t) {continue}
@@ -461,7 +462,7 @@ build_index :: proc(r: ^Run) -> Failure {
 	r.index = made
 	scope := r.req.scope
 	if scope_needs_board(scope) {
-		if f := build_board_rows(r, [2]bool{scope == .All || scope == .Work || scope == .Comments, scope == .All || scope == .Work || scope == .Tasks}); f != .None {return f}
+		if f := build_board_rows(r, scope == .All || scope == .Work || scope == .Comments, scope == .All || scope == .Work || scope == .Tasks); f != .None {return f}
 	}
 	if scope_needs_notes(scope) {
 		if f := build_note_rows(r); f != .None {return f}
@@ -592,10 +593,10 @@ recheck :: proc(r: ^Run) -> Failure {
 	fresh_b: wb.State
 	have_fresh_b := false
 	defer if have_fresh_b {wb.state_release(&fresh_b)}
-	if r.want[0] {
-		c := &checks[0]
+	if r.want[SOURCE_BOARD] {
+		c := &checks[SOURCE_BOARD]
 		b, _ := r.host.bindings.board.?
-		c.path_same, c.image_same = pinned_unchanged(&r.pins[0], b.dir, BOARD_IMAGE)
+		c.path_same, c.image_same = pinned_unchanged(&r.pins[SOURCE_BOARD],b.dir, BOARD_IMAGE)
 		st, why := board.snapshot(r.bstore)
 		c.complete = why == .None
 		if c.complete {
@@ -603,10 +604,10 @@ recheck :: proc(r: ^Run) -> Failure {
 			c.version_same = st.version == r.bversion && wb.state_digest(&fresh_b) == r.bdigest
 		}
 	}
-	if r.want[1] {
-		c := &checks[1]
+	if r.want[SOURCE_NOTES] {
+		c := &checks[SOURCE_NOTES]
 		n, _ := r.host.bindings.notes.?
-		c.path_same, c.image_same = pinned_unchanged(&r.pins[1], n.dir, NOTES_IMAGE)
+		c.path_same, c.image_same = pinned_unchanged(&r.pins[SOURCE_NOTES],n.dir, NOTES_IMAGE)
 		st, why := kstore.snapshot(r.nstore)
 		c.complete = why == .None
 		if c.complete {
