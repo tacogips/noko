@@ -188,7 +188,10 @@ def verify(binary, root):
 
     for invalid in (args[2:], args + args[:2], args + ["--skip"], args + ["--claude", driver],
                     args + ["--model", "x"], args[:3] + [IDS[0]] + args[4:],
-                    args[:3] + ["missing"] + args[4:], args[:8] + args[9:]):
+                    args[:3] + ["missing"] + args[4:], args[:8] + args[9:],
+                    # Inputs this plan does not declare or require never reach a launch.
+                    args + ["--param", "q=1"], args + ["--param", "no equals"],
+                    args + ["--allow-dependency", "unused"], args + ["--allow-dependency", ""]):
         invoke("bad-option", arguments=invalid)
     for tail in (["--max-steps", *args[:2], "6", *args[2:], graph],
                  [*args[2:], graph, *args[:2]],

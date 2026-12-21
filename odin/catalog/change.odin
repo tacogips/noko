@@ -3,6 +3,7 @@ package catalog
 import "core:crypto/sha2"
 import "core:unicode/utf8"
 import "core:strings"
+import host "../planhost"
 
 // Admission is independent of storage and must precede any lookup or input read.
 validate_change_authority :: proc(authority: [16]u8, caller: Caller, request: Request_ID, change: Change) -> Error {
@@ -38,6 +39,42 @@ hash_u64 :: proc(ctx: ^sha2.Context_256, n: u64) {
 hash_bytes :: proc(ctx: ^sha2.Context_256, b: []u8) {
  hash_u32(ctx, u32(len(b))); sha2.update(ctx, b)
 }
+// Versioned trailer for nonempty inputs only, so the empty-input fingerprint
+// is byte-identical to the original. Each item with inputs is framed by its
+// index. Pairs are sorted by name and permissions by bytes, so request order
+// never matters. Names are unique after validation, so ties cannot occur
+// except in rejected input, where the stable insertion order still applies.
+@(private)
+hash_inputs :: proc(ctx: ^sha2.Context_256, change: Change) {
+ started := false
+ for item, index in change.items {
+  if len(item.inputs.bindings) == 0 && len(item.inputs.dependencies) == 0 { continue }
+  if !started { sha2.update(ctx, transmute([]u8)string("noko-catalog-inputs-1")); started = true }
+  hash_u32(ctx, u32(index))
+  pairs := item.inputs.bindings
+  order: [host.MAX_INPUT_BINDINGS]int
+  for i in 0..<len(pairs) {
+   j := i
+   for j > 0 && pairs[order[j-1]].name > pairs[i].name { order[j] = order[j-1]; j -= 1 }
+   order[j] = i
+  }
+  hash_u32(ctx, u32(len(pairs)))
+  for i in 0..<len(pairs) {
+   hash_bytes(ctx, transmute([]u8)pairs[order[i]].name)
+   hash_bytes(ctx, transmute([]u8)pairs[order[i]].value)
+  }
+  ids := item.inputs.dependencies
+  slots: [host.MAX_INPUT_DEPENDENCIES]int
+  for i in 0..<len(ids) {
+   j := i
+   for j > 0 && ids[slots[j-1]] > ids[i] { slots[j] = slots[j-1]; j -= 1 }
+   slots[j] = i
+  }
+  hash_u32(ctx, u32(len(ids)))
+  for i in 0..<len(ids) { hash_bytes(ctx, transmute([]u8)ids[slots[i]]) }
+ }
+}
+
 change_fingerprint :: proc(authority: [16]u8, caller: Caller, request: Request_ID, change: Change) -> (Digest, Error) {
  err := validate_change_authority(authority, caller, request, change)
  if err != .None { return {}, err }
@@ -55,6 +92,7 @@ change_fingerprint :: proc(authority: [16]u8, caller: Caller, request: Request_I
   hash_bytes(&ctx, item.bytes)
  }
  hash_bytes(&ctx, transmute([]u8)change.reason)
+ hash_inputs(&ctx, change)
  out: Digest
  sha2.final(&ctx, out[:])
  return out, .None

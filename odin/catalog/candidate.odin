@@ -1,15 +1,22 @@
 package catalog
 
 import "core:mem"
-import "core:os"
 import fp "../flowplan"
 import host "../planhost"
 
 // The returned plan owns its decoded data. The caller releases it with
 // flowplan.release; source and bindings remain borrowed only during this call.
+// This variant takes the exact empty input.
 compile_candidate :: proc(id: string, source: []u8, caps: fp.Capabilities, a: mem.Allocator) -> (fp.Plan, fp.Diagnostic, Error) {
+ return compile_candidate_inputs(id, source, {}, caps, a)
+}
+
+// Compile and admit with explicit typed inputs. The permissions in inputs
+// replace any in caps, so no profile carries an ambient grant. On failure the
+// plan is a zero value and the diagnostic uses flowplan's order and locations.
+compile_candidate_inputs :: proc(id: string, source: []u8, inputs: host.Inputs, caps: fp.Capabilities, a: mem.Allocator) -> (fp.Plan, fp.Diagnostic, Error) {
  if !valid_id(id) || len(source) > default_limits().max_item_bytes { return nil, {}, .Invalid_Input }
- plan, diagnostic := host.open(source, nil, caps, a)
+ plan, diagnostic := host.open_inputs(source, inputs, caps, a)
  if diagnostic.code != .None { return nil, diagnostic, .Invalid_Input }
  summary, ok := fp.summary(&plan)
  if !ok || summary.id != id {
@@ -27,12 +34,7 @@ compile_candidate :: proc(id: string, source: []u8, caps: fp.Capabilities, a: me
 
 @(private)
 candidate_caps :: proc() -> fp.Capabilities {
- // Keep the import referenced in ordinary builds as well as probe builds.
- _ = os.get_env_alloc
- when #config(NOKO_CATALOG_PROBE, false) {
-  driver := os.get_env_alloc("NOKO_CATALOG_TEST_DRIVER", context.allocator)
-  defer delete(driver)
-  return host.local_caps(driver == "private-fanout-v1")
- }
- return host.local_caps(false)
+ // Registration admission only. It ignores launch grants and the environment,
+ // so agent and reviewer definitions can be stored. Run re-admits separately.
+ return host.definition_caps()
 }

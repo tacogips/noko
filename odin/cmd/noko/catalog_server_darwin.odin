@@ -2,6 +2,7 @@ package main
 
 import catalog "../../catalog"
 import flowapi "../../flowapi"
+import ph "../../planhost"
 import "core:mem"
 import "core:fmt"
 import gql "../../../vendor/odin-graphql/graphql"
@@ -12,6 +13,10 @@ Catalog_Server :: struct {
  root: ^catalog.Verified_Root,
  caller: ^catalog.Caller,
  grants: flowapi.Catalog_Grants,
+ // Operator ceiling for request dependency permissions. Borrowed from the
+ // serve options. Empty means no request may assert a permission. The
+ // GraphQL stage checks each request subset with planhost.within_ceiling.
+ ceiling: []string,
 }
 
 // command is selected by the local host, never taken from a request body.
@@ -159,7 +164,16 @@ catalog_server_resolve_detail :: proc(server: ^Catalog_Server, action: flowapi.C
  id: string
  key, left, right: catalog.Snapshot
  seen: bit_set[Catalog_Detail_Field]
+ // Index zero is the only set for single-snapshot fields and the left side of compare.
+ sets: [2]ph.Input_Set
+ taken: [2]bit_set[flowapi.Catalog_Input_Kind]
  for field in args.fields {
+  if kind, right := flowapi.catalog_input_kind(field.name); kind != .None {
+   if flowapi.catalog_input_compare_field(field.name) != (action == .Compare) { return {}, .Failed }
+   side := 1 if right else 0
+   if !flowapi.catalog_decode_input(&sets[side], &taken[side], kind, field.value) { return {}, .Failed }
+   continue
+  }
   if field.value.kind != .String { return {}, .Failed }
   switch field.name {
   case "id":
@@ -177,6 +191,9 @@ catalog_server_resolve_detail :: proc(server: ^Catalog_Server, action: flowapi.C
   }
  }
  if .Id not_in seen || (.Snapshot in seen && key.id != id) || (action == .Compare && (.Left not_in seen || .Right not_in seen || left.id != id || right.id != id)) { return {}, .Failed }
+ // Each side must stay inside the operator ceiling before the catalog opens.
+ for &set in sets { if ph.within_ceiling(ph.input_view(&set), server.ceiling).code != .None { return {}, .Failed } }
+ left_inputs, right_inputs := ph.input_view(&sets[0]), ph.input_view(&sets[1])
  owner, err := catalog.open(server.root^, .Existing, arena); if err != .None { return {}, .Failed }
  defer _ = catalog.close(&owner)
  buffer, alloc_err := make([]u8, CATALOG_LARGE_BUF_BYTES, arena); if alloc_err != nil { return {}, .Failed }
@@ -184,18 +201,18 @@ catalog_server_resolve_detail :: proc(server: ^Catalog_Server, action: flowapi.C
  ok: bool
  #partial switch action {
  case .Show, .Export:
-  detail, e := catalog.detail(&owner, server.caller^, id, key, action == .Export, arena); if e != .None { return {}, .Failed }
+  detail, e := catalog.detail_inputs(&owner, server.caller^, id, key, action == .Export, left_inputs, arena); if e != .None { return {}, .Failed }
   defer catalog.release_detail(&detail)
   if action == .Show { encoded, ok = detail_json(buffer, detail) } else {
    if detail.kind == .Delete { return {}, .Failed }
    used := 0; ok = append_base64(buffer, &used, detail.bytes); encoded = string(buffer[:used])
   }
  case .Compare:
-  comparison, e := catalog.compare_snapshots(&owner, server.caller^, left, right, arena); if e != .None { return {}, .Failed }
+  comparison, e := catalog.compare_snapshots_inputs(&owner, server.caller^, left, right, left_inputs, right_inputs, arena); if e != .None { return {}, .Failed }
   defer catalog.release_comparison(&comparison)
   encoded, ok = comparison_json(buffer, comparison)
  case .Inspect, .Validate:
-  view, e := catalog.inspect(&owner, server.caller^, id, key, arena); if e != .None { return {}, .Failed }
+  view, e := catalog.inspect_inputs(&owner, server.caller^, id, key, left_inputs, arena); if e != .None { return {}, .Failed }
   if action == .Validate { encoded = "valid"; ok = true } else {
    encoded = fmt.bprintf(buffer, "nodes=%d steps=%d edges=%d entry=%d", view.node_count, view.step_count, view.edge_count, view.entry); ok = true
   }
@@ -226,10 +243,19 @@ catalog_server_mutation :: proc(server: ^Catalog_Server, action: flowapi.Catalog
  items: [CATALOG_MAX_BATCH_ITEMS]catalog.Change_Item
  sources: [CATALOG_MAX_BATCH_ITEMS]Catalog_Source
  defer for &source in sources { if source.bytes != nil { catalog_bridge_release(&source) } }
+ // One input set per item. Items borrow these sets until apply returns.
+ sets: [8]ph.Input_Set
+ taken: [8]bit_set[flowapi.Catalog_Input_Kind]
  count := 1
  seen: bit_set[Catalog_Mutation_Field]
  request: catalog.Request_ID
  for field in args.fields {
+  if kind, _ := flowapi.catalog_input_kind(field.name); kind != .None {
+   // Single-item fields only. Import carries its inputs on each item.
+   if action == .Import || action == .Delete || flowapi.catalog_input_compare_field(field.name) { return {}, .Failed }
+   if !flowapi.catalog_decode_input(&sets[0], &taken[0], kind, field.value) { return {}, .Failed }
+   continue
+  }
   switch field.name {
   case "request":
    if .Request in seen || field.value.kind != .String { return {}, .Failed }; seen += {.Request}
@@ -254,6 +280,10 @@ catalog_server_mutation :: proc(server: ^Catalog_Server, action: flowapi.Catalog
     if value.kind != .Object { return {}, .Failed }
     id_seen, bytes_seen := false, false
     for part in value.fields {
+     if kind, _ := flowapi.catalog_input_kind(part.name); kind != .None && !flowapi.catalog_input_compare_field(part.name) {
+      if !flowapi.catalog_decode_input(&sets[i], &taken[i], kind, part.value) { return {}, .Failed }
+      continue
+     }
      switch part.name {
      case "id": if id_seen || part.value.kind != .String { return {}, .Failed }; id_seen = true; items[i].id = part.value.s
      case "bytes":
@@ -275,6 +305,12 @@ catalog_server_mutation :: proc(server: ^Catalog_Server, action: flowapi.Catalog
  case .Delete: required += {.Id, .Expected}
  }
  if seen & required != required { return {}, .Failed }
+ // Every item's inputs are decoded and inside the ceiling before the catalog opens.
+ for i in 0..<count {
+  inputs := ph.input_view(&sets[i])
+  if ph.within_ceiling(inputs, server.ceiling).code != .None { return {}, .Failed }
+  items[i].inputs = inputs
+ }
  change.items = items[:count]
  buffer, be := make([]u8, CATALOG_SERVER_RECEIPT_BYTES, arena); if be != nil { return {}, .Failed }
  fields, fe := make([]gql.Field_Value, 1, arena); if fe != nil { return {}, .Failed }

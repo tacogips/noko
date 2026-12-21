@@ -4,12 +4,13 @@ package cli
 import "core:fmt"
 import "core:crypto"
 import "core:math/rand"
+import "core:strings"
 import fp "../../flowplan"
 import local "../../flowplan/local"
 import fr "../../flowrun"
 import ph ".."
 
-REVIEW_HELP :: "usage: noko workflow review-run --verify ID --review ID --repair ID --accept ID --authorize-launch --review-driver ABS --workdir ABS --home ABS [--max-steps N] [--deadline-ms MS] FILE\n"
+REVIEW_HELP :: "usage: noko workflow review-run --verify ID --review ID --repair ID --accept ID --authorize-launch --review-driver ABS --workdir ABS --home ABS [--max-steps N] [--deadline-ms MS] [--param K=V ...] [--allow-dependency ID ...] FILE\n"
 
 review_usage :: proc(h: Host) -> int {
  if !write_all(h, .Err, "noko: workflow: usage\n") {return 1}
@@ -26,6 +27,7 @@ review_main :: proc(tail: []string) -> int {
  ids: [4]string
  seen: [4]bool
  args: [16]string
+ given: ph.Input_Set
  n, i := 0, 0
  for i < len(tail) {
   t := tail[i]
@@ -34,6 +36,18 @@ review_main :: proc(tail: []string) -> int {
   if role >= 0 {
    if seen[role] || i+1 >= len(tail)-1 || !valid_file_arg(tail[i+1]) {return review_usage(h)}
    seen[role]=true; ids[role]=tail[i+1]; i+=2; continue
+  }
+  if t == "--param" || t == "--allow-dependency" {
+   // Pairs and permissions borrow argv until return. FILE stays last.
+   if i+1 >= len(tail)-1 {return review_usage(h)}
+   value := tail[i+1]
+   eq := strings.index_byte(value, '=')
+   if t == "--allow-dependency" {
+    if ph.input_add_dependency(&given, value) != .None {return review_usage(h)}
+   } else if eq <= 0 || ph.input_add_binding(&given, value[:eq], value[eq+1:]) != .None {
+    return review_usage(h)
+   }
+   i+=2; continue
   }
   if t == "--claude" || t == "--model" || t == "--file" || t == "--store" || t == "--skip" || t == "--help" || n >= len(args) {return review_usage(h)}
   if t == "--review-driver" || t == "--workdir" || t == "--home" || t == "--max-steps" || t == "--deadline-ms" {
@@ -50,8 +64,11 @@ review_main :: proc(tail: []string) -> int {
  if code != .None || !req.has_grant || req.path != tail[len(tail)-1] {return review_usage(h)}
  snap := h.snapshot_strict(h.ctx, req.path, context.allocator)
  if snap.status != .Ok {return snap_fail_run(h, snap.status, true)}
- caps := ph.local_caps(true)
- plan, diag := ph.open(snap.bytes, nil, caps, context.allocator)
+ // Only this route adds Reviewer. Permissions come from this command line.
+ inputs := ph.input_view(&given)
+ caps := ph.review_caps()
+ caps.dependencies = inputs.dependencies
+ plan, diag := ph.open_inputs(snap.bytes, inputs, caps, context.allocator)
  wipe_snapshot(snap, context.allocator)
  if diag.code != .None {return strict_line(h, diag)}
  defer fp.release(&plan)

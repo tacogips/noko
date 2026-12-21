@@ -3,6 +3,7 @@ package catalog
 import "core:strings"
 import "core:unicode/utf8"
 import clispec "clispec"
+import host "../planhost"
 
 // The returned strings borrow argv. No file or catalog is opened here.
 // The verbs, grants and their descriptors live once in the pure clispec
@@ -51,6 +52,72 @@ cli_snapshot :: proc(s: string) -> (Snapshot, bool) {
  return Snapshot{authority = authority, id = rest[:slash], sequence = seq}, true
 }
 
+// Verbs that accept explicit inputs. Compare, delete, list, versions, receipt
+// and init take none.
+CLI_INPUT_VERBS :: bit_set[CLI_Verb]{.Import, .Update, .Restore, .Show, .Export, .Inspect, .Validate, .Run}
+CLI_MAX_ITEMS :: 8
+
+// Collect every --param K=V and --allow-dependency ID into one set per item.
+// A pair after an import ID FILE pair belongs to that item. Options before the
+// first pair belong to item zero, which the parser allows only for one item.
+// Names, values and IDs borrow args. Capacity is checked before each store and
+// content stays with flowplan's own diagnostics. Other verbs use set zero.
+cli_inputs :: proc(args: []string, sets: []host.Input_Set) -> bool {
+ if len(args) == 0 { return false }
+ positional := 0
+ for i := 1; i < len(args); {
+  arg := args[i]
+  if len(arg) < 2 || arg[:2] != "--" { positional += 1; i += 1; continue }
+  if i+1 >= len(args) { return false }
+  value := args[i+1]
+  i += 2
+  if arg != "--param" && arg != "--allow-dependency" { continue }
+  index := 0
+  if args[0] == "import" {
+   if positional % 2 == 1 { return false }
+   index = max(positional/2 - 1, 0)
+  }
+  if index >= len(sets) { return false }
+  if arg == "--allow-dependency" {
+   if host.input_add_dependency(&sets[index], value) != .None { return false }
+   continue
+  }
+  eq := strings.index_byte(value, '=')
+  if eq <= 0 || host.input_add_binding(&sets[index], value[:eq], value[eq+1:]) != .None { return false }
+ }
+ return true
+}
+
+// Compare takes independent inputs for each side. Left and right sets never
+// share a pair or a permission. Values borrow args and capacity is checked
+// before each store. Other verbs reject these options in cli_parse.
+cli_compare_inputs :: proc(args: []string, left, right: ^host.Input_Set) -> bool {
+ if len(args) == 0 || args[0] != "compare" { return false }
+ for i := 1; i < len(args); {
+  arg := args[i]
+  if len(arg) < 2 || arg[:2] != "--" { i += 1; continue }
+  if i+1 >= len(args) { return false }
+  value := args[i+1]
+  i += 2
+  set: ^host.Input_Set
+  param := false
+  switch arg {
+  case "--left-param": set = left; param = true
+  case "--right-param": set = right; param = true
+  case "--left-allow-dependency": set = left
+  case "--right-allow-dependency": set = right
+  case: continue
+  }
+  if !param {
+   if host.input_add_dependency(set, value) != .None { return false }
+   continue
+  }
+  eq := strings.index_byte(value, '=')
+  if eq <= 0 || host.input_add_binding(set, value[:eq], value[eq+1:]) != .None { return false }
+ }
+ return true
+}
+
 // Parsed arguments borrow the original argument vector.
 CLI_Arguments :: struct {
  descriptor: CLI_Descriptor,
@@ -65,6 +132,7 @@ CLI_Arguments :: struct {
  after: string,
  before: Snapshot,
  has_before: bool,
+ leading_inputs: bool, // inputs before the first import pair
 }
 
 // Authorization is checked before inspecting any argument after the verb.
@@ -73,6 +141,8 @@ cli_parse :: proc(args: []string, grants: bit_set[CLI_Grant]) -> (CLI_Arguments,
  d, found := cli_descriptor(args[0])
  if !found || !(d.grant in grants) { return {}, false }
  result := CLI_Arguments{descriptor = d}
+ has_inputs := false
+ has_compare_inputs := false
  i := 1
  for i < len(args) {
   arg := args[i]
@@ -90,6 +160,16 @@ cli_parse :: proc(args: []string, grants: bit_set[CLI_Grant]) -> (CLI_Arguments,
     if result.reason != "" || !(d.verb in bit_set[CLI_Verb]{.Import, .Update, .Restore, .Delete}) || len(value) == 0 || len(value) > MAX_REASON_BYTES || !utf8.valid_string(value) || len(strings.trim_space(value)) == 0 { return {}, false }
     for c in value { if c < 32 || (c >= 127 && c <= 159) { return {}, false } }
     result.reason = value
+   case "--param", "--allow-dependency":
+    // Shape only. cli_inputs stores the values and checks capacity below.
+    if !(d.verb in CLI_INPUT_VERBS) || (d.verb == .Import && result.positional_count % 2 == 1) { return {}, false }
+    if d.verb == .Import && result.positional_count == 0 { result.leading_inputs = true }
+    if arg == "--param" && strings.index_byte(value, '=') <= 0 { return {}, false }
+    has_inputs = true
+   case "--left-param", "--right-param", "--left-allow-dependency", "--right-allow-dependency":
+    if d.verb != .Compare { return {}, false }
+    if (arg == "--left-param" || arg == "--right-param") && strings.index_byte(value, '=') <= 0 { return {}, false }
+    has_compare_inputs = true
    case "--limit":
     if result.limit != 0 || !(d.verb in bit_set[CLI_Verb]{.List, .Versions}) { return {}, false }
     for c in value { if c < '0' || c > '9' || result.limit > MAX_PAGE_LIMIT { return {}, false }; result.limit = result.limit*10 + int(c-'0') }
@@ -136,5 +216,14 @@ cli_parse :: proc(args: []string, grants: bit_set[CLI_Grant]) -> (CLI_Arguments,
  if result.has_before && result.before.id != result.positional[0] { return {}, false }
  if (d.verb in bit_set[CLI_Verb]{.Import, .Update, .Restore, .Delete}) && (!result.has_request || result.reason == "") { return {}, false }
  if (d.verb in bit_set[CLI_Verb]{.Update, .Restore, .Delete, .Run}) && !result.has_expected { return {}, false }
+ if result.leading_inputs && n != 2 { return {}, false }
+ if has_inputs {
+  scratch: [CLI_MAX_ITEMS]host.Input_Set
+  if !cli_inputs(args, scratch[:]) { return {}, false }
+ }
+ if has_compare_inputs {
+  left, right: host.Input_Set
+  if !cli_compare_inputs(args, &left, &right) { return {}, false }
+ }
  return result, true
 }

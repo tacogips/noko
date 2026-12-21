@@ -23,7 +23,13 @@ release_detail :: proc(d: ^Detail) {
  d^ = {}
 }
 
-detail :: proc(o: ^Owner, caller: Caller, id: string, key: Snapshot, include_source: bool, a: mem.Allocator) -> (result: Detail, err: Error) {
+detail :: proc(o: ^Owner, caller: Caller, id: string, key: Snapshot, include_source: bool, a: mem.Allocator) -> (Detail, Error) {
+ return detail_inputs(o, caller, id, key, include_source, {}, a)
+}
+
+// Show and export with resupplied inputs. Exported source bytes are exact and
+// independent of the inputs. A delete snapshot carries no content to bind.
+detail_inputs :: proc(o: ^Owner, caller: Caller, id: string, key: Snapshot, include_source: bool, inputs: host.Inputs, a: mem.Allocator) -> (result: Detail, err: Error) {
  if !caller.read || (include_source && !caller.source) || !valid_principal(caller.principal) { return {}, .Unauthorized }
  if o == nil || o.db == nil || o.quarantined || !valid_id(id) { return {}, .Invalid_Input }
  if e := sql_execute(o.db, "BEGIN"); e != .None { return {}, e }
@@ -37,7 +43,7 @@ detail :: proc(o: ^Owner, caller: Caller, id: string, key: Snapshot, include_sou
  }
  if selected.id != id { return {}, .Invalid_Input }
  plan: fp.Plan
- snapshot, e := load_snapshot(o, selected, a, &plan)
+ snapshot, e := load_snapshot(o, selected, a, &plan, inputs)
  if e != .None { return {}, e }
  defer release_snapshot(&snapshot)
  if snapshot.kind != .Delete {

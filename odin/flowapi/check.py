@@ -152,7 +152,7 @@ def stage_design():
 
 IMPORT_RE = re.compile(r'^\s*import\s+(?:\w+\s+)?"([^"]+)"', re.M)
 ALLOWED_PREFIXES = ("core:", "base:", "system:c")
-ALLOWED_PATHS = {"../flowgraph", "../../vendor/odin-graphql/graphql", "../../vendor/odin-graphql/graphql/transport"}
+ALLOWED_PATHS = {"../flowgraph", "../planhost","../../vendor/odin-graphql/graphql", "../../vendor/odin-graphql/graphql/transport"}
 
 
 def stage_deps():

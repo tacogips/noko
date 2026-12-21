@@ -89,6 +89,33 @@ requirement :: proc(p: ^Plan, i: u32) -> (string,Location,bool) {
 	return material(b.pool,b.deps[i].span),b.deps[i].at,true
 }
 
+// Read-only membership queries over the effective requirements. Both return
+// the first offending ID in input order with a safe capability location, or
+// a zero diagnostic. Neither changes admission semantics.
+unrequired_dependency :: proc(p: ^Plan, ids: []string) -> Diagnostic {
+	b := backing(p)
+	if b == nil {return {code=.Internal,phase=.Admission,at=invalid_plan_location()}}
+	for id,i in ids {
+		found := false
+		for dep in b.deps[:b.n_deps] {
+			if material(b.pool,dep.span) == id {found = true; break}
+		}
+		if !found {return {code=.Denied,denial=.Dependency,phase=.Admission,at=external_location(.Caps,i,false)}}
+	}
+	return {}
+}
+
+unapproved_dependency :: proc(ids, ceiling: []string) -> Diagnostic {
+	for id,i in ids {
+		found := false
+		for approved in ceiling {
+			if approved == id {found = true; break}
+		}
+		if !found {return {code=.Denied,denial=.Dependency,phase=.Admission,at=external_location(.Caps,i,false)}}
+	}
+	return {}
+}
+
 parameter :: proc(p: ^Plan, i: Param_Index) -> (string,u32,Location,bool) {
 	b := backing(p)
 	if b == nil || u32(i) >= b.n_params {return "",0,{},false}

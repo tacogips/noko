@@ -246,7 +246,7 @@ TABLE := #partial [Operation]Entry {
 	},
 	.Workflow_Review_Run = {
 		op = .Workflow_Review_Run, id = "noko.workflow.review-run", group = .Workflow, label = "run a review workflow through a driver",
-		syntax = "noko workflow review-run --verify V --review R --repair P --accept A --authorize-launch --review-driver ABS --workdir ABS --home ABS [--max-steps N] [--deadline-ms MS] FILE",
+		syntax = "noko workflow review-run --verify V --review R --repair P --accept A --authorize-launch --review-driver ABS --workdir ABS --home ABS [--max-steps N] [--deadline-ms MS] [--param K=V ...] [--allow-dependency ID ...] FILE",
 		example = `noko workflow review-run --verify v --review r --repair p --accept a --authorize-launch --review-driver "$DRIVER" --workdir "$WORK" --home "$HOME_DIR" "$FILE"`,
 		effect = {.Reads_Local, .Launches}, effect_in = "launches the review driver", grant = .Launch, condition = "--authorize-launch and absolute driver, workdir and home",
 		offline = `noko workflow validate --file "$FILE"; noko workflow review-run --help`, limit = "bounded steps and deadline", result = .Report,
@@ -555,7 +555,7 @@ TABLE := #partial [Operation]Entry {
 		op = .Catalog_Compare, id = "noko.workflow.catalog.compare", group = .Catalog, label = clispec.LABEL_COMPARE,
 		syntax = clispec.PREFIX + clispec.USAGE_COMPARE, example = clispec.PREFIX + clispec.EXAMPLE_COMPARE,
 		effect = {.Reads_Store}, effect_in = clispec.EFFECT_COMPARE, grant = .None, condition = "CAT; " + clispec.RIGHT_SOURCE + " rights",
-		offline = CAT_OFFLINE, limit = clispec.LIMIT_SOURCE, result = .Json,
+		offline = CAT_OFFLINE, limit = clispec.LIMIT_COMPARE, result = .Json,
 	},
 	.Catalog_Receipt = {
 		op = .Catalog_Receipt, id = "noko.workflow.catalog.receipt", group = .Catalog, label = clispec.LABEL_RECEIPT,
@@ -583,7 +583,7 @@ TABLE := #partial [Operation]Entry {
 	},
 	.Serve_Catalog = {
 		op = .Serve_Catalog, id = "noko.workflow.serve.catalog", group = .Catalog, label = "serve the catalog over loopback GraphQL, 12 fields",
-		syntax = "noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete]",
+		syntax = "noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete] [--allow-dependency ID ...]",
 		example = `noko workflow serve --catalog --once --read --source < "$TOKEN"`,
 		effect = {.Reads_Store, .Writes_Store, .Listens}, effect_in = "binds 127.0.0.1 only; changes need --author or --delete, none by default", grant = .Loopback,
 		condition = "CAT; 64-hex token on stdin, bearer on each request; at least one right flag, --source needs --read; no init or run field",

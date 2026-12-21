@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -1111,4 +1111,54 @@ shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 python -B tests/memory/check.py
+'''
+
+[tasks."verify:catalog-admission"]
+description = "Check catalog registration admission of agent and reviewer definitions apart from launch grants: boundaries, counted native tests, consumer, proofs, replay and real debug and speed executables"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+work="$RAVEN_RUN_DIR"
+deps=.agents/skills/odin-package-design/scripts/deps.py
+# Package boundaries. Planhost stays headless and the catalog keeps adapters out of policy.
+python -B "$deps" odin/planhost --require odin/flowplan --forbid odin/catalog --forbid odin/cmd --forbid odin/flowapi --forbid odin/runhost --forbid odin/adapter --forbid vendor/miko --forbid vendor/hako
+python -B "$deps" odin/catalog --require odin/planhost --require odin/flowplan --forbid odin/cmd --forbid odin/flowapi --forbid odin/runhost --forbid odin/adapter --forbid odin/aicli --forbid vendor/miko
+python -B "$deps" odin/flowapi --require odin/planhost --forbid odin/catalog --forbid odin/adapter --forbid odin/runhost --forbid vendor/miko --forbid vendor/raven
+python -B "$deps" odin/cmd/noko --require odin/catalog --require odin/planhost --require odin/flowapi
+# The replay links flowplan/local for the review shape decision, and that package reaches flowrun and the adapter. Only the CLI and the durable host stay forbidden.
+python -B "$deps" tests/catalog_admission/replay --require odin/catalog --require odin/planhost --require odin/flowplan/local --forbid odin/cmd --forbid odin/runhost
+# Native tests run unfiltered. Each log must show every declared test finished, so a
+# filter, a disabled block or a missing input test cannot pass silently.
+counted() {
+  pkg=$1
+  log=$2
+  shift 2
+  if ! odin test "$pkg" "$@" > "$log" 2>&1; then
+    cat "$log"
+    echo "failed: $pkg, complete log $log"
+    exit 1
+  fi
+  tail -n 3 "$log"
+  python -B tests/catalog_admission/test_count.py "$pkg" "$log"
+}
+for mode in none speed; do
+  flags="-vet -o:$mode -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -custom-attribute:raven_checked,raven_wrap"
+  counted odin/catalog "$work/admission-catalog-$mode.log" $flags -out:"$work/admission-catalog-$mode"
+  counted odin/planhost "$work/admission-planhost-$mode.log" $flags -out:"$work/admission-planhost-$mode"
+  counted odin/flowapi "$work/admission-flowapi-$mode.log" $flags -out:"$work/admission-flowapi-$mode"
+  counted odin/cmd/noko "$work/admission-cmd-$mode.log" $flags -vet-packages:main -out:"$work/admission-cmd-$mode"
+  # External public-API consumer of the shared transport package, built as its own program.
+  odin build odin/flowapi/consumer -vet -vet-packages:main,flowapi -o:"$mode" -out:"$work/admission-consumer-$mode"
+  "$work/admission-consumer-$mode" > "$work/admission-consumer-$mode.log" 2>&1 || { cat "$work/admission-consumer-$mode.log"; exit 1; }
+  grep -q "flowapi consumer ok" "$work/admission-consumer-$mode.log"
+done
+# Lean proof, Quint model with witnesses, external production replay and mutation controls.
+python -B tests/catalog_admission/proof_check.py
+# Real production executables without the catalog probe, checked and optimized.
+for mode in none speed; do
+  mkdir "$work/$mode"
+  odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,searchcli,workcli,workplan,workview,catalog,planhost -o:"$mode" -out:"$work/$mode/noko"
+done
+python -B tests/catalog_admission/check.py "$work/none/noko" "$work/speed/noko"
 '''

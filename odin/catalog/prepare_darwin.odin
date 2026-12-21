@@ -66,7 +66,8 @@ prepare_change :: proc(o: ^Owner, change: Change, first_ordinal: i64, pin_parent
   out[i].head = decision.next
   if change.intent == .Restore {
    if item.target.authority != o.root.authority || item.target.id != item.id || item.target.sequence <= 0 { return .Invalid_Target }
-   loaded, le := load_snapshot(o, item.target, a)
+   // Restore validates the target's content against the supplied inputs.
+   loaded, le := load_snapshot(o, item.target, a, nil, item.inputs)
    if le == .Missing { return .Invalid_Target }
    if le != .None { return le }
    if loaded.kind == .Delete { release_snapshot(&loaded); return .Invalid_Target }
@@ -90,7 +91,7 @@ prepare_change :: proc(o: ^Owner, change: Change, first_ordinal: i64, pin_parent
    copy(bytes, item.bytes)
    out[i].bytes = bytes
   }
-  plan, diagnostic, err := compile_candidate(item.id, out[i].bytes, candidate_caps(), a)
+  plan, diagnostic, err := compile_candidate_inputs(item.id, out[i].bytes, item.inputs, candidate_caps(), a)
   if err != .None {
    if diagnostic.code == .Out_Of_Memory { return .Out_Of_Memory }
    return err

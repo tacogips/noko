@@ -1,5 +1,6 @@
 package main
 
+import "core:mem"
 import "core:testing"
 import catalog "../../catalog"
 import flowapi "../../flowapi"
@@ -149,4 +150,113 @@ catalog_server_dispatch_rejects_invalid_mutations_test :: proc(t: ^testing.T) {
  response, ok := catalog_server_execute(&server, transmute([]byte)request, limits)
  if ok { gql.destroy_response(&response, context.allocator) }
  testing.expect(t, !ok)
+}
+
+// Input shapes the explicit input contract refuses. The zero root cannot open, so
+// every outcome here is a typed failure, valid or not. These cases guard each
+// refusal path against a panic, a leak or a retained borrow under bad-memory
+// failure. The loopback fixture in tests/catalog_admission asserts the refusal
+// itself, with the same shapes beside accepted baselines and an unchanged catalog.
+Catalog_Shape :: struct { field: string, value: gql.Value }
+
+// A list marked as made by singleton coercion, as the engine reports it.
+catalog_implicit_list :: proc(items: []gql.Value) -> gql.Value {
+ value := gql.v_list(items)
+ value.implicit_list = true
+ return value
+}
+
+@(test)
+catalog_server_input_shapes_refused_test :: proc(t: ^testing.T) {
+ root: catalog.Verified_Root
+ caller := catalog.Caller{principal = "local", read = true, source = true, author = true, delete = true}
+ ceiling := [1]string{"d1"}
+ server := Catalog_Server{root = &root, caller = &caller, grants = {.Read, .Source, .Author, .Delete}, ceiling = ceiling[:]}
+ arena: mem.Dynamic_Arena
+ mem.dynamic_arena_init(&arena)
+ defer mem.dynamic_arena_destroy(&arena)
+ allocator := mem.dynamic_arena_allocator(&arena)
+
+ name := gql.Field_Value{name = "name", value = gql.v_str("p")}
+ text := gql.Field_Value{name = "value", value = gql.v_str("x")}
+ good := [2]gql.Field_Value{name, text}
+ surplus := [3]gql.Field_Value{name, text, {name = "extra", value = gql.v_str("y")}}
+ short := [1]gql.Field_Value{name}
+ numeric := [2]gql.Field_Value{name, {name = "value", value = gql.v_int(1)}}
+ pair := gql.v_obj(good[:])
+ one := [1]gql.Value{pair}
+ nested := [1]gql.Value{gql.v_list(one[:])}
+ nulls := [1]gql.Value{gql.v_null()}
+ surplus_pair := [1]gql.Value{gql.v_obj(surplus[:])}
+ short_pair := [1]gql.Value{gql.v_obj(short[:])}
+ numeric_pair := [1]gql.Value{gql.v_obj(numeric[:])}
+ repeated := [2]gql.Value{gql.v_str("d1"), gql.v_str("d1")}
+ outside := [1]gql.Value{gql.v_str("elsewhere")}
+ number := [1]gql.Value{gql.v_int(1)}
+ shapes := [?]Catalog_Shape{
+  {"params", gql.v_null()}, {"params", pair}, {"params", gql.v_str("p=x")}, {"params", gql.v_int(1)},
+  {"params", gql.v_list(nulls[:])}, {"params", gql.v_list(nested[:])}, {"params", gql.v_list(surplus_pair[:])},
+  {"params", gql.v_list(short_pair[:])}, {"params", gql.v_list(numeric_pair[:])},
+  {"dependencies", gql.v_null()}, {"dependencies", gql.v_str("d1")}, {"dependencies", gql.v_list(repeated[:])},
+  {"dependencies", gql.v_list(outside[:])}, {"dependencies", gql.v_list(nulls[:])}, {"dependencies", gql.v_list(number[:])},
+  // Compare-only names never apply to a single snapshot.
+  {"leftParams", gql.v_list(one[:])}, {"rightDependencies", gql.v_list(repeated[:1])},
+  // A singleton the engine wrapped is refused, even when its item is valid.
+  {"params", catalog_implicit_list(one[:])}, {"dependencies", catalog_implicit_list(repeated[:1])},
+  {"params", catalog_implicit_list(nil)}, {"dependencies", catalog_implicit_list(nil)},
+ }
+ id := gql.Field_Value{name = "id", value = gql.v_str("a")}
+ expected := gql.Field_Value{name = "expected", value = gql.v_str("01000000000000000000000000000000/a/1")}
+ source := gql.Field_Value{name = "bytes", value = gql.v_str("e30=")}
+ request := gql.Field_Value{name = "request", value = gql.v_str("00000000000000000000000000000001")}
+ reason := gql.Field_Value{name = "reason", value = gql.v_str("shape")}
+ reads := [?]string{"catalogShow", "catalogExport", "catalogInspect", "catalogValidate"}
+ for shape in shapes {
+  input := gql.Field_Value{name = shape.field, value = shape.value}
+  read_args := [2]gql.Field_Value{id, input}
+  for field in reads {
+   _, outcome := catalog_server_resolve(&server, rawptr(&caller), .Query, field, gql.v_obj(read_args[:]), allocator)
+   testing.expect(t, outcome == .Failed)
+  }
+  update_args := [6]gql.Field_Value{id, expected, source, request, reason, input}
+  _, update := catalog_server_resolve(&server, rawptr(&caller), .Mutation, "catalogUpdate", gql.v_obj(update_args[:]), allocator)
+  testing.expect(t, update == .Failed)
+  delete_args := [5]gql.Field_Value{id, expected, request, reason, input}
+  _, removed := catalog_server_resolve(&server, rawptr(&caller), .Mutation, "catalogDelete", gql.v_obj(delete_args[:]), allocator)
+  testing.expect(t, removed == .Failed)
+  item_fields := [3]gql.Field_Value{id, source, input}
+  items := [1]gql.Value{gql.v_obj(item_fields[:])}
+  import_args := [3]gql.Field_Value{{name = "items", value = gql.v_list(items[:])}, request, reason}
+  _, imported := catalog_server_resolve(&server, rawptr(&caller), .Mutation, "catalogImport", gql.v_obj(import_args[:]), allocator)
+  testing.expect(t, imported == .Failed)
+ }
+}
+
+@(test)
+catalog_server_compare_sides_refused_test :: proc(t: ^testing.T) {
+ root: catalog.Verified_Root
+ caller := catalog.Caller{principal = "local", read = true, source = true}
+ server := Catalog_Server{root = &root, caller = &caller, grants = {.Read, .Source}}
+ arena: mem.Dynamic_Arena
+ mem.dynamic_arena_init(&arena)
+ defer mem.dynamic_arena_destroy(&arena)
+ allocator := mem.dynamic_arena_allocator(&arena)
+ snapshot := gql.v_str("01000000000000000000000000000000/a/1")
+ id := gql.Field_Value{name = "id", value = gql.v_str("a")}
+ left := gql.Field_Value{name = "left", value = snapshot}
+ right := gql.Field_Value{name = "right", value = snapshot}
+ empty := gql.v_list(nil)
+ // An unprefixed side field, a repeated side field and a stray snapshot all fail.
+ for field in ([?]string{"params", "dependencies", "leftParams", "rightDependencies"}) {
+  repeated := [6]gql.Field_Value{id, left, right, {name = field, value = empty}, {name = field, value = empty}, {name = "snapshot", value = snapshot}}
+  _, outcome := catalog_server_resolve(&server, rawptr(&caller), .Query, "catalogCompare", gql.v_obj(repeated[:]), allocator)
+  testing.expect(t, outcome == .Failed)
+ }
+ // An implicit singleton on either compare side fails, for both kinds.
+ ids := [1]gql.Value{gql.v_str("d1")}
+ for field in ([?]string{"leftParams", "leftDependencies", "rightParams", "rightDependencies"}) {
+  args := [4]gql.Field_Value{id, left, right, {name = field, value = catalog_implicit_list(ids[:])}}
+  _, outcome := catalog_server_resolve(&server, rawptr(&caller), .Query, "catalogCompare", gql.v_obj(args[:]), allocator)
+  testing.expect(t, outcome == .Failed)
+ }
 }

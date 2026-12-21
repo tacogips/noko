@@ -1,6 +1,7 @@
 package catalog
 
 import "core:mem"
+import host "../planhost"
 
 // Comparison owns both source buffers; splice slices borrow those buffers.
 Comparison :: struct {
@@ -22,16 +23,21 @@ release_comparison :: proc(c: ^Comparison) {
  c^ = {}
 }
 
-compare_snapshots :: proc(o: ^Owner, caller: Caller, left, right: Snapshot, a: mem.Allocator) -> (result: Comparison, err: Error) {
+compare_snapshots :: proc(o: ^Owner, caller: Caller, left, right: Snapshot, a: mem.Allocator) -> (Comparison, Error) {
+ return compare_snapshots_inputs(o, caller, left, right, {}, {}, a)
+}
+
+// Each side validates against its own independent inputs.
+compare_snapshots_inputs :: proc(o: ^Owner, caller: Caller, left, right: Snapshot, left_inputs, right_inputs: host.Inputs, a: mem.Allocator) -> (result: Comparison, err: Error) {
  if !caller.read || !caller.source || !valid_principal(caller.principal) { return {}, .Unauthorized }
  if o == nil || o.db == nil || o.quarantined || !valid_id(left.id) || left.id != right.id || left.authority != o.root.authority || right.authority != o.root.authority || left.sequence <= 0 || right.sequence <= 0 { return {}, .Invalid_Input }
  if e := sql_execute(o.db, "BEGIN"); e != .None { return {}, e }
  defer if sql_rollback(o.db) != .None { o.quarantined = true; release_comparison(&result); err = .Unknown }
- l, e := load_snapshot(o, left, a)
+ l, e := load_snapshot(o, left, a, nil, left_inputs)
  if e != .None { return {}, e }
  defer release_snapshot(&l)
  if l.kind == .Delete { return {}, .Missing }
- r, re := load_snapshot(o, right, a)
+ r, re := load_snapshot(o, right, a, nil, right_inputs)
  if re != .None { return {}, re }
  defer release_snapshot(&r)
  if r.kind == .Delete { return {}, .Missing }

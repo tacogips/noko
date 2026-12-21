@@ -90,7 +90,7 @@ ROWS = [
      "reads FILE, launches agent steps", "GRANT for agent steps",
      'noko workflow validate --file "$FILE"; noko workflow run --help'),
     ("local workflows", "noko.workflow.review-run", "run a review workflow through a driver",
-     "noko workflow review-run --verify V --review R --repair P --accept A --authorize-launch --review-driver ABS --workdir ABS --home ABS [--max-steps N] [--deadline-ms MS] FILE",
+     "noko workflow review-run --verify V --review R --repair P --accept A --authorize-launch --review-driver ABS --workdir ABS --home ABS [--max-steps N] [--deadline-ms MS] [--param K=V ...] [--allow-dependency ID ...] FILE",
      ['noko workflow review-run --verify v --review r --repair p --accept a --authorize-launch --review-driver "$DRIVER" --workdir "$WORK" --home "$HOME_DIR" "$FILE"'],
      "launches the review driver", "--authorize-launch and absolute driver, workdir and home",
      'noko workflow validate --file "$FILE"; noko workflow review-run --help'),
@@ -242,6 +242,8 @@ check(len(ROWS) == 41, "the first 41 entries are unchanged in number")
 # Workflow catalog, authored independently of clispec and the registry.
 C_GROUP = "local workflow catalog (explicit private directories; offline, no provider)"
 CP = "noko workflow catalog "
+C_INPUTS = " [--param K=V ...] [--allow-dependency ID ...]"
+C_COMPARE_INPUTS = " [--left-param K=V ...] [--right-param K=V ...] [--left-allow-dependency ID ...] [--right-allow-dependency ID ...]"
 C_OFF = "itself; noko workflow catalog --help"
 C_FILE_OFF = 'noko workflow validate --file "$FILE"; noko workflow catalog --help'
 CATALOG_VERBS = ["init", "import", "update", "restore", "delete", "list", "versions", "show", "export", "compare",
@@ -255,13 +257,13 @@ def c_row(verb, label, usage, examples, effect, auth, offline=C_OFF):
 ROWS += [
     c_row("init", "initialize the private catalog explicitly", "init", ["init"],
           "creates the catalog authority and database once; fails if present", "CAT; Admin right"),
-    c_row("import", "import 1-8 ID and FILE pairs atomically", "import ID FILE [ID FILE ...] --request KEY --reason TEXT",
+    c_row("import", "import 1-8 ID and FILE pairs atomically", "import ID FILE [ID FILE ...] --request KEY --reason TEXT" + C_INPUTS,
           ['import demo "$FILE" --request $KEY --reason "first import"'],
           "reads each FILE, commits every pair or none", "CAT with PROJECT; Author right", C_FILE_OFF),
-    c_row("update", "replace the live head with a new FILE", "update ID FILE --expected SNAPSHOT --request KEY --reason TEXT",
+    c_row("update", "replace the live head with a new FILE", "update ID FILE --expected SNAPSHOT --request KEY --reason TEXT" + C_INPUTS,
           ['update demo "$FILE" --expected $HEAD --request $KEY --reason "edit"'],
           "reads FILE, appends it when the expected head is live", "CAT with PROJECT; Author right", C_FILE_OFF),
-    c_row("restore", "append a historical snapshot as the head", "restore ID SNAPSHOT --expected SNAPSHOT --request KEY --reason TEXT",
+    c_row("restore", "append a historical snapshot as the head", "restore ID SNAPSHOT --expected SNAPSHOT --request KEY --reason TEXT" + C_INPUTS,
           ['restore demo $OLD --expected $HEAD --request $KEY --reason "revert"'],
           "appends the earlier content when the expected head is live", "CAT; Author right",
           "noko workflow catalog show demo $OLD; noko workflow catalog --help"),
@@ -274,24 +276,24 @@ ROWS += [
     c_row("versions", "page one ID's history", "versions ID [--before-snapshot SNAPSHOT] [--limit N]",
           ["versions demo --limit 10", "versions demo --before-snapshot $HEAD"],
           "reads one ID's history; writes nothing", "CAT; Read right"),
-    c_row("show", "show snapshot metadata without source", "show ID [SNAPSHOT]", ["show demo $HEAD"],
+    c_row("show", "show snapshot metadata without source", "show ID [SNAPSHOT]" + C_INPUTS, ["show demo $HEAD"],
           "reads metadata only, never the source; writes nothing", "CAT; Read right"),
-    c_row("export", "write the exact source bytes", "export ID [SNAPSHOT]", ["export demo $HEAD"],
+    c_row("export", "write the exact source bytes", "export ID [SNAPSHOT]" + C_INPUTS, ["export demo $HEAD"],
           "prints the exact source bytes, no added newline; refuses a tombstone", "CAT; Read and Source rights"),
-    c_row("compare", "compare two snapshots as byte edits", "compare ID SNAPSHOT SNAPSHOT", ["compare demo $OLD $HEAD"],
-          "prints common prefix and suffix with the removed and inserted bytes", "CAT; Read and Source rights"),
+    c_row("compare", "compare two snapshots as byte edits", "compare ID SNAPSHOT SNAPSHOT" + C_COMPARE_INPUTS, ["compare demo $OLD $HEAD"],
+          "prints common prefix and suffix with the removed and inserted bytes; each side takes its own params and dependencies for this call only", "CAT; Read and Source rights"),
     c_row("receipt", "recover a change receipt by request key", "receipt KEY", ["receipt $KEY"],
           "reads the original receipt; writes nothing", "CAT; Read right"),
-    c_row("inspect", "preview node, step, edge and entry counts", "inspect ID [SNAPSHOT]", ["inspect demo"],
+    c_row("inspect", "preview node, step, edge and entry counts", "inspect ID [SNAPSHOT]" + C_INPUTS, ["inspect demo"],
           "reads admitted bytes, prints counts; never launches", "CAT; Read right"),
-    c_row("validate", "report an admitted snapshot valid", "validate ID [SNAPSHOT]", ["validate demo $HEAD"],
+    c_row("validate", "report an admitted snapshot valid", "validate ID [SNAPSHOT]" + C_INPUTS, ["validate demo $HEAD"],
           "prints valid for an admitted snapshot; never launches", "CAT; Read right"),
-    c_row("run", "run the expected live head from pinned bytes", "run ID --expected SNAPSHOT", ["run demo --expected $HEAD"],
-          "runs the live head from catalog bytes, no FILE reread; agent steps refused",
+    c_row("run", "run the expected live head from pinned bytes", "run ID --expected SNAPSHOT" + C_INPUTS, ["run demo --expected $HEAD"],
+          "runs the live head from catalog bytes, no FILE reread; agent steps refused; params and dependencies apply to this call only",
           "CAT; Read for selection only; no launch right",
           "noko workflow catalog inspect demo; noko workflow catalog --help"),
     (C_GROUP, "noko.workflow.serve.catalog", "serve the catalog over loopback GraphQL, 12 fields",
-     "noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete]",
+     "noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete] [--allow-dependency ID ...]",
      ['noko workflow serve --catalog --once --read --source < "$TOKEN"'],
      "binds 127.0.0.1 only; changes need --author or --delete, none by default",
      "CAT; 64-hex token on stdin, bearer on each request; at least one right flag, --source needs --read; no init or run field",
@@ -863,7 +865,7 @@ for verb in CATALOG_VERBS:
 check(run(["workflow", "catalog", "--help"]).stdout == proc.stdout, "catalog --help is deterministic")
 serve_help = run(["workflow", "serve", "--catalog", "--help"])
 check(serve_help.returncode == 0 and serve_help.stderr == b"" and
-      serve_help.stdout.startswith(b"usage: noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete]\n"),
+      serve_help.stdout.startswith(b"usage: noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete] [--allow-dependency ID ...]\n"),
       "serve --catalog --help")
 check(serve_help.stdout != run(["workflow", "serve", "--help"]).stdout, "catalog host help differs from file server help")
 SNAP = "0123456789abcdef0123456789abcdef/demo/1"
@@ -881,6 +883,9 @@ CAT_REFUSED = [
     ["workflow", "catalog", "show", "demo", "other"],
     ["workflow", "catalog", "export", "demo", "0123456789abcdef0123456789abcdef/other/1"],
     ["workflow", "catalog", "compare", "demo", SNAP],
+    ["workflow", "catalog", "compare", "demo", SNAP, SNAP, "--param", "k=v"],
+    ["workflow", "catalog", "compare", "demo", SNAP, SNAP, "--left-param", "kv"],
+    ["workflow", "catalog", "show", "demo", "--left-param", "k=v"],
     ["workflow", "catalog", "receipt", "0" * 32],
     ["workflow", "catalog", "run", "demo"],
     ["workflow", "catalog", "run", "demo", "--expected", SNAP, "--authorize-launch"],

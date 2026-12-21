@@ -148,7 +148,49 @@ def run_fixture(binary, job, descriptors):
     assert call('export', 'demo') == first
     for args in [('import',), ('list', '--limit', '0'), ('receipt', 'bad'), ('show', 'demo', 'bad'), ('restore', 'demo')]:
         call(*args, success=False)
+    check_inputs(call, obj, change, key, project, database_state)
     print('catalog CLI smoke passed')
+
+
+def check_inputs(call, obj, change, key, project, database_state):
+    """Explicit --param and --allow-dependency on every content verb, with refusals leaving the catalog unchanged."""
+    plan = (b'{"format":"noko-plan-1","id":"typed","entryStepId":"s","parameters":[{"name":"p","type":"text"}],'
+            b'"nodes":[{"id":"n","kind":"literal","text":{"param":"p"}}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}')
+    (project / 'typed.json').write_bytes(plan)
+    os.chmod(project / 'typed.json', 0o600)
+    value = 'héllo=x'
+    # A missing binding refuses registration and leaves no rows or receipt.
+    before = database_state()
+    call('import', 'typed', 'typed.json', '--request', key(40), '--reason', 'inputs', success=False)
+    assert database_state() == before
+    # Unknown, duplicate and malformed pairs and a surplus permission refuse the same way.
+    for extra in (('--param', 'q=1'), ('--param', 'p=a', '--param', 'p=b'), ('--param', 'p'), ('--param', '=a'),
+                  ('--param', 'p=a', '--allow-dependency', 'unused'), ('--allow-dependency', 'unused', '--param', 'p= ')):
+        call('import', 'typed', 'typed.json', *extra, '--request', key(41), '--reason', 'inputs', success=False)
+        assert database_state() == before, extra
+    registered = change('import', 'typed', 'typed.json', '--param', 'p=' + value, n=42)['snapshots'][0]
+    # The same request with other inputs conflicts. The exact retry returns the receipt.
+    call('import', 'typed', 'typed.json', '--param', 'p=other', '--request', key(42), '--reason', 'smoke', success=False)
+    assert obj('import', 'typed', 'typed.json', '--param', 'p=' + value, '--request', key(42), '--reason', 'smoke')['snapshots'][0] == registered
+    # Reads need the same inputs again and never change the catalog.
+    before = database_state()
+    call('show', 'typed', success=False)
+    call('inspect', 'typed', success=False)
+    call('validate', 'typed', '--param', 'p=changed', success=False)
+    call('run', 'typed', '--expected', registered, '--param', 'p=changed', success=False)
+    call('run', 'typed', '--expected', registered, '--param', 'p=' + value, '--allow-dependency', 'unused', success=False)
+    for verb in ('show', 'inspect', 'validate'):
+        call(verb, 'typed', '--param', 'p=' + value)
+    assert obj('show', 'typed', '--param', 'p=' + value)['snapshot'] == registered
+    assert call('export', 'typed', '--param', 'p=' + value) == plan
+    assert call('run', 'typed', '--expected', registered, '--param', 'p=' + value).strip() == value.encode()
+    for args in (('list', '--param', 'p=a'), ('versions', 'typed', '--allow-dependency', 'd'), ('receipt', key(42), '--param', 'p=a'),
+                 ('compare', 'typed', registered, registered, '--param', 'p=a'), ('init', '--param', 'p=a'),
+                 ('compare', 'typed', registered, registered, '--left-param', 'p'),
+                 ('compare', 'typed', registered, registered, '--right-allow-dependency'),
+                 ('show', 'typed', '--left-param', 'p=a')):
+        call(*args, success=False)
+    assert database_state() == before
 
 
 VERBS = ['init', 'import', 'update', 'restore', 'delete', 'list', 'versions', 'show', 'export', 'compare',

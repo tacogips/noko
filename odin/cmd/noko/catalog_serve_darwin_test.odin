@@ -26,6 +26,33 @@ catalog_serve_parse_test :: proc(t: ^testing.T) {
 }
 
 @(test)
+catalog_serve_ceiling_test :: proc(t: ^testing.T) {
+ opts, _, ok := catalog_serve_parse([]string{"--catalog", "--read"})
+ testing.expect(t, ok && len(catalog_serve_ceiling(&opts)) == 0)
+ opts, _, ok = catalog_serve_parse([]string{"--catalog", "--allow-dependency", "a.b", "--read", "--allow-dependency", "c"})
+ ceiling := catalog_serve_ceiling(&opts)
+ testing.expect(t, ok && len(ceiling) == 2 && ceiling[0] == "a.b" && ceiling[1] == "c")
+ invalid := [?][]string{
+  {"--catalog", "--read", "--allow-dependency"}, {"--catalog", "--read", "--allow-dependency", ""},
+  {"--catalog", "--read", "--allow-dependency", "a", "--allow-dependency", "a"},
+  {"--catalog", "--allow-dependency", "a"},
+ }
+ for form in invalid {
+  _, _, valid := catalog_serve_parse(form)
+  testing.expect(t, !valid)
+ }
+ many := make([dynamic]string, context.temp_allocator)
+ append(&many, "--catalog", "--read")
+ names: [65][4]u8
+ for i in 0..<65 {
+  names[i] = {'d', u8('a' + i/26), u8('a' + i%26), 0}
+  append(&many, "--allow-dependency", string(names[i][:3]))
+  _, _, valid := catalog_serve_parse(many[:])
+  testing.expect_value(t, valid, i < 64)
+ }
+}
+
+@(test)
 catalog_serve_grants_test :: proc(t: ^testing.T) {
  caller := catalog.Caller{principal = "local", read = true}
  testing.expect(t, catalog_serve_grants(&caller) == flowapi.Catalog_Grants{.Read})

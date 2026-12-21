@@ -110,6 +110,10 @@ catalog_mutate :: proc(args: []string) -> int {
  case .Restore: intent = .Restore
  case: return 2
  }
+ // Inputs borrow argv and these sets, which outlive the apply call.
+ sets: [catalog.CLI_MAX_ITEMS]ph.Input_Set
+ if !catalog.cli_inputs(args, sets[:]) { return 2 }
+ for i in 0..<count { items[i].inputs = ph.input_view(&sets[i]) }
  batch: catalog.Input_Batch
  defer catalog.free_input_batch(&batch, context.allocator)
  if intent == .Import || intent == .Update {
@@ -174,12 +178,14 @@ catalog_admission :: proc(args: []string) -> int {
  if !ok || !(parsed.descriptor.verb in bit_set[catalog.CLI_Verb]{.Inspect, .Validate}) { return 2 }
  key: catalog.Snapshot
  if parsed.positional_count == 2 { key, _ = catalog.cli_snapshot(parsed.positional[1]) }
+ inputs: [1]ph.Input_Set
+ if !catalog.cli_inputs(args, inputs[:]) { return 2 }
  root, valid_root := catalog_read_root(); if !valid_root { return 1 }
  defer catalog_close_root(root)
  owner, err := catalog.open(root, .Existing, context.allocator)
  if err != .None { return catalog_exit(err) }
  defer _ = catalog.close(&owner)
- view, read_err := catalog.inspect(&owner, catalog.Caller{principal = "local", read = true}, parsed.positional[0], key, context.allocator)
+ view, read_err := catalog.inspect_inputs(&owner, catalog.Caller{principal = "local", read = true}, parsed.positional[0], key, ph.input_view(&inputs[0]), context.allocator)
  if read_err != .None { return catalog_exit(read_err) }
  if parsed.descriptor.verb == .Validate {
   if !pdfcli.write_all(.Out, "valid\n") { return 1 }
@@ -194,15 +200,32 @@ catalog_admission :: proc(args: []string) -> int {
 catalog_run :: proc(args: []string) -> int {
  parsed, ok := catalog.cli_parse(args, {.Run})
  if !ok || parsed.descriptor.verb != .Run { return 2 }
+ // The permissions come only from this command line and live until return.
+ sets: [1]ph.Input_Set
+ if !catalog.cli_inputs(args, sets[:]) { return 2 }
+ inputs := ph.input_view(&sets[0])
  root, valid_root := catalog_read_root(); if !valid_root { return 1 }
  defer catalog_close_root(root)
  owner, err := catalog.open(root, .Existing, context.allocator)
  if err != .None { return catalog_exit(err) }
- selection, se := catalog.select_head_plan(&owner, catalog.Caller{principal = "local", read = true}, parsed.expected, context.allocator)
+ selection, se := catalog.select_head_plan_inputs(&owner, catalog.Caller{principal = "local", read = true}, parsed.expected, inputs, context.allocator)
  close_err := catalog.close(&owner)
  if se != .None { return catalog_exit(se) }
  defer _ = catalog.finish(&selection)
  if close_err != .None { return catalog_exit(close_err) }
+ // Independent runtime admission before any issue. A denial starts nothing.
+ // Registration admitted the definition, so agent syntax is refused here
+ // unless the build carries a grant and driver.
+ runtime := ph.runtime_caps(false, inputs)
+ when #config(NOKO_CATALOG_PROBE, false) {
+  driver_probe := os.get_env_alloc("NOKO_CATALOG_TEST_DRIVER", context.allocator)
+  defer delete(driver_probe)
+  runtime = ph.runtime_caps(driver_probe == "private-fanout-v1", inputs)
+ }
+ if d := catalog.admit_selection(&selection, inputs, runtime); d.code != .None {
+  _ = pdfcli.write_all(.Err, "noko: catalog run denied\n")
+  return 1
+ }
  cfg := fr.Run_Config{run_id = 1, max_steps = fr.MAX_BUDGET, deadline_ms = fr.DEFAULT_DEADLINE_MS}
  when #config(NOKO_CATALOG_PROBE, false) {
   driver_name := os.get_env_alloc("NOKO_CATALOG_TEST_DRIVER", context.allocator)
@@ -216,12 +239,12 @@ catalog_run :: proc(args: []string) -> int {
    admission := fmt.bprintf(admission_buf[:], "A %d %s %s\n", selection.key.sequence, hex_digest(h1[:], selection.revision), hex_digest(h2[:], selection.instance))
    if !catalog_probe_signal(&probe, admission) { return 1 }
    host := phcli.Host{ctx = &probe, driver = catalog_probe_host_driver, arm = catalog_probe_host_arm, disarm = catalog_probe_host_disarm, write = catalog_probe_host_write}
-   result := phcli.execute_admitted(host, &selection.plan, ph.local_caps(true), cfg, false, context.allocator)
+   result := phcli.execute_admitted(host, &selection.plan, runtime, cfg, false, context.allocator)
    if probe.failed { return 1 }
    return result
   }
  }
- return phcli.run_admitted_main(&selection.plan, ph.local_caps(false), cfg)
+ return phcli.run_admitted_main(&selection.plan, runtime, cfg)
 }
 
 catalog_descriptor :: proc(value: string) -> i32 {
@@ -284,10 +307,12 @@ catalog_source :: proc(args: []string) -> int {
  if !ok || parsed.descriptor.verb != .Export { return 2 }
  key: catalog.Snapshot
  if parsed.positional_count == 2 { key, _ = catalog.cli_snapshot(parsed.positional[1]) }
+ inputs: [1]ph.Input_Set
+ if !catalog.cli_inputs(args, inputs[:]) { return 2 }
  root, valid := catalog_read_root(); if !valid { return 1 }
  defer catalog_close_root(root)
  owner, err := catalog.open(root, .Existing, context.allocator); if err != .None { return catalog_exit(err) }
- detail, read_err := catalog.detail(&owner, catalog.Caller{principal="local", read=true, source=true}, parsed.positional[0], key, true, context.allocator)
+ detail, read_err := catalog.detail_inputs(&owner, catalog.Caller{principal="local", read=true, source=true}, parsed.positional[0], key, true, ph.input_view(&inputs[0]), context.allocator)
  close_err := catalog.close(&owner)
  if read_err != .None { return catalog_exit(read_err) }
  defer catalog.release_detail(&detail)
@@ -324,9 +349,11 @@ catalog_detail :: proc(args: []string) -> int {
  parsed, ok := catalog.cli_parse(args, {.Read}); if !ok || parsed.descriptor.verb != .Show { return 2 }
  key: catalog.Snapshot
  if parsed.positional_count == 2 { key, _ = catalog.cli_snapshot(parsed.positional[1]) }
+ inputs: [1]ph.Input_Set
+ if !catalog.cli_inputs(args, inputs[:]) { return 2 }
  root, valid := catalog_read_root(); if !valid { return 1 }; defer catalog_close_root(root)
  owner, err := catalog.open(root, .Existing, context.allocator); if err != .None { return catalog_exit(err) }
- d, e := catalog.detail(&owner, catalog.Caller{principal="local", read=true}, parsed.positional[0], key, false, context.allocator)
+ d, e := catalog.detail_inputs(&owner, catalog.Caller{principal="local", read=true}, parsed.positional[0], key, false, ph.input_view(&inputs[0]), context.allocator)
  ce := catalog.close(&owner); if e != .None { return catalog_exit(e) }; defer catalog.release_detail(&d)
  if ce != .None { return catalog_exit(ce) }
  buf: [CATALOG_PAGE_BUF_BYTES]u8
@@ -337,9 +364,12 @@ catalog_detail :: proc(args: []string) -> int {
 catalog_compare :: proc(args: []string) -> int {
  parsed, ok := catalog.cli_parse(args, {.Source}); if !ok || parsed.descriptor.verb != .Compare { return 2 }
  left, _ := catalog.cli_snapshot(parsed.positional[1]); right, _ := catalog.cli_snapshot(parsed.positional[2])
+ // Each side has its own borrowed inputs that outlive the compare call.
+ left_set, right_set: ph.Input_Set
+ if !catalog.cli_compare_inputs(args, &left_set, &right_set) { return 2 }
  root, valid := catalog_read_root(); if !valid { return 1 }; defer catalog_close_root(root)
  owner, err := catalog.open(root, .Existing, context.allocator); if err != .None { return catalog_exit(err) }
- c, e := catalog.compare_snapshots(&owner, catalog.Caller{principal="local", read=true, source=true}, left, right, context.allocator)
+ c, e := catalog.compare_snapshots_inputs(&owner, catalog.Caller{principal="local", read=true, source=true}, left, right, ph.input_view(&left_set), ph.input_view(&right_set), context.allocator)
  ce := catalog.close(&owner); if e != .None { return catalog_exit(e) }; defer catalog.release_comparison(&c)
  if ce != .None { return catalog_exit(ce) }
  buf := make([]u8, CATALOG_LARGE_BUF_BYTES, context.allocator); defer delete(buf)

@@ -28,20 +28,27 @@ PREFIX :: "noko workflow catalog "
 // Placeholders used in examples. A consumer substitutes: KEY a nonzero
 // 32-hex request key, HEAD and OLD snapshot tokens AUTHORITY/ID/N of the live
 // head and an earlier snapshot, FILE a file of the project directory.
+// Optional explicit inputs. A pair follows the ID and FILE it applies to.
+// They are local assertions for one call and are never stored.
+USAGE_INPUTS :: "[--param K=V ...] [--allow-dependency ID ...]"
+
+// Compare takes separate inputs for each side. Nothing is shared or stored.
+USAGE_COMPARE_INPUTS :: "[--left-param K=V ...] [--right-param K=V ...] [--left-allow-dependency ID ...] [--right-allow-dependency ID ...]"
+
 USAGE_INIT :: "init"
-USAGE_IMPORT :: "import ID FILE [ID FILE ...] --request KEY --reason TEXT"
-USAGE_UPDATE :: "update ID FILE --expected SNAPSHOT --request KEY --reason TEXT"
-USAGE_RESTORE :: "restore ID SNAPSHOT --expected SNAPSHOT --request KEY --reason TEXT"
+USAGE_IMPORT :: "import ID FILE [ID FILE ...] --request KEY --reason TEXT " + USAGE_INPUTS
+USAGE_UPDATE :: "update ID FILE --expected SNAPSHOT --request KEY --reason TEXT " + USAGE_INPUTS
+USAGE_RESTORE :: "restore ID SNAPSHOT --expected SNAPSHOT --request KEY --reason TEXT " + USAGE_INPUTS
 USAGE_DELETE :: "delete ID --expected SNAPSHOT --request KEY --reason TEXT"
 USAGE_LIST :: "list [--after CURSOR] [--limit N]"
 USAGE_VERSIONS :: "versions ID [--before-snapshot SNAPSHOT] [--limit N]"
-USAGE_SHOW :: "show ID [SNAPSHOT]"
-USAGE_EXPORT :: "export ID [SNAPSHOT]"
-USAGE_COMPARE :: "compare ID SNAPSHOT SNAPSHOT"
+USAGE_SHOW :: "show ID [SNAPSHOT] " + USAGE_INPUTS
+USAGE_EXPORT :: "export ID [SNAPSHOT] " + USAGE_INPUTS
+USAGE_COMPARE :: "compare ID SNAPSHOT SNAPSHOT " + USAGE_COMPARE_INPUTS
 USAGE_RECEIPT :: "receipt KEY"
-USAGE_INSPECT :: "inspect ID [SNAPSHOT]"
-USAGE_VALIDATE :: "validate ID [SNAPSHOT]"
-USAGE_RUN :: "run ID --expected SNAPSHOT"
+USAGE_INSPECT :: "inspect ID [SNAPSHOT] " + USAGE_INPUTS
+USAGE_VALIDATE :: "validate ID [SNAPSHOT] " + USAGE_INPUTS
+USAGE_RUN :: "run ID --expected SNAPSHOT " + USAGE_INPUTS
 
 LABEL_INIT :: "initialize the private catalog explicitly"
 LABEL_IMPORT :: "import 1-8 ID and FILE pairs atomically"
@@ -86,11 +93,11 @@ EFFECT_LIST :: "reads heads; writes nothing, never creates a store"
 EFFECT_VERSIONS :: "reads one ID's history; writes nothing"
 EFFECT_SHOW :: "reads metadata only, never the source; writes nothing"
 EFFECT_EXPORT :: "prints the exact source bytes, no added newline; refuses a tombstone"
-EFFECT_COMPARE :: "prints common prefix and suffix with the removed and inserted bytes"
+EFFECT_COMPARE :: "prints common prefix and suffix with the removed and inserted bytes; each side takes its own params and dependencies for this call only"
 EFFECT_RECEIPT :: "reads the original receipt; writes nothing"
 EFFECT_INSPECT :: "reads admitted bytes, prints counts; never launches"
 EFFECT_VALIDATE :: "prints valid for an admitted snapshot; never launches"
-EFFECT_RUN :: "runs the live head from catalog bytes, no FILE reread; agent steps refused"
+EFFECT_RUN :: "runs the live head from catalog bytes, no FILE reread; agent steps refused; params and dependencies apply to this call only"
 
 RIGHT_INIT :: "Admin"
 RIGHT_IMPORT :: "Author"
@@ -102,11 +109,12 @@ RIGHT_SOURCE :: "Read and Source"
 RIGHT_RUN :: "Read for selection only; no launch right"
 
 LIMIT_INIT :: "no operands"
-LIMIT_IMPORT :: "1-8 distinct IDs; reason 1-256 bytes; request key nonzero 32 hex"
+LIMIT_IMPORT :: "1-8 distinct IDs; reason 1-256 bytes; request key nonzero 32 hex; 64 params and 64 dependencies per item"
 LIMIT_CHANGE :: "stale expected head refused; same request key replays its receipt"
 LIMIT_PAGE :: "--limit 1-100 (default 25 for list); cursors in the printed form"
 LIMIT_READ :: "SNAPSHOT is AUTHORITY/ID/N with the same ID"
 LIMIT_SOURCE :: "needs Source; tombstones have no source"
+LIMIT_COMPARE :: "needs Source; tombstones have no source; 64 params and 64 dependencies per side"
 LIMIT_RUN :: "agent, launch, profile and durable run are not available here"
 
 // Table in dispatch order. `catalog.cli_descriptors` is this table.
@@ -120,7 +128,7 @@ TABLE :: [Verb]Descriptor {
 	.Versions = {"versions", .Versions, .Read, USAGE_VERSIONS, LABEL_VERSIONS, EXAMPLE_VERSIONS, EFFECT_VERSIONS, RIGHT_READ, LIMIT_PAGE, false, false},
 	.Show = {"show", .Show, .Read, USAGE_SHOW, LABEL_SHOW, EXAMPLE_SHOW, EFFECT_SHOW, RIGHT_READ, LIMIT_READ, false, false},
 	.Export = {"export", .Export, .Source, USAGE_EXPORT, LABEL_EXPORT, EXAMPLE_EXPORT, EFFECT_EXPORT, RIGHT_SOURCE, LIMIT_SOURCE, false, false},
-	.Compare = {"compare", .Compare, .Source, USAGE_COMPARE, LABEL_COMPARE, EXAMPLE_COMPARE, EFFECT_COMPARE, RIGHT_SOURCE, LIMIT_SOURCE, false, false},
+	.Compare = {"compare", .Compare, .Source, USAGE_COMPARE, LABEL_COMPARE, EXAMPLE_COMPARE, EFFECT_COMPARE, RIGHT_SOURCE, LIMIT_COMPARE, false, false},
 	.Receipt = {"receipt", .Receipt, .Read, USAGE_RECEIPT, LABEL_RECEIPT, EXAMPLE_RECEIPT, EFFECT_RECEIPT, RIGHT_READ, LIMIT_READ, false, false},
 	.Inspect = {"inspect", .Inspect, .Read, USAGE_INSPECT, LABEL_INSPECT, EXAMPLE_INSPECT, EFFECT_INSPECT, RIGHT_READ, LIMIT_READ, false, false},
 	.Validate = {"validate", .Validate, .Read, USAGE_VALIDATE, LABEL_VALIDATE, EXAMPLE_VALIDATE, EFFECT_VALIDATE, RIGHT_READ, LIMIT_READ, false, false},

@@ -3,7 +3,7 @@ package main
 
 // Opt-in catalog mode of `noko workflow serve`:
 //
-//   noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete]
+//   noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete] [--allow-dependency ID ...]
 //
 // The mode is selected only by the literal --catalog flag. Any argv that
 // contains --catalog is parsed here and never falls back to the legacy serve
@@ -23,6 +23,7 @@ import "core:time"
 import "core:sys/posix"
 import catalog "../../catalog"
 import flowapi "../../flowapi"
+import ph "../../planhost"
 import pdfcli "../../pdfcli"
 import "../../../vendor/odin-graphql/graphql/transport"
 
@@ -33,11 +34,13 @@ CATALOG_SERVE_RUN_NS :: i64(60) * 1_000_000_000
 CATALOG_SERVE_POLL_MS :: 100
 CATALOG_SERVE_MAX_ATTEMPTS :: 64
 
-CATALOG_SERVE_USAGE :: "usage: noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete]\n"
-CATALOG_SERVE_HELP :: `usage: noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete]
+CATALOG_SERVE_USAGE :: "usage: noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete] [--allow-dependency ID ...]\n"
+CATALOG_SERVE_HELP :: `usage: noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete] [--allow-dependency ID ...]
 Serve the explicit local catalog on 127.0.0.1 over GraphQL. Grants default to
 none: at least one of --read, --source, --author or --delete is required, and
---source needs --read. NOKO_CATALOG_CONFIG and NOKO_CATALOG_STORE (or the
+--source needs --read. Each --allow-dependency ID (up to 64, distinct) is only
+an operator ceiling. A request still names its own subset of it and nothing
+is inferred from source, history or the environment. NOKO_CATALOG_CONFIG and NOKO_CATALOG_STORE (or the
 matching _FD variables) select the private project. stdin carries exactly 64
 lowercase hex characters and one LF, then EOF; requests send it as
 "Authorization: Bearer <secret>". On success stdout receives one line,
@@ -105,16 +108,37 @@ catalog_serve_signals :: proc() -> bool {
 Catalog_Serve_Options :: struct {
  once:   bool,
  caller: catalog.Caller,
+ // Operator ceiling for dependency permissions. It borrows argv and grants
+ // nothing by itself. Every request must name its own subset of it.
+ ceiling: [ph.MAX_INPUT_DEPENDENCIES]string,
+ ceiling_count: int,
+}
+
+// The operator ceiling in use, valid while the options are alive.
+catalog_serve_ceiling :: proc(opts: ^Catalog_Serve_Options) -> []string {
+ return opts.ceiling[:opts.ceiling_count]
 }
 
 // Match the borrowed tail literally. help is true only for `--catalog --help`.
 // Duplicate, unknown or positional arguments, no grant, or --source without
-// --read are invalid.
+// --read are invalid. Each --allow-dependency ID adds one distinct ceiling ID.
 catalog_serve_parse :: proc(tail: []string) -> (opts: Catalog_Serve_Options, help: bool, ok: bool) {
  if len(tail) == 2 && tail[0] == "--catalog" && tail[1] == "--help" { return {}, true, true }
- if len(tail) < 1 || len(tail) > 6 || tail[0] != "--catalog" { return {}, false, false }
+ if len(tail) < 1 || len(tail) > 5 + 1 + 2*ph.MAX_INPUT_DEPENDENCIES || tail[0] != "--catalog" { return {}, false, false }
  seen: [5]bool
- for arg in tail[1:] {
+ for i := 1; i < len(tail); i += 1 {
+  arg := tail[i]
+  if arg == "--allow-dependency" {
+   if i+1 >= len(tail) || opts.ceiling_count == len(opts.ceiling) { return {}, false, false }
+   id := tail[i+1]
+   // Syntax is flowplan's. A malformed ID can never match a request ID.
+   if len(id) < 1 || len(id) > 128 { return {}, false, false }
+   for previous in opts.ceiling[:opts.ceiling_count] { if previous == id { return {}, false, false } }
+   opts.ceiling[opts.ceiling_count] = id
+   opts.ceiling_count += 1
+   i += 1
+   continue
+  }
   index := -1
   switch arg {
   case "--once": index = 0
@@ -259,10 +283,12 @@ catalog_serve_run :: proc(opts: Catalog_Serve_Options, start: time.Tick) -> int 
  root, valid_root := catalog_read_root()
  if !valid_root { return catalog_serve_fail("root", 1) }
  defer catalog_close_root(root)
- caller := opts.caller
+ options := opts
+ caller := options.caller
  grants := catalog_serve_grants(&caller)
  if grants == {} { return catalog_serve_fail("grants", 1) }
- serve.server = Catalog_Server{root = &root, caller = &caller, grants = grants}
+ // The ceiling borrows argv and options, which outlive the server loop.
+ serve.server = Catalog_Server{root = &root, caller = &caller, grants = grants, ceiling = catalog_serve_ceiling(&options)}
  defer catalog_server_destroy(&serve.server)
 
  listener, port, lerr := transport.listen(0)

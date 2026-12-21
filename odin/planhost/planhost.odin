@@ -14,6 +14,20 @@ local_caps :: proc(check_agent: bool) -> fp.Capabilities {
 	return {roles = {.Compute, .Assistant}, agent = check_agent}
 }
 
+// Definition-only profile. It admits Compute, Assistant and Reviewer roles and
+// agent syntax so a catalog may describe, validate and store a definition. It
+// carries no executable, driver or grant, so it can never start work. Launch
+// authority stays with the runtime profile and its validated grant.
+definition_caps :: proc() -> fp.Capabilities {
+	return {roles = {.Compute, .Assistant, .Reviewer}, agent = true}
+}
+
+// Execution profile of the guarded review-run route. Only that route adds
+// Reviewer to the local roles. The caller still supplies the launch grant.
+review_caps :: proc() -> fp.Capabilities {
+	return {roles = {.Compute, .Assistant, .Reviewer}, agent = true}
+}
+
 // Compile once, then admit once, in that order. On denial the compiled
 // owner is released here and a zero plan is returned, so no caller can
 // dispatch from a denied handle. On success the sole owner moves to the

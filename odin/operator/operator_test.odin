@@ -618,3 +618,18 @@ project_rejects_unsupported_descriptors :: proc(t: ^testing.T) {
 	_, ok = project_descriptor(.Document_Detect, bad)
 	testing.expect(t, !ok)
 }
+
+// Written independently of clispec, so a drifting table fails here.
+@(test)
+catalog_compare_discovery_names_each_side_input :: proc(t: ^testing.T) {
+	e, ok := lookup("noko.workflow.catalog.compare")
+	testing.expect(t, ok)
+	testing.expect_value(t, e.syntax, "noko workflow catalog compare ID SNAPSHOT SNAPSHOT [--left-param K=V ...] [--right-param K=V ...] [--left-allow-dependency ID ...] [--right-allow-dependency ID ...]")
+	testing.expect(t, strings.contains(e.limit, "64 params and 64 dependencies per side"))
+	testing.expect(t, .Launches not_in e.effect && .Writes_Store not_in e.effect)
+	show, shown := lookup("noko.workflow.catalog.show")
+	testing.expect(t, shown && !strings.contains(show.syntax, "--left"))
+	// The runtime read stays discoverable with its sessionStatus-only limit.
+	runtime, found := lookup("noko.workflow.serve.runtime")
+	testing.expect(t, found && strings.contains(runtime.condition, "sessionStatus only"))
+}

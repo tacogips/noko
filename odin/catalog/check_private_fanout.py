@@ -33,10 +33,14 @@ def main(binary):
         init = call('init')
         assert init.returncode == 0, (init.returncode, init.stdout, init.stderr)
         result = call('import', 'demo', 'agent.json', '--request',
-                      '00000000000000000000000000000001', '--reason', 'negative')
-        assert result.returncode != 0, (result.stdout, result.stderr)
+                      '00000000000000000000000000000001', '--reason', 'registration')
+        assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
         exported = call('export', 'demo')
-        assert exported.returncode != 0, (exported.stdout, exported.stderr)
+        assert exported.returncode == 0 and exported.stdout == fixture, (exported.stdout, exported.stderr)
+        # Registration is decoupled from launch. The variable and a missing grant
+        # must still deny the run before any process starts.
+        run = call('run', 'demo')
+        assert run.returncode != 0 and run.stdout == b'', (run.returncode, run.stdout, run.stderr)
 
 
 if __name__ == '__main__':

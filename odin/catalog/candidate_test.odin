@@ -64,3 +64,17 @@ candidate_capability_admission :: proc(t: ^testing.T) {
  testing.expect(t, admitted != nil && ok_err == .None && ok_diag.code == .None)
  fp.release(&admitted)
 }
+
+@(test)
+candidate_definition_profile_admits_agent_without_grant :: proc(t: ^testing.T) {
+ source := `{"format":"noko-plan-1","id":"t","entryStepId":"s","nodes":[{"id":"seed","kind":"literal","text":"hi"},{"id":"a","kind":"agent","role":"reviewer"}],"steps":[{"id":"s","nodeId":"seed"},{"id":"x","nodeId":"a"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"x"}}]}`
+ // Registration admits agent and reviewer syntax independent of environment.
+ plan, diag, err := compile_candidate("t", transmute([]u8)source, candidate_caps(), context.allocator)
+ testing.expect(t, plan != nil && err == .None && diag.code == .None)
+ fp.release(&plan)
+ // The ordinary local runtime profile still denies it, so launch stays gated.
+ denied, ddiag, derr := compile_candidate("t", transmute([]u8)source, host.local_caps(false), context.allocator)
+ testing.expect(t, denied == nil && derr == .Invalid_Input && ddiag.code == .Denied)
+ testing.expect(t, .Reviewer not_in host.local_caps(true).roles)
+ testing.expect(t, .Reviewer in host.review_caps().roles)
+}

@@ -145,3 +145,18 @@ test_source_mutation_after_open_is_invisible :: proc(t: ^testing.T) {
 	testing.expect_value(t, after.revision, before.revision)
 	testing.expect_value(t, after.instance, before.instance)
 }
+
+@(test)
+admission_profiles_keep_reviewer_scoped :: proc(t: ^testing.T) {
+	// Normal local runtime never gains Reviewer or agent through either flag.
+	for flag in ([]bool{false, true}) {
+		testing.expect(t, .Reviewer not_in local_caps(flag).roles)
+	}
+	testing.expect(t, !local_caps(false).agent)
+	// Definition and review profiles admit Reviewer and agent syntax only.
+	for caps in ([]fp.Capabilities{definition_caps(), review_caps()}) {
+		testing.expect(t, .Reviewer in caps.roles && .Assistant in caps.roles && .Compute in caps.roles)
+		testing.expect(t, caps.agent)
+		testing.expect(t, caps.dependencies == nil)
+	}
+}

@@ -30,6 +30,17 @@ catalog_input_fields :: proc(action: Catalog_Action, storage: ^[10]gql.Input_Fie
   if action == .Update { storage[n] = {name = "bytes", type = gql.ty_nn("String")}; n += 1 }
   if action == .Restore { storage[n] = {name = "target", type = gql.ty_nn("String")}; n += 1 }
  }
+ // Content fields take optional explicit inputs. Delete and metadata reads take none.
+ #partial switch action {
+ case .Show, .Export, .Inspect, .Validate, .Update, .Restore:
+  storage[n] = {name = CATALOG_PARAMS, type = gql.ty_list_nn_items(CATALOG_PARAM_TYPE)}; n += 1
+  storage[n] = {name = CATALOG_DEPENDENCIES, type = gql.ty_list_nn_items("String")}; n += 1
+ case .Compare:
+  storage[n] = {name = CATALOG_LEFT_PARAMS, type = gql.ty_list_nn_items(CATALOG_PARAM_TYPE)}; n += 1
+  storage[n] = {name = CATALOG_LEFT_DEPENDENCIES, type = gql.ty_list_nn_items("String")}; n += 1
+  storage[n] = {name = CATALOG_RIGHT_PARAMS, type = gql.ty_list_nn_items(CATALOG_PARAM_TYPE)}; n += 1
+  storage[n] = {name = CATALOG_RIGHT_DEPENDENCIES, type = gql.ty_list_nn_items("String")}; n += 1
+ }
  if action == .Import || action == .Update || action == .Restore || action == .Delete {
   storage[n] = {name = "request", type = gql.ty_nn("String")}; n += 1
   storage[n] = {name = "reason", type = gql.ty_nn("String")}; n += 1

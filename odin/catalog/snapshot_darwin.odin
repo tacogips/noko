@@ -1,7 +1,9 @@
 package catalog
 
+import "core:crypto/sha2"
 import "core:mem"
 import fp "../flowplan"
+import host "../planhost"
 
 @(private)
 Loaded_Snapshot :: struct {
@@ -22,7 +24,7 @@ release_snapshot :: proc(s: ^Loaded_Snapshot) {
 
 // The caller owns a read transaction and keeps the authority stable throughout.
 @(private)
-load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.Plan = nil) -> (Loaded_Snapshot, Error) {
+load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.Plan = nil, inputs: host.Inputs = {}) -> (Loaded_Snapshot, Error) {
  if o == nil || o.db == nil || key.authority != o.root.authority || !valid_id(key.id) || key.sequence <= 0 { return {}, .Invalid_Input }
  if e := sql_check_authority(o.db, key.authority); e != .None { return {}, e }
  stmt, e := sql_prepare(o.db, "SELECT parent, kind, restore_seq, commit_id, tag, digest, size FROM history WHERE id=?1 AND seq=?2")
@@ -70,14 +72,27 @@ load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.
  defer if !success { release_snapshot(&result) }
  _, ce = sql_column_blob(content, 0, result.bytes)
  if ce != .None || sqlite3_step(content) != SQLITE_DONE { return {}, .Damaged_Snapshot }
- plan, diagnostic, compile_err := compile_candidate(key.id, result.bytes, candidate_caps(), a)
+ // The source hash is checked before any caller binding is applied, so a
+ // binding failure below can never be mistaken for damage.
+ source_hash: Digest
+ hash_ctx: sha2.Context_256
+ sha2.init_256(&hash_ctx)
+ sha2.update(&hash_ctx, result.bytes)
+ sha2.final(&hash_ctx, source_hash[:])
+ if source_hash != result.revision { return {}, .Damaged_Snapshot }
+ plan, diagnostic, compile_err := compile_candidate_inputs(key.id, result.bytes, inputs, candidate_caps(), a)
  if compile_err != .None {
   if diagnostic.code == .Out_Of_Memory { return {}, .Out_Of_Memory }
+  if diagnostic.code == .Denied { return {}, .Unauthorized }
+  if host.caller_diagnostic(diagnostic) { return {}, .Invalid_Input }
   return {}, .Damaged_Snapshot
  }
  defer if admitted == nil || !success { fp.release(&plan) }
  summary, ok := fp.summary(&plan)
- if !ok || summary.revision != result.revision || summary.instance != result.instance { return {}, .Damaged_Snapshot }
+ if !ok || summary.revision != result.revision { return {}, .Damaged_Snapshot }
+ // A different resolved instance is a conflict. It may be damage or other
+ // inputs, so the load fails closed and no plan is returned either way.
+ if summary.instance != result.instance { return {}, .Conflict }
  success = true
  if admitted != nil { admitted^ = plan }
  return result, .None

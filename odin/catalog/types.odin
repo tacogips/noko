@@ -3,6 +3,7 @@ package catalog
 import fp "../flowplan"
 import "core:mem"
 import "core:unicode/utf8"
+import host "../planhost"
 
 // Descriptors and the authority binding are supplied by the trusted host and
 // remain valid until the owner is closed. They are never derived from SQLite.
@@ -43,7 +44,9 @@ default_limits :: proc() -> Limits {
 valid_principal :: proc(principal: string) -> bool {
  return len(principal) != 0 && len(principal) <= MAX_PRINCIPAL_BYTES && utf8.valid_string(principal)
 }
-Change_Item :: struct { id: string, expected, target: Snapshot, bytes: []u8 }
+// inputs are borrowed for the apply call only. The zero value is the exact
+// empty input, so older callers keep their behavior and fingerprints.
+Change_Item :: struct { id: string, expected, target: Snapshot, bytes: []u8, inputs: host.Inputs }
 Change :: struct { intent: Intent, items: []Change_Item, reason: string }
 Receipt_Item :: struct { key: Snapshot, ordinal: i64, live: bool }
 // Receipt owns its items and their ID strings using allocator.
@@ -74,6 +77,9 @@ validate_change :: proc(change: Change) -> Error {
  total := 0
  for item, i in change.items {
   if !valid_id(item.id) || len(item.bytes) > limits.max_item_bytes { return .Invalid_Input }
+  // Bounded input syntax is checked here, before any receipt lookup or effect.
+  if host.check_inputs(item.inputs) != .None { return .Invalid_Input }
+  if change.intent == .Delete && !host.inputs_empty(item.inputs) { return .Invalid_Input }
   for previous in change.items[:i] { if previous.id == item.id { return .Invalid_Input } }
   if change.intent == .Delete || change.intent == .Restore {
    if len(item.bytes) != 0 { return .Invalid_Input }
