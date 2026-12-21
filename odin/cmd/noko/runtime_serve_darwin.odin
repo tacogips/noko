@@ -35,6 +35,9 @@ Query: { sessionStatus { sessionId revision terminal { cause } } }
 With --events after --once the one root is instead sessionEvents(after: Int! = 0,
 limit: Int! = 32), one confirmed page of the committed journal as
 noko session events prints it. after is 0 to 4096 and limit is 1 to 64.
+With --models after --once the one root is instead sessionModels, the sealed
+model choices of the run as noko workflow model inspect reports them, with no
+arguments. It reads the committed prefix once and reveals no digests or paths.
 One root field and a document of at most 8 KiB. sessionId and revision are
 decimal strings; terminal is null for a confirmed nonterminal receipt,
 otherwise its cause. A missing, denied, corrupt or stale receipt answers with
@@ -45,6 +48,7 @@ Runtime_Serve_Options :: struct {
 	run_id: u64,
 	root:   string, // borrowed from argv
 	events: bool, // opt-in --events mount of sessionEvents
+	models: bool, // opt-in --models mount of sessionModels (runtime_models_darwin.odin)
 }
 
 // Match the borrowed tail literally: `--runtime N --store ROOT --once`, or
@@ -52,10 +56,11 @@ Runtime_Serve_Options :: struct {
 runtime_serve_parse :: proc(tail: []string) -> (opts: Runtime_Serve_Options, help: bool, ok: bool) {
 	if len(tail) == 2 && tail[0] == "--runtime" && tail[1] == "--help" { return {}, true, true }
 	events := len(tail) == 6 && tail[5] == "--events"
-	if (len(tail) != 5 && !events) || tail[0] != "--runtime" || tail[2] != "--store" || tail[4] != "--once" { return {}, false, false }
+	models := len(tail) == 6 && tail[5] == "--models"
+	if (len(tail) != 5 && !events && !models) || tail[0] != "--runtime" || tail[2] != "--store" || tail[4] != "--once" { return {}, false, false }
 	id, id_ok := runhost.canonical_run_id(tail[1])
 	if !id_ok || !runhost.root_spelling_ok(tail[3]) { return {}, false, false }
-	return Runtime_Serve_Options{run_id = id, root = tail[3], events = events}, false, true
+	return Runtime_Serve_Options{run_id = id, root = tail[3], events = events, models = models}, false, true
 }
 
 Runtime_Serve :: struct {
@@ -96,6 +101,7 @@ runtime_serve_main :: proc(tail: []string) -> int {
 	if !catalog_serve_signals() { return catalog_serve_fail("signal", 1) }
 	catalog_serve_arm_backstop()
 	if opts.events { return events_serve_run(opts, start) }
+	if opts.models { return models_serve_run(opts, start) }
 	return runtime_serve_run(opts, start)
 }
 

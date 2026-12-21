@@ -21,6 +21,9 @@ RUNTIME_HELP_ORACLE :: "usage: noko workflow serve --runtime N --store ROOT --on
 	"With --events after --once the one root is instead sessionEvents(after: Int! = 0,\n" +
 	"limit: Int! = 32), one confirmed page of the committed journal as\n" +
 	"noko session events prints it. after is 0 to 4096 and limit is 1 to 64.\n" +
+	"With --models after --once the one root is instead sessionModels, the sealed\n" +
+	"model choices of the run as noko workflow model inspect reports them, with no\n" +
+	"arguments. It reads the committed prefix once and reveals no digests or paths.\n" +
 	"One root field and a document of at most 8 KiB. sessionId and revision are\n" +
 	"decimal strings; terminal is null for a confirmed nonterminal receipt,\n" +
 	"otherwise its cause. A missing, denied, corrupt or stale receipt answers with\n" +

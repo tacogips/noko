@@ -438,22 +438,34 @@ bput_profile_tuple :: proc(b: ^Builder, m: ^Profile_Manifest, t: ms.Target) {
 	bput(b, "{\"profile\":")
 	bput_qstr(b, spec.id)
 	bput(b, ",\"adapter\":")
-	switch spec.adapter {
-	case .Claude_Code: bput_qstr(b, "claude_code")
-	case .Codex: bput_qstr(b, "codex")
-	case .Antigravity: bput_qstr(b, "antigravity")
-	case .Pi_Rpc: bput_qstr(b, "pi_rpc")
-	case .Cursor_Acp: bput_qstr(b, "cursor_acp")
-	case .Kiro_Acp: bput_qstr(b, "kiro_acp")
-	case .OpenCode_Acp: bput_qstr(b, "opencode_acp")
-	case .Muse_Acp: bput_qstr(b, "muse_acp")
-	case .None: bput_qstr(b, "none")
-	}
+	bput_qstr(b, adapter_name(spec.adapter))
 	bput(b, ",\"model\":")
 	bput_qstr(b, model)
 	bput(b, ",\"effort\":")
-	bput_qstr(b, "medium" if spec.effort == .Medium else "unset")
+	bput_qstr(b, effort_name(spec.effort))
 	bput(b, "}")
+}
+
+// Public spellings shared by the CLI renderer and the typed snapshot.
+@(private)
+adapter_name :: proc "contextless" (k: ms.Adapter_Kind) -> string {
+	switch k {
+	case .Claude_Code: return "claude_code"
+	case .Codex: return "codex"
+	case .Antigravity: return "antigravity"
+	case .Pi_Rpc: return "pi_rpc"
+	case .Cursor_Acp: return "cursor_acp"
+	case .Kiro_Acp: return "kiro_acp"
+	case .OpenCode_Acp: return "opencode_acp"
+	case .Muse_Acp: return "muse_acp"
+	case .None: return "none"
+	}
+	return "none"
+}
+
+@(private)
+effort_name :: proc "contextless" (e: ms.Effort) -> string {
+	return "medium" if e == .Medium else "unset"
 }
 
 @(private)
@@ -585,8 +597,11 @@ execute_model :: proc(req: Request, a: mem.Allocator, out: ^Report) -> int {
 	return exit_for_report(out)
 }
 
+// With a sink, an inspect request hands the validated snapshot to the sink
+// while the plan, history and short lock are held. The sink must copy what it
+// keeps. No JSON is rendered and the sink path never publishes.
 @(private)
-model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report) {
+model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Inspect_Sink = nil, sink_ctx: rawptr = nil) {
 	if !root_spelling_ok(req.root) || req.run_id == 0 || (req.op != .Model_Inspect && req.op != .Model_Set) {
 		report_error(out, "usage")
 		return
@@ -825,6 +840,22 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report) {
 		return
 	}
 	terminal := summary.terminal.cause != .None
+	if sink != nil {
+		if req.op != .Model_Inspect {
+			report_error(out, "usage")
+			return
+		}
+		snap := Model_Snapshot{
+			ctx = rawptr(ctx), plan = rawptr(plan), mask = pm, id = req.run_id,
+			revision = summary.revision, terminal = terminal,
+		}
+		if !sink(sink_ctx, &snap) {
+			report_error(out, "internal")
+			return
+		}
+		out.kind = .Model_Report
+		return
+	}
 	if req.op == .Model_Set {
 		next: ms.History
 		res: ms.Result
