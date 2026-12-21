@@ -1,5 +1,5 @@
 #+build darwin
-package store
+package topicstore
 
 // Private Darwin storage for one topic-policy directory. The caller owns a
 // private 0700 directory and passes its descriptor; nothing here resolves a

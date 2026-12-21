@@ -1,6 +1,6 @@
 // Durable image codec and private Darwin storage for the topic authority.
 // The pure domain lives in odin/topics; this package adds only bytes and files.
-package store
+package topicstore
 
 import tp ".."
 import wb "../../workboard"

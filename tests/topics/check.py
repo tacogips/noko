@@ -112,7 +112,7 @@ def main():
     for mode, extra in (("none", ["-debug"]), ("speed", [])):
         binary = work / ("consumer-" + mode)
         run("consumer-build-" + mode, ["odin", "build", TESTS / "consumer", "-vet",
-                                       "-vet-packages:main,topics,store", f"-o:{mode}", *extra,
+                                       "-vet-packages:main,topics,topicstore", f"-o:{mode}", *extra,
                                        f"-out:{binary}"])
         private = work / ("consumer-scratch-" + mode)
         private.mkdir(mode=0o700)
@@ -173,7 +173,7 @@ def main():
     # Process tests against a worker binary built in both modes.
     for mode in ("none", "speed"):
         worker = work / ("worker-" + mode)
-        run("worker-build-" + mode, ["odin", "build", TESTS / "worker", "-vet", "-vet-packages:main,topics,store",
+        run("worker-build-" + mode, ["odin", "build", TESTS / "worker", "-vet", "-vet-packages:main,topics,topicstore",
                                      f"-o:{mode}", f"-out:{worker}"])
     process_tests(work / "worker-speed", work, evidence, require, summary)
 

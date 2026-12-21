@@ -595,7 +595,23 @@ check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR
       and WANT_IDS[73] == "noko.session.result" and WANT_IDS[74] == "noko.session.events"
       and WANT_IDS[75] == "noko.session.diff"
       and WANT_IDS[76:78] == ["noko.workflow.git-finalize", "noko.workflow.git-finalize.status"],
-      "98 distinct IDs, the prior 76 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff at 75, git finalization at 76 and 77, memory at 78, family at 79 to 82, handover actions at 83 to 90, event ledger leaves at 91 to 95, workflow rerun at 96 and session lineage last at 97")
+      "98 distinct IDs, the prior 76 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export at 73, events at 74, diff at 75, git finalization at 76 and 77, memory at 78, family at 79 to 82, handover actions at 83 to 90, event ledger leaves at 91 to 95, workflow rerun at 96 and session lineage at 97")
+LINEAGE_PRIOR = list(WANT_IDS)
+TOPIC_GROUP = "local topic policy (one private store directory, one MainBot; offline, no provider, never launches)"
+ROWS += [
+    (TOPIC_GROUP, "noko.topic", "control topic policy and read scoped activity of the one MainBot",
+     "noko topic (list | show | create | rename | reorder | pin | unpin | pause | snooze | resume | settle | archive | activity) --store DIR --bot B [options]",
+     ['noko topic pause --store "$DIR" --bot 42 --topic topic:alpha --profile local --target local --operation noko.topic.pause --write --expected 1'],
+     "each write edits topics.img in DIR once under the store lock; list, show and activity only read; never launches",
+     "private DIR with mode 0700; explicit BOT and TOPIC; a write needs --profile local --target local --operation noko.topic.ACTION --write --expected R",
+     'noko topic list --store "$DIR" --bot 42; noko topic --help'),
+]
+WANT_IDS = [r[1] for r in ROWS]
+check(len(LINEAGE_PRIOR) == 98 and len(WANT_IDS) == 99 and WANT_IDS[98] == "noko.topic"
+      and WANT_IDS[:98] == LINEAGE_PRIOR and WANT_IDS[96:98] == ["noko.workflow.rerun", "noko.session.lineage"]
+      and WANT_IDS[:len(MEMORY_PRIOR)] == MEMORY_PRIOR and len(MEMORY_PRIOR) == 79
+      and len(set(WANT_IDS)) == 99,
+      "99 distinct IDs, the prior 98 unchanged, the topic entry appended last at 98")
 
 
 def block(row):

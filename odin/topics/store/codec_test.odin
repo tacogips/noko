@@ -1,5 +1,5 @@
 #+test
-package store
+package topicstore
 
 import tp ".."
 import wb "../../workboard"

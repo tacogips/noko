@@ -128,6 +128,8 @@ Operation :: enum u8 {
 	Workflow_Rerun,
 	// Read-only lineage report of a derived run, appended last: ordinal 97.
 	Session_Lineage,
+	// Local topic policy control and activity, appended after the lineage report: ordinal 98.
+	Topic,
 }
 
 Group :: enum u8 {
@@ -155,6 +157,7 @@ Group :: enum u8 {
 	Events,
 	Derive,
 	Lineage,
+	Topic,
 }
 
 Effect :: enum u8 {
@@ -231,11 +234,12 @@ GROUP_TITLES := [Group]string {
 	.Compare  = "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)",
 	.Git_Final = "local Git finalization (one explicit request, one private local repository, one fixed branch update)",
 	.Memory   = "versioned durable memory (one private store directory; offline, no provider, nothing is ever deleted)",
-	.Family  = "local child reservations (one parent call of one child under one private journal; no agent, no provider)",
+	.Family = "local child reservations (one parent call of one child under one private journal; no agent, no provider)",
 	.Handover = "local task handover (signed by caller-held keys; the CLI never sees a private key)",
 	.Events   = "local event ledger (one explicit private store; offline, explicit requests only, no schedule, network or run state)",
 	.Derive  = "derived reruns (one settled run in a private store becomes a new linked run; the source is never changed)",
 	.Lineage  = "derived run lineage (read-only report of a saved derived run; no launch, no write)",
+	.Topic    = "local topic policy (one private store directory, one MainBot; offline, no provider, never launches)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -874,6 +878,14 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store}, effect_in = "reads the store; ids, digests, keys and counts only, never inputs, grants or paths", grant = .None,
 		condition = "private ROOT; N is a confirmed derived run",
 		offline = `noko session status 8 --store "$ROOT" --output json; noko session lineage --help`, limit = "run id N is a positive decimal", result = .Json,
+	},
+	.Topic = {
+		op = .Topic, id = "noko.topic", group = .Topic, label = "control topic policy and read scoped activity of the one MainBot",
+		syntax = "noko topic (list | show | create | rename | reorder | pin | unpin | pause | snooze | resume | settle | archive | activity) --store DIR --bot B [options]",
+		example = `noko topic pause --store "$DIR" --bot 42 --topic topic:alpha --profile local --target local --operation noko.topic.pause --write --expected 1`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "each write edits topics.img in DIR once under the store lock; list, show and activity only read; never launches", grant = .Store_Write,
+		condition = "private DIR with mode 0700; explicit BOT and TOPIC; a write needs --profile local --target local --operation noko.topic.ACTION --write --expected R",
+		offline = `noko topic list --store "$DIR" --bot 42; noko topic --help`, limit = "titles up to 256 bytes, 32 topics, activity limit 1..32, one MainBot per DIR", result = .Json,
 	},
 }
 

@@ -15,6 +15,7 @@ import phcli "../../planhost/cli"
 import pdfcli "../../pdfcli"
 import quotacli "../../quotacli"
 import runhost "../../runhost"
+import topiccli "../../topiccli"
 import workcli "../../workcli"
 import searchcli "../../searchcli"
 
@@ -148,6 +149,11 @@ main :: proc() {
 	if len(args) >= 2 && args[1] == "memory" {
 		flowrun.native_ignore_sigpipe()
 		os.exit(memorycli.run(args[2:], memorycli.Streams{in_fd = 0, out_fd = 1, err_fd = 2}, context.allocator))
+	}
+	// Local topic policy of one MainBot in a private store; exact `topic` only.
+	if len(args) >= 2 && args[1] == "topic" {
+		flowrun.native_ignore_sigpipe()
+		os.exit(topiccli.process_main(args[2:]))
 	}
 	// Local document detection and conversion; parsing and admission precede any path.
 	if len(args) >= 2 && args[1] == "document" {
