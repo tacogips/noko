@@ -7,6 +7,7 @@ tool never retries, stages, commits, merges or edits the source checkout.
 """
 import argparse
 import concurrent.futures
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -105,6 +106,21 @@ def snapshot(source):
     if git("diff", "--name-only", "HEAD", "--", *TOOLING, cwd=source):
         raise Failure("tooling differs from the committed HEAD")
     return sha
+
+
+def pinned_python():
+    """Interpreter argv for Noko code in a candidate.
+
+    The Raven tooling needs tomllib. Use this interpreter when it has it. Otherwise
+    hand off through the mise on PATH, which resolves the checkout's pinned python.
+    """
+    if importlib.util.find_spec("tomllib"):
+        return [sys.executable, "-B"]
+    mise = shutil.which("mise")
+    if not mise:
+        raise Failure("this python lacks tomllib and mise is not on PATH, "
+                      "run with `mise exec -- python3 -B` instead")
+    return [mise, "exec", "--", "python3", "-B"]
 
 
 def build_dir(checkout, env=None):
@@ -232,11 +248,13 @@ class Job:
         self.source, self.root = source, root
         self.scratch = None
         self.env = None
+        self.python = None
 
     def paths(self):
         return {"workspace": str(self.workspace), "logs": str(self.logs)}
 
     def start(self, base):
+        self.python = pinned_python()
         self.logs.mkdir(parents=True, mode=0o700)
         clone_pinned(self.source, self.workspace, base)
         env = dict(os.environ, ODIN_BUILD_ROOT=str(self.root))
@@ -258,7 +276,7 @@ def prepare(jobs, base, record, cancel):
         record.set(job.name, state="preparing", **job.paths())
         try:
             job.start(base)
-            code = run_child([sys.executable, "-B", "-c", PREPARE_CODE, job.name], job.workspace,
+            code = run_child([*job.python, "-c", PREPARE_CODE, job.name], job.workspace,
                              job.env, job.logs / "prepare.out", job.logs / "prepare.err", cancel)
             if code is None:
                 record.set(job.name, state="cancelled")
@@ -297,7 +315,7 @@ def live(job, record, cancel):
     say("running", job.name)
     out = job.logs / "run.out"
     try:
-        code = run_child([sys.executable, "-B", "scripts/migration/features.py", "--run", job.name],
+        code = run_child([*job.python, "scripts/migration/features.py", "--run", job.name],
                          job.workspace, job.env, out, job.logs / "run.err", cancel)
         run_dir = tagged(out, f"{job.name} entry design-review run") or tagged(out, f"{job.name} entry design run")
         result = tagged(out, "accepted")

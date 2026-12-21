@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,6 +19,7 @@ from unittest import mock
 import parallel
 
 A, B, C = "graphql-runtime", "quota-operator", "standalone-profiles"
+REAL_PINNED = parallel.pinned_python
 
 STUB = '''\
 import hashlib, os, pathlib, sys, time
@@ -123,6 +125,9 @@ class ParallelCase(unittest.TestCase):
         self.addCleanup(patcher.stop)
         for key in ("PT_BARRIER", "PT_FAIL", "PT_HANG", "PT_SHARED_RAVEN", "PT_BAD_VALIDATE"):
             os.environ.pop(key, None)
+        patcher = mock.patch.object(parallel, "pinned_python", lambda: [sys.executable, "-B"])
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.source = self.make_source()
 
     def make_source(self, missing_pin=False):
@@ -389,6 +394,110 @@ class RunTests(ParallelCase):
         self.assertIsNone(parallel.tagged(log, "accepted"))
         log.write_text("accepted A sid /p with space\n")
         self.assertEqual(parallel.tagged(log, "accepted"), "A sid /p with space")
+
+
+FAKE_MISE = """\
+import json, os, sys
+with open(os.environ["PT_MISE_LOG"], "a") as log:
+    log.write(json.dumps([os.getcwd(), sys.argv[1:5]]) + "\\n")
+rest = sys.argv[sys.argv.index("--") + 2:]
+os.execv(sys.executable, [sys.executable] + rest)
+"""
+
+
+class InterpreterTests(ParallelCase):
+    """The public command works from an interpreter without tomllib by handing off to mise."""
+
+    def setUp(self):
+        super().setUp()
+        for target, value in ((parallel, REAL_PINNED),):
+            patcher = mock.patch.object(target, "pinned_python", value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def no_tomllib(self):
+        patcher = mock.patch.object(parallel.importlib.util, "find_spec", lambda name: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fake_mise(self):
+        """Stand-in mise in a private PATH entry. It logs argv and runs this interpreter."""
+        bin_dir = self.tmp / "fake bin"
+        write(bin_dir / "mise", f"#!{sys.executable}\n" + FAKE_MISE)
+        (bin_dir / "mise").chmod(0o700)
+        log = self.tmp / "mise.log"
+        patcher = mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                                               "PT_MISE_LOG": str(log)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return log
+
+    def test_current_interpreter_is_kept_when_it_has_tomllib(self):
+        with mock.patch.object(parallel.importlib.util, "find_spec", lambda name: object()):
+            self.assertEqual(parallel.pinned_python(), [sys.executable, "-B"])
+
+    def test_missing_tomllib_hands_off_to_mise_argv(self):
+        self.no_tomllib()
+        self.fake_mise()
+        argv = parallel.pinned_python()
+        self.assertEqual(argv[1:], ["exec", "--", "python3", "-B"])
+        self.assertEqual(os.path.basename(argv[0]), "mise")
+
+    def test_missing_tomllib_without_mise_fails_closed(self):
+        self.no_tomllib()
+        with mock.patch.object(parallel.shutil, "which", lambda name: None):
+            with self.assertRaises(parallel.Failure):
+                parallel.pinned_python()
+            code, _, _ = self.run_main("--prepare-only", A)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.record()["features"][A]["state"], "prepare-failed")
+        self.assertEqual(list(self.signal.iterdir()), [])
+
+    def test_prepare_and_run_use_mise_in_each_private_checkout(self):
+        self.no_tomllib()
+        log = self.fake_mise()
+        code, out, _ = self.run_main("--jobs", "2", A, B)
+        self.assertEqual(code, 0, out)
+        rows = self.record()["features"]
+        self.assertEqual({r["state"] for r in rows.values()}, {"accepted"})
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(c[1] == ["exec", "--", "python3", "-B"] for c in calls))
+        places = [os.path.realpath(c[0]) for c in calls]
+        for row in rows.values():
+            self.assertEqual(places.count(os.path.realpath(row["workspace"])), 2)
+
+    def test_prepare_only_through_mise_never_runs_features(self):
+        self.no_tomllib()
+        log = self.fake_mise()
+        code, out, _ = self.run_main("--prepare-only", A)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(log.read_text().splitlines()), 1)
+        self.assertEqual(list(self.signal.iterdir()), [])
+
+    def test_cancellation_reaps_the_child_behind_mise(self):
+        self.no_tomllib()
+        self.fake_mise()
+        os.environ["PT_HANG"] = A
+        cancel, result = threading.Event(), []
+
+        def go():
+            with contextlib.redirect_stdout(io.StringIO()):
+                result.append(parallel.execute([A], 1, False, self.source, cancel))
+
+        thread = threading.Thread(target=go)
+        thread.start()
+        start = self.signal / (A + ".start")
+        deadline = time.monotonic() + 30
+        while not start.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(start.exists())
+        pid = int(start.read_text().split("\n")[1])
+        cancel.set()
+        thread.join(30)
+        self.assertEqual(result, [1])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
 
 
 if __name__ == "__main__":

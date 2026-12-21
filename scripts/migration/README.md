@@ -143,6 +143,19 @@ python3 -B scripts/migration/parallel.py --jobs 2 graphql-runtime quota-operator
 python3 -B scripts/migration/parallel.py --prepare-only graphql-runtime quota-operator
 ```
 
+Run it from the system `python3` or from the pinned interpreter. The Raven
+tooling in each candidate needs `tomllib`. When the launching interpreter lacks
+it, `parallel.py` runs every prepare and run child as
+`mise exec -- python3 -B` in that candidate, so the checkout's pin decides the
+version. The same argv, process group, signal and cancellation handling apply.
+The launcher needs `mise` on PATH and fails that job closed otherwise. It
+installs nothing and uses no network. The pinned direct form for one feature
+is below.
+
+```sh
+mise exec -- python3 -B scripts/migration/features.py --run graphql-runtime
+```
+
 Jobs default to 2 and `--jobs 1` serializes. Duplicate or unknown names and
 invalid jobs are rejected before anything is created. Candidates live under the
 `odin_paths.py` build directory and pinned submodules are cloned from the local
