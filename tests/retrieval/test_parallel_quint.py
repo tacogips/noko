@@ -1,0 +1,469 @@
+"""Regression tests for scripts/local_quint.py, the collision-free Quint verifier.
+
+Run directly: `mise exec -- python -B tests/retrieval/test_parallel_quint.py`
+(or by unittest discovery rooted at tests/retrieval). Private scratch comes
+from RAVEN_RUN_DIR; when unset the test re-executes itself under Raven's
+builds-run lifecycle or creates one private run directory under the active
+Raven home. `--cheap` runs only the deterministic cases (used by check.py);
+the real concurrent safe + reachability pair runs only in the default mode."""
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import local_quint as lq  # noqa: E402
+
+MODEL = ROOT / "odin/retrieval/model.qnt"
+FAKE = r'''
+import json, os, signal, sys, time
+scenario = json.loads(sys.argv[1]); port = sys.argv[2]
+if scenario.get("apalache", True):
+    os.makedirs("_apalache-out/run", exist_ok=True)
+    open("_apalache-out/run/log", "w").write("x")
+for line in scenario["lines"]:
+    print(line.replace("{port}", port), flush=True)
+if scenario.get("sleep"):
+    time.sleep(scenario["sleep"])
+if scenario.get("signal"):
+    os.kill(os.getpid(), signal.SIGKILL)
+sys.exit(scenario["code"])
+'''
+
+
+def launch(port, pid=4242):
+    return [f"[debug] Launching Apalache server on 127.0.0.1:{port}", f"[debug] Apalache child pid {pid}"]
+
+
+def safe_lines(port="{port}"):
+    return [*launch(port), "[ok] No violation found (1234ms).", "You can use --verbosity=3 to see more."]
+
+
+def reach_lines(name, port="{port}"):
+    return [*launch(port), "[violation] Found an issue (987ms).", f"  ❌ {name}",  # real Quint indents the name
+            "[State 0] { phase: 0 }", "error: found a counterexample"]
+
+
+def run_root():
+    return os.environ["RAVEN_RUN_DIR"]
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(tempfile.mkdtemp(prefix="lq-work.", dir=run_root()))
+        (ROOT / ".raven").mkdir(exist_ok=True)
+        self.evidence = Path(tempfile.mkdtemp(prefix="lq-evidence.", dir=ROOT / ".raven"))
+
+    def verify(self, scenarios, expect="reachable", invariant="neverReturn", timeout=60, allocate=None):
+        calls = []
+        fake = self.work / "fake.py"
+        fake.write_text(FAKE)
+
+        def builder(model, inv, depth, port):
+            calls.append(port)
+            scenario = scenarios[min(len(calls), len(scenarios)) - 1]
+            return [sys.executable, "-B", str(fake), json.dumps(scenario), str(port)]
+        kwargs = {"allocate": allocate} if allocate else {}
+        try:
+            return lq.verify(MODEL, invariant, 8, expect, self.work, self.evidence, "step", timeout=timeout,
+                             argv_builder=builder, **kwargs), calls
+        except lq.LocalQuintError as error:
+            return error, calls
+
+
+class ArgvAndAllocation(Fixture):
+    def test_argv_is_explicit_direct_and_verbose(self):
+        argv = lq.build_argv(MODEL, "safe", 8, 4321)
+        self.assertEqual(argv, ["quint", "verify", str(MODEL), "--invariant", "safe", "--max-steps", "8",
+                                "--server-endpoint", "127.0.0.1:4321", "--verbosity", "4"])
+        with self.assertRaises(ValueError):
+            lq.build_argv("relative.qnt", "safe", 8, 4321)
+
+    def test_ports_are_os_assigned_distinct_and_never_default(self):
+        ports = [lq.allocate_endpoint() for _ in range(25)]
+        self.assertEqual(len(set(ports)), 25)
+        self.assertNotIn(lq.DEFAULT_APALACHE_PORT, ports)
+        self.assertTrue(all(0 < p < 65536 for p in ports))
+
+    def test_avoided_and_default_ports_are_skipped(self):
+        real = socket.socket
+        order = [8822, 5001, 5002]
+
+        class Scripted:
+            def __init__(self, *a):
+                self.port = order.pop(0)
+
+            def bind(self, address):
+                self.address = address
+
+            def getsockname(self):
+                return ("127.0.0.1", self.port)
+
+            def close(self):
+                pass
+        port = lq.allocate_endpoint(avoid={5001}, sockets=Scripted)
+        self.assertEqual(port, 5002)
+        self.assertIs(socket.socket, real)
+
+    def test_work_root_must_be_private_scratch(self):
+        outside = Path(tempfile.mkdtemp(prefix="lq-outside.", dir=ROOT / ".raven"))
+        with self.assertRaises(ValueError):
+            lq.verify(MODEL, "safe", 8, "safe", outside, self.evidence, "step")
+        with self.assertRaises(ValueError):
+            lq.verify("odin/retrieval/model.qnt", "safe", 8, "safe", self.work, self.evidence, "step")
+
+
+class Classification(unittest.TestCase):
+    port = 4321
+
+    def judge(self, lines, code, expect="reachable", invariant="neverReturn", ran=True, **kw):
+        text = "\n".join(l.replace("{port}", str(self.port)) for l in lines) + "\n"
+        return lq.classify(text, code, invariant, expect, self.port, ran, **kw)
+
+    def test_genuine_safe_and_reachable(self):
+        self.assertTrue(self.judge(safe_lines(), 0, "safe", "safe")["accepted"])
+        self.assertTrue(self.judge(reach_lines("neverReturn"), 1)["accepted"])
+        colored = [f"\x1b[32m{l}\x1b[0m" for l in reach_lines("neverReturn")]
+        self.assertTrue(self.judge(colored, 1)["accepted"])
+
+    def test_benign_protobuf_advisory_is_not_infrastructure_failure(self):
+        warn = "WARNING: Vulnerable protobuf generated type in use: io.grpc.reflection.v1alpha.ServerReflectionRequest"
+        good = reach_lines("neverReturn")
+        self.assertTrue(self.judge([warn, *good], 1)["accepted"])
+        self.assertTrue(self.judge([*good[:2], warn, *good[2:]], 1)["accepted"])
+        self.assertTrue(self.judge([warn, *safe_lines()], 0, "safe", "safe")["accepted"])
+        # Other grpc/exception lines still fail closed.
+        self.assertFalse(self.judge([*good, "io.grpc.StatusRuntimeException: UNAVAILABLE"], 1)["accepted"])
+        self.assertFalse(self.judge([*good, warn + " exception"], 1)["accepted"])
+
+    def test_rejects_every_malformed_reachability_form(self):
+        good = reach_lines("neverReturn")
+        cases = {
+            "wrong exit": (good, 2), "zero exit": (good, 0), "signal": (good, -9), "none": (good, None),
+            "generic violated": ([*launch("{port}"), "invariant violated"], 1),
+            "other invariant": (reach_lines("neverPublish"), 1),
+            "prefix match": (reach_lines("neverReturnLater"), 1),
+            "no name": ([l for l in good if not l.lstrip().startswith("❌")], 1),
+            "second name": ([*good, "❌ neverPublish"], 1),
+            "echo only": ([*launch("{port}"), "quint verify --invariant neverReturn"], 1),
+            "conflicting": ([*good, "[ok] No violation found (5ms)."], 1),
+            "repeated": ([*good, "[violation] Found an issue (5ms)."], 1),
+            "partial": (good[:3], 1),
+            "no counterexample line": ([l for l in good if l != lq.COUNTEREXAMPLE], 1),
+            "empty trace": ([l for l in good if not l.startswith("[State")], 1),
+            "deadlock": ([*good, "Deadlock detected"], 1),
+            "bad elapsed": ([l.replace("987ms", "9.8s") for l in good], 1),
+            "empty": ([], 1),
+        }
+        for label, (lines, code) in cases.items():
+            self.assertFalse(self.judge(lines, code)["accepted"], label)
+
+    def test_rejects_every_malformed_safe_form(self):
+        good = safe_lines()
+        cases = {
+            "nonzero": (good, 1), "signal": (good, -15),
+            "violation": ([*good, "[violation] Found an issue (5ms)."], 0),
+            "error": ([*good, "error: found a counterexample"], 0),
+            "missing ok": (launch("{port}"), 0),
+            "bad ok": ([*launch("{port}"), "[ok] No violation found."], 0),
+            "repeated ok": ([*good, "[ok] No violation found (1ms)."], 0),
+        }
+        for label, (lines, code) in cases.items():
+            self.assertFalse(self.judge(lines, code, "safe", "safe")["accepted"], label)
+
+    def test_infrastructure_evidence_rejects_even_with_convincing_results(self):
+        good = reach_lines("neverReturn")
+        for extra in ("java.net.ConnectException: Connection refused", "Address already in use",
+                      "Failed to connect to the server", "Reusing an existing Apalache server"):
+            self.assertFalse(self.judge([*good, extra], 1)["accepted"], extra)
+        self.assertFalse(self.judge([l for l in good if "Launching" not in l], 1)["accepted"])
+        self.assertFalse(self.judge([l for l in good if "pid" not in l], 1)["accepted"])
+        self.assertFalse(self.judge(good, 1, ran=False)["accepted"])
+        wrong_port = [l.replace("{port}", "9") for l in reach_lines("neverReturn", "{port}")]
+        self.assertFalse(lq.classify("\n".join(wrong_port), 1, "neverReturn", "reachable", 4321, True)["accepted"])
+
+    def test_timeout_and_launch_failure(self):
+        self.assertEqual(self.judge(reach_lines("neverReturn"), None, timed_out=True)["reason"], "timeout")
+        self.assertIn("launch failure", self.judge([], None, launch_error="OSError")["reason"])
+
+    def test_only_unambiguous_bind_conflict_is_retryable(self):
+        bind = self.judge(["Address already in use"], 1)
+        self.assertTrue(bind["bind_conflict"] and not bind["accepted"])
+        mixed = self.judge([*reach_lines("neverReturn"), "Address already in use"], 1)
+        self.assertFalse(mixed["bind_conflict"])
+        self.assertFalse(self.judge(["Connection refused"], 1)["bind_conflict"])
+
+
+class SupervisedAttempts(Fixture):
+    def test_success_records_distinct_cwd_log_and_endpoint(self):
+        records, calls = self.verify([{"lines": reach_lines("neverReturn"), "code": 1}])
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertTrue(record["accepted"])
+        self.assertEqual(record["exit"], 1)
+        self.assertEqual(record["endpoint"], f"127.0.0.1:{calls[0]}")
+        self.assertTrue((self.evidence / "step-attempt1.log").is_file())
+        self.assertTrue((self.work / Path(record["cwd"]).name).is_dir())
+        saved = json.loads((self.evidence / "step.attempts.json").read_text())
+        self.assertEqual(saved[0]["verdict"], record["verdict"])
+
+    def test_bind_conflict_retries_once_on_new_port_and_cwd_keeping_both_logs(self):
+        records, calls = self.verify([{"lines": ["Address already in use"], "code": 1, "apalache": False},
+                                      {"lines": reach_lines("neverReturn"), "code": 1}])
+        self.assertEqual([r["accepted"] for r in records], [False, True])
+        self.assertNotEqual(records[0]["endpoint"], records[1]["endpoint"])
+        self.assertNotEqual(records[0]["cwd"], records[1]["cwd"])
+        self.assertIn("Address already in use", (self.evidence / "step-attempt1.log").read_text())
+        self.assertIn("[violation]", (self.evidence / "step-attempt2.log").read_text())
+
+    def test_repeated_collision_fails_with_both_logs_and_summary(self):
+        bind = {"lines": ["Address already in use"], "code": 1, "apalache": False}
+        error, calls = self.verify([bind, bind, bind])
+        self.assertIsInstance(error, lq.LocalQuintError)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(error.records), 2)
+        self.assertTrue(all(not r["accepted"] for r in error.records))
+        self.assertTrue((self.evidence / "step-attempt1.log").is_file())
+        self.assertTrue((self.evidence / "step-attempt2.log").is_file())
+        self.assertEqual(len(json.loads((self.evidence / "step.attempts.json").read_text())), 2)
+
+    def test_collision_after_allocation_never_reuses_a_port(self):
+        seen = []
+        real = lq.allocate_endpoint
+
+        def recording(avoid=()):
+            port = real(avoid=avoid)
+            seen.append((port, set(avoid)))
+            return port
+        bind = {"lines": ["Address already in use"], "code": 1, "apalache": False}
+        self.verify([bind, bind], allocate=recording)
+        self.assertEqual(seen[1][1], {seen[0][0]})
+        self.assertNotEqual(seen[0][0], seen[1][0])
+
+    def test_existing_server_and_failed_launch_with_plausible_output_fail_without_retry(self):
+        reuse = reach_lines("neverReturn")
+        reuse.insert(0, "[debug] Reusing existing Apalache server")
+        for scenario in ({"lines": reuse, "code": 1},
+                         {"lines": reach_lines("neverReturn"), "code": 1, "apalache": False},
+                         {"lines": ["Connection refused", *reach_lines("neverReturn")], "code": 1}):
+            error, calls = self.verify([scenario])
+            self.assertIsInstance(error, lq.LocalQuintError)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue((self.evidence / "step-attempt1.log").read_text())
+            (self.evidence / "step-attempt1.log").rename(self.evidence / f"kept-{len(list(self.evidence.iterdir()))}.log")
+            (self.evidence / "step.attempts.json").unlink()
+
+    def test_signal_timeout_and_missing_executable(self):
+        error, _ = self.verify([{"lines": reach_lines("neverReturn"), "code": 1, "signal": True}])
+        self.assertIn("signal", str(error.records[0]["verdict"]))
+        (self.evidence / "step-attempt1.log").rename(self.evidence / "sig.log")
+        (self.evidence / "step.attempts.json").rename(self.evidence / "sig.json")
+        error, _ = self.verify([{"lines": reach_lines("neverReturn"), "code": 1, "sleep": 30}], timeout=1)
+        self.assertTrue(error.records[0]["timeout"])
+        self.assertEqual(error.records[0]["verdict"], "timeout")
+        (self.evidence / "step-attempt1.log").rename(self.evidence / "to.log")
+        (self.evidence / "step.attempts.json").rename(self.evidence / "to.json")
+        with self.assertRaises(lq.LocalQuintError) as caught:
+            lq.verify(MODEL, "safe", 8, "safe", self.work, self.evidence, "step",
+                      argv_builder=lambda *a: [str(self.work / "missing-binary")])
+        self.assertIn("launch failure", caught.exception.records[0]["verdict"])
+
+    def test_sink_receives_failed_attempts(self):
+        sink = []
+        bind = {"lines": ["Address already in use"], "code": 1, "apalache": False}
+        fake = self.work / "fake.py"
+        fake.write_text(FAKE)
+        with self.assertRaises(lq.LocalQuintError):
+            lq.verify(MODEL, "neverReturn", 8, "reachable", self.work, self.evidence, "step", sink=sink,
+                      argv_builder=lambda m, i, d, p: [sys.executable, "-B", str(fake), json.dumps(bind), str(p)])
+        self.assertEqual(len(sink), 2)
+
+
+def prepare_run_dir(root, environ, raven_exists, print_home, token=None):
+    """Plan scratch for direct execution. Returns (mode, run_dir_or_None)."""
+    if environ.get("RAVEN_RUN_DIR"):
+        return "environment", Path(environ["RAVEN_RUN_DIR"])
+    if raven_exists:
+        return "raven", None
+    home = Path(print_home() or root / ".raven")
+    home.mkdir(parents=True, exist_ok=True)
+    run = home / ("run." + (token or secrets.token_hex(8)))
+    run.mkdir(mode=0o700)
+    os.chmod(run, 0o700)
+    return "created", run
+
+
+def raven_home(root):
+    result = subprocess.run([sys.executable, "-B", str(root / "cli/build_paths.py"), "--print-home"],
+                            capture_output=True, text=True, cwd=root)
+    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+
+
+class RunDirectoryResolution(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix="lq-resolve.", dir=run_root()))
+
+    def test_environment_wins(self):
+        self.assertEqual(prepare_run_dir(self.base, {"RAVEN_RUN_DIR": "x"}, True, lambda: None), ("environment", Path("x")))
+
+    def test_built_checkout_reexecutes_under_raven(self):
+        self.assertEqual(prepare_run_dir(self.base, {}, True, lambda: None), ("raven", None))
+
+    def test_clean_checkout_creates_private_run_under_active_home(self):
+        home = self.base / "home"
+        mode, run = prepare_run_dir(self.base, {}, False, lambda: str(home), token="0123456789abcdef")
+        self.assertEqual((mode, run), ("created", home / "run.0123456789abcdef"))
+        self.assertEqual(run.stat().st_mode & 0o777, 0o700)
+
+    def test_fallback_home_is_dot_raven_in_checkout_never_tmp(self):
+        mode, run = prepare_run_dir(self.base, {}, False, lambda: None)
+        self.assertEqual(run.parent, self.base / ".raven")
+        self.assertRegex(run.name, r"^run\.[0-9a-f]{16}$")
+
+    def test_two_creations_are_distinct(self):
+        a = prepare_run_dir(self.base, {}, False, lambda: None)[1]
+        b = prepare_run_dir(self.base, {}, False, lambda: None)[1]
+        self.assertNotEqual(a, b)
+
+
+class ManyConcurrentCallers(Fixture):
+    def test_eight_overlapping_callers_get_distinct_endpoints_logs_and_directories(self):
+        scenario = {"lines": reach_lines("neverReturn"), "code": 1, "sleep": 1}
+        fake = self.work / "fake.py"
+        fake.write_text(FAKE)
+        outcomes = {}
+        barrier = threading.Barrier(8)
+
+        def work(index):
+            barrier.wait()
+            try:
+                outcomes[index] = lq.verify(
+                    MODEL, "neverReturn", 8, "reachable", self.work, self.evidence, f"many{index}",
+                    argv_builder=lambda m, i, d, p: [sys.executable, "-B", str(fake), json.dumps(scenario), str(p)])
+            except Exception as error:  # reported below
+                outcomes[index] = error
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        records = [r for o in outcomes.values() for r in (o if isinstance(o, list) else [])]
+        self.assertEqual(len(records), 8, outcomes)
+        self.assertEqual(len({r["endpoint"] for r in records}), 8)
+        self.assertEqual(len({r["cwd"] for r in records}), 8)
+        self.assertNotIn(str(lq.DEFAULT_APALACHE_PORT), {r["endpoint"].split(":")[1] for r in records})
+        self.assertLess(max(r["started"] for r in records), min(r["ended"] for r in records))
+
+
+class CheckWiring(unittest.TestCase):
+    """verify:retrieval must reach Quint only through the helper, for all six checks."""
+
+    def test_check_py_has_no_direct_quint_verify_and_keeps_all_goals(self):
+        import ast
+        source = (ROOT / "tests/retrieval/check.py").read_text()
+        literals = [n.value for n in ast.walk(ast.parse(source))
+                    if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+        self.assertNotIn("verify", literals, "check.py must not invoke `quint verify` directly")
+        self.assertNotIn("--server-endpoint", literals)
+        for goal in ("safe", "neverPublish", "neverReturn", "neverRevoked", "neverInterrupted", "neverStale"):
+            self.assertIn(goal, literals)
+        self.assertRegex(source, r"verify_quint\([^\n]*,\s*8,")
+        self.assertIn("--cheap", literals)
+        self.assertRegex(source, r"SEEDS = 20\b")
+
+
+def snapshot(*paths):
+    state = {}
+    for path in paths:
+        files = sorted(str(p) for p in Path(path).rglob("*")) if Path(path).exists() else []
+        state[str(path)] = files
+    return state
+
+
+class RealParallelVerification(Fixture):
+    """Overlapping real safe and neverReturn checks against the retrieval model."""
+
+    def test_concurrent_safe_and_reachability_checks_are_independent_and_genuine(self):
+        watched = (ROOT / "_apalache-out", ROOT / ".raven/_apalache-out")
+        before = snapshot(*watched)
+        barrier = threading.Barrier(2)
+        outcomes = {}
+
+        def work(key, invariant, expect):
+            barrier.wait()
+            try:
+                outcomes[key] = lq.verify(MODEL, invariant, 8, expect, self.work, self.evidence, key)
+            except Exception as error:  # reported by assertions below
+                outcomes[key] = error
+        threads = [threading.Thread(target=work, args=("safe", "safe", "safe")),
+                   threading.Thread(target=work, args=("reach", "neverReturn", "reachable"))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for key, outcome in outcomes.items():
+            self.assertIsInstance(outcome, list, f"{key}: {outcome}")
+            self.assertEqual(len(outcome), 1, f"{key} needed a retry: {outcome}")
+        safe, reach = outcomes["safe"][0], outcomes["reach"][0]
+        self.assertEqual((safe["exit"], reach["exit"]), (0, 1))
+        self.assertNotEqual(safe["endpoint"], reach["endpoint"])
+        self.assertNotEqual(safe["cwd"], reach["cwd"])
+        self.assertLess(max(safe["started"], reach["started"]), min(safe["ended"], reach["ended"]),
+                        "the two checks did not overlap")
+        safe_text = (self.evidence / "safe-attempt1.log").read_text(errors="replace")
+        reach_text = (self.evidence / "reach-attempt1.log").read_text(errors="replace")
+        self.assertRegex(safe_text, r"\[ok\] No violation found \(\d+ms\)\.")
+        self.assertNotIn("[violation]", safe_text)
+        self.assertRegex(reach_text, r"\[violation\] Found an issue \(\d+ms\)\.")
+        self.assertIn("❌ neverReturn", reach_text)
+        self.assertIn("error: found a counterexample", reach_text)
+        for record in (safe, reach):
+            run_dirs = list((self.work / Path(record["cwd"]).name / "_apalache-out").iterdir())
+            self.assertTrue(run_dirs, "no fresh Apalache run in scratch")
+        self.assertEqual(snapshot(*watched), before, "project output grew")
+
+
+def suites(cheap):
+    loader = unittest.TestLoader()
+    classes = [ArgvAndAllocation, Classification, SupervisedAttempts, RunDirectoryResolution,
+               ManyConcurrentCallers, CheckWiring]
+    if not cheap:
+        classes.append(RealParallelVerification)
+    suite = unittest.TestSuite()
+    for cls in classes:
+        suite.addTests(loader.loadTestsFromTestCase(cls))
+    return suite
+
+
+def load_tests(loader, tests, pattern):
+    return suites(cheap=False)
+
+
+def main(argv):
+    cheap = "--cheap" in argv
+    mode, run = prepare_run_dir(ROOT, os.environ, (ROOT / ".raven/raven").exists(), lambda: raven_home(ROOT))
+    if mode == "raven":
+        result = subprocess.run([str(ROOT / ".raven/raven"), "builds", "run", "--", sys.executable, "-B",
+                                 str(Path(__file__).resolve()), *argv], cwd=ROOT)
+        return result.returncode
+    created = mode == "created"
+    if created:
+        os.environ["RAVEN_RUN_DIR"] = str(run)
+    try:
+        result = unittest.TextTestRunner(verbosity=2).run(suites(cheap))
+        return 0 if result.wasSuccessful() else 1
+    finally:
+        if created:
+            shutil.rmtree(run, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

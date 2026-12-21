@@ -6,6 +6,7 @@ consumer on real private stores in debug and speed builds, static-SQLite
 inspection, Quint checking and real Odin replay with baseline and targeted
 controls. Run through `.raven/raven builds run` so RAVEN_RUN_DIR is private
 scratch. Evidence, complete logs and metrics stay under .raven."""
+import atexit
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from local_quint import verify as verify_quint  # noqa: E402
 PKG = ROOT / "odin/retrieval"
 TESTS = ROOT / "tests/retrieval"
 HAKO = ROOT / "vendor/hako"
@@ -38,7 +41,10 @@ def main():
     evidence = Path(tempfile.mkdtemp(prefix="retrieval-check.", dir=ROOT / ".raven"))
     work = Path(tempfile.mkdtemp(prefix="retrieval-bin.", dir=scratch_root))
     print("evidence", evidence.relative_to(ROOT), flush=True)
-    summary = {"revision": git("rev-parse", "HEAD"), "hako": git("-C", "vendor/hako", "rev-parse", "HEAD"), "steps": []}
+    summary = {"revision": git("rev-parse", "HEAD"), "hako": git("-C", "vendor/hako", "rev-parse", "HEAD"),
+               "steps": [], "quint_verify": []}
+    # Persist the summary on every exit so failed attempts keep their evidence.
+    atexit.register(lambda: (evidence / "summary.json").write_text(json.dumps(summary, indent=2)))
 
     def run(name, argv, env=None, expect_fail=False, cwd=None):
         log = evidence / (name + ".log")
@@ -169,13 +175,19 @@ def main():
                                     "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
                                     "--out-itf", str(target)])
         traces.append(target)
-    # Depth-eight exploration with two authorities, revisions, grants and competing attempts.
-    run("quint-depth8", ["quint", "verify", model, "--invariant", "safe", "--max-steps", "8"])
-    # Reachability: each goal must be violated, which means the outcome is reachable.
-    for goal in ("neverPublish", "neverReturn", "neverRevoked", "neverInterrupted", "neverStale"):
-        text = run("quint-reach-" + goal, ["quint", "verify", model, "--invariant", goal, "--max-steps", "8"],
-                   expect_fail=True)
-        require("violated" in text.lower(), f"{goal} failed for the wrong reason")
+    # Cheap deterministic checks of the local verifier helper; no verifier is started here.
+    run("quint-helper-tests", [sys.executable, "-B", TESTS / "test_parallel_quint.py", "--cheap"])
+    # Depth-eight exploration with two authorities, revisions, grants and competing attempts,
+    # then reachability: each goal must be a genuine Quint counterexample to that invariant.
+    # Every call gets a fresh loopback endpoint and its own scratch directory (local_quint).
+    for name, invariant, expect in (("quint-depth8", "safe", "safe"),
+                                    *(("quint-reach-" + goal, goal, "reachable") for goal in
+                                      ("neverPublish", "neverReturn", "neverRevoked", "neverInterrupted",
+                                       "neverStale"))):
+        verify_quint(model.resolve(), invariant, 8, expect, work, evidence, name, sink=summary["quint_verify"])
+        print(name, "accepted", flush=True)
+    accepted = {r["step"] for r in summary["quint_verify"] if r["accepted"]}
+    require(len(accepted) == 6, "not all six Quint checks were accepted")
 
     # Replay through production lifecycle code; clean first, then each control.
     clean = work / "replay-clean"
