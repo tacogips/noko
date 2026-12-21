@@ -16,3 +16,6 @@
 [submodule "vendor/odin-pdf"]
 	path = vendor/odin-pdf
 	url = https://github.com/tacogips/odin-pdf.git
+[submodule "vendor/hako"]
+	path = vendor/hako
+	url = https://github.com/tacogips/hako.git

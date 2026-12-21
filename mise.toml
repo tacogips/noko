@@ -536,3 +536,17 @@ python -B tests/localconfig/replay_check.py "$work/replay" "$work/replay-faults"
 python -B tests/localconfig/check.py "$work/cli" "$work/noko-none" "$work/noko-speed"
 python -B tests/localconfig/admission_check.py "$work/admission" "$work/noko-none" "$work/noko-speed"
 '''
+
+[tasks."build:hako-sqlite"]
+description = "Build Hako's pinned SQLite amalgamation and archive under its .raven"
+depends = ["builds:prepare"]
+run = "python -B vendor/hako/scripts/sqlite.py"
+
+[tasks."verify:retrieval"]
+description = "Verify R5 committed-workboard search: Hako SQLite, Lean, Quint replay, consumer, static linking and negative controls"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B tests/retrieval/check.py
+'''
