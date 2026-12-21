@@ -24,7 +24,21 @@ mise run build:noko
 
 ## AI command
 
-`noko ai run` executes one local Claude Code turn. The host must explicitly
+`noko ai run` executes one local agent turn. There is no default runtime:
+the command runs nothing unless exactly one route is selected explicitly,
+`--claude EXE` (the form shown below), `--codex EXE` (also needs
+`--trusted-profile` and `--model`), `--protocol NAME` (pi-rpc, cursor-acp,
+kiro-acp, opencode-acp or muse-acp, with a matching `--grant-launcher`) or
+`--cursor EXE`. Mixed selectors exit 2 before any IO. The sections below
+describe the Claude form. `--cursor` is the standalone local Cursor CLI turn
+(see [its design](docs/migration/noko-local-cursor.md)): it needs
+`--authorize-launch`, `--trusted-profile`, `--workdir`, `--home`, `--tmp-dir`,
+`--model` and an identical `--grant-model`, with one prompt after `--` or
+`--prompt-stdin`. It never infers a route from a basename or model. The
+operator-supplied launcher must itself enforce no tools, network or spending,
+because path checks cannot confine arbitrary code, and even stdin text reaches
+the child's argv, so use only non-sensitive input. Live provider compatibility
+of every route remains unverified. For the Claude form the host must explicitly
 supply an absolute executable path, working directory and HOME. The child
 gets HOME and a fixed PATH of `/usr/bin:/bin`. It can read the login and
 configuration under the selected HOME. Launching it may send the prompt
@@ -394,7 +408,8 @@ argument order and `--once` are required; mixed modes, duplicates and invalid
 operands exit 2 before stdin is read. stdin carries 64 lowercase hex characters
 and one LF, then EOF; the request sends them as `Authorization: Bearer ...`.
 On success stdout receives `http://127.0.0.1:PORT/graphql` and one request is
-served within 60 seconds. The only query root is `sessionStatus`:
+served within 60 seconds. Without `--events` (see the next section) the only
+query root is `sessionStatus`:
 
     { sessionStatus { sessionId revision terminal { cause } } }
 
@@ -420,6 +435,44 @@ leaves the entry in place. The rules are in
 [receipt repair](docs/migration/receipt-repair.md). The receipt order passed
 `mise run --jobs 1 test:runhost` (413 checks per build, independent review) at
 ea69e44. That verification is separate from the design notes in that file.
+
+## Session events, diff and durable questions
+
+Local reads of one confirmed durable session (all read-only; none repairs,
+resumes or writes a store):
+
+* `noko session events ID --store ROOT [--after N] [--limit N]` prints one JSON
+  page of committed records (`after` 0 to 4096, default 0; `limit` 1 to 64,
+  default 32). Rows carry `revision`, `kind`, `serial`, `attempt`, `outcome`
+  and `cause`, with no prompts, results, paths or payload. A `--after` beyond
+  the confirmed head exits 1. A numeric cursor cannot detect a coordinated
+  rollback or a replaced store. See [session events](docs/migration/noko-session-events.md).
+* `noko workflow serve --runtime N --store ROOT --once --events` is the opt-in
+  launch of the same one-shot host whose only query root is
+  `sessionEvents(after: Int! = 0, limit: Int! = 32)`. It returns the same page
+  as the CLI, takes no run, path or head argument, and refuses `sessionStatus`.
+  The launch without `--events` stays status-only. Exactly one root field per
+  request is allowed. See [GraphQL events](docs/migration/noko-graphql-events.md).
+  Verify with `mise run --jobs 1 verify:graphql-events`.
+* `noko session diff LEFT RIGHT --store ROOT [--output json]` compares two
+  confirmed sessions of one store under a shared lock and prints a redacted
+  report that excludes prompts and question ids. See
+  [session diff](docs/migration/noko-session-diff.md).
+
+A serial agent fanout may declare one boolean question
+(`fanoutDecl.question`: `item`, `prompt`, `response: "boolean"`). Then
+`noko workflow run ... GRANT FILE` parks the run and prints a
+`pending_question` (`id`, `revision`, `key`, `prompt`, `response`).
+`workflow status` and an empty `workflow resume` only redisplay it.
+`noko workflow continue --store ROOT --run-id ID --question-id Q --if-revision N --answer true|false GRANT`
+consumes it once and continues with that exact input. A stale, consumed,
+cancelled or mismatched question exits 1 with `stale_question`. Cancelling a
+parked run ends it. The park and the answer are journal rows `park`,
+`answer_true` and `answer_false`, so both readers show them in order without the
+prompt. Only this serial one-item boolean form exists. Parallel waits, catalog
+start, rerun and operator reconciliation stay open. See
+[the durable question](docs/migration/noko-run-wait.md). `tests/graphql_events`
+reads parked, answered, cancelled and restarted runs through both surfaces.
 
 ## Listing one work topic over GraphQL
 
