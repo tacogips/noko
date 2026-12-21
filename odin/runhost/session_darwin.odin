@@ -4,6 +4,7 @@ package runhost
 import fr "../flowrun"
 
 session_main :: proc(args: []string) -> int {
+	if len(args) > 0 && args[0] == "result" {return session_result_main(args[1:])}
 	fr.native_ignore_sigpipe()
 	valid := len(args) == 4 || len(args) == 6
 	if valid {

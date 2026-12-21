@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -684,6 +684,49 @@ python -B tests/workflow_usage/check.py "$d/noko-speed"
 .raven/raven quint check tests/workflow_usage/WorkflowUsage.qnt
 quint test tests/workflow_usage/WorkflowUsage.qnt --backend rust --match '_run$'
 quint run tests/workflow_usage/WorkflowUsage.qnt --backend rust --invariant invariant --seed 5162887 --max-samples 100 --max-steps 12
+'''
+
+[tasks."verify:root-result"]
+description = "Verify the explicit root result export: package boundaries, Lean, Quint replay and mutants, checked ownership, native tests and the real CLI in debug and speed"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+d="$RAVEN_RUN_DIR"
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/rootresult --forbid odin/runhost --forbid odin/runstore --forbid odin/runstate --forbid odin/flowrun --forbid odin/cmd --forbid odin/adapter --forbid odin/aicli --forbid vendor
+python -B "$deps" odin/runstore --forbid odin/runhost --forbid odin/rootresult --forbid odin/cmd
+python -B "$deps" odin/runhost --require odin/rootresult --require odin/runstore --forbid odin/cmd
+python -B "$deps" tests/root_result/native --require odin/rootresult --require odin/runhost
+python -B "$deps" odin/cmd/noko --require odin/runhost
+# Public import boundary: the export surface compiles, every internal name is refused.
+odin build tests/root_result/probe_ok -vet -o:none -out:"$d/probe-ok"
+if odin build tests/root_result/probe_private -vet -o:none -max-error-count:20 -out:"$d/probe-private" > "$d/probe-private.log" 2>&1; then
+  echo "private probe compiled"; exit 1
+fi
+for name in root_result_stage Staged_Result wipe_staged session_result_main root_result_recheck Result_Trace trace_reader result_reader session_read_final_check native_result_write; do
+  grep -q "'$name' is not exported by 'runhost'" "$d/probe-private.log"
+done
+mkdir -p "$d/itf"
+quint test tests/root_result/RootResult.qnt --backend rust --match '_run$' --seed=12345 --out-itf "$d/itf/{test}.itf.json"
+ls "$d"/itf/*.itf.json > "$d/itf.list"
+.raven/raven lean prove tests/root_result/Release.lean
+.raven/raven quint check tests/root_result/RootResult.qnt
+quint run tests/root_result/RootResult.qnt --backend rust --invariant invariant --seed 5162887 --max-samples 100 --max-steps 12
+export RR_ITF_LIST="$d/itf.list"
+for mode in none speed; do
+  odin test odin/rootresult -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/rootresult-$mode"
+  odin build odin/cmd/noko -vet -vet-packages:main,operator,rootresult -o:"$mode" -out:"$d/noko-$mode"
+  # A fresh private fixture for each mode, seeded by the production writer of the checked build.
+  RR_FIXTURE="$d/fixture-$mode"
+  python -B tests/root_result/prepare.py "$d/noko-$mode" "$RR_FIXTURE"
+  export RR_FIXTURE
+  odin test tests/root_result/native -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/root-native-$mode"
+done
+odin build odin/cmd/noko -vet -vet-packages:main,operator,rootresult -debug -out:"$d/noko-debug"
+python -B tests/root_result/mutants.py "$d/mutants" "$d/itf.list"
+python -B tests/root_result/check.py "$d/noko-debug" "$d/check-debug"
+python -B tests/root_result/check.py "$d/noko-speed" "$d/check-speed"
 '''
 
 [tasks."verify:workboard"]

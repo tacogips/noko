@@ -414,12 +414,22 @@ ROWS += [
      "none; the caller asserts the route and source of the response, which grants no model access",
      "itself; noko ai quota --help"),
 ]
+EXPORT_GROUP = "explicit stored result export (one private store; writes only stdout)"
+ROWS += [
+    (EXPORT_GROUP, "noko.session.result", "export the confirmed root result bytes of a successful session",
+     "noko session result N --store ROOT",
+     ['noko session result 7 --store "$ROOT" > "$OUT"'],
+     "reads the store; writes only the exact verified result bytes to stdout, nothing else",
+     "private ROOT; confirmed successful session whose root result matches its receipt",
+     'noko session status 7 --store "$ROOT" --output json'),
+]
 WANT_IDS = [r[1] for r in ROWS]
-check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 73
+check(len(set(WANT_IDS)) == len(WANT_IDS) and WANT_IDS[:len(PRIOR_IDS)] == PRIOR_IDS and len(WANT_IDS) == 74
       and WANT_IDS[:18] == ORIGINAL_IDS and WANT_IDS[68:70] == ["noko.document.detect", "noko.document.convert"]
       and WANT_IDS[:72] == RUNTIME_PRIOR_IDS and WANT_IDS[70] == "noko.workflow.serve.runtime"
-      and WANT_IDS[71] == "noko.work.serve" and WANT_IDS[72] == "noko.ai.quota",
-      "73 distinct IDs, the prior 72 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota last at 72")
+      and WANT_IDS[71] == "noko.work.serve" and WANT_IDS[72] == "noko.ai.quota"
+      and WANT_IDS[73] == "noko.session.result",
+      "74 distinct IDs, the prior 72 unchanged, documents pinned at 68 and 69, runtime at 70, work service at 71, quota at 72, result export last at 73")
 
 
 def block(row):

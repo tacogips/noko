@@ -90,6 +90,8 @@ Operation :: enum u8 {
 	Serve_Work,
 	// Appended last so the earlier IDs keep their positions (Ai_Quota 72).
 	Ai_Quota,
+	// Explicit read-only export of one stored root result, appended: ordinal 73.
+	Session_Result,
 }
 
 Group :: enum u8 {
@@ -107,6 +109,7 @@ Group :: enum u8 {
 	Runtime,
 	Work_Service,
 	Quota,
+	Export,
 }
 
 Effect :: enum u8 {
@@ -174,6 +177,7 @@ GROUP_TITLES := [Group]string {
 	.Runtime  = "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)",
 	.Work_Service = "local work list over loopback GraphQL",
 	.Quota    = "offline quota inspection (one response on stdin; no provider, no model start)",
+	.Export   = "explicit stored result export (one private store; writes only stdout)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -678,6 +682,13 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Local}, effect_in = "reads one bounded response from stdin and writes one JSON line; no file, environment, process or network", grant = .None,
 		condition = "none; the caller asserts the route and source of the response, which grants no model access",
 		offline = "itself; noko ai quota --help", limit = "65536 bytes, 10000 ms to read, results older than 300000 ms are stale", result = .Json,
+	},
+	.Session_Result = {
+		op = .Session_Result, id = "noko.session.result", group = .Export, label = "export the confirmed root result bytes of a successful session",
+		syntax = "noko session result N --store ROOT", example = `noko session result 7 --store "$ROOT" > "$OUT"`,
+		effect = {.Reads_Store}, effect_in = "reads the store; writes only the exact verified result bytes to stdout, nothing else",
+		grant = .None, condition = "private ROOT; confirmed successful session whose root result matches its receipt",
+		offline = `noko session status 7 --store "$ROOT" --output json`, limit = "run id N is a positive decimal; at most 196633 bytes", result = .Text,
 	},
 }
 

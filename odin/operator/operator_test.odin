@@ -93,16 +93,23 @@ QUOTA_REFERENCE := [1]string {
 	"noko.ai.quota",
 }
 
+// Explicit export, appended last after quota.
+@(private, rodata)
+RESULT_REFERENCE := [1]string {
+	"noko.session.result",
+}
+
 // Pinned ordinals: the document operations keep 68 and 69, runtime is 70,
-// the work list host is 71, quota is 72.
+// the work list host is 71, quota is 72, result export is 73.
 DOCUMENT_BASE :: 68
 RUNTIME_BASE :: 70
 WORK_SERVICE_BASE :: 71
 QUOTA_BASE :: 72
+RESULT_BASE :: 73
 
 @(private)
 total :: proc() -> int {
-	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE) + len(QUOTA_REFERENCE)
+	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE) + len(QUOTA_REFERENCE) + len(RESULT_REFERENCE)
 }
 
 @(test)
@@ -114,7 +121,7 @@ quota_operation_is_offline_and_reads_stdin_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, e.grant, Grant.None)
 	testing.expect_value(t, e.result, Result.Json)
 	testing.expect_value(t, int(e.op), QUOTA_BASE)
-	testing.expect_value(t, int(e.op), total() - 1)
+	testing.expect_value(t, int(e.op), total() - 2)
 	testing.expect_value(t, e.syntax, "noko ai quota --route ROUTE --source SOURCE < RESPONSE")
 	testing.expect(t, strings.contains(e.offline, "noko ai quota --help"))
 	testing.expect(t, strings.contains(e.limit, "65536"))
@@ -135,7 +142,7 @@ reference_id :: proc(i: int) -> string {
 	offset := i
 	for group in ([][]string{
 		REFERENCE[:], LOCAL_REFERENCE[:], WORK_REFERENCE[:], CATALOG_REFERENCE[:],
-		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:],
+		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:], RESULT_REFERENCE[:],
 	}) {
 		if offset < len(group) {return group[offset]}
 		offset -= len(group)
@@ -227,13 +234,29 @@ CATALOG_REFERENCE := [15]string {
 @(test)
 reference_count_matches_parts :: proc(t: ^testing.T) {
 	testing.expect_value(t, REFERENCE_COUNT, len(REFERENCE) + len(LOCAL_REFERENCE) + len(WORK_REFERENCE) + len(CATALOG_REFERENCE))
-	testing.expect_value(t, count(), 73)
+	testing.expect_value(t, count(), 74)
 	testing.expect_value(t, count(), total())
 	testing.expect_value(t, int(Operation.Serve_Work), WORK_SERVICE_BASE)
 	testing.expect_value(t, int(Operation.Document_Detect), 68)
 	testing.expect_value(t, int(Operation.Document_Convert), 69)
 	testing.expect_value(t, int(Operation.Serve_Runtime), RUNTIME_BASE)
 	testing.expect_value(t, int(Operation.Ai_Quota), QUOTA_BASE)
+	testing.expect_value(t, int(Operation.Session_Result), RESULT_BASE)
+}
+
+@(test)
+result_operation_is_an_explicit_read_only_export :: proc(t: ^testing.T) {
+	e, ok := lookup(RESULT_REFERENCE[0])
+	testing.expect(t, ok)
+	testing.expect_value(t, e.group, Group.Export)
+	testing.expect_value(t, e.effect, Effects{.Reads_Store})
+	testing.expect_value(t, e.grant, Grant.None)
+	testing.expect_value(t, e.syntax, "noko session result N --store ROOT")
+	buf: [65536]u8
+	out, rok := render_root(buf[:])
+	testing.expect(t, rok)
+	text := string(out)
+	testing.expect(t, strings.index(text, "noko.session.result  ") > strings.index(text, "noko.ai.quota  "))
 }
 
 @(test)
