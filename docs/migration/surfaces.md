@@ -20,8 +20,8 @@ independent evidence.
 
 ## Discovery state
 
-`noko --help` and `noko -h` (exactly one argument) print an index of the 70
-shipped operations (including 13 for the local work board) from `odin/operator`, in registry order, each with its
+`noko --help` and `noko -h` (exactly one argument) print an index of the
+shipped operations (the count is dynamic, see Registry integration) from `odin/operator`, in registry order, each with its
 qualified stable ID (`noko.workflow.run.durable`, `noko.ai.run`, ...), syntax,
 worked example, effect, required authorization and offline alternative. The
 registry returns entries by value (`count`, `at`, `lookup` with exact IDs) so a
@@ -68,7 +68,7 @@ gates pass. Reproduce with, serially: `mise run --jobs 1 verify:packages`,
 * `odin/operator/tests/check.py`: independently authored exact index bytes on
   the built binary via pipe and regular file, block deletion/duplication
   mutations, closed stdout and broken pipe, narrow help, dedicated route help,
-  and no-effect checks in an isolated HOME with spaces; the 70-entry oracle
+  and no-effect checks in an isolated HOME with spaces; the full-index oracle
   keeps the original 18 first, and a section checks local help, syntax
   rejection (exit 2) and diagnosis of an absent profile (exit 1) in a fresh
   process, with no created files, secrets or launches.
@@ -119,10 +119,25 @@ stale edit refusal, delete) on the debug and speed binaries; its Quint checks
 use the loopback helper in `scripts/local_quint.py`. Evidence is pending the
 serial gate run.
 
-Registry integration. The registry now holds 70
-entries: the 41 above (18 original, outline, nine local, 13 work) in order,
+Registry integration. The registry count is dynamic. Read it from
+`operator.count()` or from the ID list that `odin/operator/tests/check.py`
+asserts, and do not copy a figure here. In order the registry holds the 41
+above (18 original, outline, nine local, 13 work),
 then `noko.workflow.catalog.VERB` for the 14 verbs of `odin/catalog/clispec`
-and `noko.workflow.serve.catalog`, followed by 11 note operations, search, document detection and conversion. Durable run, resume, model inspect and
+and `noko.workflow.serve.catalog` (the definition and catalog GraphQL route),
+followed by 11 note operations, search, document detection and conversion and
+`noko.workflow.serve.runtime` (the authenticated runtime GraphQL route). The
+runtime route binds 127.0.0.1, reads one saved run's confirmed receipt once,
+takes a 64-hex bearer token on stdin, serves `sessionStatus` only and never
+launches or writes.
+
+Document operations are typed index entries. Detect and convert accept CSV,
+text, Markdown, RTF, PDF text and EPUB. Ordinary file detection probes only a
+prefix, but the bundled EPUB reader needs the whole file, so an eligible,
+authorized, size-capped EPUB is read in full even by detect. `noko --help`,
+`noko document detect --help` and `noko document convert --help` all state
+this, and the independent oracles reject the earlier prefix-only wording.
+Other archives, Office files and OCR stay refused. Durable run, resume, model inspect and
 model set describe both the legacy `--model` form and launch profiles, in
 place. `odin/catalog/clispec` is the single table behind the parser, dispatch
 and registry. The rendered index must stay within the 65536-byte host buffer;

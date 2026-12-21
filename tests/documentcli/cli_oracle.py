@@ -25,15 +25,15 @@ CANARY = "CANARY-secret-4d2e"
 
 AUTH = "--authorize-read asserts DIR is an absolute private (0700) local directory in your exclusive custody"
 DOC_ROWS = [
-    ("noko.document.detect", "classify local documents without converting",
+    ("noko.document.detect", "classify local CSV, text, Markdown, RTF, PDF and EPUB documents without converting",
      "noko document detect --authorize-read --directory ABS --file LEAF [--file LEAF ...] [--policy stop|continue] [--max-input-kib N] [--output json]",
      'noko document detect --authorize-read --directory "$DIR" --file report.csv --file notes.pdf',
-     "reads the first bytes of each LEAF inside DIR, never converts or follows links", AUTH,
+     "reads a bounded prefix of each LEAF inside DIR but an eligible size-capped EPUB is read in full to index it, never converts or follows links", AUTH,
      "itself; noko document detect --help"),
-    ("noko.document.convert", "convert local CSV, text, Markdown, RTF and PDF text to untrusted Markdown",
+    ("noko.document.convert", "convert local CSV, text, Markdown, RTF, PDF text and EPUB to untrusted Markdown",
      "noko document convert --authorize-read --directory ABS --file LEAF [--file LEAF ...] [--policy stop|continue] [--max-input-kib N] [--max-output-kib N] [--output json]",
      'noko document convert --authorize-read --directory "$DIR" --file report.csv --policy continue',
-     "reads each LEAF inside DIR and prints bounded Markdown as untrusted data, never executes it", AUTH,
+     "reads each LEAF inside DIR (an eligible size-capped EPUB is read in full) and prints bounded Markdown as untrusted data, never executes it", AUTH,
      'noko document detect --authorize-read --directory "$DIR" --file report.csv; noko document convert --help'),
 ]
 
@@ -68,6 +68,15 @@ HEAD = "noko document: detect and convert local documents (read-only)\n\n"
 HELP_OVERVIEW = (HEAD + "".join(block(r) for r in DOC_ROWS) + OPTIONS + AUTHORITY).encode()
 HELP_DETECT = (HEAD + block(DOC_ROWS[0]) + OPTIONS + AUTHORITY).encode()
 HELP_CONVERT = (HEAD + block(DOC_ROWS[1]) + OPTIONS + AUTHORITY).encode()
+
+# Detect reads only a prefix of ordinary files but a whole eligible EPUB. The old claim must stay gone.
+DISCLOSURE = b"an eligible size-capped EPUB is read in full"
+STALE_DETECT = b"reads the first bytes of each LEAF inside DIR, never converts or follows links"
+DETECT_EFFECT = DOC_ROWS[0][4].encode()
+
+
+def help_discloses(text):
+    return DISCLOSURE in text and STALE_DETECT not in text
 
 STDERR_OK = re.compile(rb"\Anoko: document: (usage: syntax|refused: [a-z_]+(: [a-z_]+)?|root: [a-z_]+|alloc: allocation|output: (write|render))\n\Z")
 
@@ -255,6 +264,12 @@ def suite(binary, work, label, only=None, log=None):
             p = run(args)
             check(p.returncode == 0 and p.stderr == b"" and p.stdout == want, f"help {args}: exit {p.returncode}, bytes differ")
             check(run(args).stdout == p.stdout, f"help {args}: not deterministic")
+        for verb, want in (("detect", HELP_DETECT), ("convert", HELP_CONVERT)):
+            out = run(["document", verb, "--help"]).stdout
+            check(DISCLOSURE in out and STALE_DETECT not in out, f"{verb} help lacks the EPUB read-in-full statement")
+            check(not help_discloses(want.replace(DISCLOSURE, b"", 1)), f"{verb} help without the statement accepted")
+        stale = HELP_DETECT.replace(DETECT_EFFECT, STALE_DETECT, 1)
+        check(DETECT_EFFECT in HELP_DETECT and not help_discloses(stale), "restored prefix-only detect help accepted")
         root = run(["--help"])
         for row in DOC_ROWS:
             check(block(row).encode() in root.stdout, f"root help lacks the {row[0]} block")

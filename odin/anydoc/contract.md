@@ -1,6 +1,6 @@
 # Anydoc local connector: contract and parity matrix
 
-Scope: local detection and conversion of CSV, text, Markdown, RTF and PDF text into
+Scope: local detection and conversion of CSV, text, Markdown, RTF, PDF text and EPUB into
 untrusted Markdown, from direct children of one operator-lent directory. The connector
 catalog entry and the Noko CLI wiring are a separate integration.
 
@@ -74,7 +74,7 @@ cancel; terminal states absorb every event; no suffix item is read.
 | PDF text | header-only pseudo-PDF with `BT` text accepted | PDFKit through `odin-pdf` only; pseudo-PDF is `Malformed` | improved |
 | PDF locked / invalid | text scan | `Encrypted` / `Malformed` | improved |
 | Unknown or ZIP/OLE input | extension forced or lossy | `Unsupported`; never plaintext | improved |
-| EPUB (local exception to the ZIP refusal) | not supported | Pure `detect` still refuses every ZIP. The local adapter selects a `.epub` suffix (ASCII case-insensitive) with a `PK 03 04` head, requires the exact 58-byte first member (stored `mimetype`, flags only `0x0800`, sizes 20, no extra field), then reads the bytes already admitted through `odin-epub` (in memory, one bounded allocator, no member extraction). Detect opens and indexes only; Convert imports every spine occurrence once, joins non-empty pages with two LF bytes and publishes a bounded scalar prefix. Reader failures are `Malformed`, `Limit` or `Allocation`; `Unsupported` comes only from dispatch and the marker | new |
+| EPUB (local exception to the ZIP refusal) | not supported | Pure `detect` still refuses every ZIP. The local adapter selects a `.epub` suffix (ASCII case-insensitive) with a `PK 03 04` head, requires the exact 58-byte first member (stored `mimetype`, flags only `0x0800`, sizes 20, no extra field), then reads the bytes already admitted through `odin-epub` (in memory, one bounded allocator, no member extraction). Ordinary detection probes only a prefix, but the bundled reader needs the whole file, so an eligible size-capped EPUB is read in full even by Detect, which opens and indexes only; Convert imports every spine occurrence once, joins non-empty pages with two LF bytes and publishes a bounded scalar prefix. Reader failures are `Malformed`, `Limit` or `Allocation`; `Unsupported` comes only from dispatch and the marker | new |
 | Roots and path echo | ambient allowed roots, paths in output | one lent directory, leaf names, no paths | changed |
 
 ## Open list (not implemented, not pretended)

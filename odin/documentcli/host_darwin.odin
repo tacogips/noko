@@ -54,6 +54,8 @@ when ODIN_ARCH == .arm64 {
 
 @(private) EINTR :: 4
 @(private) EINTR_RETRIES :: 16
+@(private) STDOUT_FD :: c.int(1)
+@(private) STDERR_FD :: c.int(2)
 @(private) ENOENT :: 2
 @(private) EAGAIN :: 35
 @(private) ELOOP :: 62
@@ -291,12 +293,12 @@ write_all :: proc(fd: c.int, data: []u8) -> bool {
 
 @(private)
 host_write_out :: proc(ctx: rawptr, data: []u8) -> bool {
-	return write_all(1, data)
+	return write_all(STDOUT_FD, data)
 }
 
 @(private)
 host_write_err :: proc(ctx: rawptr, text: string) {
-	_ = write_all(2, transmute([]u8)text)
+	_ = write_all(STDERR_FD, transmute([]u8)text)
 }
 
 real_host :: proc() -> Host {

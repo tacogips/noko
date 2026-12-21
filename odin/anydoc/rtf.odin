@@ -1,5 +1,8 @@
 package anydoc
 
+@(private)
+RTF_HEADER :: "{\\rtf1"
+
 // Plain-text extraction from one balanced `{\rtf1 ...}` group. Not a full RTF reader:
 // formatting is ignored and listed destinations are suppressed. Depth is at most 128.
 // Anything outside the contract in contract.md is Malformed, never guessed.
@@ -52,7 +55,7 @@ rtf_convert :: proc(input: []u8, s: ^Sink) -> Failure {
 	p.g[0] = {
 		uc = 1,
 	}
-	if len(input) < 7 || !has_prefix(input, "{\\rtf1") {return .Malformed}
+	if len(input) <= len(RTF_HEADER) || !has_prefix(input, RTF_HEADER) {return .Malformed}
 	if input[6] >= '0' && input[6] <= '9' {return .Malformed}
 	for p.i < len(p.in_) {
 		b := p.in_[p.i]

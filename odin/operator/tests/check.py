@@ -373,15 +373,15 @@ check(len(KNOWLEDGE_IDS) == 11 and ROWS[-1][1] == "noko.search", "knowledge and 
 PRIOR_IDS = [r[1] for r in ROWS]
 AUTH = "--authorize-read asserts DIR is an absolute private (0700) local directory in your exclusive custody"
 ROWS += [
-    (DOCUMENT_GROUP, "noko.document.detect", "classify local documents without converting",
+    (DOCUMENT_GROUP, "noko.document.detect", "classify local CSV, text, Markdown, RTF, PDF and EPUB documents without converting",
      "noko document detect --authorize-read --directory ABS --file LEAF [--file LEAF ...] [--policy stop|continue] [--max-input-kib N] [--output json]",
      ['noko document detect --authorize-read --directory "$DIR" --file report.csv --file notes.pdf'],
-     "reads the first bytes of each LEAF inside DIR, never converts or follows links", AUTH,
+     "reads a bounded prefix of each LEAF inside DIR but an eligible size-capped EPUB is read in full to index it, never converts or follows links", AUTH,
      "itself; noko document detect --help"),
-    (DOCUMENT_GROUP, "noko.document.convert", "convert local CSV, text, Markdown, RTF and PDF text to untrusted Markdown",
+    (DOCUMENT_GROUP, "noko.document.convert", "convert local CSV, text, Markdown, RTF, PDF text and EPUB to untrusted Markdown",
      "noko document convert --authorize-read --directory ABS --file LEAF [--file LEAF ...] [--policy stop|continue] [--max-input-kib N] [--max-output-kib N] [--output json]",
      ['noko document convert --authorize-read --directory "$DIR" --file report.csv --policy continue'],
-     "reads each LEAF inside DIR and prints bounded Markdown as untrusted data, never executes it", AUTH,
+     "reads each LEAF inside DIR (an eligible size-capped EPUB is read in full) and prints bounded Markdown as untrusted data, never executes it", AUTH,
      'noko document detect --authorize-read --directory "$DIR" --file report.csv; noko document convert --help'),
 ]
 ROWS += [
@@ -543,6 +543,21 @@ check(structural(EXPECTED + pieces[0]) is not None, "extra block accepted")
 check(structural(EXPECTED.replace(b"    auth:    none\n", b"", 1)) is not None, "missing field accepted")
 reordered = EXPECTED.replace(pieces[1], b"@@", 1).replace(pieces[2], pieces[1], 1).replace(b"@@", pieces[2], 1)
 check(structural(reordered) is not None, "reordered blocks accepted")
+
+# The EPUB read-in-full disclosure appears in both document blocks and the old prefix-only claim is gone.
+DISCLOSURE = b"an eligible size-capped EPUB is read in full"
+STALE_DETECT = b"reads the first bytes of each LEAF inside DIR, never converts or follows links"
+
+
+def disclosed(data):
+    return data.count(DISCLOSURE) == 2 and STALE_DETECT not in data
+
+
+check(disclosed(EXPECTED), "index must state that an eligible EPUB is read in full, in detect and convert")
+check(not disclosed(EXPECTED.replace(
+    b"reads a bounded prefix of each LEAF inside DIR but " + DISCLOSURE + b" to index it, never", STALE_DETECT, 1)),
+    "restored prefix-only detect disclosure accepted")
+check(not disclosed(EXPECTED.replace(b" (" + DISCLOSURE + b")", b"", 1)), "convert without the disclosure accepted")
 
 # --------------------------------------------------------------------------
 # 3. Closed and broken output: status 1, fixed stderr, never a signal death.

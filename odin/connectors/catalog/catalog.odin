@@ -83,10 +83,10 @@ TABLE := [?]Descriptor {
 		request = .Detect_Request, result = .Classification, delivery = .Synchronous,
 		effect = {.Reads_Local}, scopes = {.Read_Private_Directory}, platforms = {.Darwin},
 		default_limits = anydoc.DEFAULT_LIMITS, ceiling_limits = anydoc.CEILING_LIMITS,
-		label = "classify local documents without converting",
+		label = "classify local CSV, text, Markdown, RTF, PDF and EPUB documents without converting",
 		syntax = "noko document detect --authorize-read --directory ABS --file LEAF [--file LEAF ...] [--policy stop|continue] [--max-input-kib N] [--output json]",
 		example = `noko document detect --authorize-read --directory "$DIR" --file report.csv --file notes.pdf`,
-		effect_in = "reads the first bytes of each LEAF inside DIR, never converts or follows links",
+		effect_in = "reads a bounded prefix of each LEAF inside DIR but an eligible size-capped EPUB is read in full to index it, never converts or follows links",
 		authorization = "--authorize-read asserts DIR is an absolute private (0700) local directory in your exclusive custody",
 		offline = "itself; noko document detect --help",
 		limit = "1 to 10 distinct LEAF names per call, results are classifications only",
@@ -96,13 +96,13 @@ TABLE := [?]Descriptor {
 		request = .Convert_Request, result = .Markdown, delivery = .Synchronous,
 		effect = {.Reads_Local}, scopes = {.Read_Private_Directory}, platforms = {.Darwin},
 		default_limits = anydoc.DEFAULT_LIMITS, ceiling_limits = anydoc.CEILING_LIMITS,
-		label = "convert local CSV, text, Markdown, RTF and PDF text to untrusted Markdown",
+		label = "convert local CSV, text, Markdown, RTF, PDF text and EPUB to untrusted Markdown",
 		syntax = "noko document convert --authorize-read --directory ABS --file LEAF [--file LEAF ...] [--policy stop|continue] [--max-input-kib N] [--max-output-kib N] [--output json]",
 		example = `noko document convert --authorize-read --directory "$DIR" --file report.csv --policy continue`,
-		effect_in = "reads each LEAF inside DIR and prints bounded Markdown as untrusted data, never executes it",
+		effect_in = "reads each LEAF inside DIR (an eligible size-capped EPUB is read in full) and prints bounded Markdown as untrusted data, never executes it",
 		authorization = "--authorize-read asserts DIR is an absolute private (0700) local directory in your exclusive custody",
 		offline = `noko document detect --authorize-read --directory "$DIR" --file report.csv; noko document convert --help`,
-		limit = "1 to 10 distinct LEAF names per call, 8 MB total output; Office, archives and OCR are refused",
+		limit = "1 to 10 distinct LEAF names per call, 8 MB total output; Office, other archives and OCR are refused",
 	},
 }
 
@@ -262,10 +262,15 @@ Resolution :: struct {
 	plan:    Plan,
 }
 
+BYTES_PER_KIB :: u64(1024)
+
+// The `Output` argument value for JSON, the only format.
+OUTPUT_JSON :: u64(0)
+
 // Largest KiB count whose byte value stays within a ceiling, checked before multiplying.
 kib_ceiling :: proc "contextless" (ceiling_bytes: u64) -> u64 {
-	if MUTANT == "kib_off_by_one" {return ceiling_bytes / 1024 + 1}
-	return ceiling_bytes / 1024
+	if MUTANT == "kib_off_by_one" {return ceiling_bytes / BYTES_PER_KIB + 1}
+	return ceiling_bytes / BYTES_PER_KIB
 }
 
 // Resolve against the shipped table.
@@ -328,13 +333,13 @@ resolve_table :: proc(table: []Descriptor, id: string, version: u32, request: Re
 			if a.number > u64(anydoc.Policy.Continue) {return {refusal = .Bad_Value}}
 			batch.policy = anydoc.Policy(a.number)
 		case .Output:
-			if a.number != 0 {return {refusal = .Bad_Value}}
+			if a.number != OUTPUT_JSON {return {refusal = .Bad_Value}}
 		case .Max_Input_Kib:
 			if a.number < 1 || a.number > kib_ceiling(d.ceiling_limits.input_bytes) {return {refusal = .Bad_Value}}
-			batch.limits.input_bytes = a.number * 1024
+			batch.limits.input_bytes = a.number * BYTES_PER_KIB
 		case .Max_Output_Kib:
 			if a.number < 1 || a.number > kib_ceiling(d.ceiling_limits.markdown_bytes) {return {refusal = .Bad_Value}}
-			batch.limits.markdown_bytes = a.number * 1024
+			batch.limits.markdown_bytes = a.number * BYTES_PER_KIB
 		case .Unknown, .Converter, .Url, .Provider, .Environment, .Shell:
 		}
 	}

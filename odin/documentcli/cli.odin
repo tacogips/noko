@@ -160,7 +160,7 @@ take :: proc(p: ^Parsed, flag, v: string) -> bool {
 		a = {field = .Max_Output_Kib, number = n}
 	case "--output":
 		if v != "json" {return false}
-		a = {field = .Output, number = 0}
+		a = {field = .Output, number = catalog.OUTPUT_JSON}
 	case:
 		return false
 	}
