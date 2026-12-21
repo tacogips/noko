@@ -29,6 +29,8 @@ Totals :: struct {
 	cost_nano: Field,
 }
 
+// The ledger names only the Claude and Codex providers. Every other route
+// has no ledger key and is never relabeled. Its rows are folded by `fold_own`.
 @(private)
 key_for :: proc(run_id: u64, s: fr.Usage_Snapshot) -> (au.Key, bool) {
 	k := au.Key {
@@ -45,10 +47,53 @@ key_for :: proc(run_id: u64, s: fr.Usage_Snapshot) -> (au.Key, bool) {
 		k.provider, k.transport = .Claude_Code, .Claude_Stream
 	case .Codex:
 		k.provider, k.transport = .Codex, .Codex_App_Server
-	case .Antigravity:
-		return {}, false // never relabeled
+	case .Antigravity, .Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp:
+		return {}, false
 	}
 	return k, true
+}
+
+// Rows of the routes without a ledger provider. Same single interval rule as
+// the ledger: a field is known only when every row reported it. Sums of at
+// most 256 u64 values never overflow u128.
+@(private)
+Own_Rows :: struct {
+	count: u32,
+	known: [au.ADD_COUNT]u32,
+	sum:   [au.ADD_COUNT]u128,
+}
+
+// Same dimension rules the ledger enforces for its own rows.
+@(private)
+own_key_ok :: proc(run_id: u64, s: fr.Usage_Snapshot) -> bool {
+	t := s.ticket
+	if t.run_id != run_id || t.serial == 0 || t.step >= au.MAX_STEPS {
+		return false
+	}
+	if t.wave == 0 {
+		return t.item == 0
+	}
+	return t.wave < t.serial && t.item < au.MAX_ITEMS
+}
+
+@(private)
+fold_own :: proc(o: ^Own_Rows, run_id: u64, s: fr.Usage_Snapshot) -> bool {
+	if !own_key_ok(run_id, s) {
+		return false
+	}
+	sample, st := au.canonical_sample(s.usage)
+	if st != .Applied {
+		return false
+	}
+	for f in au.Add_Field {
+		v, present := au.add_value(sample, f)
+		if present {
+			o.known[int(f)] += 1
+			o.sum[int(f)] += u128(v)
+		}
+	}
+	o.count += 1
+	return true
 }
 
 // Fold the collector in ascending serial order into a private fresh ledger.
@@ -61,40 +106,57 @@ fold :: proc(c: ^fr.Usage_Collector, run_id: u64, l: ^au.Ledger) -> (Totals, fr.
 		return {}, .Internal
 	}
 	accepted: u32
+	mapped: u32
+	own: Own_Rows
 	for row in c.rows {
 		if !row.valid {
 			continue
 		}
 		key, ok := key_for(run_id, row)
-		if !ok || au.reserve(l, key) != .Applied {
-			return {}, .Internal
-		}
-		rc := au.Receipt{sequence = 1, epoch = 1, disposition = .Success, mode = .Replace, usage = row.usage}
-		if au.finish(l, key, rc) != .Applied {
+		if ok {
+			if au.reserve(l, key) != .Applied {
+				return {}, .Internal
+			}
+			rc := au.Receipt{sequence = 1, epoch = 1, disposition = .Success, mode = .Replace, usage = row.usage}
+			if au.finish(l, key, rc) != .Applied {
+				return {}, .Internal
+			}
+			mapped += 1
+		} else if !fold_own(&own, run_id, row) {
 			return {}, .Internal
 		}
 		accepted += 1
 	}
-	if accepted != c.count {
+	if accepted != c.count || mapped + own.count != accepted {
 		return {}, .Internal
 	}
 	sum, st := au.summary(l, .All)
-	if st != .Applied || sum.pending != 0 || sum.sealed != accepted {
+	if st != .Applied || sum.pending != 0 || sum.sealed != mapped {
 		return {}, .Internal
 	}
 	out := Totals{attempts = accepted}
-	set :: proc(sum: au.Summary, f: au.Add_Field) -> Field {
-		if au.classify_field(sum, f) == .Complete {
-			return {known = true, sum = sum.fields[int(f)].sum}
+	// Known only when every ledger row and every other row reported the field.
+	// With no attempt at all nothing is known.
+	set :: proc(sum: au.Summary, own: Own_Rows, mapped, accepted: u32, f: au.Add_Field) -> Field {
+		if accepted == 0 || own.known[int(f)] != own.count {
+			return {}
 		}
-		return {}
+		total := own.sum[int(f)]
+		if mapped > 0 {
+			if au.classify_field(sum, f) == .Complete {
+				total += sum.fields[int(f)].sum
+			} else {
+				return {}
+			}
+		}
+		return {known = true, sum = total}
 	}
-	out.input = set(sum, .Input)
-	out.output = set(sum, .Output)
-	out.cached = set(sum, .Cached_Input)
-	out.total = set(sum, .Total)
-	out.reasoning = set(sum, .Reasoning_Output)
-	out.cost_nano = set(sum, .Cost)
+	out.input = set(sum, own, mapped, accepted, .Input)
+	out.output = set(sum, own, mapped, accepted, .Output)
+	out.cached = set(sum, own, mapped, accepted, .Cached_Input)
+	out.total = set(sum, own, mapped, accepted, .Total)
+	out.reasoning = set(sum, own, mapped, accepted, .Reasoning_Output)
+	out.cost_nano = set(sum, own, mapped, accepted, .Cost)
 	return out, .None
 }
 

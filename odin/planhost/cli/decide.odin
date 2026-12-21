@@ -40,13 +40,27 @@ normalize_strict_run :: proc(tail: []string, buf: []string) -> (args: []string, 
 
 USAGE_FLAG :: "--usage"
 MAX_USAGE_TAIL :: 16
+// A positional tail that names a standalone selector may carry the longest
+// complete grant: the protocol row has 18 tokens, plus --max-steps and
+// --deadline-ms with values and one --usage.
+MAX_STANDALONE_USAGE_TAIL :: 23
+
+@(private)
+names_standalone_selector :: proc "contextless" (tail: []string) -> bool {
+	for t in tail {
+		if t == "--codex" || t == "--antigravity" || t == "--protocol" { return true }
+	}
+	return false
+}
 
 // Options that consume the next token. A usage flag in a value position is
 // never recognized, so removing it can never turn an invalid value valid.
 @(private)
 takes_value :: proc "contextless" (t: string) -> bool {
 	switch t {
-	case "--max-steps", "--deadline-ms", "--claude", "--workdir", "--home", "--model":
+	case "--max-steps", "--deadline-ms", "--claude", "--workdir", "--home", "--model",
+	     "--codex", "--antigravity", "--protocol", "--grant-launcher", "--executable",
+	     "--scratch-root", "--node", "--grant-model":
 		return true
 	}
 	return false
@@ -67,8 +81,10 @@ strip_usage :: proc(tail: []string, buf: []string) -> (args: []string, usage: bo
 		}
 	}
 	if count == 0 { return tail, false, true }
-	if count != 1 || len(tail) > MAX_USAGE_TAIL || len(buf) < MAX_USAGE_TAIL { return nil, false, false }
 	strict := tail[0] == "--file"
+	limit := MAX_USAGE_TAIL
+	if !strict && names_standalone_selector(tail) { limit = MAX_STANDALONE_USAGE_TAIL }
+	if count != 1 || len(tail) > limit || len(buf) < limit { return nil, false, false }
 	start := 2 if strict else 0
 	end := len(tail) if strict else len(tail) - 1
 	if first < start || first >= end { return nil, false, false }

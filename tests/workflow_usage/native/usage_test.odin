@@ -180,14 +180,66 @@ recovery_substitution_is_excluded :: proc(t: ^testing.T) {
 	testing.expect(t, c.failed)
 }
 
+// Routes without a ledger provider are counted in their own fold, never
+// dropped and never relabeled. Unreported fields stay unknown.
+@(test)
+unmapped_routes_are_counted_without_relabeling :: proc(t: ^testing.T) {
+	routes := [?]fr.Grant_Route{.Antigravity, .Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp}
+	for r in routes {
+		c := new_collector()
+		defer free(c)
+		collect(c, snap(tk(1), full(1, 2, 3, 0.5), r))
+		line, code := line_of(t, c)
+		testing.expect_value(t, code, fr.Code.None)
+		testing.expect_value(t, line, "noko: workflow usage attempts=1 input=1 output=2 cached=3 total=? reasoning=? cost_usd=0.500000000\n")
+
+		e := new_collector()
+		defer free(e)
+		collect(e, snap(tk(1), agent.Usage{}, r))
+		line2, code2 := line_of(t, e)
+		testing.expect_value(t, code2, fr.Code.None)
+		testing.expect_value(t, line2, "noko: workflow usage attempts=1 input=? output=? cached=? total=? reasoning=? cost_usd=?\n")
+	}
+
+	// A mixed run is known only where every row reported the field.
+	m := new_collector()
+	defer free(m)
+	collect(m, snap(tk(1), full(1, 2, 3, 0.5)))
+	collect(m, snap(tk(2, 1), agent.Usage{present = {.Input, .Output}, input_tokens = 10, output_tokens = 20}, .Antigravity))
+	collect(m, snap(tk(3, 2), agent.Usage{present = {.Input, .Total}, input_tokens = 100, total_tokens = 7}, .Pi_Rpc))
+	line3, code3 := line_of(t, m)
+	testing.expect_value(t, code3, fr.Code.None)
+	testing.expect_value(t, line3, "noko: workflow usage attempts=3 input=111 output=? cached=? total=? reasoning=? cost_usd=?\n")
+
+	// An explicit zero is known and a protocol only run has no ledger rows.
+	z := new_collector()
+	defer free(z)
+	collect(z, snap(tk(1), agent.Usage{present = {.Input, .Cached_Input}}, .Cursor_Acp))
+	line4, code4 := line_of(t, z)
+	testing.expect_value(t, code4, fr.Code.None)
+	testing.expect_value(t, line4, "noko: workflow usage attempts=1 input=0 output=? cached=0 total=? reasoning=? cost_usd=?\n")
+}
+
+@(test)
+unmapped_route_bad_key_and_bad_cost_fail_closed :: proc(t: ^testing.T) {
+	bad := [?]fr.Usage_Snapshot{
+		snap(tk(1, 128), full(1, 1, 1, 0.5), .Antigravity),
+		snap(tk(1, 0, 1, 0), full(1, 1, 1, 0.5), .Muse_Acp),
+		snap(tk(1), agent.Usage{present = {.Cost_USD}, cost_usd = -1}, .Kiro_Acp),
+		snap(tk(1), agent.Usage{present = {.Cost_USD}, cost_usd = 1.0e-12}, .Pi_Rpc),
+	}
+	for b in bad {
+		c := new_collector()
+		defer free(c)
+		collect(c, b)
+		line, code := line_of(t, c)
+		testing.expect_value(t, code, fr.Code.Internal)
+		testing.expect_value(t, line, "")
+	}
+}
+
 @(test)
 unsupported_route_and_bad_key_fail_closed :: proc(t: ^testing.T) {
-	c := new_collector()
-	defer free(c)
-	collect(c, snap(tk(1), full(1, 1, 1, 0.5), .Antigravity))
-	_, code := line_of(t, c)
-	testing.expect_value(t, code, fr.Code.Internal)
-
 	d := new_collector()
 	defer free(d)
 	collect(d, snap(tk(1, 128), full(1, 1, 1, 0.5))) // step out of range

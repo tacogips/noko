@@ -142,6 +142,11 @@ remove_child :: proc(path: string) -> bool {
 run_grant_step :: proc(
 	job: ^Job, g: ^Grant, eff: Effect, remaining: u64, cancel: agent.Cancel, a: mem.Allocator,
 ) -> (outcome: adapter.Step_Outcome, launched: bool) {
+	// A standalone grant accepts exactly its bound node. Nothing is created
+	// or launched for any other effect.
+	if !standalone_effect_ok(g, eff) {
+		return {}, false
+	}
 	idbuf: [20]u8
 	identity := adapter.Step_Identity {
 		workflow_execution_id = decimal(idbuf[:], job.owner.run_id),
@@ -154,6 +159,8 @@ run_grant_step :: proc(
 	case .Claude_Code: route = .Claude_Code
 	case .Codex: route = .Codex
 	case .Antigravity: route = .Antigravity
+	case .Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp:
+		route, _ = grant_adapter_route(g.route)
 	}
 	home := g.home
 	cbuf: [posix.PATH_MAX]u8
@@ -206,9 +213,25 @@ run_grant_step :: proc(
 		}
 		return adapter.run_codex_step(step, &auth, launch, limits, {}, cancel, a), true
 	case .Antigravity:
+		if g.standalone.active && !standalone_agy_paths_ok(g.executable, g.working_dir, home) {
+			return {}, false
+		}
 		auth := adapter.authorize_antigravity(identity, g.model)
 		launch := adapter.Launch{executable = g.executable, working_dir = g.working_dir, scratch_root = home}
 		return adapter.run_antigravity_step(step, &auth, launch, limits, {}, cancel, a), true
+	case .Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp:
+		// The model is the operator's exact grant, never anything authored.
+		if !adapter.validate_protocol_paths(g.executable, g.working_dir, home) {
+			return {}, false
+		}
+		step.model = g.standalone.model
+		auth, aok := adapter.authorize_protocol(identity, route, g.executable, g.working_dir, home, g.standalone.model, a)
+		if !aok {
+			// Copy failure is an allocation failure, not a refusal. Nothing launched.
+			return adapter.Step_Outcome{reason = .Out_Of_Memory}, true
+		}
+		defer adapter.free_protocol_authorization(&auth, a)
+		return adapter.run_protocol_step(step, &auth, limits, {}, cancel, a), true
 	}
 	return {}, false
 }

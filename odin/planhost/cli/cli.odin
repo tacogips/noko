@@ -25,6 +25,30 @@ Host :: struct {
 	// Build the complete driver for one admitted run. Called only after
 	// successful admission, before arming; never launches anything.
 	driver:          proc(ctx: rawptr, grant: ^fr.Grant) -> local.Driver,
+	// Filesystem admission of a standalone grant before the driver exists.
+	// Never launches. Nil denies every standalone grant.
+	check_grant:     proc(ctx: rawptr, grant: ^fr.Grant) -> bool,
+}
+
+// Every agent step of the effective plan, including untaken branches, must use
+// the one node the operator bound. False means no standalone dispatch.
+@(private)
+standalone_plan_ok :: proc(plan: ^fp.Plan, g: ^fr.Grant) -> bool {
+	s, ok := fp.summary(plan)
+	if !ok || s.steps > ph.MAX_STEPS { return false }
+	ids: [ph.MAX_STEPS]string
+	n := 0
+	for i in 0 ..< s.steps {
+		st, found := fp.step(plan, fp.Step_Index(i))
+		if !found { return false }
+		nv, nfound := fp.node(plan, st.node)
+		if !nfound { return false }
+		if nv.kind == .Agent {
+			ids[n] = nv.id
+			n += 1
+		}
+	}
+	return fr.standalone_admit(g, ids[:n])
 }
 
 @(private)
@@ -117,7 +141,7 @@ diag_fail_run :: proc(h: Host, d: fp.Diagnostic, strict: bool) -> int {
 
 // `tail` is argv after `workflow run`.
 execute_run :: proc(h: Host, full_tail: []string, a: mem.Allocator) -> int {
-	usage_args: [MAX_USAGE_TAIL]string
+	usage_args: [MAX_STANDALONE_USAGE_TAIL]string
 	tail, want_usage, usage_ok := strip_usage(full_tail, usage_args[:])
 	if !usage_ok { return report_run_code(h, .Usage) }
 	strict := len(tail) >= 1 && tail[0] == "--file"
@@ -136,7 +160,15 @@ execute_run :: proc(h: Host, full_tail: []string, a: mem.Allocator) -> int {
 		args = tail
 	}
 
-	req, code := fr.decide(args)
+	// Only the positional form may select a standalone provider route. The
+	// strict --file form keeps the Claude-only parser.
+	req: fr.Request
+	code: fr.Code
+	if strict {
+		req, code = fr.decide(args)
+	} else {
+		req, code = fr.decide_standalone(args)
+	}
 	if code != .None { return report_run_code(h, code) }
 	if req.help {
 		if !write_all(h, .Out, fr.HELP_TEXT) { return report_run_code(h, .Write_Failed) }
@@ -168,6 +200,12 @@ execute_run :: proc(h: Host, full_tail: []string, a: mem.Allocator) -> int {
 
 	gp: ^fr.Grant
 	if req.has_grant { gp = &req.grant }
+	if req.has_grant && req.grant.standalone.active {
+		// Binding and filesystem admission precede the driver, the signals
+		// and every worker. Static diagnostics only.
+		if !standalone_plan_ok(&plan, gp) { return report_run_code(h, .Denied) }
+		if h.check_grant == nil || !h.check_grant(h.ctx, gp) { return report_run_code(h, .Denied) }
+	}
 	cfg := fr.Run_Config{run_id = 1, max_steps = req.max_steps, deadline_ms = req.deadline_ms, grant = gp, usage = collector}
 	return execute_admitted(h, &plan, caps, cfg, strict, a)
 }

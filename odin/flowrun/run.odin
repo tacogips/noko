@@ -45,6 +45,23 @@ Grant_Route :: enum u8 {
 	Claude_Code, // zero value: the legacy single-provider grant
 	Codex,
 	Antigravity,
+	// Standalone protocol launchers. Always carried with an active Standalone.
+	Pi_Rpc,
+	Cursor_Acp,
+	Kiro_Acp,
+	OpenCode_Acp,
+	Muse_Acp,
+}
+
+// Operator binding of one explicit node to a standalone route and model for
+// this invocation. Zero value means none. For the protocol routes the model
+// lives only here and Grant.model stays empty. The directory slot `home` holds
+// the scratch root. The node ID must match every agent effect before a worker
+// starts.
+Standalone :: struct {
+	active:  bool,
+	node_id: string,
+	model:   string,
 }
 
 // Profile-mode grants set `route` and `child_per_dispatch`; `home` is then the
@@ -58,6 +75,7 @@ Grant :: struct {
 	route:              Grant_Route,
 	effort_medium:      bool, // Claude Code and Codex only
 	child_per_dispatch: bool,
+	standalone:         Standalone,
 }
 
 Completion :: struct {
@@ -181,10 +199,10 @@ grant_valid :: proc(g: ^Grant) -> bool {
 	if g == nil {
 		return false
 	}
-	if u8(g.route) > u8(Grant_Route.Antigravity) ||
+	if u8(g.route) > u8(Grant_Route.Muse_Acp) || !standalone_fields_valid(g) ||
 	   (g.route == .Antigravity && (g.effort_medium || len(g.model) == 0)) ||
 	   (g.route != .Claude_Code && !g.child_per_dispatch) ||
-	   (g.child_per_dispatch && len(g.model) == 0) {
+	   (g.child_per_dispatch && len(g.model) == 0 && len(g.standalone.model) == 0) {
 		return false
 	}
 	return abs_path_ok(g.executable, MAX_PATH_BYTES) &&

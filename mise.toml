@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -807,6 +807,32 @@ done
 python -B tests/protocol_routes/replay.py
 python -B tests/protocol_routes/consumer_check.py "$work/consumer" "$work/none/consumer" "$work/speed/consumer"
 python -B tests/protocol_routes/check.py "$work/cli" "$work/none/noko" "$work/speed/noko"
+'''
+
+[tasks."verify:standalone-profiles"]
+description = "Verify standalone workflow provider grants: package boundaries, checked native tests, Lean, Quint replay with targeted mutants, and the real debug and speed noko CLIs against bounded fake launchers"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+mise exec -- quint typecheck tests/standalone_profiles/Select.qnt
+mise exec -- quint test tests/standalone_profiles/Select.qnt --match '_run$' --backend rust
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/flowrun --require odin/adapter --require odin/flowgraph --require vendor/miko/agent --forbid odin/planhost/cli --forbid odin/runhost --forbid odin/aicli --forbid odin/cmd --forbid odin/cliargs
+python -B "$deps" odin/planhost/cli --require odin/flowrun --require odin/flowplan --require odin/planhost --forbid odin/runhost --forbid odin/aicli
+python -B "$deps" tests/standalone_profiles/replay --require odin/flowrun --forbid odin/planhost/cli --forbid odin/runhost --forbid odin/aicli --forbid odin/cliargs
+work="$RAVEN_RUN_DIR"
+mkdir "$work/none" "$work/speed" "$work/native"
+for mode in none speed; do
+  for suite in flowrun planhost/cli; do
+    odin test "odin/$suite" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/native/$mode-$(basename "$suite")"
+  done
+  odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator -o:"$mode" -out:"$work/$mode/noko"
+done
+.raven/raven lean prove tests/standalone_profiles/Select.lean
+.raven/raven quint check tests/standalone_profiles/Select.qnt
+python -B tests/standalone_profiles/replay.py
+python -B tests/standalone_profiles/check.py "$work/cli" "$work/none/noko" "$work/speed/noko"
 '''
 
 [tasks."verify:anydoc"]

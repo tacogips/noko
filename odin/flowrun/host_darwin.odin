@@ -397,6 +397,14 @@ worker_main :: proc(t: ^thread.Thread) {
 
 @(private)
 host_start :: proc(ctx: rawptr, job: ^Job) -> bool {
+	// A refused start owes no join. A standalone grant starts only its node.
+	g := job.grant
+	if g == nil && job.owner != nil {
+		g = job.owner.grant
+	}
+	if g != nil && !standalone_effect_ok(g, job.eff) {
+		return false
+	}
 	t := thread.create(worker_main)
 	if t == nil {
 		return false
@@ -524,6 +532,8 @@ agent_worker_main :: proc(t: ^thread.Thread) {
 // exists and no join will follow.
 start_agent_worker :: proc(rec: ^Agent_Rec) -> bool {
 	if rec == nil { return false }
+	// A refused start owes no join. A standalone grant starts only its node.
+	if rec.grant != nil && !standalone_effect_ok(rec.grant, rec.effect) { return false }
 	t := thread.create(agent_worker_main)
 	if t == nil { return false }
 	t.data = rec

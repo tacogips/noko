@@ -121,6 +121,11 @@ make_driver :: proc(ctx: rawptr, grant: ^fr.Grant) -> local.Driver {
 }
 
 @(private)
+darwin_check_grant :: proc(ctx: rawptr, grant: ^fr.Grant) -> bool {
+	return fr.standalone_paths_ok(grant)
+}
+
+@(private)
 darwin_host :: proc(d: ^Darwin_Ctx) -> Host {
 	return {
 		ctx             = rawptr(d),
@@ -130,6 +135,7 @@ darwin_host :: proc(d: ^Darwin_Ctx) -> Host {
 		arm             = fr.darwin_arm,
 		disarm          = fr.darwin_disarm,
 		driver          = make_driver,
+		check_grant     = darwin_check_grant,
 	}
 }
 
