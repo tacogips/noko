@@ -400,6 +400,13 @@ escalate :: proc(s: ^Engine, i: int, r0: Result, req: Request, v: ^View, definit
 }
 
 @(private)
+capacity_result :: proc(r0: Result) -> Result {
+	r := r0
+	r.status, r.reason = .Capacity, .Request_Capacity
+	return r
+}
+
+@(private)
 tick :: proc(s: ^Engine, v: ^View, req: Request, now: u64, r0: Result) -> Result {
 	r := r0
 	i := live_index(s)
@@ -416,40 +423,29 @@ tick :: proc(s: ^Engine, v: ^View, req: Request, now: u64, r0: Result) -> Result
 		r.status, r.reason = .Idle, .Clock
 		return r
 	}
-	var_nudge: ^Nudge
-	if a.nudges > 0 {var_nudge = &s.nudges[i][a.nudges - 1]}
-	if var_nudge != nil {
-		if var_nudge.state == .Claimed {
+	if a.nudges > 0 {
+		nudge := &s.nudges[i][a.nudges - 1]
+		#partial switch nudge.state {
+		case .Claimed:
 			// Delivery is bounded by grace from the claim. Silence is not safety.
-			if now - var_nudge.claim_ms >= s.policy.grace_ms {
-				if !settle_room(s) {
-					r.status, r.reason = .Capacity, .Request_Capacity
-					return r
-				}
-				eff := latch(s, .Uncertain, .Uncertain)
-				r.status, r.reason, r.effect, r.cause = .Latched, .Uncertain, eff, s.cause
-				seal(s, req, &r, i)
+			if now - nudge.claim_ms < s.policy.grace_ms {
+				r.status, r.reason = .Idle, .None
 				return r
 			}
-			r.status, r.reason = .Idle, .None
+			if !settle_room(s) {return capacity_result(r)}
+			eff := latch(s, .Uncertain, .Uncertain)
+			r.status, r.reason, r.effect, r.cause = .Latched, .Uncertain, eff, s.cause
+			seal(s, req, &r, i)
 			return r
-		}
-		if var_nudge.state == .Delivered {
-			if now - var_nudge.delivery_ms >= s.policy.grace_ms {
-				if !settle_room(s) {
-					r.status, r.reason = .Capacity, .Request_Capacity
-					return r
-				}
-				return escalate(s, i, r, req, v, false)
-			}
-			r.status, r.reason = .Idle, .None
-			return r
-		}
-		if var_nudge.state == .Failed {
-			if !settle_room(s) {
-				r.status, r.reason = .Capacity, .Request_Capacity
+		case .Delivered:
+			if now - nudge.delivery_ms < s.policy.grace_ms {
+				r.status, r.reason = .Idle, .None
 				return r
 			}
+			if !settle_room(s) {return capacity_result(r)}
+			return escalate(s, i, r, req, v, false)
+		case .Failed:
+			if !settle_room(s) {return capacity_result(r)}
 			return escalate(s, i, r, req, v, true)
 		}
 	}
@@ -460,16 +456,10 @@ tick :: proc(s: ^Engine, v: ^View, req: Request, now: u64, r0: Result) -> Result
 	can_nudge := s.policy.strategy == .Nudge && a.nudges < s.policy.max_nudges &&
 	             v.session.state == .Live_Conversational && v.session.bound != 0
 	if !can_nudge {
-		if !settle_room(s) {
-			r.status, r.reason = .Capacity, .Request_Capacity
-			return r
-		}
+		if !settle_room(s) {return capacity_result(r)}
 		return escalate(s, i, r, req, v, false)
 	}
-	if !admit_room(s) {
-		r.status, r.reason = .Capacity, .Request_Capacity
-		return r
-	}
+	if !admit_room(s) {return capacity_result(r)}
 	if why := auth_check(s, v, req.id, a.key, a.input_rev, req.auth); why != .None {
 		return denied(r, why)
 	}
@@ -493,7 +483,7 @@ nudge_result :: proc(s: ^Engine, _: ^View, req: Request, now: u64, r0: Result) -
 		return r
 	}
 	a := &s.attempts[i]
-	if req.ordinal == 0 || req.ordinal != a.nudges {
+	if a.nudges == 0 || req.ordinal != a.nudges {
 		r.status, r.reason = .Superseded, .None
 		return r
 	}
@@ -773,19 +763,19 @@ prepare :: proc(
 			r.reason, latched = .Deadline, true
 		}
 	}
+	r.cause = s.cause
 	if latched {
-		r.cause = s.cause
+		r.status = .Latched
 		if !settle_class(req.op) {
-			r.status = .Latched
 			if settle_room(s) {
 				seal(s, req, &r, live_index(s))
 			}
 			r.committed = true
 			return finish(s, current, now, v, r)
 		}
-		r.status = .Latched
+		// Settle class ops still run to record late and draining state.
+		// The commit and the latch effect are forced below.
 	}
-	r.cause = s.cause
 	out: Result
 	switch req.op {
 	case .Claim, .Retry: out = launch(s, v, req, now, r)

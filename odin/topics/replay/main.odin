@@ -19,12 +19,20 @@ UNIT :: 28800 // ticks per model time unit; the 86400 tick snooze cap is 3 units
 BOTS := [3]tp.MainBot_ID{0, 42, 43}
 IDS := [3]string{"", "topic:alpha", "topic:beta"}
 TITLES := [4]string{"", "日本語", "Beta", "題名3"}
+// Index reported for an id outside the two modelled topics.
+UNKNOWN_INDEX :: u64(99)
 KINDS := [11]string{"Created", "Renamed", "Reordered", "Pinned", "Unpinned", "Paused", "Resumed", "Snoozed", "Settled", "Archived", "Admitted"}
+
+// One modelled topic. Flags are 0 or 1, deadline and last_tick are ticks and
+// title is an index into TITLES.
+Topic_Obs :: struct {
+	present, life, pinned, revision, deadline, last_tick, timed, title: u64,
+}
 
 Obs :: struct {
 	bot, ord: u64,
 	order:    [dynamic]u64,
-	topic:    [2][8]u64, // present life pinned rev dl last timed title
+	topic:    [2]Topic_Obs,
 	ev:       [2][dynamic]u64, // kind rev arg triples
 	rc:       [dynamic]u64, // req topic rev triples
 }
@@ -106,14 +114,15 @@ decode_obs :: proc(row: q.Record, name: string) -> (m: Obs, err: q.Decode_Error)
 		present := q.expect_bool(q.field_value(tr, "present")) or_return
 		pinned := q.expect_bool(q.field_value(tr, "pinned")) or_return
 		timed := q.expect_bool(q.field_value(tr, "timed")) or_return
-		m.topic[i][0] = present ? 1 : 0
-		m.topic[i][1] = num(tr, "life") or_return
-		m.topic[i][2] = pinned ? 1 : 0
-		m.topic[i][3] = num(tr, "rev") or_return
-		m.topic[i][4] = num(tr, "dl") or_return
-		m.topic[i][5] = num(tr, "last") or_return
-		m.topic[i][6] = timed ? 1 : 0
-		m.topic[i][7] = num(tr, "title") or_return
+		mt := &m.topic[i]
+		mt.present = present ? 1 : 0
+		mt.life = num(tr, "life") or_return
+		mt.pinned = pinned ? 1 : 0
+		mt.revision = num(tr, "rev") or_return
+		mt.deadline = num(tr, "dl") or_return
+		mt.last_tick = num(tr, "last") or_return
+		mt.timed = timed ? 1 : 0
+		mt.title = num(tr, "title") or_return
 		evs := q.expect_list(q.field_value(tr, "ev")) or_return
 		for e in evs {
 			er := q.expect_record(e) or_return
@@ -123,11 +132,11 @@ decode_obs :: proc(row: q.Record, name: string) -> (m: Obs, err: q.Decode_Error)
 			if !kok {return {}, bad("unknown event kind")}
 			arg := num(er, "arg") or_return
 			// Snooze deadline and resume clock are model units.
-			if ki == 7 || ki == 6 {arg *= UNIT}
+			if kind == "Snoozed" || kind == "Resumed" {arg *= UNIT}
 			push(&m.ev[i], ki, num(er, "rev") or_return, arg)
 		}
-		m.topic[i][4] *= UNIT
-		m.topic[i][5] *= UNIT
+		mt.deadline *= UNIT
+		mt.last_tick *= UNIT
 	}
 	rcs := q.expect_list(q.field_value(r, "rc")) or_return
 	for x in rcs {
@@ -163,7 +172,7 @@ index_of :: proc(id: tp.Topic_ID) -> u64 {
 	for i in 1 ..= 2 {
 		if topic_of(u64(i)) == id {return u64(i)}
 	}
-	return 99
+	return UNKNOWN_INDEX
 }
 
 // Whole committed image bytes through the public decoder.
@@ -192,7 +201,7 @@ observe :: proc(s: ^Replay_State) -> bool {
 	if !ok {return false}
 	defer tp.state_free(st)
 	m: Obs
-	m.bot = 99
+	m.bot = UNKNOWN_INDEX
 	for b in 0 ..= 2 {
 		if st.bot == BOTS[b] {m.bot = u64(b)}
 	}
@@ -200,19 +209,19 @@ observe :: proc(s: ^Replay_State) -> bool {
 	for i in 0 ..< int(st.n_topics) {
 		t := &st.topics[i]
 		idx := index_of(t.id)
-		if idx == 99 {return false}
+		if idx == UNKNOWN_INDEX {return false}
 		push(&m.order, idx)
 		row := &m.topic[idx - 1]
-		row[0] = 1
-		row[1] = u64(t.life)
-		row[2] = t.pinned ? 1 : 0
-		row[3] = u64(t.revision)
-		row[4] = u64(t.deadline)
-		row[5] = u64(t.last_tick)
-		row[6] = t.timed ? 1 : 0
-		row[7] = 99
+		row.present = 1
+		row.life = u64(t.life)
+		row.pinned = t.pinned ? 1 : 0
+		row.revision = u64(t.revision)
+		row.deadline = u64(t.deadline)
+		row.last_tick = u64(t.last_tick)
+		row.timed = t.timed ? 1 : 0
+		row.title = UNKNOWN_INDEX
 		for k in 1 ..= 3 {
-			if TITLES[k] == string(t.title[:t.title_n]) {row[7] = u64(k)}
+			if TITLES[k] == string(t.title[:t.title_n]) {row.title = u64(k)}
 		}
 		for k in 0 ..< int(t.n_events) {
 			e := t.events[k]
@@ -321,11 +330,11 @@ compare_reads :: proc(s: ^Replay_State, e: Expected, diffs: ^[dynamic]q.Field_Di
 	ok = q.check_list(diffs, "reads.order", e.cur.order[:], got_order[:]) && ok
 	for i in 0 ..< n {
 		idx := index_of(out[i].id)
-		ok = q.check_field(diffs, fmt.tprintf("reads.revision%d", idx), e.cur.topic[idx - 1][3], u64(out[i].revision)) && ok
-		ok = q.check_field(diffs, fmt.tprintf("reads.life%d", idx), e.cur.topic[idx - 1][1], u64(out[i].life)) && ok
+		ok = q.check_field(diffs, fmt.tprintf("reads.revision%d", idx), e.cur.topic[idx - 1].revision, u64(out[i].revision)) && ok
+		ok = q.check_field(diffs, fmt.tprintf("reads.life%d", idx), e.cur.topic[idx - 1].life, u64(out[i].life)) && ok
 	}
 	for idx in 1 ..= 2 {
-		if e.cur.topic[idx - 1][0] == 0 {continue}
+		if e.cur.topic[idx - 1].present == 0 {continue}
 		id := topic_of(u64(idx))
 		pages := make([dynamic]u64, context.temp_allocator)
 		after := tp.Sequence(0)
@@ -342,7 +351,7 @@ compare_reads :: proc(s: ^Replay_State, e: Expected, diffs: ^[dynamic]q.Field_Di
 		req, top, rev := e.cur.rc[k], e.cur.rc[k + 1], e.cur.rc[k + 2]
 		id := topic_of(top)
 		rs, rwhy := store.receipt(s.dir, bot, id, tp.Key{bot, id, tp.Revision(rev)}, tp.Request_ID(req))
-		want := tp.Receipt_State.Current if e.cur.topic[top - 1][3] == rev else tp.Receipt_State.Revoked
+		want := tp.Receipt_State.Current if e.cur.topic[top - 1].revision == rev else tp.Receipt_State.Revoked
 		ok = q.check_field(diffs, fmt.tprintf("reads.receipt%d", req), int(want), int(rs)) && ok
 		ok = q.check_field(diffs, fmt.tprintf("reads.receipt%d.reason", req), 0, int(rwhy)) && ok
 	}

@@ -160,6 +160,34 @@ test_grace_expiry_replaces_with_handover :: proc(t: ^testing.T) {
 	testing.expect(t, validate(r.e))
 }
 
+@(test)
+test_claimed_grace_expiry_latches_uncertain :: proc(t: ^testing.T) {
+	r := rig_new()
+	defer rig_free(r)
+	key := rig_running(r)
+	r.now = RIG_START + 10_000
+	testing.expect_value(t, rig_tick(r).effect.kind, Effect_Kind.Send_Nudge)
+	// The claim was never reported delivered, so silence is not safety.
+	r.now += 4_999
+	idle := rig_tick(r)
+	testing.expect_value(t, idle.status, Status.Idle)
+	testing.expect(t, !idle.committed)
+	testing.expect_value(t, r.e.nudges[0][0].state, Nudge_State.Claimed)
+	r.now += 1
+	res := rig_tick(r)
+	testing.expect_value(t, res.status, Status.Latched)
+	testing.expect_value(t, res.reason, Reason.Uncertain)
+	testing.expect_value(t, res.effect.kind, Effect_Kind.Stop_Attempt)
+	testing.expect_value(t, res.effect.reason, Stop_Reason.Uncertain)
+	testing.expect_value(t, r.e.cause, Cause.Uncertain)
+	// An uncertain claim never escalates to a replacement handover.
+	testing.expect(t, r.e.next != Next.Handover)
+	// The late callback of the fenced attempt cannot change the claim.
+	testing.expect_value(t, rig_nudge(r, key, 1, .Delivered).status, Status.Superseded)
+	testing.expect_value(t, r.e.nudges[0][0].state, Nudge_State.Claimed)
+	testing.expect(t, validate(r.e))
+}
+
 stall_cycle :: proc(t: ^testing.T, r: ^Rig, key: rs.Key) {
 	r.now += 10_000
 	res := rig_tick(r)

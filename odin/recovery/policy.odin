@@ -67,7 +67,7 @@ resolve_policy :: proc(layers: [4]Layer) -> (p: Policy, st: Policy_Status) {
 
 policy_valid :: proc(p: Policy) -> bool {
 	if p.max_nudges > MAX_CAP || p.max_replacements > MAX_CAP || p.final_limit == 0 ||
-	   p.final_limit > MAX_FINAL_BYTES || u8(p.strategy) > u8(Strategy.Rerun) {
+	   p.final_limit > MAX_FINAL_BYTES || u8(p.strategy) > u8(max(Strategy)) {
 		return false
 	}
 	if !p.enabled {return p.check_ms == 0 && p.stall_ms == 0 && p.grace_ms == 0}

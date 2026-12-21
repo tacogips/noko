@@ -118,16 +118,16 @@ c_auth :: proc(c: ^Cursor, a: ^Auth) {
 @(private)
 c_request :: proc(c: ^Cursor, r: ^Request) {
 	c_u64(c, &r.id)
-	c_enum(c, &r.op, u8(Op.Usage))
+	c_enum(c, &r.op, u8(max(Op)))
 	c_key(c, &r.key)
 	c_key(c, &r.parent)
 	c_u64(c, &r.seq)
 	c_u64(c, &r.input_rev)
 	c_u64(c, &r.final_bytes)
 	c_auth(c, &r.auth)
-	c_enum(c, &r.progress, u8(Progress_Kind.Workspace))
-	c_enum(c, &r.outcome, u8(Outcome.Refused))
-	c_enum(c, &r.nudge, u8(Nudge_Result.Unknown))
+	c_enum(c, &r.progress, u8(max(Progress_Kind)))
+	c_enum(c, &r.outcome, u8(max(Outcome)))
+	c_enum(c, &r.nudge, u8(max(Nudge_Result)))
 	c_u32(c, &r.ordinal)
 	c_bool(c, &r.cost.present)
 	c_u64(c, &r.cost.units)
@@ -135,13 +135,13 @@ c_request :: proc(c: ^Cursor, r: ^Request) {
 
 @(private)
 c_effect :: proc(c: ^Cursor, f: ^Effect) {
-	c_enum(c, &f.kind, u8(Effect_Kind.Stop_Attempt))
+	c_enum(c, &f.kind, u8(max(Effect_Kind)))
 	c_key(c, &f.key)
 	c_u32(c, &f.ordinal)
-	c_enum(c, &f.mode, u8(Mode.Explicit))
+	c_enum(c, &f.mode, u8(max(Mode)))
 	c_u64(c, &f.input_rev)
 	c_u64(c, &f.final_bytes)
-	c_enum(c, &f.reason, u8(Stop_Reason.Uncertain))
+	c_enum(c, &f.reason, u8(max(Stop_Reason)))
 }
 
 @(private)
@@ -149,8 +149,8 @@ c_receipt :: proc(c: ^Cursor, r: ^Receipt) {
 	c_u64(c, &r.id)
 	c_request(c, &r.intent)
 	c_u64(c, &r.revision)
-	c_enum(c, &r.status, u8(Status.Latched))
-	c_enum(c, &r.reason, u8(Reason.Monitoring_Off))
+	c_enum(c, &r.status, u8(max(Status)))
+	c_enum(c, &r.reason, u8(max(Reason)))
 	c_effect(c, &r.effect)
 	c_u32(c, &r.attempt)
 }
@@ -158,7 +158,7 @@ c_receipt :: proc(c: ^Cursor, r: ^Receipt) {
 @(private)
 c_nudge :: proc(c: ^Cursor, n: ^Nudge) {
 	c_u32(c, &n.ordinal)
-	c_enum(c, &n.state, u8(Nudge_State.Answered))
+	c_enum(c, &n.state, u8(max(Nudge_State)))
 	c_u64(c, &n.claim_ms)
 	c_u64(c, &n.delivery_ms)
 	c_u64(c, &n.epoch)
@@ -169,9 +169,9 @@ c_nudge :: proc(c: ^Cursor, n: ^Nudge) {
 @(private)
 c_attempt :: proc(c: ^Cursor, a: ^Attempt) {
 	c_key(c, &a.key)
-	c_enum(c, &a.mode, u8(Mode.Explicit))
-	c_enum(c, &a.phase, u8(Phase.Closed))
-	c_enum(c, &a.result, u8(Result_Kind.Fenced))
+	c_enum(c, &a.mode, u8(max(Mode)))
+	c_enum(c, &a.phase, u8(max(Phase)))
+	c_enum(c, &a.result, u8(max(Result_Kind)))
 	c_u64(c, &a.input_rev)
 	c_u64(c, &a.final_bytes)
 	c_u64(c, &a.grant_ref)
@@ -185,9 +185,9 @@ c_attempt :: proc(c: ^Cursor, a: ^Attempt) {
 	c_u32(c, &a.launches)
 	c_u32(c, &a.nudges)
 	c_u32(c, &a.late_results)
-	c_enum(c, &a.stop, u8(Stop_Reason.Uncertain))
-	c_enum(c, &a.plan, u8(Next.Explicit))
-	c_enum(c, &a.usage, u8(Usage_State.Reported))
+	c_enum(c, &a.stop, u8(max(Stop_Reason)))
+	c_enum(c, &a.plan, u8(max(Next)))
+	c_enum(c, &a.usage, u8(max(Usage_State)))
 	c_u64(c, &a.units)
 }
 
@@ -209,7 +209,7 @@ c_engine :: proc(c: ^Cursor, e: ^Engine) {
 	c_u64(c, &e.policy.check_ms)
 	c_u64(c, &e.policy.stall_ms)
 	c_u64(c, &e.policy.grace_ms)
-	c_enum(c, &e.policy.strategy, u8(Strategy.Rerun))
+	c_enum(c, &e.policy.strategy, u8(max(Strategy)))
 	c_u32(c, &e.policy.max_nudges)
 	c_u32(c, &e.policy.max_replacements)
 	c_u64(c, &e.policy.final_limit)
@@ -217,8 +217,8 @@ c_engine :: proc(c: ^Cursor, e: ^Engine) {
 	c_u64(c, &e.revision)
 	c_u64(c, &e.head)
 	c_u64(c, &e.last_ms)
-	c_enum(c, &e.cause, u8(Cause.Internal))
-	c_enum(c, &e.next, u8(Next.Explicit))
+	c_enum(c, &e.cause, u8(max(Cause)))
+	c_enum(c, &e.next, u8(max(Next)))
 	c_u32(c, &e.allowance_used)
 	c_u32(c, &e.attempt_n)
 	c_u32(c, &e.receipt_n)
@@ -369,14 +369,14 @@ validate :: proc(e: ^Engine) -> bool {
 	} else if e.next != .None || e.allowance_used != 0 {
 		return false
 	}
-	var_last_rev: u64 = 2
+	last_rev: u64 = 2
 	for i in 0 ..< int(e.receipt_n) {
 		r := &e.receipts[i]
-		if r.id == 0 || r.intent.id != r.id || !canonical(r.intent) || r.revision < var_last_rev ||
+		if r.id == 0 || r.intent.id != r.id || !canonical(r.intent) || r.revision < last_rev ||
 		   r.revision > e.revision || r.attempt > e.attempt_n {
 			return false
 		}
-		var_last_rev = r.revision
+		last_rev = r.revision
 		for j in 0 ..< i {
 			if e.receipts[j].id == r.id {return false}
 		}
