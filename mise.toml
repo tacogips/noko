@@ -142,11 +142,11 @@ run = '''
 set -eu
 mkdir -p .raven
 work="$RAVEN_RUN_DIR"
-mkdir "$work/ok" "$work/ignore_term"
+mkdir "$work/ok" "$work/ignore_term" "$work/effort_medium"
 odin build vendor/miko/claude/tests/fixture -vet -out:"$work/fake claude"
 for mode in none speed; do
   odin build vendor/miko/tests/process -vet -o:"$mode" -out:"$work/process"
-  python -c 'import subprocess,sys;subprocess.run(sys.argv[1:],timeout=15,check=True)' "$work/process" "$work/fake claude" "$work/ok" "$work/ignore_term"
+  python -c 'import subprocess,sys;subprocess.run(sys.argv[1:],timeout=15,check=True)' "$work/process" "$work/fake claude" "$work/ok" "$work/ignore_term" "$work/effort_medium"
   odin build vendor/miko/tests/stream -vet -o:"$mode" -out:"$work/stream"
   "$work/stream"
 done
@@ -162,10 +162,13 @@ work="$RAVEN_RUN_DIR"
 mkdir "$work/ok"
 odin build vendor/miko/claude/tests/fixture -vet -out:"$work/fixture"
 odin build vendor/miko/codex/tests/fixture -vet -out:"$work/codex-fixture"
+mkdir -p "$work/acp/miko" "$work/acp/local" "$work/acp/cases" "$work/acp/scratch"
+odin build vendor/miko/acp/tests/fixture -out:"$work/acp/miko/agy"
+odin build odin/adapter/tests/agy -out:"$work/acp/local/agy"
 for mode in none speed; do
   odin test vendor/miko/codex -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$work/codex-$mode"
   for suite in cliargs adapter aicli; do
-    odin test "odin/$suite" -vet -o:"$mode" -define:NOKO_ADAPTER_FIXTURE="$work/fixture" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$suite-$mode"
+    odin test "odin/$suite" -vet -o:"$mode" -define:NOKO_ADAPTER_FIXTURE="$work/fixture" -define:NOKO_ACP_ROOT="$work/acp" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$suite-$mode"
   done
 done
 .raven/raven lean prove tests/codex_route/Selection.lean
