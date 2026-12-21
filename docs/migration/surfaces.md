@@ -20,7 +20,7 @@ independent evidence.
 
 ## Discovery state
 
-`noko --help` and `noko -h` (exactly one argument) print an index of the 18
+`noko --help` and `noko -h` (exactly one argument) print an index of the 27
 shipped operations from `odin/operator`, in registry order, each with its
 qualified stable ID (`noko.workflow.run.durable`, `noko.ai.run`, ...), syntax,
 worked example, effect, required authorization and offline alternative. The
@@ -29,9 +29,35 @@ future TUI or desktop can import only `odin/operator`. Narrow `noko ai --help`,
 `ai run --help`, `pdf`, `tui`, workflow and session routing, exit codes and
 no-argument behaviour are unchanged; the old PDF/TUI suffix on AI help is gone.
 
-Status of evidence. Source and tests are written but not yet compiled or run;
-execution is pending the independent `mise run verify:discovery` gate and the eight serial
-verification commands, and no result is recorded here until they pass:
+Baseline. The original 18 operations (`noko.cli.version` through
+`noko.pdf.text`, in that order, IDs unchanged) independently passed
+`verify:packages`, `verify:discovery`, `test:cliargs`, `test:aicli`,
+`test:pdfcli`, `test:flowgraph`, `test:tui`, `build:noko` and `test:miko`, and
+were pushed in 71b0451. That statement covers only those 18.
+
+Local profile extension (pending). Nine operations are appended after the
+original 18 in a new `local` group: `noko.config.path`, `noko.config.init`,
+`noko.config.show`, `noko.config.validate`, `noko.config.set`,
+`noko.environment.status`, `noko.environment.reload`,
+`noko.environment.session` and `noko.doctor`. `noko version [--output
+text|json]` is an alternate form of `noko.cli.version` and shares its ID.
+Syntax comes from `odin/cmd/noko/local_args.odin`. Effects are honest: only
+`config.init` and `config.set` write (new effect `Writes_Profile`, grant
+`Profile_Write`: an existing private profiles directory and, for set, the
+current revision); `config.path` opens nothing; the others read profile
+metadata or settings, and `environment.session` additionally reads the
+configured run store read-only. Scope is this process: no daemon is contacted
+or reloaded and no live service state is reported. Nothing runs a program or
+uses the network or credentials. Help (`config|environment|doctor|version`
+with `--help` or `-h`) is offline and effect free. The root index still lists
+no launch or write without the explicit options shown.
+
+Status of evidence. Nothing for the nine local operations has been compiled or
+run by the author of this change; no result is recorded until the independent
+gates pass. Reproduce with, serially: `mise run --jobs 1 verify:packages`,
+`verify:discovery`, `verify:localconfig`, `test:cliargs`, `test:aicli`,
+`build:noko` (the remaining original gates `test:pdfcli`, `test:flowgraph`,
+`test:tui`, `test:miko` are still required for the whole branch). Coverage:
 
 * `odin/operator/operator_test.odin`: table order, distinct IDs, exact lookup,
   out-of-range access, exact and one-byte-short rendering.
@@ -42,10 +68,16 @@ verification commands, and no result is recorded here until they pass:
 * `odin/operator/tests/check.py`: independently authored exact index bytes on
   the built binary via pipe and regular file, block deletion/duplication
   mutations, closed stdout and broken pipe, narrow help, dedicated route help,
-  and no-effect checks in an isolated HOME with spaces.
+  and no-effect checks in an isolated HOME with spaces; the 27-entry oracle
+  keeps the original 18 first, and a section checks local help, syntax
+  rejection (exit 2) and diagnosis of an absent profile (exit 1) in a fresh
+  process, with no created files, secrets or launches.
 * Root assertions updated in the pdfcli, flowgraph, aicli and tui suites.
 
-Remaining gaps. Rust-only commands, the catalog, multi-provider profile
+Remaining gaps. `setup`, provider launch profiles, catalog, Rust profile
+management compatibility and any daemon service are not shipped or not
+listed; `doctor` inspects file metadata only and does not run container tools. `config` and `environment` require `--profile-dir` and
+`--profile`; there is no implicit home or environment lookup. Rust-only commands, the catalog, multi-provider profile
 management, daemon, desktop and remote services are not listed because they
 are not shipped. `workflow inspect` and `session status` have no dedicated
 help. Help for durable workflow verbs accepts only a sole `--help` (no `-h`).

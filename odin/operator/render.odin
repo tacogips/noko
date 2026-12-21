@@ -34,6 +34,7 @@ HEADER :: "noko: shipped operations (noko --help | noko -h)\n" +
 	"         (use --codex ABS in place of --claude; see the second noko.ai.run example)\n" +
 	"  ROOT   private store directory; N is the run id, a positive decimal\n" +
 	"  ABS    absolute path; $FILE, $ROOT, $WORK are your own local paths\n" +
+	"  PROFILES  existing private (0700) absolute directory of profiles; NAME is [a-z][a-z0-9_-]{0,31}\n" +
 	"  Durable runs may seal one distinct --allow-model with an explicit base model;\n" +
 	"  repeat the matching GRANT on resume to launch. Model set needs the current\n" +
 	"  revision and a sealed model, and never authorizes launch or redirects running work.\n"
@@ -71,7 +72,7 @@ render_all :: proc "contextless" (w: ^Writer) {
 		}
 		render_entry(w, e)
 	}
-	put(w, "\nmore: noko ai run --help, noko pdf --help, noko tui --help\n")
+	put(w, "\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n      noko config --help, noko environment --help, noko doctor --help\n")
 }
 
 // Exact size in bytes of the rendered index.

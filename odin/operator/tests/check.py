@@ -39,16 +39,20 @@ HEADER = (
     "         (use --codex ABS in place of --claude; see the second noko.ai.run example)\n"
     "  ROOT   private store directory; N is the run id, a positive decimal\n"
     "  ABS    absolute path; $FILE, $ROOT, $WORK are your own local paths\n"
+    "  PROFILES  existing private (0700) absolute directory of profiles; NAME is [a-z][a-z0-9_-]{0,31}\n"
     "  Durable runs may seal one distinct --allow-model with an explicit base model;\n"
     "  repeat the matching GRANT on resume to launch. Model set needs the current\n"
     "  revision and a sealed model, and never authorizes launch or redirects running work.\n"
 )
-FOOTER = "\nmore: noko ai run --help, noko pdf --help, noko tui --help\n"
+FOOTER = ("\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n"
+          "      noko config --help, noko environment --help, noko doctor --help\n")
+LOCAL_GROUP = "local profiles and readiness (this process only; no daemon contacted)"
 
 # group, id, label, syntax, examples, effect, auth, offline
 ROWS = [
     ("general", "noko.cli.version", "print the build version",
-     "noko --version", ["noko --version"], "prints one line", "none", "itself"),
+     "noko --version | noko version [--output text|json]", ["noko version --output json"],
+     "prints the build version", "none", "itself; noko version --help"),
     ("local workflows", "noko.workflow.inspect", "preview a workflow topology",
      "noko workflow inspect [--check-agent] [--file] FILE", ['noko workflow inspect "$FILE"'],
      "reads FILE", "none", "itself"),
@@ -116,8 +120,52 @@ ROWS = [
      "noko pdf text [--pages SPEC] [--max-text-bytes N] FILE", ['noko pdf text --pages 1-2 "$FILE"'],
      "reads FILE", "none", "itself"),
 ]
+ORIGINAL_IDS = [r[1] for r in ROWS]
+check(len(ORIGINAL_IDS) == 18 and len(set(ORIGINAL_IDS)) == 18, "reference holds the original 18 distinct IDs")
+P = '--profile-dir "$PROFILES" --profile dev'
+ROWS += [
+    (LOCAL_GROUP, "noko.config.path", "report a profile settings path",
+     "noko config path --profile-dir PROFILES --profile NAME [--output text|json]", [f"noko config path {P}"],
+     "prints the path, never opens it", "none", "itself; noko config --help"),
+    (LOCAL_GROUP, "noko.config.init", "create a private profile with revision 1 settings",
+     "noko config init --profile-dir PROFILES --profile NAME [--output text|json]", [f"noko config init {P}"],
+     "creates PROFILES/NAME and its settings file, owner-only",
+     "existing private (0700) PROFILES; fails if the profile exists",
+     f"noko config validate {P}; noko config --help"),
+    (LOCAL_GROUP, "noko.config.show", "show stored or effective settings",
+     "noko config show [--effective] --profile-dir PROFILES --profile NAME [--output text|json]",
+     [f"noko config show --effective {P} --output json"],
+     "reads the profile settings, never creates them", "none", "itself; noko config --help"),
+    (LOCAL_GROUP, "noko.config.validate", "report profile presence, validity and reason",
+     "noko config validate --profile-dir PROFILES --profile NAME [--output text|json]", [f"noko config validate {P}"],
+     "reads the profile settings, never creates them", "none", "itself; noko config --help"),
+    (LOCAL_GROUP, "noko.config.set", "change run_store or artifact_root at an expected revision",
+     "noko config set KEY VALUE --expected-revision R --profile-dir PROFILES --profile NAME [--output text|json]",
+     [f'noko config set run_store runs --expected-revision 1 {P}'],
+     "atomically replaces the settings file at revision R+1",
+     "R is the current revision, else exit 3; VALUE a lowercase leaf name inside the profile directory",
+     f"noko config show {P}; noko config --help"),
+    (LOCAL_GROUP, "noko.environment.status", "report the admitted local settings revision",
+     "noko environment status --profile-dir PROFILES --profile NAME [--output text|json]",
+     [f"noko environment status {P}"],
+     "reads the profile settings in this process; no daemon contacted", "none", "itself; noko environment --help"),
+    (LOCAL_GROUP, "noko.environment.reload", "reread settings in this process only",
+     "noko environment reload --profile-dir PROFILES --profile NAME [--output text|json]",
+     [f"noko environment reload {P}"],
+     "rereads settings in this process; no daemon is reloaded", "none",
+     f"noko config validate {P}; noko environment --help"),
+    (LOCAL_GROUP, "noko.environment.session", "read a session receipt from the profile run store",
+     "noko environment session N --profile-dir PROFILES --profile NAME [--output text|json]",
+     [f"noko environment session 7 {P} --output json"],
+     "reads settings, then the configured run store read-only", "configured private run store",
+     f"noko doctor {P}; noko environment --help"),
+    (LOCAL_GROUP, "noko.doctor", "report offline readiness of profile, stores and platform",
+     "noko doctor --profile-dir PROFILES --profile NAME [--output text|json]", [f"noko doctor {P}"],
+     "file metadata only; runs no program, no network, no credentials", "none", "itself; noko doctor --help"),
+]
 WANT_IDS = [r[1] for r in ROWS]
-check(len(WANT_IDS) == 18 and len(set(WANT_IDS)) == 18, "reference holds 18 distinct IDs")
+check(len(WANT_IDS) == 27 and len(set(WANT_IDS)) == 27 and WANT_IDS[:18] == ORIGINAL_IDS,
+      "reference holds 27 distinct IDs, the original 18 first and unchanged")
 
 
 def block(row):
@@ -250,7 +298,7 @@ check(CANARY.encode() not in EXPECTED, "index must not echo the environment")
 # 2. Mutation controls: the checkers must reject each defect.
 
 first_end, pieces = blocks_of(EXPECTED)
-check(len(pieces) == 18, "18 blocks")
+check(len(pieces) == 27, "27 blocks")
 for i, piece in enumerate(pieces):
     deleted = EXPECTED.replace(piece, b"", 1)
     check(deleted != EXPECTED and structural(deleted) is not None, f"deleting block {WANT_IDS[i]} accepted")
@@ -386,6 +434,87 @@ for args in TAILS:
     for stream in (proc.stdout, proc.stderr):
         check(CANARY.encode() not in stream, f"{label}...: echoed a secret")
     check(proc.stdout != EXPECTED, f"{label}...: rendered the root index")
+
+# --------------------------------------------------------------------------
+# 6. Local profile commands: help is offline and effect-free in a fresh process;
+#    diagnosis of an absent profile reads only and never creates anything.
+
+PROFILES = os.path.join(SCRATCH, "profiles dir; 'x'")
+os.mkdir(PROFILES, 0o700)
+LOCAL_HELP = [["config", "--help"], ["config", "-h"], ["config", "path", "--help"], ["config", "set", "--help"],
+              ["environment", "--help"], ["environment", "-h"], ["environment", "session", "--help"],
+              ["doctor", "--help"], ["doctor", "-h"], ["version", "--help"]]
+snapshot = tree(SCRATCH)
+for args in LOCAL_HELP:
+    proc = run(args)
+    check(proc.returncode == 0 and proc.stderr == b"" and proc.stdout.startswith(b"usage: noko "),
+          f"{args}: local help exit {proc.returncode}")
+    check(proc.stdout != EXPECTED, f"{args}: must not render the root index")
+    check(tree(SCRATCH) == snapshot, f"{args}: help changed the scratch tree")
+    check(CANARY.encode() not in proc.stdout + proc.stderr, f"{args}: echoed a secret")
+for args in (["config"], ["config", "bogus"], ["config", "path"], ["doctor", "--profile", "dev"],
+             ["environment", "session", "--profile-dir", PROFILES, "--profile", "dev"],
+             ["config", "set", "run_store", "x", "--profile-dir", PROFILES, "--profile", "dev"],
+             ["doctor", "--profile-dir", "relative", "--profile", "dev", "extra"]):
+    proc = run(args)
+    check(proc.returncode == 2 and proc.stdout == b"", f"{args}: syntax rejection exit {proc.returncode}")
+    check(tree(SCRATCH) == snapshot, f"{args}: rejection changed the scratch tree")
+for sub in (["config", "validate"], ["doctor"], ["environment", "status"], ["config", "show"]):
+    for out_mode in ("text", "json"):
+        proc = run([*sub, "--profile-dir", PROFILES, "--profile", "dev", "--output", out_mode])
+        check(proc.returncode == 1, f"{sub} {out_mode}: absent profile exit {proc.returncode}")
+        check(tree(SCRATCH) == snapshot, f"{sub} {out_mode}: diagnosing an absent profile wrote files")
+        check(CANARY.encode() not in proc.stdout + proc.stderr, f"{sub} {out_mode}: echoed a secret")
+        check(not os.path.exists(os.path.join(PROFILES, "dev")), f"{sub} {out_mode}: created the profile")
+check(os.listdir(HOME) == [] and os.listdir(CWD) == [], "local commands wrote HOME or the working directory")
+check(not os.path.exists(SENTINEL), "local commands launched a program")
+
+# --------------------------------------------------------------------------
+# 7. The documented flow works as the registry describes it: init, inspect,
+#    expected-revision set, and a stale writer rejected without changing state.
+
+import json
+
+LIVE = os.path.join(SCRATCH, "live profiles")
+STORE2 = os.path.join(SCRATCH, "live store")
+os.mkdir(LIVE, 0o700)
+os.mkdir(STORE2, 0o700)
+base = ["--profile-dir", LIVE, "--profile", "dev", "--output", "json"]
+init = run(["config", "init", *base])
+check(init.returncode == 0 and init.stderr == b"", f"documented init: exit {init.returncode}")
+shown = run(["config", "show", *base])
+check(shown.returncode == 0, f"documented show: exit {shown.returncode}")
+try:
+    json.loads(shown.stdout)
+except ValueError:
+    check(False, "show --output json is not JSON")
+#    The run store is a leaf inside the profile; the CLI never creates it, so
+#    the operator makes it private before doctor can report it ready.
+os.mkdir(os.path.join(LIVE, "dev", "runs"), 0o700)
+setr = run(["config", "set", "run_store", "runs", "--expected-revision", "1", *base])
+check(setr.returncode == 0, f"documented set: exit {setr.returncode}")
+after_set = run(["config", "show", *base]).stdout
+check(after_set != shown.stdout, "set did not change the stored settings")
+stale = run(["config", "set", "run_store", "runs","--expected-revision", "1", *base])
+check(stale.returncode != 0, "stale writer was accepted")
+check(run(["config", "show", *base]).stdout == after_set, "stale writer changed the settings")
+for sub in (["config", "validate"], ["environment", "status"], ["environment", "reload"], ["doctor"],
+            ["config", "path"], ["config", "show", "--effective"]):
+    proc = run([*sub, *base])
+    check(proc.returncode == 0, f"documented {sub}: exit {proc.returncode}")
+    try:
+        json.loads(proc.stdout)
+    except ValueError:
+        check(False, f"{sub}: --output json is not JSON")
+    check(CANARY.encode() not in proc.stdout + proc.stderr, f"{sub}: echoed a secret")
+ver = run(["version", "--output", "json"])
+check(ver.returncode == 0 and ver.stderr == b"", "version --output json")
+try:
+    json.loads(ver.stdout)
+except ValueError:
+    check(False, "version --output json is not JSON")
+check(os.listdir(HOME) == [] and os.listdir(CWD) == [], "documented flow wrote HOME or the working directory")
+check(not os.path.exists(SENTINEL), "documented flow launched a program")
 
 if FAILS:
     print(f"{len(FAILS)} discovery check(s) failed", file=sys.stderr)

@@ -9,7 +9,7 @@ import "core:os"
 import "core:strings"
 import operator "../../odin/operator"
 
-WANT :: [18]string {
+WANT :: [27]string {
 	"noko.cli.version",
 	"noko.workflow.inspect",
 	"noko.workflow.validate",
@@ -28,6 +28,15 @@ WANT :: [18]string {
 	"noko.pdf.info",
 	"noko.pdf.pages",
 	"noko.pdf.text",
+	"noko.config.path",
+	"noko.config.init",
+	"noko.config.show",
+	"noko.config.validate",
+	"noko.config.set",
+	"noko.environment.status",
+	"noko.environment.reload",
+	"noko.environment.session",
+	"noko.doctor",
 }
 
 failed := false

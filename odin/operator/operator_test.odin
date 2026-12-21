@@ -28,13 +28,50 @@ REFERENCE := [18]string {
 	"noko.pdf.text",
 }
 
+// Local profile and readiness operations, appended after the original 18.
+@(private, rodata)
+LOCAL_REFERENCE := [9]string {
+	"noko.config.path",
+	"noko.config.init",
+	"noko.config.show",
+	"noko.config.validate",
+	"noko.config.set",
+	"noko.environment.status",
+	"noko.environment.reload",
+	"noko.environment.session",
+	"noko.doctor",
+}
+
+@(private)
+reference_id :: proc(i: int) -> string {
+	if i < len(REFERENCE) {
+		return REFERENCE[i]
+	}
+	return LOCAL_REFERENCE[i - len(REFERENCE)]
+}
+
+@(test)
+local_operations_are_local_and_honest :: proc(t: ^testing.T) {
+	for id in LOCAL_REFERENCE {
+		e, ok := lookup(id)
+		testing.expectf(t, ok, "%s missing", id)
+		testing.expect_value(t, e.group, Group.Local)
+		testing.expect(t, .Launches not_in e.effect && .Listens not_in e.effect && .Writes_Store not_in e.effect)
+		writes := .Writes_Profile in e.effect
+		testing.expect_value(t, e.grant == .Profile_Write, writes)
+		testing.expect(t, writes == (id == "noko.config.init" || id == "noko.config.set"))
+	}
+	e, _ := lookup("noko.cli.version")
+	testing.expect(t, strings.contains(e.syntax, "--version") && strings.contains(e.syntax, "noko version"))
+}
+
 @(test)
 table_matches_reference :: proc(t: ^testing.T) {
-	testing.expect_value(t, count(), len(REFERENCE))
+	testing.expect_value(t, count(), len(REFERENCE) + len(LOCAL_REFERENCE))
 	for i in 0 ..< count() {
 		e, ok := at(i)
 		testing.expect(t, ok)
-		testing.expect_value(t, e.id, REFERENCE[i])
+		testing.expect_value(t, e.id, reference_id(i))
 		testing.expect_value(t, int(e.op), i)
 		testing.expect(t, strings.has_prefix(e.id, ID_PREFIX))
 		testing.expect(t, len(e.label) > 0 && len(e.syntax) > 0 && len(e.example) > 0)
@@ -44,16 +81,18 @@ table_matches_reference :: proc(t: ^testing.T) {
 
 @(test)
 reference_is_distinct :: proc(t: ^testing.T) {
-	for a in 0 ..< len(REFERENCE) {
-		for b in a + 1 ..< len(REFERENCE) {
-			testing.expect(t, REFERENCE[a] != REFERENCE[b])
+	total := len(REFERENCE) + len(LOCAL_REFERENCE)
+	for a in 0 ..< total {
+		for b in a + 1 ..< total {
+			testing.expect(t, reference_id(a) != reference_id(b))
 		}
 	}
 }
 
 @(test)
 lookup_is_exact_and_unambiguous :: proc(t: ^testing.T) {
-	for id, i in REFERENCE {
+	for i in 0 ..< len(REFERENCE) + len(LOCAL_REFERENCE) {
+		id := reference_id(i)
 		e, ok := lookup(id)
 		testing.expect(t, ok)
 		testing.expect_value(t, e.id, id)
@@ -110,7 +149,8 @@ render_fits_exactly_and_fails_one_byte_short :: proc(t: ^testing.T) {
 	text := string(out)
 	// Table order, one block per ID, each ID listed exactly once.
 	at_pos := 0
-	for id in REFERENCE {
+	for i in 0 ..< len(REFERENCE) + len(LOCAL_REFERENCE) {
+		id := reference_id(i)
 		line := strings.concatenate({"\n  ", id, "  "}, context.temp_allocator)
 		first := strings.index(text[at_pos:], line)
 		testing.expectf(t, first >= 0, "%s missing or out of order", id)

@@ -24,6 +24,15 @@ Operation :: enum u8 {
 	Pdf_Info,
 	Pdf_Pages,
 	Pdf_Text,
+	Config_Path,
+	Config_Init,
+	Config_Show,
+	Config_Validate,
+	Config_Set,
+	Environment_Status,
+	Environment_Reload,
+	Environment_Session,
+	Doctor,
 }
 
 Group :: enum u8 {
@@ -32,6 +41,7 @@ Group :: enum u8 {
 	Durable,
 	Agent,
 	Pdf,
+	Local,
 }
 
 Effect :: enum u8 {
@@ -40,6 +50,8 @@ Effect :: enum u8 {
 	Writes_Store,
 	Launches,
 	Listens,
+	Reads_Profile,
+	Writes_Profile,
 }
 Effects :: bit_set[Effect;u8]
 
@@ -49,6 +61,7 @@ Grant :: enum u8 {
 	Store_Write,
 	Store_Launch,
 	Loopback,
+	Profile_Write,
 }
 
 Result :: enum u8 {
@@ -86,6 +99,7 @@ GROUP_TITLES := [Group]string {
 	.Durable  = "durable runs and sessions",
 	.Agent    = "agent turns",
 	.Pdf      = "local PDF files",
+	.Local    = "local profiles and readiness (this process only; no daemon contacted)",
 }
 
 group_title :: proc "contextless" (g: Group) -> string {
@@ -96,9 +110,9 @@ group_title :: proc "contextless" (g: Group) -> string {
 TABLE := [Operation]Entry {
 	.Cli_Version = {
 		op = .Cli_Version, id = "noko.cli.version", group = .General, label = "print the build version",
-		syntax = "noko --version", example = "noko --version",
-		effect = {}, effect_in = "prints one line", grant = .None, condition = "none",
-		offline = "itself", limit = "no operands", result = .Line,
+		syntax = "noko --version | noko version [--output text|json]", example = "noko version --output json",
+		effect = {}, effect_in = "prints the build version", grant = .None, condition = "none",
+		offline = "itself; noko version --help", limit = "no operands", result = .Line,
 	},
 	.Workflow_Inspect = {
 		op = .Workflow_Inspect, id = "noko.workflow.inspect", group = .Workflow, label = "preview a workflow topology",
@@ -207,6 +221,69 @@ TABLE := [Operation]Entry {
 		syntax = "noko pdf text [--pages SPEC] [--max-text-bytes N] FILE", example = `noko pdf text --pages 1-2 "$FILE"`,
 		effect = {.Reads_Local}, effect_in = "reads FILE", grant = .None, condition = "none",
 		offline = "itself", limit = "64 MiB file", result = .Text,
+	},
+	.Config_Path = {
+		op = .Config_Path, id = "noko.config.path", group = .Local, label = "report a profile settings path",
+		syntax = "noko config path --profile-dir PROFILES --profile NAME [--output text|json]",
+		example = `noko config path --profile-dir "$PROFILES" --profile dev`,
+		effect = {}, effect_in = "prints the path, never opens it", grant = .None, condition = "none",
+		offline = "itself; noko config --help", limit = "absolute PROFILES, NAME [a-z][a-z0-9_-]{0,31}", result = .Report,
+	},
+	.Config_Init = {
+		op = .Config_Init, id = "noko.config.init", group = .Local, label = "create a private profile with revision 1 settings",
+		syntax = "noko config init --profile-dir PROFILES --profile NAME [--output text|json]",
+		example = `noko config init --profile-dir "$PROFILES" --profile dev`,
+		effect = {.Writes_Profile}, effect_in = "creates PROFILES/NAME and its settings file, owner-only", grant = .Profile_Write, condition = "existing private (0700) PROFILES; fails if the profile exists",
+		offline = `noko config validate --profile-dir "$PROFILES" --profile dev; noko config --help`, limit = "one profile, one writer", result = .Report,
+	},
+	.Config_Show = {
+		op = .Config_Show, id = "noko.config.show", group = .Local, label = "show stored or effective settings",
+		syntax = "noko config show [--effective] --profile-dir PROFILES --profile NAME [--output text|json]",
+		example = `noko config show --effective --profile-dir "$PROFILES" --profile dev --output json`,
+		effect = {.Reads_Profile}, effect_in = "reads the profile settings, never creates them", grant = .None, condition = "none",
+		offline = "itself; noko config --help", limit = "small settings file; known keys only", result = .Report,
+	},
+	.Config_Validate = {
+		op = .Config_Validate, id = "noko.config.validate", group = .Local, label = "report profile presence, validity and reason",
+		syntax = "noko config validate --profile-dir PROFILES --profile NAME [--output text|json]",
+		example = `noko config validate --profile-dir "$PROFILES" --profile dev`,
+		effect = {.Reads_Profile}, effect_in = "reads the profile settings, never creates them", grant = .None, condition = "none",
+		offline = "itself; noko config --help", limit = "exit 1 when missing or invalid", result = .Report,
+	},
+	.Config_Set = {
+		op = .Config_Set, id = "noko.config.set", group = .Local, label = "change run_store or artifact_root at an expected revision",
+		syntax = "noko config set KEY VALUE --expected-revision R --profile-dir PROFILES --profile NAME [--output text|json]",
+		example = `noko config set run_store runs --expected-revision 1 --profile-dir "$PROFILES" --profile dev`,
+		effect = {.Reads_Profile, .Writes_Profile}, effect_in = "atomically replaces the settings file at revision R+1", grant = .Profile_Write, condition = "R is the current revision, else exit 3; VALUE a lowercase leaf name inside the profile directory",
+		offline = `noko config show --profile-dir "$PROFILES" --profile dev; noko config --help`, limit = "keys run_store and artifact_root only", result = .Report,
+	},
+	.Environment_Status = {
+		op = .Environment_Status, id = "noko.environment.status", group = .Local, label = "report the admitted local settings revision",
+		syntax = "noko environment status --profile-dir PROFILES --profile NAME [--output text|json]",
+		example = `noko environment status --profile-dir "$PROFILES" --profile dev`,
+		effect = {.Reads_Profile}, effect_in = "reads the profile settings in this process; no daemon contacted", grant = .None, condition = "none",
+		offline = "itself; noko environment --help", limit = "local scope only, not live service state", result = .Report,
+	},
+	.Environment_Reload = {
+		op = .Environment_Reload, id = "noko.environment.reload", group = .Local, label = "reread settings in this process only",
+		syntax = "noko environment reload --profile-dir PROFILES --profile NAME [--output text|json]",
+		example = `noko environment reload --profile-dir "$PROFILES" --profile dev`,
+		effect = {.Reads_Profile}, effect_in = "rereads settings in this process; no daemon is reloaded", grant = .None, condition = "none",
+		offline = `noko config validate --profile-dir "$PROFILES" --profile dev; noko environment --help`, limit = "revision is monotonic", result = .Report,
+	},
+	.Environment_Session = {
+		op = .Environment_Session, id = "noko.environment.session", group = .Local, label = "read a session receipt from the profile run store",
+		syntax = "noko environment session N --profile-dir PROFILES --profile NAME [--output text|json]",
+		example = `noko environment session 7 --profile-dir "$PROFILES" --profile dev --output json`,
+		effect = {.Reads_Profile, .Reads_Store}, effect_in = "reads settings, then the configured run store read-only", grant = .None, condition = "configured private run store",
+		offline = `noko doctor --profile-dir "$PROFILES" --profile dev; noko environment --help`, limit = "run id N is a positive decimal", result = .Report,
+	},
+	.Doctor = {
+		op = .Doctor, id = "noko.doctor", group = .Local, label = "report offline readiness of profile, stores and platform",
+		syntax = "noko doctor --profile-dir PROFILES --profile NAME [--output text|json]",
+		example = `noko doctor --profile-dir "$PROFILES" --profile dev`,
+		effect = {.Reads_Profile}, effect_in = "file metadata only; runs no program, no network, no credentials", grant = .None, condition = "none",
+		offline = "itself; noko doctor --help", limit = "exit 0 ready, 1 not ready", result = .Report,
 	},
 }
 

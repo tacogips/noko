@@ -512,3 +512,27 @@ python -B "$deps" odin/workboard/store --require odin/workboard --forbid odin/ad
 RAVEN_RUNNER=odin/workboard/replay .raven/raven quint test odin/workboard/model.qnt safe 20 30 12345
 python -B tests/workboard/check.py
 '''
+
+[tasks."verify:localconfig"]
+description = "Check local profile settings: package tests, Lean proof, Quint replay and the built noko executable"
+depends = ["noko:raven", "verify:packages"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B .agents/skills/odin-package-design/scripts/deps.py odin/localconfig --forbid odin/cmd --forbid odin/aicli --forbid odin/runhost --forbid odin/runstore --forbid odin/adapter --forbid vendor/miko
+work="$RAVEN_RUN_DIR"
+package="$(pwd -P)/odin/localconfig"
+for mode in none speed; do
+  fixture=$(mktemp -d "$work/localconfig-fixture.XXXXXXXX")
+  mkdir "$fixture/.raven"
+  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:LOCALCONFIG_FAULTS=true -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/localconfig-$mode")
+  odin build odin/cmd/noko -vet -vet-packages:main,localconfig -o:"$mode" -out:"$work/noko-$mode"
+done
+.raven/raven lean prove odin/localconfig/proofs/Localconfig.lean
+.raven/raven quint check odin/localconfig/model.qnt
+odin build odin/localconfig/replay -vet -out:"$work/replay"
+odin build odin/localconfig/replay -vet -define:LOCALCONFIG_FAULTS=true -out:"$work/replay-faults"
+python -B tests/localconfig/replay_check.py "$work/replay" "$work/replay-faults" "$work/replay-run"
+python -B tests/localconfig/check.py "$work/cli" "$work/noko-none" "$work/noko-speed"
+python -B tests/localconfig/admission_check.py "$work/admission" "$work/noko-none" "$work/noko-speed"
+'''

@@ -37,6 +37,10 @@ main :: proc() {
 	if len(args) >= 2 && args[1] == "tui" {
 		os.exit(tui.process_main(args[2:]))
 	}
+	// Local profile commands (config, environment, doctor, version).
+	if len(args) >= 2 && (args[1] == "config" || args[1] == "environment" || args[1] == "doctor" || args[1] == "version") {
+		os.exit(local_main(args[1], args[2:]))
+	}
 	// The API server owns its cleanup before returning to os.exit.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "serve" {
 		os.exit(flowapi.process_main(args[3:]))
