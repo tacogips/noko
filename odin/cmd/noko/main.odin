@@ -19,10 +19,8 @@ import searchcli "../../searchcli"
 
 // Root discovery is exactly one argument equal to --help or -h. It renders
 // the operator registry into a stack buffer and performs no other effect.
-ROOT_BUF :: 65536
-
 root_help :: proc() -> int {
-	buf: [ROOT_BUF]u8
+	buf: [operator.ROOT_BUF_CAP]u8
 	out, ok := operator.render_root(buf[:])
 	flowrun.native_ignore_sigpipe()
 	if ok && pdfcli.write_all(.Out, string(out)) {

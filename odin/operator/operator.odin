@@ -164,6 +164,9 @@ Entry :: struct {
 
 ID_PREFIX :: "noko."
 
+// Root help render buffer capacity in bytes.
+ROOT_BUF_CAP :: 65536
+
 @(private, rodata)
 GROUP_TITLES := [Group]string {
 	.General  = "general",
@@ -727,6 +730,11 @@ project :: proc "contextless" (op: Operation, position: int) -> (e: Entry, ok: b
 	if !found {
 		return {}, false
 	}
+	return project_descriptor(op, d)
+}
+
+@(private)
+project_descriptor :: proc "contextless" (op: Operation, d: catalog.Descriptor) -> (e: Entry, ok: bool) {
 	// A catalog effect or scope this registry cannot name is never listed.
 	effects: Effects
 	for f in d.effect {
@@ -736,6 +744,9 @@ project :: proc "contextless" (op: Operation, position: int) -> (e: Entry, ok: b
 		case:
 			return {}, false
 		}
+	}
+	if effects != {.Reads_Local} || d.scopes != {.Read_Private_Directory} {
+		return {}, false
 	}
 	return Entry {
 			op = op,

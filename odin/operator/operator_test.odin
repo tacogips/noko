@@ -138,7 +138,7 @@ quota_operation_is_offline_and_reads_stdin_only :: proc(t: ^testing.T) {
 	testing.expect(t, rok && run.grant == .Launch && int(run.op) == 14)
 	block: [4096]u8
 	out, bok := render_operation("noko.ai.quota", block[:])
-	root: [65536]u8
+	root: [ROOT_BUF_CAP]u8
 	text, rok2 := render_root(root[:])
 	testing.expect(t, bok && rok2 && strings.contains(string(text), string(out)))
 	testing.expect(t, strings.contains(string(text), "noko ai quota --help"))
@@ -207,7 +207,7 @@ document_operations_are_a_catalog_projection :: proc(t: ^testing.T) {
 		block: [4096]u8
 		out, bok := render_operation(e.id, block[:])
 		testing.expect(t, bok)
-		root: [65536]u8
+		root: [ROOT_BUF_CAP]u8
 		text, rok := render_root(root[:])
 		testing.expect(t, rok && strings.contains(string(text), string(out)))
 	}
@@ -498,7 +498,7 @@ render_fits_exactly_and_fails_one_byte_short :: proc(t: ^testing.T) {
 
 @(test)
 render_has_no_machine_paths :: proc(t: ^testing.T) {
-	buf: [65536]u8
+	buf: [ROOT_BUF_CAP]u8
 	out, ok := render_root(buf[:])
 	testing.expect(t, ok)
 	text := string(out)
@@ -508,4 +508,34 @@ render_has_no_machine_paths :: proc(t: ^testing.T) {
 	for e in ([]string{"workflow.run.durable"}) {
 		testing.expect(t, strings.contains(text, e))
 	}
+}
+
+// Asserted against an independent literal, not against itself.
+@(test)
+root_buffer_capacity_is_fixed :: proc(t: ^testing.T) {
+	testing.expect_value(t, ROOT_BUF_CAP, 65536)
+}
+
+@(test)
+project_rejects_unsupported_descriptors :: proc(t: ^testing.T) {
+	good, found := catalog.at(0)
+	testing.expect(t, found)
+	_, ok := project_descriptor(.Document_Detect, good)
+	testing.expect(t, ok)
+	bad := good
+	bad.scopes = {.Read_Private_Directory, .Write_Private_Directory}
+	_, ok = project_descriptor(.Document_Detect, bad)
+	testing.expect(t, !ok)
+	bad = good
+	bad.scopes = {}
+	_, ok = project_descriptor(.Document_Detect, bad)
+	testing.expect(t, !ok)
+	bad = good
+	bad.effect = {.Reads_Local, .Network}
+	_, ok = project_descriptor(.Document_Detect, bad)
+	testing.expect(t, !ok)
+	bad = good
+	bad.effect = {}
+	_, ok = project_descriptor(.Document_Detect, bad)
+	testing.expect(t, !ok)
 }

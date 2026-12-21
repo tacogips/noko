@@ -8,12 +8,6 @@ import wb "../workboard"
 
 OP_PREFIX :: "noko.work."
 
-// Compile-time seeded decision faults for the negative controls in
-// tests/workoperator/check.py. Production leaves this empty and none of the
-// guarded branches exist then. "stale_accept" skips the expected-version
-// comparison; "wrong_command" turns a retitle into a move.
-MUTANT :: #config(WORKPLAN_MUTANT, "")
-
 Operation :: enum u8 {
 	Register,
 	Create,
@@ -323,9 +317,7 @@ decide :: proc(req: Request, cap: Capability, facts: Facts) -> Decision {
 		if s, ok := req.(Show_Req); ok {q.task = s.task}
 		return q
 	}
-	when MUTANT != "stale_accept" {
-		if facts.version != cap.expected {return Reject{op, .Stale_Store}}
-	}
+	if is_stale(facts, cap) {return Reject{op, .Stale_Store}}
 	if op != .Register && op != .Create && !facts.registered {return Reject{op, .Missing_Topic}}
 	if why := ref_refusal(facts.a); why != .None {return Reject{op, why}}
 	if why := ref_refusal(facts.b); why != .None {return Reject{op, why}}
@@ -333,12 +325,7 @@ decide :: proc(req: Request, cap: Capability, facts: Facts) -> Decision {
 	switch r in req {
 	case Register_Req: cmd = wb.Register_Topic{r.topic}
 	case Create_Req: cmd = wb.Create{topic = r.topic, kind = r.kind, title = r.title, parent = r.parent}
-	case Retitle_Req:
-		when MUTANT == "wrong_command" {
-			cmd = wb.Move{id = r.task}
-		} else {
-			cmd = wb.Retitle{id = r.task, title = r.title}
-		}
+	case Retitle_Req: cmd = retitle_command(r)
 	case Move_Req: cmd = wb.Move{id = r.task, parent = r.parent}
 	case Locate_Req: cmd = wb.Locate{id = r.task, parent = r.parent}
 	case Unlocate_Req: cmd = wb.Unlocate{id = r.task, parent = r.parent}
