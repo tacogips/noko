@@ -1078,7 +1078,14 @@ test_codex_driver_boundary_stop_precedence :: proc(t: ^testing.T) {
 					if deadline { p.tick_at_end = 101 } else { p.cancel_at_end = true }
 				}
 				out := run_probe(&p, &r)
-				if final_poll {
+				if !opening && deadline && !final_poll {
+					// Prompt return after an expired deadline settles as Timed_Out (design §6, T3).
+					testing.expect_value(t, out.reason, Reason.Timed_Out)
+					testing.expect_value(t, out.miko_kind, agent.Error_Kind.Process)
+					testing.expect_value(t, out.code, i64(17))
+					testing.expect_value(t, out.turn_ran, true)
+					testing.expect_value(t, out.unknown_outcome, true)
+				} else if final_poll {
 					if deadline { testing.expect_value(t, out.reason, Reason.Timed_Out) } else { testing.expect_value(t, out.reason, Reason.Cancelled) }
 				} else {
 					testing.expect_value(t, out.reason, Reason.Process_Failed)

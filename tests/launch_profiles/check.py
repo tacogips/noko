@@ -402,6 +402,28 @@ def case_invalid_grants():
     check((r.returncode, r.stderr) == (1, err("run", "denied")), f"non-canonical executable path: {r.returncode}")
     check(c.launches() == [], "no provider started by any refused grant")
     check(not any(c.store.iterdir()), "refused grants leave no durable state")
+    # A non-private workdir is refused before any durable state when a Codex
+    # entry exists (alone or unused beside a default), never after Dispatch.
+    os.chmod(c.wd, 0o755)
+    for default, roles in (("codex", ("codex",)), ("claude", ("claude", "codex"))):
+        r = run([*base, *c.grant(default, roles), str(c.wf)])
+        check((r.returncode, r.stdout, r.stderr) == (1, "", err("run", "denied")),
+              f"0755 workdir with codex {roles}: {r.returncode} {r.stderr!r}")
+    check(not any(c.store.iterdir()), "0755 workdir with codex leaves no journal or Dispatch")
+    check(not any(c.roots["codex"].iterdir()), "0755 workdir with codex creates no child home")
+    check(c.launches() == [], "0755 workdir with codex starts no provider")
+    # Without a Codex entry the same workdir is not denied at preflight.
+    c3 = Case()
+    os.chmod(c3.wd, 0o755)
+    r = run(["workflow", "run", *c3.base(10), *c3.grant("claude", ("claude", "agy")), str(c3.wf)])
+    check(r.returncode == 0, f"0755 workdir without codex is admitted: {r.returncode} {r.stderr!r}")
+    # The private workdir with the same Codex grants still succeeds.
+    c2 = Case()
+    r = run(["workflow", "run", *c2.base(9), *c2.grant(), str(c2.wf)])
+    check(r.returncode == 0, f"0700 workdir with codex succeeds: {r.returncode} {r.stderr!r}")
+    c4 = Case()
+    r = run(["workflow", "run", *c4.base(12), *c4.grant("codex", ("codex",)), str(c4.wf)])
+    check(r.returncode == 0, f"0700 workdir with codex only succeeds: {r.returncode} {r.stderr!r}")
 
 
 def case_resume_after_kill():

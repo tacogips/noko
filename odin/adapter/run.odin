@@ -133,7 +133,7 @@ wrap_prompt :: proc(
 	inner_result, inner_err := r.inner.prompt(r.inner_handle, input, attempt, inner_sink, cancel, scratch)
 	// A prompt that succeeded is never failed by a deadline that passed later.
 	expired := false
-	if r.route != .Codex && inner_err.kind != .None && !machine_stopping(&r.m) {
+	if inner_err.kind != .None && !machine_stopping(&r.m) {
 		expired = deadline_expired(r.deadline_ms, read_clock(r))
 	}
 	if r.route == .Codex { r.stop_deferred = true }
@@ -433,9 +433,7 @@ build_outcome :: proc(r: ^Run, reason: Reason, report: Core_Report, out: agent.O
 		)
 		return o
 	}
-	if r.route == .Codex && r.m.counts.prompts > 0 {
-		o.unknown_outcome = r.prompt_diag.unknown
-	} else if r.m.counts.prompts > 0 {
+	if r.m.counts.prompts > 0 {
 		driver_unknown := out.err.unknown_outcome
 		if r.prompt_diag.kind != .None {
 			driver_unknown = r.prompt_diag.unknown

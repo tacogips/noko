@@ -53,6 +53,18 @@ dir_owned_ok :: proc(path: string, strict: bool) -> bool {
 	return !strict || mode & 0o077 == 0
 }
 
+// The workdir part of adapter.validate_codex_paths: owned, private (no group
+// or other bits) and searchable. Dispatch applies the same rule later.
+@(private)
+codex_workdir_ok :: proc(path: string) -> bool {
+	if !dir_owned_ok(path, true) {
+		return false
+	}
+	buf: [posix.PATH_MAX]u8
+	copy(buf[:], path)
+	return posix.access(cstring(raw_data(buf[:])), {.X_OK}) == .OK
+}
+
 // SHA-256 of the executable bytes, read through one NOFOLLOW descriptor that
 // is verified as a regular owner-executable file.
 @(private)
@@ -162,6 +174,11 @@ profile_preflight :: proc(
 		return false
 	}
 	for slot in 0 ..< int(req.catalog.count) {
+		if req.catalog.ids[slot] == .Codex && !codex_workdir_ok(req.workdir) {
+			return false
+		}
+	}
+	for slot in 0 ..< int(req.catalog.count) {
 		id := req.catalog.ids[slot]
 		arg: Profile_Arg
 		found := false
@@ -229,6 +246,9 @@ profile_slot_ok :: proc(m: ^Profile_Manifest, pg: ^[ms.MAX_PROFILES]Profile_Gran
 		return false
 	}
 	g := pg[slot]
+	if g.id == .Codex && !codex_workdir_ok(g.working_dir) {
+		return false
+	}
 	if g.id != m.catalog.ids[slot] || !route_paths_ok(g.id, g.executable, g.working_dir, g.private_root) ||
 	   !dir_owned_ok(g.private_root, true) {
 		return false
