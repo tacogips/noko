@@ -264,7 +264,6 @@ scenario_stall_and_fence :: proc(dir: string, a: mem.Allocator) {
 		h.seq += 1
 		check(step(h, rec.Request{id = next_id(h), op = .Heartbeat, key = key, seq = h.seq}).status == .Applied, "heartbeat")
 	}
-	h.rid += 1
 	id := next_id(h)
 	h.ref += 2
 	tick := rec.Request{id = id, op = .Tick}

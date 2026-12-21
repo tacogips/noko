@@ -139,31 +139,46 @@ def classify(text, returncode, invariant, expect, port, apalache_ran, timed_out=
     if oks and violations:
         return verdict(False, "conflicting results")
     if expect == "safe":
-        if returncode != 0:
-            return verdict(False, f"unexpected exit {returncode}")
-        if len(oks) != 1 or not SAFE_OK.match(oks[0]):
-            return verdict(False, "missing exact no-violation line")
-        if names or any(line.strip() == COUNTEREXAMPLE or line.lstrip().startswith("error") for line in lines):
-            return verdict(False, "violation or error alongside success")
-        return verdict(True, "no violation found")
+        return _classify_safe(lines, returncode, oks, names)
+    else:
+        return _classify_reachable(lines, returncode, invariant, oks, violations, names)
+
+
+def _verdict(accepted, reason):
+    return {"accepted": accepted, "bind_conflict": False, "reason": reason}
+
+
+def _classify_safe(lines, returncode, oks, names):
+    """Checks specific to an expected "no violation" run."""
+    if returncode != 0:
+        return _verdict(False, f"unexpected exit {returncode}")
+    if len(oks) != 1 or not SAFE_OK.match(oks[0]):
+        return _verdict(False, "missing exact no-violation line")
+    if names or any(line.strip() == COUNTEREXAMPLE or line.lstrip().startswith("error") for line in lines):
+        return _verdict(False, "violation or error alongside success")
+    return _verdict(True, "no violation found")
+
+
+def _classify_reachable(lines, returncode, invariant, oks, violations, names):
+    """Checks specific to an expected genuine counterexample run."""
     if returncode != 1:
-        return verdict(False, f"unexpected exit {returncode}")
+        return _verdict(False, f"unexpected exit {returncode}")
     if oks:
-        return verdict(False, "success reported for a reachability goal")
+        return _verdict(False, "success reported for a reachability goal")
     if len(violations) != 1 or not VIOLATION.match(violations[0]):
-        return verdict(False, "missing exact violation line")
+        return _verdict(False, "missing exact violation line")
     if len(names) != 1:
-        return verdict(False, f"expected one failed invariant name, found {len(names)}")
+        return _verdict(False, f"expected one failed invariant name, found {len(names)}")
     found = FAILED_NAME.match(names[0])
     if not found or found.group(1) != invariant:
-        return verdict(False, "counterexample is for a different invariant: " + names[0][:80])
+        return _verdict(False, "counterexample is for a different invariant: " + names[0][:80])
     if sum(1 for line in lines if line.strip() == COUNTEREXAMPLE) != 1:
-        return verdict(False, "missing counterexample message")
+        return _verdict(False, "missing counterexample message")
     if not (lines.index(violations[0]) < lines.index(names[0])):
-        return verdict(False, "violation and name out of order")
+        return _verdict(False, "violation and name out of order")
     if not any(STATE.match(line) for line in lines):
-        return verdict(False, "empty state trace")
-    return verdict(True, "counterexample to " + invariant)
+        return _verdict(False, "empty state trace")
+    return _verdict(True, "counterexample to " + invariant)
 
 
 def _inside(path, parent):

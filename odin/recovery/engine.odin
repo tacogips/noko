@@ -177,6 +177,41 @@ denied :: proc(r: Result, reason: Reason) -> Result {
 	return out
 }
 
+// Which attempt mode a Claim or Retry request asks for, or the denial reason.
+@(private = "file")
+resolve_launch_mode :: proc(s: ^Engine, req: Request) -> (mode: Mode, why: Reason) {
+	if req.op == .Claim {
+		if s.attempt_n == 0 {
+			if req.key != s.first {return .Initial, .Not_Fresh}
+			return .Initial, .None
+		}
+		#partial switch s.next {
+		case .Rerun: return .Rerun, .None
+		case .Handover: return .Handover, .None
+		}
+		return .Initial, .Not_Retryable
+	}
+	if s.attempt_n == 0 || s.next != .Explicit {return .Initial, .Not_Retryable}
+	if req.parent != s.attempts[s.attempt_n - 1].key {return .Initial, .Not_Retryable}
+	return .Explicit, .None
+}
+
+// Local preflight overflow after final redacted assembly: no launch, no
+// charge, no automatic retry. The row stays visible.
+@(private = "file")
+record_local_overflow :: proc(s: ^Engine, req: Request, now: u64, mode: Mode, idx: int, r0: Result) -> Result {
+	r := r0
+	s.attempts[idx] = Attempt{
+		key = req.key, mode = mode, phase = .Closed, result = .Local_Overflow,
+		input_rev = req.input_rev, final_bytes = req.final_bytes, claim_ms = now,
+	}
+	s.attempt_n += 1
+	s.next = .Explicit
+	r.status, r.reason = .Applied, .Local_Overflow
+	seal(s, req, &r, idx)
+	return r
+}
+
 @(private)
 launch :: proc(s: ^Engine, v: ^View, req: Request, now: u64, r0: Result) -> Result {
 	r := r0
@@ -184,23 +219,8 @@ launch :: proc(s: ^Engine, v: ^View, req: Request, now: u64, r0: Result) -> Resu
 		r.status, r.reason = .Frozen, .Closed
 		return r
 	}
-	mode: Mode
-	if req.op == .Claim {
-		if s.attempt_n == 0 {
-			if req.key != s.first {return denied(r, .Not_Fresh)}
-			mode = .Initial
-		} else if s.next == .Rerun {
-			mode = .Rerun
-		} else if s.next == .Handover {
-			mode = .Handover
-		} else {
-			return denied(r, .Not_Retryable)
-		}
-	} else {
-		if s.attempt_n == 0 || s.next != .Explicit {return denied(r, .Not_Retryable)}
-		if req.parent != s.attempts[s.attempt_n - 1].key {return denied(r, .Not_Retryable)}
-		mode = .Explicit
-	}
+	mode, why := resolve_launch_mode(s, req)
+	if why != .None {return denied(r, why)}
 	if live_index(s) >= 0 {return denied(r, .Not_Retryable)}
 	if s.attempt_n >= MAX_ATTEMPTS {
 		r.status, r.reason = .Capacity, .Attempt_Capacity
@@ -234,20 +254,10 @@ launch :: proc(s: ^Engine, v: ^View, req: Request, now: u64, r0: Result) -> Resu
 	}
 	idx := int(s.attempt_n)
 	if req.final_bytes > s.policy.final_limit {
-		// Local preflight overflow after final redacted assembly: no launch,
-		// no charge, no automatic retry. The row stays visible.
-		s.attempts[idx] = Attempt{
-			key = req.key, mode = mode, phase = .Closed, result = .Local_Overflow,
-			input_rev = req.input_rev, final_bytes = req.final_bytes, claim_ms = now,
-		}
-		s.attempt_n += 1
-		s.next = .Explicit
-		r.status, r.reason = .Applied, .Local_Overflow
-		seal(s, req, &r, idx)
-		return r
+		return record_local_overflow(s, req, now, mode, idx, r)
 	}
-	if why := auth_check(s, v, req.id, req.key, req.input_rev, req.auth); why != .None {
-		return denied(r, why)
+	if auth_why := auth_check(s, v, req.id, req.key, req.input_rev, req.auth); auth_why != .None {
+		return denied(r, auth_why)
 	}
 	if mode != .Initial && s.allowance_used >= s.policy.max_replacements {
 		if mode == .Explicit {s.cause = .Exhausted} else {s.cause = .Stalled}

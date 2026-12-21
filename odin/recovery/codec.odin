@@ -257,96 +257,17 @@ validate :: proc(e: ^Engine) -> bool {
 	   e.first.attempt == 0 || e.last_ms < e.header.start_ms {
 		return false
 	}
-	live := 0
-	charged: u32 = 0
-	succeeded := 0
-	prev: u64
-	refs: [MAX_ATTEMPTS * (2 + 2 * MAX_NUDGES)]u64
-	ref_n := 0
-	for i in 0 ..< MAX_ATTEMPTS {
-		for j in 0 ..< MAX_NUDGES {
-			n := &e.nudges[i][j]
-			if (i >= int(e.attempt_n) || j >= int(e.attempts[i].nudges)) &&
-			   (n.state != .Free || n.ordinal != 0 || n.claim_ms != 0 || n.grant_ref != 0 || n.charge_ref != 0) {
-				return false
-			}
-		}
-		a := &e.attempts[i]
-		if i >= int(e.attempt_n) && (a.phase != .None || a.key != (rs.Key{}) || a.launches != 0 || a.input_rev != 0 || a.nudges != 0) {
-			return false
-		}
-	}
+	if !validate_tail_zeroed(e) {return false}
+	t: Validate_Totals
 	for i in 0 ..< int(e.attempt_n) {
-		a := &e.attempts[i]
-		if a.key.identity != e.header.identity || a.key.ticket.run_id != e.header.identity.run_id ||
-		   a.key.attempt == 0 || a.key.attempt <= prev || a.phase == .None || a.launches > 1 {
-			return false
-		}
-		prev = a.key.attempt
-		if (i == 0) != (a.mode == .Initial) || (i == 0 && a.key != e.first) {return false}
-		if a.claim_ms > e.last_ms || a.start_ms > e.last_ms || a.last_progress_ms > a.last_heartbeat_ms ||
-		   a.last_heartbeat_ms > e.last_ms || a.last_progress_ms < a.start_ms || (a.start_ms != 0 && a.start_ms < a.claim_ms) {
-			return false
-		}
-		is_local := a.result == .Local_Overflow
-		switch a.phase {
-		case .None: return false
-		case .Claimed:
-			if a.result != .Pending || a.launches != 0 || a.last_seq != 0 {return false}
-		case .Started:
-			if a.result != .Pending || a.launches != 1 || a.last_seq == 0 {return false}
-		case .Stopping:
-			if a.result != .Pending || a.stop == .None {return false}
-		case .Fenced:
-			if (a.result != .Stalled && a.result != .Fenced) || a.stop == .None {return false}
-		case .Closed:
-			if a.result == .Pending || a.result == .Stalled || a.result == .Fenced {return false}
-			if is_local != (a.launches == 0) {return false}
-		}
-		if a.phase == .Claimed || a.phase == .Started || a.phase == .Stopping {
-			live += 1
-			if i != int(e.attempt_n) - 1 {return false}
-		}
-		if is_local {
-			if a.final_bytes <= e.policy.final_limit || a.phase != .Closed || a.grant_ref != 0 ||
-			   a.charge_ref != 0 || a.usage != .Pending || a.nudges != 0 {
-				return false
-			}
-		} else {
-			if a.grant_ref == 0 || a.charge_ref == 0 || a.final_bytes == 0 || a.final_bytes > e.policy.final_limit ||
-			   a.input_rev == 0 {
-				return false
-			}
-			if a.mode != .Initial {charged += 1}
-		}
-		if a.result == .Succeeded {succeeded += 1}
-		if (a.result == .Provider_Overflow || a.result == .Succeeded) && a.launches != 1 {return false}
-		if a.usage != .Reported && a.units != 0 {return false}
-		if a.usage != .Pending && a.launches != 1 {return false}
-		if a.nudges > e.policy.max_nudges || (a.nudges > 0 && a.launches != 1) {return false}
-		if !is_local {
-			refs[ref_n] = a.grant_ref
-			refs[ref_n + 1] = a.charge_ref
-			ref_n += 2
-		}
-		for j in 0 ..< int(a.nudges) {
-			n := &e.nudges[i][j]
-			if n.ordinal != u32(j + 1) || n.state == .Free || n.claim_ms > e.last_ms || n.epoch > a.epoch ||
-			   n.grant_ref == 0 || n.charge_ref == 0 || (j + 1 < int(a.nudges) && n.state != .Answered) {
-				return false
-			}
-			if n.state == .Delivered && (n.delivery_ms < n.claim_ms || n.delivery_ms > e.last_ms) {return false}
-			if n.state != .Delivered && n.delivery_ms != 0 && n.state != .Answered {return false}
-			refs[ref_n] = n.grant_ref
-			refs[ref_n + 1] = n.charge_ref
-			ref_n += 2
+		if !validate_attempt(e, i, &t) {return false}
+	}
+	for i in 0 ..< t.ref_n {
+		for j in i + 1 ..< t.ref_n {
+			if t.refs[i] == t.refs[j] {return false}
 		}
 	}
-	for i in 0 ..< ref_n {
-		for j in i + 1 ..< ref_n {
-			if refs[i] == refs[j] {return false}
-		}
-	}
+	live, charged, succeeded := t.live, t.charged, t.succeeded
 	if live > 1 || charged != e.allowance_used || e.allowance_used > e.policy.max_replacements || succeeded > 1 {
 		return false
 	}
@@ -369,6 +290,121 @@ validate :: proc(e: ^Engine) -> bool {
 	} else if e.next != .None || e.allowance_used != 0 {
 		return false
 	}
+	return validate_receipts(e)
+}
+
+// Running totals accumulated while validating attempts in order.
+@(private = "file")
+Validate_Totals :: struct {
+	live:      int,
+	charged:   u32,
+	succeeded: int,
+	prev:      u64,
+	refs:      [MAX_ATTEMPTS * (2 + 2 * MAX_NUDGES)]u64,
+	ref_n:     int,
+}
+
+// Slots beyond the live attempts and nudges must be zero.
+@(private = "file")
+validate_tail_zeroed :: proc(e: ^Engine) -> bool {
+	for i in 0 ..< MAX_ATTEMPTS {
+		for j in 0 ..< MAX_NUDGES {
+			n := &e.nudges[i][j]
+			if (i >= int(e.attempt_n) || j >= int(e.attempts[i].nudges)) &&
+			   (n.state != .Free || n.ordinal != 0 || n.claim_ms != 0 || n.grant_ref != 0 || n.charge_ref != 0) {
+				return false
+			}
+		}
+		a := &e.attempts[i]
+		if i >= int(e.attempt_n) && (a.phase != .None || a.key != (rs.Key{}) || a.launches != 0 || a.input_rev != 0 || a.nudges != 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// One attempt in use: identity, clock order, phase/result pairing, charges,
+// then its nudges. Accumulates into t.
+@(private = "file")
+validate_attempt :: proc(e: ^Engine, i: int, t: ^Validate_Totals) -> bool {
+	a := &e.attempts[i]
+	if a.key.identity != e.header.identity || a.key.ticket.run_id != e.header.identity.run_id ||
+	   a.key.attempt == 0 || a.key.attempt <= t.prev || a.phase == .None || a.launches > 1 {
+		return false
+	}
+	t.prev = a.key.attempt
+	if (i == 0) != (a.mode == .Initial) || (i == 0 && a.key != e.first) {return false}
+	if a.claim_ms > e.last_ms || a.start_ms > e.last_ms || a.last_progress_ms > a.last_heartbeat_ms ||
+	   a.last_heartbeat_ms > e.last_ms || a.last_progress_ms < a.start_ms || (a.start_ms != 0 && a.start_ms < a.claim_ms) {
+		return false
+	}
+	is_local := a.result == .Local_Overflow
+	switch a.phase {
+	case .None: return false
+	case .Claimed:
+		if a.result != .Pending || a.launches != 0 || a.last_seq != 0 {return false}
+	case .Started:
+		if a.result != .Pending || a.launches != 1 || a.last_seq == 0 {return false}
+	case .Stopping:
+		if a.result != .Pending || a.stop == .None {return false}
+	case .Fenced:
+		if (a.result != .Stalled && a.result != .Fenced) || a.stop == .None {return false}
+	case .Closed:
+		if a.result == .Pending || a.result == .Stalled || a.result == .Fenced {return false}
+		if is_local != (a.launches == 0) {return false}
+	}
+	if a.phase == .Claimed || a.phase == .Started || a.phase == .Stopping {
+		t.live += 1
+		if i != int(e.attempt_n) - 1 {return false}
+	}
+	if is_local {
+		if a.final_bytes <= e.policy.final_limit || a.phase != .Closed || a.grant_ref != 0 ||
+		   a.charge_ref != 0 || a.usage != .Pending || a.nudges != 0 {
+			return false
+		}
+	} else {
+		if a.grant_ref == 0 || a.charge_ref == 0 || a.final_bytes == 0 || a.final_bytes > e.policy.final_limit ||
+		   a.input_rev == 0 {
+			return false
+		}
+		if a.mode != .Initial {t.charged += 1}
+	}
+	if a.result == .Succeeded {t.succeeded += 1}
+	if (a.result == .Provider_Overflow || a.result == .Succeeded) && a.launches != 1 {return false}
+	if a.usage != .Reported && a.units != 0 {return false}
+	if a.usage != .Pending && a.launches != 1 {return false}
+	if a.nudges > e.policy.max_nudges || (a.nudges > 0 && a.launches != 1) {return false}
+	if !is_local {
+		t.refs[t.ref_n] = a.grant_ref
+		t.refs[t.ref_n + 1] = a.charge_ref
+		t.ref_n += 2
+	}
+	return validate_nudges(e, i, t)
+}
+
+// Nudges of attempt i: ordinals, states, delivery clocks and unique refs.
+@(private = "file")
+validate_nudges :: proc(e: ^Engine, i: int, t: ^Validate_Totals) -> bool {
+	a := &e.attempts[i]
+	for j in 0 ..< int(a.nudges) {
+		n := &e.nudges[i][j]
+		if n.ordinal != u32(j + 1) || n.state == .Free || n.claim_ms > e.last_ms || n.epoch > a.epoch ||
+		   n.grant_ref == 0 || n.charge_ref == 0 || (j + 1 < int(a.nudges) && n.state != .Answered) {
+			return false
+		}
+		if n.state == .Delivered && (n.delivery_ms < n.claim_ms || n.delivery_ms > e.last_ms) {return false}
+		// Only Delivered and Answered nudges carry a delivery time.
+		if (n.state == .Claimed || n.state == .Failed) && n.delivery_ms != 0 {return false}
+		t.refs[t.ref_n] = n.grant_ref
+		t.refs[t.ref_n + 1] = n.charge_ref
+		t.ref_n += 2
+	}
+	return true
+}
+
+// Receipts: ids unique, revisions ordered and bounded, launch effects match.
+@(private = "file")
+validate_receipts :: proc(e: ^Engine) -> bool {
 	last_rev: u64 = INIT_REVISION + 1
 	for i in 0 ..< int(e.receipt_n) {
 		r := &e.receipts[i]

@@ -27,6 +27,13 @@ S_FIELDS := [?]string{
 TICK :: 1000
 START :: 1000
 
+// Bounds of odin/recovery/model.qnt; the replay alphabet derives from them.
+MODEL_LIMIT :: 10
+MODEL_DEADLINE :: 8
+MODEL_NCAP :: 1
+MODEL_RCAP :: 1
+MODEL_MAX_ATTEMPTS :: 5
+
 Action :: struct {
 	op: string,
 	bytes, rev, sess: i64,
@@ -77,7 +84,7 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (act: Action, err: q.D
 		return act, q.in_field(e2, "inp")
 	}
 	act.op = q.expect_string(q.field_value(inp, "op")) or_return
-	act.bytes = ranged(q.field_value(inp, "bytes"), 0, 11, "bytes outside the model alphabet") or_return
+	act.bytes = ranged(q.field_value(inp, "bytes"), 0, MODEL_LIMIT + 1, "bytes outside the model alphabet") or_return
 	act.rev = ranged(q.field_value(inp, "rev"), 0, 3, "rev outside the model alphabet") or_return
 	act.sess = ranged(q.field_value(inp, "sess"), 0, 1, "sess outside the model alphabet") or_return
 	switch act.op {
@@ -98,17 +105,17 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
 	q.require_exact_fields(row, STATE_VARS[:]) or_return
 	st := q.expect_record(q.field_value(row, "s")) or_return
 	q.require_exact_fields(st, S_FIELDS[:]) or_return
-	e.now = ranged(q.field_value(st, "now"), 0, 8, "now outside the model alphabet") or_return
-	e.used = ranged(q.field_value(st, "used"), 0, 1, "used outside the model alphabet") or_return
-	e.attempts = ranged(q.field_value(st, "attempts"), 0, 5, "attempts outside the model alphabet") or_return
-	e.launches = ranged(q.field_value(st, "launches"), 0, 5, "launches outside the model alphabet") or_return
-	e.local_n = ranged(q.field_value(st, "local_n"), 0, 5, "local_n outside the model alphabet") or_return
-	e.prov_n = ranged(q.field_value(st, "prov_n"), 0, 5, "prov_n outside the model alphabet") or_return
-	e.nudges = ranged(q.field_value(st, "nudges"), 0, 1, "nudges outside the model alphabet") or_return
+	e.now = ranged(q.field_value(st, "now"), 0, MODEL_DEADLINE, "now outside the model alphabet") or_return
+	e.used = ranged(q.field_value(st, "used"), 0, MODEL_RCAP, "used outside the model alphabet") or_return
+	e.attempts = ranged(q.field_value(st, "attempts"), 0, MODEL_MAX_ATTEMPTS, "attempts outside the model alphabet") or_return
+	e.launches = ranged(q.field_value(st, "launches"), 0, MODEL_MAX_ATTEMPTS, "launches outside the model alphabet") or_return
+	e.local_n = ranged(q.field_value(st, "local_n"), 0, MODEL_MAX_ATTEMPTS, "local_n outside the model alphabet") or_return
+	e.prov_n = ranged(q.field_value(st, "prov_n"), 0, MODEL_MAX_ATTEMPTS, "prov_n outside the model alphabet") or_return
+	e.nudges = ranged(q.field_value(st, "nudges"), 0, MODEL_NCAP, "nudges outside the model alphabet") or_return
 	e.late = ranged(q.field_value(st, "late"), 0, 99, "late outside the model alphabet") or_return
-	e.pend = ranged(q.field_value(st, "pend"), 0, 5, "pend outside the model alphabet") or_return
-	e.zero = ranged(q.field_value(st, "zero"), 0, 5, "zero outside the model alphabet") or_return
-	e.unrep = ranged(q.field_value(st, "unrep"), 0, 5, "unrep outside the model alphabet") or_return
+	e.pend = ranged(q.field_value(st, "pend"), 0, MODEL_MAX_ATTEMPTS, "pend outside the model alphabet") or_return
+	e.zero = ranged(q.field_value(st, "zero"), 0, MODEL_MAX_ATTEMPTS, "zero outside the model alphabet") or_return
+	e.unrep = ranged(q.field_value(st, "unrep"), 0, MODEL_MAX_ATTEMPTS, "unrep outside the model alphabet") or_return
 	e.phase = q.expect_string(q.field_value(st, "phase")) or_return
 	e.cause = q.expect_string(q.field_value(st, "cause")) or_return
 	e.next = q.expect_string(q.field_value(st, "next")) or_return
@@ -133,12 +140,12 @@ rig_make :: proc() -> ^Rig {
 	layers[0].check_s = {true, 1}
 	layers[0].stall_s = {true, 2}
 	layers[0].grace_s = {true, 1}
-	layers[0].max_nudges = {true, 1}
-	layers[0].max_replacements = {true, 1}
-	layers[0].final_limit = {true, 10}
+	layers[0].max_nudges = {true, MODEL_NCAP}
+	layers[0].max_replacements = {true, MODEL_RCAP}
+	layers[0].final_limit = {true, MODEL_LIMIT}
 	p, st := rec.resolve_policy(layers)
 	if st != .Ok {return nil}
-	h := rs.Header{identity = identity(), limit = 200, start_ms = START, deadline_ms = 8 * TICK}
+	h := rs.Header{identity = identity(), limit = 200, start_ms = START, deadline_ms = MODEL_DEADLINE * TICK}
 	r.now, r.head, r.rid, r.ref = START, 10, 100, 1000
 	r.sched = fr.Sched{admitted = true, run_id = 7, limit = 200, phase = .Running}
 	r.session = rec.Session{.Live_Conversational, 9}

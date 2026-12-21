@@ -171,66 +171,70 @@ decode :: proc(data: []u8, allocator: mem.Allocator) -> (s: ^tp.State, why: tp.R
 	if length != len(data) - HEADER || sum != checksum(data[HEADER:]) {return nil, .Corrupt}
 	st, ok := tp.state_new(allocator)
 	if !ok {return nil, .Out_Of_Memory}
+	// Every failure below returns nil, so the one state is freed exactly once.
+	defer if why != .None {tp.state_free(st)}
 	r := Reader{data = data, at = HEADER}
 	st.bot = tp.MainBot_ID(get_u64(&r))
 	st.order = tp.Order_Version(get_u64(&r))
 	nt := int(get_u8(&r))
 	nr := int(get_u32(&r))
-	if r.bad || nt > tp.MAX_TOPICS || nr > tp.MAX_RECEIPTS {
-		tp.state_free(st)
-		return nil, .Corrupt
-	}
+	if r.bad || nt > tp.MAX_TOPICS || nr > tp.MAX_RECEIPTS {return nil, .Corrupt}
 	st.n_topics, st.n_receipts = u8(nt), u16(nr)
-	good := true
 	for i in 0 ..< nt {
-		t := &st.topics[i]
-		id, iok := get_topic(&r)
-		if !iok {good = false;break}
-		t.id = id
-		tn := int(get_u32(&r))
-		if tn < 1 || tn > tp.MAX_TITLE {good = false;break}
-		tb := take(&r, tn)
-		if tb == nil {good = false;break}
-		t.title_n = u16(tn)
-		copy(t.title[:], tb)
-		life := get_u8(&r)
-		pinned := get_u8(&r)
-		if life > u8(tp.Lifecycle.Archived) || pinned > 1 {good = false;break}
-		t.life, t.pinned = tp.Lifecycle(life), pinned == 1
-		t.revision = tp.Revision(get_u64(&r))
-		t.deadline = tp.Tick(get_u64(&r))
-		t.last_tick = tp.Tick(get_u64(&r))
-		timed := get_u8(&r)
-		if timed > 1 {good = false;break}
-		t.timed = timed == 1
-		t.next_seq = tp.Sequence(get_u64(&r))
-		ne := int(get_u8(&r))
-		if ne < 1 || ne > tp.MAX_HISTORY {good = false;break}
-		t.n_events = u8(ne)
-		for k in 0 ..< ne {
-			e := &t.events[k]
-			e.seq = tp.Sequence(get_u64(&r))
-			kind := get_u8(&r)
-			if kind > u8(tp.Event_Kind.Admitted) {good = false;break}
-			e.kind = tp.Event_Kind(kind)
-			e.revision = tp.Revision(get_u64(&r))
-			e.arg = get_u64(&r)
-		}
-		if !good || r.bad {good = false;break}
+		if !decode_topic(&r, &st.topics[i]) {return nil, .Corrupt}
 	}
-	if good {
-		for k in 0 ..< nr {
-			rc := &st.receipts[k]
-			rc.request = tp.Request_ID(get_u64(&r))
-			id, iok := get_topic(&r)
-			if !iok {good = false;break}
-			rc.topic = id
-			rc.revision = tp.Revision(get_u64(&r))
-		}
+	for k in 0 ..< nr {
+		if !decode_receipt(&r, &st.receipts[k]) {return nil, .Corrupt}
 	}
-	if !good || r.bad || r.at != len(data) || !tp.state_valid(st) {
-		tp.state_free(st)
-		return nil, .Corrupt
-	}
+	if r.bad || r.at != len(data) || !tp.state_valid(st) {return nil, .Corrupt}
 	return st, .None
+}
+
+// One topic record with its event history; false on any malformed field.
+@(private = "file")
+decode_topic :: proc(r: ^Reader, t: ^tp.Topic) -> bool {
+	id, iok := get_topic(r)
+	if !iok {return false}
+	t.id = id
+	tn := int(get_u32(r))
+	if tn < 1 || tn > tp.MAX_TITLE {return false}
+	tb := take(r, tn)
+	if tb == nil {return false}
+	t.title_n = u16(tn)
+	copy(t.title[:], tb)
+	life := get_u8(r)
+	pinned := get_u8(r)
+	if life > u8(tp.Lifecycle.Archived) || pinned > 1 {return false}
+	t.life, t.pinned = tp.Lifecycle(life), pinned == 1
+	t.revision = tp.Revision(get_u64(r))
+	t.deadline = tp.Tick(get_u64(r))
+	t.last_tick = tp.Tick(get_u64(r))
+	timed := get_u8(r)
+	if timed > 1 {return false}
+	t.timed = timed == 1
+	t.next_seq = tp.Sequence(get_u64(r))
+	ne := int(get_u8(r))
+	if ne < 1 || ne > tp.MAX_HISTORY {return false}
+	t.n_events = u8(ne)
+	for k in 0 ..< ne {
+		e := &t.events[k]
+		e.seq = tp.Sequence(get_u64(r))
+		kind := get_u8(r)
+		if kind > u8(tp.Event_Kind.Admitted) {return false}
+		e.kind = tp.Event_Kind(kind)
+		e.revision = tp.Revision(get_u64(r))
+		e.arg = get_u64(r)
+	}
+	return !r.bad
+}
+
+// One receipt record; false on a malformed topic id.
+@(private = "file")
+decode_receipt :: proc(r: ^Reader, rc: ^tp.Receipt) -> bool {
+	rc.request = tp.Request_ID(get_u64(r))
+	id, iok := get_topic(r)
+	if !iok {return false}
+	rc.topic = id
+	rc.revision = tp.Revision(get_u64(r))
+	return true
 }
