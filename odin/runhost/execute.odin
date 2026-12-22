@@ -75,6 +75,10 @@ Session :: struct {
 	mon:         ^Progress_State,
 	// Control host only: owner-side guard of a typed R6 call. Nil for the CLI.
 	guard:       ^Control_Guard,
+	// Set only by the workflow CLI entry. No request field reaches it.
+	observer:    bool,
+	// The open run is a historical observation. It only yields a final view.
+	historical:  bool,
 }
 
 // Typed Request validation for non-argv callers (design.md command
@@ -162,7 +166,7 @@ execute :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report
 }
 
 @(private)
-execute_with :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report, guard: ^Control_Guard) -> int {
+execute_with :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report, guard: ^Control_Guard, observer := false) -> int {
 	out^ = {}
 	out.kind = .None
 	out.verb = req.verb
@@ -181,6 +185,7 @@ execute_with :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^R
 	s.req = req
 	s.out = out
 	s.guard = guard
+	s.observer = observer
 	s.root_fd = -1
 	s.host_fd = -1
 	s.lock_fd = -1
@@ -283,6 +288,18 @@ cleanup_session :: proc(s: ^Session) {
 acquire_owner :: proc(s: ^Session) -> st.Status {
 	s.owner = {}
 	tok, ist := st.acquire(&s.owner, s.root_fd, s.device, s.inode)
+	if ist.reason == .None {
+		s.token = tok
+		s.owner_live = true
+	}
+	return ist
+}
+
+// Like acquire_owner but never creates owner.lock.
+@(private)
+acquire_existing_owner :: proc(s: ^Session) -> st.Status {
+	s.owner = {}
+	tok, ist := st.acquire_existing(&s.owner, s.root_fd, s.device, s.inode)
 	if ist.reason == .None {
 		s.token = tok
 		s.owner_live = true
@@ -658,6 +675,11 @@ boot_of :: proc(platform: Platform) -> ([16]u8, bool) {
 
 @(private)
 structural :: proc(s: ^Session, out: ^Report, code: string) {
+	// A historical observation never publishes a partial view.
+	if s.historical {
+		report_error(out, code)
+		return
+	}
 	out.summary = s.summary
 	report_error(out, code)
 	out.kind = .Structural_Report
@@ -678,7 +700,21 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		set_store_error(out, .Missing, .Acquire)
 		return
 	}
-	ist := acquire_owner(s)
+	ist: st.Status
+	if history_caller(s.observer, s.guard != nil, req.op) {
+		// Status and resume must not create a lock before a historical record
+		// is ruled out.
+		ist = acquire_existing_owner(s)
+		if ist.reason == .Missing {
+			if reason, phase, refuse := history_lock_absent(s); refuse {
+				set_store_error(out, reason, phase)
+				return
+			}
+			ist = acquire_owner(s)
+		}
+	} else {
+		ist = acquire_owner(s)
+	}
 	if ist.reason == .Busy && req.op == .Cancel && s.guard == nil {
 		if !cancel_busy(s, out) {
 			return
@@ -789,10 +825,21 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 	}
+	history: History_Evidence
 	if binding_is_v3(binding_buf[:]) {
-		if r := profile_open(s, fp); r != .None {
-			set_store_error(out, r, .Validate)
-			return
+		if history_caller(s.observer, s.guard != nil, req.op) && history_binding(info.kind, info.version) {
+			historical, r := history_open(s, fp, &history)
+			if r != .None {
+				set_store_error(out, r, .Validate)
+				return
+			}
+			s.historical = historical
+		}
+		if !s.historical {
+			if r := profile_open(s, fp); r != .None {
+				set_store_error(out, r, .Validate)
+				return
+			}
 		}
 	}
 	// Monitored runs: exact manifest, version, bounds and commitments on every
@@ -884,6 +931,11 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	s.head = head
 	s.stamp = stamp
 	s.scratch = s.ws_b if head == s.ws_a else s.ws_a
+	// A historical run ends here, before receipt repair, recovery and grants.
+	if s.historical {
+		history_view(s, out, &history, summary)
+		return
+	}
 	if s.guard != nil {
 		// Compare identity, receipt and revision under ownership before any
 		// repair, forced cancel, recovery or write.
@@ -1176,6 +1228,15 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 		s.header = header
 		// The committed policy, with the stall window, was checked by verify_binding.
 		// A busy cancel checks the sealed manifest as strictly as any open.
+		if binding_is_v3(binding_buf[:]) {
+			// No marker beside a profile catalog that may not be launched.
+			_, lock_fd, r := profile_check(host_fd, s.device, fp)
+			if r != .None {
+				set_store_error(out, r, .Validate)
+				return false
+			}
+			close_fd(lock_fd)
+		}
 		if !progress_mode_ok(binding_buf[:], header) {
 			set_store_error(out, .Corrupt, .Validate)
 			return false

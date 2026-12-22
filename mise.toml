@@ -693,9 +693,15 @@ for mode in none speed; do
   fixture=$(mktemp -d "$work/profile-fixture.XXXXXXXX")
   mkdir "$fixture/.raven"
   (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runhost-$mode")
+  # The historical read depends on the existing-only owner lock.
+  store_fixture=$(mktemp -d "$work/lock-fixture.XXXXXXXX")
+  mkdir "$store_fixture/.raven"
+  store_package="$(pwd -P)/odin/runstore"
+  (cd "$store_fixture" && odin test "$store_package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runstore-$mode")
   odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/noko-$mode"
   odin build odin/cmd/noko -vet -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/noko-driver-$mode"
   python -B tests/launch_profiles/check.py "$work/noko-$mode" "$work/noko-driver-$mode"
+  python -B tests/launch_profiles/history_check.py "$work/noko-$mode" "$work/noko-driver-$mode"
 done
 RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/modelswitch/proofs/Modelswitch.lean
 model=odin/modelswitch/profile.qnt
@@ -710,6 +716,14 @@ authority=odin/runhost/profile_authority.qnt
 .raven/raven quint check "$authority"
 quint test "$authority" --backend rust --match '_run$'
 python -B tests/launch_profiles/authority_replay_check.py "$work"
+# Completed earlier runs: view theorem, witnesses, CLI replay and mutants.
+RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/runhost/proofs/ProfileHistory.lean
+history=odin/runhost/profile_history.qnt
+python -B "$deps" tests/launch_profiles/history_replay --require odin/runhost --forbid odin/cmd --forbid odin/aicli
+python -B "$deps" tests/launch_profiles/history_control --require odin/runhost --forbid odin/cmd --forbid odin/aicli
+.raven/raven quint check "$history"
+quint test "$history" --backend rust --match '_run$'
+python -B tests/launch_profiles/history_replay_check.py "$work"
 '''
 
 [tasks."test:model-switch"]

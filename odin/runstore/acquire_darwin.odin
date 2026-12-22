@@ -5,6 +5,17 @@ import "core:sys/posix"
 // A successful acquire owns independent descriptors until close. The caller
 // supplies a trusted root capability and the identity established by its host.
 acquire :: proc(out: ^Owner, trusted_root_fd: i32, device, inode: u64) -> (token: u64, status: Status) {
+ return acquire_owner_lock(out, trusted_root_fd, device, inode, true)
+}
+
+// The same ownership as acquire, for readers that must not create owner.lock.
+// An absent lock is Missing and leaves the root untouched.
+acquire_existing :: proc(out: ^Owner, trusted_root_fd: i32, device, inode: u64) -> (token: u64, status: Status) {
+ return acquire_owner_lock(out, trusted_root_fd, device, inode, false)
+}
+
+@(private)
+acquire_owner_lock :: proc(out: ^Owner, trusted_root_fd: i32, device, inode: u64, create: bool) -> (token: u64, status: Status) {
  status.phase = .Acquire
  if out == nil || out^ != (Owner{}) || trusted_root_fd < 0 || inode == 0 {status.reason = .Invalid; return}
  root := posix.openat(posix.FD(trusted_root_fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
@@ -22,7 +33,7 @@ acquire :: proc(out: ^Owner, trusted_root_fd: i32, device, inode: u64) -> (token
  local, statfs_ok := statfs_local(i32(root))
  if !statfs_ok {status.reason = .IO; return}
  if !local {status.reason = .Unsupported; return}
- lock, created, reason := open_lock_entry(i32(root), device, uid)
+ lock, created, reason := open_lock_entry(i32(root), device, uid, create)
  if reason != .None {status.reason = reason; return}
  keep_lock := false
  defer if !keep_lock {posix.close(posix.FD(lock))}

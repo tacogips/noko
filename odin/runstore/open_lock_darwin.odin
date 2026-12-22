@@ -6,7 +6,7 @@ import "core:sys/posix"
 // The returned descriptor is owned by the caller; this alone does not confer
 // ownership. A competing exclusive creator gets one existing-file retry.
 @(private)
-open_lock_entry :: proc "contextless" (dir: i32, device: u64, uid: u32) -> (i32, bool, Reason) {
+open_lock_entry :: proc "contextless" (dir: i32, device: u64, uid: u32, create := true) -> (i32, bool, Reason) {
  if dir < 0 {return -1, false, .Invalid}
  for pass in 0..<2 {
   s: posix.stat_t
@@ -25,6 +25,7 @@ open_lock_entry :: proc "contextless" (dir: i32, device: u64, uid: u32) -> (i32,
    // ACL is checked against the opened inode by private_named_binding.
    if !ok || !private_metadata(meta, .Lock, device, uid, true) {return -1, false, .Policy}
   } else if !missing {return -1, false, .IO}
+  if missing && !create {return -1, false, .Missing}
   flags: posix.O_Flags = {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}
   if missing {flags += {.CREAT, .EXCL}}
   fd := posix.openat(posix.FD(dir), "owner.lock", flags, transmute(posix.mode_t)u16(0o600))

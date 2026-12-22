@@ -115,7 +115,8 @@ process_main :: proc(verb: string, tail: []string) -> int {
 	case .Ok:
 	}
 	out: Report
-	_ = execute(req, platform, context.allocator, &out)
+	// Only this entry may observe a historical profile run.
+	_ = execute_with(req, platform, context.allocator, &out, nil, true)
 	return render_report(&out, platform, context.allocator)
 }
 

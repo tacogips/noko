@@ -206,57 +206,73 @@ model_unlock :: proc(s: ^Session) {
 // the identity, plan and the owner's own head (never ahead of the journal).
 @(private)
 model_load :: proc(s: ^Session) -> st.Reason {
-	if r := resync_named(s.host_fd, MODEL_HISTORY_NAME, s.device); r != .None {
-		return r
+	catalog: Maybe(ms.Catalog)
+	if s.profile_on {
+		catalog = s.pmanifest.catalog
 	}
 	buf: [HISTORY_MAX]u8
-	n, r := read_private_file(s.host_fd, MODEL_HISTORY_NAME, buf[:], 0, s.device)
+	h, _, _, r := model_history_read(s, catalog, buf[:])
 	if r != .None {
 		return r
 	}
+	s.hist = h
+	return .None
+}
+
+// The read checks of model_load with an explicit catalog. Nil selects the
+// two-model format. The bytes stay in the caller's buffer and the history is
+// returned without being installed in the session.
+@(private)
+model_history_read :: proc(s: ^Session, catalog: Maybe(ms.Catalog), buf: []u8) -> (history: ms.History, size: int, terminal: rs.Terminal, reason: st.Reason) {
+	if r := resync_named(s.host_fd, MODEL_HISTORY_NAME, s.device); r != .None {
+		return {}, 0, {}, r
+	}
+	n, r := read_private_file(s.host_fd, MODEL_HISTORY_NAME, buf, 0, s.device)
+	if r != .None {
+		return {}, 0, {}, r
+	}
 	h: ms.History
 	ok: bool
-	if s.profile_on {
-		h, ok = profile_history_decode(buf[:n], s.identity, s.pmanifest.catalog, s.plan_mask)
+	if c, profiles := catalog.?; profiles {
+		h, ok = profile_history_decode(buf[:n], s.identity, c, s.plan_mask)
 	} else {
 		h, ok = history_decode(buf[:n], s.identity, s.plan_mask)
 	}
 	if !ok {
-		return .Corrupt
+		return {}, 0, {}, .Corrupt
 	}
 	for i in 0 ..< int(h.count) {
 		row := h.rows[i]
 		if row.anchor_revision > s.head.revision {
-			return .Corrupt
+			return {}, 0, {}, .Corrupt
 		}
 		if row.anchor_revision == s.head.revision && row.anchor_digest != s.stamp.digest {
-			return .Corrupt
+			return {}, 0, {}, .Corrupt
 		}
 	}
 	// Every anchor (old ones included) must name a revision of the committed
 	// journal prefix by digest, and the owner must match its selected head.
 	ctx := new(Model_Ctx, s.a)
 	if ctx == nil {
-		return .Limit
+		return {}, 0, {}, .Limit
 	}
 	defer free(ctx, s.a)
 	ctx.hist = h
 	cheader, summary, cstatus := st.committed(s.root_fd, s.identity.run_id, nil, nil, observe_model, ctx)
 	if cstatus.reason != .None {
-		return cstatus.reason
+		return {}, 0, {}, cstatus.reason
 	}
 	if cheader != s.header || summary.identity != s.identity ||
 	   summary.revision != s.head.revision || summary.digest != s.stamp.digest {
-		return .Corrupt
+		return {}, 0, {}, .Corrupt
 	}
 	if ctx.overflow {
-		return .Limit
+		return {}, 0, {}, .Limit
 	}
 	if ctx.mismatch || ctx.matched != int(h.count) {
-		return .Corrupt
+		return {}, 0, {}, .Corrupt
 	}
-	s.hist = h
-	return .None
+	return h, n, summary.terminal, .None
 }
 
 // Open the sealed manifest and the permanent lock for an opted-in run.
@@ -281,21 +297,30 @@ model_open :: proc(s: ^Session, commitment: [32]u8) -> st.Reason {
 	return .None
 }
 
+// The strict checks of a sealed profile run with no session effect. On success
+// the caller owns the returned lock descriptor.
+@(private)
+profile_check :: proc(host: i32, device: u64, commitment: [32]u8) -> (m: Profile_Manifest, fd: i32, reason: st.Reason) {
+	buf: [PROFILE_MANIFEST_MAX]u8
+	n, r := read_private_file(host, MODEL_MANIFEST_NAME, buf[:], 0, device)
+	if r != .None {
+		return {}, -1, r
+	}
+	ok: bool
+	m, ok = profile_manifest_decode(buf[:n])
+	if !ok || profile_manifest_commitment(buf[:n]) != commitment {
+		return {}, -1, .Corrupt
+	}
+	fd, reason = open_lock_file(host, MODEL_LOCK_NAME, device)
+	return
+}
+
 // Open the sealed profile manifest (binding v3) and the permanent lock.
 @(private)
 profile_open :: proc(s: ^Session, commitment: [32]u8) -> st.Reason {
-	buf: [PROFILE_MANIFEST_MAX]u8
-	n, r := read_private_file(s.host_fd, MODEL_MANIFEST_NAME, buf[:], 0, s.device)
+	m, fd, r := profile_check(s.host_fd, s.device, commitment)
 	if r != .None {
 		return r
-	}
-	m, ok := profile_manifest_decode(buf[:n])
-	if !ok || profile_manifest_commitment(buf[:n]) != commitment {
-		return .Corrupt
-	}
-	fd, lr := open_lock_file(s.host_fd, MODEL_LOCK_NAME, s.device)
-	if lr != .None {
-		return lr
 	}
 	s.pmanifest = m
 	s.lock_fd = fd

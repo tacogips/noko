@@ -15,7 +15,17 @@ An unused old slot also blocks resume and model set, including retries.
 Never upgrade a binding in place. Start a new run with a new ID and explicit
 launch authorization to use 5.6. Existing strict session opens, including
 status and recovery through `profile_open`, may reject old catalogs.
-Compatibility covers only `workflow model inspect` and its typed snapshot.
+Compatibility covers `workflow model inspect`, its typed snapshot and one
+further observation.
+
+## Completed pre-plan observation
+
+The workflow CLI `status` and terminal `resume` may show a completed native
+`NOKOHST3` run that sealed `claude-sonnet-5-5`. All integrity, journal,
+result, history, terminal and exact receipt checks must pass. The read writes
+nothing, starts nothing and grants nothing. Live, pending, plan and damaged
+records stay refused. So do set, cancel, continue, rerun and control. See
+[the reviewed design](noko-read-terminal-legacy-profile.md).
 
 Keep IDs, tags, CLI grammar, roles, other profiles and explicit model routes.
 Keep standalone Claude model choice and legacy two-model switching.
