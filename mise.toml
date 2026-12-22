@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:windows", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:answer-cross", "verify:graphql-work-detail", "verify:plan-questions", "verify:event-occurrence", "verify:graphql-session-views", "verify:service-keys", "verify:topic-delegation"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "verify:cli-matrix", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:windows", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:answer-cross", "verify:graphql-work-detail", "verify:event-occurrence", "verify:graphql-session-views", "verify:service-keys", "verify:topic-delegation"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -660,17 +660,7 @@ depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
-work="$RAVEN_RUN_DIR"
-deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/runstore --forbid odin/runhost --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
-python -B "$deps" odin/runstate/wait_replay --require odin/runstate --require vendor/raven/quint-odin --forbid odin/runstore --forbid odin/runhost
-for mode in none speed; do
-  odin test odin/flowrun -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -custom-attribute:raven_checked,raven_wrap -out:"$work/flowrun-wait-$mode"
-  odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/noko-wait-$mode"
-  odin build odin/cmd/noko -vet -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/noko-wait-driver-$mode"
-  python -B odin/runhost/tests/wait_check.py "$work/noko-wait-$mode" "$work/noko-wait-driver-$mode"
-done
-python -B odin/runstate/wait_check.py
+python -B tests/cli_verification/matrix.py verify:run-wait
 '''
 
 [tasks."test:launch-profiles"]
@@ -679,51 +669,7 @@ depends = ["noko:raven", "verify:packages"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
-work="$RAVEN_RUN_DIR"
-deps=.agents/skills/odin-package-design/scripts/deps.py
-# Package boundaries: pure policy, provider-free plan admission, adapter without CLI.
-python -B "$deps" odin/modelswitch --forbid odin/flowrun --forbid odin/runstate --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd --forbid odin/adapter --forbid vendor/miko
-python -B "$deps" odin/planhost --forbid odin/adapter --forbid vendor/miko
-python -B "$deps" odin/adapter --require vendor/miko/agent --forbid odin/cliargs --forbid odin/cmd --forbid odin/runhost --forbid odin/modelswitch
-# The authority replay is a public consumer of runhost and modelswitch.
-python -B "$deps" tests/launch_profiles/replay --require odin/runhost --require odin/modelswitch --forbid odin/cmd --forbid odin/aicli
-package="$(pwd -P)/odin/runhost"
-for mode in none speed; do
-  odin test odin/modelswitch -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/ms-$mode"
-  fixture=$(mktemp -d "$work/profile-fixture.XXXXXXXX")
-  mkdir "$fixture/.raven"
-  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runhost-$mode")
-  # The historical read depends on the existing-only owner lock.
-  store_fixture=$(mktemp -d "$work/lock-fixture.XXXXXXXX")
-  mkdir "$store_fixture/.raven"
-  store_package="$(pwd -P)/odin/runstore"
-  (cd "$store_fixture" && odin test "$store_package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runstore-$mode")
-  odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/noko-$mode"
-  odin build odin/cmd/noko -vet -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/noko-driver-$mode"
-  python -B tests/launch_profiles/check.py "$work/noko-$mode" "$work/noko-driver-$mode"
-  python -B tests/launch_profiles/history_check.py "$work/noko-$mode" "$work/noko-driver-$mode"
-done
-RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/modelswitch/proofs/Modelswitch.lean
-model=odin/modelswitch/profile.qnt
-.raven/raven quint check "$model"
-quint test "$model" --backend rust --match '_run$'
-RAVEN_RUNNER=odin/modelswitch/replay_profile .raven/raven quint test "$model" safe 1000 60 12345
-odin build odin/modelswitch/replay_profile -vet -out:"$work/profile-replay"
-python -B odin/modelswitch/tests/profile_replay_check.py "$work/profile-replay" "$work"
-# Inspection against launch authority: witnesses, Raven safe 1000 60 12345,
-# targeted mutants and the private import probe.
-authority=odin/runhost/profile_authority.qnt
-.raven/raven quint check "$authority"
-quint test "$authority" --backend rust --match '_run$'
-python -B tests/launch_profiles/authority_replay_check.py "$work"
-# Completed earlier runs: view theorem, witnesses, CLI replay and mutants.
-RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/runhost/proofs/ProfileHistory.lean
-history=odin/runhost/profile_history.qnt
-python -B "$deps" tests/launch_profiles/history_replay --require odin/runhost --forbid odin/cmd --forbid odin/aicli
-python -B "$deps" tests/launch_profiles/history_control --require odin/runhost --forbid odin/cmd --forbid odin/aicli
-.raven/raven quint check "$history"
-quint test "$history" --backend rust --match '_run$'
-python -B tests/launch_profiles/history_replay_check.py "$work"
+python -B tests/cli_verification/matrix.py test:launch-profiles
 '''
 
 [tasks."test:model-switch"]
@@ -732,26 +678,17 @@ depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
-work="$RAVEN_RUN_DIR"
-deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/modelswitch --forbid odin/flowrun --forbid odin/runstate --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd
-package="$(pwd -P)/odin/runhost"
-for mode in none speed; do
-  odin test odin/modelswitch -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/modelswitch-$mode"
-  fixture=$(mktemp -d "$work/model-fixture.XXXXXXXX")
-  mkdir "$fixture/.raven"
-  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runhost-$mode")
-  odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/noko-$mode"
-  odin build odin/cmd/noko -vet -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/noko-driver-$mode"
-  python -B odin/runhost/tests/model_check.py "$work/noko-$mode" "$work/noko-driver-$mode"
-done
-RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/modelswitch/proofs/Modelswitch.lean
-model=odin/modelswitch/model.qnt
-.raven/raven quint check "$model"
-quint test "$model" --backend rust --match '_run$'
-RAVEN_RUNNER=odin/modelswitch/replay .raven/raven quint test "$model" safe 1000 60 12345
-odin build odin/modelswitch/replay -vet -out:"$work/modelswitch-replay"
-python -B odin/modelswitch/tests/replay_check.py "$work/modelswitch-replay" "$work"
+python -B tests/cli_verification/matrix.py test:model-switch
+'''
+
+[tasks."verify:cli-matrix"]
+description = "Run the seven CLI verification tasks serially in one Raven run, building the production and driver noko pair once per mode (see docs/migration/noko-cli-build-reuse.md)"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B tests/cli_verification/check.py
+python -B tests/cli_verification/matrix.py matrix
 '''
 
 [tasks."test:tui"]
@@ -1017,32 +954,7 @@ depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
-deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/modelswitch --forbid odin/adapter --forbid odin/flowrun --forbid odin/runhost --forbid odin/cmd --forbid vendor/miko
-python -B "$deps" odin/flowrun --require odin/adapter --forbid odin/runhost --forbid odin/cmd --forbid odin/aicli
-python -B "$deps" odin/runhost --require odin/modelswitch --require odin/adapter --forbid odin/cmd --forbid odin/aicli
-python -B "$deps" tests/durable_routes/consumer --require odin/runhost --require odin/modelswitch --forbid odin/cmd --forbid odin/aicli
-python -B "$deps" tests/durable_routes/replay --require odin/runhost --require odin/modelswitch --forbid odin/cmd --forbid odin/aicli
-work="$RAVEN_RUN_DIR"
-package="$(pwd -P)/odin/runhost"
-mkdir "$work/none" "$work/speed"
-for mode in none speed; do
-  odin build tests/durable_routes/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/$mode/consumer"
-  odin test odin/modelswitch -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode/modelswitch"
-  fixture=$(mktemp -d "$work/durable-fixture.XXXXXXXX")
-  mkdir "$fixture/.raven"
-  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode/runhost")
-  odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/$mode/noko"
-done
-RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove tests/durable_routes/Grants.lean
-model=tests/durable_routes/Grants.qnt
-.raven/raven quint check "$model"
-quint test "$model" --backend rust --match '_run$'
-RAVEN_RUNNER=tests/durable_routes/replay .raven/raven quint test "$model" safe 1000 60 12345
-odin build tests/durable_routes/replay -vet -out:"$work/durable-replay"
-python -B tests/durable_routes/replay_check.py "$work/durable-replay" "$work"
-python -B tests/durable_routes/consumer_check.py "$work/consumer" "$work/none/consumer" "$work/speed/consumer"
-python -B tests/durable_routes/check.py "$work/cli" "$work/none/noko" "$work/speed/noko"
+python -B tests/cli_verification/matrix.py verify:durable-routes
 '''
 
 [tasks."verify:anydoc"]
@@ -1210,46 +1122,7 @@ depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
-work="$RAVEN_RUN_DIR"
-# Pinned to the source before durable plans so a later HEAD never replaces the legacy writer.
-pre_change=e2d16fb06f3cf04b08085436fd4f5672f406fa23
-deps=.agents/skills/odin-package-design/scripts/deps.py
-package="$(pwd -P)/odin/runhost"
-python -B "$deps" odin/runhost --require odin/flowplan --require odin/planhost --require odin/flowplan/local --forbid odin/flowapi --forbid odin/cmd
-python -B "$deps" odin/planhost --forbid odin/runhost --forbid odin/flowplan/local
-python -B "$deps" odin/flowplan/local --forbid odin/runhost --forbid odin/runstate --forbid odin/runstore
-quint=$(command -v quint)
-lean_root=$(mise where github:leanprover/lean4)
-lean=""
-for candidate in "$lean_root/.mise-bins/lean" "$lean_root/bin/lean"; do
-  if [ -x "$candidate" ]; then
-    lean="$candidate"
-    break
-  fi
-done
-if [ -z "$lean" ]; then
-  echo "pinned lean from github:leanprover/lean4 is not installed or not executable under $lean_root" >&2
-  exit 1
-fi
-.raven/raven quint check odin/runhost/durable_plan.qnt
-RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/runhost/proofs/DurablePlan.lean
-python -I -B tests/durable_plan/check_axioms.py "$lean" "$(mktemp -d "$work/durable-axioms.XXXXXXXX")"
-python -I -B tests/durable_plan/check_replay.py "$quint" "$(mktemp -d "$work/durable-replay.XXXXXXXX")"
-for mode in none speed; do
-  odin test odin/flowplan/local -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/local-$mode"
-  fixture=$(mktemp -d "$work/durable-plan-fixture.XXXXXXXX")
-  mkdir "$fixture/.raven"
-  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/durable-$mode")
-  odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/noko-$mode"
-  odin build odin/cmd/noko -vet -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/noko-driver-$mode"
-  legacy_src=$(mktemp -d "$work/legacy-src.XXXXXXXX")
-  git cat-file -e "$pre_change^{commit}"
-  git archive --format=tar -o "$legacy_src.tar" "$pre_change" odin examples
-  tar -x -f "$legacy_src.tar" -C "$legacy_src"
-  ln -s "$(pwd -P)/vendor" "$legacy_src/vendor"
-  (cd "$legacy_src" && odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/noko-legacy-$mode")
-  python -B odin/runhost/tests/durable_plan_check.py "$work/noko-$mode" --driver "$work/noko-driver-$mode" --legacy "$work/noko-legacy-$mode"
-done
+python -B tests/cli_verification/matrix.py verify:durable-plan
 '''
 
 [tasks."verify:run-family"]
@@ -1340,13 +1213,7 @@ depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
-python -B odin/runprogress/check.py
-work="$RAVEN_RUN_DIR"
-for mode in none speed; do
-  odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/rp-noko-$mode"
-  odin build odin/cmd/noko -vet -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/rp-driver-$mode"
-  python -B tests/run_progress/check.py "$work/rp-noko-$mode" "$work/rp-driver-$mode"
-done
+python -B tests/cli_verification/matrix.py verify:run-progress
 '''
 
 [tasks."verify:event-delivery"]
@@ -1674,20 +1541,7 @@ depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
-work="$RAVEN_RUN_DIR"
-deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/flowplan --forbid odin/runhost --forbid odin/runstate --forbid odin/runstore --forbid odin/planhost --forbid odin/cmd --forbid vendor/raven
-python -B "$deps" odin/verification/question_replay --require odin/runhost --require odin/flowplan/local --require vendor/raven/quint-odin --forbid odin/cmd --forbid odin/flowapi
-for mode in none speed; do
-  for pkg in flowplan flowplan/local; do
-    odin test "odin/$pkg" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$(basename "$pkg")-question-$mode"
-  done
-  odin test odin/catalog -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES=catalog.typed_question_definition_is_refused_before_storage -custom-attribute:raven_checked,raven_wrap -out:"$work/catalog-question-$mode"
-  odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/noko-question-$mode"
-  odin build odin/cmd/noko -vet -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/noko-question-driver-$mode"
-  python -B odin/runhost/tests/plan_question_check.py "$work/noko-question-$mode" "$work/noko-question-driver-$mode"
-done
-python -B odin/runhost/plan_question_gate.py
+python -B tests/cli_verification/matrix.py verify:plan-questions
 '''
 
 [tasks."verify:event-occurrence"]
