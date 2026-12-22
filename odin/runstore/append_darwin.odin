@@ -32,7 +32,7 @@ append :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, 
 // reach it through append/recover, which enforce the Recover/Exhausted
 // guards and the takeover recovery fence.
 @(private)
-append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding, sample: rs.Sample, command: rs.Command, record: rs.Record, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Workspace, recovery: bool, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil) -> (result: Commit_Result, successor: Stamp) {
+append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding, sample: rs.Sample, command: rs.Command, record: rs.Record, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Workspace, recovery: bool, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, window: Window_Validate = nil, window_ctx: rawptr = nil) -> (result: Commit_Result, successor: Stamp) {
  result.status.phase = .Validate
  active: ^rs.Workspace
  if owner != nil {active = owner.workspace}
@@ -44,7 +44,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  }
  if reason := validate_owner_binding(owner, token); reason != .None {result.status.reason = reason; return}
  if !cursor_valid(owner, token, i32(posix.getpid()), stamp, current) {result.status.reason = .Stale; return}
- if binding.plan == nil || binding.plan != owner.plan {result.status.reason = .Invalid; return}
+ if binding.plan == nil || binding.plan != owner.plan || (binding.mode == .Window) != (window != nil) {result.status.reason = .Invalid; return}
  if owner.cursor == max(u64) {result.status.reason = .Limit; return}
  if owner.recovery_required && !recovery && !(command.event.op == .Stop && command.event.reason == .Clock_Lost) {result.status.reason = .Invalid; return}
  dir, opened := open_run_directory(owner, token, stamp.identity.run_id)
@@ -56,9 +56,14 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  defer posix.close(posix.FD(source))
  header, selected, valid := validate_selected_once(dir, source, owner.root_device, owner.root_uid, cancel, cancel_ctx)
  if valid != .None {result.status.reason = valid; return}
- if header != current.header {result.status.reason = .Identity_Mismatch; return}
+ if header != current.header || selected.mode != binding.mode {result.status.reason = .Identity_Mismatch; return}
  if reason = compare_head(stamp, selected); reason != .None {result.status.reason = reason; return}
- if reason = validate_append_transition(current, binding, sample, command, record, reader, ctx, scratch); reason != .None {result.status.reason = reason; return}
+ if window != nil {
+  reason = validate_window_transition(current, binding, record, window, window_ctx, scratch)
+ } else {
+  reason = validate_append_transition(current, binding, sample, command, record, reader, ctx, scratch)
+ }
+ if reason != .None {result.status.reason = reason; return}
  meta, ok := fd_metadata(source)
  if !ok {result.status.reason = .IO; return}
  if reason = cleanup_pending(dir, source, owner.root_device, owner.root_uid, owner, token, stamp.identity.run_id, true); reason != .None {

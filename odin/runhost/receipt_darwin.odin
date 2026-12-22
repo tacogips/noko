@@ -68,12 +68,13 @@ receipt_view :: proc(s: ^Session) -> (run_id: u64, terminal: rs.Terminal, ok: bo
 	return s.head.header.identity.run_id, s.head.terminal, true
 }
 
-// An ordinary run rechecks its admitted plan material. A review run has no
-// admitted pin or question plan, so its frozen source must still hash to the
-// committed definition. The host directory and binding bytes are checked alike.
+// An ordinary run rechecks its admitted plan material. A review run and a
+// window run have no admitted pin or question plan, so the frozen source must
+// still hash to the committed definition. The host directory and binding bytes
+// are checked alike.
 @(private)
 receipt_recheck_binding :: proc(s: ^Session) -> bool {
-	if s.review == nil {return recheck_binding(s)}
+	if s.review == nil && !binding_is_window(s.binding_bytes[:]) {return recheck_binding(s)}
 	if s.host_fd < 0 || s.root_fd < 0 {return false}
 	idname := id_hex(s.identity.run_id)
 	hname_arr: [18]u8
@@ -373,10 +374,10 @@ RECEIPT_BYTES :: 8 + BINDING_BYTES + 8 + 32 + 8 + 445 + 32
 encode_receipt :: proc(v: Receipt_Data) -> (out: [RECEIPT_BYTES]u8, ok: bool) {
  binding := v.binding
  chain := v.chain
- h, _, _, valid := decode_binding(binding[:])
+ h, _, _, _, valid := decode_binding_any(binding[:])
  if !valid {
-  // A review run binds its receipt to the review marker. The two decoders
-  // accept disjoint magics, so neither route can read the other's binding.
+  // A review run binds its receipt to the review marker. The decoders accept
+  // disjoint magics, so no route can read another's binding.
   h, _, _, valid = decode_binding_review(binding[:])
  }
  if !valid || v.run_id == 0 || v.run_id != h.identity.run_id || v.revision > rs.MAX_REVISION {return {}, false}

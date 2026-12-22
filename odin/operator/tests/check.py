@@ -100,11 +100,14 @@ ROWS = [
      "binds loopback and serves one immutable graph", "launcher secret on stdin, bearer on each request",
      'noko workflow inspect "$FILE"; noko workflow serve --help'),
     ("durable runs and sessions", "noko.workflow.run.durable", "run with durable saved state",
-     "noko workflow run --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] FILE",
-     ['noko workflow run --store "$ROOT" --run-id 7 GRANT "$FILE"',
+     "noko workflow run --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] FILE"
+     " | noko workflow run --store ROOT --run-id N --durable-window [--max-steps N] [--deadline-ms MS] [GRANT] FILE",
+     ['noko workflow run --store "$ROOT" --run-id 7 --durable-window GRANT "$FILE"',
       'noko workflow run --store "$ROOT" --run-id 7 --authorize-launch --workdir "$WORK" --default-profile claude --profile claude "$CLAUDE" "$PRIVATE" "$FILE"'],
      "creates store state, launches agent steps",
-     "private ROOT; GRANT (one distinct --allow-model needs an explicit base) or PGRANT, never both; the grant seals what later steps may use",
+     "private ROOT; GRANT (one distinct --allow-model needs an explicit base) or PGRANT, never both; the grant seals what later steps may use"
+     "; --durable-window takes the single Claude GRANT, never PGRANT or --allow-model, and no grant for pure plans"
+     "; --durable-window goes right after --run-id, once, and only on run or resume; one local session owns the window; status and cancel by ID take no flag and never launch",
      'noko workflow validate --file "$FILE"; noko workflow run --help'),
     ("durable runs and sessions", "noko.workflow.status", "read a saved run status",
      "noko workflow status --store ROOT --run-id N", ['noko workflow status --store "$ROOT" --run-id 7'],
@@ -121,11 +124,14 @@ ROWS = [
      "records the request in the store", "private ROOT",
      'noko workflow status --store "$ROOT" --run-id 7; noko workflow cancel --help'),
     ("durable runs and sessions", "noko.workflow.resume", "continue saved work",
-     "noko workflow resume --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT]",
-     ['noko workflow resume --store "$ROOT" --run-id 7 GRANT',
+     "noko workflow resume --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT]"
+     " | noko workflow resume --store ROOT --run-id N --durable-window [GRANT]",
+     ['noko workflow resume --store "$ROOT" --run-id 7 --durable-window GRANT',
       'noko workflow resume --store "$ROOT" --run-id 7 --authorize-launch --workdir "$WORK" --default-profile claude --profile claude "$CLAUDE" "$PRIVATE"'],
      "may write the store and launch agent steps in a new process; same run, journal and prior outputs",
-     "private ROOT; repeat the entire matching GRANT or PGRANT to launch",
+     "private ROOT; repeat the entire matching GRANT or PGRANT to launch"
+     "; --durable-window needs fresh matching single GRANT to launch, none for grant-free recovery, never PGRANT"
+     "; --durable-window goes right after --run-id, once, and only on run or resume; one local session owns the window; status and cancel by ID take no flag and never launch",
      'noko workflow status --store "$ROOT" --run-id 7; noko workflow resume --help'),
     ("durable runs and sessions", "noko.workflow.model.inspect",
      "read sealed models or profiles, desired versus last dispatched, and history",

@@ -85,6 +85,11 @@ verb_operation :: proc(verb: string) -> (Operation, bool) {
 }
 
 parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
+	// The durable window flag is claimed here (window_admit.odin). It is the
+	// only hook, and the rewritten tail comes back through this same parser.
+	if win, win_kind, taken := parse_window_flag(verb, tail); taken {
+		return win, win_kind
+	}
 	if verb == "continue" {
 		return parse_continue_request(tail)
 	}

@@ -10,13 +10,14 @@ import "core:sys/posix"
 Binding :: struct {
  plan: ^fr.Plan,
  identity: rs.Identity,
+ mode: Image_Mode, // must equal the version of the selected image
 }
 
 // Rebuild exposes a cursor only after the selected image, replay, owner and
 // directory bindings have all been checked. The host retains the plan and both
 // workspaces unchanged for the cursor lifetime.
 rebuild :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (head: ^rs.Workspace, stamp: Stamp, status: Status) {
- return rebuild_core(owner, token, expected, binding, checkpoint_revision, checkpoint, reader, ctx, a, b, cancel, cancel_ctx, nil)
+ return rebuild_core(owner, token, expected, binding, checkpoint_revision, checkpoint, reader, ctx, a, b, cancel, cancel_ctx, nil, nil, nil)
 }
 
 // Reopen a derived journal. The seed is replayed through the same checked
@@ -24,11 +25,14 @@ rebuild :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding
 // seed input is borrowed for the call only.
 rebuild_derived :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding, seed: rs.Seed, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (head: ^rs.Workspace, stamp: Stamp, status: Status) {
  checked := seed
- return rebuild_core(owner, token, expected, binding, checkpoint_revision, checkpoint, reader, ctx, a, b, cancel, cancel_ctx, &checked)
+ return rebuild_core(owner, token, expected, binding, checkpoint_revision, checkpoint, reader, ctx, a, b, cancel, cancel_ctx, &checked, nil, nil)
 }
 
+// Shared by rebuild, rebuild_derived and window_rebuild. A normal binding has
+// no window fold and a window binding must bring one. Window journals never mix
+// with derived or monitored ones. The selected image version has to agree.
 @(private)
-rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check, cancel_ctx: rawptr, seed: ^rs.Seed) -> (head: ^rs.Workspace, stamp: Stamp, status: Status) {
+rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check, cancel_ctx: rawptr, seed: ^rs.Seed, window: Window_Replay, window_ctx: rawptr) -> (head: ^rs.Workspace, stamp: Stamp, status: Status) {
  status.phase = .Read
  active: ^rs.Workspace
  if owner != nil {active = owner.workspace}
@@ -42,7 +46,11 @@ rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Bi
  if reason := validate_owner_binding(owner, token); reason != .None {status.reason = reason; return}
  invalidate_cursor(owner)
  retired = true
- if a == nil || b == nil || a == b || binding.plan == nil || binding.identity != expected.identity {
+ if a == nil || b == nil || a == b || binding.plan == nil || binding.identity != expected.identity || (binding.mode == .Window) != (window != nil) {
+  status.reason = .Invalid; return
+ }
+ // Mixed modes are refused before the store is read.
+ if (seed != nil && (binding.mode == .Window || expected.monitored)) || (binding.mode == .Window && expected.monitored) {
   status.reason = .Invalid; return
  }
  dir, opened := open_run_directory(owner, token, expected.identity.run_id)
@@ -55,13 +63,13 @@ rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Bi
  status.phase = .Validate
  header, selected, valid := validate_selected(dir, fd, owner.root_device, owner.root_uid, checkpoint_revision, checkpoint, cancel, cancel_ctx)
  if valid != .None {status.reason = valid; return}
- if header != expected {status.reason = .Identity_Mismatch; return}
+ if header != expected || selected.mode != binding.mode {status.reason = .Identity_Mismatch; return}
  // No cursor can be installed once the sequence is exhausted. Avoid calling
  // the result reader or replaying a journal whose head cannot be exposed.
  if owner.cursor == max(u64) {status.reason = .Limit; return}
  meta, ok := fd_metadata(fd)
  if !ok {status.reason = .IO; return}
- candidate, summary, replayed := replay_stream(fd, meta.size, expected, binding.plan, checkpoint_revision, checkpoint, native_transfer, reader, ctx, a, b, cancel, cancel_ctx, seed)
+ candidate, summary, replayed := replay_stream(fd, meta.size, expected, binding.plan, checkpoint_revision, checkpoint, native_transfer, reader, ctx, a, b, cancel, cancel_ctx, seed, window, window_ctx)
  if replayed != .None {status.reason = replayed; return}
  if summary != selected {status.reason = .Corrupt; return}
  if reason = validate_owner_binding(owner, token); reason != .None {status.reason = reason; return}

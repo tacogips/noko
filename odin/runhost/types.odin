@@ -104,6 +104,9 @@ Request :: struct {
 	profile:       ms.Profile_ID, // Model_Set: --profile ID
 	// Run only. Zero value means no stall policy was requested.
 	progress:      Progress_Request,
+	// Run and Resume only. Selects the durable window mode (window_admit.odin).
+	// Never combined with a progress policy.
+	durable_window: bool,
 }
 
 Parse_Kind :: enum u8 {

@@ -48,7 +48,7 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  if reason != .None {result.status.reason = reason; return}
  open := true
  defer if open {posix.close(posix.FD(fd))}
- summary, staged := stage_initial(fd, header, native_transfer)
+ summary, staged := stage_initial(fd, header, native_transfer, binding.mode)
  if staged != .None {result.status.reason = staged; return}
  result.revision, result.digest = summary.revision, summary.digest
  result.status.phase = .Sync

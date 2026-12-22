@@ -14,6 +14,8 @@ Replay_Stream_Ctx :: struct {
 	transfer: Transfer,
 	plan: ^fr.Plan,
 	header: rs.Header,
+	mode: Image_Mode,
+	pin: Window_Pin,
 	final_revision: u64,
 	next_rev: u64,
 	prior: Digest,
@@ -34,21 +36,25 @@ replay_stream_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, st
 	frame: [FRAME_BYTES]u8
 	offset := u64(HEADER_BYTES)+(c.next_rev-2)*FRAME_BYTES
 	if _, r := transfer_all_checked(c.fd, frame[:], offset, false, c.transfer); r != .None {c.reason = r; return {}, nil, .Failed}
-	next, good := verify_frame_envelope(frame[:], c.prior)
+	next, rec, good := scan_frame(frame[:], c.prior, c.header, c.next_rev, c.mode, &c.pin)
 	if !good {c.reason = .Corrupt; return {}, nil, .Failed}
-	rec, decoded := read_record_body(frame[14:1056])
-	if !decoded || rec.identity != c.header.identity || rec.expected != c.next_rev-1 || rec.revision != c.next_rev || !canonical_record_slots(rec, c.header, c.next_rev) {c.reason = .Corrupt; return {}, nil, .Failed}
 	c.prior = next
 	c.next_rev += 1
 	if rec.event.op == .Complete && rec.event.outcome == .Success && fr.plan_node_kind(c.plan, rec.event.key.ticket.step) == .Agent {
-		if rec.closed_count != 1 || rec.closed[0].ticket != rec.event.key.ticket || rec.closed[0].attempt != rec.event.key.attempt || rec.closed[0].disposition != .Success || rec.closed[0].output.size > len(c.buffer) {c.reason = .Corrupt; return {}, nil, .Failed}
+		// The decisive closure of a canonical overflow carries the evidence.
+		// Otherwise the one matching Success closure does.
+		at, overflow := 0, false
+		if c.mode == .Window {at, overflow = window_overflow_closure(rec, c.header, rec.revision, c.pin)}
+		if !overflow && (rec.closed_count != 1 || rec.closed[0].ticket != rec.event.key.ticket || rec.closed[0].attempt != rec.event.key.attempt || rec.closed[0].disposition != .Success) {c.reason = .Corrupt; return {}, nil, .Failed}
+		evidence := rec.closed[at].output
+		if evidence.size == 0 || evidence.size > len(c.buffer) {c.reason = .Corrupt; return {}, nil, .Failed}
 		if c.reader == nil {c.reason = .Missing_Result; return {}, nil, .Failed}
 		mem.zero_explicit(raw_data(c.buffer[:]), len(c.buffer))
-		n, rstatus := c.reader(c.rctx, rec.event.key, rec.closed[0].output, c.buffer[:])
+		n, rstatus := c.reader(c.rctx, rec.event.key, evidence, c.buffer[:])
 		if rstatus != .None {c.reason = rstatus; return {}, nil, .Failed}
-		if n < 0 || n != int(rec.closed[0].output.size) || n > len(c.buffer) {c.reason = .Bad_Result; return {}, nil, .Failed}
+		if n < 0 || n != int(evidence.size) || n > len(c.buffer) {c.reason = .Bad_Result; return {}, nil, .Failed}
 		payload = c.buffer[:n]
-		if !fr.text_valid(payload) || hash_bytes(payload) != rec.closed[0].output.hash {c.reason = .Bad_Result; return {}, nil, .Failed}
+		if !fr.text_valid(payload) || hash_bytes(payload) != evidence.hash {c.reason = .Bad_Result; return {}, nil, .Failed}
 	}
 	return rec, payload, .Next
 }
@@ -56,7 +62,7 @@ replay_stream_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, st
 // Replay the pinned image with bounded memory. The caller must verify the
 // descriptor, its name and its size before and after this operation.
 @(private)
-replay_stream :: proc(fd: i32, size: u64, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, transfer: Transfer, read_result: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, seed: ^rs.Seed = nil) -> (head: ^rs.Workspace, summary: Summary, reason: Reason) {
+replay_stream :: proc(fd: i32, size: u64, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, transfer: Transfer, read_result: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, seed: ^rs.Seed = nil, window: Window_Replay = nil, window_ctx: rawptr = nil) -> (head: ^rs.Workspace, summary: Summary, reason: Reason) {
  if a == nil || b == nil || a == b {return nil, {}, .Invalid}
  defer if reason != .None {
   mem.zero_explicit(a, size_of(rs.Workspace))
@@ -65,25 +71,34 @@ replay_stream :: proc(fd: i32, size: u64, expected: rs.Header, plan: ^fr.Plan, c
  header, info, validation := validate_stream_prefixes_checked(fd, size, checkpoint_revision, checkpoint, 0, nil, 0, nil, transfer, cancel, cancel_ctx)
  if validation != .None {return nil, {}, validation}
  if header != expected {return nil, {}, .Identity_Mismatch}
+ // A window image is never folded by the normal runstate rules, and a normal
+ // image never by a window fold. The caller must pick the matching entry.
+ if info.mode == .Window && window == nil {return nil, {}, .Unsupported}
+ if info.mode == .Normal && window != nil {return nil, {}, .Invalid}
+ if seed != nil && (window != nil || header.monitored) {return nil, {}, .Invalid}
  hbytes: [HEADER_BYTES]u8
  if _, r := transfer_all_checked(fd, hbytes[:], 0, false, transfer); r != .None {return nil, {}, r}
- reread, ok := decode_header(hbytes[:])
- if !ok || reread != header {return nil, {}, .Corrupt}
+ reread, reread_mode, ok := decode_image_header(hbytes[:])
+ if !ok || reread != header || reread_mode != info.mode {return nil, {}, .Corrupt}
  prior: Digest
  copy(prior[:], hbytes[112:])
  stream := Replay_Stream_Ctx{
 	fd = fd, size = size, transfer = transfer, plan = plan, header = header,
+	mode = info.mode, pin = window_pin_start(info.mode),
 	final_revision = info.revision, next_rev = 2, prior = prior,
 	reader = read_result, rctx = ctx, cancel = cancel, cancel_ctx = cancel_ctx,
  }
  defer mem.zero_explicit(raw_data(stream.buffer[:]), len(stream.buffer))
  candidate: ^rs.Workspace
  replay_ok: bool
- if seed == nil {
+ if info.mode == .Window {
+  candidate, replay_ok = window(window_ctx, a, b, plan, header, expected.identity, info.revision, replay_stream_read, &stream)
+ } else if seed == nil {
   candidate, replay_ok = rs.rebuild(a, b, plan, header, expected.identity, info.revision, replay_stream_read, &stream)
  } else {
   candidate, replay_ok = rs.rebuild_derived(a, b, plan, header, seed^, expected.identity, info.revision, replay_stream_read, &stream)
  }
+ if replay_ok && candidate != a && candidate != b {replay_ok = false}
  if !replay_ok {
   if stream.reason != .None {return nil, {}, stream.reason}
   return nil, {}, .Corrupt

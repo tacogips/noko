@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:durable-window"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -1571,4 +1571,49 @@ for mode in none speed; do
 done
 # Real executables over real private stores, private pipes and ephemeral loopback sockets.
 python -B tests/service_generation/check.py "$work/none/noko" "$work/speed/noko"
+'''
+
+[tasks."verify:durable-window"]
+description = "Verify the durable window host: counted window unit tests in runstate, runhost, runstore and flowplan/local, every package test in debug and speed with fatal bad memory, the package boundaries, the compiled Window.lean proof with its axiom audit, the real Quint and replay model check with mutants, and the plain and driver noko binaries in debug and speed through the CLI, staged result and crash cut checks (independent review remains open, see docs/migration/noko-window-durable.md)"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+work="$RAVEN_RUN_DIR"
+test -f odin/runstate/window.odin
+test -f odin/runstate/window_test.odin
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstore --require odin/runstate --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
+# Counted window tests of all four packages, found by scanning the sources.
+python -B tests/durable_window/unit_check.py "$work/window-unit"
+# Every test of the touched packages again, so the new files cannot disturb the old ones.
+for mode in none speed; do
+  odin test odin/runstate -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runstate-$mode"
+  odin test odin/flowplan/local -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/local-$mode"
+  for name in runstore runhost; do
+    package="$(pwd -P)/odin/$name"
+    fixture=$(mktemp -d "$work/$name-fixture.XXXXXXXX")
+    mkdir "$fixture/.raven"
+    (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$name-$mode")
+  done
+done
+# Compiled proof with the existing audit rule, no sorry, admit, extra axiom or native_decide.
+proof=odin/runstate/proofs/Window.lean
+if sed 's/--.*//' "$proof" | grep -Eq '\b(sorry|admit|axiom|native_decide)\b'; then echo "Window.lean has an unproved or extra axiom" >&2; exit 1; fi
+.raven/raven lean prove "$proof" > "$work/window-lean.log" 2>&1 || { cat "$work/window-lean.log"; exit 1; }
+cat "$work/window-lean.log"
+grep -Eq 'axiom audit ok: .*\([0-9]+ declarations, [1-9][0-9]* theorems?, only propext/Classical.choice/Quot.sound\)' "$work/window-lean.log"
+# Independent Quint, production replay, negative controls and mutants.
+python -B tests/durable_window/model_check.py
+# Production binaries without any staging flag, then the same pair for both CLI checks.
+mkdir "$work/debug" "$work/speed" "$work/driver-debug" "$work/driver-speed"
+odin build odin/cmd/noko -vet -vet-packages:main,tui -debug -out:"$work/debug/noko"
+odin build odin/cmd/noko -vet -vet-packages:main,tui -o:speed -out:"$work/speed/noko"
+python -B tests/durable_window/cli_check.py "$work/debug/noko" "$work/speed/noko"
+python -B tests/durable_window/staged_check.py "$work/debug/noko" "$work/speed/noko"
+# Separate fault pair with the test driver.
+odin build odin/cmd/noko -vet -vet-packages:main,tui -debug -define:RUNHOST_DRIVER=true -out:"$work/driver-debug/noko"
+odin build odin/cmd/noko -vet -vet-packages:main,tui -o:speed -define:RUNHOST_DRIVER=true -out:"$work/driver-speed/noko"
+python -B tests/durable_window/fault_check.py "$work/driver-debug/noko" "$work/driver-speed/noko"
 '''

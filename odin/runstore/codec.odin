@@ -27,9 +27,21 @@ hash_bytes :: proc (data: []u8) -> Digest {
 
 // Encode only validated metadata in the exact version-one wire layout.
 encode_header :: proc (h: rs.Header) -> (out: [HEADER_BYTES]u8, ok: bool) {
+	return encode_header_version(h, IMAGE_VERSION_NORMAL)
+}
+
+// The version is part of the hashed header bytes. The caller names the image
+// version, one of the two in window_image.odin. A monitored header is a normal
+// image written as HEADER_VERSION_MONITORED and is never a window image.
+@(private)
+encode_header_version :: proc (h: rs.Header, version: u16) -> (out: [HEADER_BYTES]u8, ok: bool) {
 	if !rs.header_valid(h) {return {}, false}
+	if version != IMAGE_VERSION_NORMAL && version != IMAGE_VERSION_WINDOW {return {}, false}
+	if h.monitored && version != IMAGE_VERSION_NORMAL {return {}, false}
 	copy(out[0:8], transmute([]u8)string("NOKORUN1"))
-	put_le(out[8:10], h.monitored ? HEADER_VERSION_MONITORED : 1)
+	wire := u64(version)
+	if h.monitored {wire = HEADER_VERSION_MONITORED}
+	put_le(out[8:10], wire)
 	put_le(out[10:12], FRAME_BYTES)
 	put_le(out[12:20], h.identity.run_id)
 	for b, i in h.identity.definition {out[20+i] = b}
@@ -45,8 +57,16 @@ encode_header :: proc (h: rs.Header) -> (out: [HEADER_BYTES]u8, ok: bool) {
 
 // No partial header escapes on failure.
 decode_header :: proc (bytes: []u8) -> (h: rs.Header, ok: bool) {
+	if len(bytes) != HEADER_BYTES || get_le(bytes[8:10]) == u64(IMAGE_VERSION_WINDOW) {return {}, false}
+	return decode_header_any(bytes)
+}
+
+// Accepts exactly the known versions. Callers read the version separately.
+@(private)
+decode_header_any :: proc (bytes: []u8) -> (h: rs.Header, ok: bool) {
 	if len(bytes) != HEADER_BYTES || string(bytes[:8]) != "NOKORUN1" ||
-	   (get_le(bytes[8:10]) != 1 && get_le(bytes[8:10]) != HEADER_VERSION_MONITORED) ||
+	   (get_le(bytes[8:10]) != u64(IMAGE_VERSION_NORMAL) && get_le(bytes[8:10]) != HEADER_VERSION_MONITORED &&
+	    get_le(bytes[8:10]) != u64(IMAGE_VERSION_WINDOW)) ||
 	   get_le(bytes[10:12]) != FRAME_BYTES {return {}, false}
 	digest := hash_bytes(bytes[:112])
 	for b, i in digest {if b != bytes[112+i] {return {}, false}}
@@ -86,8 +106,14 @@ decode_seal :: proc (bytes: []u8, physical_size: u64) -> (revision: u64, digest:
 // Check the envelope and chain digest before any record body is interpreted.
 // Semantic validation and replay remain mandatory after this check.
 verify_frame_envelope :: proc (frame: []u8, previous: Digest) -> (digest: Digest, ok: bool) {
+	return verify_frame_version(frame, previous, IMAGE_VERSION_NORMAL)
+}
+
+// The frame version must equal the header version of the same image.
+@(private)
+verify_frame_version :: proc (frame: []u8, previous: Digest, version: u16) -> (digest: Digest, ok: bool) {
 	if len(frame) != FRAME_BYTES || string(frame[:8]) != "NOKOREC1" ||
-	   get_le(frame[8:10]) != 1 || get_le(frame[10:12]) != 1042 ||
+	   get_le(frame[8:10]) != u64(version) || get_le(frame[10:12]) != 1042 ||
 	   get_le(frame[12:14]) != 0 {return {}, false}
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
@@ -102,10 +128,10 @@ verify_frame_envelope :: proc (frame: []u8, previous: Digest) -> (digest: Digest
 // This constructs only the envelope. Callers must first establish that the
 // body is the canonical encoding of a validated runstate record.
 @(private)
-encode_frame_envelope :: proc (body: []u8, previous: Digest) -> (frame: [FRAME_BYTES]u8, digest: Digest, ok: bool) {
-	if len(body) != 1042 {return {}, {}, false}
+encode_frame_envelope :: proc (body: []u8, previous: Digest, version: u16 = IMAGE_VERSION_NORMAL) -> (frame: [FRAME_BYTES]u8, digest: Digest, ok: bool) {
+	if len(body) != 1042 || (version != IMAGE_VERSION_NORMAL && version != IMAGE_VERSION_WINDOW) {return {}, {}, false}
 	copy(frame[:8], transmute([]u8)string("NOKOREC1"))
-	put_le(frame[8:10], 1)
+	put_le(frame[8:10], u64(version))
 	put_le(frame[10:12], 1042)
 	copy(frame[14:1056], body)
 	ctx: sha2.Context_256

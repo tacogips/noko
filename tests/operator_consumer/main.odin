@@ -294,6 +294,26 @@ main :: proc() {
 	}
 	short, short_ok := operator.render_root(buf[:size - 1])
 	expect(!short_ok && len(short) == 0, "one byte short must publish nothing")
+	// The window form is always discovered, on the existing run and resume
+	// entries, with its example and limits from the registry.
+	flag := "--durable-window"
+	expect(strings.contains(string(out), flag), "window flag must be in the index")
+	for id in ([]string{"noko.workflow.run.durable", "noko.workflow.resume"}) {
+		ent, found := operator.lookup(id)
+		expect(found, "%q missing", id)
+		expect(strings.contains(ent.syntax, flag), "window syntax of %q", id)
+		expect(strings.contains(ent.example, flag), "window example of %q", id)
+		expect(strings.contains(ent.syntax, "[GRANT [--allow-model NAME] | PGRANT]"), "existing form of %q kept", id)
+		expect(strings.contains(ent.example2, "--default-profile"), "profile example of %q kept", id)
+		expect(strings.contains(ent.syntax, "--run-id N --durable-window"), "flag position of %q", id)
+		expect(strings.contains(ent.example, "--run-id 7 --durable-window GRANT"), "example of %q", id)
+		expect(strings.contains(ent.condition, "never PGRANT") && strings.contains(ent.condition, "status and cancel by ID take no flag"), "ownership of %q", id)
+		expect(strings.contains(ent.limit, "capacity 1 or 2") || strings.contains(ent.limit, "reopens the pinned source by ID"), "limits of %q", id)
+	}
+	for id in ([]string{"noko.workflow.status", "noko.workflow.cancel"}) {
+		ent, found := operator.lookup(id)
+		expect(found && !strings.contains(ent.syntax, flag), "%q must not take the flag", id)
+	}
 	if failed {
 		os.exit(1)
 	}

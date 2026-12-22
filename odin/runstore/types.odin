@@ -47,6 +47,7 @@ Summary :: struct {
 	revision: u64,
 	digest: Digest,
 	terminal: rs.Terminal,
+	mode: Image_Mode, // the image version, normal unless the header says window
 }
 
 // The coordinator serializes all use. Tokens and cursors never cross processes.

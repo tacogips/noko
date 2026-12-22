@@ -37,7 +37,10 @@ rerun_and_lineage_are_appended_with_their_own_groups_and_authority :: proc(t: ^t
 	resume, resume_ok := lookup("noko.workflow.resume")
 	testing.expect(t, resume_ok && int(resume.op) == 11 && resume.grant == .Store_Launch)
 	run, run_ok := lookup("noko.workflow.run.durable")
-	testing.expect(t, run_ok && int(run.op) == 6 && run.syntax == "noko workflow run --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] FILE")
+	testing.expect(t, run_ok && int(run.op) == 6)
+	// The plain form is unchanged and the durable window form follows it.
+	testing.expect_value(t, run.syntax, "noko workflow run --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] FILE" +
+		" | noko workflow run --store ROOT --run-id N --durable-window [--max-steps N] [--deadline-ms MS] [GRANT] FILE")
 	buf: [ROOT_BUF_CAP]u8
 	out, ok := render_root(buf[:])
 	testing.expect(t, ok)

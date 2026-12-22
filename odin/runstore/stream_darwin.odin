@@ -21,8 +21,9 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
  if size < HEADER_BYTES+SEAL_BYTES || size > MAX_IMAGE_BYTES {return {}, {}, .Corrupt}
  hbytes: [HEADER_BYTES]u8
  if _, r := transfer_all_checked(fd, hbytes[:], 0, false, transfer); r != .None {return {}, {}, r}
- h, valid := decode_header(hbytes[:])
+ h, mode, valid := decode_image_header(hbytes[:])
  if !valid {return {}, {}, .Corrupt}
+ pin := window_pin_start(mode)
  seal: [SEAL_BYTES]u8
  if _, r := transfer_all_checked(fd, seal[:], size-SEAL_BYTES, false, transfer); r != .None {return {}, {}, r}
  revision, sealed, valid_seal := decode_seal(seal[:], size)
@@ -41,12 +42,9 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
   if cancel != nil && cancel(cancel_ctx) {return {}, {}, .Cancelled}
   offset := u64(HEADER_BYTES)+(rev-2)*FRAME_BYTES
   if _, r := transfer_all_checked(fd, frame[:], offset, false, transfer); r != .None {return {}, {}, r}
-  next, good := verify_frame_envelope(frame[:], digest)
-  if !good {return {}, {}, .Corrupt}
-  record, decoded := read_record_body(frame[14:1056])
-  if !decoded || record.identity != h.identity || record.expected != rev-1 || record.revision != rev || terminal || !canonical_record_slots(record, h, rev) {return {}, {}, .Corrupt}
+  next, record, good := scan_frame(frame[:], digest, h, rev, mode, &pin)
+  if !good || terminal {return {}, {}, .Corrupt}
   if record.terminal.cause != .None {
-   if !canonical_terminal(record.terminal, h, rev) {return {}, {}, .Corrupt}
    terminal = true
    terminal_metadata = record.terminal
   }
@@ -62,5 +60,5 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
  // chain that subsequently fails the seal or another frame check.
  if first != nil && first_revision >= 1 && first_revision <= revision {first^ = first_value}
  if second != nil && second_revision >= 1 && second_revision <= revision {second^ = second_value}
- return h, {identity = h.identity, revision = revision, digest = digest, terminal = terminal_metadata}, .None
+ return h, {identity = h.identity, revision = revision, digest = digest, terminal = terminal_metadata, mode = mode}, .None
 }

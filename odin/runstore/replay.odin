@@ -56,6 +56,8 @@ replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fr.Plan, checkpoint
  header, info, valid := validate_image_envelope(data, checkpoint_revision, checkpoint)
  if !valid {return nil, {}, .Corrupt}
  if header != expected {return nil, {}, .Identity_Mismatch}
+ // The in-memory reader has no window fold. Use the streaming window entry.
+ if info.mode == .Window {return nil, {}, .Unsupported}
  stream := Replay_Image_Ctx{
 	data = data, plan = plan, header = header, final_revision = info.revision,
 	next_rev = 2, reader = read_result, rctx = ctx,

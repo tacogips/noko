@@ -798,3 +798,73 @@ events_leaves_are_offline_store_operations_after_every_earlier_id :: proc(t: ^te
 		}
 	}
 }
+
+// The window overlay extends only durable run and resume. Every other entry
+// passes through unchanged and the stable IDs and ordinals stay put.
+@(test)
+window_overlay_extends_only_run_and_resume :: proc(t: ^testing.T) {
+	for i in 0 ..< len(Operation) {
+		op := Operation(i)
+		if op >= .Document_Detect && op <= .Document_Convert {
+			continue
+		}
+		base := TABLE[op]
+		got := with_window(base)
+		extended := op == .Workflow_Run_Durable || op == .Workflow_Resume
+		testing.expectf(t, (got != base) == extended, "%s overlay", base.id)
+		testing.expect_value(t, got.op, base.op)
+		testing.expect_value(t, got.id, base.id)
+		testing.expect_value(t, got.group, base.group)
+		testing.expect_value(t, got.effect, base.effect)
+		testing.expect_value(t, got.grant, base.grant)
+	}
+	testing.expect_value(t, int(Operation.Workflow_Run_Durable), 6)
+	testing.expect_value(t, int(Operation.Memory), 78)
+}
+
+@(test)
+window_overlay_states_usage_ownership_and_limits :: proc(t: ^testing.T) {
+	run := with_window(TABLE[.Workflow_Run_Durable])
+	resume := with_window(TABLE[.Workflow_Resume])
+	// Existing forms stay, with the flag only right after --run-id N.
+	testing.expect(t, strings.contains(run.syntax, RUN_DURABLE_SYNTAX))
+	testing.expect(t, strings.contains(run.syntax, "--run-id N --durable-window [--max-steps N] [--deadline-ms MS] [GRANT] FILE"))
+	testing.expect(t, strings.contains(resume.syntax, RESUME_SYNTAX))
+	testing.expect(t, strings.contains(resume.syntax, "--run-id N --durable-window [GRANT]"))
+	testing.expect(t, strings.contains(run.example, "--run-id 7 --durable-window GRANT"))
+	testing.expect(t, strings.contains(resume.example, "--run-id 7 --durable-window GRANT"))
+	testing.expect_value(t, run.example2, TABLE[.Workflow_Run_Durable].example2)
+	testing.expect_value(t, resume.example2, TABLE[.Workflow_Resume].example2)
+	for e in ([]Entry{run, resume}) {
+		testing.expect(t, strings.contains(e.condition, "never PGRANT"))
+		testing.expect(t, strings.contains(e.condition, "status and cancel by ID take no flag and never launch"))
+		testing.expect(t, strings.contains(e.condition, "once, and only on run or resume"))
+		testing.expect(t, strings.contains(e.limit, "run id N is a positive decimal"))
+	}
+	testing.expect(t, strings.contains(run.limit, "0 to 254 items") && strings.contains(run.limit, "capacity 1 or 2") && strings.contains(run.limit, "4096 bytes per item") && strings.contains(run.limit, "1 MiB"))
+	testing.expect(t, strings.contains(resume.limit, "no FILE or overrides") && strings.contains(resume.limit, "reopens the pinned source by ID"))
+	testing.expect(t, strings.contains(resume.condition, "fresh matching single GRANT"))
+	// Status and cancel never gain the flag.
+	for id in ([]string{"noko.workflow.status", "noko.workflow.cancel"}) {
+		e, ok := lookup(id)
+		testing.expect(t, ok && !strings.contains(e.syntax, "--durable-window") && !strings.contains(e.example, "--durable-window"))
+	}
+}
+
+// Every build lists the flag in the registry, the rendered index and the
+// operation block.
+@(test)
+window_discovery_is_always_listed :: proc(t: ^testing.T) {
+	buf: [ROOT_BUF_CAP]u8
+	out, ok := render_root(buf[:])
+	testing.expect(t, ok)
+	testing.expect(t, strings.contains(string(out), "--durable-window"))
+	for id in ([]string{"noko.workflow.run.durable", "noko.workflow.resume"}) {
+		e, found := lookup(id)
+		testing.expect(t, found)
+		testing.expect(t, strings.contains(e.syntax, "--durable-window"))
+		block, block_ok := render_operation(id, buf[:])
+		testing.expect(t, block_ok)
+		testing.expect(t, strings.contains(string(block), "--durable-window"))
+	}
+}

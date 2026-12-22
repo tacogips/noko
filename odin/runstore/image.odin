@@ -9,25 +9,22 @@ import fr "../flowrun"
 @(private)
 validate_image_envelope :: proc(data: []u8, checkpoint_revision: u64, checkpoint: Digest) -> (header: rs.Header, summary: Summary, ok: bool) {
 	if len(data) < HEADER_BYTES+SEAL_BYTES || len(data) > MAX_IMAGE_BYTES {return {}, {}, false}
-	h, valid := decode_header(data[:HEADER_BYTES])
+	h, mode, valid := decode_image_header(data[:HEADER_BYTES])
 	if !valid {return {}, {}, false}
 	revision, sealed, seal_valid := decode_seal(data[len(data)-SEAL_BYTES:], u64(len(data)))
 	if !seal_valid || checkpoint_revision > revision {return {}, {}, false}
 	digest: Digest
 	terminal := false
 	terminal_metadata: rs.Terminal
+	pin := window_pin_start(mode)
 	copy(digest[:], data[112:144])
 	if checkpoint_revision == 1 && digest != checkpoint {return {}, {}, false}
 	for rev in u64(2)..=revision {
 		offset := HEADER_BYTES + int(rev-2)*FRAME_BYTES
 		frame := data[offset:offset+FRAME_BYTES]
-		next, good := verify_frame_envelope(frame, digest)
-		if !good {return {}, {}, false}
-		record, decoded := read_record_body(frame[14:1056])
-		if !decoded || record.identity != h.identity || record.expected != rev-1 || record.revision != rev {return {}, {}, false}
-		if terminal || !canonical_record_slots(record, h, rev) {return {}, {}, false}
+		next, record, good := scan_frame(frame, digest, h, rev, mode, &pin)
+		if !good || terminal {return {}, {}, false}
 		if record.terminal.cause != .None {
-			if !canonical_terminal(record.terminal, h, rev) {return {}, {}, false}
 			terminal = true
 			terminal_metadata = record.terminal
 		}
@@ -36,20 +33,21 @@ validate_image_envelope :: proc(data: []u8, checkpoint_revision: u64, checkpoint
 	}
 	if digest != sealed {return {}, {}, false}
 	if revision == rs.MAX_REVISION && !terminal {return {}, {}, false}
-	return h, {identity = h.identity, revision = revision, digest = digest, terminal = terminal_metadata}, true
+	return h, {identity = h.identity, revision = revision, digest = digest, terminal = terminal_metadata, mode = mode}, true
 }
 
 @(private)
-canonical_key :: proc "contextless" (key: rs.Key, header: rs.Header, revision: u64) -> bool {
+canonical_key :: proc "contextless" (key: rs.Key, header: rs.Header, revision: u64, pin: Window_Pin = {}) -> bool {
 	t := key.ticket
-	return key.identity == header.identity && t.run_id == header.identity.run_id &&
-	       t.serial > 0 && t.serial <= header.limit && t.step < fr.MAX_STEPS &&
-	       ((t.wave == 0 && t.item == 0) || (t.wave > 0 && t.wave < t.serial && t.item < 8)) &&
-	       key.attempt > 0 && key.attempt <= 2*(revision-1)
+	common := key.identity == header.identity && t.run_id == header.identity.run_id &&
+	          t.serial > 0 && t.serial <= header.limit && t.step < fr.MAX_STEPS &&
+	          key.attempt > 0 && key.attempt <= 2*(revision-1)
+	if pin.window {return common && window_key_ok(key, pin)}
+	return common && ((t.wave == 0 && t.item == 0) || (t.wave > 0 && t.wave < t.serial && t.item < 8))
 }
 
 @(private)
-canonical_terminal :: proc "contextless" (terminal: rs.Terminal, header: rs.Header, revision: u64) -> bool {
+canonical_terminal :: proc "contextless" (terminal: rs.Terminal, header: rs.Header, revision: u64, pin: Window_Pin = {}) -> bool {
 	if terminal.identity != header.identity || terminal.revision != revision ||
 	   terminal.used > header.limit || terminal.highest_attempt > 2*(revision-1) {return false}
 	if terminal.sink.size > fr.MAX_JOINED_BYTES ||
@@ -58,11 +56,11 @@ canonical_terminal :: proc "contextless" (terminal: rs.Terminal, header: rs.Head
 	if terminal.cause == .Succeeded && (terminal.sink.size == 0 || terminal.sink.hash == ([32]u8{})) {return false}
 	if terminal.cause == .Succeeded && (terminal.decisive == (rs.Key{}) || terminal.uncertain_count != 0) {return false}
 	if terminal.decisive != (rs.Key{}) &&
-	   (!canonical_key(terminal.decisive, header, revision) ||
+	   (!canonical_key(terminal.decisive, header, revision, pin) ||
 	    terminal.decisive.attempt > terminal.highest_attempt || terminal.decisive.ticket.serial > terminal.used) {return false}
 	for i in 0..<int(terminal.uncertain_count) {
 		key := terminal.uncertain[i]
-		if !canonical_key(key, header, revision) || key.attempt > terminal.highest_attempt || key.ticket.serial > terminal.used {return false}
+		if !canonical_key(key, header, revision, pin) || key.attempt > terminal.highest_attempt || key.ticket.serial > terminal.used {return false}
 	}
 	return true
 }
@@ -70,19 +68,23 @@ canonical_terminal :: proc "contextless" (terminal: rs.Terminal, header: rs.Head
 // These checks are necessary for every canonical record, independently of the
 // plan. Full admission still requires runstate replay of the selected image.
 @(private)
-canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Header, revision: u64) -> bool {
+canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Header, revision: u64, pin: Window_Pin = {}) -> bool {
 	if record.issued_count > 2 || record.closed_count > 2 || record.terminal.uncertain_count > 2 {return false}
 	for i in 0..<int(record.issued_count) {
-		if !canonical_key(record.issued[i], header, revision) {return false}
+		if !canonical_key(record.issued[i], header, revision, pin) {return false}
 	}
 	for i in 0..<int(record.closed_count) {
 		r := record.closed[i]
 		key := rs.Key{identity = header.identity, ticket = r.ticket, attempt = r.attempt}
-		if !canonical_key(key, header, revision) || r.revision != revision || r.disposition == .Absent {return false}
+		if !canonical_key(key, header, revision, pin) || r.revision != revision || r.disposition == .Absent {return false}
 		if r.output.size > fr.MAX_JOINED_BYTES || (r.output.size == 0 && r.output.hash != ([32]u8{})) {return false}
 		if r.disposition == .Success {
 			if r.output.size == 0 || r.output.hash == ([32]u8{}) {return false}
-		} else if r.output != (rs.Ref{}) {return false}
+		} else if r.output != (rs.Ref{}) {
+			// The sole exception is the evidence of a window overflow.
+			if r.disposition != .Failure {return false}
+			if at, overflow := window_overflow_closure(record, header, revision, pin); !overflow || at != i {return false}
+		}
 		if r.disposition == .Failure {
 			if r.failure != .Failed && r.failure != .Internal && r.failure != .Out_Of_Memory && r.failure != .Timeout && r.failure != .Cancelled {return false}
 		} else if r.failure != .None {return false}
@@ -99,7 +101,7 @@ canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Head
 		if !header.monitored || !canonical_key(e.key, header, revision) || record.issued_count != 1 ||
 		   record.issued[0].ticket != e.key.ticket || record.issued[0].attempt <= e.key.attempt {return false}
 	case .Dispatch, .Progress, .Complete, .Park, .Answer_True, .Answer_False:
-		if !canonical_key(e.key, header, revision) {return false}
+		if !canonical_key(e.key, header, revision, pin) {return false}
 	case: return false
 	}
 	if record.has_route {
@@ -111,7 +113,9 @@ canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Head
 		case .Local:
 			if r.next >= fr.MAX_STEPS || r.worker != 0 || r.join != 0 || r.n != 0 || r.c != 0 {return false}
 		case .Fanout:
-			if r.next != 0 || r.worker >= fr.MAX_STEPS || r.join >= fr.MAX_STEPS || r.n == 0 || r.n > fr.MAX_ITEMS || r.c == 0 || r.c > fr.MAX_CONCURRENCY || r.c > r.n {return false}
+			if pin.window {
+				if !pin.pinned || !window_route_ok(r) {return false}
+			} else if r.next != 0 || r.worker >= fr.MAX_STEPS || r.join >= fr.MAX_STEPS || r.n == 0 || r.n > fr.MAX_ITEMS || r.c == 0 || r.c > fr.MAX_CONCURRENCY || r.c > r.n {return false}
 		case: return false
 		}
 	}

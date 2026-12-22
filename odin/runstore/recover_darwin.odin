@@ -18,7 +18,7 @@ recover :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace,
  }
  if reason := validate_owner_binding(owner, token); reason != .None {result.status.reason = reason; return}
  if !cursor_valid(owner, token, i32(posix.getpid()), stamp, current) {result.status.reason = .Stale; return}
- if binding.plan == nil || binding.plan != owner.plan {result.status.reason = .Invalid; return}
+ if binding.plan == nil || binding.plan != owner.plan || binding.mode != .Normal {result.status.reason = .Invalid; return}
  if !owner.recovery_required {result.status.reason = .Invalid; return}
  decision, reason := prepare_recovery(current, binding, sample, scratch)
  if reason != .None {result.status.reason = reason; return}

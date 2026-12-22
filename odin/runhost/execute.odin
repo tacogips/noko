@@ -94,6 +94,9 @@ validate_request :: proc(req: Request) -> bool {
 	if !root_spelling_ok(req.root) || req.run_id == 0 {
 		return false
 	}
+	if !window_request_valid(req) {
+		return false
+	}
 	if req.has_grant {
 		g := req.grant
 		if !fr.grant_valid(&g) {
@@ -322,6 +325,11 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	s.source = snap.bytes
 	s.source_backing = snap.backing
+	if req.durable_window {
+		// Own pin, binding and driver. Never the legacy compile or create.
+		window_run(s, out)
+		return
+	}
 	supplied := req.has_grant || req.profile_mode
 	ad, qplan, acode := admit_or_question(snap.bytes, supplied, s.a)
 	if len(acode) != 0 {
@@ -719,6 +727,36 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		report_error(out, REVIEW_BINDING_REJECTED)
 		return
 	}
+	// A window binding takes its own path only. It is pinned and verified
+	// there, never through the legacy, derived or monitored readers.
+	if binding_is_window(binding_buf[:]) {
+		wheader, _, _, wok := decode_window_binding(binding_buf[:])
+		if !wok {
+			set_store_error(out, .Corrupt, .Validate)
+			return
+		}
+		if wheader.identity.run_id != req.run_id {
+			set_store_error(out, .Identity_Mismatch, .Validate)
+			return
+		}
+		if !window_mode_agrees(req, .Window) {
+			set_store_error(out, .Policy, .Validate)
+			return
+		}
+		// The typed control host has no window owner check, so it is refused
+		// before any write.
+		if s.guard != nil {
+			report_error(out, "denied")
+			return
+		}
+		window_reopen(s, out, binding_buf[:])
+		return
+	}
+	// Wrong mode is refused before any recovery write.
+	if !window_mode_agrees(req, .Legacy) {
+		set_store_error(out, .Policy, .Validate)
+		return
+	}
 	// A derived child never reopens as an ordinary entry run and a plain or plan
 	// binding never reaches the derived hook. verify_binding_any picks exactly
 	// one path from the magic and refuses everything else.
@@ -1106,31 +1144,46 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 		report_error(out, REVIEW_BINDING_REJECTED)
 		return false
 	}
-	// A derived child is checked through the shared hook, never by the plain
-	// policy rule, and a plain binding never reaches the hook.
-	info, _, vreason := verify_binding_any(host_fd, s.device, &binding_buf)
-	if vreason != .None {
-		set_store_error(out, vreason, .Validate)
-		return false
-	}
-	header, boot, fp := info.header, info.boot, info.fingerprint
-	if header.identity.run_id != req.run_id {
-		set_store_error(out, .Corrupt, .Validate)
-		return false
-	}
-	s.boot = boot
-	s.binding_fp = fp
-	s.identity = header.identity
-	s.header = header
-	// The committed policy, with the stall window, was checked by verify_binding.
-	// A busy cancel checks the sealed manifest as strictly as any open.
-	if !progress_mode_ok(binding_buf[:], header) {
-		set_store_error(out, .Corrupt, .Validate)
-		return false
-	}
-	if r := progress_open(s, binding_buf[:], fp); r != .None {
-		set_store_error(out, r, .Validate)
-		return false
+	if binding_is_window(binding_buf[:]) {
+		header, boot, fp, ok := decode_window_binding(binding_buf[:])
+		if !ok || header.identity.run_id != req.run_id || !window_mode_agrees(req, .Window) {
+			set_store_error(out, .Corrupt, .Validate)
+			return false
+		}
+		s.boot = boot
+		s.binding_fp = fp
+		s.identity = header.identity
+		s.header = header
+		if !window_check_pin(s, out, binding_buf[:]) {
+			return false
+		}
+	} else {
+		// A derived child is checked through the shared hook, never by the plain
+		// policy rule, and a plain binding never reaches the hook.
+		info, _, vreason := verify_binding_any(host_fd, s.device, &binding_buf)
+		if vreason != .None {
+			set_store_error(out, vreason, .Validate)
+			return false
+		}
+		header, boot, fp := info.header, info.boot, info.fingerprint
+		if header.identity.run_id != req.run_id || !window_mode_agrees(req, .Legacy) {
+			set_store_error(out, .Corrupt, .Validate)
+			return false
+		}
+		s.boot = boot
+		s.binding_fp = fp
+		s.identity = header.identity
+		s.header = header
+		// The committed policy, with the stall window, was checked by verify_binding.
+		// A busy cancel checks the sealed manifest as strictly as any open.
+		if !progress_mode_ok(binding_buf[:], header) {
+			set_store_error(out, .Corrupt, .Validate)
+			return false
+		}
+		if r := progress_open(s, binding_buf[:], fp); r != .None {
+			set_store_error(out, r, .Validate)
+			return false
+		}
 	}
 	// The matching journal directory must exist; the marker carries no
 	// authority to write the journal itself.

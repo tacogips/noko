@@ -19,12 +19,14 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
  // damaged source image outranks a mismatched successor record.
  hbytes: [HEADER_BYTES]u8
  if _, r := transfer_all_checked(source, hbytes[:], 0, false, transfer); r != .None {return {}, r}
- header, decoded := decode_header(hbytes[:])
- if !decoded || header.identity != expected.identity {return {}, .Corrupt}
+ header, mode, decoded := decode_image_header(hbytes[:])
+ if !decoded || header.identity != expected.identity || mode != expected.mode {return {}, .Corrupt}
  if record.identity != expected.identity || record.expected != expected.revision || record.revision != expected.revision+1 {return {}, .Invalid}
- if !canonical_record_slots(record, header, record.revision) {return {}, .Invalid}
+ // A window record is judged against the pin of its prefix after the copy.
+ if mode == .Normal && !canonical_record_slots(record, header, record.revision) {return {}, .Invalid}
+ pin := window_pin_start(mode)
  body := write_record_body(record)
- frame, digest, ok := encode_frame_envelope(body[:], expected.digest)
+ frame, digest, ok := encode_frame_envelope(body[:], expected.digest, image_version(mode))
  if !ok {return {}, .Invalid}
  seal, seal_ok := encode_seal(record.revision, digest)
  if !seal_ok {return {}, .Invalid}
@@ -37,23 +39,19 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
   if cancel != nil && cancel(cancel_ctx) {return {}, .Cancelled}
   offset := u64(HEADER_BYTES)+(rev-2)*FRAME_BYTES
   if _, r := transfer_all_checked(source, frame_buf[:], offset, false, transfer); r != .None {return {}, r}
-  next, good := verify_frame_envelope(frame_buf[:], running)
-  if !good {return {}, .Corrupt}
-  prior_record, body_ok := read_record_body(frame_buf[14:1056])
-  if !body_ok || prior_record.identity != header.identity || prior_record.expected != rev-1 || prior_record.revision != rev || terminal_seen || !canonical_record_slots(prior_record, header, rev) {return {}, .Corrupt}
-  if prior_record.terminal.cause != .None {
-   if !canonical_terminal(prior_record.terminal, header, rev) {return {}, .Corrupt}
-   terminal_seen = true
-  }
+  next, prior_record, good := scan_frame(frame_buf[:], running, header, rev, mode, &pin)
+  if !good || terminal_seen {return {}, .Corrupt}
+  if prior_record.terminal.cause != .None {terminal_seen = true}
   if _, written := transfer_all(candidate, frame_buf[:], offset, true, transfer); !written {return {}, .IO}
   running = next
  }
  if running != expected.digest {return {}, .Corrupt}
  if terminal_seen {return {}, .Frozen}
+ if mode == .Window && !window_record_canonical(record, header, record.revision, pin) {return {}, .Invalid}
  prefix := u64(HEADER_BYTES)+(expected.revision-1)*FRAME_BYTES
  if _, good := transfer_all(candidate, frame[:], prefix, true, transfer); !good {return {}, .IO}
  if _, good := transfer_all(candidate, seal[:], prefix+FRAME_BYTES, true, transfer); !good {return {}, .IO}
- return {identity = expected.identity, revision = record.revision, digest = digest, terminal = record.terminal}, .None
+ return {identity = expected.identity, revision = record.revision, digest = digest, terminal = record.terminal, mode = mode}, .None
 }
 
 @(private)

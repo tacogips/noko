@@ -260,6 +260,18 @@ WORK_EDIT_EFFECT :: "one atomic edit of board.img in DIR; unchanged repeats keep
 @(private)
 WORK_EDIT_OFFLINE :: "noko work list --store DIR --topic TOPIC; noko work ACTION --help"
 
+// Shared text of the durable run and resume entries, extended by window.odin.
+@(private)
+RUN_DURABLE_SYNTAX :: "noko workflow run --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] FILE"
+@(private)
+RUN_DURABLE_CONDITION :: "private ROOT; GRANT (one distinct --allow-model needs an explicit base) or PGRANT, never both; the grant seals what later steps may use"
+@(private)
+RESUME_SYNTAX :: "noko workflow resume --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT]"
+@(private)
+RESUME_CONDITION :: "private ROOT; repeat the entire matching GRANT or PGRANT to launch"
+@(private)
+DURABLE_LIMIT :: "run id N is a positive decimal"
+
 group_title :: proc "contextless" (g: Group) -> string {
 	return GROUP_TITLES[g]
 }
@@ -305,11 +317,11 @@ TABLE := #partial [Operation]Entry {
 	},
 	.Workflow_Run_Durable = {
 		op = .Workflow_Run_Durable, id = "noko.workflow.run.durable", group = .Durable, label = "run with durable saved state",
-		syntax = "noko workflow run --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] FILE",
+		syntax = RUN_DURABLE_SYNTAX,
 		example = `noko workflow run --store "$ROOT" --run-id 7 GRANT "$FILE"`,
 		example2 = `noko workflow run --store "$ROOT" --run-id 7 --authorize-launch --workdir "$WORK" --default-profile claude --profile claude "$CLAUDE" "$PRIVATE" "$FILE"`,
-		effect = {.Reads_Local, .Writes_Store, .Launches}, effect_in = "creates store state, launches agent steps", grant = .Store_Launch, condition = "private ROOT; GRANT (one distinct --allow-model needs an explicit base) or PGRANT, never both; the grant seals what later steps may use",
-		offline = `noko workflow validate --file "$FILE"; noko workflow run --help`, limit = "run id N is a positive decimal", result = .Report,
+		effect = {.Reads_Local, .Writes_Store, .Launches}, effect_in = "creates store state, launches agent steps", grant = .Store_Launch, condition = RUN_DURABLE_CONDITION,
+		offline = `noko workflow validate --file "$FILE"; noko workflow run --help`, limit = DURABLE_LIMIT, result = .Report,
 	},
 	.Workflow_Status = {
 		op = .Workflow_Status, id = "noko.workflow.status", group = .Durable, label = "read a saved run status",
@@ -337,11 +349,11 @@ TABLE := #partial [Operation]Entry {
 	},
 	.Workflow_Resume = {
 		op = .Workflow_Resume, id = "noko.workflow.resume", group = .Durable, label = "continue saved work",
-		syntax = "noko workflow resume --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT]",
+		syntax = RESUME_SYNTAX,
 		example = `noko workflow resume --store "$ROOT" --run-id 7 GRANT`,
 		example2 = `noko workflow resume --store "$ROOT" --run-id 7 --authorize-launch --workdir "$WORK" --default-profile claude --profile claude "$CLAUDE" "$PRIVATE"`,
-		effect = {.Reads_Store, .Writes_Store, .Launches}, effect_in = "may write the store and launch agent steps in a new process; same run, journal and prior outputs", grant = .Store_Launch, condition = "private ROOT; repeat the entire matching GRANT or PGRANT to launch",
-		offline = `noko workflow status --store "$ROOT" --run-id 7; noko workflow resume --help`, limit = "run id N is a positive decimal", result = .Report,
+		effect = {.Reads_Store, .Writes_Store, .Launches}, effect_in = "may write the store and launch agent steps in a new process; same run, journal and prior outputs", grant = .Store_Launch, condition = RESUME_CONDITION,
+		offline = `noko workflow status --store "$ROOT" --run-id 7; noko workflow resume --help`, limit = DURABLE_LIMIT, result = .Report,
 	},
 	.Workflow_Model_Inspect = {
 		op = .Workflow_Model_Inspect, id = "noko.workflow.model.inspect", group = .Durable, label = "read sealed models or profiles, desired versus last dispatched, and history",
@@ -916,7 +928,7 @@ at :: proc "contextless" (index: int) -> (e: Entry, ok: bool) {
 	if op >= .Document_Detect && op <= .Document_Convert {
 		return project(op, index - int(Operation.Document_Detect))
 	}
-	return TABLE[op], true
+	return with_window(TABLE[op]), true
 }
 
 @(private)
