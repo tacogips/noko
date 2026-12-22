@@ -53,24 +53,111 @@ Recheck the combined paths with Neon after resolving overlapping changes.
 
 ## What an operator can use today
 
-The integration at `ac6f1cb` includes explicit one-shot Claude Code execution
-through Miko, local PDF info/pages/text, inspection of a local workflow,
-a loopback read-only GraphQL view of one definition, and a finite local
-workflow runner. The executable is `odin/cmd/noko/main.odin`. The example
-`examples/workflows/fanout.json` exercises the local dialect. A successful
-offline run does not establish a provider login, persistent scheduling,
-an authoring registry or a production server.
+This section describes the checkpoint at `14d2441`. The executable starts in
+[main.odin](../../odin/cmd/noko/main.odin). Build it on macOS with
+`mise run build:noko`. The result is `.raven/bin/noko`. The build first compiles
+the pinned Hako SQLite library and never links the system SQLite. The workflow
+catalog, event ledger and memory store use that library. This section does not
+claim that the full suite or the migration has passed.
 
-| Decision | Evidence for the gap | Delivery and gate |
+### Usable CLI outcomes
+
+| Area | What works | Authority and limits | Source and tests |
+|---|---|---|---|
+| Workflows | Inspect, validate and run a local file. A separate `review-run` drives a review workflow | Agent steps and review drivers need an explicit launch grant | [runner](../../odin/planhost/cli), [example](../../examples/workflows/fanout.json), [test](../../tests/workflow_run.py) |
+| Durable runs | Run with `--store`, then status, cancel, resume, continue, rerun and model or profile selection. One-call child runs and guarded local Git finalization also exist | Resume, continue and rerun repeat the grant when they launch. Child runs use pass steps at depth one. Git finalization moves one fixed local branch and never pushes | [runhost](../../odin/runhost), [check](../../odin/runhost/tests/check.py) |
+| Sessions | Status, result export, event pages, diff, family, lineage and a terminal view | Reads confirmed records from a private store | [session source](../../odin/runhost/session_darwin.odin), [event tests](../../tests/session_events) |
+| Agent turns | One-shot Claude Code or Codex, protocol profiles and offline quota inspection. Durable profiles are `claude`, `codex` and `agy` | Explicit launch, executable and path or model grants. This build refuses public `--http` endpoints | [aicli](../../odin/aicli), [profile tests](../../tests/launch_profiles) |
+| Catalog | Initialize, import, update, restore, delete and read immutable workflow revisions | Private directories from the environment. Catalog `run` launches nothing and refuses agent steps | [catalog](../../odin/catalog), [CLI check](../../odin/catalog/check_cli.py) |
+| Work and knowledge | A durable work board with hierarchy, links, comments and signed handover. Notes, versioned memory, topic policy and local lexical search | Writes need their explicit options. Search reads only stores you name | [work CLI](../../odin/workcli), [memory check](../../tests/memory/cli_check.py), [search](../../odin/searchcli) |
+| Events and documents | A local event ledger, local PDF reads and document detect and convert | No schedule or network delivery. Document reads need authorization | [events](../../odin/cmd/noko/events_darwin.odin), [documents](../../odin/documentcli) |
+| Local setup | Profile config, environment, doctor and version | Offline checks of the current process. No daemon is contacted | [localconfig](../../odin/localconfig), [tests](../../tests/localconfig) |
+| Service declarations | `service discover` lists shipped or private-root declarations | Discovery executes nothing and grants nothing | [source](../../odin/cmd/noko/service_main.odin), [tests](../../tests/service_manifest) |
+
+### Local store examples
+
+Run these from the repository root. Set `ROOT` to an existing absolute
+directory that you own, with mode 0700 and no links. Store checks may also
+reject ACLs. The run id is a positive decimal.
+
+```sh
+.raven/bin/noko workflow run --store "$ROOT" --run-id 7 examples/workflows/fanout.json
+.raven/bin/noko workflow status --store "$ROOT" --run-id 7
+.raven/bin/noko session status 7 --store "$ROOT" --output json
+```
+
+Catalog commands use `NOKO_CATALOG_CONFIG` and `NOKO_CATALOG_STORE`, or their
+`_FD` forms. Both select private directories. File operands also need
+`NOKO_CATALOG_PROJECT` or its `_FD` form. Run `noko workflow catalog --help`
+for the exact verbs.
+
+For durable model selection, the `claude` launch profile uses
+`claude-sonnet-5-6` at medium effort. Sonnet 5.6 is the model for new Claude
+profiles. Older 5.5 profile records are read-only evidence.
+`noko workflow model --help` prints the current choices. A selection never
+grants a launch.
+
+### Loopback GraphQL modes
+
+Each mode below binds only to loopback. Each reads a 64 character lowercase hex
+token and a newline on stdin. Requests send it as a bearer. There is no remote
+listener or production server.
+
+```sh
+.raven/bin/noko workflow serve --runtime 7 --store "$ROOT" --once < "$TOKEN"
+.raven/bin/noko workflow serve --control 7 --store "$ROOT" --once --allow cancel --if-revision "$REVISION" < "$TOKEN"
+.raven/bin/noko workflow serve --session-diff 7 8 --store "$ROOT" --once < "$TOKEN"
+.raven/bin/noko workflow serve --catalog --once --read < "$TOKEN"
+```
+
+| Mode | Outcome and limit | Source and tests |
 |---|---|---|
-| Compile one plan for inspection, validation and dispatch | The current inspector and runner accept different projections | [R1](runtime.md). The same invalid input must fail before any launch from every surface |
-| Recover local runs across process loss | An in-memory fanout ticket dies with its process | [R2–R3](runtime.md). Exercise fresh claims, abrupt loss, stale completions, unknown outcomes, ordered publication, watchdog and nested execution |
-| Expand agents independently | Rust declares 14 vendor variants. Noko dispatches one concrete driver | [R4](runtime.md). Use Miko and test every advertised transport, streaming boundary, permission denial, cost counter, cancellation and recovery path |
-| Persist work and make it searchable | No work graph or knowledge query in the current executable | [R5](runtime.md) and [work and search](surfaces.md). Recover committed events and rebuild the index from them. Test Japanese text, short terms, filters and removal |
-| Serve domain operations | A single-file query cannot manage sessions | [R6](runtime.md). Share handler policy across CLI, GraphQL, events and local interfaces. Exercise authorization, concurrency, pagination and backpressure |
+| `--runtime` | One read of session status. `--events` or `--models` selects another read | [source](../../odin/cmd/noko/runtime_serve_darwin.odin), [test](../../tests/graphql_runtime/check.py) |
+| `--control` | One cancel, resume or continue at a checked revision. Continue requires the launch grant. Resume needs it to launch | [source](../../odin/cmd/noko/control_serve_darwin.odin), [test](../../tests/graphql_control/check.py) |
+| `--session-diff` | One comparison of two saved runs. No writes or launches | [source](../../odin/cmd/noko/diff_serve_darwin.odin), [test](../../tests/graphql_diff/check.py) |
+| `--catalog` | Bounded catalog requests under explicit read, source, author or delete rights | [source](../../odin/cmd/noko/catalog_serve_darwin.odin), [test](../../odin/cmd/noko/catalog_server_darwin_test.odin) |
+
+Other hosts serve one workflow file, one work topic list, a trusted-parent
+runtime generation or one service catalog read. Their sources are
+[file API](../../odin/flowapi), [work](../../odin/cmd/noko/work_serve_darwin.odin),
+[generation](../../odin/cmd/noko/generation_serve_darwin.odin) and
+[service](../../odin/cmd/noko/service_serve.odin).
+
+### What root help lists
+
+Root `noko --help` renders the [operator registry](../../odin/operator/operator.odin).
+It advertises the `--catalog`, `--runtime` and `--generation` hosts, the file
+server and `work serve`. It does not list these implemented modes.
+
+- `workflow serve --control` and `workflow serve --session-diff`
+- `workflow serve --runtime` with `--events` or `--models`
+- `workflow continue`
+- `service discover` and `service serve`
+
+The `--control`, `--session-diff` and `--runtime` modes have their own `--help`.
+The [registry check](../../odin/operator/tests/check.py) covers root discovery.
+It does not prove that every implemented mode is listed.
+
+### Offline checks and live access
+
+Help, validation, store reads, tests with fake providers and offline quota
+inspection do not show that a provider login or account works. Live access
+needs a separately authorized launch against a real provider. A historical
+interface in the inventory is not a command in this binary. A pending
+interface below is not usable today.
+
+### Open gaps
+
+| Decision | What is still missing | Delivery and gate |
+|---|---|---|
+| Compile one plan for inspection, validation and dispatch | Shared admission across every CLI and GraphQL surface is not yet accepted | [R1](runtime.md). The same invalid input must fail before any launch from every surface |
+| Recover local runs across process loss | Durable commands exist. Acceptance of every recovery case is still open | [R2–R3](runtime.md). Exercise fresh claims, abrupt loss, stale completions, unknown outcomes, ordered publication, watchdog and nested execution |
+| Expand agents independently | Several drivers exist. Parity with the 14 Rust vendor variants is incomplete | [R4](runtime.md). Use Miko and test every advertised transport, streaming boundary, permission denial, cost counter, cancellation and recovery path |
+| Persist work and make it searchable | A work board and lexical search exist. The full work graph and knowledge query outcomes are not accepted | [R5](runtime.md) and [work and search](surfaces.md). Recover committed events and rebuild the index from them. Test Japanese text, short terms, filters and removal |
+| Serve domain operations | Narrow loopback hosts exist. There is no general session and domain service | [R6](runtime.md). Share handler policy across CLI, GraphQL, events and local interfaces. Exercise authorization, concurrency, pagination and backpressure |
 | Isolate remote execution | No local fallback can satisfy a remote-only grant | [R7](runtime.md). Reconnect, lease expiry and worker loss tests must show no duplicate effects |
-| Restore integrations by operation | 60 binary directories, 22 plugin families, 43 skills | [Connector matrix](connectors.md). Deliver PDF and storage first. Then shared authentication, productivity, communication, social, marketing and Apple operations. Account for reads, writes, deletes and admin separately |
-| Deliver operator interfaces | 42 CLI roots, including aliases. The Rust desktop was a prototype | [Surface matrix](surfaces.md). Use real domain services in terminal, voice, web and desktop. Share Emaki controls, keep platform rendering in Gekko |
+| Restore integrations by operation | Service discovery does not restore the 60 binary directories, 22 plugin families or 43 skills | [Connector matrix](connectors.md). Deliver PDF and storage first. Then shared authentication, productivity, communication, social, marketing and Apple operations. Account for reads, writes, deletes and admin separately |
+| Deliver operator interfaces | A CLI and terminal view exist. Voice, web and desktop remain pending. History had 42 CLI roots including aliases, and a prototype Rust desktop | [Surface matrix](surfaces.md). Use real domain services in terminal, voice, web and desktop. Share Emaki controls, keep platform rendering in Gekko |
 
 [Postponed application work](deferred.md) assigns all 61 historical Phase 8 exclusions to 14 acceptance journeys.
 
