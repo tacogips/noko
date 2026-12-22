@@ -149,7 +149,7 @@ mise exec -- python -B scripts/migration_inventory.py --riela ../riela
 
 Use gpt-6.3-astra (codex-agent) only for the initial design. gemini-4-neon
 (antigravity-agent) reviews the design and proofs and performs the final
-review, blocking only on P0/P1 defects. claude-sonnet-5-5 (claude-code-agent)
+review, blocking only on P0/P1 defects. claude-sonnet-5-6 (claude-code-agent)
 revises rejected designs, repairs proofs, implements, tests and corrects
 rejected implementations. All use medium effort.
 Run Lean against the reviewed inputs, Quint with the Rust backend and

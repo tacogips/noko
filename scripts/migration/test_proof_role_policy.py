@@ -77,11 +77,11 @@ class MutationControls(unittest.TestCase):
                             lambda b: self.node(b, 'design-review', lambda n: n.update(
                                 executionBackend='codex-agent', model='gpt-6.2-sol')))
             with self.subTest(pkg=pkg, case='stale implementer'):
-                self.reject(pkg, 'implement must use claude-code-agent/claude-sonnet-5-5',
+                self.reject(pkg, 'implement must use claude-code-agent/claude-sonnet-5-6',
                             lambda b: self.node(b, 'implement', lambda n: n.update(
                                 executionBackend='codex-agent', model='gpt-6.1-terra')))
             with self.subTest(pkg=pkg, case='wrong repair model'):
-                self.reject(pkg, 'design-revision must use claude-code-agent/claude-sonnet-5-5',
+                self.reject(pkg, 'design-revision must use claude-code-agent/claude-sonnet-5-6',
                             lambda b: self.node(b, 'design-revision', lambda n: n.update(
                                 executionBackend='codex-agent', model='gpt-6.3-astra')))
             with self.subTest(pkg=pkg, case='wrong repair backend'):
@@ -91,10 +91,10 @@ class MutationControls(unittest.TestCase):
             with self.subTest(pkg=pkg, case='first design not astra'):
                 self.reject(pkg, 'design must use codex-agent/gpt-6.3-astra',
                             lambda b: self.node(b, 'design', lambda n: n.update(
-                                executionBackend='claude-code-agent', model='claude-sonnet-5-5')))
+                                executionBackend='claude-code-agent', model='claude-sonnet-5-6')))
             with self.subTest(pkg=pkg, case='final review not neon'):
                 self.reject(pkg, 'review must use antigravity-agent/gemini-4-neon',
-                            lambda b: self.node(b, 'review', lambda n: n.update(model='claude-sonnet-5-5')))
+                            lambda b: self.node(b, 'review', lambda n: n.update(model='claude-sonnet-5-6')))
 
     def test_argument_vectors_and_overrides(self):
         cases = {
@@ -268,7 +268,7 @@ class OfflineSimulation(unittest.TestCase):
                 self.assertEqual(visited.count('design'), 1)
                 self.assertEqual(sim.roles['design'], ('codex-agent', 'gpt-6.3-astra'))
                 for step in ('design-revision', 'implement', 'test'):
-                    self.assertEqual(sim.roles[step], ('claude-code-agent', 'claude-sonnet-5-5'))
+                    self.assertEqual(sim.roles[step], ('claude-code-agent', 'claude-sonnet-5-6'))
                 for step in ('design-review', 'review'):
                     self.assertEqual(sim.roles[step], ('antigravity-agent', 'gemini-4-neon'))
                 # rejection, proof repair, package retry and final rejection all happened

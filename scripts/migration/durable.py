@@ -130,7 +130,7 @@ ROLES = {
     resource bounds, ownership and integration tests. Author proofs/TITLE.lean with
     meaningful general theorems and no postulates, admissions or placeholders.
     Do not edit production code or tests.""",
-    "design-revision": """claude-sonnet-5-5 on claude-code-agent. Revision and every proof repair belong here, never to the first design: create missing proofs or revise the current design.md and its proofs in response
+    "design-revision": """claude-sonnet-5-6 on claude-code-agent. Revision and every proof repair belong here, never to the first design: create missing proofs or revise the current design.md and its proofs in response
     to the latest review or verification failures. Retain correct decisions and proofs. Do not
     change production code, tests or approvals. Return a summary of the corrections.""",
     "design-review": """gemini-4-neon on antigravity-agent, P0/P1 only. You cannot edit work, repair proofs, waive
@@ -147,7 +147,7 @@ ROLES = {
     current execution metadata and actual inspected bytes. Return payload.reportSha256
     as the SHA-256 of the completed report, and when.approved true. Reject stale or
     unverifiable evidence; never reuse a prior approval.""",
-    "implement": """claude-sonnet-5-5 on claude-code-agent: implement all production code per approved design. Preserve
+    "implement": """claude-sonnet-5-6 on claude-code-agent: implement all production code per approved design. Preserve
     design, review and proofs. Include implementation.md. Address every prior issue.
     A package containing only a design and proofs is the expected starting state.
     Create missing Odin source files directly. Start by writing the production
@@ -161,7 +161,7 @@ ROLES = {
     checkout-hashed build root for scratch, with verification outputs in .raven.
     If interrupted, document exact remaining gaps and leave acceptance false.
     No placeholder or isolated demo can pass.""",
-    "test": """claude-sonnet-5-5 on claude-code-agent: independently test the actual production code and failure paths.
+    "test": """claude-sonnet-5-6 on claude-code-agent: independently test the actual production code and failure paths.
     Add Odin tests, model.qnt (init, step, safe, and named _run tests), replay/ using production decisions, and check.py with
     strict exit status and tests.md. check.py must run Lean/Odin differential cases,
     allocation failures and pristine-mutant-restored controls. Keep proofs fixed.

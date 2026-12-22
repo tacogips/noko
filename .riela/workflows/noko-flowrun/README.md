@@ -23,12 +23,12 @@ A direct Riela invocation stops at the terminal handoff and reports the gate
 log and revision entry; use the coordinator to continue. Existing snapshots
 are immutable. The routes command remains available for offline checks.
 
-gpt-6.3-astra drafts the initial design and the initial Lean proof. gemini-4-neon independently reviews the design and proof (P0/P1 only); claude-sonnet-5-5 design-revision authors any necessary fixes before a fresh review. The
+gpt-6.3-astra drafts the initial design and the initial Lean proof. gemini-4-neon independently reviews the design and proof (P0/P1 only); claude-sonnet-5-6 design-revision authors any necessary fixes before a fresh review. The
 record and recheck commands in `scripts/verify-design.sh` bind approval to
 the reviewed files for this session. Inspect the record and recheck logs in
 `.raven` on failure. Run `sh scripts/watch-proof.sh flowrun` in a separate
 terminal when the revision author needs compiler diagnostics.
-claude-sonnet-5-5 revises rejected designs and submits them for a fresh review, then implements,
+claude-sonnet-5-6 revises rejected designs and submits them for a fresh review, then implements,
 tests, and handles failed checks or review findings. The command node saves
 the latest result in `.raven/noko-flowrun-check.log`. gemini-4-neon inspects the evidence
 and the source. Only explicit approval reaches the terminal step. Require

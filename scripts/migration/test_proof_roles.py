@@ -104,10 +104,10 @@ class ResolvedPolicyTest(unittest.TestCase):
         self.assertEqual(steps['design-revision']['transitions'], [{'toStepId': 'design-review'}])
         for role, (backend, model, arg_key) in [
                 ('design', ('codex-agent', 'gpt-6.3-astra', 'codexAdditionalArgs')),
-                ('design-revision', ('claude-code-agent', 'claude-sonnet-5-5', 'claudeAdditionalArgs')),
+                ('design-revision', ('claude-code-agent', 'claude-sonnet-5-6', 'claudeAdditionalArgs')),
                 ('design-review', ('antigravity-agent', 'gemini-4-neon', 'antigravityAdditionalArgs')),
-                ('implement', ('claude-code-agent', 'claude-sonnet-5-5', 'claudeAdditionalArgs')),
-                ('test', ('claude-code-agent', 'claude-sonnet-5-5', 'claudeAdditionalArgs')),
+                ('implement', ('claude-code-agent', 'claude-sonnet-5-6', 'claudeAdditionalArgs')),
+                ('test', ('claude-code-agent', 'claude-sonnet-5-6', 'claudeAdditionalArgs')),
                 ('review', ('antigravity-agent', 'gemini-4-neon', 'antigravityAdditionalArgs'))]:
             node = nodes[role]
             self.assertEqual((node['executionBackend'], node['model'], node['effort']), (backend, model, 'medium'))

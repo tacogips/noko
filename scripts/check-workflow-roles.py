@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CODEX = ("codex-agent", "gpt-6.3-astra", "codexAdditionalArgs")
 NEON = ("antigravity-agent", "gemini-4-neon", "antigravityAdditionalArgs")
-SONNET = ("claude-code-agent", "claude-sonnet-5-5", "claudeAdditionalArgs")
+SONNET = ("claude-code-agent", "claude-sonnet-5-6", "claudeAdditionalArgs")
 PROFILES = {
     "design": CODEX,
     "design-review": NEON,

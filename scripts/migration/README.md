@@ -13,16 +13,16 @@ All agent steps use medium reasoning effort and one provider argument vector.
 The first design only is gpt-6.3-astra on codex-agent. design-review and the
 independent final review are gemini-4-neon on antigravity-agent and block only
 on P0/P1 defects. design-revision, implement, test and every proof repair or
-other edit are claude-sonnet-5-5 on claude-code-agent. A reviewer never edits
+other edit are claude-sonnet-5-6 on claude-code-agent. A reviewer never edits
 or self-authorizes, and an unavailable reviewer leaves the job open. No silent
 fallback exists. `python3 -B scripts/check-workflow-roles.py` verifies all seven
 checked-in bundles and all ten generated jobs offline.
 
 The queue holds a checkout lock and records one JSONL log per session
 under .raven/durable. Existing designs and rejected drafts go to the
-claude-sonnet-5-5 `design-revision` before a fresh Neon review. A session
+claude-sonnet-5-6 `design-revision` before a fresh Neon review. A session
 retry cannot return to first design. Failed implementations are revised by
-claude-sonnet-5-5 and the resulting code gets a fresh Neon review.
+claude-sonnet-5-6 and the resulting code gets a fresh Neon review.
 Only a completed session with a positive acceptance result advances.
 The queue gives each session its own scratch directory under the
 checkout-hashed run directory. Keep probes in TMPDIR and persistent evidence
