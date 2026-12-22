@@ -828,13 +828,16 @@ def run_cases():
     c15 = Case()
     c15.script([
         {"prompt": "left", "action": "gate", "key": "L", "text": "left-out"},
-        {"prompt": "right", "action": "exit", "code": 93},
+        {"prompt": "right", "action": "gate_exit", "key": "R", "code": 93},
     ])
     ff15 = c15.write_wf(AGENT_FANOUT)
     journal15 = c15.store / ("%016x" % 58) / "journal"
     p = spawn(["workflow", "run", "--store", str(c15.store), "--run-id", "58", *c15.grant(), str(ff15)])
     check(wait_for(c15.home / "launch-L"), "failure-race case launches held sibling")
+    check(wait_for(c15.home / "launch-R"), "failure-race case launches failing sibling")
+    # Both dispatches are recorded before sampling, so later growth is the failure.
     size_before = journal15.stat().st_size if journal15.exists() else 0
+    (c15.home / "release-R").touch()
     grew = False
     deadline = time.time() + 20
     while time.time() < deadline:
@@ -849,6 +852,9 @@ def run_cases():
     term = v.get("terminal", {})
     check(code == 1 and term.get("cause") == "ambiguous" and len(term.get("uncertain", [])) == 2,
           f"faster failure freezes both dispatched keys uncertain: {code} {term} {serr!r}")
+    check(sorted(k[-2:-1] for k in term.get("uncertain", [])) == [["0"], ["1"]]
+          and term.get("decisive", [])[-2:-1] == ["1"],
+          f"both indexed keys are uncertain and the right-hand failure is decisive: {term}")
 
     # ---- D: repeated equal items keep distinct indexed receipts -----------
     wf_eq = wf([lit("seed", "go"), node("ag", "agent"), node("cp", "pass")],
