@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "verify:cli-matrix", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:windows", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:answer-cross", "verify:graphql-work-detail", "verify:event-occurrence", "verify:graphql-session-views", "verify:service-keys", "verify:topic-delegation", "verify:worker-placement", "verify:rerun-blocker", "verify:graphql-rerun", "verify:graphql-launch", "verify:graphql-operations"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "verify:cli-matrix", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:windows", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:answer-cross", "verify:graphql-work-detail", "verify:event-occurrence", "verify:graphql-session-views", "verify:service-keys", "verify:topic-delegation", "verify:worker-placement", "verify:rerun-blocker", "verify:graphql-rerun", "verify:graphql-launch", "verify:graphql-operations", "verify:doctor-storage"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -1787,4 +1787,13 @@ for mode in none speed; do
   odin build odin/cmd/noko -vet -vet-packages:main,typedrun,runhost $flags -out:"$work/typed-$mode/noko"
 done
 python -B tests/graphql_operations/check.py "$work/typed-none/noko" "$work/typed-speed/noko"
+'''
+
+[tasks."verify:doctor-storage"]
+description = "Verify noko doctor storage: pure and read-only reader boundaries, checked native tests, Lean, Quint replay with targeted mutants, and real debug and speed CLIs over synthetic trees"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B odin/doctorstorage/check.py
 '''

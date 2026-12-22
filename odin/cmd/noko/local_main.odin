@@ -153,6 +153,11 @@ fail_usage :: proc() -> int {
 }
 
 local_main :: proc(group: string, args: []string) -> int {
+	// The storage report has its own grammar. Every other doctor form keeps
+	// the profile parser below.
+	if group == "doctor" && len(args) > 0 && args[0] == "storage" {
+		return doctor_storage_main(args[1:])
+	}
 	a, ok := parse_local(group, args)
 	if !ok {return fail_usage()}
 	if a.help {
