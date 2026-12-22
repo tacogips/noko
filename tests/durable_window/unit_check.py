@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Counted unit tests of the durable window host.
 
-usage: python -B tests/durable_window/unit_check.py WORK_DIR
+usage: python -B tests/durable_window/unit_check.py WORK_DIR [--debug-only]
+
+--debug-only runs the -o:none mode alone, for the quick edit check.
 
 Every @(test) in the window test files of runstate, runhost, runstore and
 flowplan/local is found by scanning the sources, so a test cannot be added or
@@ -43,15 +45,16 @@ def names_of(package, pkg_name):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit("usage: unit_check.py WORK_DIR")
+    if len(sys.argv) not in (2, 3) or sys.argv[2:] not in ([], ["--debug-only"]):
+        sys.exit("usage: unit_check.py WORK_DIR [--debug-only]")
+    modes = ("none",) if sys.argv[2:] else ("none", "speed")
     work = Path(sys.argv[1]).resolve()
     work.mkdir(parents=True, exist_ok=True)
     for package, pkg_name, expected in PACKAGES:
         names = names_of(package, pkg_name)
         if len(names) != expected or len(set(names)) != expected:
             sys.exit(f"unit_check: {package} has {len(names)} window tests, expected {expected}")
-        for mode in ("none", "speed"):
+        for mode in modes:
             fixture = Path(tempfile.mkdtemp(prefix="window-unit-", dir=work))
             (fixture / ".raven").mkdir()
             out = work / f"{pkg_name}-window-{mode}"

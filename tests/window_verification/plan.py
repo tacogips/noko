@@ -1,0 +1,164 @@
+"""Ordered command records of the window gates.
+
+See docs/migration/noko-window-verification-reuse.md. A record is data only.
+"{work}" names the private Raven run directory and "{root}" the checkout root.
+"""
+from dataclasses import dataclass, replace
+
+MODES = ("none", "speed")
+# The only records that a second gate may take from an earlier success.
+SHARED = frozenset({
+    "build:debug", "build:speed",
+    "test:flowplan/local:none", "test:flowplan/local:speed",
+})
+FOCUSED = tuple("flowrun." + name for name in (
+    "window_room_counts_source_workers_and_join",
+    "window_refills_before_the_slowest_sibling_settles",
+    "window_empty_has_zero_workers_and_one_join",
+    "window_open_fails_on_shortage_without_state",
+    "window_rejects_duplicate_start_and_stale_receipts",
+    "window_failure_drains_and_never_joins",
+    "window_cancel_racing_last_success_is_not_a_join",
+    "window_refused_start_has_no_phantom_join",
+    "window_budget_bounds_every_debit",
+    "window_join_bytes_stop_at_the_exact_ceiling",
+    "window_schedules_agree_for_254_items_in_any_completion_order",
+))
+ATTRIBUTES = "-custom-attribute:raven_checked,raven_wrap"
+DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
+
+
+class PlanError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Step:
+    phase: str
+    argv: tuple
+    kind: str = "run"  # run, require, proof, unit, focused or reuse
+    cwd: str = "root"  # root, or fixture:NAME for a fresh private directory
+    output: str = ""  # path below the run directory that this record owns
+    needs: tuple = ()  # build outputs that must exist from this run
+    share: str = ""
+
+
+def script(phase, *args, **fields):
+    return Step(phase, ("python", "-B", *args), **fields)
+
+
+def test(package, mode, *, label="", focused=False, fixture=False, **fields):
+    base = label or package.rsplit("/", 1)[-1]
+    target = f"{{root}}/odin/{package}" if fixture else f"odin/{package}"
+    argv = ["odin", "test", target, "-vet", f"-o:{mode}"]
+    if package == "flowrun":
+        argv.append(ATTRIBUTES)
+    argv += ["-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
+    if focused:
+        argv.append("-define:ODIN_TEST_NAMES=" + ",".join(FOCUSED))
+    output = f"{base}-{mode}"
+    argv.append(f"-out:{{work}}/{output}")
+    what = "focused" if focused else "full"
+    return Step(f"unit tests {what} {package} {mode}", tuple(argv), output=output,
+                cwd=f"fixture:{base}" if fixture else "root", **fields)
+
+
+def build(mode, *, driver=False):
+    variant = ("driver-" if driver else "") + mode
+    argv = ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,tui",
+            "-debug" if mode == "debug" else "-o:speed"]
+    if driver:
+        argv.append("-define:RUNHOST_DRIVER=true")
+    output = f"{variant}/noko"
+    argv.append(f"-out:{{work}}/{output}")
+    return Step(f"compile noko {variant}", tuple(argv), output=output,
+                share="" if driver else f"build:{mode}")
+
+
+def process_suite(path, prefix=""):
+    needs = (f"{prefix}debug/noko", f"{prefix}speed/noko")
+    return script(f"cli process suite {path} (debug, speed)", path,
+                  *(f"{{work}}/{n}" for n in needs), needs=needs)
+
+
+def require(path):
+    return Step(f"require {path}", (path,), kind="require")
+
+
+def local_test(mode):
+    return test("flowplan/local", mode, share=f"test:flowplan/local:{mode}")
+
+
+def durable():
+    proof = "odin/runstate/proofs/Window.lean"
+    steps = [require("odin/runstate/window.odin"), require("odin/runstate/window_test.odin")]
+    for package, needed in (("runstate", "odin/flowrun"), ("runstore", "odin/runstate")):
+        steps.append(script(f"package boundary {package}", DEPS, f"odin/{package}",
+                            "--require", needed, "--forbid", "odin/flowapi",
+                            "--forbid", "odin/cmd", "--forbid", "vendor/raven"))
+    steps.append(script("unit tests counted window (none, speed)",
+                        "tests/durable_window/unit_check.py", "{work}/window-unit"))
+    for mode in MODES:
+        steps += [test("runstate", mode), local_test(mode),
+                  test("runstore", mode, fixture=True), test("runhost", mode, fixture=True)]
+    steps += [
+        Step("lean proof runstate Window.lean", (".raven/raven", "lean", "prove", proof), kind="proof"),
+        script("quint model and replay durable model_check.py", "tests/durable_window/model_check.py"),
+        build("debug"), build("speed"),
+        process_suite("tests/durable_window/cli_check.py"),
+        process_suite("tests/durable_window/staged_check.py"),
+        build("debug", driver=True), build("speed", driver=True),
+        process_suite("tests/durable_window/fault_check.py", "driver-"),
+    ]
+    return steps
+
+
+def fanout():
+    steps = [require("odin/flowrun/window.odin"), require("odin/flowrun/window_test.odin")]
+    for mode in MODES:
+        steps += [test("flowrun", mode, label="window", focused=True), test("flowrun", mode),
+                  test("flowplan", mode), local_test(mode),
+                  test("planhost", mode), test("planhost/cli", mode)]
+    steps += [
+        build("debug"), build("speed"),
+        process_suite("tests/fanout_window/check.py"),
+        script("lean, quint and replay fanout window_replay/check.py",
+               "odin/flowrun/window_replay/check.py"),
+    ]
+    return steps
+
+
+def quick():
+    unit = script("unit tests counted window (none)", "tests/durable_window/unit_check.py",
+                  "{work}/window-unit", "--debug-only", kind="unit")
+    focused = test("flowrun", "none", label="window", focused=True)
+    return [unit, replace(focused, kind="focused")]
+
+
+def combine(*gates):
+    """Joins gates. A SHARED record that is identical to an earlier one becomes a
+    reference to it. Every other repeat or output collision is an error."""
+    steps, shared, owned = [], {}, set()
+    for step in (step for gate in gates for step in gate):
+        if step.share:
+            if step.share not in SHARED:
+                raise PlanError(f"{step.share} may not be shared")
+            if step.share in shared:
+                if step != shared[step.share]:
+                    raise PlanError(f"conflicting definitions of {step.share}")
+                steps.append(replace(step, kind="reuse", phase=f"reuse {step.phase}"))
+                continue
+            shared[step.share] = step
+        if step.output:
+            if step.output in owned:
+                raise PlanError(f"output collision at {step.output}")
+            owned.add(step.output)
+        steps.append(step)
+    return steps
+
+
+def plan(selector):
+    gates = {"durable": (durable,), "fanout": (fanout,), "windows": (durable, fanout), "quick": (quick,)}
+    if selector not in gates:
+        raise PlanError(f"unknown selector {selector}")
+    return combine(*(gate() for gate in gates[selector]))
