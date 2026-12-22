@@ -101,6 +101,7 @@ def main():
         tree = work / ("mutant-" + name)
         shutil.copytree(ROOT / "odin/workboard", tree / "odin/workboard", ignore=shutil.ignore_patterns("proofs"))
         shutil.copytree(TESTS / "consumer", tree / "tests/workhandover/consumer")
+        shutil.copytree(ROOT / "odin/topics", tree / "odin/topics", ignore=shutil.ignore_patterns("proofs", "replay"))
         target = tree / "odin/workboard" / filename
         text = target.read_text()
         require(text.count(old) >= 1, "mutant " + name + " no longer matches the source")

@@ -192,6 +192,63 @@ SERVE_REFERENCE := [7]string {
 	"noko.workflow.continue",
 }
 
+// Managed loopback grants and hosts, appended after local continue: 108 to 112.
+@(private, rodata)
+MANAGED_REFERENCE := [5]string {
+	"noko.service.key.issue",
+	"noko.service.key.inspect",
+	"noko.service.key.revoke",
+	"noko.workflow.serve.managed.catalog",
+	"noko.workflow.serve.managed.runtime",
+}
+MANAGED_BASE :: 108
+
+// Local specialist delegation, appended last: 113 and 114.
+@(private, rodata)
+DELEGATION_REFERENCE := [2]string {
+	"noko.specialist",
+	"noko.drone",
+}
+DELEGATION_BASE :: 113
+
+@(test)
+managed_entries_are_appended_without_launch :: proc(t: ^testing.T) {
+	testing.expect_value(t, SERVE_BASE + len(SERVE_REFERENCE), MANAGED_BASE)
+	testing.expect_value(t, group_title(.Managed), "managed loopback grants (expiring, revocable; local only)")
+	results := [5]Result{.Line, .Json, .Line, .Stream, .Stream}
+	for id, i in MANAGED_REFERENCE {
+		e, ok := lookup(id)
+		testing.expect(t, ok)
+		testing.expect_value(t, int(e.op), MANAGED_BASE + i)
+		by_index, aok := at(MANAGED_BASE + i)
+		testing.expect(t, aok && by_index == e)
+		testing.expect_value(t, e.group, Group.Managed)
+		testing.expect_value(t, e.effect, Effects{.Reads_Store, .Writes_Store, .Listens} if i >= 3 else Effects{.Reads_Store, .Writes_Store})
+		testing.expect_value(t, e.grant, Grant.Loopback if i >= 3 else Grant.Store_Write)
+		testing.expect_value(t, e.result, results[i])
+	}
+}
+
+@(test)
+delegation_entries_are_appended_private_store_writers :: proc(t: ^testing.T) {
+	testing.expect_value(t, MANAGED_BASE + len(MANAGED_REFERENCE), DELEGATION_BASE)
+	testing.expect_value(t, group_title(.Delegation), "local specialist delegation (one board and one topic policy directory, offline, no provider, never launches)")
+	for id, i in DELEGATION_REFERENCE {
+		e, ok := lookup(id)
+		testing.expect(t, ok)
+		testing.expect_value(t, int(e.op), DELEGATION_BASE + i)
+		by_index, aok := at(DELEGATION_BASE + i)
+		testing.expect(t, aok && by_index == e)
+		testing.expect_value(t, e.group, Group.Delegation)
+		testing.expect_value(t, e.effect, Effects{.Reads_Store, .Writes_Store})
+		testing.expect_value(t, e.grant, Grant.Store_Write)
+		testing.expect_value(t, e.result, Result.Json)
+		testing.expect(t, strings.contains(e.condition, "--profile local --target local"))
+	}
+	_, past := at(115)
+	testing.expect(t, !past)
+}
+
 // Session events, appended after result export.
 @(private, rodata)
 HISTORY_REFERENCE := [1]string {
@@ -220,7 +277,7 @@ TOPIC_BASE :: LINEAGE_BASE + len(LINEAGE_REFERENCE)
 
 @(private)
 total :: proc() -> int {
-	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE) + len(QUOTA_REFERENCE) + len(RESULT_REFERENCE) + len(HISTORY_REFERENCE) + len(COMPARE_REFERENCE) + len(GIT_FINALIZE_REFERENCE) + len(MEMORY_REFERENCE) + len(FAMILY_REFERENCE) + len(HANDOVER_REFERENCE) + len(EVENTS_REFERENCE) + len(DERIVE_REFERENCE) + len(LINEAGE_REFERENCE) + len(TOPIC_REFERENCE) + len(GENERATION_REFERENCE) + len(OCCURRENCE_REFERENCE) + len(SERVE_REFERENCE)
+	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE) + len(QUOTA_REFERENCE) + len(RESULT_REFERENCE) + len(HISTORY_REFERENCE) + len(COMPARE_REFERENCE) + len(GIT_FINALIZE_REFERENCE) + len(MEMORY_REFERENCE) + len(FAMILY_REFERENCE) + len(HANDOVER_REFERENCE) + len(EVENTS_REFERENCE) + len(DERIVE_REFERENCE) + len(LINEAGE_REFERENCE) + len(TOPIC_REFERENCE) + len(GENERATION_REFERENCE) + len(OCCURRENCE_REFERENCE) + len(SERVE_REFERENCE) + len(MANAGED_REFERENCE) + len(DELEGATION_REFERENCE)
 }
 
 @(test)
@@ -234,7 +291,7 @@ topic_operation_is_a_private_store_writer_without_launch_after_memory :: proc(t:
 	testing.expect(t, strings.contains(e.condition, "--profile local --target local --operation noko.topic.ACTION --write --expected R"))
 	testing.expect(t, strings.contains(e.offline, "noko topic --help"))
 	testing.expect_value(t, TOPIC_BASE + len(TOPIC_REFERENCE), GENERATION_BASE)
-	testing.expect_value(t, int(e.op), total() - 1 - len(GENERATION_REFERENCE) - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE))
+	testing.expect_value(t, int(e.op), total() - 1 - len(GENERATION_REFERENCE) - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE) - len(MANAGED_REFERENCE) - len(DELEGATION_REFERENCE))
 	testing.expect_value(t, int(Operation.Memory), MEMORY_BASE)
 	testing.expect_value(t, TOPIC_BASE, 98)
 	testing.expect_value(t, int(e.op), LINEAGE_BASE + 1)
@@ -253,7 +310,7 @@ generation_serving_is_a_loopback_read_only_host_appended_last :: proc(t: ^testin
 	testing.expect(t, ok)
 	testing.expect_value(t, int(e.op), GENERATION_BASE)
 	testing.expect_value(t, int(e.op), 99)
-	testing.expect_value(t, int(e.op), total() - 1 - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE))
+	testing.expect_value(t, int(e.op), total() - 1 - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE) - len(MANAGED_REFERENCE) - len(DELEGATION_REFERENCE))
 	testing.expect_value(t, int(e.op), int(Operation.Topic) + 1)
 	testing.expect_value(t, e.group, Group.Generation)
 	testing.expect_value(t, e.effect, Effects{.Reads_Store, .Listens})
@@ -280,7 +337,7 @@ git_finalize_operations_are_appended_and_scoped :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(status.op), GIT_FINALIZE_BASE + 1)
 	testing.expect_value(t, status.effect, Effects{.Reads_Store})
 	testing.expect_value(t, status.grant, Grant.None)
-	testing.expect_value(t, int(status.op), total() - 2 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE) - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE))
+	testing.expect_value(t, int(status.op), total() - 2 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE) - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE) - len(MANAGED_REFERENCE) - len(DELEGATION_REFERENCE))
 	testing.expect_value(t, int(status.op), 77)
 	testing.expect_value(t, int(status.op) + 1, MEMORY_BASE)
 	// The quota and durable run entries keep their ordinals.
@@ -297,7 +354,7 @@ quota_operation_is_offline_and_reads_stdin_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, e.grant, Grant.None)
 	testing.expect_value(t, e.result, Result.Json)
 	testing.expect_value(t, int(e.op), QUOTA_BASE)
-	testing.expect_value(t, int(e.op), total() - 7 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE) - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE))
+	testing.expect_value(t, int(e.op), total() - 7 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE) - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE) - len(MANAGED_REFERENCE) - len(DELEGATION_REFERENCE))
 	testing.expect_value(t, int(e.op), 72)
 	testing.expect_value(t, e.syntax, "noko ai quota --route ROUTE --source SOURCE < RESPONSE")
 	testing.expect(t, strings.contains(e.offline, "noko ai quota --help"))
@@ -319,7 +376,7 @@ reference_id :: proc(i: int) -> string {
 	offset := i
 	for group in ([][]string{
 		REFERENCE[:], LOCAL_REFERENCE[:], WORK_REFERENCE[:], CATALOG_REFERENCE[:],
-		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:], RESULT_REFERENCE[:], HISTORY_REFERENCE[:], COMPARE_REFERENCE[:], GIT_FINALIZE_REFERENCE[:], MEMORY_REFERENCE[:], FAMILY_REFERENCE[:], HANDOVER_REFERENCE[:], EVENTS_REFERENCE[:], DERIVE_REFERENCE[:], LINEAGE_REFERENCE[:], TOPIC_REFERENCE[:], GENERATION_REFERENCE[:], OCCURRENCE_REFERENCE[:], SERVE_REFERENCE[:],
+		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:], RESULT_REFERENCE[:], HISTORY_REFERENCE[:], COMPARE_REFERENCE[:], GIT_FINALIZE_REFERENCE[:], MEMORY_REFERENCE[:], FAMILY_REFERENCE[:], HANDOVER_REFERENCE[:], EVENTS_REFERENCE[:], DERIVE_REFERENCE[:], LINEAGE_REFERENCE[:], TOPIC_REFERENCE[:], GENERATION_REFERENCE[:], OCCURRENCE_REFERENCE[:], SERVE_REFERENCE[:], MANAGED_REFERENCE[:], DELEGATION_REFERENCE[:],
 	}) {
 		if offset < len(group) {return group[offset]}
 		offset -= len(group)
@@ -411,8 +468,15 @@ CATALOG_REFERENCE := [15]string {
 @(test)
 reference_count_matches_parts :: proc(t: ^testing.T) {
 	testing.expect_value(t, REFERENCE_COUNT, len(REFERENCE) + len(LOCAL_REFERENCE) + len(WORK_REFERENCE) + len(CATALOG_REFERENCE))
-	testing.expect_value(t, count(), 108)
-	testing.expect_value(t, total(), 108)
+	testing.expect_value(t, count(), 115)
+	testing.expect_value(t, total(), 115)
+	testing.expect_value(t, int(Operation.Service_Key_Issue), 108)
+	testing.expect_value(t, int(Operation.Service_Key_Inspect), 109)
+	testing.expect_value(t, int(Operation.Service_Key_Revoke), 110)
+	testing.expect_value(t, int(Operation.Serve_Managed_Catalog), 111)
+	testing.expect_value(t, int(Operation.Serve_Managed_Runtime), 112)
+	testing.expect_value(t, int(Operation.Specialist), 113)
+	testing.expect_value(t, int(Operation.Drone), 114)
 	testing.expect_value(t, int(Operation.Session_Lineage), 97)
 	testing.expect_value(t, int(Operation.Serve_Session_Diff), SERVE_BASE)
 	testing.expect_value(t, SERVE_BASE, 101)
@@ -448,7 +512,7 @@ memory_operation_is_a_private_store_writer_without_launch :: proc(t: ^testing.T)
 	testing.expect_value(t, e.effect, Effects{.Reads_Local, .Reads_Store, .Writes_Store})
 	testing.expect_value(t, e.grant, Grant.Store_Write)
 	testing.expect(t, strings.contains(e.offline, "noko memory --help"))
-	testing.expect_value(t, int(e.op), total() - 1 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE) - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE))
+	testing.expect_value(t, int(e.op), total() - 1 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE) - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE) - len(MANAGED_REFERENCE) - len(DELEGATION_REFERENCE))
 	testing.expect_value(t, int(e.op), 78)
 	testing.expect_value(t, int(e.op), MEMORY_BASE)
 }
@@ -477,7 +541,7 @@ session_diff_is_a_read_only_store_comparison_after_every_earlier_id :: proc(t: ^
 	testing.expect_value(t, e.grant, Grant.None)
 	testing.expect_value(t, e.syntax, "noko session diff LEFT RIGHT --store ROOT [--output json]")
 	testing.expect_value(t, int(e.op), COMPARE_BASE)
-	testing.expect_value(t, int(e.op), total() - 4 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE) - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE))
+	testing.expect_value(t, int(e.op), total() - 4 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE) - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE) - len(MANAGED_REFERENCE) - len(DELEGATION_REFERENCE))
 	testing.expect_value(t, int(e.op), 75)
 	// The status operation and its exact text are unchanged.
 	status, status_ok := lookup("noko.session.status")
@@ -495,7 +559,7 @@ session_diff_is_a_read_only_store_comparison_after_every_earlier_id :: proc(t: ^
 family_operations_are_appended_after_git_finalization :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(Operation.Workflow_Run_Child), FAMILY_BASE)
 	testing.expect_value(t, int(Operation.Session_Family), HANDOVER_BASE - 1)
-	testing.expect_value(t, int(Operation.Work_Assign), total() - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE) - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE))
+	testing.expect_value(t, int(Operation.Work_Assign), total() - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE) - len(OCCURRENCE_REFERENCE) - len(SERVE_REFERENCE) - len(MANAGED_REFERENCE) - len(DELEGATION_REFERENCE))
 	testing.expect_value(t, int(Operation.Work_Assign), 83)
 	testing.expect_value(t, int(Operation.Memory), FAMILY_BASE - 1)
 	testing.expect_value(t, int(Operation.Git_Finalize_Status), FAMILY_BASE - 2)
@@ -672,7 +736,7 @@ lookup_is_exact_and_unambiguous :: proc(t: ^testing.T) {
 		_, hit = lookup(id[len(ID_PREFIX):])
 		testing.expect(t, !hit)
 	}
-	for key in ([]string{"", "noko", "noko.", "noko.workflow", "noko.workflow.", "noko.pdf", "NOKO.PDF.INFO", "noko.ai.run ", " noko.ai.run", "noko.workflow.run.durable.x", "noko.catalog.list", "noko.work", "noko.work.", "noko.work.edit", "NOKO.WORK.LIST", "preview a workflow topology"}) {
+	for key in ([]string{"", "noko", "noko.", "noko.workflow", "noko.workflow.", "noko.pdf", "NOKO.PDF.INFO", "noko.ai.run ", " noko.ai.run", "noko.workflow.run.durable.x", "noko.catalog.list", "noko.work", "noko.work.", "noko.work.edit", "NOKO.WORK.LIST", "preview a workflow topology", "noko.service", "noko.service.key", "noko.workflow.serve.managed", "noko.specialist.delegate", "noko.drone.cancel"}) {
 		_, hit := lookup(key)
 		testing.expectf(t, !hit, "%q must miss", key)
 	}
@@ -703,7 +767,8 @@ grants_match_effects :: proc(t: ^testing.T) {
 			want := Grant.Loopback
 			if .Launches in e.effect {
 				want = .Loopback_Store_Launch
-			} else if .Writes_Store in e.effect && int(e.op) >= SERVE_BASE {
+			} else if .Writes_Store in e.effect && int(e.op) >= SERVE_BASE && int(e.op) < MANAGED_BASE {
+				// Managed hosts write only grant state and keep the plain loopback grant.
 				want = .Loopback_Write
 			}
 			testing.expect_value(t, e.grant, want)
@@ -717,7 +782,7 @@ grants_match_effects :: proc(t: ^testing.T) {
 @(test)
 render_fits_exactly_and_fails_one_byte_short :: proc(t: ^testing.T) {
 	size := root_size()
-	testing.expect(t, size > 0 && size <= 65536)
+	testing.expectf(t, size > 65536 && size <= 131072, "root index is %d bytes, outside (65536, 131072]", size)
 	buf := make([]u8, size + 8)
 	defer delete(buf)
 	out, ok := render_root(buf[:size])
@@ -770,7 +835,30 @@ render_has_no_machine_paths :: proc(t: ^testing.T) {
 // Asserted against an independent literal, not against itself.
 @(test)
 root_buffer_capacity_is_fixed :: proc(t: ^testing.T) {
-	testing.expect_value(t, ROOT_BUF_CAP, 65536)
+	testing.expect_value(t, ROOT_BUF_CAP, 131072)
+}
+
+// A caller still holding the earlier 64 KiB destination is refused outright:
+// no bytes are published, so a truncated index can never be mistaken for help.
+@(test)
+earlier_root_capacity_is_rejected_without_partial_text :: proc(t: ^testing.T) {
+	old := make([]u8, 65536)
+	defer delete(old)
+	rejected, old_ok := render_root(old)
+	testing.expect(t, !old_ok)
+	testing.expect_value(t, len(rejected), 0)
+
+	size := root_size()
+	exact := make([]u8, size)
+	defer delete(exact)
+	full := make([]u8, 131072)
+	defer delete(full)
+	exact_out, exact_ok := render_root(exact)
+	full_out, full_ok := render_root(full)
+	testing.expect(t, exact_ok && full_ok)
+	testing.expect_value(t, len(exact_out), size)
+	testing.expect_value(t, len(full_out), size)
+	testing.expect(t, string(exact_out) == string(full_out), "exact and full capacity renders differ")
 }
 
 @(test)

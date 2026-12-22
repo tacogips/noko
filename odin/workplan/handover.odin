@@ -40,7 +40,7 @@ action_operation :: proc "contextless" (a: wb.Action) -> (Operation, bool) {
 	case .Supersede: return .Supersede, true
 	case .Accept: return .Accept, true
 	case .Reopen: return .Reopen, true
-	case .None: return .Register, false
+	case .None, .Renew, .Suspend, .Answer, .Release, .Cancel: return .Register, false
 	}
 	return .Register, false
 }

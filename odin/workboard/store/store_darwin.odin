@@ -353,6 +353,21 @@ read :: proc(s: ^Store, q: Query, allocator := context.allocator) -> (r: Reply) 
 }
 
 @(private)
+posix_open_image :: proc(dir: i32) -> posix.FD {
+	return posix.openat(posix.FD(dir), IMAGE_NAME, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+}
+
+@(private)
+posix_close :: proc(fd: i32) {
+	posix.close(posix.FD(fd))
+}
+
+@(private)
+sync_fd :: proc(fd: i32) -> bool {
+	return posix.fsync(posix.FD(fd)) == .OK
+}
+
+@(private)
 cut_here :: proc(s: ^Store) -> bool {
 	s.steps += 1
 	return s.cut != 0 && s.steps == s.cut

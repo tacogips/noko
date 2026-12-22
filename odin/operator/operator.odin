@@ -134,7 +134,7 @@ Operation :: enum u8 {
 	Serve_Generation,
 	// One-shot occurrence inspection and acceptance, appended after generation serving: ordinal 100.
 	Events_Occurrence,
-	// Installed loopback hosts and local continuation, appended last: ordinals 101 to 107.
+	// Installed loopback hosts and local continuation, appended after occurrence: ordinals 101 to 107.
 	Serve_Session_Diff,
 	Serve_Runtime_Events,
 	Serve_Runtime_Models,
@@ -142,6 +142,15 @@ Operation :: enum u8 {
 	Serve_Control_Resume,
 	Serve_Control_Continue,
 	Workflow_Continue,
+	// Managed loopback grants and their hosts: ordinals 108 to 112.
+	Service_Key_Issue,
+	Service_Key_Inspect,
+	Service_Key_Revoke,
+	Serve_Managed_Catalog,
+	Serve_Managed_Runtime,
+	// Local specialist delegation, appended last: Specialist 113, Drone 114.
+	Specialist,
+	Drone,
 }
 
 Group :: enum u8 {
@@ -175,6 +184,8 @@ Group :: enum u8 {
 	Serve_Read,
 	Serve_Control,
 	Continue,
+	Managed,
+	Delegation,
 }
 
 Effect :: enum u8 {
@@ -230,7 +241,7 @@ Entry :: struct {
 ID_PREFIX :: "noko."
 
 // Root help render buffer capacity in bytes.
-ROOT_BUF_CAP :: 65536
+ROOT_BUF_CAP :: 131072
 
 @(private, rodata)
 GROUP_TITLES := [Group]string {
@@ -264,6 +275,8 @@ GROUP_TITLES := [Group]string {
 	.Serve_Read = "local session read hosts (one loopback GraphQL event page or model read of one saved run; no launch, no write)",
 	.Serve_Control = "local workflow control hosts (one loopback GraphQL mutation of one saved run; each verb needs its own consent)",
 	.Continue = "local answer and resume (one parked question of one saved run; the answer is consumed once)",
+	.Managed = "managed loopback grants (expiring, revocable; local only)",
+	.Delegation = "local specialist delegation (one board and one topic policy directory, offline, no provider, never launches)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -987,6 +1000,60 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store, .Writes_Store, .Launches}, effect_in = "consumes the answer once and resumes the run, launching agent steps; never listens",
 		grant = .Store_Launch, condition = "private ROOT; the pending question and revision from status; each of the three options once in any order; the complete matching GRANT or PGRANT, never both; execution denies a missing grant; at most 72 tokens after the store and run id",
 		offline = `noko workflow status --store "$ROOT" --run-id 7; noko workflow continue --help`, limit = "run id ID is a positive decimal; at most 72 tokens after the store and run id", result = .Report,
+	},
+	.Service_Key_Issue = {
+		op = .Service_Key_Issue, id = "noko.service.key.issue", group = .Managed, label = "issue an expiring loopback grant",
+		syntax = "noko service key issue --keys DIR --instance I --generation G --scope S ... --ttl T --out FILE",
+		example = `noko service key issue --keys "$KEYS" --instance "$I" --generation 1 --scope catalog.read --ttl 600 --out "$OUT"`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "writes DIR and the token once to FILE", grant = .Store_Write,
+		condition = "0700 DIR; FILE missing in another 0700 directory",
+		offline = "noko service key issue --help", limit = "T 1 to 86400 seconds, 4096 grants", result = .Line,
+	},
+	.Service_Key_Inspect = {
+		op = .Service_Key_Inspect, id = "noko.service.key.inspect", group = .Managed, label = "read one grant without its token",
+		syntax = "noko service key inspect --keys DIR --id ID", example = `noko service key inspect --keys "$KEYS" --id "$ID"`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "reads one grant and records the observed time", grant = .Store_Write,
+		condition = "private DIR",
+		offline = "noko service key inspect --help", limit = "one grant", result = .Json,
+	},
+	.Service_Key_Revoke = {
+		op = .Service_Key_Revoke, id = "noko.service.key.revoke", group = .Managed, label = "revoke one grant for good",
+		syntax = "noko service key revoke --keys DIR --id ID", example = `noko service key revoke --keys "$KEYS" --id "$ID"`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "commits a terminal flag in DIR", grant = .Store_Write,
+		condition = "private DIR",
+		offline = "noko service key revoke --help", limit = "one grant", result = .Line,
+	},
+	.Serve_Managed_Catalog = {
+		op = .Serve_Managed_Catalog, id = "noko.workflow.serve.managed.catalog", group = .Managed, label = "serve the local catalog to managed grants",
+		syntax = "noko workflow serve --managed catalog --keys DIR --instance I --generation G --scope S ...",
+		example = `noko workflow serve --managed catalog --keys "$KEYS" --instance "$I" --generation 1 --scope catalog.read`,
+		effect = {.Reads_Store, .Writes_Store, .Listens}, effect_in = "binds 127.0.0.1 only; each request needs a current grant", grant = .Loopback,
+		condition = "private DIR; new generation G; CAT",
+		offline = "noko workflow serve --managed catalog --help", limit = "64 requests, 60 seconds", result = .Stream,
+	},
+	.Serve_Managed_Runtime = {
+		op = .Serve_Managed_Runtime, id = "noko.workflow.serve.managed.runtime", group = .Managed, label = "serve one saved run to managed grants",
+		syntax = "noko workflow serve --managed runtime N --store ROOT --keys DIR --instance I --generation G --scope session.status",
+		example = `noko workflow serve --managed runtime 7 --store "$ROOT" --keys "$KEYS" --instance "$I" --generation 2 --scope session.status`,
+		effect = {.Reads_Store, .Writes_Store, .Listens}, effect_in = "binds 127.0.0.1 only; reads run N per granted request", grant = .Loopback,
+		condition = "private DIR and ROOT; new generation G",
+		offline = "noko workflow serve --managed runtime --help", limit = "64 requests, 60 seconds", result = .Stream,
+	},
+	.Specialist = {
+		op = .Specialist, id = "noko.specialist", group = .Delegation, label = "delegate one topic task to a local specialist under a scoped lease",
+		syntax = "noko specialist (preview | delegate | renew | run | handover | release | resume | retry) --store DIR --topics DIR --bot B --topic TOPIC --task T --name NAME [options]",
+		example = `noko specialist preview --store "$DIR" --topics "$TOPICS" --bot 42 --topic topic:alpha --task 2 --name builder --worker "$WORKER" --reviewer "$REVIEWER" --ttl 60 --input ready`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "preview only reads; each signed edit publishes board.img once under the topic and board locks; run executes one local literal step; never launches", grant = .Store_Write,
+		condition = "private DIRs with mode 0700; an edit needs --profile local --target local --operation noko.specialist.ACTION --write --expected VERSION --request HEX --signature HEX; review with noko work accept or reject --topics DIR --bot B --name NAME",
+		offline = "noko specialist --help", limit = "names 1 to 32 characters, ttl 1 to 600 seconds, input up to 4096 bytes; remote workers, providers and serving tickets are unsupported", result = .Json,
+	},
+	.Drone = {
+		op = .Drone, id = "noko.drone", group = .Delegation, label = "inspect and control leased task attempts",
+		syntax = "noko drone (list | status | monitor | answer | cancel) --store DIR --topics DIR --bot B --topic TOPIC [options]",
+		example = `noko drone list --store "$DIR" --topics "$TOPICS" --bot 42 --topic topic:alpha`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "list, status and monitor only read; answer and cancel each publish board.img once; never launches", grant = .Store_Write,
+		condition = "private DIRs with mode 0700; an edit needs --profile local --target local --operation noko.drone.ACTION --write --expected VERSION --request HEX --signature HEX",
+		offline = "noko drone --help", limit = "one poll per monitor, at most 32 rows per list", result = .Json,
 	},
 }
 

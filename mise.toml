@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:windows", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:answer-cross", "verify:graphql-work-detail", "verify:plan-questions", "verify:event-occurrence", "verify:graphql-session-views"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:windows", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:answer-cross", "verify:graphql-work-detail", "verify:plan-questions", "verify:event-occurrence", "verify:graphql-session-views", "verify:service-keys", "verify:topic-delegation"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -1742,4 +1742,40 @@ python -B tests/graphql_session_views/check.py "$work/views-none/noko" "$work/vi
 # Existing owners again after the run.
 python -B "$deps" odin/runhost --forbid odin/flowapi --forbid vendor/odin-graphql --forbid odin/eventquery --forbid odin/modelquery
 python -B "$deps" odin/cmd/noko --require odin/sessionview --require odin/runhost --require odin/runtimesession --require odin/flowapi --require odin/operator
+'''
+
+[tasks."verify:service-keys"]
+description = "Verify managed loopback grants: the pure package and Hako store (boundaries, probes, Lean, checked tests, Quint witnesses, production replay and mutants), native host gate tests, and real loopback acceptance against checked and optimized executables"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B odin/servicekeys/check.py
+work=$(cd "$RAVEN_RUN_DIR" && pwd -P)
+# The key store needs ancestors that others cannot write, so fixtures use the per-user temp root.
+user_tmp=$(getconf DARWIN_USER_TEMP_DIR)
+private_root=$(ODIN_BUILD_ROOT="$(cd "$user_tmp" && pwd -P)/odin" python3 -B scripts/odin_paths.py)
+private=$(mktemp -d "$private_root/run.XXXXXXXX")
+trap 'rm -rf "$private"' EXIT
+names=main.managed_forms_are_exact_and_ordered,main.managed_request_headers_are_exact,main.managed_catalog_denials_open_no_root,main.managed_runtime_reads_only_after_the_final_gate
+for mode in none speed; do
+  mkdir -m 700 "$private/keys-cmd-fixtures-$mode"
+  out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -define:SERVICEKEY_TEST_ROOT="$private/keys-cmd-fixtures-$mode" -out:"$work/keys-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 4 tests"
+  mkdir "$work/keys-$mode"
+  odin build odin/cmd/noko -vet -vet-packages:main,operator,servicekeys,keylocal -o:"$mode" -out:"$work/keys-$mode/noko"
+  odin build odin/cmd/noko -vet -vet-packages:main,operator,servicekeys,keylocal -o:"$mode" -define:SERVICEKEY_DRIVER=true -out:"$work/keys-$mode/noko-driver"
+done
+# Real executables over fresh private key stores and ephemeral loopback sockets.
+python -B tests/service_keys/check.py "$work/keys-none/noko" "$work/keys-speed/noko" "$work/keys-none/noko-driver" "$work/keys-speed/noko-driver"
+'''
+
+[tasks."verify:topic-delegation"]
+description = "Verify local specialist delegation: package and public import boundaries, Lean fence theorems, checked tests, Quint model with production replay and targeted mutants, and the real debug and speed noko CLIs"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B tests/topicdelegation/gate.py
 '''

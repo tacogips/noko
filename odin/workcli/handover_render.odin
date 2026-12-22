@@ -35,6 +35,9 @@ PHASE_NAMES := [wb.Phase]string {
 	.Pending  = "pending",
 	.Returned = "returned",
 	.Accepted = "accepted",
+	.Suspended   = "suspended",
+	.Interrupted = "interrupted",
+	.Cancelled   = "cancelled",
 }
 
 @(rodata)
@@ -47,6 +50,11 @@ ACTION_NAMES := [wb.Action]string {
 	.Supersede = "supersede",
 	.Accept    = "accept",
 	.Reopen    = "reopen",
+	.Renew     = "renew",
+	.Suspend   = "suspend",
+	.Answer    = "answer",
+	.Release   = "release",
+	.Cancel    = "cancel",
 }
 
 // False when the task is missing from the state.

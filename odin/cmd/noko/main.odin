@@ -60,10 +60,23 @@ main :: proc() {
 		// Leading `serve` selects the loopback list host. Its tail is validated
 		// there and invalid forms exit 2 before stdin, any store or a bind.
 		if len(args) >= 3 && args[2] == "serve" { os.exit(work_serve_main(args[3:])) }
+		// A review of a delegated task names its topic policy directory.
+		if len(args) >= 3 && (args[2] == "accept" || args[2] == "reject" || args[2] == "supersede" || args[2] == "reopen") {
+			for arg in args[3:] {
+				if arg == "--topics" { os.exit(workcli.delegation_main("work", args[2:], nil, specialist_runner)) }
+			}
+		}
 		os.exit(workcli.process_main(args[2:]))
+	}
+	// Local specialist delegation: exact words only, before the fallback.
+	if len(args) >= 2 && (args[1] == "specialist" || args[1] == "drone") {
+		os.exit(workcli.delegation_main(args[1], args[2:], nil, specialist_runner))
 	}
 	// The API server owns its cleanup before returning to os.exit.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "serve" {
+		// A leading --managed selects managed grants. It is matched before the
+		// catalog scan, and its exact parser rejects mixed selectors with exit 2.
+		if len(args) >= 4 && args[3] == "--managed" { os.exit(managed_serve_main(args[3:])) }
 		// Any --catalog argument selects the catalog host; invalid forms
 		// exit 2 there and never reach the legacy file server.
 		for arg in args[3:] {

@@ -62,8 +62,9 @@ HEADER = (
 )
 FOOTER = ("\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n"
           "      noko config --help, noko environment --help, noko doctor --help, noko work --help, noko work serve --help,\n"
-          "      noko workflow catalog --help, noko workflow serve --catalog --help, noko workflow serve --runtime --help,\n      noko knowledge --help, noko search --help, noko document --help, noko ai quota --help\n")
-ROOT_LIMIT = 65536
+          "      noko workflow catalog --help, noko workflow serve --catalog --help, noko workflow serve --runtime --help,\n      noko knowledge --help, noko search --help, noko document --help, noko ai quota --help,\n"
+          "      noko service key --help, noko workflow serve --managed --help\n")
+ROOT_LIMIT = 131072
 DOCUMENT_GROUP = "local documents (read-only, untrusted output; explicit read authorization)"
 QUOTA_GROUP = "offline quota inspection (one response on stdin; no provider, no model start)"
 GIT_FINAL_GROUP = "local Git finalization (one explicit request, one private local repository, one fixed branch update)"
@@ -716,6 +717,53 @@ check(len(OCCURRENCE_PRIOR) == 101 and WANT_IDS[:101] == OCCURRENCE_PRIOR and le
                              "noko.workflow.continue"]
       and len(set(WANT_IDS)) == 108,
       "108 IDs, the prior 101 unchanged, seven installed host and continue entries appended at 101 to 107")
+SERVE_PRIOR = list(WANT_IDS)
+MANAGED_GROUP = "managed loopback grants (expiring, revocable; local only)"
+ROWS += [
+    (MANAGED_GROUP, "noko.service.key.issue", "issue an expiring loopback grant",
+     "noko service key issue --keys DIR --instance I --generation G --scope S ... --ttl T --out FILE",
+     ['noko service key issue --keys "$KEYS" --instance "$I" --generation 1 --scope catalog.read --ttl 600 --out "$OUT"'],
+     "writes DIR and the token once to FILE", "0700 DIR; FILE missing in another 0700 directory",
+     "noko service key issue --help"),
+    (MANAGED_GROUP, "noko.service.key.inspect", "read one grant without its token",
+     "noko service key inspect --keys DIR --id ID", ['noko service key inspect --keys "$KEYS" --id "$ID"'],
+     "reads one grant and records the observed time", "private DIR", "noko service key inspect --help"),
+    (MANAGED_GROUP, "noko.service.key.revoke", "revoke one grant for good",
+     "noko service key revoke --keys DIR --id ID", ['noko service key revoke --keys "$KEYS" --id "$ID"'],
+     "commits a terminal flag in DIR", "private DIR", "noko service key revoke --help"),
+    (MANAGED_GROUP, "noko.workflow.serve.managed.catalog", "serve the local catalog to managed grants",
+     "noko workflow serve --managed catalog --keys DIR --instance I --generation G --scope S ...",
+     ['noko workflow serve --managed catalog --keys "$KEYS" --instance "$I" --generation 1 --scope catalog.read'],
+     "binds 127.0.0.1 only; each request needs a current grant", "private DIR; new generation G; CAT",
+     "noko workflow serve --managed catalog --help"),
+    (MANAGED_GROUP, "noko.workflow.serve.managed.runtime", "serve one saved run to managed grants",
+     "noko workflow serve --managed runtime N --store ROOT --keys DIR --instance I --generation G --scope session.status",
+     ['noko workflow serve --managed runtime 7 --store "$ROOT" --keys "$KEYS" --instance "$I" --generation 2 --scope session.status'],
+     "binds 127.0.0.1 only; reads run N per granted request", "private DIR and ROOT; new generation G",
+     "noko workflow serve --managed runtime --help"),
+]
+DELEGATION_GROUP = "local specialist delegation (one board and one topic policy directory, offline, no provider, never launches)"
+ROWS += [
+    (DELEGATION_GROUP, "noko.specialist", "delegate one topic task to a local specialist under a scoped lease",
+     "noko specialist (preview | delegate | renew | run | handover | release | resume | retry) --store DIR --topics DIR --bot B --topic TOPIC --task T --name NAME [options]",
+     ['noko specialist preview --store "$DIR" --topics "$TOPICS" --bot 42 --topic topic:alpha --task 2 --name builder --worker "$WORKER" --reviewer "$REVIEWER" --ttl 60 --input ready'],
+     "preview only reads; each signed edit publishes board.img once under the topic and board locks; run executes one local literal step; never launches",
+     "private DIRs with mode 0700; an edit needs --profile local --target local --operation noko.specialist.ACTION --write --expected VERSION --request HEX --signature HEX; review with noko work accept or reject --topics DIR --bot B --name NAME",
+     "noko specialist --help"),
+    (DELEGATION_GROUP, "noko.drone", "inspect and control leased task attempts",
+     "noko drone (list | status | monitor | answer | cancel) --store DIR --topics DIR --bot B --topic TOPIC [options]",
+     ['noko drone list --store "$DIR" --topics "$TOPICS" --bot 42 --topic topic:alpha'],
+     "list, status and monitor only read; answer and cancel each publish board.img once; never launches",
+     "private DIRs with mode 0700; an edit needs --profile local --target local --operation noko.drone.ACTION --write --expected VERSION --request HEX --signature HEX",
+     "noko drone --help"),
+]
+WANT_IDS = [r[1] for r in ROWS]
+check(len(SERVE_PRIOR) == 108 and len(WANT_IDS) == 115 and WANT_IDS[:108] == SERVE_PRIOR
+      and WANT_IDS[108:] == ["noko.service.key.issue", "noko.service.key.inspect", "noko.service.key.revoke",
+                             "noko.workflow.serve.managed.catalog", "noko.workflow.serve.managed.runtime",
+                             "noko.specialist", "noko.drone"]
+      and len(set(WANT_IDS)) == 115,
+      "115 IDs, the prior 108 unchanged, managed grants at 108 to 112 and delegation at 113 and 114")
 
 
 def block(row):
@@ -860,7 +908,7 @@ check(CANARY.encode() not in EXPECTED, "index must not echo the environment")
 
 first_end, pieces = blocks_of(EXPECTED)
 check(len(pieces) == len(WANT_IDS), "one block per reference ID")
-check(len(EXPECTED) <= ROOT_LIMIT, f"expected index {len(EXPECTED)} bytes exceeds {ROOT_LIMIT}")
+check(65536 < len(EXPECTED) <= ROOT_LIMIT, f"expected index {len(EXPECTED)} bytes outside (65536, {ROOT_LIMIT}]")
 for i, piece in enumerate(pieces):
     deleted = EXPECTED.replace(piece, b"", 1)
     check(deleted != EXPECTED and structural(deleted) is not None, f"deleting block {WANT_IDS[i]} accepted")
@@ -1379,6 +1427,87 @@ for args in (["knowledge"], ["knowledge", "--help", "extra"], ["knowledge", "-h"
     check(proc.stdout != EXPECTED and proc.stdout != khelp.stdout, f"{args}: rendered help or index")
 check(tree(SCRATCH) == snapshot, "knowledge help or rejection changed the scratch tree")
 check(not os.path.exists(SENTINEL), "knowledge help launched a program")
+
+# 9. Managed grants: every registry entry has offline verb help that states the
+#    registry syntax, and near forms are usage errors before stdin or any file.
+
+snapshot = tree(SCRATCH)
+MANAGED_ROWS = [r for r in ROWS if r[0] == MANAGED_GROUP]
+check(len(MANAGED_ROWS) == 5, "five managed rows")
+for row in MANAGED_ROWS:
+    words = row[3].split()[1:]
+    stop = next(i for i, word in enumerate(words) if word.startswith("--keys") or word == "N")
+    proc = run([*words[:stop], "--help"])
+    check(proc.returncode == 0 and proc.stderr == b"", f"{row[1]} help: exit {proc.returncode}")
+    check(proc.stdout.startswith(f"usage: {row[3]}\n".encode()), f"{row[1]} help differs from the registry syntax")
+for args in (["service", "key", "--help"], ["workflow", "serve", "--managed", "--help"]):
+    proc = run(args)
+    check(proc.returncode == 0 and proc.stderr == b"" and proc.stdout.startswith(b"usage: noko "), f"{args}: help")
+ABSENT = os.path.join(SCRATCH, "absent-keys")
+ABSENT_OUT = os.path.join(SCRATCH, "absent-out")
+IDENT = "0123456789abcdef0123456789abcdef"
+LAUNCH = ["--keys", ABSENT, "--instance", IDENT, "--generation", "1", "--scope", "catalog.read"]
+ISSUE = ["service", "key", "issue", *LAUNCH, "--ttl", "60", "--out", ABSENT_OUT]
+SERVE = ["workflow", "serve", "--managed", "catalog", *LAUNCH]
+RUNTIME = ["workflow", "serve", "--managed", "runtime", "1", "--store", WORK, *LAUNCH[:-1], "session.status"]
+MANAGED_REFUSED = [
+    ["service", "key"], ["service", "key", "bogus"], ["service", "key", "--help", "x"],
+    ISSUE[:-1], ISSUE + ["x"], ISSUE[:3] + ISSUE[5:7] + ISSUE[3:5] + ISSUE[7:],
+    [*ISSUE[:10], "catalog.source", *ISSUE[11:]],
+    [*ISSUE[:10], "catalog.read", "--scope", "catalog.read", *ISSUE[11:]],
+    [*ISSUE[:10], "catalog.read", "--scope", "session.status", *ISSUE[11:]],
+    [*ISSUE[:12], "0", *ISSUE[13:]], [*ISSUE[:12], "86401", *ISSUE[13:]],
+    [*ISSUE[:8], "01", *ISSUE[9:]], [*ISSUE[:6], IDENT.upper(), *ISSUE[7:]],
+    ["service", "key", "revoke", "--keys", ABSENT, "--id", IDENT[:-1]],
+    ["service", "key", "inspect", "--id", IDENT, "--keys", ABSENT],
+    SERVE + ["--once"], SERVE + ["--read"], SERVE + ["--catalog"], SERVE[:-2],
+    ["workflow", "serve", "--catalog", "--managed", "catalog", *LAUNCH],
+    ["workflow", "serve", "--managed", "session-diff", *LAUNCH],
+    ["workflow", "serve", "--managed", "catalog", *LAUNCH[:-1], "session.status"],
+    RUNTIME[:-1] + ["catalog.read"], RUNTIME + ["--once"],
+    # Mixed selectors, in either order, never reach a managed or generation host.
+    ["workflow", "serve", "--generation", "1", "--managed", "catalog", *LAUNCH],
+    ["workflow", "serve", "--generation", "1", "--runtime", "1", "--store", WORK, "--managed", "catalog"],
+    ["workflow", "serve", "--managed", "--generation", "1", "--runtime", "1", "--store", WORK],
+    ["workflow", "serve", "--runtime", "1", "--store", WORK, "--once", "--managed", "runtime"],
+    ["workflow", "serve", "--session-diff", "1", "2", "--store", WORK, "--once", "--managed"],
+    ["workflow", "serve", "--control", "1", "--managed", "catalog", *LAUNCH],
+]
+for args in MANAGED_REFUSED:
+    proc = run(args)
+    check(proc.returncode == 2 and proc.stdout == b"", f"{args}: expected usage exit 2, got {proc.returncode}")
+    check(CANARY.encode() not in proc.stderr, f"{args}: canary in stderr")
+check(tree(SCRATCH) == snapshot, "managed help or rejection changed the scratch tree")
+check(not os.path.exists(ABSENT) and not os.path.exists(ABSENT_OUT), "managed parsing created a path")
+check(not os.path.exists(SENTINEL), "managed parsing launched a program")
+
+# 10. Delegation: help is offline, offers every action the registry syntax names,
+#     and near forms are usage errors before stdin or any file.
+
+snapshot = tree(SCRATCH)
+DELEGATION_ROWS = [r for r in ROWS if r[0] == DELEGATION_GROUP]
+check(len(DELEGATION_ROWS) == 2, "two delegation rows")
+for row in DELEGATION_ROWS:
+    group = row[3].split()[1]
+    actions = row[3].split("(", 1)[1].split(")", 1)[0].split(" | ")
+    proc = run([group, "--help"])
+    check(proc.returncode == 0 and proc.stderr == b"", f"{row[1]} help: exit {proc.returncode}")
+    check(proc.stdout.startswith(
+        f"noko {group}: local specialist delegation over one private board and one private topic policy\n".encode()),
+        f"{row[1]} help heading")
+    for action in actions:
+        check(f"\n  noko {group} {action} --store DIR --topics DIR ".encode() in proc.stdout,
+              f"{row[1]} help lacks {action}")
+    check(run([group, "-h"]).stdout == proc.stdout, f"{row[1]} -h differs from --help")
+    check(proc.stdout != EXPECTED, f"{row[1]} help rendered the root index")
+    check(CANARY.encode() not in proc.stdout, f"{row[1]} help echoed a secret")
+for args in (["specialist"], ["drone"], ["specialist", "bogus"], ["drone", "delegate"], ["specialist", "list"],
+             ["specialist", "--help", "x"], ["drone", "list", "--store", CANARY]):
+    proc = run(args)
+    check(proc.returncode == 2 and proc.stdout == b"", f"{args}: expected usage exit 2, got {proc.returncode}")
+    check(CANARY.encode() not in proc.stderr, f"{args}: canary in stderr")
+check(tree(SCRATCH) == snapshot, "delegation help or rejection changed the scratch tree")
+check(not os.path.exists(SENTINEL), "delegation parsing launched a program")
 
 if FAILS:
     print(f"{len(FAILS)} discovery check(s) failed", file=sys.stderr)

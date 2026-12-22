@@ -147,7 +147,7 @@ for grant in ("Loopback", "Loopback_Write", "Loopback_Store_Launch", "Store_Laun
 require(any(s["hit"] and s["ordinal"] == 96 for s in seen) and any(s["hit"] and s["ordinal"] == 97 for s in seen),
         "no status or lineage witness at 96 and 97")
 require(sum(1 for s in seen if s["op"] == "lookup" and not s["hit"]) >= 7, "fewer than seven near-miss witnesses")
-for bad in (-1, 108, 109):
+for bad in (-1, 115, 116):
     require(any(s["op"] == "select" and not s["hit"] and s["idx"] == bad for s in seen), f"no invalid index witness {bad}")
 require(len(seen) >= 40, "too few recorded states")
 

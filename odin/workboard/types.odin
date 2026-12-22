@@ -93,6 +93,16 @@ Reason :: enum u8 {
 	Bad_Evidence,
 	Foreign_Store,
 	Managed_Task,
+	// Delegation reasons.
+	Stale_Lease,
+	Lease_Expired,
+	Not_Interrupted,
+	Name_Busy,
+	Stale_Policy,
+	Inactive_Policy,
+	Bad_Predecessor,
+	Clock_Regressed,
+	Conflict,
 }
 
 Location :: struct {
@@ -216,6 +226,7 @@ Result :: struct {
 	revision: u64,
 	edited:   [4]Task_ID,
 	edited_n: u8,
+	replayed: bool, // an exact repeat of a committed delegated request
 }
 
 Anomaly :: enum u8 {

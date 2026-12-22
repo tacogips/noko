@@ -10,6 +10,9 @@ MAGIC :: "NKWB0001"
 // the private image encoder writes it.
 @(private)
 MAGIC_MANAGED :: "NKWB0002"
+// Managed schema that also holds delegated entries and their commit seconds.
+@(private)
+MAGIC_DELEGATED :: "NKWB0003"
 @(private)
 MAX_REQUEST :: 1024 + 2 * wb.MAX_TEXT
 
@@ -92,7 +95,8 @@ decode_image :: proc(data: []u8, allocator: mem.Allocator, managed_ok: bool) -> 
 	if len(data) > wb.MAX_IMAGE {return {}, .Corrupt}
 	r := Reader{data = data}
 	magic := take(&r, len(MAGIC))
-	managed := managed_ok && magic != nil && string(magic) == MAGIC_MANAGED
+	delegated := managed_ok && magic != nil && string(magic) == MAGIC_DELEGATED
+	managed := delegated || (managed_ok && magic != nil && string(magic) == MAGIC_MANAGED)
 	if magic == nil || (string(magic) != MAGIC && !managed) {return {}, .Corrupt}
 	s = wb.state_init(allocator)
 	failed :: proc(state: ^wb.State, reason: wb.Reason) -> (wb.State, wb.Reason) {
@@ -173,7 +177,7 @@ decode_image :: proc(data: []u8, allocator: mem.Allocator, managed_ok: bool) -> 
 		append(&s.links, l)
 	}
 	if managed {
-		if hwhy := get_handover(&r, &s, allocator); hwhy != .None {return failed(&s, hwhy)}
+		if hwhy := get_handover(&r, &s, allocator, delegated); hwhy != .None {return failed(&s, hwhy)}
 	}
 	if r.bad || r.at != len(data) {return failed(&s, .Corrupt)}
 	if managed {
@@ -185,7 +189,7 @@ decode_image :: proc(data: []u8, allocator: mem.Allocator, managed_ok: bool) -> 
 // Managed extension: nonce, directory identity, then every signed request in
 // order. Each canonical request must be strict, so it re-encodes identically.
 @(private)
-get_handover :: proc(r: ^Reader, s: ^wb.State, allocator: mem.Allocator) -> wb.Reason {
+get_handover :: proc(r: ^Reader, s: ^wb.State, allocator: mem.Allocator, delegated: bool) -> wb.Reason {
 	h := &s.handover
 	nonce := take(r, 16)
 	if nonce == nil {return .Corrupt}
@@ -212,11 +216,26 @@ get_handover :: proc(r: ^Reader, s: ^wb.State, allocator: mem.Allocator) -> wb.R
 		if !same {return .Corrupt}
 		sig: wb.Signature
 		copy(sig[:], sigb)
-		e, eok := wb.entry_make(req, sig, allocator)
+		at: u64
+		if req.delegation.present {
+			if !delegated {return .Corrupt}
+			at = get_u64(r)
+			if r.bad || at == 0 {return .Corrupt}
+		}
+		e, eok := wb.entry_make(req, sig, allocator, at)
 		if !eok {return .Out_Of_Memory}
 		append(&h.log, e)
 	}
+	if delegated != has_delegation(s) {return .Corrupt}
 	return .None
+}
+
+@(private)
+has_delegation :: proc(s: ^wb.State) -> bool {
+	for &e in s.handover.log {
+		if e.req.delegation.present {return true}
+	}
+	return false
 }
 
 @(private)
@@ -279,6 +298,7 @@ handover_size :: proc(s: ^wb.State) -> int {
 	for &e in s.handover.log {
 		canon := wb.request_canonical(&e.req, context.temp_allocator)
 		n += 4 + len(canon) + 64
+		if e.req.delegation.present {n += 8}
 		delete(canon, context.temp_allocator)
 	}
 	return n
@@ -293,7 +313,7 @@ encode_image :: proc(s: ^wb.State, allocator: mem.Allocator) -> (out: []u8, why:
 	buf, err := make([]u8, size, allocator)
 	if err != .None {return nil, .Out_Of_Memory}
 	at := 0
-	put_bytes(buf, &at, managed ? MAGIC_MANAGED : MAGIC)
+	put_bytes(buf, &at, managed ? (has_delegation(s) ? MAGIC_DELEGATED : MAGIC_MANAGED) : MAGIC)
 	put_u64(buf, &at, s.version)
 	put_u64(buf, &at, s.next_task)
 	put_u64(buf, &at, s.next_comment)
@@ -346,6 +366,7 @@ encode_image :: proc(s: ^wb.State, allocator: mem.Allocator) -> (out: []u8, why:
 			delete(canon, context.temp_allocator)
 			copy(buf[at:], e.sig[:])
 			at += 64
+			if e.req.delegation.present {put_u64(buf, &at, e.at)}
 		}
 	}
 	if at != size {

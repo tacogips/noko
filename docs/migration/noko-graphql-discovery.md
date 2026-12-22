@@ -86,6 +86,9 @@ selector and `noko workflow continue --help` locally. Events and models
 share runtime help. Keep the old footer links. The renderer omits `limit`,
 so expose bounds in the new visible fields as well as typed metadata.
 Keep all old blocks unchanged and the full index within 65536 bytes.
+That bound records the 108-entry contract. For root help alone it is superseded
+by the [115-entry capacity
+amendment](noko-operator-115.md#root-help-capacity-amendment-pending-neon-approval).
 Borrow static strings and caller buffers. Unknown IDs, invalid indices and
 short buffers return failure with no usable output. Check exact fit, one
 byte short, sentinel storage and zero allocations. Never retain trace views.
@@ -96,6 +99,9 @@ cannot authorize a write. A lost or unconfirmed reply does not prove rollback.
 Inspect status before retrying. Preserve existing diagnostics and exit codes.
 
 ## Acceptance and integration
+
+The totals below describe this slice. Later rows at 108 to 114 bring the
+table to 115, see [the integration design](noko-operator-115.md).
 
 1. In operator tests replace segmented tail arithmetic with one independent
    literal ID sequence. Keep separate authored expectations in the consumer

@@ -127,7 +127,8 @@ WANT :: [?]string {
 // are 79 to 82, the eight signed handover entries are 83 to 90, the five event ledger
 // leaves are 91 to 95, workflow rerun is 96, session lineage is 97, topic is 98, serve
 // generation is 99 and the event occurrence leaf is 100. The installed loopback hosts and
-// local continue are 101 to 107, last. The total is 108.
+// local continue are 101 to 107. These 108 are the base. Managed grants are 108 to 112
+// and local delegation is 113 and 114, last. The total is 115.
 DOCUMENT_BASE :: 68
 EVENTS_ORDINAL :: HANDOVER_ORDINAL + HANDOVER_COUNT
 EVENTS_COUNT :: 5
@@ -154,15 +155,38 @@ TOPIC_COUNT :: 1
 GENERATION_ORDINAL :: TOPIC_ORDINAL + TOPIC_COUNT
 // The event occurrence leaf is appended after generation serving at 100.
 OCCURRENCE_ORDINAL :: GENERATION_ORDINAL + 1
-// Installed loopback hosts and local continue are appended last at 101 to 107.
+// Installed loopback hosts and local continue are appended at 101 to 107.
 SERVE_ORDINAL :: 101
-TOTAL_COUNT :: 108
+BASE_COUNT :: 108
+TOTAL_COUNT :: 115
+
+// The appended rows, authored here apart from the registry, in index order from 108.
+Extension_Row :: struct {
+	index:  int,
+	op:     operator.Operation,
+	id:     string,
+	group:  operator.Group,
+	effect: operator.Effects,
+	grant:  operator.Grant,
+	result: operator.Result,
+}
+
+@(rodata)
+EXTENSION := [7]Extension_Row {
+	{108, .Service_Key_Issue, "noko.service.key.issue", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Line},
+	{109, .Service_Key_Inspect, "noko.service.key.inspect", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+	{110, .Service_Key_Revoke, "noko.service.key.revoke", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Line},
+	{111, .Serve_Managed_Catalog, "noko.workflow.serve.managed.catalog", .Managed, {.Reads_Store, .Writes_Store, .Listens}, .Loopback, .Stream},
+	{112, .Serve_Managed_Runtime, "noko.workflow.serve.managed.runtime", .Managed, {.Reads_Store, .Writes_Store, .Listens}, .Loopback, .Stream},
+	{113, .Specialist, "noko.specialist", .Delegation, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+	{114, .Drone, "noko.drone", .Delegation, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+}
 
 // The fourteen catalog verbs, written here independently of the registry.
 CATALOG_VERBS :: [14]string{"init", "import", "update", "restore", "delete", "list", "versions", "show", "export", "compare", "receipt", "inspect", "validate", "run"}
 
 // Root discovery must fit the host's fixed stack buffer.
-ROOT_LIMIT :: 65536
+ROOT_LIMIT :: 131072
 
 failed := false
 
@@ -176,7 +200,7 @@ expect :: proc(cond: bool, what: string, args: ..any) {
 
 main :: proc() {
 	want := WANT
-	expect(operator.count() == len(want), "count %d", operator.count())
+	expect(len(want) == BASE_COUNT && operator.count() == TOTAL_COUNT, "count %d", operator.count())
 	for id, i in want {
 		e, ok := operator.at(i)
 		expect(ok && e.id == id, "at(%d) = %q", i, e.id)
@@ -207,7 +231,9 @@ main :: proc() {
 	expect(file_found && file_host.op != host.op && !strings.contains(file_host.syntax, "--catalog"), "file serving stays separate")
 	for key in ([]string{"", "noko", "noko.", "noko.workflow", "noko.workflow.", "noko.pdf", "noko.workflow.run.", "unknown",
 		"noko.workflow.catalog", "noko.workflow.catalog.", "noko.workflow.catalog.import ", "noko.workflow.catalog.IMPORT",
-		"noko.workflow.catalog.exports", "noko.workflow.serve.", "noko.workflow.serve.catalog.x", "noko.catalog.import"}) {
+		"noko.workflow.catalog.exports", "noko.workflow.serve.", "noko.workflow.serve.catalog.x", "noko.catalog.import",
+		// Family prefixes and edit-operation names are not registry entries.
+		"noko.service", "noko.service.key", "noko.workflow.serve.managed", "noko.specialist.delegate", "noko.drone.cancel"}) {
 		_, hit := operator.lookup(key)
 		expect(!hit, "ambiguous or unknown %q matched", key)
 	}
@@ -242,7 +268,7 @@ main :: proc() {
 	expect(operator.group_title(.Work_Service) == "local work list over loopback GraphQL", "work service group title")
 	q, q_ok := operator.at(QUOTA_ORDINAL)
 	expect(q_ok && q.id == "noko.ai.quota" && q.group == .Quota && q.grant == .None && int(q.op) == QUOTA_ORDINAL, "quota entry at %d", QUOTA_ORDINAL)
-	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == TOTAL_COUNT, "quota ID is not at its pinned ordinal")
+	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == BASE_COUNT, "quota ID is not at its pinned ordinal")
 	res, res_ok := operator.at(RESULT_ORDINAL)
 	expect(res_ok && res.id == "noko.session.result" && res.group == .Export && res.grant == .None && res.effect == {.Reads_Store} && int(res.op) == RESULT_ORDINAL, "result export entry")
 	expect(want[RESULT_ORDINAL] == "noko.session.result", "result export is not at its pinned ordinal")
@@ -251,7 +277,7 @@ main :: proc() {
 	diff, diff_ok := operator.at(DIFF_ORDINAL)
 	expect(diff_ok && diff.id == "noko.session.diff" && diff.group == .Compare && diff.grant == .None, "diff entry at %d", DIFF_ORDINAL)
 	expect(diff_ok && diff.effect == {.Reads_Store} && int(diff.op) == DIFF_ORDINAL, "diff effects or ordinal")
-	expect(want[DIFF_ORDINAL] == "noko.session.diff" && len(want) == TOTAL_COUNT, "diff ID is not at its pinned ordinal")
+	expect(want[DIFF_ORDINAL] == "noko.session.diff" && len(want) == BASE_COUNT, "diff ID is not at its pinned ordinal")
 	expect(want[EVENTS_ORDINAL - 1] == "noko.work.handover-show" && want[HANDOVER_ORDINAL] == "noko.work.assign", "handover IDs do not precede the events leaves")
 	expect(want[RERUN_ORDINAL - 1] == "noko.events.ack", "events leaves do not precede rerun")
 	expect(want[GENERATION_ORDINAL - 1] == "noko.topic" && GENERATION_ORDINAL == 99, "topic does not directly precede generation serving")
@@ -278,7 +304,7 @@ main :: proc() {
 	expect(rerun_ok && rerun.effect == {.Reads_Store, .Writes_Store, .Launches} && want[RERUN_ORDINAL] == rerun.id, "rerun effects or ordinal")
 	lineage, lineage_ok := operator.at(LINEAGE_ORDINAL)
 	expect(lineage_ok && lineage.id == "noko.session.lineage" && lineage.group == .Lineage && lineage.grant == .None && int(lineage.op) == LINEAGE_ORDINAL, "lineage entry at %d", LINEAGE_ORDINAL)
-	expect(lineage_ok && lineage.effect == {.Reads_Store} && want[LINEAGE_ORDINAL] == lineage.id && want[TOPIC_ORDINAL - 1] == lineage.id && LINEAGE_ORDINAL == 97 && len(want) == TOTAL_COUNT, "lineage effects or position")
+	expect(lineage_ok && lineage.effect == {.Reads_Store} && want[LINEAGE_ORDINAL] == lineage.id && want[TOPIC_ORDINAL - 1] == lineage.id && LINEAGE_ORDINAL == 97 && len(want) == BASE_COUNT, "lineage effects or position")
 	expect(operator.group_title(.Compare) == "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)", "compare group title")
 	gf, gf_ok := operator.at(GIT_FINALIZE_ORDINAL)
 	expect(gf_ok && gf.id == "noko.workflow.git-finalize" && gf.group == .Git_Final && gf.grant == .Store_Write && int(gf.op) == GIT_FINALIZE_ORDINAL, "git finalize entry at %d", GIT_FINALIZE_ORDINAL)
@@ -304,12 +330,30 @@ main :: proc() {
 	expect(operator.group_title(.Topic) == "local topic policy (one private store directory, one MainBot; offline, no provider, never launches)", "topic group title")
 	expect(operator.group_title(.Runtime) == "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)", "runtime group title")
 	expect(operator.count() == TOTAL_COUNT && SERVE_ORDINAL == OCCURRENCE_ORDINAL + 1 && SERVE_ORDINAL == 101, "total %d", operator.count())
-	expect(want[SERVE_ORDINAL + 6] == "noko.workflow.continue" && want[TOTAL_COUNT - 1] == "noko.workflow.continue", "last ID")
-	for id, i in want {
-		for other in want[i + 1:] {
+	expect(want[SERVE_ORDINAL + 6] == "noko.workflow.continue" && want[BASE_COUNT - 1] == "noko.workflow.continue", "last base ID")
+	// The extension: exact address, position and public effect, then uniqueness across all 115.
+	all_ids: [TOTAL_COUNT]string
+	copy(all_ids[:], want[:])
+	for row, i in EXTENSION {
+		expect(row.index == BASE_COUNT + i && int(row.op) == row.index, "extension order at %d", row.index)
+		x, x_ok := operator.at(row.index)
+		expect(x_ok && x.id == row.id && x.op == row.op && x.group == row.group, "extension entry %d", row.index)
+		expect(x_ok && x.effect == row.effect && x.grant == row.grant && x.result == row.result, "extension entry %d authority", row.index)
+		by_id, found := operator.lookup(row.id)
+		expect(found && by_id == x, "extension lookup %q", row.id)
+		_, hit := operator.lookup(row.id[:len(row.id) - 1])
+		expect(!hit, "truncated %q matched", row.id)
+		all_ids[row.index] = row.id
+	}
+	for id, i in all_ids {
+		for other in all_ids[i + 1:] {
 			expect(id != other, "duplicate %q", id)
 		}
 	}
+	past, past_ok := operator.at(115)
+	expect(!past_ok && past.id == "", "at(115) must miss")
+	expect(operator.group_title(.Managed) == "managed loopback grants (expiring, revocable; local only)", "managed group title")
+	expect(operator.group_title(.Delegation) == "local specialist delegation (one board and one topic policy directory, offline, no provider, never launches)", "delegation group title")
 	Serve_Row :: struct {
 		group:  operator.Group,
 		effect: operator.Effects,
@@ -334,12 +378,20 @@ main :: proc() {
 	}
 	expect(operator.group_title(.Continue) == "local answer and resume (one parked question of one saved run; the answer is consumed once)", "continue group title")
 	size := operator.root_size()
-	expect(size > 0 && size <= ROOT_LIMIT, "root index %d bytes exceeds %d", size, ROOT_LIMIT)
+	expect(size > 65536 && size <= ROOT_LIMIT, "root index %d bytes outside (65536, %d]", size, ROOT_LIMIT)
+	old := make([]u8, 65536)
+	rejected, old_ok := operator.render_root(old)
+	expect(!old_ok && len(rejected) == 0, "earlier 64 KiB storage must publish nothing")
 	buf := make([]u8, size)
 	out, ok := operator.render_root(buf)
 	expect(ok && len(out) == size, "exact storage must render")
-	for id in want {
-		expect(strings.count(string(out), id) >= 1, "%q missing from the index", id)
+	// Each of the 115 blocks appears once, in static order.
+	cursor := 0
+	for id in all_ids {
+		line := strings.concatenate({"\n  ", id, "  "}, context.temp_allocator)
+		pos := strings.index(string(out)[cursor:], line)
+		expect(pos >= 0 && strings.count(string(out), line) == 1, "%q missing, repeated or out of order", id)
+		if pos >= 0 {cursor += pos + len(line)}
 	}
 	short, short_ok := operator.render_root(buf[:size - 1])
 	expect(!short_ok && len(short) == 0, "one byte short must publish nothing")

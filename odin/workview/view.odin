@@ -81,7 +81,7 @@ reason_status :: proc(r: wb.Reason) -> Status {
 	case .No_Anchor: return .No_Anchor
 	case .Missing_Task: return .Missing_Task
 	case .Scope_Mismatch: return .Scope_Mismatch
-	case .Invalid, .Invalid_Parent, .Invalid_Text, .Invalid_Kind, .Invalid_ID, .Invalid_Status, .Invalid_Topic, .Stale_Version, .Stale_Revision, .Cycle, .Location_Cap, .Not_Located, .Illegal_Transition, .Self_Link, .Duplicate_Link, .Link_Cycle, .Already_Promoted, .Table_Full, .Overflow, .Corrupt_Graph, .Out_Of_Memory, .IO, .Corrupt, .Unsupported, .Busy, .Unsafe_Path, .Indeterminate, .Missing_Comment, .Stale_Generation, .Stale_Attempt, .Stale_History, .Not_Authorized, .Bad_Signature, .Bad_Evidence, .Foreign_Store, .Managed_Task:
+	case .Invalid, .Invalid_Parent, .Invalid_Text, .Invalid_Kind, .Invalid_ID, .Invalid_Status, .Invalid_Topic, .Stale_Version, .Stale_Revision, .Cycle, .Location_Cap, .Not_Located, .Illegal_Transition, .Self_Link, .Duplicate_Link, .Link_Cycle, .Already_Promoted, .Table_Full, .Overflow, .Corrupt_Graph, .Out_Of_Memory, .IO, .Corrupt, .Unsupported, .Busy, .Unsafe_Path, .Indeterminate, .Missing_Comment, .Stale_Generation, .Stale_Attempt, .Stale_History, .Not_Authorized, .Bad_Signature, .Bad_Evidence, .Foreign_Store, .Managed_Task, .Stale_Lease, .Lease_Expired, .Not_Interrupted, .Name_Busy, .Stale_Policy, .Inactive_Policy, .Bad_Predecessor, .Clock_Regressed, .Conflict:
 		return .Failed
 	}
 	return .Failed

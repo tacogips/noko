@@ -344,7 +344,7 @@ report_apply :: proc(res: wb.Result, rep: ^Report, json: bool, out: ^Buffer) -> 
 	case .Indeterminate:
 		rep.has_version = false
 		set_reason(rep, .Indeterminate)
-	case .Stale_Version, .Stale_Revision, .Invalid_Topic, .Invalid_Text, .Invalid_Kind, .Invalid_ID, .Invalid_Status, .Missing_Topic, .No_Anchor, .Missing_Task, .Missing_Comment, .Invalid_Parent, .Cycle, .Location_Cap, .Not_Located, .Illegal_Transition, .Self_Link, .Duplicate_Link, .Link_Cycle, .Scope_Mismatch, .Already_Promoted, .Table_Full, .Overflow, .Corrupt_Graph, .Out_Of_Memory, .Invalid, .IO, .Corrupt, .Unsupported, .Busy, .Unsafe_Path, .Stale_Generation, .Stale_Attempt, .Stale_History, .Not_Authorized, .Bad_Signature, .Bad_Evidence, .Foreign_Store, .Managed_Task:
+	case .Stale_Version, .Stale_Revision, .Invalid_Topic, .Invalid_Text, .Invalid_Kind, .Invalid_ID, .Invalid_Status, .Missing_Topic, .No_Anchor, .Missing_Task, .Missing_Comment, .Invalid_Parent, .Cycle, .Location_Cap, .Not_Located, .Illegal_Transition, .Self_Link, .Duplicate_Link, .Link_Cycle, .Scope_Mismatch, .Already_Promoted, .Table_Full, .Overflow, .Corrupt_Graph, .Out_Of_Memory, .Invalid, .IO, .Corrupt, .Unsupported, .Busy, .Unsafe_Path, .Stale_Generation, .Stale_Attempt, .Stale_History, .Not_Authorized, .Bad_Signature, .Bad_Evidence, .Foreign_Store, .Managed_Task, .Stale_Lease, .Lease_Expired, .Not_Interrupted, .Name_Busy, .Stale_Policy, .Inactive_Policy, .Bad_Predecessor, .Clock_Regressed, .Conflict:
 		rep.has_version, rep.version = true, res.version
 		set_reason(rep, res.reason)
 	}

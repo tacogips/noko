@@ -27,6 +27,12 @@ Action :: enum u8 {
 	Supersede,
 	Accept,
 	Reopen,
+	// Delegated tasks only. See delegation.odin.
+	Renew,
+	Suspend,
+	Answer,
+	Release,
+	Cancel,
 }
 
 Phase :: enum u8 {
@@ -34,6 +40,9 @@ Phase :: enum u8 {
 	Pending,
 	Returned,
 	Accepted,
+	Suspended, // waiting for the owner to answer
+	Interrupted, // released, lease rights retired
+	Cancelled,
 }
 
 // Every field below is covered by the signature. Payload and finding are
@@ -58,12 +67,14 @@ Request :: struct {
 	ref:        Digest,
 	payload:    []u8,
 	finding:    string,
+	delegation: Delegation,
 }
 
 Entry :: struct {
 	req: Request,
 	sig: Signature,
-	id:  Digest, // SHA-256 over the canonical request and the signature
+	at:  u64, // trusted commit second of a delegated entry, else zero
+	id:  Digest, // SHA-256 over the canonical request, signature and any second
 }
 
 Managed :: struct {
@@ -77,6 +88,22 @@ Managed :: struct {
 	head:       Digest, // id of the last entry for this task
 	delivery:   Digest, // evidence id of the current delivery, zero if none
 	finding:    u64, // sequence of the last rejection
+	// Set only for delegated tasks.
+	delegated:    bool,
+	topic:        Topic_ID,
+	name:         Name,
+	epoch:        u64,
+	deadline:     u64,
+	policy:       u64,
+	bot:          u64,
+	topic_device: u64,
+	topic_inode:  u64,
+	input_seq:    u64,
+	question_seq: u64,
+	question_id:  u64,
+	choices:      Choices,
+	base:         Digest, // input, operation and predecessors
+	snapshot:     Digest, // base plus bound answers
 }
 
 Handover :: struct {
@@ -85,7 +112,8 @@ Handover :: struct {
 	device:       u64, // identity of the open directory, checked by the store
 	inode:        u64,
 	next_attempt: u64,
-	log:          [dynamic]Entry,
+	last_at:      u64, // latest committed trusted second
+	log:         [dynamic]Entry,
 	tasks:        [dynamic]Managed, // ascending by task, derived from log
 }
 
@@ -99,10 +127,11 @@ handover_release :: proc(h: ^Handover, allocator: mem.Allocator) {
 handover_clone :: proc(src, dst: ^Handover, allocator: mem.Allocator) -> bool {
 	dst^ = {}
 	dst.bound, dst.nonce, dst.device, dst.inode, dst.next_attempt = src.bound, src.nonce, src.device, src.inode, src.next_attempt
+	dst.last_at = src.last_at
 	context.allocator = allocator
 	reserve(&dst.log, len(src.log))
 	for e in src.log {
-		c, ok := entry_make(e.req, e.sig, allocator)
+		c, ok := entry_make(e.req, e.sig, allocator, e.at)
 		if !ok {
 			handover_release(dst, allocator)
 			return false
@@ -124,9 +153,10 @@ entry_release :: proc(e: ^Entry, allocator: mem.Allocator) {
 }
 
 // Copy the borrowed parts of a request into allocator-owned memory.
-entry_make :: proc(req: Request, sig: Signature, allocator: mem.Allocator) -> (e: Entry, ok: bool) {
+entry_make :: proc(req: Request, sig: Signature, allocator: mem.Allocator, at: u64 = 0) -> (e: Entry, ok: bool) {
 	e.req = req
 	e.sig = sig
+	e.at = at
 	e.req.payload = nil
 	e.req.finding = ""
 	if len(req.payload) > 0 {
@@ -143,7 +173,7 @@ entry_make :: proc(req: Request, sig: Signature, allocator: mem.Allocator) -> (e
 		}
 		e.req.finding = f
 	}
-	e.id = entry_id(&e.req, e.sig)
+	e.id = entry_id(&e.req, e.sig, at)
 	return e, true
 }
 
@@ -164,7 +194,7 @@ put_blob :: proc(out: ^[dynamic]u8, b: []u8) {
 // Length-delimited, versioned and unambiguous bytes that a signer signs.
 request_canonical :: proc(req: ^Request, allocator := context.allocator) -> []u8 {
 	out := make([dynamic]u8, 0, 512 + len(req.payload) + len(req.finding), allocator)
-	append(&out, REQUEST_MAGIC)
+	append(&out, req.delegation.present ? DELEGATED_MAGIC : REQUEST_MAGIC)
 	append(&out, u8(req.action))
 	t := req.topic
 	append(&out, t.n)
@@ -186,6 +216,24 @@ request_canonical :: proc(req: ^Request, allocator := context.allocator) -> []u8
 	append(&out, ..req.ref[:])
 	put_blob(&out, req.payload)
 	put_blob(&out, transmute([]u8)req.finding)
+	if d := &req.delegation; d.present {
+		append(&out, u8(d.route))
+		append(&out, ..d.id[:])
+		put_le(&out, d.bot)
+		put_le(&out, d.topic_device)
+		put_le(&out, d.topic_inode)
+		put_le(&out, d.policy)
+		put_le(&out, d.edit_version)
+		append(&out, ..d.owner[:])
+		append(&out, d.name.n)
+		append(&out, ..d.name.bytes[:d.name.n])
+		put_le(&out, d.epoch)
+		put_le(&out, d.prior_deadline)
+		put_le(&out, d.deadline)
+		append(&out, ..d.snapshot[:])
+		put_le(&out, d.question_id)
+		append(&out, transmute(u8)d.choices, u8(d.choice))
+	}
 	return out[:]
 }
 
@@ -227,9 +275,12 @@ cur_fixed :: proc(c: ^Cursor, dst: []u8) {
 request_parse :: proc(data: []u8) -> (req: Request, ok: bool) {
 	c := Cursor{data = data}
 	magic := cur_take(&c, len(REQUEST_MAGIC))
-	if magic == nil || string(magic) != REQUEST_MAGIC {return {}, false}
+	if magic == nil {return {}, false}
+	delegated := string(magic) == DELEGATED_MAGIC
+	if !delegated && string(magic) != REQUEST_MAGIC {return {}, false}
 	a := cur_take(&c, 1)
-	if a == nil || a[0] == 0 || a[0] > u8(Action.Reopen) {return {}, false}
+	last := delegated ? u8(Action.Cancel) : u8(Action.Reopen)
+	if a == nil || a[0] == 0 || a[0] > last {return {}, false}
 	req.action = Action(a[0])
 	n := cur_take(&c, 1)
 	if n == nil {return {}, false}
@@ -262,11 +313,44 @@ request_parse :: proc(data: []u8) -> (req: Request, ok: bool) {
 		if c.bad {return {}, false}
 		if part == 0 {req.payload = body} else {req.finding = string(body)}
 	}
+	if delegated && !delegation_parse(&c, &req.delegation) {return {}, false}
 	if c.bad || c.at != len(data) {return {}, false}
 	return req, true
 }
 
-entry_id :: proc(req: ^Request, sig: Signature) -> (id: Digest) {
+@(private)
+delegation_parse :: proc(c: ^Cursor, d: ^Delegation) -> bool {
+	d.present = true
+	route := cur_take(c, 1)
+	if route == nil || route[0] == 0 || route[0] > u8(Route.Reopen) {return false}
+	d.route = Route(route[0])
+	cur_fixed(c, d.id[:])
+	d.bot = cur_u64(c)
+	d.topic_device = cur_u64(c)
+	d.topic_inode = cur_u64(c)
+	d.policy = cur_u64(c)
+	d.edit_version = cur_u64(c)
+	cur_fixed(c, d.owner[:])
+	n := cur_take(c, 1)
+	if n == nil {return false}
+	text := cur_take(c, int(n[0]))
+	if text == nil {return false}
+	name, ok := name_make(string(text))
+	if !ok {return false}
+	d.name = name
+	d.epoch = cur_u64(c)
+	d.prior_deadline = cur_u64(c)
+	d.deadline = cur_u64(c)
+	cur_fixed(c, d.snapshot[:])
+	d.question_id = cur_u64(c)
+	tail := cur_take(c, 2)
+	if tail == nil || tail[1] > u8(Choice.Stop) || tail[0] & ~u8(0b110) != 0 {return false}
+	d.choices = transmute(Choices)tail[0]
+	d.choice = Choice(tail[1])
+	return true
+}
+
+entry_id :: proc(req: ^Request, sig: Signature, at: u64 = 0) -> (id: Digest) {
 	canon := request_canonical(req, context.temp_allocator)
 	defer delete(canon, context.temp_allocator)
 	ctx: sha2.Context_256
@@ -274,6 +358,11 @@ entry_id :: proc(req: ^Request, sig: Signature) -> (id: Digest) {
 	sha2.update(&ctx, canon)
 	sig_copy := sig
 	sha2.update(&ctx, sig_copy[:])
+	if req.delegation.present {
+		stamp: [8]u8
+		for i in 0 ..< 8 {stamp[i] = u8(at >> (8 * u64(i)))}
+		sha2.update(&ctx, stamp[:])
+	}
 	sha2.final(&ctx, id[:])
 	return
 }
@@ -337,6 +426,9 @@ phase_status :: proc(p: Phase) -> Status {
 	case .Pending: return .Pending_Review
 	case .Returned: return .Todo
 	case .Accepted: return .Done
+	case .Suspended: return .Waiting_User
+	case .Interrupted: return .Blocked
+	case .Cancelled: return .Cancelled
 	}
 	return .Todo
 }
@@ -397,6 +489,7 @@ machine_step :: proc(m: ^Managed, have: bool, req: ^Request, seq: u64, delivery_
 	case .Supersede:
 		if req.actor != m.owner {return .Not_Authorized}
 		if m.phase == .Accepted {return .Illegal_Transition}
+		if .Cancelled == m.phase {return .Illegal_Transition}
 		if !distinct_keys(m.owner, req.worker, req.reviewer) || zero_key(req.worker) || zero_key(req.reviewer) {return .Not_Authorized}
 		if m.generation == max(u64) || next_attempt^ == max(u64) {return .Overflow}
 		m.worker, m.reviewer = req.worker, req.reviewer
@@ -423,6 +516,42 @@ machine_step :: proc(m: ^Managed, have: bool, req: ^Request, seq: u64, delivery_
 		m.phase = .Active
 		m.delivery = {}
 		m.finding = 0
+	case .Renew:
+		if m.worker != req.actor {return .Not_Authorized}
+		if .Active != m.phase {return .Illegal_Transition}
+	case .Suspend:
+		d := &req.delegation
+		if m.worker != req.actor {return .Not_Authorized}
+		if .Active != m.phase {return .Illegal_Transition}
+		if d.question_id == 0 || d.choices == {} || !text_valid(string(req.payload)) {return .Invalid_Text}
+		m.phase = .Suspended
+		m.question_id = d.question_id
+		m.choices = d.choices
+	case .Release:
+		if m.worker != req.actor {return .Not_Authorized}
+		if .Active != m.phase {return .Illegal_Transition}
+		m.phase = .Interrupted
+	case .Answer:
+		d := &req.delegation
+		if m.owner != req.actor {return .Not_Authorized}
+		when MUTANT != "lease_double_answer" {
+			if m.phase != .Suspended {return .Illegal_Transition}
+		}
+		if d.question_id != m.question_id || d.choice not_in m.choices {return .Stale_History}
+		if d.choice == .Stop {
+			m.phase = .Cancelled
+		} else {
+			if m.generation == max(u64) || next_attempt^ == max(u64) {return .Overflow}
+			m.generation = m.generation + 1
+			m.attempt = next_attempt^
+			next_attempt^ = next_attempt^ + 1
+			m.phase = .Active
+		}
+	case .Cancel:
+		if m.owner != req.actor {return .Not_Authorized}
+		if .Accepted == m.phase || .Returned == m.phase || .Cancelled == m.phase {return .Illegal_Transition}
+		m.phase = .Cancelled
+		m.delivery = Digest{}
 	}
 	return .None
 }
@@ -437,7 +566,7 @@ delivery_verified :: proc(h: ^Handover, m: ^Managed) -> bool {
 		r := &e.req
 		if r.action != .Deliver || r.task != m.task || r.generation != m.generation || r.attempt != m.attempt {return false}
 		if r.actor != m.worker || len(r.payload) == 0 {return false}
-		return entry_id(r, e.sig) == e.id && signature_ok(r, e.sig)
+		return entry_id(r, e.sig, e.at) == e.id && signature_ok(r, e.sig)
 	}
 	return false
 }
@@ -454,16 +583,25 @@ handover_identity :: proc(s: ^State) -> (device, inode: u64) {
 @(private)
 replay_entry :: proc(h: ^Handover, e: ^Entry, seq: u64) -> Reason {
 	r := &e.req
-	if entry_id(r, e.sig) != e.id || !signature_ok(r, e.sig) {return .Bad_Signature}
+	if entry_id(r, e.sig, e.at) != e.id || !signature_ok(r, e.sig) {return .Bad_Signature}
+	if !r.delegation.present && e.at != 0 {return .Invalid}
 	idx := managed_index(h, r.task)
 	have := idx >= 0
 	m: Managed
 	if have {m = h.tasks[idx]}
 	ok := false
 	if have {ok = delivery_verified(h, &m)}
+	// Lease checks read only the entries before the one being replayed.
+	if why := scope_check(h, h.log[:seq - 1], &m, have, r, e.at); why != .None {return why}
+	high: u64
+	if r.delegation.present {high = name_epoch(h, r.topic, r.delegation.name)}
 	why := machine_step(&m, have, r, seq, ok, &h.next_attempt)
 	if why != .None {return why}
 	m.head = e.id
+	if r.delegation.present {
+		scope_commit(&m, r, seq, e.at, high)
+		h.last_at = e.at
+	}
 	if r.action == .Deliver {m.delivery = e.id}
 	if have {
 		h.tasks[idx] = m
@@ -489,6 +627,7 @@ handover_validate :: proc(s: ^State) -> Reason {
 	}
 	clear(&h.tasks)
 	h.next_attempt = 1
+	h.last_at = 0
 	for &e, i in h.log {
 		if e.req.nonce != h.nonce || e.req.device != h.device || e.req.inode != h.inode {return .Corrupt}
 		if e.req.topic == (Topic_ID{}) {return .Corrupt}
@@ -510,12 +649,23 @@ handover_validate :: proc(s: ^State) -> Reason {
 // Every reason other than None leaves the state untouched. The signature is
 // checked before any other detail of the request is trusted.
 handover_apply :: proc(s: ^State, expected_version: u64, req: Request, sig: Signature) -> (r: Result) {
+	// Delegated requests need the policy and clock of the guarded entry.
+	if req.delegation.present || req.action > .Reopen {
+		r.version = s.version
+		r.reason = .Invalid
+		return
+	}
+	return apply_signed(s, expected_version, req, sig, 0)
+}
+
+@(private)
+apply_signed :: proc(s: ^State, expected_version: u64, req: Request, sig: Signature, at: u64) -> (r: Result) {
 	r.version = s.version
 	context.allocator = s.allocator
 	h := &s.handover
 	if expected_version != s.version {r.reason = .Stale_Version;return}
 	if s.version == max(u64) {r.reason = .Overflow;return}
-	if req.action == .None || req.action > .Reopen {r.reason = .Invalid;return}
+	if req.action == .None || req.action > .Cancel {r.reason = .Invalid;return}
 	if ok, why := graph_ok(s); !ok {
 		r.reason = why != .None ? why : .Corrupt_Graph
 		return
@@ -548,11 +698,24 @@ handover_apply :: proc(s: ^State, expected_version: u64, req: Request, sig: Sign
 	delivery_ok := have && delivery_verified(h, &m)
 	next_attempt := h.next_attempt
 	if !h.bound {next_attempt = 1}
+	if why := scope_check(h, h.log[:], &m, have, &req_copy, at); why != .None {
+		r.reason = why
+		return
+	}
+	high: u64
+	if req.delegation.present {high = name_epoch(h, req.topic, req.delegation.name)}
 	if why := machine_step(&m, have, &req_copy, u64(len(h.log) + 1), delivery_ok, &next_attempt); why != .None {
 		r.reason = why
 		return
 	}
-	entry, eok := entry_make(req, sig, s.allocator)
+	if req.delegation.present {
+		if why := graph_check(s, &req_copy); why != .None {
+			r.reason = why
+			return
+		}
+		scope_commit(&m, &req_copy, u64(len(h.log) + 1), at, high)
+	}
+	entry, eok := entry_make(req, sig, s.allocator, at)
 	if !eok {r.reason = .Out_Of_Memory;return}
 	if err := reserve(&h.log, len(h.log) + 1); err != .None {
 		entry_release(&entry, s.allocator)
@@ -573,6 +736,7 @@ handover_apply :: proc(s: ^State, expected_version: u64, req: Request, sig: Sign
 		h.nonce = req.nonce
 	}
 	h.next_attempt = next_attempt
+	if req.delegation.present {h.last_at = at}
 	append(&h.log, entry)
 	if have {
 		h.tasks[idx] = m

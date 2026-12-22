@@ -39,9 +39,13 @@ module discovery {
     "noko.workflow.serve.generation", "noko.events.occurrence",
     "noko.workflow.serve.session-diff", "noko.workflow.serve.runtime.events",
     "noko.workflow.serve.runtime.models", "noko.workflow.serve.control.cancel",
-    "noko.workflow.serve.control.resume", "noko.workflow.serve.control.continue", "noko.workflow.continue"
+    "noko.workflow.serve.control.resume", "noko.workflow.serve.control.continue", "noko.workflow.continue",
+    // Appended rows. They count toward the table size and pin no observables here.
+    "noko.service.key.issue", "noko.service.key.inspect", "noko.service.key.revoke",
+    "noko.workflow.serve.managed.catalog", "noko.workflow.serve.managed.runtime",
+    "noko.specialist", "noko.drone"
   ]
-  pure val COUNT = 108
+  pure val COUNT = 115
 
   pure def idAt(i: int): str = nth(IDS, i)
 
@@ -166,15 +170,15 @@ module discovery {
     (op == "select" and hit) implies ordinal == idx,
     (op == "select" and not(hit)) implies (idx < 0 or idx >= COUNT),
     op == "init" implies (not(hit) and ordinal == -1),
-    // Appended last: the seven new IDs sit at 101 to 107 and nothing older moved.
+    // The seven host and continue IDs sit at 101 to 107 and nothing older moved.
     find("noko.session.lineage") == 97,
     find("noko.topic") == 98,
     find("noko.workflow.serve.generation") == 99,
     find("noko.events.occurrence") == 100,
     find("noko.workflow.serve.session-diff") == 101,
     find("noko.workflow.continue") == 107,
-    // Every appended entry pins its effects and result.
-    ordinal >= 98 implies (effects != "*" and result != "*"),
+    // Every entry of the modeled slice, 98 to 107, pins its effects and result.
+    (ordinal >= 98 and ordinal <= 107) implies (effects != "*" and result != "*"),
     (hit and ordinal >= 104 and ordinal <= 106) implies (bound == "R 1 to 4096"),
   }
 
@@ -270,8 +274,10 @@ module discovery {
 
   run invalid_index_run = init
     .then(selectIdx(-1)).expect(not(hit) and ordinal == -1 and safe)
-    .then(selectIdx(108)).expect(not(hit) and safe)
-    .then(selectIdx(109)).expect(not(hit) and safe)
+    .then(selectIdx(115)).expect(not(hit) and safe)
+    .then(selectIdx(116)).expect(not(hit) and safe)
+    .then(selectIdx(114)).expect(hit and ordinal == 114 and id == "noko.drone" and safe)
+    .then(selectIdx(108)).expect(hit and ordinal == 108 and id == "noko.service.key.issue" and safe)
     .then(selectIdx(107)).expect(hit and ordinal == 107 and safe)
     .then(selectIdx(0)).expect(hit and id == "noko.cli.version" and safe)
 }

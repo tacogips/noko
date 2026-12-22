@@ -211,6 +211,15 @@ REASON_SLUGS := [wb.Reason]string {
 	.Bad_Evidence       = "bad_evidence",
 	.Foreign_Store      = "foreign_store",
 	.Managed_Task       = "managed_task",
+	.Stale_Lease        = "stale_lease",
+	.Lease_Expired      = "lease_expired",
+	.Not_Interrupted    = "not_interrupted",
+	.Name_Busy          = "name_busy",
+	.Stale_Policy       = "stale_policy",
+	.Inactive_Policy    = "inactive_policy",
+	.Bad_Predecessor    = "bad_predecessor",
+	.Clock_Regressed    = "clock_regressed",
+	.Conflict           = "conflict",
 }
 
 @(rodata)
@@ -237,8 +246,8 @@ outcome_of_reason :: proc(r: wb.Reason) -> Outcome {
 	switch r {
 	case .None: return .Ok
 	case .Stale_Version: return .Stale_Store
-	case .Stale_Revision, .Stale_Generation, .Stale_Attempt, .Stale_History: return .Stale_Task
-	case .Not_Authorized, .Bad_Signature, .Bad_Evidence, .Foreign_Store, .Managed_Task: return .Denied
+	case .Stale_Revision, .Stale_Generation, .Stale_Attempt, .Stale_History, .Stale_Lease: return .Stale_Task
+	case .Not_Authorized, .Bad_Signature, .Bad_Evidence, .Foreign_Store, .Managed_Task, .Stale_Policy, .Inactive_Policy: return .Denied
 	case .Missing_Topic: return .Missing_Topic
 	case .No_Anchor: return .No_Anchor
 	case .Missing_Task: return .Missing_Task
@@ -248,7 +257,7 @@ outcome_of_reason :: proc(r: wb.Reason) -> Outcome {
 	case .IO, .Out_Of_Memory, .Overflow: return .Io
 	case .Unsupported: return .Unsupported
 	case .Indeterminate: return .Indeterminate
-	case .Invalid_Topic, .Invalid_Text, .Invalid_Kind, .Invalid_ID, .Invalid_Status, .Missing_Comment, .Invalid_Parent, .Cycle, .Location_Cap, .Not_Located, .Illegal_Transition, .Self_Link, .Duplicate_Link, .Link_Cycle, .Scope_Mismatch, .Already_Promoted, .Table_Full, .Invalid: return .Rejected
+	case .Invalid_Topic, .Invalid_Text, .Invalid_Kind, .Invalid_ID, .Invalid_Status, .Missing_Comment, .Invalid_Parent, .Cycle, .Location_Cap, .Not_Located, .Illegal_Transition, .Self_Link, .Duplicate_Link, .Link_Cycle, .Scope_Mismatch, .Already_Promoted, .Table_Full, .Invalid, .Lease_Expired, .Not_Interrupted, .Name_Busy, .Bad_Predecessor, .Clock_Regressed, .Conflict: return .Rejected
 	}
 	return .Rejected
 }

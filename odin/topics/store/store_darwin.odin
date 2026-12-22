@@ -353,6 +353,29 @@ receipt :: proc(dir_fd: i32, bot: tp.MainBot_ID, target: tp.Topic_ID, key: tp.Ke
 	return tp.receipt_lookup(st, bot, target, key, request)
 }
 
+// The committed policy of one topic together with its directory identity.
+Scoped_Policy :: struct {
+	device, inode: u64,
+	revision:      tp.Revision,
+	life:          tp.Lifecycle,
+}
+
+// Run `use` while the shared policy lock is held, so no edit can change the
+// observed policy until it returns. Records no admission, receipt or event.
+// A contended directory is Busy. A missing topic never calls `use`.
+with_policy :: proc(dir_fd: i32, bot: tp.MainBot_ID, id: tp.Topic_ID, ctx: rawptr, use: proc(ctx: rawptr, policy: Scoped_Policy), allocator := context.allocator) -> tp.Reason {
+	sess, st, w := reading(dir_fd, allocator)
+	if w != .None {return w}
+	defer finish(&sess)
+	defer tp.state_free(st)
+	view, why := tp.get(st, bot, id)
+	if why != .None {return why}
+	m, ok := fd_meta(sess.dir)
+	if !ok {return .IO}
+	use(ctx, Scoped_Policy{device = m.device, inode = m.inode, revision = view.revision, life = view.life})
+	return .None
+}
+
 // Commit candidate state `st` already changed in memory.
 @(private)
 commit :: proc(sess: ^Session, st: ^tp.State, allocator: mem.Allocator, opts: Options) -> tp.Reason {
