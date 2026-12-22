@@ -112,7 +112,7 @@ check_state :: proc(tr: ^q.Trace, i: int, prev_pairs: int) -> int {
             check(rerr2 == nil && q.require_exact_fields(rec, {"id", "tags"}) == nil, "item record shape")
             if rerr2 != nil { continue }
             _, ierr2 := q.expect_int(field(rec, "id"), i32)
-            tags, terr := q.expect_list(field(rec, "tags"))
+            _, terr := q.expect_list(field(rec, "tags"))
             check(ierr2 == nil && terr == nil, "item field types")
         }
         first, _ := q.expect_record(items[0])
