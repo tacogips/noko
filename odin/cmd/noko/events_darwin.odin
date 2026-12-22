@@ -140,7 +140,7 @@ ev_usage :: proc(leaf: Ev_Leaf, known: bool) -> int {
 			return 2
 		}
 	}
-	_ = ev_write(.Err, "Run noko events --help for the five commands.\n")
+	_ = ev_write(.Err, "Run noko events --help for the six commands.\n")
 	return 2
 }
 
@@ -162,6 +162,10 @@ ev_help :: proc(leaf: Ev_Leaf, known: bool) -> int {
 		if !ok || !ev_write(.Out, string(block)) {
 			return 1
 		}
+	}
+	block, ok := operator.render_operation("noko.events.occurrence", buf[:])
+	if !ok || !ev_write(.Out, string(block)) {
+		return 1
 	}
 	return 0
 }
@@ -305,6 +309,9 @@ events_main :: proc(args: []string) -> int {
 	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		return ev_help(.Init, false)
+	}
+	if args[0] == "occurrence" {
+		return occurrence_main(args[1:])
 	}
 	leaf: Ev_Leaf
 	known := false

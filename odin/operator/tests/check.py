@@ -636,7 +636,21 @@ check(len(TOPIC_PRIOR) == 99 and len(WANT_IDS) == 100 and WANT_IDS[:99] == TOPIC
       and WANT_IDS[99] == "noko.workflow.serve.generation" and WANT_IDS[98] == "noko.topic"
       and WANT_IDS[96:98] == ["noko.workflow.rerun", "noko.session.lineage"]
       and WANT_IDS[:len(HANDOVER_PRIOR)] == HANDOVER_PRIOR and len(set(WANT_IDS)) == 100,
-      "100 distinct IDs, the prior 99 unchanged, generation serving appended last at 99")
+      "100 distinct IDs, the prior 99 unchanged, generation serving appended at 99")
+GENERATION_PRIOR = list(WANT_IDS)
+# Appended after generation serving, so the events group heading appears again.
+ROWS.append((EVENTS_GROUP, "noko.events.occurrence", "inspect or accept the latest due occurrence of one routine",
+             "noko events occurrence --store ROOT --instance ID --routine ID --cursor N --at INSTANT --zone ZONE (--cron EXPR | --every N) --active N --queued N [--binding-policy P] [--binding-max-queued N] [--binding-max-concurrent N] [--workflow-policy P] [--workflow-max-queued N] [--workflow-max-concurrent N] [--accept]",
+             ['noko events occurrence --store "$ROOT" --instance demo --routine report --cursor 1 --at 2024-02-29T12:00:01Z --zone UTC --every 5m --active 0 --queued 0',
+              'noko events occurrence --store "$ROOT" --instance demo --routine report --cursor 1 --at 2024-02-29T12:00:01Z --zone UTC --every 5m --active 0 --queued 0 --accept'],
+             "reads the ledger; with --accept stores one pending event for the latest due second and binds the source routine.ID; never delivers, starts a workflow or reads a clock",
+             "private ROOT; the caller supplies the instant, instance, routine, next cursor and overlap counts; accept only after inspecting the same arguments",
+             'itself without --accept; noko events replay --store "$ROOT" --instance demo --source routine.report --event at.20240229T120000Z'))
+WANT_IDS = [r[1] for r in ROWS]
+check(len(GENERATION_PRIOR) == 100 and len(WANT_IDS) == 101 and WANT_IDS[:100] == GENERATION_PRIOR
+      and WANT_IDS[100] == "noko.events.occurrence" and WANT_IDS[99] == "noko.workflow.serve.generation"
+      and len(set(WANT_IDS)) == 101,
+      "101 distinct IDs, the prior 100 unchanged, event occurrence appended last at 100")
 
 
 def block(row):

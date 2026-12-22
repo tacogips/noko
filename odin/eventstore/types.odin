@@ -47,6 +47,7 @@ Error :: enum u8 {
 	Full,
 	Out_Of_Memory,
 	Storage,
+	Rollback,
 }
 
 // Stable bounded slug. It never contains payload bytes.
@@ -102,6 +103,8 @@ error_slug :: proc "contextless" (e: Error) -> string {
 		return "out_of_memory"
 	case .Storage:
 		return "storage_failure"
+	case .Rollback:
+		return "clock_rollback"
 	}
 	return "storage_failure"
 }

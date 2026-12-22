@@ -308,6 +308,11 @@ SCHEMA := [?]cstring {
 	"CREATE TABLE receipts (receipt_id INTEGER PRIMARY KEY, row_id INTEGER NOT NULL UNIQUE, FOREIGN KEY(row_id) REFERENCES events(row_id)) STRICT",
 }
 
+// Additive table created in the first accepted occurrence transaction. Old
+// ledgers never contain it and keep opening.
+@(private)
+BINDING_SCHEMA :: "CREATE TABLE source_bindings (source TEXT PRIMARY KEY CHECK(length(source) BETWEEN 1 AND 64), routine TEXT NOT NULL UNIQUE CHECK(length(routine) BETWEEN 1 AND 56), FOREIGN KEY(source) REFERENCES sources(source)) STRICT"
+
 // Invariants checked on every open, each as a count that must be zero.
 @(private)
 INVARIANTS := [?]cstring {
@@ -393,8 +398,22 @@ sql_validate :: proc(db: rawptr, instance_buf: []u8, authority: ^[16]u8) -> (ins
 	if e := sql_expect(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('meta','sources','events','receipts')", 4); e != .None {
 		return 0, e
 	}
-	if e := sql_expect(db, "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view') OR (type='table' AND name NOT IN ('meta','sources','events','receipts'))", 0); e != .None {
+	if e := sql_expect(db, "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view') OR (type='table' AND name NOT IN ('meta','sources','events','receipts','source_bindings'))", 0); e != .None {
 		return 0, e
+	}
+	// The additive binding table is optional. When present it must be exact.
+	bound_tables, _, berr := sql_int(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='source_bindings'", nil)
+	if berr != .None || bound_tables < 0 || bound_tables > 1 {
+		return 0, .Corrupt
+	}
+	if bound_tables == 1 {
+		exact, _, xerr := sql_int(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='source_bindings' AND sql=?1", []Arg{BINDING_SCHEMA})
+		if xerr != .None || exact != 1 {
+			return 0, .Corrupt
+		}
+		if e := sql_expect(db, "SELECT count(*) FROM source_bindings b WHERE NOT EXISTS (SELECT 1 FROM sources s WHERE s.source=b.source)", 0); e != .None {
+			return 0, e
+		}
 	}
 	stmt, perr := sql_prepare(db, "SELECT authority, instance, version, next_row, next_generation FROM meta WHERE singleton=1")
 	if perr != .None {

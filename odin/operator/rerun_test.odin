@@ -15,8 +15,8 @@ rerun_and_lineage_are_appended_with_their_own_groups_and_authority :: proc(t: ^t
 	l, lok := lookup(LINEAGE_REFERENCE[0])
 	testing.expect(t, lok)
 	testing.expect_value(t, int(l.op), LINEAGE_BASE)
-	// Serve_Generation is the new tail after Topic; rerun and lineage keep their
-	// explicit ordinals, independent of the tail position.
+	// Events_Occurrence is the tail, after Topic and Serve_Generation; rerun and
+	// lineage keep their explicit ordinals, independent of the tail position.
 	testing.expect_value(t, int(r.op), DERIVE_BASE)
 	testing.expect_value(t, int(l.op), DERIVE_BASE + 1)
 	testing.expect_value(t, int(r.op), 96)
@@ -24,11 +24,16 @@ rerun_and_lineage_are_appended_with_their_own_groups_and_authority :: proc(t: ^t
 	testing.expect_value(t, int(Operation.Topic), LINEAGE_BASE + 1)
 	testing.expect_value(t, int(Operation.Topic), 98)
 	testing.expect_value(t, int(Operation.Serve_Generation), LINEAGE_BASE + 2)
-	testing.expect_value(t, int(Operation.Serve_Generation), total() - 1)
-	testing.expect_value(t, int(Operation.Topic), total() - 2)
-	testing.expect_value(t, int(l.op), total() - 3)
-	testing.expect_value(t, int(r.op), total() - 4)
-	testing.expect_value(t, total(), 100)
+	testing.expect_value(t, int(Operation.Events_Occurrence), LINEAGE_BASE + 3)
+	testing.expect_value(t, int(Operation.Events_Occurrence), 100)
+	testing.expect_value(t, int(Operation.Events_Occurrence), total() - 1)
+	for id, i in ([]string{DERIVE_REFERENCE[0], LINEAGE_REFERENCE[0], "noko.topic", "noko.workflow.serve.generation", "noko.events.occurrence"}) {
+		e, ok := at(DERIVE_BASE + i)
+		testing.expect(t, ok)
+		testing.expect_value(t, e.id, id)
+	}
+	testing.expect_value(t, total(), 101)
+	testing.expect_value(t, count(), 101)
 	testing.expect_value(t, l.group, Group.Lineage)
 	testing.expect_value(t, l.effect, Effects{.Reads_Store})
 	testing.expect_value(t, l.grant, Grant.None)

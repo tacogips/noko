@@ -132,6 +132,8 @@ Operation :: enum u8 {
 	Topic,
 	// Generation-controlled local serving for a trusted parent, appended last: ordinal 99.
 	Serve_Generation,
+	// One-shot occurrence inspection and acceptance, appended last: ordinal 100.
+	Events_Occurrence,
 }
 
 Group :: enum u8 {
@@ -909,6 +911,15 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store, .Listens}, effect_in = "binds 127.0.0.1 only; reads one saved run's confirmed receipt for each admitted request; never launches or writes", grant = .Loopback,
 		condition = "private ROOT; G a positive decimal the parent never reuses; private stdin and stdout pipes; 64-hex bearer as the first stdin line, then control lines; sessionStatus only",
 		offline = `noko session status 7 --store "$ROOT" --output json; noko workflow serve --generation --help`, limit = "16 requests, 64 controls, 60 seconds, 64 KiB response", result = .Stream,
+	},
+	.Events_Occurrence = {
+		op = .Events_Occurrence, id = "noko.events.occurrence", group = .Events, label = "inspect or accept the latest due occurrence of one routine",
+		syntax = "noko events occurrence --store ROOT --instance ID --routine ID --cursor N --at INSTANT --zone ZONE (--cron EXPR | --every N) --active N --queued N [--binding-policy P] [--binding-max-queued N] [--binding-max-concurrent N] [--workflow-policy P] [--workflow-max-queued N] [--workflow-max-concurrent N] [--accept]",
+		example = `noko events occurrence --store "$ROOT" --instance demo --routine report --cursor 1 --at 2024-02-29T12:00:01Z --zone UTC --every 5m --active 0 --queued 0`,
+		example2 = `noko events occurrence --store "$ROOT" --instance demo --routine report --cursor 1 --at 2024-02-29T12:00:01Z --zone UTC --every 5m --active 0 --queued 0 --accept`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "reads the ledger; with --accept stores one pending event for the latest due second and binds the source routine.ID; never delivers, starts a workflow or reads a clock",
+		grant = .Store_Write, condition = "private ROOT; the caller supplies the instant, instance, routine, next cursor and overlap counts; accept only after inspecting the same arguments",
+		offline = "itself without --accept; noko events replay --store \"$ROOT\" --instance demo --source routine.report --event at.20240229T120000Z", limit = "expression 1024 bytes, zone 255 bytes, latest match within nine years and at most 3600 seconds old", result = .Json,
 	},
 }
 

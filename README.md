@@ -158,3 +158,46 @@ Redirect stdout for a plain snapshot. This view reads workflow status and
 does not start new work. Run `mise run test:tui` for a local fanout and
 pseudo-terminal test. [Neko](https://github.com/tacogips/neko) owns the
 terminal, layout, scrolling list and frame diff. Noko owns the run data.
+
+## Inspect a due occurrence before accepting it
+
+`noko events occurrence` evaluates one routine once, in the foreground. You
+supply the observation instant, the instance, the routine, the next cursor and
+the overlap counts. The command reads no clock, installs no timer or job and
+starts no workflow. It only reads or writes one private event store that
+`noko events init` created. Use a store you made for this, such as a fresh
+private directory under a build path.
+
+Step 1. Preview. This is the default and it writes nothing.
+
+```sh
+noko events occurrence --store "$store" --instance demo --routine report --cursor 1 \
+  --at 2024-02-29T12:00:01Z --zone UTC --every 5m --active 0 --queued 0
+```
+
+Step 2. Read the one JSON line. Check `selected` (the UTC second that is due),
+`source` and `event` (the identity that would be stored), `cursor`, `origin`
+and `policy` (which layer chose the overlap policy), the `max_queued` and
+`max_concurrent` limits, `decision` and the projected `active` and `queued`
+counts, and `verdict`. A verdict of `no_match`, `stale` or `skipped` writes
+nothing. `stale` means the latest match is more than 3600 seconds old, and
+older matches are never replayed in bulk. `duplicate` means the same event is
+already stored. Exit code 1 reports a full queue, a conflict, an overlap with
+an unsettled event, a gap, a clock rollback or an operational failure.
+
+Step 3. Accept by repeating the same arguments with `--accept`. The command
+rechecks everything under the store lock and stores one pending event. It never
+publishes it. Repeating the call after a lost reply returns the same token.
+
+Step 4. Inspect the stored event with the returned identity.
+
+```sh
+noko events replay --store "$store" --instance demo --source routine.report --event at.20240229T120000Z
+```
+
+Only the separate `noko events deliver` and `noko events ack` calls publish and
+settle the event. A routine source `routine.ID` is bound to its routine on
+first acceptance and refuses ordinary `receive` afterwards. The zone is `UTC`
+or an exact identifier from the platform zone list. Paths, unknown names and
+the process time zone are never used. Run `mise run verify:event-occurrence`
+for the native, process, Lean and Quint checks.

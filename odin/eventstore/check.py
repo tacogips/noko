@@ -92,7 +92,7 @@ def require(cond, what):
 # The import scan below limits every policy source to base and core.
 run("deps-policy", ["python", "-B", DEPS, "odin/eventstore/policy", "--forbid", "odin/operator",
                     "--forbid", "odin/cmd", "--forbid", "odin/runhost", "--forbid", "odin/runstore", "--forbid", "odin/catalog"])
-run("deps-store", ["python", "-B", DEPS, "odin/eventstore", "--require", "odin/eventstore/policy", "--forbid", "odin/operator",
+run("deps-store", ["python", "-B", DEPS, "odin/eventstore", "--require", "odin/eventstore/policy", "--require", "odin/occurrence", "--forbid", "odin/operator",
                    "--forbid", "odin/cmd", "--forbid", "odin/runhost", "--forbid", "odin/runstore", "--forbid", "odin/catalog",
                    "--forbid", "odin/tui"])
 run("deps-host", ["python", "-B", DEPS, "odin/cmd/noko", "--require", "odin/eventstore", "--require", "odin/operator"])
@@ -103,7 +103,7 @@ for source in sorted(POLICY.glob("*.odin")):
         require(not imp.startswith(("core:os", "core:sys", "core:net")), f"policy/{source.name} imports {imp}")
 for source in sorted(PKG.glob("*.odin")):
     for imp in IMPORT.findall(source.read_text()):
-        require(imp.startswith(("base:", "core:")) or imp == "./policy", f"{source.name} imports {imp}")
+        require(imp.startswith(("base:", "core:")) or imp in ("./policy", "../occurrence"), f"{source.name} imports {imp}")
         require(not imp.startswith("core:net"), f"{source.name} imports the network {imp}")
 # No system SQLite and no other library than libc and the pinned archive.
 for source in sorted(PKG.glob("*.odin")):

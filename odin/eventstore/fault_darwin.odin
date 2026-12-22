@@ -16,7 +16,8 @@ package eventstore
 //
 // Points: receive-write, receive-committed, issue-before, issue-write,
 // issue-committed, stage-written, publish-linked, publish-synced,
-// mark-before, ack-verified, ack-write, ack-committed.
+// mark-before, ack-verified, ack-write, ack-committed, occurrence-write,
+// occurrence-binding, occurrence-commit, occurrence-committed.
 
 import "base:intrinsics"
 import "core:sys/posix"

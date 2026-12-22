@@ -549,6 +549,12 @@ receive :: proc(root: string, req: Receive_Request, allocator := context.allocat
 	defer if !finished {
 		rollback(&h)
 	}
+	// A source bound to a routine only accepts occurrences.
+	if bound, _, berr := source_binding(&h, req.source); berr != .None {
+		return {}, berr
+	} else if bound {
+		return {}, .Conflict
+	}
 	row: Row
 	stored: [PAYLOAD_MAX]u8
 	if e := load_row(&h, req.source, req.event, &row, stored[:]); e != .None {
