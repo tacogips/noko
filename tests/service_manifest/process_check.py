@@ -1507,7 +1507,7 @@ def source_cases():
     toml("argv entry over 512 bytes", '"--fixed"', '"' + "a" * 513 + '"')
     toml("workflow duplicate", 'name = "list"', 'name = "list"\nworkflows = ["wf", "wf"]')
     toml("workflow invalid", 'name = "list"', 'name = "list"\nworkflows = ["Bad Name"]')
-    for reserved in ("detect", "convert", "session", "kaiba-x"):
+    for reserved in ("detect", "convert", "session", "kaiba-x", "topic", "events"):
         toml(f"workflow reserved {reserved}", 'name = "list"', f'name = "list"\nworkflows = ["{reserved}"]')
     add("workflow duplicated across parents", "source", mutate_fx(lambda f: (setattr(f.get("shared").ops[0], "workflows", ("wf",)), setattr(f.get("pkg").ops[0], "workflows", ("wf",)))))
     add("workflow duplicated in one source", "source", mutate_fx(lambda f: (setattr(f.get("shared").ops[0], "workflows", ("wf",)), setattr(f.get("shared").ops[1], "workflows", ("wf",)))))
@@ -1603,7 +1603,7 @@ def source_cases():
     # names and conflicts
     def set_name(key, i, name):
         return mutate_fx(lambda f: setattr(f.get(key).ops[i], "name", name))
-    for reserved in ("detect", "convert", "service", "workflow", "document", "session", "kaiba-sync"):
+    for reserved in ("detect", "convert", "service", "workflow", "document", "session", "kaiba-sync", "topic", "events"):
         add(f"reserved name {reserved}", "compile", set_name("shared", 0, reserved))
         add(f"reserved alias {reserved}", "compile", mutate_fx(lambda f, r=reserved: setattr(f.get("pkg").ops[0], "aliases", (r,))))
     add("duplicate short name across parents", "compile", mutate_fx(lambda f: setattr(f.get("local").ops[0], "name", "fetch")))

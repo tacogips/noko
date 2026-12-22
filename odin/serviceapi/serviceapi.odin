@@ -19,6 +19,7 @@ DEPTH :: 7 // the engine measures the whole resolved value: manifest(1) rows(2) 
 SELECTIONS :: 64
 RESPONSE_BYTES :: 256 * 1024
 MAX_ID_BYTES :: 256
+SCOPE_NAMES_MAX :: 16
 
 limits :: proc "contextless" () -> gql.Limits {
 	return gql.Limits {
@@ -140,13 +141,18 @@ parse_request :: proc(args: gql.Value) -> (req: sm.Request, ok: bool) {
 			case .Absent, .Null:
 			case .List:
 				if len(f.value.items) == 0 {return {}, false}
-				for it in f.value.items {
+				// More names than scopes cannot be valid. Decoding is the owner's, the
+				// same one the CLI uses, so both refuse unknown and repeated names alike.
+				names: [SCOPE_NAMES_MAX]string
+				if len(f.value.items) > len(names) {return {}, false}
+				for it, k in f.value.items {
 					if it.kind != .Enum && it.kind != .String {return {}, false}
-					s, known := sm.parse_scope(it.s)
-					if !known || s in req.requested {return {}, false}
-					req.requested += {s}
+					names[k] = it.s
 				}
-				req.has_requested = true
+				decoded, derr := sm.request_from_names(names[:len(f.value.items)], "", false)
+				if derr != .None {return {}, false}
+				req.requested = decoded.requested
+				req.has_requested = decoded.has_requested
 			case:
 				return {}, false
 			}

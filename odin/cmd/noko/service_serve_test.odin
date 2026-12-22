@@ -1,7 +1,42 @@
 package main
 
+import operator "../../operator"
 import sm "../../servicemanifest"
+import "core:strings"
 import "core:testing"
+
+// Every top-level word the shipped CLI table registers is reserved, so a plugin can
+// never shadow a shipped command. The table is the authoritative source.
+@(test)
+service_reserved_covers_every_shipped_top_level_command :: proc(t: ^testing.T) {
+	seen := 0
+	for i in 0 ..< operator.count() {
+		e, ok := operator.at(i)
+		testing.expect(t, ok)
+		for alt in strings.split_iterator(&e.syntax, "|") {
+			rest := strings.trim_space(alt)
+			if !strings.has_prefix(rest, "noko ") {continue}
+			rest = rest[len("noko "):]
+			end := strings.index_byte(rest, ' ')
+			word := rest if end < 0 else rest[:end]
+			if len(word) == 0 || word[0] == '-' {continue}
+			found := false
+			for r in SERVICE_RESERVED {
+				if r == word {found = true}
+			}
+			testing.expectf(t, found, "top-level command %q is missing from SERVICE_RESERVED", word)
+			seen += 1
+		}
+	}
+	testing.expect(t, seen > 0)
+	for word in ([?]string{"topic", "events"}) {
+		found := false
+		for r in SERVICE_RESERVED {
+			if r == word {found = true}
+		}
+		testing.expectf(t, found, "%q must be reserved", word)
+	}
+}
 
 @(test)
 service_serve_parse_accepts_each_order_and_profile :: proc(t: ^testing.T) {

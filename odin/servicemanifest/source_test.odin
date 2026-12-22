@@ -814,12 +814,12 @@ missing_edge_and_cycle_fail_compile_not_load :: proc(t: ^testing.T) {
 requests_only_narrow_the_host_ceiling :: proc(t: ^testing.T) {
 	ceiling, _ := profile_ceiling(PROFILE_INSPECT)
 	names := [?]string{"discover"}
-	req, err := request_from_names(ceiling, names[:], "", false)
+	req, err := request_from_names(names[:], "", false)
 	testing.expect_value(t, err, Source_Error.None)
 	testing.expect_value(t, req.requested, Scopes{.Discover})
 
 	read := [?]string{"read"}
-	req, err = request_from_names(ceiling, read[:], "", false)
+	req, err = request_from_names(read[:], "", false)
 	testing.expect_value(t, err, Source_Error.None) // known name, refused by discover
 
 	m: SX
@@ -831,16 +831,26 @@ requests_only_narrow_the_host_ceiling :: proc(t: ^testing.T) {
 	testing.expect_value(t, derr, Error.Not_Granted)
 
 	bad := [?]string{"write"}
-	_, err = request_from_names(ceiling, bad[:], "", false)
+	_, err = request_from_names(bad[:], "", false)
 	testing.expect_value(t, err, Source_Error.Unknown_Item)
 	twice := [?]string{"read", "read"}
-	_, err = request_from_names(ceiling, twice[:], "", false)
+	_, err = request_from_names(twice[:], "", false)
 	testing.expect_value(t, err, Source_Error.Duplicate)
+	// An unknown name is refused even after a valid one, and nothing partial returns.
+	mixed := [?]string{"discover", "write"}
+	req, err = request_from_names(mixed[:], "", false)
+	testing.expect_value(t, err, Source_Error.Unknown_Item)
+	testing.expect_value(t, req.requested, Scopes{})
+	testing.expect(t, !req.has_requested)
+	// Decoding never widens: a name above the ceiling stays above it and discover
+	// refuses it, whatever the decoder returned.
+	_, derr3 := discover(&svc.catalog, ceiling, Request{requested = {.Discover, .Read}, has_requested = true})
+	testing.expect_value(t, derr3, Error.Not_Granted)
 
 	// Narrowing a reader leaves only rows whose whole required set is covered.
 	reader, _ := profile_ceiling(PROFILE_READER)
 	disc := [?]string{"discover"}
-	req, _ = request_from_names(reader, disc[:], "", false)
+	req, _ = request_from_names(disc[:], "", false)
 	rows, derr2 := discover(&svc.catalog, reader, req)
 	defer delete(rows)
 	testing.expect_value(t, derr2, Error.None)

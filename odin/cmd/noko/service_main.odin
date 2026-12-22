@@ -15,8 +15,8 @@ service_main :: proc(args: []string) -> int {
 	profile := ""
 	id := ""
 	exec_only := false
-	requested: sm.Scopes
-	has_requested := false
+	scope_names: [SERVICE_SCOPE_ARGS_MAX]string
+	scope_count := 0
 	seen_profile, seen_id, seen_root := false, false, false
 	root := ""
 	i := 1
@@ -44,10 +44,10 @@ service_main :: proc(args: []string) -> int {
 				seen_id = true
 				id = value
 			case "--scope":
-				s, ok := sm.parse_scope(value)
-				if !ok || s in requested {return service_usage()}
-				requested += {s}
-				has_requested = true
+				// Names are decoded below by the owner, the same decoder GraphQL uses.
+				if scope_count >= len(scope_names) {return service_usage()}
+				scope_names[scope_count] = value
+				scope_count += 1
 			}
 			i += 2
 		case:
@@ -56,6 +56,10 @@ service_main :: proc(args: []string) -> int {
 	}
 	ceiling, ok := sm.profile_ceiling(profile)
 	if !ok {return service_usage()}
+	// Parsing only. Whether a named scope is granted is decided once, by discover.
+	req, rerr := sm.request_from_names(scope_names[:scope_count], id, exec_only)
+	if rerr != .None {return service_usage()}
+	requested, has_requested := req.requested, req.has_requested
 
 	if seen_root {
 		return service_discover_root(root, profile, ceiling, id, exec_only, requested, has_requested)
@@ -65,19 +69,23 @@ service_main :: proc(args: []string) -> int {
 	cat, err := sm.compile(sm.Input{platform = platform})
 	if err != .None {return service_refuse("compile")}
 	defer sm.close(&cat)
-	rows, derr := sm.discover(&cat, ceiling, sm.Request{requested = requested, has_requested = has_requested, id = id, executable_only = exec_only})
+	rows, derr := sm.discover(&cat, ceiling, req)
 	if derr != .None {return service_refuse(service_error_name(derr))}
 	defer delete(rows)
 
 	b := strings.builder_make()
 	defer strings.builder_destroy(&b)
-	render_discovery(&b, &cat, rows, profile, ceiling, requested if has_requested else ceiling)
+	sapi.render_discover_json(&b, &cat, rows, profile, requested if has_requested else ceiling)
 	if !pdfcli.write_all(.Out, strings.to_string(b)) {
 		_ = pdfcli.write_all(.Err, "noko: error: writing the result failed\n")
 		return 1
 	}
 	return 0
 }
+
+// More --scope operands than there are scopes cannot be valid, so the buffer is a
+// fixed bound and an overflow is a usage error.
+SERVICE_SCOPE_ARGS_MAX :: 16
 
 service_usage :: proc() -> int {
 	_ = pdfcli.write_all(.Err, "usage: noko service discover [--root DIR] --profile inspect|reader [--scope discover|read ...] [--id ID] [--executable-only]\n")
@@ -138,133 +146,4 @@ service_error_name :: proc(e: sm.Error) -> string {
 	case .Unknown_Id: return "unknown_id"
 	}
 	return "internal"
-}
-
-@(private = "file")
-write_json_string :: proc(b: ^strings.Builder, s: string) {
-	strings.write_byte(b, '"')
-	for ch in transmute([]u8)s {
-		switch ch {
-		case '"': strings.write_string(b, `\"`)
-		case '\\': strings.write_string(b, `\\`)
-		case '\n': strings.write_string(b, `\n`)
-		case:
-			if ch < 0x20 {
-				hex := "0123456789abcdef"
-				strings.write_string(b, `\u00`)
-				strings.write_byte(b, hex[ch >> 4])
-				strings.write_byte(b, hex[ch & 15])
-			} else {
-				strings.write_byte(b, ch)
-			}
-		}
-	}
-	strings.write_byte(b, '"')
-}
-
-@(private = "file")
-write_hex :: proc(b: ^strings.Builder, d: sm.Digest) {
-	hex := "0123456789abcdef"
-	strings.write_byte(b, '"')
-	for x in d {
-		strings.write_byte(b, hex[x >> 4])
-		strings.write_byte(b, hex[x & 15])
-	}
-	strings.write_byte(b, '"')
-}
-
-@(private = "file")
-write_scopes :: proc(b: ^strings.Builder, s: sm.Scopes) {
-	strings.write_byte(b, '[')
-	first := true
-	for sc in sm.Scope {
-		if sc not_in s {continue}
-		if !first {strings.write_byte(b, ',')}
-		first = false
-		write_json_string(b, sm.scope_name(sc))
-	}
-	strings.write_byte(b, ']')
-}
-
-@(private = "file")
-write_u64 :: proc(b: ^strings.Builder, v: u64) {
-	buf: [20]u8
-	n := len(buf)
-	x := v
-	if x == 0 {
-		n -= 1
-		buf[n] = '0'
-	}
-	for x > 0 {
-		n -= 1
-		buf[n] = u8('0' + x % 10)
-		x /= 10
-	}
-	strings.write_string(b, string(buf[n:]))
-}
-
-// Stable JSON in ID order. Argument values and paths never appear.
-render_discovery :: proc(b: ^strings.Builder, c: ^sm.Catalog, rows: []int, profile: string, ceiling, effective: sm.Scopes) {
-	strings.write_string(b, `{"revision":`)
-	write_hex(b, c.revision)
-	strings.write_string(b, `,"profile":`)
-	write_json_string(b, profile)
-	strings.write_string(b, `,"scopes":`)
-	write_scopes(b, effective)
-	strings.write_string(b, `,"rows":[`)
-	for ri, n in rows {
-		r := c.rows[ri]
-		if n > 0 {strings.write_byte(b, ',')}
-		strings.write_string(b, `{"id":`)
-		write_json_string(b, r.id)
-		strings.write_string(b, `,"version":`)
-		write_u64(b, u64(r.version))
-		strings.write_string(b, `,"kind":`)
-		write_json_string(b, r.kind)
-		strings.write_string(b, `,"origin":`)
-		write_json_string(b, r.origin == .Builtin ? "builtin" : "external")
-		strings.write_string(b, `,"originDigest":`)
-		write_hex(b, r.origin_digest)
-		strings.write_string(b, `,"digest":`)
-		write_hex(b, r.digest)
-		strings.write_string(b, `,"requiredScopes":`)
-		write_scopes(b, r.required)
-		strings.write_string(b, `,"input":`)
-		write_json_string(b, r.input)
-		strings.write_string(b, `,"output":`)
-		write_json_string(b, r.output)
-		strings.write_string(b, `,"availability":`)
-		write_json_string(b, r.availability == .Executable ? "executable" : "declared")
-		strings.write_string(b, `,"reason":`)
-		write_json_string(b, sm.availability_reason(r.availability))
-		strings.write_string(b, `,"arguments":[`)
-		for a, k in r.args {
-			if k > 0 {strings.write_byte(b, ',')}
-			strings.write_string(b, `{"name":`)
-			write_json_string(b, a.name)
-			strings.write_string(b, `,"type":`)
-			write_json_string(b, a.kind == .Flag ? "flag" : (a.kind == .Text ? "text" : "number"))
-			strings.write_string(b, `,"required":`)
-			strings.write_string(b, a.required ? "true" : "false")
-			strings.write_string(b, `,"repeatable":`)
-			strings.write_string(b, a.repeatable ? "true" : "false")
-			if a.kind == .Number || a.max > 0 {
-				strings.write_string(b, `,"min":`)
-				write_u64(b, a.min)
-				strings.write_string(b, `,"max":`)
-				write_u64(b, a.max)
-			}
-			if len(a.choices) > 0 {
-				strings.write_string(b, `,"choices":[`)
-				for ch, m in a.choices {
-					if m > 0 {strings.write_byte(b, ',')}
-					write_json_string(b, ch)
-				}
-				strings.write_byte(b, ']')
-			}
-			strings.write_byte(b, '}')
-		}
-		strings.write_string(b, `]}`)
-	}
-	strings.write_string(b, "]}\n")
 }

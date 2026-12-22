@@ -22,8 +22,9 @@ SERVICE_SERVE_BACKSTOP_SECONDS :: 6
 // workflow or action spelling. The host passes them, the owner does not know them.
 @(rodata)
 SERVICE_RESERVED := [?]string {
-	"ai", "config", "doctor", "document", "environment", "knowledge", "memory", "pdf",
-	"quota", "search", "service", "session", "tui", "version", "work", "workflow",
+	"ai", "config", "doctor", "document", "environment", "events", "knowledge", "memory",
+	"pdf", "quota", "search", "service", "session", "topic", "tui", "version", "work",
+	"workflow",
 }
 
 Service_Serve_Options :: struct {

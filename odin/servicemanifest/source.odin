@@ -268,10 +268,11 @@ fold_eq :: proc "contextless" (a, b: string) -> bool {
 
 // -- host grants -----------------------------------------------------------
 
-// Narrow the host ceiling by scope names from a query or option list. Unknown and
-// repeated names are refused. A known name above the ceiling is not granted. Nothing
-// here can add to the ceiling.
-request_from_names :: proc(ceiling: Scopes, names: []string, id: string, executable_only: bool) -> (req: Request, err: Source_Error) {
+// Decode scope names from a query or option list into a Request. This is parsing only:
+// unknown and repeated names are refused and nothing else is judged. It takes no
+// ceiling and so cannot enlarge one. Whether a known name is granted is decided once,
+// by discover against the host ceiling, which refuses a name above it as Not_Granted.
+request_from_names :: proc(names: []string, id: string, executable_only: bool) -> (req: Request, err: Source_Error) {
 	if len(names) > MAX_LIST {return {}, .Budget}
 	req.id = id
 	req.executable_only = executable_only
