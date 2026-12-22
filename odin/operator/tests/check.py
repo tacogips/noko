@@ -141,12 +141,16 @@ ROWS = [
     ("agent turns", "noko.ai.run", "run one authorized agent turn",
      "noko ai run --authorize-launch --claude ABS --workdir ABS --home ABS [--model NAME] --prompt-stdin"
      " | noko ai run --authorize-launch --protocol PROFILE --grant-launcher PROFILE --executable ABS"
-     " --workdir ABS --scratch-root ABS --model ID --grant-model ID --prompt-stdin",
+     " --workdir ABS --scratch-root ABS --model ID --grant-model ID --prompt-stdin"
+     " | noko ai run --authorize-launch --http PROVIDER --grant-provider PROVIDER --model ID --grant-model ID"
+     " --endpoint BASE --grant-endpoint BASE --credential-fd FD [--revoke-fd FD] --prompt-stdin",
      ['noko ai run --authorize-launch --claude "$CLAUDE" --workdir "$WORK" --home "$HOME_DIR" --prompt-stdin < "$PROMPT"',
       'noko ai run --authorize-launch --codex "$CODEX" --workdir "$WORK" --home "$WORK/empty-home" --model "$MODEL" --trusted-profile --prompt-stdin < "$PROMPT"'],
-     "launches one agent turn, reads the prompt on stdin",
+     "launches one agent turn or, for --http, sends one request to the one granted endpoint; reads the prompt on stdin",
      "GRANT with absolute paths; PROFILE is pi-rpc, cursor-acp, kiro-acp, opencode-acp or muse-acp"
-     " with its own launcher and model grant; trust conditions in noko ai run --help", "noko ai run --help"),
+     " with its own launcher and model grant; PROVIDER is cursor-api, openai, anthropic, gemini or openrouter"
+     " with its own exact provider, model and endpoint grant and a private credential pipe"
+     " (public sends stay blocked in this build); trust conditions in noko ai run --help", "noko ai run --help"),
     ("local PDF files", "noko.pdf.info", "read PDF metadata",
      "noko pdf info FILE", ['noko pdf info "$FILE"'], "reads FILE", "none", "itself"),
     ("local PDF files", "noko.pdf.pages", "read PDF page geometry",
