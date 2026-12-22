@@ -75,6 +75,8 @@ Session :: struct {
 	mon:         ^Progress_State,
 	// Control host only: owner-side guard of a typed R6 call. Nil for the CLI.
 	guard:       ^Control_Guard,
+	// Derive only: the optional admission guard of a GraphQL rerun. Nil for the CLI.
+	rguard:      ^Rerun_Guard,
 	// Set only by the workflow CLI entry. No request field reaches it.
 	observer:    bool,
 	// The open run is a historical observation. It only yields a final view.
@@ -471,12 +473,18 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		set_store_error(out, .Stale, .Reserve)
 		return
 	}
+	// Launch only: the one final decision, under the owner, after both absences.
+	if s.platform.before_create != nil && !s.platform.before_create(s.platform.ctx, s.device, s.inode) {
+		report_error(out, "denied")
+		return
+	}
 	host_fd, mreason := make_host_dir(s.root_fd, hname)
 	if mreason != .None {
 		set_store_error(out, mreason, .Reserve)
 		return
 	}
 	s.host_fd = host_fd
+	if s.platform.after_create != nil { s.platform.after_create(s.platform.ctx) }
 	definition := sha256(s.source)
 	fp := grant_fingerprint(req.has_grant, req.grant)
 	if manifest_n > 0 {

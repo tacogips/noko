@@ -270,6 +270,13 @@ Platform :: struct {
 	now_ms:     proc(ctx: rawptr) -> (ms: u64, ok: bool),
 	boot_uuid:  proc(ctx: rawptr) -> (uuid: [16]u8, ok: bool),
 	barrier:    proc(ctx: rawptr, point: Barrier_Point),
+	// Launch-only final decision (nil for every CLI path). Called once under the
+	// live store owner after both store entries were found absent and the root
+	// device and inode are known, immediately before the durable create. False
+	// refuses the create with no entry written.
+	before_create: proc(ctx: rawptr, device, inode: u64) -> bool,
+	// Launch-only: called once right after the host directory was created.
+	after_create:  proc(ctx: rawptr),
 }
 
 report_error :: proc "contextless" (out: ^Report, code: string) {

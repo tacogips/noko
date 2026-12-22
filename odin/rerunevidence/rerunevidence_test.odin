@@ -38,6 +38,52 @@ latest_failure_shadows_older_success :: proc(t: ^testing.T) {
 }
 
 @(test)
+blocker_choice_prefers_failure_and_keeps_first_tie :: proc(t: ^testing.T) {
+	a, b, c := Instance{2, 1, 0}, Instance{2, 1, 1}, Instance{2, 1, 2}
+	h := []Attempt{att(1, 2, 0, 1, .Revoked, 1), att(2, 2, 1, 1, .Failure, 2), att(3, 2, 2, 1, .Failure, 3)}
+	best, ok := prefer_blocker(h, []Instance{a, b, c})
+	testing.expect(t, ok && best == b)
+	best, ok = prefer_blocker(h, []Instance{c, b})
+	testing.expect(t, ok && best == c)
+	_, ok = prefer_blocker(h, []Instance{{9, 0, 0}})
+	testing.expect(t, !ok)
+	_, ok = prefer_blocker([]Attempt{att(1, 2, 0, 1, .Success, 1)}, []Instance{a})
+	testing.expect(t, !ok)
+}
+
+@(test)
+disclosure_needs_visibility_and_a_publishable_reason :: proc(t: ^testing.T) {
+	top := max(u32)
+	for reason in Reason {
+		d := Decision{reason = reason, blocking = {top, 0, top}}
+		publishable := reason == .Latest_Failed || reason == .Latest_Revoked
+		hidden, shown := disclose(d, false)
+		testing.expect(t, !shown && hidden == Blocker{})
+		got, ok := disclose(d, true)
+		testing.expect_value(t, ok, publishable)
+		testing.expect(t, got == (Blocker{{top, 0, top}, reason} if publishable else Blocker{}))
+		accepted := d
+		accepted.ok = true
+		_, ok = disclose(accepted, true)
+		testing.expect(t, !ok)
+	}
+}
+
+// The boundary vectors of the Lean blocker theorems.
+@(test)
+newer_failure_after_a_successful_prefix_blocks_exactly :: proc(t: ^testing.T) {
+	h := []Attempt{att(1, 2, 0, 1, .Success, 1), att(2, 2, 1, 1, .Success, 2), att(3, 2, 1, 2, .Failure, 3)}
+	slots := []Instance{{2, 1, 0}, {2, 1, 1}}
+	out: [2]Origin
+	n, d := decide(h, slots, out[:])
+	testing.expect(t, !d.ok && n == 0)
+	got, shown := disclose(d, true)
+	testing.expect(t, shown && got == Blocker{slots[1], .Latest_Failed})
+	_, shown = disclose(d, false)
+	testing.expect(t, !shown)
+}
+
+@(test)
 missing_duplicate_and_disordered_are_refused :: proc(t: ^testing.T) {
 	out: [2]Origin
 	d: Decision

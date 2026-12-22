@@ -39,6 +39,11 @@ derive_grant :: proc() -> fr.Grant {
 
 derive_hist_open :: proc(t: ^testing.T, h: ^Hist, buf: ^[posix.PATH_MAX + 1]u8) -> bool {
 	h.root = fixture_store(t, buf, "/rh-derive-XXXXXX")
+	return derive_hist_open_at(t, h, derive_grant(), 1000, 100000)
+}
+
+// The same parent at a caller-chosen root, grant, start time, time budget and plan.
+derive_hist_open_at :: proc(t: ^testing.T, h: ^Hist, grant: fr.Grant, start_ms, deadline_ms: u64, plan := SELECT_PLAN) -> bool {
 	reason: st.Reason
 	h.root_fd, h.device, h.inode, reason = walk_root(h.root)
 	if !testing.expect_value(t, reason, st_none()) {return false}
@@ -51,11 +56,11 @@ derive_hist_open :: proc(t: ^testing.T, h: ^Hist, buf: ^[posix.PATH_MAX + 1]u8) 
 	copy(name[2:], hex[:])
 	h.host, reason = make_host_dir(h.root_fd, string(name[:]))
 	if !testing.expect_value(t, reason, st_none()) {return false}
-	source := transmute([]u8)string(SELECT_PLAN)
-	fp, boot := grant_fingerprint(true, derive_grant()), arr16(1)
+	source := transmute([]u8)plan
+	fp, boot := grant_fingerprint(true, grant), arr16(1)
 	h.header = rs.Header{
-		identity = {run_id = SELECT_PARENT, definition = sha256(source), policy = policy_digest(fp, boot, 16, 1000, 100000, 0)},
-		limit = 16, start_ms = 1000, deadline_ms = 100000,
+		identity = {run_id = SELECT_PARENT, definition = sha256(source), policy = policy_digest(fp, boot, 16, start_ms, deadline_ms, 0)},
+		limit = 16, start_ms = start_ms, deadline_ms = deadline_ms,
 	}
 	built: bool
 	h.binding_bytes, built = build_binding(h.header, boot, fp)
@@ -70,7 +75,7 @@ derive_hist_open :: proc(t: ^testing.T, h: ^Hist, buf: ^[posix.PATH_MAX + 1]u8) 
 	created: st.Commit_Result
 	created, h.stamp = st.create(&h.owner, h.token, h.header, h.binding, h.head)
 	h.ctx = Result_Ctx{host_fd = h.host, device = h.device, identity = h.header.identity}
-	h.clock = 1001
+	h.clock = start_ms + 1
 	return testing.expect_value(t, created.status.reason, st_none())
 }
 

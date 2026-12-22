@@ -34,12 +34,15 @@ Select_Reason :: enum u8 {
 }
 
 // A refusal never carries user, provider or path data. Blocking names the
-// producer instance the operator can select to regenerate.
+// producer instance the operator can select to regenerate. It is internal.
+// Disclosure is zero unless the native selection finished every visibility
+// check, and only it may be shown.
 Select_Status :: struct {
 	reason:     Select_Reason,
 	store:      st.Reason,
 	blocking:   re.Instance,
 	blocked_by: re.Reason,
+	disclosure: re.Blocker,
 }
 
 Source_Kind :: enum u8 {Initial, Seed, Local, Join, Wave}
@@ -160,8 +163,9 @@ fold_issue :: proc(f: ^Select_Fold, r: ^rs.Record, i: int) -> bool {
 			fact.src = f.ready_src
 			f.ready = false
 		} else {
+			if t.wave >= t.serial {return false}
 			w := &f.waves[t.wave]
-			if t.wave >= t.serial || !w.present || w.worker != t.step || t.item >= w.n {return false}
+			if !w.present || w.worker != t.step || t.item >= w.n {return false}
 			fact.src = Source{kind = .Wave, serial = t.wave}
 		}
 		f.next_serial += 1
@@ -335,30 +339,48 @@ mark_invalidated :: proc(f: ^Select_Fold, step: u32, out: ^[fr.MAX_STEPS]bool) {
 @(private)
 diagnose_unreached :: proc(f: ^Select_Fold, step: u32) -> Select_Status {
 	seen: [fr.MAX_STEPS]bool
-	best: [1]re.Instance
-	rank := 99
+	candidates: [fr.MAX_BUDGET]re.Instance
+	n := 0
 	for serial in 1 ..= fr.MAX_BUDGET {
 		t := &f.tickets[serial]
-		if !t.used {continue}
-		who := instance_of(t)
-		a, ok := re.latest(f.attempts[:f.n_attempts], who)
-		if !ok || a.outcome == .Success || !step_reaches(f.plan, t.step, step, &seen) {continue}
-		// A real failure outranks work that was only fenced or left open.
-		this: int
-		switch a.outcome {
-		case .Failure: this = 0
-		case .Uncertain: this = 1
-		case .Open: this = 2
-		case .Revoked, .Success: this = 3
-		}
-		if this < rank {
-			rank, best[0] = this, who
-		}
+		if !t.used || !step_reaches(f.plan, t.step, step, &seen) {continue}
+		candidates[n] = instance_of(t)
+		n += 1
 	}
-	if rank == 99 {return refuse(.Unreached)}
+	// A real failure outranks work that was only fenced or left open.
+	best: [1]re.Instance
+	found: bool
+	best[0], found = re.prefer_blocker(f.attempts[:f.n_attempts], candidates[:n])
+	if !found {return refuse(.Unreached)}
 	out: [1]re.Origin
 	_, d := re.decide(f.attempts[:f.n_attempts], best[:], out[:])
 	return Select_Status{reason = .Blocked, blocking = d.blocking, blocked_by = d.reason}
+}
+
+// Whether a blocker names an issued instance of this plan whose latest
+// disposition is the stated one. Bounds are checked before any indexing.
+@(private)
+select_blocker_admitted :: proc(f: ^Select_Fold, who: re.Instance, reason: re.Reason) -> bool {
+	if f == nil || f.failed || f.plan == nil || int(who.step) >= f.plan.n_steps {return false}
+	if f.plan.steps[who.step].role == .Worker {
+		if who.wave == 0 || who.wave > fr.MAX_BUDGET {return false}
+		w := &f.waves[who.wave]
+		if !w.present || w.worker != who.step || who.item >= w.n {return false}
+	} else if who.wave != 0 || who.item != 0 {
+		return false
+	}
+	issued := false
+	for &t in f.tickets {
+		if t.used && instance_of(&t) == who {issued = true}
+	}
+	if !issued {return false}
+	a, found := re.latest(f.attempts[:f.n_attempts], who)
+	if !found {return false}
+	#partial switch a.outcome {
+	case .Failure: return reason == .Latest_Failed
+	case .Revoked: return reason == .Latest_Revoked
+	}
+	return false
 }
 
 @(private)

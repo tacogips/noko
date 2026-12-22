@@ -128,7 +128,80 @@ theorem imports_add_zero (n : Nat) (rs : List Bool) :
   | zero => rfl
   | succ k ih => simp [executed, List.replicate_succ]
 
+/-! Blocker receipt. A history is a list of (instance, outcome) pairs, oldest
+    first. Verified inputs and caller authority are assumptions here. -/
+
+abbrev Hist := List (Nat × Outcome)
+
+/-- Latest committed outcome of one instance. -/
+def latestOf (h : Hist) (s : Nat) : Option Outcome :=
+  h.foldl (fun acc a => if a.1 = s then some a.2 else acc) none
+
+/-- Required slots in declaration order. A refusal holds only the first failing
+    slot and its latest outcome, so it has no carried prefix. -/
+def decideSlots (h : Hist) : List Nat → Except (Nat × Option Outcome) (List Nat)
+  | [] => .ok []
+  | s :: t =>
+    if latestOf h s = some .success then
+      match decideSlots h t with
+      | .ok r => .ok (s :: r)
+      | .error e => .error e
+    else .error (s, latestOf h s)
+
+def carried : Except (Nat × Option Outcome) (List Nat) → Nat
+  | .ok l => l.length
+  | .error _ => 0
+
+/-- The projection a caller may publish. -/
+def disclose (visible : Bool) : Except (Nat × Option Outcome) (List Nat) → Option (Nat × Outcome)
+  | .error (s, some .failure) => if visible then some (s, .failure) else none
+  | .error (s, some .revoked) => if visible then some (s, .revoked) else none
+  | _ => none
+
+theorem latestOf_append_same (h : Hist) (s : Nat) (o : Outcome) :
+    latestOf (h ++ [(s, o)]) s = some o := by
+  simp [latestOf, List.foldl_append]
+
+theorem latestOf_append_other (h : Hist) (s t : Nat) (o : Outcome) (ne : s ≠ t) :
+    latestOf (h ++ [(s, o)]) t = latestOf h t := by
+  simp [latestOf, List.foldl_append, ne]
+
+/-- A newer failure of the next required instance, after a successful prefix of
+    distinct slots, is the exact blocker whatever succeeded before. -/
+theorem newer_failure_blocks (h : Hist) (pre rest : List Nat) (s : Nat)
+    (fresh : s ∉ pre) (ok : ∀ p ∈ pre, latestOf h p = some .success) :
+    decideSlots (h ++ [(s, .failure)]) (pre ++ s :: rest) = .error (s, some .failure) := by
+  induction pre with
+  | nil => simp [decideSlots, latestOf_append_same]
+  | cons p t ih =>
+    simp at fresh
+    have hp : latestOf (h ++ [(s, .failure)]) p = some .success := by
+      rw [latestOf_append_other h s p .failure fresh.1]
+      exact ok p (by simp)
+    have tail := ih fresh.2 (fun q hq => ok q (by simp [hq]))
+    simp [decideSlots, hp, tail]
+
+theorem newer_failure_carries_nothing (h : Hist) (pre rest : List Nat) (s : Nat)
+    (fresh : s ∉ pre) (ok : ∀ p ∈ pre, latestOf h p = some .success) :
+    carried (decideSlots (h ++ [(s, .failure)]) (pre ++ s :: rest)) = 0 := by
+  rw [newer_failure_blocks h pre rest s fresh ok]
+  rfl
+
+theorem disclosed_blocker_is_exact (h : Hist) (pre rest : List Nat) (s : Nat)
+    (fresh : s ∉ pre) (ok : ∀ p ∈ pre, latestOf h p = some .success) :
+    disclose true (decideSlots (h ++ [(s, .failure)]) (pre ++ s :: rest)) = some (s, .failure) := by
+  rw [newer_failure_blocks h pre rest s fresh ok]
+  rfl
+
+theorem hidden_discloses_nothing (r : Except (Nat × Option Outcome) (List Nat)) :
+    disclose false r = none := by
+  unfold disclose
+  split <;> simp
+
 -- Runnable boundary vectors, checked against the Odin tests.
+#eval disclose true (decideSlots [(0, .success), (1, .success), (1, .failure)] [0, 1])
+#eval disclose false (decideSlots [(0, .success), (1, .success), (1, .failure)] [0, 1])
+#eval carried (decideSlots [(0, .success), (1, .success), (1, .failure)] [0, 1])
 #eval carry [(1, .success), (2, .failure)]
 #eval carry [(1, .failure), (2, .success)]
 #eval carry []

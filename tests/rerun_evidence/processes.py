@@ -619,7 +619,8 @@ def case_usage_and_selection():
     source = (host(f.store, 1), journal_dir(f.store, 1))
     before = snapshot(*source)
     r = f.rerun(2, 1, "end", grant=False)
-    check((r.returncode, r.stdout, r.stderr) == (1, "", err("rerun", "rerun_blocked")), f"failed prerequisite is named by code: {r.returncode} {r.stderr!r}")
+    check((r.returncode, r.stdout, r.stderr) == (1, "", err("rerun", "rerun_blocked step=1 wave=1 item=0 reason=latest_failed")),
+          f"failed prerequisite names its producer instance: {r.returncode} {r.stderr!r}")
     check(names_absent(f.store, 2) and len(f.launches()) == n, "blocked selection creates nothing")
     r = f.rerun(3, 1, "each", grant=False)
     rep = json.loads(r.stdout) if r.stdout.startswith("{") else {"rerun": {"outcome": {}, "selection": {}}}

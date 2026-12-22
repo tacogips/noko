@@ -79,7 +79,7 @@ for mode in ("none", "speed"):
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/rerunevidence", "-vet", *(["-debug"] if mode == "none" else []), f"-o:{mode}", ATTR,
                                    "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                    f"-out:{RUN}/unit-{mode}"])
-    require(ok and "Finished 10 tests" in out, f"unit-{mode} did not finish all 10 tests")
+    require(ok and "Finished 13 tests" in out, f"unit-{mode} did not finish all 13 tests")
 
 # 4. Quint model, seeded traces, production replay and targeted mutants. The
 # stages live in model_check.py, which also runs alone.

@@ -27,6 +27,11 @@ Select_Request :: struct {
 	token:   u64,
 	parent:  u64,
 	step_id: string,
+	// A caller that may show a blocker sets disclose and its launch grant. The
+	// zero value never releases detail.
+	disclose:  bool,
+	has_grant: bool,
+	grant:     fr.Grant,
 }
 
 // Checked evidence for the publisher. Everything is a value. Origins are
@@ -107,6 +112,7 @@ Select_Work :: struct {
 	texts:   [fr.MAX_ITEMS][fr.MAX_TEXT_BYTES]u8,
 	lens:    [fr.MAX_ITEMS]int,
 	source:  [fr.MAX_INPUT_BYTES]u8,
+	recheck: [fr.MAX_INPUT_BYTES]u8,
 }
 
 @(private)
@@ -346,6 +352,34 @@ select_materialize :: proc(w: ^Select_Work, out: ^Selection, res: ^Resolution) -
 	return {}
 }
 
+// The grant rule shared by the derive path and blocker disclosure.
+@(private)
+rerun_grant_matches :: proc(plan: ^fr.Plan, has_grant: bool, grant: fr.Grant, sealed: [32]u8) -> bool {
+	return (plan.agents > 0) == has_grant && grant_fingerprint(has_grant, grant) == sealed
+}
+
+// Release blocker detail only after the checks the success path makes before a
+// child can exist, while the parent is still pinned. Any failed check returns
+// nothing, so the prior generic refusal stands.
+@(private)
+select_disclose :: proc(w: ^Select_Work, plan: ^fr.Plan, req: Select_Request, status: Select_Status, seeded: bool) -> re.Blocker {
+	p := &w.parent
+	if !req.disclose || status.reason != .Blocked {return {}}
+	if p.info.kind != .Ordinary || p.header.identity.run_id != req.parent {return {}}
+	if !rerun_grant_matches(plan, req.has_grant, req.grant, p.info.fingerprint) {return {}}
+	if !select_blocker_admitted(&w.fold, status.blocking, status.blocked_by) {return {}}
+	if seeded {
+		if _, ancestry := select_ancestors(req, p, w.lineage); ancestry.reason != .None {return {}}
+	}
+	size, reason := read_private_file(p.host, "source", w.recheck[:], 0, p.device)
+	if reason != .None || sha256(w.recheck[:size]) != p.header.identity.definition {return {}}
+	if !session_read_final_check(&p.check) || !select_owner_ok(req, p.device, p.inode) {return {}}
+	_, again, committed := st.committed(p.root_fd, req.parent, session_read_final_check, &p.check)
+	if committed.reason != .None || again.revision != p.data.revision || again.digest != p.data.chain {return {}}
+	blocker, _ := re.disclose(re.Decision{reason = status.blocked_by, blocking = status.blocking}, true)
+	return blocker
+}
+
 @(private)
 select_run :: proc(w: ^Select_Work, out: ^Selection, req: Select_Request, a: mem.Allocator) -> Select_Status {
 	p := &w.parent
@@ -390,7 +424,10 @@ select_run :: proc(w: ^Select_Work, out: ^Selection, req: Select_Request, a: mem
 	step, known := select_step(plan, req.step_id)
 	if !known {return refuse(.Unknown_Step)}
 	res, resolved := select_resolve(&w.fold, step)
-	if resolved.reason != .None {return resolved}
+	if resolved.reason != .None {
+		resolved.disclosure = select_disclose(w, plan, req, resolved, seeded)
+		return resolved
+	}
 	out.parent, out.revision, out.chain = req.parent, p.data.revision, p.data.chain
 	out.parent_definition, out.parent_policy, out.parent_derived = p.header.identity.definition, p.header.identity.policy, seeded
 	if seeded {

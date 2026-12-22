@@ -331,6 +331,15 @@ render_rerun :: proc(b: ^Builder, root: string, result: ^Derive_Outcome, out: ^R
 	bput(b, "}}\n")
 }
 
+// Detail only for an unpublished blocked refusal whose disclosure was checked.
+@(private)
+rerun_blocked_report :: proc(out: ^Report, result: ^Derive_Outcome, buf: []u8) -> (string, bool) {
+	if result.published || result.select.reason != .Blocked || out.has_unknown || report_code(out) != "rerun_blocked" {
+		return "", false
+	}
+	return blocked_line(result.disclosure, buf)
+}
+
 // `noko workflow rerun ...`. Pure parsing runs first. A refusal before the
 // child names exist leaves the store unchanged. After publication the report
 // is printed whatever the child outcome was, and the exit code is the
@@ -365,7 +374,13 @@ rerun_main :: proc(tail: []string) -> int {
 	code := rerun_derive(req, platform, context.allocator, &out, result)
 	out.verb = "rerun"
 	if !result.published {
-		_ = write_error_line(&out, platform)
+		// One write of either the checked blocker line or the ordinary line.
+		buf: [BLOCKED_LINE_BYTES]u8
+		if line, detailed := rerun_blocked_report(&out, result, buf[:]); detailed {
+			_ = platform.write(platform.ctx, .Err, line)
+		} else {
+			_ = write_error_line(&out, platform)
+		}
 		return code
 	}
 	p := new(Lineage_Projection)

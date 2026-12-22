@@ -25,7 +25,13 @@ Oneshot :: struct {
 	listener_open: bool,
 	session:       ^rs.Runtime_Session,
 	principal:     rawptr,
+	// Optional. Called once after the announcement line was written. False
+	// aborts the attempt like a failed bind. Read-only hosts leave it nil.
+	announced:     Oneshot_Announced_Proc,
+	announced_ctx: rawptr,
 }
+
+Oneshot_Announced_Proc :: #type proc(ctx: rawptr) -> bool
 
 // The mount check behind rs_prepare, supplied by the host.
 Oneshot_Mount_Proc :: #type proc(ctx: rawptr) -> bool
@@ -91,6 +97,7 @@ oneshot_run :: proc(
 		n := 0
 		for s in ([]string{"http://", string(shot.authority[:shot.authority_len]), "/graphql\n"}) { copy(line[n:], s); n += len(s) }
 		bound = pdfcli.write_all(.Out, string(line[:n]))
+		if bound && shot.announced != nil { bound = shot.announced(shot.announced_ctx) }
 	}
 	if !bound {
 		oneshot_close_listener(shot)

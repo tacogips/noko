@@ -19,6 +19,7 @@ Operation :: enum u8 {
 	Cancel,
 	Resume,
 	Continue,
+	Rerun, // the bounded rerun tuple of rerun.odin
 }
 
 // Revisions are positive u32 values. Ten decimal digits hold every one.
@@ -38,7 +39,7 @@ Control :: struct {
 }
 
 cs_valid_operation :: proc "contextless" (op: Operation) -> bool {
-	return op == .Cancel || op == .Resume || op == .Continue
+	return op == .Cancel || op == .Resume || op == .Continue || op == .Rerun
 }
 
 // Bind a fresh generation. Rejects an invalid enum value, a zero generation and

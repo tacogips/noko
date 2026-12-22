@@ -44,6 +44,7 @@ publish_stage :: proc(s: ^Session, w: ^Derive_Work) -> st.Reason {
 	if r := write_immutable(s.host_fd, "source", w.source[:w.source_len], s.device); r != .None {return r}
 	if rerun_fault("rerun_failed_sync") {return .IO}
 	if r := write_immutable(s.host_fd, LINEAGE_NAME, w.manifest[:], s.device); r != .None {return r}
+	if s.rguard != nil && s.rguard.identity != nil && !identity_write(s.root_fd, s.host_fd, s.device, s.rguard.identity) {return .IO}
 	return write_immutable(s.host_fd, "binding", s.binding_bytes[:], s.device)
 }
 
@@ -58,6 +59,12 @@ publish_child :: proc(s: ^Session, w: ^Derive_Work, header: rs.Header, out: ^Rep
 	copy(host[2:], journal[:])
 	if !publish_names_free(s.root_fd, string(host[:]), string(journal[:])) {
 		set_store_error(out, .Stale, .Reserve)
+		return false
+	}
+	// Guarded callers are asked once, after both names were seen free and
+	// immediately before the first reservation. A refusal creates nothing.
+	if !rerun_guard_admit(s) {
+		report_error(out, "denied")
 		return false
 	}
 	fd, reason := make_host_dir(s.root_fd, string(host[:]))

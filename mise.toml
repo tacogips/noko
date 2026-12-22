@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "verify:cli-matrix", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:windows", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:answer-cross", "verify:graphql-work-detail", "verify:event-occurrence", "verify:graphql-session-views", "verify:service-keys", "verify:topic-delegation", "verify:worker-placement"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "verify:cli-matrix", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:windows", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:answer-cross", "verify:graphql-work-detail", "verify:event-occurrence", "verify:graphql-session-views", "verify:service-keys", "verify:topic-delegation", "verify:worker-placement", "verify:rerun-blocker", "verify:graphql-rerun", "verify:graphql-launch", "verify:graphql-operations"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -1677,4 +1677,114 @@ python -B tests/worker_placement/check.py "$work/debug/noko" "$work/speed/noko"
 # Compiled Placement.lean, the Quint model with ITF witnesses, replay through the public
 # production decisions, six isolated mutants, consumer and dependency defenses.
 python -B odin/placement/replay/check.py
+'''
+
+[tasks."verify:rerun-blocker"]
+description = "Verify the blocked rerun receipt: import boundaries, Lean proof with axiom audit, native tests with fatal bad memory, Quint replay with mutants, and real debug and speed CLI cases over private stores"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B tests/rerun_blocker/check.py
+'''
+
+[tasks."verify:graphql-rerun"]
+description = "Verify noko workflow serve --rerun and --lineage: pure rerun decision (Lean, Quint replay, targeted mutants, boundary checks), runhost guard and host native tests with checked memory and allocation sweeps, public consumer and private symbol probes, and real loopback acceptance against checked and optimized executables with fault driver builds"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/cmd/noko --require odin/controlsession --require odin/runtimesession --require odin/runhost --require odin/flowapi
+python -B "$deps" odin/runhost --forbid odin/controlsession --forbid vendor/odin-graphql
+work="$RAVEN_RUN_DIR"
+package="$(pwd -P)/odin/runhost"
+# The pure package: boundary, Lean, native tests, Quint, replay and targeted mutants.
+python -B odin/controlsession/rerun_check.py
+# Public import boundary of runhost: the typed entry compiles, every internal name is refused.
+odin build tests/graphql_rerun/consumer -vet -o:none -out:"$work/rerun-consumer"
+"$work/rerun-consumer"
+if odin build tests/graphql_rerun/private -vet -o:none -max-error-count:20 -out:"$work/rerun-private" > "$work/rerun-private.log" 2>&1; then
+  echo "private probe compiled"; exit 1
+fi
+for name in rerun_derive_with rerun_guard_admit rerun_class rerun_agrees derive_request_ok derive_run publish_child; do
+  grep -q "'$name' is not exported by 'runhost'" "$work/rerun-private.log"
+done
+for mode in none speed; do
+  fixture=$(mktemp -d "$work/runhost-rerun-fixture.XXXXXXXX")
+  mkdir "$fixture/.raven"
+  names=runhost.test_rerun_request_uses_the_cli_grammar,runhost.test_rerun_request_rejects_invalid_operands,runhost.test_rerun_execute_refuses_a_bad_guard_before_any_store_access,runhost.test_rerun_lineage_json_is_unavailable_for_a_missing_store,runhost.test_rerun_guard_without_a_callback_never_admits
+  out=$(cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/runhost-rerun-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 5 tests"
+  names=main.rerun_parse_accepts_only_the_exact_forms,main.rerun_success_fills_the_reserved_slot,main.rerun_success_accepts_typed_variables,main.rerun_refused_documents_perform_no_dispatch,main.rerun_owner_refusals_are_fixed_errors_with_no_success,main.rerun_confirmed_without_admission_is_never_success,main.rerun_ambiguous_commit_is_a_failure_and_never_retried,main.rerun_serves_at_most_one_dispatch,main.rerun_retired_generation_refuses_at_the_owner_admission,main.rerun_foreign_principal_dispatches_nothing,main.rerun_response_budget_is_checked_before_dispatch,main.lineage_read_encodes_one_json_string,main.lineage_refusals_and_failures_read_nothing_or_fail_closed,main.rerun_allocation_failures_fail_closed
+  out=$(odin test odin/cmd/noko -vet -vet-packages:main,controlsession -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/cmd-rerun-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 14 tests"
+  mkdir "$work/rerun-$mode"
+  flags="-o:$mode"
+  if [ "$mode" = none ]; then flags="-debug -o:none"; fi
+  odin build odin/cmd/noko -vet -vet-packages:main,controlsession $flags -out:"$work/rerun-$mode/noko"
+  odin build odin/cmd/noko -vet $flags -define:RUNHOST_DRIVER=true -out:"$work/rerun-$mode/noko-driver"
+  # Real executables over fresh private stores and ephemeral loopback sockets.
+  python -B tests/graphql_rerun/check.py "$work/rerun-$mode/noko" "$work/rerun-$mode/noko-driver"
+done
+'''
+
+[tasks."verify:graphql-launch"]
+description = "Verify noko workflow serve --launch: decision gate (Lean, Quint replay, mutants), package boundaries, native host tests, and real authenticated loopback acceptance against checked and optimized executables"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+# Public import boundaries: the CLI reaches runhost, the gate and the pinned GraphQL; flowapi stays independent of runhost.
+python -B "$deps" odin/cmd/noko --require odin/launchgate --require odin/runhost --require odin/runtimesession --require odin/flowapi --require odin/operator
+python -B "$deps" odin/runhost --require odin/launchgate --forbid odin/flowapi --forbid vendor/odin-graphql
+python -B "$deps" odin/flowapi --forbid odin/runhost --forbid odin/launchgate
+work="$RAVEN_RUN_DIR"
+# The gate package: boundary, Lean, native tests, Quint, production replay and mutants.
+python -B odin/launchgate/check.py
+for mode in none speed; do
+  names=main.launch_help_matches_the_independent_oracle,main.launch_parse_accepts_only_the_exact_form,main.mount_requires_exactly_the_sentinel_and_the_launch_root,main.sentinel_query_is_rejected_before_resolution,main.wrong_or_missing_id_never_reaches_runhost,main.foreign_principal_and_missing_identity_never_enter_the_resolver,main.launch_projection_has_only_the_allowed_fields
+  out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/launch-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 7 tests"
+  mkdir "$work/launch-$mode"
+  odin build odin/cmd/noko -vet -vet-packages:main,operator,runtimesession,launchgate,runhost -o:"$mode" -out:"$work/launch-$mode/noko"
+done
+# Real executables over real private stores, private workflow files and ephemeral loopback sockets.
+python -B tests/graphql_launch/check.py "$work/launch-none/noko" "$work/launch-speed/noko"
+'''
+
+[tasks."verify:graphql-operations"]
+description = "Verify typed executeWorkflow and rerunSession: pure decisions (Lean, Quint), import boundaries, checked and speed host tests, and real loopback acceptance against debug and optimized executables"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/typedrun --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd --forbid vendor/odin-graphql --forbid vendor/miko
+python -B "$deps" odin/cmd/noko --require odin/typedrun --require odin/runhost --require odin/controlsession --require odin/launchgate
+python -B "$deps" odin/runhost --require odin/typedrun --forbid odin/controlsession --forbid vendor/odin-graphql
+work="$RAVEN_RUN_DIR"
+RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/typedrun/proofs/Typed.lean
+model=odin/typedrun/typedrun.qnt
+.raven/raven quint check "$model"
+quint test "$model" --match '_run$' --backend rust --seed=12345
+quint run "$model" --invariant=safe --max-samples=1000 --max-steps=20 --seed=12345 --backend rust --verbosity=1
+for mode in none speed; do
+  out=$(odin test odin/typedrun -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/typedrun-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 5 tests"
+  names=main.typed_execute_refusals_never_enter_the_owner,main.typed_execute_sends_nil_and_foreign_principals_nowhere,main.typed_execute_enters_the_owner_once_and_fails_closed,main.typed_execute_reserves_within_the_response_budget_before_launch,main.typed_parsers_accept_only_the_exact_forms,main.typed_execute_stop_after_bind_never_commits,main.typed_execute_spent_lifetime_never_enters_the_owner,main.typed_execute_never_infers_success_without_identity,main.typed_rerun_refusals_never_enter_the_owner,main.typed_rerun_sends_nil_and_foreign_principals_nowhere,main.typed_rerun_enters_the_owner_once_and_never_infers_success,main.typed_rerun_retired_host_never_enters_the_owner,main.typed_rerun_reserves_within_the_response_budget_before_derive
+  out=$(odin test odin/cmd/noko -vet -vet-packages:main,typedrun -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/typed-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 13 tests"
+  mkdir "$work/typed-$mode"
+  flags="-o:$mode"
+  if [ "$mode" = none ]; then flags="-debug -o:none"; fi
+  odin build odin/cmd/noko -vet -vet-packages:main,typedrun,runhost $flags -out:"$work/typed-$mode/noko"
+done
+python -B tests/graphql_operations/check.py "$work/typed-none/noko" "$work/typed-speed/noko"
 '''

@@ -314,4 +314,13 @@ selection_fold_lets_a_newer_failed_attempt_shadow_an_older_success :: proc(t: ^t
 	testing.expect_value(t, shadowed.reason, Select_Reason.Blocked)
 	testing.expect_value(t, shadowed.blocking, who)
 	testing.expect_value(t, shadowed.blocked_by, re.Reason.Latest_Failed)
+
+	// The receipt projection names the same instance and nothing is carried.
+	testing.expect(t, select_blocker_admitted(f, shadowed.blocking, shadowed.blocked_by))
+	blocker, shown := re.disclose(re.Decision{reason = shadowed.blocked_by, blocking = shadowed.blocking}, true)
+	testing.expect(t, shown)
+	buf: [BLOCKED_LINE_BYTES]u8
+	line, built := blocked_line(blocker, buf[:])
+	testing.expect(t, built)
+	testing.expect_value(t, line, "noko: workflow rerun: rerun_blocked step=1 wave=1 item=0 reason=latest_failed\n")
 }

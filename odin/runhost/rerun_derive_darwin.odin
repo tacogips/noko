@@ -21,6 +21,7 @@ import fr "../flowrun"
 import re "../rerunevidence"
 import rs "../runstate"
 import st "../runstore"
+import tr "../typedrun"
 import "core:mem"
 
 Derive_Request :: struct {
@@ -30,6 +31,8 @@ Derive_Request :: struct {
 	step_id:   string,
 	has_grant: bool,
 	grant:     fr.Grant,
+	// Destination budget of a typed rerun. Zero inherits the parent limit.
+	max_steps: u32,
 }
 
 // Plain values only, no ownership. published is true once the initial image of
@@ -47,12 +50,16 @@ Derive_Outcome :: struct {
 	n_deliveries:      int,
 	deliveries:        [fr.MAX_ITEMS]re.Delivery,
 	select:            Select_Status,
+	limit:             u32, // sealed budget of the child
+	// Set only by the checked selection branch. Zero shows nothing.
+	disclosure:        re.Blocker,
 }
 
 @(private)
 derive_request_ok :: proc(req: Derive_Request) -> bool {
 	if !root_spelling_ok(req.root) || req.parent == 0 || req.child == 0 || req.parent == req.child ||
-	   len(req.step_id) == 0 || len(req.step_id) > fr.MAX_PATH_BYTES || !no_nul(req.step_id) {
+	   len(req.step_id) == 0 || len(req.step_id) > fr.MAX_PATH_BYTES || !no_nul(req.step_id) ||
+	   req.max_steps > fr.MAX_BUDGET {
 		return false
 	}
 	if req.has_grant {
@@ -147,7 +154,11 @@ derive_seal :: proc(s: ^Session, w: ^Derive_Work, sel: ^Selection, parent: rs.He
 		child = req.child, definition = sel.parent_definition, boot = boot, grant = grant,
 		limit = parent.limit, start_ms = now, deadline_ms = parent.deadline_ms, stall_ms = parent.stall_ms,
 	}
+	// The sealed lineage rechecks the chosen budget against the seeded base.
+	if req.max_steps != 0 {w.lineage.limit = req.max_steps}
 	if !selection_lineage(sel, &w.lineage) {return {}, false}
+	limit, admitted := tr.rerun_limit(req.max_steps, parent.limit, w.lineage.base_used)
+	if !admitted || limit != w.lineage.limit {return {}, false}
 	binding, manifest, built := derived_binding_build(w.lineage)
 	if !built {return {}, false}
 	s.binding_bytes, w.manifest = binding, manifest
@@ -165,6 +176,23 @@ derive_fill :: proc(result: ^Derive_Outcome, sel: ^Selection, req: Derive_Reques
 
 // The headless derive operation. The exit code is the one the CLI returns.
 rerun_derive :: proc(req: Derive_Request, platform: Platform, a: mem.Allocator, out: ^Report, result: ^Derive_Outcome) -> int {
+	return rerun_derive_with(req, nil, platform, a, out, result)
+}
+
+// What a guarded call keeps to confirm its child after the owner is released.
+// It stays zero, and so confirms nothing, without a terminal report.
+@(private)
+Derive_Final :: struct {
+	manifest: [LINEAGE_BYTES]u8, // sealed lineage as written
+	head:     st.Stamp, // head of the child after drive
+	cause:    rs.Cause, // terminal the drive reported
+}
+
+// The same operation with an optional typed guard, see rerun_guard_darwin.odin.
+// A nil guard is the CLI path and changes nothing. done is filled under the
+// owner and only read after this returns.
+@(private)
+rerun_derive_with :: proc(req: Derive_Request, guard: ^Rerun_Guard, platform: Platform, a: mem.Allocator, out: ^Report, result: ^Derive_Outcome, done: ^Derive_Final = nil) -> int {
 	out^ = {}
 	out.kind, out.verb, out.op = .None, "run", .Run
 	if result == nil || !derive_request_ok(req) {
@@ -178,6 +206,7 @@ rerun_derive :: proc(req: Derive_Request, platform: Platform, a: mem.Allocator, 
 		return 1
 	}
 	s.a, s.platform, s.out = a, platform, out
+	s.rguard = guard
 	s.req = Request{op = .Run, verb = "run", root = req.root, run_id = req.child}
 	s.root_fd, s.host_fd, s.lock_fd = -1, -1, -1
 	s.clock_ctx = {platform = platform}
@@ -194,6 +223,9 @@ rerun_derive :: proc(req: Derive_Request, platform: Platform, a: mem.Allocator, 
 		return 1
 	}
 	derive_run(s, w, req, result)
+	if done != nil && result.published && out.kind == .View_Report && out.view.has_terminal {
+		done.manifest, done.head, done.cause = w.manifest, s.stamp, out.view.terminal.cause
+	}
 	return exit_for_report(out)
 }
 
@@ -206,6 +238,11 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 		return
 	}
 	s.root_fd, s.device, s.inode = root_fd, device, inode
+	// A guarded call never creates owner.lock.
+	if s.rguard != nil && !control_lock_exists(s) {
+		set_store_error(out, .Missing, .Acquire)
+		return
+	}
 	if s.platform.arm != nil {
 		if !s.platform.arm(s.platform.ctx) {
 			report_error(out, "io")
@@ -224,8 +261,13 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 		set_store_error(out, ist.reason, ist.phase)
 		return
 	}
-	sel, status := rerun_select(Select_Request{root = req.root, owner = &s.owner, token = s.token, parent = req.parent, step_id = req.step_id}, s.a)
+	sel, status := rerun_select(Select_Request{
+		root = req.root, owner = &s.owner, token = s.token, parent = req.parent, step_id = req.step_id,
+		// Only the CLI may show a blocker. A guarded caller gets no detail.
+		disclose = s.rguard == nil, has_grant = req.has_grant, grant = req.grant,
+	}, s.a)
 	result.select = status
+	result.disclosure = status.disclosure
 	if status.reason != .None {
 		report_select(out, status)
 		return
@@ -268,7 +310,7 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 	// The child never inherits a live capability. The supplied grant must
 	// reproduce exactly the fingerprint the parent sealed.
 	grant := grant_fingerprint(req.has_grant, req.grant)
-	if (plan.agents > 0) != req.has_grant || grant != fingerprint {
+	if !rerun_grant_matches(plan, req.has_grant, req.grant, fingerprint) {
 		report_error(out, "denied")
 		return
 	}
@@ -287,8 +329,15 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 		report_error(out, "cancelled")
 		return
 	}
+	if s.rguard != nil {
+		s.rguard.observed = Rerun_Observed{
+			parent = sel.parent, child = header.identity.run_id, revision = sel.revision,
+			step = req.step_id, grant = grant, source_verified = true,
+		}
+	}
 	if !publish_child(s, w, header, out) {return}
 	derive_fill(result, sel, req, header.identity.definition)
+	result.limit = header.limit
 	result.published = true
 	hit_barrier(s, .Before_Initial_Receipt)
 	if reason := publish_receipt(s); reason != .None {

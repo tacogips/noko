@@ -33,6 +33,22 @@ root_help :: proc() -> int {
 	return 1
 }
 
+// A rerun or lineage selector stands alone and leads the serve tail. Any other
+// placement, even as an operand, or a second mode selector is a mixed request.
+rerun_mode_mixed :: proc(tail: []string) -> bool {
+	selectors, others := 0, 0
+	for arg in tail {
+		switch arg {
+		case "--rerun", "--lineage":
+			selectors += 1
+		case "--managed", "--catalog", "--runtime", "--launch", "--execute-workflow", "--generation", "--session-diff",
+		     "--control", "--rerun-session", "--session-views":
+			others += 1
+		}
+	}
+	return selectors > 0 && (selectors > 1 || others > 0 || (tail[0] != "--rerun" && tail[0] != "--lineage"))
+}
+
 main :: proc() {
 	args := os.args
 	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
@@ -80,6 +96,8 @@ main :: proc() {
 	}
 	// The API server owns its cleanup before returning to os.exit.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "serve" {
+		// Mixed rerun requests reach no host. The empty tail is the usage exit.
+		if rerun_mode_mixed(args[3:]) { os.exit(rerun_serve_main(nil)) }
 		// A leading --managed selects managed grants. It is matched before the
 		// catalog scan, and its exact parser rejects mixed selectors with exit 2.
 		if len(args) >= 4 && args[3] == "--managed" { os.exit(managed_serve_main(args[3:])) }
@@ -91,6 +109,10 @@ main :: proc() {
 		// A leading --runtime selects the one-read runtime host; its tail is
 		// validated there and invalid forms exit 2 before stdin or bind.
 		if len(args) >= 4 && args[3] == "--runtime" { os.exit(runtime_serve_main(args[3:])) }
+		// A leading --launch selects the one-launch host, a distinct opt-in sibling.
+		if len(args) >= 4 && args[3] == "--launch" { os.exit(launch_serve_main(args[3:])) }
+		// The typed executeWorkflow host is its own exclusive mode.
+		if len(args) >= 4 && args[3] == "--execute-workflow" { os.exit(execute_serve_main(args[3:])) }
 		// A leading --generation selects the generation-controlled local host. Its
 		// tail is validated there and invalid forms exit 2 before stdin or a bind.
 		if len(args) >= 4 && args[3] == "--generation" { os.exit(generation_serve_main(args[3:])) }
@@ -99,6 +121,11 @@ main :: proc() {
 		// A leading --control selects the one-mutation control host (R6). Its
 		// tail is validated there and invalid forms exit 2 before stdin or bind.
 		if len(args) >= 4 && args[3] == "--control" { os.exit(control_serve_main(args[3:])) }
+		// A leading --rerun or --lineage selects the bounded rerun host. Its tail
+		// is validated there and invalid forms exit 2 before stdin or bind.
+		if len(args) >= 4 && (args[3] == "--rerun" || args[3] == "--lineage") { os.exit(rerun_serve_main(args[3:])) }
+		// The typed rerunSession host is its own exclusive mode.
+		if len(args) >= 4 && args[3] == "--rerun-session" { os.exit(session_rerun_main(args[3:])) }
 		// A leading --session-views selects the read-only view host. Invalid
 		// forms exit 2 there before stdin, any store or a bind.
 		if len(args) >= 4 && args[3] == "--session-views" { os.exit(views_serve_main(args[3:])) }
