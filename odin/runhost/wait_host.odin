@@ -43,12 +43,7 @@ park_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 // question of this exact head. Anything else is stale and changes nothing.
 @(private)
 question_matches :: proc(s: ^Session) -> bool {
-	q, pending := rs.pending_question(s.head, s.plan)
-	if !pending || u64(s.req.if_revision) != q.revision {
-		return false
-	}
-	want := question_token(q.key, q.revision)
-	return string(want[:]) == s.req.question_id
+	return answer_names_question(s.head, s.plan, s.req.question_id, u64(s.req.if_revision))
 }
 
 // Commit the answer on the parked key. The same reservation then carries the
@@ -58,6 +53,12 @@ answer_one :: proc(s: ^Session, out: ^Report) -> bool {
 	q, pending := rs.pending_question(s.head, s.plan)
 	if !pending {
 		report_error(out, "stale_question")
+		return false
+	}
+	// The answer is consumed only against the frozen source and pin that
+	// declared the question. Loss or substitution commits nothing.
+	if !recheck_plan_material(s) {
+		report_error(out, "corrupt_validate")
 		return false
 	}
 	sample, lost := current_sample(s)

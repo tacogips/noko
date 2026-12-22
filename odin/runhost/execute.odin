@@ -343,7 +343,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// A monitored run starts with one tool-free agent turn at a time. Anything
 	// else, including a durable question source, is refused here, before a
 	// store, a manifest or a worker exists.
-	if req.progress.enabled && (qplan != nil || !progress_plan_ok(plan)) {
+	if req.progress.enabled && (plan_has_question(plan) || !progress_plan_ok(plan)) {
 		report_error(out, "unsupported")
 		return
 	}
@@ -833,7 +833,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		structural(s, out, "corrupt_validate")
 		return
 	}
-	ad, qplan, acode := admit_or_question(source_buf[:sn], true, s.a)
+	ad, qplan, acode := admit_or_question(source_buf[:sn], true, s.a, info.version)
 	mem.zero_explicit(raw_data(source_buf), len(source_buf))
 	delete(source_buf, s.a)
 	if len(acode) != 0 {

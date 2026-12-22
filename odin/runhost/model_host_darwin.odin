@@ -728,7 +728,7 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Insp
 		set_store_error(out, reason, .Validate)
 		return
 	}
-	admitted, qplan, acode := admit_or_question(source_buf[:sn], true, a)
+	admitted, qplan, acode := admit_or_question(source_buf[:sn], true, a, info.version)
 	mem.zero_explicit(raw_data(source_buf), len(source_buf))
 	delete(source_buf, a)
 	if len(acode) != 0 {

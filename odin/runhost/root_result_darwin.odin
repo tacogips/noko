@@ -107,7 +107,7 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 	sn, sreason := read_private_file(host, "source", source, 0, device)
 	if sreason != .None {return {}, sreason}
 	if sha256(source[:sn]) != header.identity.definition {return {}, .Corrupt}
-	admitted, qplan, acode := admit_or_question(source[:sn], true, a)
+	admitted, qplan, acode := admit_or_question(source[:sn], true, a, info.version)
 	if len(acode) != 0 {return {}, .Bad_Result}
 	defer admitted_release(&admitted)
 	defer question_release(&qplan)

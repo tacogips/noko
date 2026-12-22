@@ -11,7 +11,7 @@ import fr "../../flowrun"
 	fr.MAX_JOINED_BYTES == 196633 && fr.MAX_TEXT_BYTES == 4096)
 
 @(private)
-POOL_LIMIT :: 2 * 128 * 128 + (128 + 256 + 256 * 8) * 4096
+POOL_LIMIT :: 2 * 128 * 128 + (128 + 256 + 256 * 8) * 4096 + fp.QUESTION_MAX_PROMPT
 
 @(private)
 View :: struct {
@@ -139,5 +139,25 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 			}
 		}
 	}
+	if !put_question(&v, source) {release_view(&v); return v, .Internal}
 	return v, .None
+}
+
+// Lowers the checked question record onto its source row. The durable host
+// reads it back through the flowrun accessors.
+@(private)
+put_question :: proc(v: ^View, source: ^fp.Plan) -> bool {
+	q, status := fp.question(source)
+	if status == .Absent {return true}
+	p := v.plan
+	if status != .Present || q.response != .Boolean || !q.required || int(q.source) >= int(p.n_steps) {return false}
+	row := &p.steps[q.source]
+	if row.succ != .Fanout || row.a != u32(q.worker) || row.b != u32(q.join) || row.conc != 1 ||
+	   q.item >= u32(row.n_items) || p.nodes[p.steps[q.worker].node].kind != .Agent {
+		return false
+	}
+	span, copied := put(v, q.prompt)
+	if !copied {return false}
+	row.has_q, row.q_item, row.q_prompt = true, q.item, span
+	return true
 }

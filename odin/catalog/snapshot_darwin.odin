@@ -82,6 +82,7 @@ load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.
  if source_hash != result.revision { return {}, .Damaged_Snapshot }
  plan, diagnostic, compile_err := compile_candidate_inputs(key.id, result.bytes, inputs, candidate_caps(), a)
  if compile_err != .None {
+  if compile_err == .Unsupported { return {}, .Unsupported }
   if diagnostic.code == .Out_Of_Memory { return {}, .Out_Of_Memory }
   if diagnostic.code == .Denied { return {}, .Unauthorized }
   if host.caller_diagnostic(diagnostic) { return {}, .Invalid_Input }

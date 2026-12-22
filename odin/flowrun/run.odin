@@ -819,6 +819,14 @@ run_with :: proc(plan: ^Plan, set: ^Window_Set, cfg: Run_Config, host: Host, a: 
 		res.code = .Usage
 		return
 	}
+	// A typed response outlives this process. Only the durable operator host
+	// may run it, so refuse before anything is scheduled.
+	for i in 0 ..< min(int(plan.n_steps), len(plan.steps)) {
+		if plan.steps[i].has_q {
+			res.code = .Invalid_Plan
+			return
+		}
+	}
 	sched, admitted := sched_init(plan, cfg.run_id, cfg.max_steps)
 	if !admitted {
 		res.code = .Usage

@@ -82,5 +82,20 @@ project :: proc(p: ^fp.Plan, dst: ^View) -> fp.Diagnostic {
 			dst.edge_count += 1
 		}
 	}
+	// The typed response must name one projected wave: source to worker then
+	// worker to join, adjacent.
+	q, status := fp.question(p)
+	if status == .Invalid { return project_fail(dst) }
+	if status == .Present {
+		matched := false
+		for i in 0 ..< max(int(dst.edge_count) - 1, 0) {
+			if dst.edge_from[i] == u32(q.source) && dst.edge_to[i] == u32(q.worker) &&
+			   dst.edge_from[i + 1] == u32(q.worker) && dst.edge_to[i + 1] == u32(q.join) {
+				matched = true
+				break
+			}
+		}
+		if !matched { return project_fail(dst) }
+	}
 	return {}
 }

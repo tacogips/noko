@@ -23,6 +23,12 @@ compile_candidate_inputs :: proc(id: string, source: []u8, inputs: host.Inputs, 
   fp.release(&plan)
   return nil, {}, .Invalid_Input
  }
+ // A catalog definition cannot keep a response lifetime. Candidate, restore,
+ // stored inspection and selection all pass here.
+ if _, status := fp.question(&plan); status != .Absent {
+  fp.release(&plan)
+  return nil, {code = .Unsupported, phase = .Admission}, .Unsupported
+ }
  view: host.View
  diagnostic = host.project(&plan, &view)
  if diagnostic.code != .None {

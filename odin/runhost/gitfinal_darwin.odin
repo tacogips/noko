@@ -240,7 +240,7 @@ gf_rebuild :: proc(s: ^Session, id: u64, revision: u64, digest: [32]u8) -> st.Re
 		delete(source_buf, s.a)
 		return .Corrupt
 	}
-	ad, qplan, acode := admit_or_question(source_buf[:sn], true, s.a)
+	ad, qplan, acode := admit_or_question(source_buf[:sn], true, s.a, info.version)
 	mem.zero_explicit(raw_data(source_buf), len(source_buf))
 	delete(source_buf, s.a)
 	if len(acode) != 0 {return .Invalid}

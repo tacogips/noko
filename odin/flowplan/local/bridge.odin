@@ -23,7 +23,29 @@ open_owner :: proc(source: ^fp.Plan, caps: fp.Capabilities, a: mem.Allocator) ->
 		return {}, .Internal
 	}
 	v.plan.admitted = true
+	if !question_lowered(v.plan, source) {
+		release_view(&v)
+		return {}, .Internal
+	}
 	return Owner{view = v}, .None
+}
+
+// The admitted view must answer the flowrun accessors exactly as the typed
+// record does. A partial view is never published.
+@(private)
+question_lowered :: proc(p: ^fr.Plan, source: ^fp.Plan) -> bool {
+	q, status := fp.question(source)
+	found := 0
+	for i in 0 ..< int(p.n_steps) {
+		item, prompt, has := fr.plan_question(p, u32(i))
+		if !has {continue}
+		found += 1
+		if status != .Present || u32(i) != u32(q.source) || item != q.item || prompt != q.prompt ||
+		   !fr.plan_question_applies(p, u32(i), u32(q.worker), 1, q.item) {
+			return false
+		}
+	}
+	return found == (1 if status == .Present else 0)
 }
 
 // Borrowed scheduler plan. Valid until release_owner. Nil after release.

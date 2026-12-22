@@ -22,6 +22,7 @@ Schema :: struct {
 	nodes, steps: [512]Declaration,
 	transitions: [256]Transition_Ref,
 	node_count, step_count, edge_count, param_count, dependency_count: u32,
+	question_count: u32, // boolean question declarations across every layer
 }
 
 #assert(size_of(Schema) + size_of(Merged) + 65536*size_of(Token) <= 8*1024*1024)
@@ -197,17 +198,30 @@ schema_edge :: proc(s: ^Schema, i: u32) -> bool {
 	if !fields(s,target,{"kind","targetStepId","joinStepId","fanoutDecl"},4,&f) ||
 	   !id_field(s,f.values[1]) || !id_field(s,f.values[2]) {return false}
 	wave := f.values[3]
-	// The window key is only a member for an opted in noko-plan-1 source.
-	// Otherwise it is an unknown key exactly as before.
-	names := []string{"items","concurrency","window"}
-	if !fields(s,wave,names[:3 if s.window && s.extended else 2],2,&f) {return false}
-	items, flag := f.values[0], f.values[2]
+	// The window key is only a member for an opted in noko-plan-1 source and the
+	// question key only for noko-plan-1. Otherwise each is an unknown key.
+	names := [4]string{"items","concurrency","",""}
+	used, window_at, question_at := 2, 0, 0
+	if s.window && s.extended {
+		window_at, names[used] = used, "window"
+		used += 1
+	}
+	if s.extended {
+		question_at, names[used] = used, "question"
+		used += 1
+	}
+	if !fields(s,wave,names[:used],2,&f) {return false}
+	items, concurrency := f.values[0], f.values[1]
+	flag := f.values[window_at] if window_at != 0 else 0
+	question := f.values[question_at] if question_at != 0 else 0
 	windowed := false
 	if flag != 0 {
 		if s.tape[flag].kind == .False {return reject(s,flag,.Invalid_Value)}
 		if s.tape[flag].kind != .True {return reject(s,flag,.Wrong_Type)}
 		windowed = true
 	}
+	// A question never applies to a windowed wave.
+	if windowed && question != 0 {return reject(s,question-1,.Unsupported)}
 	if s.tape[items].kind != .Array {return reject(s,items,.Wrong_Type)}
 	count: u32
 	for j := items+1; j < s.tape[items].next; j = s.tape[j].next {
@@ -218,9 +232,48 @@ schema_edge :: proc(s: ^Schema, i: u32) -> bool {
 		count += 1
 		if windowed {s.window_items += 1}
 	}
-	if windowed {return positive(s,f.values[1],WINDOW_MAX_CONCURRENCY)}
+	if windowed {return positive(s,concurrency,WINDOW_MAX_CONCURRENCY)}
 	if count == 0 {return reject(s,items,.Count_Limit)}
-	return positive(s,f.values[1],min(count,2))
+	if !positive(s,concurrency,min(count,2)) {return false}
+	return question == 0 || schema_question(s,question,count,concurrency)
+}
+
+// The closed typed response declaration. All five members are mandatory. No
+// member accepts substitution, a default, null or a coercion. A question needs
+// a serial wave and the whole definition may declare only one.
+@(private)
+schema_question :: proc(s: ^Schema, i, items, concurrency: u32) -> bool {
+	if s.question_count != 0 {return reject(s,i-1,.Count_Limit)}
+	s.question_count += 1
+	f: Fields
+	if !fields(s,i,{"id","item","prompt","response","required"},5,&f) || !id_field(s,f.values[0]) {return false}
+	item, prompt, response, needed := f.values[1], f.values[2], f.values[3], f.values[4]
+	t := s.tape[item]
+	if t.kind != .Number {return reject(s,item,.Wrong_Type)}
+	// At most eight items, so the canonical unsigned spelling is one digit.
+	if t.end-t.start != 1 || s.source[t.start] < '0' || u32(s.source[t.start]-'0') >= items {
+		return reject(s,item,.Invalid_Value)
+	}
+	if s.tape[prompt].kind != .Text {return reject(s,prompt,.Wrong_Type)}
+	if !valid_prompt(decoded(s,prompt)) {return reject(s,prompt,.Invalid_Text)}
+	if !choice(s,response,{"boolean"}) {return false}
+	if s.tape[needed].kind == .False {return reject(s,needed,.Invalid_Value)}
+	if s.tape[needed].kind != .True {return reject(s,needed,.Wrong_Type)}
+	if validated_uint(s,concurrency) != 1 {return reject(s,concurrency,.Unsupported)}
+	return true
+}
+
+// Visible printable ASCII of 1 through 128 bytes, as the run-wait contract.
+@(private)
+valid_prompt :: proc(value: string) -> bool {
+	if len(value) == 0 || len(value) > QUESTION_MAX_PROMPT {return false}
+	visible := false
+	for i in 0..<len(value) {
+		c := value[i]
+		if c < 0x20 || c > 0x7e {return false}
+		if c != ' ' {visible = true}
+	}
+	return visible
 }
 
 @(private)

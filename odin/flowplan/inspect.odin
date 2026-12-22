@@ -37,6 +37,45 @@ Edge_View :: struct {
 	items, concurrency: u32,
 }
 
+QUESTION_MAX_PROMPT :: 128
+
+Response_Type :: enum u8 {Invalid, Boolean}
+Question_Status :: enum u8 {Absent, Present, Invalid}
+
+// The pinned typed response of a plan. id and prompt borrow the plan.
+Question_View :: struct {
+	source: Step_Index,
+	edge: Edge_Index,
+	worker, join: Step_Index,
+	item: u32,
+	id, prompt: string,
+	response: Response_Type,
+	required: bool,
+}
+
+// Checked access to the one question record. Absent means the plan declares
+// none. Invalid means the plan or its record is inconsistent and nothing may
+// run from it.
+question :: proc(p: ^Plan) -> (v: Question_View, status: Question_Status) {
+	b := backing(p)
+	if b == nil {return {},.Invalid}
+	g := &b.graph
+	q := g.question
+	if !q.present {return {},.Absent}
+	if u32(q.edge) >= g.n_edges {return {},.Invalid}
+	e := &g.edges[q.edge]
+	if u32(e.source) >= g.n_steps || u32(e.destination) >= g.n_steps || u32(e.join) >= g.n_steps {return {},.Invalid}
+	source, worker, join := &g.steps[e.source], &g.steps[e.destination], &g.steps[e.join]
+	if source.route != .Fanout || source.first != q.edge || e.window || e.concurrency != 1 || q.item >= e.count ||
+	   worker.role != .Worker || worker.owner != e.source || join.role != .Join || join.owner != e.source ||
+	   g.nodes[worker.node].kind != .Agent || worker.projection != .Incoming {
+		return {},.Invalid
+	}
+	id, prompt := material(b.pool,q.id), material(b.pool,q.prompt)
+	if !valid_id(id) || !valid_prompt(prompt) {return {},.Invalid}
+	return {e.source,q.edge,e.destination,e.join,q.item,id,prompt,.Boolean,true},.Present
+}
+
 summary :: proc(p: ^Plan) -> (v: Summary, ok: bool) {
 	b := backing(p)
 	if b == nil {return {},false}

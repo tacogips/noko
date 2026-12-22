@@ -240,7 +240,7 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 	// The admitted handle is owned by the session, so projection, launch
 	// preflight and cleanup_session all act on it with nothing leaked. A
 	// question source is outside rerun and is denied.
-	ad, qplan, acode := admit_or_question(w.source[:w.source_len], true, s.a)
+	ad, qplan, acode := admit_or_question(w.source[:w.source_len], true, s.a, pinfo.version)
 	if qplan != nil {
 		question_release(&qplan)
 		report_error(out, "denied")
@@ -251,6 +251,10 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 		return
 	}
 	s.admitted = ad
+	if plan_has_question(admitted_plan(&s.admitted)) {
+		report_error(out, "denied")
+		return
+	}
 	if s.admitted.revision != sel.parent_definition {
 		report_error(out, "denied")
 		return

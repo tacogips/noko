@@ -54,9 +54,19 @@ Graph_Edge :: struct {
 	window_first, window_count: u32,
 }
 
+// The one typed response declaration of a plan. Spans are plan-owned.
+@(private)
+Graph_Question :: struct {
+	present: bool,
+	edge: Edge_Index,
+	layer, offset, item: u32,
+	id, prompt: Span,
+}
+
 @(private)
 Graph :: struct {
 	entry: Step_Index,
+	question: Graph_Question,
 	nodes: [128]Graph_Node,
 	steps: [128]Graph_Step,
 	edges: [256]Graph_Edge,
@@ -188,6 +198,17 @@ group_edges :: proc(p: ^Preparation, g: ^Graph, src: Step_Index, group: Source_G
 			edge.count += 1
 		}
 		edge.concurrency = validated_uint(s,lookup_member(s,decl,"concurrency"))
+		if question := lookup_member(s,decl,"question"); question != 0 {
+			g.question = {
+				present = true,
+				edge    = Edge_Index(g.n_edges-1),
+				layer   = m.transitions[ord[i]].layer,
+				offset  = s.tape[question].start,
+				item    = validated_uint(s,lookup_member(s,question,"item")),
+				id      = token_span(s.tape[lookup_member(s,question,"id")]),
+				prompt  = token_span(s.tape[lookup_member(s,question,"prompt")]),
+			}
+		}
 	}
 	return {}
 }
@@ -385,5 +406,58 @@ resolve_graph :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
 		}
 	}
 	if err := topology(p,g); err.code != .None {return err}
-	return check_policy(p,g)
+	if err := check_policy(p,g); err.code != .None {return err}
+	return check_question(p,g)
+}
+
+// Position of a layer in base-first inheritance order.
+@(private)
+layer_depth :: proc(m: ^Merged, layer: u32) -> int {
+	for index,i in m.order[:m.depth] {
+		if index == layer {return i}
+	}
+	return -1
+}
+
+// True when a layer closer to the root redefines a record that existed at or
+// below the declaring layer. That would change what the declaration names.
+@(private)
+replaced_later :: proc(p: ^Preparation, row: Record, declared: u32, nodes: bool) -> bool {
+	m := &p.merged
+	at := layer_depth(m,declared)
+	if layer_depth(m,row.origin.layer) <= at {return false}
+	for index in m.order[:at+1] {
+		layer := &p.schema.layers[index]
+		rows := layer.nodes if nodes else layer.steps
+		for decl in rows {
+			if decl.id == row.decl.id {return true}
+		}
+	}
+	return false
+}
+
+// The questioned worker must be an agent that receives its committed input
+// unchanged. Windowed execution is excluded. An inherited declaration keeps
+// its worker, join and worker node.
+@(private)
+check_question :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
+	if !g.question.present {return {}}
+	m := &p.merged
+	offset := g.question.offset
+	e := &g.edges[g.question.edge]
+	for edge in g.edges[:g.n_edges] {
+		if edge.window {return {code=.Unsupported,offset=offset}}
+	}
+	worker := &g.steps[e.destination]
+	node := u32(worker.node)
+	if g.nodes[node].kind != .Agent || worker.projection != .Incoming ||
+	   worker.role != .Worker || worker.owner != e.source || e.concurrency != 1 || g.question.item >= e.count {
+		return {code=.Unsupported,offset=offset}
+	}
+	if replaced_later(p,m.steps.rows[e.destination],g.question.layer,false) ||
+	   replaced_later(p,m.steps.rows[e.join],g.question.layer,false) ||
+	   replaced_later(p,m.nodes.rows[node],g.question.layer,true) {
+		return {code=.Role_Conflict,offset=offset}
+	}
+	return {}
 }

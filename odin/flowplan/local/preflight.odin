@@ -51,5 +51,7 @@ preflight :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, host: 
  }
  if s.agents > 0 && host.start == nil {return config_error(.Internal, "driver", "start")}
  if s.agents > 0 && host.join == nil {return config_error(.Internal, "driver", "join")}
+ // A typed response needs the durable host. Refused before any callback.
+ if _, status := fp.question(p); status != .Absent {return {code=.Unsupported, phase=.Graph}}
  return {}
 }

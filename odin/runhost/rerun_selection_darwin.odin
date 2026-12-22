@@ -358,13 +358,14 @@ select_run :: proc(w: ^Select_Work, out: ^Selection, req: Select_Request, a: mem
 	if sha256(w.source[:size]) != p.header.identity.definition {return select_store(.Corrupt)}
 	// Admit through the same pinned path as execution. A question source has no
 	// rerun semantics and is refused, never replayed as an ordinary plan.
-	ad, qplan, acode := admit_or_question(w.source[:size], true, a)
+	ad, qplan, acode := admit_or_question(w.source[:size], true, a, p.info.version)
 	if qplan != nil {
 		question_release(&qplan)
 		return refuse(.Unsupported_Carry)
 	}
 	if acode != "" {return select_store(.Bad_Result)}
 	defer admitted_release(&ad)
+	if plan_has_question(admitted_plan(&ad)) {return refuse(.Unsupported_Carry)}
 	if ad.revision != p.header.identity.definition {return select_store(.Corrupt)}
 	pin: Maybe([32]u8)
 	if p.check.has_pin {pin = p.check.pin_bytes}

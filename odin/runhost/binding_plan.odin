@@ -1,32 +1,79 @@
 package runhost
 
+import fpl "../flowplan"
 import fr "../flowrun"
 import rs "../runstate"
 import "core:mem"
 
-// Durable boolean question sources (fanoutDecl.question) are outside the typed
-// flowplan grammar, which rejects the member. They keep their original
-// contract: the legacy durable compiler, a Legacy binding and no instance pin.
-// The typed source is tried first. Only an invalid_plan refusal that the
-// legacy compiler turns into a plan with a question falls back. Anything else
-// keeps the typed refusal.
+// One compiler decision per captured source. The version is .Invalid on create
+// and the verified binding version on reopen. The choice comes from that
+// version and the positive source form. It never comes from a diagnostic or a
+// second compile.
+//
+//   typed source, any version but Legacy  strict pinned admission
+//   Legacy binding with a typed question  refused
+//   exact older local question            older durable compiler, no pin
+//   Plan_1 with that older source         strict admission, which refuses it
 @(private)
-admit_or_question :: proc(source: []u8, agent: bool, a: mem.Allocator) -> (ad: Admitted, qplan: ^fr.Plan, code: string) {
-	ad, code = admit_source(source, agent, a)
-	if code != "invalid_plan" {
-		return ad, nil, code
+admit_or_question :: proc(source: []u8, agent: bool, a: mem.Allocator, version := Policy_Version.Invalid) -> (ad: Admitted, qplan: ^fr.Plan, code: string) {
+	form := fpl.source_form(source, a)
+	switch form {
+	case .Out_Of_Memory:
+		return {}, nil, "out_of_memory"
+	case .Old_Wait:
+		if version != .Plan_1 {
+			qplan, code = admit_old_wait(source, agent, a)
+			return {}, qplan, code
+		}
+	case .Other:
 	}
-	p, pc := fr.plan_compile_durable(source, a)
-	if pc != .None {
+	ad, code = admit_source(source, agent, a)
+	if len(code) != 0 {
 		return {}, nil, code
 	}
-	for i in 0 ..< int(p.n_steps) {
-		if _, _, has := fr.plan_question(p, u32(i)); has {
-			return {}, p, ""
+	if version == .Legacy && plan_has_question(admitted_plan(&ad)) {
+		admitted_release(&ad)
+		return {}, nil, "invalid_plan"
+	}
+	return ad, nil, ""
+}
+
+@(private)
+admit_old_wait :: proc(source: []u8, agent: bool, a: mem.Allocator) -> (plan: ^fr.Plan, code: string) {
+	p, pc := fr.plan_compile_durable(source, a)
+	#partial switch pc {
+	case .None:
+	case .Out_Of_Memory:
+		return nil, "out_of_memory"
+	case .Limit:
+		return nil, "limit"
+	case:
+		return nil, "invalid_plan"
+	}
+	if !plan_has_question(p) {
+		fr.plan_release(&p)
+		return nil, "invalid_plan"
+	}
+	// The older compiler grants nothing either. Agent consent still applies.
+	if p.agents > 0 && !agent {
+		fr.plan_release(&p)
+		return nil, "denied"
+	}
+	return p, ""
+}
+
+// The actual question check, whichever compiler produced the plan.
+@(private)
+plan_has_question :: proc(plan: ^fr.Plan) -> bool {
+	if plan == nil {
+		return false
+	}
+	for i in 0 ..< int(plan.n_steps) {
+		if _, _, has := fr.plan_question(plan, u32(i)); has {
+			return true
 		}
 	}
-	fr.plan_release(&p)
-	return {}, nil, code
+	return false
 }
 
 @(private)
