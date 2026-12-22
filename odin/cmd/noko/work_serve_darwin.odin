@@ -75,6 +75,7 @@ work_mount_proc :: proc(ctx: rawptr) -> bool {
 
 // Entry for argv after `work` when it begins with serve.
 work_serve_main :: proc(tail: []string) -> int {
+	if work_detail_selected(tail) { return work_detail_main(tail) }
 	opts, help, ok := work_serve_parse(tail)
 	if !ok {
 		_ = pdfcli.write_all(.Err, WORK_SERVE_USAGE)

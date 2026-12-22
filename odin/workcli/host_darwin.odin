@@ -172,28 +172,79 @@ List_Consumer :: #type proc(ctx: rawptr, view: ^wv.View, version: u64) -> bool
 // The view is released before the state, and the store and descriptors on every
 // return.
 read_list :: proc(root: string, topic: wb.Topic_ID, ctx: rawptr, consume: List_Consumer) -> bool {
+	return read_query(root, wp.List_Req{topic}, .List, topic, 0, Guard{}, ctx, consume)
+}
+
+// An optional continuation guard. It can only test equality with the version
+// of the one snapshot of the read.
+Guard :: struct {
+	present: bool,
+	version: u64,
+}
+
+// The shared admitted acquisition behind every typed synchronous read. The
+// request is built by the caller from one read tag only, admitted with the local
+// read capability, then the directory walk, store open, one snapshot, decision
+// and projection of that same state. The guard is tested against the version of
+// that snapshot. The view is released before the state and the store and
+// descriptors on every return. The consumer runs once at most and only for an Ok
+// view whose version equals the snapshot.
+@(private)
+read_query :: proc(root: string, req: wp.Request, op: wp.Operation, topic: wb.Topic_ID, task: wb.Task_ID, guard: Guard, ctx: rawptr, consume: List_Consumer) -> bool {
 	if consume == nil {return false}
-	req := wp.Request(wp.List_Req{topic})
 	cap := wp.Capability{store = true, topic = topic}
 	if wp.admit(req, cap) != .None {return false}
 	dir, derr := open_dir(root)
 	if derr != .None {return false}
+	when READ_BARRIER {read_trace.dir_opens += 1}
 	st, owhy := store.open(dir, context.allocator)
 	posix.close(posix.FD(dir))
+	when READ_BARRIER {read_trace.dir_closes += 1}
 	if owhy != .None {return false}
-	defer store.close(st)
+	when READ_BARRIER {
+		read_trace.store_opens += 1
+		store.set_read_barrier(st, read_fire, read_ctx)
+		read_fire, read_ctx = nil, nil
+	}
+	defer {
+		store.close(st)
+		when READ_BARRIER {read_trace.store_closes += 1}
+	}
+	when READ_BARRIER {read_trace.snapshots += 1}
 	state, swhy := store.snapshot(st, context.allocator)
 	if swhy != .None {return false}
-	decision := wp.decide(req, cap, wp.facts_of(&state, req))
-	q, is_query := decision.(wp.Query)
-	if !is_query || q.op != .List || q.topic != topic {
+	if guard.present && guard.version != state.version {
 		wb.state_release(&state)
+		when READ_BARRIER {read_trace.state_releases += 1}
 		return false
 	}
-	view := wv.project(&state, wv.Query{kind = .List, topic = topic}, context.allocator)
-	good := view.status == .Ok && consume(ctx, &view, state.version)
+	decision := wp.decide(req, cap, wp.facts_of(&state, req))
+	q, is_query := decision.(wp.Query)
+	if !is_query || q.op != op || q.topic != topic || q.task != task {
+		wb.state_release(&state)
+		when READ_BARRIER {read_trace.state_releases += 1}
+		return false
+	}
+	vq := wv.Query{topic = topic, task = task}
+	#partial switch op {
+	case .List: vq.kind = .List
+	case .Lanes: vq.kind = .Lanes
+	case .Show: vq.kind = .Detail
+	case:
+		wb.state_release(&state)
+		when READ_BARRIER {read_trace.state_releases += 1}
+		return false
+	}
+	view := wv.project(&state, vq, context.allocator)
+	good := false
+	if view.status == .Ok && view.version == state.version {
+		when READ_BARRIER {read_trace.callbacks += 1}
+		good = consume(ctx, &view, state.version)
+	}
 	wv.view_release(&view)
+	when READ_BARRIER {read_trace.view_releases += 1}
 	wb.state_release(&state)
+	when READ_BARRIER {read_trace.state_releases += 1}
 	return good
 }
 
@@ -228,6 +279,21 @@ run_handover_show :: proc(state: ^wb.State, q: wp.Query, rep: ^Report, json: boo
 	code := finish(rep, json, out)
 	rep.handover = nil
 	return code
+}
+
+// One typed synchronous committed detail read of one task of the bound topic,
+// the same owner and projection as `noko work show`. Only a Show request with
+// the local read capability is built. A task outside the topic, a missing task
+// and a stale guard are false.
+read_show :: proc(root: string, topic: wb.Topic_ID, task: wb.Task_ID, guard: Guard, ctx: rawptr, consume: List_Consumer) -> bool {
+	if task == 0 {return false}
+	return read_query(root, wp.Show_Req{topic = topic, task = task}, .Show, topic, task, guard, ctx, consume)
+}
+
+// One typed synchronous committed lane read of the bound topic, the same owner
+// and projection as `noko work lanes`. The view's rows exclude anchors.
+read_lanes :: proc(root: string, topic: wb.Topic_ID, guard: Guard, ctx: rawptr, consume: List_Consumer) -> bool {
+	return read_query(root, wp.Lanes_Req{topic}, .Lanes, topic, 0, guard, ctx, consume)
 }
 
 @(private)

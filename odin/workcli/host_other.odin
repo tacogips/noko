@@ -26,3 +26,16 @@ List_Consumer :: #type proc(ctx: rawptr, view: ^wv.View, version: u64) -> bool
 read_list :: proc(root: string, topic: wb.Topic_ID, ctx: rawptr, consume: List_Consumer) -> bool {
 	return false
 }
+
+Guard :: struct {
+	present: bool,
+	version: u64,
+}
+
+read_show :: proc(root: string, topic: wb.Topic_ID, task: wb.Task_ID, guard: Guard, ctx: rawptr, consume: List_Consumer) -> bool {
+	return false
+}
+
+read_lanes :: proc(root: string, topic: wb.Topic_ID, guard: Guard, ctx: rawptr, consume: List_Consumer) -> bool {
+	return false
+}

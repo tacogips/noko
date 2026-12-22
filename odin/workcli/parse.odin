@@ -133,6 +133,13 @@ parse_id :: proc(text: string) -> (u64, bool) {
 	return v, ok && v != 0
 }
 
+// A positive canonical decimal task ID, the same validation as the CLI operands.
+// Public so a bound host reuses it and never re-implements it.
+parse_task_id :: proc(text: string) -> (wb.Task_ID, bool) {
+	v, ok := parse_id(text)
+	return wb.Task_ID(v), ok
+}
+
 Opt :: enum u8 {
 	Store,
 	Topic,

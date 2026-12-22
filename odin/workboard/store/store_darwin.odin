@@ -43,6 +43,24 @@ EEXIST :: 17
 @(private)
 EWOULDBLOCK :: 35
 
+// Verification-only read barrier. It is false in every normal build, then the
+// barrier type is empty and no branch of it exists. A verification build sets it
+// with -define:WORKBOARD_READ_BARRIER=true. The barrier belongs to one handle,
+// fires at most once and only inside snapshot, after the image bytes were read
+// and before the final identity check that confirms the read point.
+READ_BARRIER :: #config(WORKBOARD_READ_BARRIER, false)
+
+when READ_BARRIER {
+	Read_Barrier :: struct {
+		fire:  proc(ctx: rawptr),
+		ctx:   rawptr,
+		live:  bool, // inside a snapshot
+		spent: bool,
+	}
+} else {
+	Read_Barrier :: struct {}
+}
+
 // A handle owns an independent descriptor for one private directory.
 Store :: struct {
 	allocator:    mem.Allocator,
@@ -56,6 +74,14 @@ Store :: struct {
 	needs_reload: bool,
 	steps:        int,
 	stage_seq:    u64,
+	barrier:      Read_Barrier,
+}
+
+// Arm the barrier of this handle. Only a verification build has it.
+when READ_BARRIER {
+	set_read_barrier :: proc(s: ^Store, fire: proc(ctx: rawptr), ctx: rawptr) {
+		s.barrier = Read_Barrier{fire = fire, ctx = ctx}
+	}
 }
 
 @(private)
@@ -219,6 +245,12 @@ load :: proc(s: ^Store, allocator: mem.Allocator) -> (state: wb.State, why: wb.R
 	if err != .None {return {}, .Out_Of_Memory}
 	defer delete(buf, allocator)
 	if !read_all(fd, buf) {return {}, .IO}
+	when READ_BARRIER {
+		if s.barrier.live && !s.barrier.spent && s.barrier.fire != nil {
+			s.barrier.spent = true
+			s.barrier.fire(s.barrier.ctx)
+		}
+	}
 	after, aok := fd_meta(fd)
 	named, nfound, nok := named_meta(s.dir, IMAGE_NAME)
 	if !aok || !nok || !nfound || after.size != before.size || named.inode != opened.inode || named.device != opened.device || !file_ok(named, s.device) {
@@ -246,7 +278,9 @@ identity :: proc(s: ^Store) -> (device, inode: u64) {
 // Reload the committed image as a caller-owned state. Clears a pending
 // Indeterminate result because the caller now sees the durable image.
 snapshot :: proc(s: ^Store, allocator := context.allocator) -> (state: wb.State, why: wb.Reason) {
+	when READ_BARRIER {s.barrier.live = true}
 	state, why = load(s, allocator)
+	when READ_BARRIER {s.barrier.live = false}
 	if why == .None {s.needs_reload = false}
 	return
 }
