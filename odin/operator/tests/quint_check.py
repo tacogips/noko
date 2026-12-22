@@ -69,7 +69,7 @@ run("quint-invariant", ["quint", "run", SPEC, "--invariant=safe", "--max-samples
                         "--seed=12345", "--backend", "rust", "--verbosity=1"])
 
 NAMED = ["topic", "generation", "occurrence", "diff", "events", "models", "cancel", "resume", "continue_host", "local_continue", "status", "lineage",
-         "near_miss", "invalid_index"]
+         "worker", "near_miss", "invalid_index"]
 FIELDS = ["op", "key", "idx", "hit", "id", "ordinal", "group", "grant", "effects", "result", "bound"]
 
 
@@ -134,20 +134,26 @@ ROWS = [
      "R 1 to 4096"),
     ("noko.workflow.continue", 107, "Continue", "Store_Launch", "Reads_Store,Writes_Store,Launches", "Report",
      "72 tokens"),
+    ("noko.worker.classify", 115, "Worker", "Store_Launch", "Reads_Local,Writes_Store,Launches", "Json",
+     "5 seconds per attempt"),
+    ("noko.worker.resume", 116, "Worker", "Store_Launch", "Reads_Store,Writes_Store,Launches", "Json",
+     "two attempts per item"),
+    ("noko.worker.cancel", 117, "Worker", "Store_Write", "Reads_Store,Writes_Store", "Json", "repeats keep the first"),
+    ("noko.worker.inspect", 118, "Worker", "None", "Reads_Store", "Json", "at most 16 items"),
 ]
 for row in ROWS:
     full = dict(zip(FIELDS[4:], row))
     for op, idx in (("lookup", -1), ("select", row[1])):
         require(any(s["op"] == op and s["hit"] and s["idx"] == idx and all(s[k] == v for k, v in full.items())
                     for s in seen), f"no full-row {op} witness for {row[0]} at {row[1]}")
-for group in ("Topic", "Generation", "Events","Serve_Compare", "Serve_Read", "Serve_Control", "Continue", "Runtime", "Work_Service", "Derive", "Lineage"):
+for group in ("Topic", "Generation", "Events","Serve_Compare", "Serve_Read", "Serve_Control", "Continue", "Runtime", "Work_Service", "Derive", "Lineage", "Worker"):
     require(any(s["hit"] and s["group"] == group for s in seen), f"no scope witness for {group}")
 for grant in ("Loopback", "Loopback_Write", "Loopback_Store_Launch", "Store_Launch", "Store_Write", "None"):
     require(any(s["hit"] and s["grant"] == grant for s in seen), f"no grant witness for {grant}")
 require(any(s["hit"] and s["ordinal"] == 96 for s in seen) and any(s["hit"] and s["ordinal"] == 97 for s in seen),
         "no status or lineage witness at 96 and 97")
 require(sum(1 for s in seen if s["op"] == "lookup" and not s["hit"]) >= 7, "fewer than seven near-miss witnesses")
-for bad in (-1, 115, 116):
+for bad in (-1, 119, 120):
     require(any(s["op"] == "select" and not s["hit"] and s["idx"] == bad for s in seen), f"no invalid index witness {bad}")
 require(len(seen) >= 40, "too few recorded states")
 
@@ -198,6 +204,7 @@ MUTANTS = {
     "dropped_launch": "resume",
     "writable_read": "diff",
     "diff_64k": "diff",
+    "writable_inspect": "worker",
 }
 for mutant, trace in MUTANTS.items():
     mexe = RUN / f"replay-mutant-{mutant}"
@@ -208,6 +215,9 @@ for mutant, trace in MUTANTS.items():
     names = {"events_models": ["events", "models"]}.get(trace, [trace])
     ok, out = run(f"mutant-diverges-{mutant}", [mexe, *[tsv / f"{n}.tsv" for n in names]], expect=(1,))
     require("MISMATCH" in out, f"mutant {mutant} did not report an observable mismatch")
+# The unperturbed replay accepts the worker trace again after its mutant diverged.
+if "none" in exes:
+    run("replay-restored-worker", [exes["none"], tsv / "worker.tsv"])
 
 if FAILURES:
     print("\nFAILED:", *FAILURES, sep="\n  ")

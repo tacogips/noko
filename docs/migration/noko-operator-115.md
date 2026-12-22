@@ -32,6 +32,10 @@ failure for unknown IDs. Preserve 0..107 field for field, including labels,
 examples, limits, order and rendered blocks. Keep static borrows, caller
 buffers, exact fit and clean short-buffer failure.
 
+The 115 total is the baseline of this integration. Worker placement later
+appends 115 to 118 for 119 entries without changing any of these rows, see
+[the worker discovery design](noko-operator-119.md).
+
 ## Root help capacity amendment pending Neon approval
 
 The 65536-byte index bound here and in the [108-entry discovery

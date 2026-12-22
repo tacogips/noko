@@ -764,6 +764,41 @@ check(len(SERVE_PRIOR) == 108 and len(WANT_IDS) == 115 and WANT_IDS[:108] == SER
                              "noko.specialist", "noko.drone"]
       and len(set(WANT_IDS)) == 115,
       "115 IDs, the prior 108 unchanged, managed grants at 108 to 112 and delegation at 113 and 114")
+# Snapshot the independent 115-row prefix before appending worker placement.
+DELEGATION_PRIOR = list(WANT_IDS)
+WORKER_GROUP = "offline worker placement (two isolated local processes of this executable, one private batch root; no network, no provider, no other program)"
+WORKER_OFFLINE = 'noko worker inspect --root "$ROOT"; noko worker --help'
+ROWS += [
+    (WORKER_GROUP, "noko.worker.classify", "classify document headers in two isolated local worker processes",
+     "noko worker classify --root DIR --allow-native",
+     ['noko worker classify --root "$ROOT" --allow-native < "$HEADERS"'],
+     "reads one JSON array on stdin, writes the private batch store in a fresh empty ROOT and starts two copies of this executable with an empty environment and fixed limits",
+     "absolute private empty ROOT; --allow-native; 1 to 16 items with a safe name and a canonical base64 head of at most 4096 bytes, at most 96 KiB of input; detection makes no parse guarantee",
+     WORKER_OFFLINE),
+    (WORKER_GROUP, "noko.worker.resume", "recover an interrupted worker batch and finish it",
+     "noko worker resume --root DIR --allow-native",
+     ['noko worker resume --root "$ROOT" --allow-native'],
+     "fences the earlier controller, verifies each old worker is gone, then continues from the committed inputs; charges already acknowledged are kept",
+     "absolute private ROOT of an earlier batch; --allow-native; the same executable image that created it",
+     WORKER_OFFLINE),
+    (WORKER_GROUP, "noko.worker.cancel", "record a durable cancellation request for a worker batch",
+     "noko worker cancel --root DIR",
+     ['noko worker cancel --root "$ROOT"'],
+     "records the request in the batch store and cancels queued items, never starts a worker",
+     "absolute private ROOT of an earlier batch",
+     WORKER_OFFLINE),
+    (WORKER_GROUP, "noko.worker.inspect", "read a consistent snapshot of a worker batch",
+     "noko worker inspect --root DIR",
+     ['noko worker inspect --root "$ROOT"'],
+     "opens the batch store read-only; never creates, repairs, recovers, acknowledges or starts anything",
+     "absolute private ROOT of an earlier batch",
+     "itself; noko worker --help"),
+]
+WANT_IDS = [r[1] for r in ROWS]
+check(len(DELEGATION_PRIOR) == 115 and WANT_IDS[:115] == DELEGATION_PRIOR and len(WANT_IDS) == 119
+      and WANT_IDS[115:] == ["noko.worker.classify", "noko.worker.resume", "noko.worker.cancel", "noko.worker.inspect"]
+      and len(set(WANT_IDS)) == 119,
+      "119 IDs, the prior 115 unchanged, worker placement last at 115 to 118")
 
 
 def block(row):
@@ -1508,6 +1543,68 @@ for args in (["specialist"], ["drone"], ["specialist", "bogus"], ["drone", "dele
     check(CANARY.encode() not in proc.stderr, f"{args}: canary in stderr")
 check(tree(SCRATCH) == snapshot, "delegation help or rejection changed the scratch tree")
 check(not os.path.exists(SENTINEL), "delegation parsing launched a program")
+
+# 11. Worker placement: help names only the four public forms, and every refusal
+#     here happens before any root is opened, so nothing is created or launched.
+
+WORKER_USAGE = (b"Usage: noko worker <command>\n"
+                b"  classify --root DIR --allow-native   classify 1 to 16 document headers from a JSON array on stdin\n"
+                b"  resume   --root DIR --allow-native   recover an interrupted batch and finish it\n"
+                b"  cancel   --root DIR                  record a durable cancellation request\n"
+                b"  inspect  --root DIR                  read a consistent snapshot, never writes\n")
+snapshot = tree(SCRATCH)
+for alias in ("--help", "-h"):
+    proc = run(["worker", alias])  # stdin stays open and unwritten
+    check(proc.returncode == 0 and proc.stderr == b"" and proc.stdout == WORKER_USAGE, f"worker {alias}: exact help")
+    check(b"__child" not in proc.stdout, f"worker {alias}: lists the private child")
+for row in [r for r in ROWS if r[0] == WORKER_GROUP]:
+    form = row[3].removeprefix("noko worker ")
+    verb, options = form.split(" ", 1)
+    check(f"\n  {verb:<8} {options} ".encode() in WORKER_USAGE, f"worker help lacks {row[1]}")
+
+
+def rejected(op, reason):
+    return f'{{"v":1,"op":"{op}","outcome":"rejected","reason":"{reason}"}}\n'.encode()
+
+
+ABSENT_ROOT = os.path.join(SCRATCH, "absent worker root")
+ROOT_ARGS = ["--root", ABSENT_ROOT]
+WORKER_REFUSED = [
+    ([], "worker", "usage"),
+    (["frobnicate", *ROOT_ARGS], "worker", "usage"),
+    (["CLASSIFY", *ROOT_ARGS], "worker", "usage"),
+    (["--help", CANARY], "worker", "usage"),
+    (["-h", "-h"], "worker", "usage"),
+    (["classify", *ROOT_ARGS], "classify", "missing-native-authorization"),
+    (["resume", *ROOT_ARGS], "resume", "missing-native-authorization"),
+    # Argument parsing is checked before consent.
+    (["classify"], "classify", "usage"),
+    (["resume"], "resume", "usage"),
+    (["classify", *ROOT_ARGS, *ROOT_ARGS], "classify", "usage"),
+    (["resume", *ROOT_ARGS, "--allow-native", "--allow-native"], "resume", "usage"),
+    (["classify", *ROOT_ARGS, "--allow-native", "--fast"], "classify", "usage"),
+    (["resume", *ROOT_ARGS, CANARY], "resume", "usage"),
+    (["cancel"], "cancel", "usage"),
+    (["inspect"], "inspect", "usage"),
+    (["cancel", *ROOT_ARGS, *ROOT_ARGS], "cancel", "usage"),
+    (["inspect", *ROOT_ARGS, CANARY], "inspect", "usage"),
+]
+for verb in ("cancel", "inspect"):
+    for flags in (["--allow-native"], ["--authorize-launch"], ["--claude", FAKE]):
+        WORKER_REFUSED.append(([verb, *ROOT_ARGS, *flags], verb, "usage"))
+for args, op, reason in WORKER_REFUSED:
+    proc = run(["worker", *args])
+    label = f"worker {op} {args[1:]}"
+    check(proc.returncode == 2 and proc.stdout == rejected(op, reason) and proc.stderr == b"",
+          f"{label}: expected {reason}, got {proc.returncode} {proc.stdout[:120]!r}")
+    check(CANARY.encode() not in proc.stdout + proc.stderr, f"{label}: echoed a secret")
+    check(tree(SCRATCH) == snapshot and not os.path.exists(ABSENT_ROOT) and not os.path.exists(SENTINEL),
+          f"{label}: refusal changed the scratch tree or launched")
+# A bare child invocation has no controller and is refused.
+child = run_eof(["worker", "__child"])
+check(child.returncode == 2 and child.stdout == b"", f"bare worker child: exit {child.returncode}")
+check(tree(SCRATCH) == snapshot and not os.path.exists(SENTINEL), "bare worker child changed the scratch tree or launched")
+check(os.listdir(HOME) == [] and os.listdir(CWD) == [], "worker checks wrote HOME or the working directory")
 
 if FAILS:
     print(f"{len(FAILS)} discovery check(s) failed", file=sys.stderr)

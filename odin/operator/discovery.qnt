@@ -43,9 +43,11 @@ module discovery {
     // Appended rows. They count toward the table size and pin no observables here.
     "noko.service.key.issue", "noko.service.key.inspect", "noko.service.key.revoke",
     "noko.workflow.serve.managed.catalog", "noko.workflow.serve.managed.runtime",
-    "noko.specialist", "noko.drone"
+    "noko.specialist", "noko.drone",
+    // Worker placement, appended at 115 to 118 with every observable pinned.
+    "noko.worker.classify", "noko.worker.resume", "noko.worker.cancel", "noko.worker.inspect"
   ]
-  pure val COUNT = 115
+  pure val COUNT = 119
 
   pure def idAt(i: int): str = nth(IDS, i)
 
@@ -59,10 +61,17 @@ module discovery {
     else if (i == 96 or i == 107) "Store_Launch"
     else if (i == 98 or i == 100) "Store_Write"
     else if (i == 75 or i == 97) "None"
+    else if (i == 115 or i == 116) "Store_Launch"
+    else if (i == 117) "Store_Write"
+    else if (i == 118) "None"
     else "*"
 
   pure def effectsAt(i: int): str =
-    if (i == 70 or i == 71 or i == 99 or i == 101 or i == 102 or i == 103) "Reads_Store,Listens"
+    if (i == 115) "Reads_Local,Writes_Store,Launches"
+    else if (i == 116) "Reads_Store,Writes_Store,Launches"
+    else if (i == 117) "Reads_Store,Writes_Store"
+    else if (i == 118) "Reads_Store"
+    else if (i == 70 or i == 71 or i == 99 or i == 101 or i == 102 or i == 103) "Reads_Store,Listens"
     else if (i == 104) "Reads_Store,Writes_Store,Listens"
     else if (i == 105 or i == 106) "Reads_Store,Writes_Store,Launches,Listens"
     else if (i == 96 or i == 107) "Reads_Store,Writes_Store,Launches"
@@ -73,7 +82,7 @@ module discovery {
   pure def resultAt(i: int): str =
     if (i == 99 or (i >= 101 and i <= 106)) "Stream"
     else if (i == 107 or i == 96) "Report"
-    else if (i == 97 or i == 98 or i == 100) "Json"
+    else if (i == 97 or i == 98 or i == 100 or (i >= 115 and i <= 118)) "Json"
     else "*"
 
   // A substring that the visible limit or condition must contain.
@@ -86,6 +95,10 @@ module discovery {
     else if (i == 103) "64 KiB response"
     else if (i >= 104 and i <= 106) "R 1 to 4096"
     else if (i == 107) "72 tokens"
+    else if (i == 115) "5 seconds per attempt"
+    else if (i == 116) "two attempts per item"
+    else if (i == 117) "repeats keep the first"
+    else if (i == 118) "at most 16 items"
     else "*"
 
   // The scope tag: which host or command family the entry belongs to.
@@ -101,6 +114,7 @@ module discovery {
     else if (i == 97) "Lineage"
     else if (i == 70) "Runtime"
     else if (i == 71) "Work_Service"
+    else if (i >= 115 and i <= 118) "Worker"
     else "*"
 
   var op: str
@@ -144,7 +158,8 @@ module discovery {
   // Indices reach past both ends.
   pure val KEYS: Set[str] = 0.to(COUNT - 1).map(i => idAt(i)).union(Set(
     "", "noko.workflow.serve.session", "noko.workflow.serve.control", "noko.workflow.continue.local",
-    "NOKO.WORKFLOW.CONTINUE"
+    "NOKO.WORKFLOW.CONTINUE", "noko.worker", "noko.worker.__child", "noko.worker.child", "noko.worker.inspect ",
+    "NOKO.WORKER.INSPECT"
   ))
 
   action step: bool = any {
@@ -180,6 +195,15 @@ module discovery {
     // Every entry of the modeled slice, 98 to 107, pins its effects and result.
     (ordinal >= 98 and ordinal <= 107) implies (effects != "*" and result != "*"),
     (hit and ordinal >= 104 and ordinal <= 106) implies (bound == "R 1 to 4096"),
+    // Worker placement follows the 115 earlier rows and pins no wildcard.
+    find("noko.drone") == 114,
+    find("noko.worker.classify") == 115,
+    find("noko.worker.resume") == 116,
+    find("noko.worker.cancel") == 117,
+    find("noko.worker.inspect") == 118,
+    (hit and ordinal >= 115) implies and {
+      group == "Worker", grant != "*", effects != "*", result == "Json", bound != "*",
+    },
   }
 
   // ---------------------------------------------------------------------
@@ -263,6 +287,24 @@ module discovery {
     .then(lookupKey("noko.session.lineage")).expect(hit and ordinal == 97 and group == "Lineage" and grant == "None" and safe)
     .then(selectIdx(97)).expect(hit and id == "noko.session.lineage" and safe)
 
+  run worker_run = init
+    .then(lookupKey("noko.worker.classify"))
+    .expect(row(115, "noko.worker.classify", "Worker", "Store_Launch", "Reads_Local,Writes_Store,Launches", "Json", "5 seconds per attempt"))
+    .then(selectIdx(115))
+    .expect(row(115, "noko.worker.classify", "Worker", "Store_Launch", "Reads_Local,Writes_Store,Launches", "Json", "5 seconds per attempt"))
+    .then(lookupKey("noko.worker.resume"))
+    .expect(row(116, "noko.worker.resume", "Worker", "Store_Launch", "Reads_Store,Writes_Store,Launches", "Json", "two attempts per item"))
+    .then(selectIdx(116))
+    .expect(row(116, "noko.worker.resume", "Worker", "Store_Launch", "Reads_Store,Writes_Store,Launches", "Json", "two attempts per item"))
+    .then(lookupKey("noko.worker.cancel"))
+    .expect(row(117, "noko.worker.cancel", "Worker", "Store_Write", "Reads_Store,Writes_Store", "Json", "repeats keep the first"))
+    .then(selectIdx(117))
+    .expect(row(117, "noko.worker.cancel", "Worker", "Store_Write", "Reads_Store,Writes_Store", "Json", "repeats keep the first"))
+    .then(lookupKey("noko.worker.inspect"))
+    .expect(row(118, "noko.worker.inspect", "Worker", "None", "Reads_Store", "Json", "at most 16 items"))
+    .then(selectIdx(118))
+    .expect(row(118, "noko.worker.inspect", "Worker", "None", "Reads_Store", "Json", "at most 16 items"))
+
   run near_miss_run = init
     .then(lookupKey("noko.workflow.serve.session")).expect(not(hit) and ordinal == -1 and safe)
     .then(lookupKey("noko.workflow.serve.runtime.event")).expect(not(hit) and safe)
@@ -271,11 +313,18 @@ module discovery {
     .then(lookupKey("NOKO.WORKFLOW.CONTINUE")).expect(not(hit) and safe)
     .then(lookupKey("noko.workflow.serve.runtime.models ")).expect(not(hit) and safe)
     .then(lookupKey("")).expect(not(hit) and safe)
+    .then(lookupKey("noko.worker")).expect(not(hit) and safe)
+    .then(lookupKey("noko.worker.__child")).expect(not(hit) and safe)
+    .then(lookupKey("noko.worker.child")).expect(not(hit) and safe)
+    .then(lookupKey("noko.worker.inspect ")).expect(not(hit) and safe)
+    .then(lookupKey("NOKO.WORKER.INSPECT")).expect(not(hit) and safe)
 
   run invalid_index_run = init
     .then(selectIdx(-1)).expect(not(hit) and ordinal == -1 and safe)
-    .then(selectIdx(115)).expect(not(hit) and safe)
-    .then(selectIdx(116)).expect(not(hit) and safe)
+    .then(selectIdx(119)).expect(not(hit) and safe)
+    .then(selectIdx(120)).expect(not(hit) and safe)
+    .then(selectIdx(118)).expect(hit and ordinal == 118 and id == "noko.worker.inspect" and safe)
+    .then(selectIdx(115)).expect(hit and ordinal == 115 and id == "noko.worker.classify" and safe)
     .then(selectIdx(114)).expect(hit and ordinal == 114 and id == "noko.drone" and safe)
     .then(selectIdx(108)).expect(hit and ordinal == 108 and id == "noko.service.key.issue" and safe)
     .then(selectIdx(107)).expect(hit and ordinal == 107 and safe)

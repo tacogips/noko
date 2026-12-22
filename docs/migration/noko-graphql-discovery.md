@@ -101,7 +101,9 @@ Inspect status before retrying. Preserve existing diagnostics and exit codes.
 ## Acceptance and integration
 
 The totals below describe this slice. Later rows at 108 to 114 bring the
-table to 115, see [the integration design](noko-operator-115.md).
+table to 115, see [the integration design](noko-operator-115.md). Worker
+placement rows at 115 to 118 bring it to 119, see
+[the worker discovery design](noko-operator-119.md).
 
 1. In operator tests replace segmented tail arithmetic with one independent
    literal ID sequence. Keep separate authored expectations in the consumer

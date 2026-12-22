@@ -128,7 +128,7 @@ WANT :: [?]string {
 // leaves are 91 to 95, workflow rerun is 96, session lineage is 97, topic is 98, serve
 // generation is 99 and the event occurrence leaf is 100. The installed loopback hosts and
 // local continue are 101 to 107. These 108 are the base. Managed grants are 108 to 112
-// and local delegation is 113 and 114, last. The total is 115.
+// and local delegation is 113 and 114. Worker placement is 115 to 118, last. The total is 119.
 DOCUMENT_BASE :: 68
 EVENTS_ORDINAL :: HANDOVER_ORDINAL + HANDOVER_COUNT
 EVENTS_COUNT :: 5
@@ -158,7 +158,8 @@ OCCURRENCE_ORDINAL :: GENERATION_ORDINAL + 1
 // Installed loopback hosts and local continue are appended at 101 to 107.
 SERVE_ORDINAL :: 101
 BASE_COUNT :: 108
-TOTAL_COUNT :: 115
+TOTAL_COUNT :: 119
+WORKER_ORDINAL :: 115
 
 // The appended rows, authored here apart from the registry, in index order from 108.
 Extension_Row :: struct {
@@ -172,7 +173,7 @@ Extension_Row :: struct {
 }
 
 @(rodata)
-EXTENSION := [7]Extension_Row {
+EXTENSION := [11]Extension_Row {
 	{108, .Service_Key_Issue, "noko.service.key.issue", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Line},
 	{109, .Service_Key_Inspect, "noko.service.key.inspect", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
 	{110, .Service_Key_Revoke, "noko.service.key.revoke", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Line},
@@ -180,6 +181,10 @@ EXTENSION := [7]Extension_Row {
 	{112, .Serve_Managed_Runtime, "noko.workflow.serve.managed.runtime", .Managed, {.Reads_Store, .Writes_Store, .Listens}, .Loopback, .Stream},
 	{113, .Specialist, "noko.specialist", .Delegation, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
 	{114, .Drone, "noko.drone", .Delegation, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+	{115, .Worker_Classify, "noko.worker.classify", .Worker, {.Reads_Local, .Writes_Store, .Launches}, .Store_Launch, .Json},
+	{116, .Worker_Resume, "noko.worker.resume", .Worker, {.Reads_Store, .Writes_Store, .Launches}, .Store_Launch, .Json},
+	{117, .Worker_Cancel, "noko.worker.cancel", .Worker, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+	{118, .Worker_Inspect, "noko.worker.inspect", .Worker, {.Reads_Store}, .None, .Json},
 }
 
 // The fourteen catalog verbs, written here independently of the registry.
@@ -233,7 +238,8 @@ main :: proc() {
 		"noko.workflow.catalog", "noko.workflow.catalog.", "noko.workflow.catalog.import ", "noko.workflow.catalog.IMPORT",
 		"noko.workflow.catalog.exports", "noko.workflow.serve.", "noko.workflow.serve.catalog.x", "noko.catalog.import",
 		// Family prefixes and edit-operation names are not registry entries.
-		"noko.service", "noko.service.key", "noko.workflow.serve.managed", "noko.specialist.delegate", "noko.drone.cancel"}) {
+		"noko.service", "noko.service.key", "noko.workflow.serve.managed", "noko.specialist.delegate", "noko.drone.cancel",
+		"noko.worker", "noko.worker.", "noko.worker.__child", "noko.worker.child"}) {
 		_, hit := operator.lookup(key)
 		expect(!hit, "ambiguous or unknown %q matched", key)
 	}
@@ -331,7 +337,11 @@ main :: proc() {
 	expect(operator.group_title(.Runtime) == "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)", "runtime group title")
 	expect(operator.count() == TOTAL_COUNT && SERVE_ORDINAL == OCCURRENCE_ORDINAL + 1 && SERVE_ORDINAL == 101, "total %d", operator.count())
 	expect(want[SERVE_ORDINAL + 6] == "noko.workflow.continue" && want[BASE_COUNT - 1] == "noko.workflow.continue", "last base ID")
-	// The extension: exact address, position and public effect, then uniqueness across all 115.
+	// The extension: exact address, position and public effect, then uniqueness across all 119.
+	expect(WORKER_ORDINAL == BASE_COUNT + 7 && WORKER_ORDINAL + 4 == TOTAL_COUNT, "worker entries are not last")
+	expect(operator.group_title(.Worker) == "offline worker placement (two isolated local processes of this executable, one private batch root; no network, no provider, no other program)", "worker group title")
+	last_entry, last_ok := operator.at(118)
+	expect(last_ok && last_entry.id == "noko.worker.inspect", "at(118) is not worker inspect")
 	all_ids: [TOTAL_COUNT]string
 	copy(all_ids[:], want[:])
 	for row, i in EXTENSION {
@@ -350,8 +360,8 @@ main :: proc() {
 			expect(id != other, "duplicate %q", id)
 		}
 	}
-	past, past_ok := operator.at(115)
-	expect(!past_ok && past.id == "", "at(115) must miss")
+	past, past_ok := operator.at(119)
+	expect(!past_ok && past.id == "", "at(119) must miss")
 	expect(operator.group_title(.Managed) == "managed loopback grants (expiring, revocable; local only)", "managed group title")
 	expect(operator.group_title(.Delegation) == "local specialist delegation (one board and one topic policy directory, offline, no provider, never launches)", "delegation group title")
 	Serve_Row :: struct {
@@ -385,7 +395,7 @@ main :: proc() {
 	buf := make([]u8, size)
 	out, ok := operator.render_root(buf)
 	expect(ok && len(out) == size, "exact storage must render")
-	// Each of the 115 blocks appears once, in static order.
+	// Each of the 119 blocks appears once, in static order.
 	cursor := 0
 	for id in all_ids {
 		line := strings.concatenate({"\n  ", id, "  "}, context.temp_allocator)

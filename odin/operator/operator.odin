@@ -151,6 +151,11 @@ Operation :: enum u8 {
 	// Local specialist delegation, appended last: Specialist 113, Drone 114.
 	Specialist,
 	Drone,
+	// Bounded offline worker placement, appended last: Worker_Classify 115 through Worker_Inspect 118.
+	Worker_Classify,
+	Worker_Resume,
+	Worker_Cancel,
+	Worker_Inspect,
 }
 
 Group :: enum u8 {
@@ -186,6 +191,7 @@ Group :: enum u8 {
 	Continue,
 	Managed,
 	Delegation,
+	Worker,
 }
 
 Effect :: enum u8 {
@@ -277,6 +283,7 @@ GROUP_TITLES := [Group]string {
 	.Continue = "local answer and resume (one parked question of one saved run; the answer is consumed once)",
 	.Managed = "managed loopback grants (expiring, revocable; local only)",
 	.Delegation = "local specialist delegation (one board and one topic policy directory, offline, no provider, never launches)",
+	.Worker   = "offline worker placement (two isolated local processes of this executable, one private batch root; no network, no provider, no other program)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -1054,6 +1061,34 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store, .Writes_Store}, effect_in = "list, status and monitor only read; answer and cancel each publish board.img once; never launches", grant = .Store_Write,
 		condition = "private DIRs with mode 0700; an edit needs --profile local --target local --operation noko.drone.ACTION --write --expected VERSION --request HEX --signature HEX",
 		offline = "noko drone --help", limit = "one poll per monitor, at most 32 rows per list", result = .Json,
+	},
+	.Worker_Classify = {
+		op = .Worker_Classify, id = "noko.worker.classify", group = .Worker, label = "classify document headers in two isolated local worker processes",
+		syntax = "noko worker classify --root DIR --allow-native", example = `noko worker classify --root "$ROOT" --allow-native < "$HEADERS"`,
+		effect = {.Reads_Local, .Writes_Store, .Launches}, effect_in = "reads one JSON array on stdin, writes the private batch store in a fresh empty ROOT and starts two copies of this executable with an empty environment and fixed limits",
+		grant = .Store_Launch, condition = "absolute private empty ROOT; --allow-native; 1 to 16 items with a safe name and a canonical base64 head of at most 4096 bytes, at most 96 KiB of input; detection makes no parse guarantee",
+		offline = `noko worker inspect --root "$ROOT"; noko worker --help`, limit = "two workers, two attempts per item, 5 seconds per attempt, 60 seconds per run", result = .Json,
+	},
+	.Worker_Resume = {
+		op = .Worker_Resume, id = "noko.worker.resume", group = .Worker, label = "recover an interrupted worker batch and finish it",
+		syntax = "noko worker resume --root DIR --allow-native", example = `noko worker resume --root "$ROOT" --allow-native`,
+		effect = {.Reads_Store, .Writes_Store, .Launches}, effect_in = "fences the earlier controller, verifies each old worker is gone, then continues from the committed inputs; charges already acknowledged are kept",
+		grant = .Store_Launch, condition = "absolute private ROOT of an earlier batch; --allow-native; the same executable image that created it",
+		offline = `noko worker inspect --root "$ROOT"; noko worker --help`, limit = "two workers, two attempts per item, 60 seconds per run", result = .Json,
+	},
+	.Worker_Cancel = {
+		op = .Worker_Cancel, id = "noko.worker.cancel", group = .Worker, label = "record a durable cancellation request for a worker batch",
+		syntax = "noko worker cancel --root DIR", example = `noko worker cancel --root "$ROOT"`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "records the request in the batch store and cancels queued items, never starts a worker",
+		grant = .Store_Write, condition = "absolute private ROOT of an earlier batch",
+		offline = `noko worker inspect --root "$ROOT"; noko worker --help`, limit = "one request per call; repeats keep the first", result = .Json,
+	},
+	.Worker_Inspect = {
+		op = .Worker_Inspect, id = "noko.worker.inspect", group = .Worker, label = "read a consistent snapshot of a worker batch",
+		syntax = "noko worker inspect --root DIR", example = `noko worker inspect --root "$ROOT"`,
+		effect = {.Reads_Store}, effect_in = "opens the batch store read-only; never creates, repairs, recovers, acknowledges or starts anything",
+		grant = .None, condition = "absolute private ROOT of an earlier batch",
+		offline = "itself; noko worker --help", limit = "at most 16 items; raw inputs and private paths are never shown", result = .Json,
 	},
 }
 

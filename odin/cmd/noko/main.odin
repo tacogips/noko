@@ -18,6 +18,7 @@ import runhost "../../runhost"
 import topiccli "../../topiccli"
 import workcli "../../workcli"
 import searchcli "../../searchcli"
+import workerhost "../../workerhost"
 
 // Root discovery is exactly one argument equal to --help or -h. It renders
 // the operator registry into a stack buffer and performs no other effect.
@@ -47,6 +48,11 @@ main :: proc() {
 	}
 	if len(args) >= 2 && args[1] == "session" {
 		os.exit(runhost.session_main(args[2:]))
+	}
+	// Bounded offline worker placement. The private child entry is the exact tail
+	// `__child` and runs only under a controller. `work` below is a different word.
+	if len(args) >= 2 && args[1] == "worker" {
+		os.exit(workerhost.process_main(args[2:]))
 	}
 	if len(args) >= 2 && args[1] == "tui" {
 		os.exit(tui.process_main(args[2:]))

@@ -86,6 +86,10 @@ produce :: proc(s: Step) -> (e: operator.Entry, found: bool) {
 		if e.op == .Serve_Session_Diff {
 			e.effect += {.Writes_Store}
 		}
+	} else when MUTANT == "writable_inspect" {
+		if e.op == .Worker_Inspect {
+			e.effect += {.Writes_Store}
+		}
 	} else when MUTANT == "diff_64k" {
 		e.limit, _ = strings.replace_all(e.limit, "512 KiB", "64 KiB", context.temp_allocator)
 		e.condition, _ = strings.replace_all(e.condition, "512 KiB", "64 KiB", context.temp_allocator)
@@ -114,6 +118,22 @@ mismatch :: proc(path: string, n: int, field: string) -> bool {
 	return false
 }
 
+// The fields a state without an answer must record.
+unanswered :: proc(s: Step) -> bool {
+	return !s.hit && s.ordinal == -1 && s.id == "" && s.group == "-" && s.grant == "-" && s.effects == "-" && s.result == "-" && s.bound == "-"
+}
+
+// The production table size and both ends, apart from any recorded trace.
+boundaries :: proc() -> bool {
+	if operator.count() != 119 {
+		return false
+	}
+	last, last_ok := operator.at(118)
+	_, past := operator.at(119)
+	_, before := operator.at(-1)
+	return last_ok && int(last.op) == 118 && !past && !before
+}
+
 replay_file :: proc(path: string) -> bool {
 	data, err := os.read_entire_file(path, context.allocator)
 	if err != nil {
@@ -139,7 +159,7 @@ replay_file :: proc(path: string) -> bool {
 		steps += 1
 		if s.op == "init" {
 			// The model starts with no answer; nothing is applied to production.
-			if s.hit || s.ordinal != -1 || s.id != "" {
+			if !unanswered(s) || s.key != "" || s.idx != -1 {
 				return mismatch(path, i + 1, "init")
 			}
 			continue
@@ -149,7 +169,7 @@ replay_file :: proc(path: string) -> bool {
 			return mismatch(path, i + 1, "hit")
 		}
 		if !found {
-			if len(e.id) != 0 || s.ordinal != -1 || s.id != "" {
+			if len(e.id) != 0 || !unanswered(s) {
 				return mismatch(path, i + 1, "miss")
 			}
 			continue
@@ -191,6 +211,10 @@ main :: proc() {
 	code := 0
 	if len(os.args) < 2 {
 		fmt.eprintln("DECODE no trace files")
+		code = 1
+	}
+	if !boundaries() {
+		fmt.eprintln("MISMATCH production count or boundary")
 		code = 1
 	}
 	for path in os.args[1:] {
