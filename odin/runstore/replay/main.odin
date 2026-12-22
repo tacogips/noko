@@ -71,7 +71,8 @@ State :: struct {
 	cancel_count: int,
 }
 
-binding :: proc(s: ^State) -> store.Binding { return {s.plan,s.header.identity} }
+// The replay creates ordinary journals only, never window images.
+binding :: proc(s: ^State) -> store.Binding { return {plan=s.plan,identity=s.header.identity,mode=.Normal} }
 
 apply_init :: proc(s: ^State, x: Input) -> bool {
 	if x != (Input{"init",0,0}) { return false }
