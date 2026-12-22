@@ -35,7 +35,7 @@ ROUTES = ["claude", "codex", "agy", "pi-rpc", "cursor-acp", "kiro-acp", "opencod
 FAKES = ("claude", "codex", "agy")
 PROTOCOLS = ROUTES[3:]
 MODELS = {
-    "claude": "claude-sonnet-5-5", "codex": "gpt-6.3-astra", "agy": "gemini-4-neon",
+    "claude": "claude-sonnet-5-6", "codex": "gpt-6.3-astra", "agy": "gemini-4-neon",
     "pi-rpc": "openai/gpt-test", "cursor-acp": "cursor-model-1", "kiro-acp": "kiro-model:2",
     "opencode-acp": "opencode/model-3", "muse-acp": "muse-model.4",
 }
@@ -192,6 +192,10 @@ class Case:
                 out += [item[0], replace[item[0]]]
                 continue
             out += list(item)
+        if self.route == "claude":
+            # The fake replies only when its --model matches this grant.
+            wanted = out[out.index("--model") + 1] if "--model" in out else None
+            (self.rec / "expect-claude").write_text(json.dumps({"--model": wanted}), encoding="utf-8")
         out += list(extra)
         out += [str(file or self.wf), *post]
         return out

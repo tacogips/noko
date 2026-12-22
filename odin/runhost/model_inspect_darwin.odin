@@ -87,7 +87,7 @@ choice_of :: proc(c: ^Model_Ctx, t: ms.Target) -> (Model_Choice, bool) {
 	}
 	id, ok := ms.catalog_profile(c.pmanifest.catalog, t)
 	spec, sok := ms.profile_spec(id)
-	model, mok := profile_manifest_model(&c.pmanifest, int(t))
+	model, mok := profile_view_model(c, int(t))
 	if !ok || !sok || !mok {
 		return {}, false
 	}

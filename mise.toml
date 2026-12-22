@@ -673,6 +673,8 @@ deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/modelswitch --forbid odin/flowrun --forbid odin/runstate --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd --forbid odin/adapter --forbid vendor/miko
 python -B "$deps" odin/planhost --forbid odin/adapter --forbid vendor/miko
 python -B "$deps" odin/adapter --require vendor/miko/agent --forbid odin/cliargs --forbid odin/cmd --forbid odin/runhost --forbid odin/modelswitch
+# The authority replay is a public consumer of runhost and modelswitch.
+python -B "$deps" tests/launch_profiles/replay --require odin/runhost --require odin/modelswitch --forbid odin/cmd --forbid odin/aicli
 package="$(pwd -P)/odin/runhost"
 for mode in none speed; do
   odin test odin/modelswitch -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/ms-$mode"
@@ -690,6 +692,12 @@ quint test "$model" --backend rust --match '_run$'
 RAVEN_RUNNER=odin/modelswitch/replay_profile .raven/raven quint test "$model" safe 1000 60 12345
 odin build odin/modelswitch/replay_profile -vet -out:"$work/profile-replay"
 python -B odin/modelswitch/tests/profile_replay_check.py "$work/profile-replay" "$work"
+# Inspection against launch authority: witnesses, Raven safe 1000 60 12345,
+# targeted mutants and the private import probe.
+authority=odin/runhost/profile_authority.qnt
+.raven/raven quint check "$authority"
+quint test "$authority" --backend rust --match '_run$'
+python -B tests/launch_profiles/authority_replay_check.py "$work"
 '''
 
 [tasks."test:model-switch"]
@@ -958,7 +966,10 @@ mise exec -- quint typecheck tests/standalone_profiles/Select.qnt
 mise exec -- quint test tests/standalone_profiles/Select.qnt --match '_run$' --backend rust
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/flowrun --require odin/adapter --require odin/flowgraph --require vendor/miko/agent --forbid odin/planhost/cli --forbid odin/runhost --forbid odin/aicli --forbid odin/cmd --forbid odin/cliargs
-python -B "$deps" odin/planhost/cli --require odin/flowrun --require odin/flowplan --require odin/planhost --forbid odin/runhost --forbid odin/aicli
+# The reviewed durable review route makes planhost/cli join runhost. See
+# docs/migration/noko-review-persist.md. Headless planhost stays free of it.
+python -B "$deps" odin/planhost --require odin/flowplan --forbid odin/runhost --forbid odin/aicli
+python -B "$deps" odin/planhost/cli --require odin/flowrun --require odin/flowplan --require odin/planhost --require odin/runhost --forbid odin/aicli
 python -B "$deps" tests/standalone_profiles/replay --require odin/flowrun --forbid odin/planhost/cli --forbid odin/runhost --forbid odin/aicli --forbid odin/cliargs
 work="$RAVEN_RUN_DIR"
 mkdir "$work/none" "$work/speed" "$work/native"

@@ -42,7 +42,7 @@ from scratch import active_run  # noqa: E402
 WORK = Path(os.path.realpath(tempfile.mkdtemp(prefix="fanout-window-", dir=active_run() or (ROOT / ".raven").resolve(strict=True))))
 FAKE = (HERE / "fake_claude.py").read_text()
 ENV = {"PATH": "/usr/bin:/bin"}
-MODEL = "claude-sonnet-5-5"
+MODEL = "claude-sonnet-5-6"
 MAX_ITEMS = 254
 MAX_TEXT = 4096
 JOIN_CEILING = 196633

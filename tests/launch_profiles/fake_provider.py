@@ -80,6 +80,28 @@ def base_record(n):
     }
 
 
+def flag_values(argv, flag):
+    """Every value given to flag, in any spelling."""
+    values = [argv[i + 1] if i + 1 < len(argv) else None for i, a in enumerate(argv) if a == flag]
+    return values + [a.split("=", 1)[1] for a in argv if a.startswith(flag + "=")]
+
+
+def check_expected(argv):
+    """Refuse to reply unless argv matches RECORD/expect-claude when present.
+
+    The file maps a flag to its one value, or to null for a flag that must be
+    absent.
+    """
+    path = os.path.join(RECORD, "expect-claude")
+    if not os.path.exists(path):
+        return
+    with open(path) as handle:
+        wanted = json.load(handle)
+    for flag, value in wanted.items():
+        if flag_values(argv, flag) != ([] if value is None else [value]):
+            sys.exit(98)
+
+
 # --- Claude Code: stream-json on stdin/stdout --------------------------------
 
 USAGE = {"input_tokens": 3, "cache_creation_input_tokens": 4, "cache_read_input_tokens": 5, "output_tokens": 2}
@@ -100,6 +122,7 @@ def claude():
     rec = base_record(n)
     rec.update(model=model, effort=effort, prompt=prompt)
     append_record(rec)
+    check_expected(argv)
     gate(n)
     text = f"claude:{model}:{n}"
     emit({"type": "system", "subtype": "init", "session_id": "s", "model": model})

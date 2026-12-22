@@ -318,6 +318,8 @@ Dispatch_Entry :: struct {
 Model_Ctx :: struct {
 	profile:    bool,
 	pmanifest:  Profile_Manifest,
+	// Set only by external inspection of earlier sealed bytes.
+	historical: [ms.MAX_PROFILES]bool,
 	manifest:   Manifest,
 	hist:       ms.History,
 	dispatches: [rs.MAX_REVISION]Dispatch_Entry,
@@ -418,7 +420,7 @@ effect_name :: proc "contextless" (e: ms.Effect) -> string {
 @(private)
 bput_model_name :: proc(b: ^Builder, c: ^Model_Ctx, t: ms.Target) {
 	if c.profile {
-		bput_profile_tuple(b, &c.pmanifest, t)
+		bput_profile_tuple(b, c, t)
 		return
 	}
 	bput_qstr(b, manifest_model(&c.manifest, t))
@@ -427,10 +429,10 @@ bput_model_name :: proc(b: ^Builder, c: ^Model_Ctx, t: ms.Target) {
 // Public tuple only: profile ID, adapter, model and effort. Never a path,
 // environment value or fingerprint.
 @(private)
-bput_profile_tuple :: proc(b: ^Builder, m: ^Profile_Manifest, t: ms.Target) {
-	id, ok := ms.catalog_profile(m.catalog, t)
+bput_profile_tuple :: proc(b: ^Builder, c: ^Model_Ctx, t: ms.Target) {
+	id, ok := ms.catalog_profile(c.pmanifest.catalog, t)
 	spec, sok := ms.profile_spec(id)
-	model, mok := profile_manifest_model(m, int(t))
+	model, mok := profile_view_model(c, int(t))
 	if !ok || !sok || !mok {
 		bput(b, "null")
 		return
@@ -444,6 +446,17 @@ bput_profile_tuple :: proc(b: ^Builder, m: ^Profile_Manifest, t: ms.Target) {
 	bput(b, ",\"effort\":")
 	bput_qstr(b, effort_name(spec.effort))
 	bput(b, "}")
+}
+
+// The model the sealed bytes name for one slot, shared by the CLI renderer and
+// the typed snapshot. The result borrows `c`.
+@(private)
+profile_view_model :: proc(c: ^Model_Ctx, slot: int) -> (string, bool) {
+	model, ok := profile_manifest_model(&c.pmanifest, slot)
+	if ok && c.historical[slot] {
+		return PROFILE_HISTORICAL_CLAUDE_MODEL, true
+	}
+	return model, ok
 }
 
 // Public spellings shared by the CLI renderer and the typed snapshot.
@@ -675,13 +688,22 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Insp
 		return
 	}
 	if is_profile {
-		pmf, pok := profile_manifest_decode(mbuf[:mn])
+		// Only inspect may read a historical tuple. Set stays strict. The
+		// commitment always covers the original bytes.
+		parsed: Profile_Inspection
+		pok: bool
+		if req.op == .Model_Inspect {
+			parsed, pok = profile_manifest_inspect(mbuf[:mn])
+		} else {
+			parsed.manifest, pok = profile_manifest_decode(mbuf[:mn])
+		}
 		if !pok || profile_manifest_commitment(mbuf[:mn]) != fp {
 			set_store_error(out, .Corrupt, .Validate)
 			return
 		}
 		ctx.profile = true
-		ctx.pmanifest = pmf
+		ctx.pmanifest = parsed.manifest
+		ctx.historical = parsed.historical
 	} else {
 		manifest, mok := manifest_decode(mbuf[:mn])
 		if !mok || manifest_commitment(mbuf[:mn]) != fp {

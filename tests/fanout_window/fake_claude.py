@@ -25,6 +25,8 @@ import sys
 import time
 
 RECORD = "__RECORD__"
+# The one model this fixture answers for, written independently of the harness.
+MODEL = "claude-sonnet-5-6"
 WAIT_LIMIT = 40.0
 
 
@@ -57,6 +59,11 @@ def emit(obj):
 
 
 def main():
+    argv = sys.argv[1:]
+    named = [argv[i + 1] if i + 1 < len(argv) else None for i, a in enumerate(argv) if a == "--model"]
+    if named != [MODEL] or any(a.startswith("--model=") for a in argv):
+        append(f"badargv {os.getpid()}")
+        sys.exit(98)
     raw = sys.stdin.buffer.read()
     prompt = ""
     try:
@@ -87,7 +94,7 @@ def main():
     text = f"r{k}"
     append(f"finish {k} {pid}")
     usage = {"input_tokens": 3, "cache_creation_input_tokens": 4, "cache_read_input_tokens": 5, "output_tokens": 2}
-    model = "claude-sonnet-5-5"
+    model = MODEL
     emit({"type": "system", "subtype": "init", "session_id": "s", "model": model})
     emit({"type": "stream_event", "session_id": "s", "event": {
         "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}})

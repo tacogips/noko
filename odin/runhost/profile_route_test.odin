@@ -68,7 +68,7 @@ test_explicit_model_resolution_has_no_default_and_uses_the_adapter_grammar :: pr
 	_, ok = profile_model_resolve(.Cursor_Acp, "vendor/model")
 	testing.expect(t, ok, "acp allows one slash")
 	m, ok2 := profile_model_resolve(.Claude, "")
-	testing.expect(t, ok2 && m == "claude-sonnet-5-5", "fixed profile keeps its tuple")
+	testing.expect(t, ok2 && m == "claude-sonnet-5-6", "fixed profile keeps its tuple")
 	_, ok = profile_model_resolve(.Claude, "other")
 	testing.expect(t, !ok, "a fixed profile takes no supplied model")
 }
@@ -173,7 +173,7 @@ test_legacy_manifest_encoding_is_byte_stable :: proc(t: ^testing.T) {
 	buf: [PROFILE_MANIFEST_MAX]u8
 	n := profile_manifest_encode(m, buf[:])
 	// 8 magic, count, default, then three fixed entries and the digest.
-	expect := 8 + 2 + 3 * (3 + 4 + 32) + len("claude-sonnet-5-5") + len("gpt-6.3-astra") + len("gemini-4-neon") + 32
+	expect := 8 + 2 + 3 * (3 + 4 + 32) + len("claude-sonnet-5-6") + len("gpt-6.3-astra") + len("gemini-4-neon") + 32
 	testing.expect_value(t, n, expect)
 	testing.expect_value(t, string(buf[:8]), "NOKOPRF1")
 	testing.expect_value(t, buf[8], u8(3))

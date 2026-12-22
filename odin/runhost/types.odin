@@ -39,7 +39,7 @@ HELP_MODEL_SET :: "usage: noko workflow model set --store ROOT --run-id ID --if-
 	"\n" +
 	"Launch-profile mode (per-step provider and model): replace --model NAME with --profile ID.\n" +
 	"usage: noko workflow model set --store ROOT --run-id ID --if-revision N --step STEP [--step STEP ...] --profile ID\n" +
-	"IDs are exactly claude (Claude Code, claude-sonnet-5-5, medium), codex (Codex, gpt-6.3-astra, medium)\n" +
+	"IDs are exactly claude (Claude Code, " + ms.CLAUDE_PROFILE_MODEL + ", medium), codex (Codex, gpt-6.3-astra, medium)\n" +
 	"and agy (Antigravity, gemini-4-neon). The ID must be in the catalog sealed by the run.\n" +
 	"seal:    noko workflow run --store \"$ROOT\" --run-id 7 --authorize-launch --workdir \"$WD\" --default-profile claude --profile claude \"$C\" \"$CH\" --profile codex \"$X\" \"$XH\" --profile agy \"$A\" \"$AS\" \"$FILE\"\n" +
 	"         --profile ID EXECUTABLE PRIVATE_ROOT is repeated one to three times with distinct IDs; PRIVATE_ROOT is a\n" +

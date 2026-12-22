@@ -11,9 +11,12 @@ complete environment, its home directory at start and the exact prompt text.
 Synchronization uses the fakes' rendezvous files and process exit, never
 sleeps as evidence. Scratch lives under the Raven run directory.
 """
+import functools
+import hashlib
 import json
 import os
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,11 +30,13 @@ DRIVER = sys.argv[2] if len(sys.argv) == 3 else None
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "odin/runhost"))
 from scratch import active_run  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sources  # noqa: E402
 
 WORK = Path(os.path.realpath(tempfile.mkdtemp(prefix="launch-profiles-", dir=active_run() or (ROOT / ".raven").resolve(strict=True))))
 CANARY = "canary-7f3a9c"
 ENV = {"PATH": "/usr/bin:/bin", "NOKO_CANARY_SECRET": CANARY}
-MODELS = {"claude": "claude-sonnet-5-5", "codex": "gpt-6.3-astra", "agy": "gemini-4-neon"}
+MODELS = {"claude": "claude-sonnet-5-6", "codex": "gpt-6.3-astra", "agy": "gemini-4-neon"}
 FAKE = (Path(__file__).resolve().parent / "fake_provider.py").read_text()
 
 failures = []
@@ -141,6 +146,11 @@ class Case:
             self.exe[role] = exe
         self.wf = self.dir / "wf.json"
         self.wf.write_text(json.dumps(WF))
+        self.expect_claude(MODELS["claude"])
+
+    def expect_claude(self, model):
+        """The fake claude replies only for this exact model and medium effort."""
+        (self.rec / "expect-claude").write_text(json.dumps({"--model": model, "--effort": "medium"}))
 
     def grant(self, default="claude", roles=("claude", "codex", "agy")):
         g = ["--authorize-launch", "--workdir", str(self.wd), "--default-profile", default]
@@ -218,6 +228,15 @@ def verify_isolation(c, x):
     check(CANARY not in json.dumps(x) and "NOKO_CANARY_SECRET" not in env, f"no ambient secret reaches {role}")
 
 
+def exact_claude_argv(argv, model):
+    """Exactly one `--model model` and one `--effort medium`, in no other spelling."""
+    for flag, value in (("--model", model), ("--effort", "medium")):
+        at = [i for i, a in enumerate(argv) if a == flag]
+        if len(at) != 1 or argv[at[0] + 1:at[0] + 2] != [value] or any(a.startswith(flag + "=") for a in argv):
+            return False
+    return True
+
+
 def verify_route(c, x):
     """Negotiated model, effort and environment of one launch of its route."""
     role = x["role"]
@@ -229,6 +248,8 @@ def verify_route(c, x):
     verify_isolation(c, x)
     env = granted_env(x["env"])
     if role == "claude":
+        check(exact_claude_argv(x["argv"], MODELS["claude"]), f"claude argv names one model and effort: {x['argv']}")
+        check(x["cwd"] == str(c.wd), f"claude runs in the granted workdir: {x['cwd']}")
         check(set(env) == {"HOME", "PATH"}, f"claude env is exactly HOME and PATH: {sorted(env)}")
     if role == "codex":
         check(env.get("CODEX_HOME") == env.get("HOME"), "codex HOME equals CODEX_HOME")
@@ -566,6 +587,13 @@ def case_safe_boundary_resume():
     steps = {s["step"]: s for s in c.inspect(31)[1].get("steps", [])}
     check(tuple_of(steps["a"]["last_dispatched"]) == ("claude", MODELS["claude"]) and steps["b"]["last_dispatched"] is None
           and tuple_of(steps["b"]["desired"]) == ("agy", MODELS["agy"]), f"per-step state before resume: {steps}")
+    # Drift in the unused codex grant alone denies the resume.
+    codex = c.exe["codex"].read_text()
+    c.exe["codex"].write_text(codex + "\n# drift\n")
+    r = run(["workflow", "resume", *c.base(31), *c.grant()])
+    check((r.returncode, r.stdout, r.stderr) == (1, "", err("resume", "denied")) and len(c.launches()) == 1,
+          f"drift in an unused grant denies resume: {r.returncode} {r.stderr!r}")
+    c.exe["codex"].write_text(codex)
     r = run(["workflow", "resume", *c.base(31), *c.grant()])
     check(r.returncode == 0, f"resume in another process completes: {r.returncode} {r.stderr!r}")
     ls = c.launches()
@@ -770,6 +798,177 @@ def case_terminal_and_unknown_run():
     check(r.returncode == 1 and v == {}, f"unknown run is refused: {r.returncode} {r.stderr!r}")
     check(not (c.store / f"h-{999:016x}").exists(), "unknown run creates no durable state")
     check(len(c.launches()) == n, "refused selections launch nothing")
+
+
+def case_help_and_raw_model_ids():
+    """Ordered help names the current tuple, and a model name is never an ID."""
+    r = run(["workflow", "model", "--help"])
+    lines = ("IDs are exactly claude (Claude Code, claude-sonnet-5-6, medium), codex (Codex, gpt-6.3-astra, medium)\n"
+             "and agy (Antigravity, gemini-4-neon). The ID must be in the catalog sealed by the run.\n")
+    check(r.returncode == 0 and r.stdout.count(lines) == 1 and sources.EARLIER not in r.stdout,
+          f"model set help names the fixed tuple in order: {r.returncode} {r.stdout!r}")
+    c = Case()
+    for rid, name in enumerate((sources.CURRENT, sources.EARLIER), start=51):
+        r, v = c.set(rid, 0, ["b"], name)
+        check(r.returncode == 2 and v == {}, f"raw model is not a profile id: {name} {r.returncode} {r.stderr!r}")
+        g = c.grant()
+        g = [name if a == "claude" else a for a in g]  # the default and the entry ID
+        r = run(["workflow", "run", *c.base(rid), *g, str(c.wf)])
+        check(r.returncode == 2 and r.stdout == "", f"raw model cannot be granted as an id: {name} {r.returncode}")
+    check(c.launches() == [] and not any(c.store.iterdir()), "refused ids start nothing and write nothing")
+    good = ["--model", sources.CURRENT, "--effort", "medium"]
+    check(exact_claude_argv(good, sources.CURRENT), "exact argv accepted")
+    for bad in (good[2:], good[:2], good + good[:2], good + good[2:], good + ["--model=" + sources.EARLIER],
+                ["--model", sources.EARLIER, "--effort", "medium"], good[:3] + ["high"]):
+        check(not exact_claude_argv(bad, sources.CURRENT), f"missing, duplicate or conflicting argv refused: {bad}")
+
+
+def literal_frame(field):
+    return struct.pack("<I", len(field)) + field
+
+
+def literal_fingerprint(c, role, adapter, effort, model):
+    """The launch fingerprint framing, written independently of production."""
+    exe = c.exe[role]
+    fields = (bytes([adapter, effort]), model.encode(), role.encode(),
+              b"deny-all/no-tools/fresh-turn/private-child/empty-env", str(exe).encode(),
+              hashlib.sha256(exe.read_bytes()).digest(), str(c.wd).encode(), str(c.roots[role]).encode())
+    return hashlib.sha256(b"noko-launch-profile-v1" + b"".join(map(literal_frame, fields))).digest()
+
+
+def literal_manifest(c, claude_model, fingerprinted):
+    """The sealed three-profile manifest with default claude, from literal tuples."""
+    out = b"NOKOPRF1" + bytes([3, 1])
+    for tag, role, adapter, effort, model in ((1, "claude", 1, 1, claude_model), (2, "codex", 2, 1, "gpt-6.3-astra"),
+                                              (3, "agy", 3, 0, "gemini-4-neon")):
+        sealed = fingerprinted if role == "claude" else model
+        out += bytes([tag, adapter, effort]) + literal_frame(model.encode())
+        out += literal_fingerprint(c, role, adapter, effort, sealed)
+    return out + hashlib.sha256(out).digest()
+
+
+def tree_bytes(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+@functools.cache
+def writer(sealed, fingerprinted):
+    """A real noko built from a scratch copy that writes the requested records."""
+    tree = sources.scratch_tree(WORK / f"writer-{sealed[-3:]}-{fingerprinted[-3:]}",
+                                sources.writer_edits(sealed, fingerprinted))
+    return sources.build(tree / "odin/cmd/noko", tree / "noko", "-define:RUNHOST_DRIVER=true")
+
+
+def interrupted_mixed_run(binary, rid, sealed, default="claude", selected="codex"):
+    """A resumable run: the default dispatched step a, then `selected` for b."""
+    for n in range(1, 6):
+        c = Case()
+        c.expect_claude(sealed)
+        r = subprocess.run([binary, "workflow", "run", *c.base(rid), *c.grant(default), str(c.wf)], capture_output=True,
+                           text=True, timeout=60, env=dict(ENV, RH_CRASH_POINT=f"after_receipt_commit:{n}"))
+        if r.returncode == 42 and len(c.launches()) == 1:
+            break
+        if r.returncode != 42 or len(c.launches()) >= 2:
+            check(False, f"no safe cut found for the writer: {r.returncode} {r.stderr!r}")
+            return None
+    s = subprocess.run([binary, "workflow", "model", "set", *c.base(rid), "--if-revision", "0", "--step", "b",
+                        "--profile", selected], capture_output=True, text=True, timeout=60, env=ENV)
+    check(s.returncode == 0, f"the writer records a selection: {s.returncode} {s.stderr!r}")
+    dispatched = sealed if default == "claude" else MODELS[default]
+    check([x["model"] for x in c.launches()] == [dispatched], f"the writer dispatched {dispatched}")
+    return c
+
+
+def check_history_view(c, rid, model):
+    """Inspect twice without provider files and compare exact sealed values."""
+    hidden = {role: c.dir / f"hidden-{role}" for role in MODELS}
+    for role, path in hidden.items():
+        c.exe[role].rename(path)
+    before = tree_bytes(c.store)
+    r1, v = c.inspect(rid)
+    r2, _ = c.inspect(rid)
+    for role, path in hidden.items():
+        path.rename(c.exe[role])
+    check(r1.returncode == 0 and r1.stdout == r2.stdout, f"history is readable twice: {r1.returncode} {r1.stderr!r}")
+    if r1.returncode != 0:
+        return
+    old, codex = ("claude", model), ("codex", MODELS["codex"])
+    steps = {s["step"]: s for s in v["steps"]}
+    check(tuple_of(v["default"]) == old, f"sealed default: {v['default']}")
+    check([tuple_of(p) for p in v["profiles"]] == [old, codex, ("agy", MODELS["agy"])], f"catalog: {v['profiles']}")
+    check(tuple_of(steps["a"]["desired"]) == old and tuple_of(steps["a"]["last_dispatched"]) == old
+          and steps["a"]["dispatches"] == "1", f"dispatched step a: {steps['a']}")
+    check(tuple_of(steps["b"]["desired"]) == codex and steps["b"]["last_dispatched"] is None, f"step b: {steps['b']}")
+    effects = v["requests"][0]["effects"]
+    check(v["model_revision"] == "1" and tuple_of(v["requests"][0]["target"]) == codex
+          and [(tuple_of(e["old"]), e["effect"]) for e in effects] == [(old, "pending")], f"request: {v['requests']}")
+    check(tree_bytes(c.store) == before, "inspection writes nothing")
+
+
+def check_no_new_authority(c, rid, set_refused, default="claude",
+                           sets=((1, "b", "agy"), (0, "b", "codex"), (1, "a", "codex"))):
+    before, launched = tree_bytes(c.store), len(c.launches())
+    if set_refused:
+        for rev, step, profile in sets:
+            r, v = c.set(rid, rev, [step], profile)
+            check(r.returncode == 1 and v == {}, f"set on an earlier binding is refused: {r.returncode} {r.stderr!r}")
+    r = run(["workflow", "resume", *c.base(rid), *c.grant(default)])
+    check(r.returncode == 1 and r.stdout == "", f"resume is refused: {r.returncode} {r.stdout!r} {r.stderr!r}")
+    check(tree_bytes(c.store) == before, "refusals leave every durable byte unchanged")
+    check(len(c.launches()) == launched, "refusals start no provider")
+
+
+def case_earlier_records_are_history_only():
+    """Records made for the earlier model can be read and never launch."""
+    old, new = sources.EARLIER, sources.CURRENT
+    for rid, sealed, fingerprinted in ((61, old, old), (62, old, new), (63, new, old)):
+        c = interrupted_mixed_run(writer(sealed, fingerprinted), rid, sealed)
+        if c is None:
+            continue
+        host = c.store / f"h-{rid:016x}"
+        manifest = (host / "model-manifest").read_bytes()
+        check(manifest == literal_manifest(c, sealed, fingerprinted), f"{rid}: independent manifest encoding")
+        committed = hashlib.sha256(b"noko-profile-manifest-v1" + literal_frame(manifest)).digest()
+        check((host / "binding").read_bytes()[168:200] == committed, f"{rid}: binding commits the sealed bytes")
+        c.expect_claude(new)
+        check_history_view(c, rid, sealed)
+        check_no_new_authority(c, rid, set_refused=sealed == old)
+        if rid != 61:
+            continue
+        # A valid current manifest under the earlier commitment is refused.
+        path = host / "model-manifest"
+        with open(path, "r+b") as handle:
+            handle.write(literal_manifest(c, new, new))
+        r, v = c.inspect(rid)
+        check(r.returncode == 1 and r.stdout == "", f"bad commitment: {r.returncode} {r.stderr!r}")
+        with open(path, "r+b") as handle:
+            handle.write(manifest)
+        # Corrupt history fails closed even though the tuple is readable.
+        history = host / "models.hist"
+        data = bytearray(history.read_bytes())
+        data[84 + 12] ^= 0xFF  # first byte of the first anchor digest
+        data[-32:] = hashlib.sha256(bytes(data[:-32])).digest()
+        with open(history, "r+b") as handle:
+            handle.write(bytes(data))
+        r, v = c.inspect(rid)
+        check(r.returncode == 1 and r.stdout == "", f"corrupt history: {r.returncode} {r.stderr!r}")
+
+
+def case_unused_earlier_slot_blocks_the_catalog():
+    """An earlier Claude slot that never ran still refuses resume, set and retry."""
+    rid = 64
+    c = interrupted_mixed_run(writer(sources.EARLIER, sources.EARLIER), rid, sources.EARLIER,
+                              default="codex", selected="agy")
+    if c is None:
+        return
+    r, v = c.inspect(rid)
+    check(r.returncode == 0, f"an unused earlier slot stays readable: {r.returncode} {r.stderr!r}")
+    if r.returncode == 0:
+        check(tuple_of(v["default"]) == ("codex", MODELS["codex"])
+              and tuple_of(v["profiles"][0]) == ("claude", sources.EARLIER), f"sealed tuples: {v}")
+    # The first set is the exact retry of the writer's selection.
+    check_no_new_authority(c, rid, set_refused=True, default="codex",
+                           sets=((0, "b", "agy"), (1, "b", "codex")))
 
 
 def main():

@@ -46,8 +46,12 @@ Effort :: enum u8 {
 	Medium,
 }
 
+// The one model the `claude` profile launches. Saved evidence of another model
+// never grants a launch of this one.
+CLAUDE_PROFILE_MODEL :: "claude-sonnet-5-6"
+
 Profile_Spec :: struct {
-	id:             string,
+	id:            string,
 	adapter:        Adapter_Kind,
 	model:          string, // "" for an explicit-model profile
 	effort:         Effort,
@@ -59,7 +63,7 @@ Profile_Spec :: struct {
 // The only tuples that exist in profile mode (one authoritative table).
 profile_spec :: proc "contextless" (id: Profile_ID) -> (Profile_Spec, bool) {
 	switch id {
-	case .Claude: return Profile_Spec{"claude", .Claude_Code, "claude-sonnet-5-5", .Medium, false}, true
+	case .Claude: return Profile_Spec{"claude", .Claude_Code, CLAUDE_PROFILE_MODEL, .Medium, false}, true
 	case .Codex: return Profile_Spec{"codex", .Codex, "gpt-6.3-astra", .Medium, false}, true
 	case .Agy: return Profile_Spec{"agy", .Antigravity, "gemini-4-neon", .Unset, false}, true
 	case .Pi_Rpc: return Profile_Spec{"pi-rpc", .Pi_Rpc, "", .Unset, true}, true

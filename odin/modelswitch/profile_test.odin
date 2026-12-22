@@ -23,14 +23,16 @@ test_catalog_is_closed_canonical_and_requires_member_default :: proc(t: ^testing
 	testing.expect(t, !ok, "empty")
 	_, ok = catalog_make({.None}, .None)
 	testing.expect(t, !ok, "none")
-	_, ok = profile_parse("claude-sonnet-5-5")
+	_, ok = profile_parse("claude-sonnet-5-6")
 	testing.expect(t, !ok, "model names are not IDs")
+	_, ok = profile_parse("claude-sonnet-5-5")
+	testing.expect(t, !ok, "earlier model names are not IDs")
 	spec, sok := profile_spec(.Agy)
 	testing.expect(t, sok && spec.model == "gemini-4-neon" && spec.effort == .Unset, "agy tuple")
 	spec, sok = profile_spec(.Codex)
 	testing.expect(t, sok && spec.adapter == .Codex && spec.effort == .Medium, "codex tuple")
 	spec, sok = profile_spec(.Claude)
-	testing.expect(t, sok && spec.adapter == .Claude_Code && spec.model == "claude-sonnet-5-5", "claude tuple")
+	testing.expect(t, sok && spec.adapter == .Claude_Code && spec.model == "claude-sonnet-5-6" && spec.effort == .Medium, "claude tuple")
 }
 
 @(test)

@@ -153,10 +153,36 @@ profile_manifest_encode :: proc(m: Profile_Manifest, out: []u8) -> int {
 	return n
 }
 
-// Decoding re-derives every public tuple from the closed table: any drift in
-// adapter, model or effort, ordering, duplication or a non-member default is
-// refused, as is a bad trailing digest.
+// The one earlier Claude model whose sealed bytes may still be read as history.
+@(private)
+PROFILE_HISTORICAL_CLAUDE_MODEL :: "claude-sonnet-5-5"
+
+// Read-only view of sealed bytes. `historical` marks a Claude slot that holds
+// the earlier model. It is never launch authority. Its manifest must not reach
+// encoding, grant construction, authorization or dispatch.
+@(private)
+Profile_Inspection :: struct {
+	manifest:   Profile_Manifest,
+	historical: [ms.MAX_PROFILES]bool,
+}
+
+// Strict decoding for every launch path. It re-derives every public tuple from
+// the closed table: any drift in adapter, model or effort, ordering,
+// duplication or a non-member default is refused, as is a bad trailing digest.
 profile_manifest_decode :: proc(data: []u8) -> (m: Profile_Manifest, ok: bool) {
+	parsed := profile_manifest_parse(data, false) or_return
+	return parsed.manifest, true
+}
+
+// Inspection decoding. The same checks plus the one historical Claude tuple.
+@(private)
+profile_manifest_inspect :: proc(data: []u8) -> (Profile_Inspection, bool) {
+	return profile_manifest_parse(data, true)
+}
+
+@(private)
+profile_manifest_parse :: proc(data: []u8, allow_historical: bool) -> (out: Profile_Inspection, ok: bool) {
+	m: Profile_Manifest
 	if len(data) < 8 + 2 + 32 || len(data) > PROFILE_MANIFEST_MAX || string(data[:8]) != PROFILE_MANIFEST_MAGIC {
 		return {}, false
 	}
@@ -193,8 +219,11 @@ profile_manifest_decode :: proc(data: []u8) -> (m: Profile_Manifest, ok: bool) {
 			}
 			m.model_lens[i] = u8(ml)
 			copy(m.models[i][:], data[n:n + ml])
-		} else if ml != len(spec.model) || string(data[n:n + ml]) != spec.model {
-			return {}, false
+		} else if string(data[n:n + ml]) != spec.model {
+			if !allow_historical || id != .Claude || string(data[n:n + ml]) != PROFILE_HISTORICAL_CLAUDE_MODEL {
+				return {}, false
+			}
+			out.historical[i] = true
 		}
 		n += ml
 		copy(m.fps[i][:], data[n:n + 32])
@@ -221,7 +250,8 @@ profile_manifest_decode :: proc(data: []u8) -> (m: Profile_Manifest, ok: bool) {
 		}
 	}
 	m.catalog = c
-	return m, true
+	out.manifest = m
+	return out, true
 }
 
 @(private)

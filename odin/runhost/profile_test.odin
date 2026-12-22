@@ -2,6 +2,7 @@ package runhost
 
 import ms "../modelswitch"
 import rs "../runstate"
+import "core:crypto/sha2"
 import "core:testing"
 
 @(private)
@@ -223,10 +224,161 @@ test_profile_model_set_parse :: proc(t: ^testing.T) {
 	unknown := []string{"--store", "/s", "--run-id", "7", "--if-revision", "0", "--step", "a", "--profile", "claude-sonnet-5-5"}
 	_, kind = parse_model_request("set", unknown)
 	testing.expect_value(t, kind, Parse_Kind.Usage)
+	current := []string{"--store", "/s", "--run-id", "7", "--if-revision", "0", "--step", "a", "--profile", "claude-sonnet-5-6"}
+	_, kind = parse_model_request("set", current)
+	testing.expect_value(t, kind, Parse_Kind.Usage)
 	dup := []string{"--store", "/s", "--run-id", "7", "--if-revision", "0", "--step", "a", "--profile", "agy", "--profile", "codex"}
 	_, kind = parse_model_request("set", dup)
 	testing.expect_value(t, kind, Parse_Kind.Usage)
 	inspect := []string{"--store", "/s", "--run-id", "7", "--profile", "agy"}
 	_, kind = parse_model_request("inspect", inspect)
 	testing.expect_value(t, kind, Parse_Kind.Usage)
+}
+
+// A sealed one-entry manifest written from literal bytes, independent of the
+// production encoder.
+@(private)
+literal_manifest :: proc(id, adapter, effort: u8, model: string, fp: [32]u8, out: []u8) -> int {
+	n := copy(out, "NOKOPRF1")
+	out[n] = 1
+	out[n + 1] = id
+	out[n + 2] = id
+	out[n + 3] = adapter
+	out[n + 4] = effort
+	n += 5
+	put_le(out[n:n + 4], u64(len(model)))
+	n += 4
+	n += copy(out[n:], model)
+	seal := fp
+	n += copy(out[n:], seal[:])
+	digest := sha256(out[:n])
+	n += copy(out[n:], digest[:])
+	return n
+}
+
+@(test)
+test_historical_claude_model_is_inspect_only :: proc(t: ^testing.T) {
+	fp: [32]u8 = {0 = 4, 31 = 9}
+	buf: [PROFILE_MANIFEST_MAX]u8
+
+	n := literal_manifest(1, 1, 1, "claude-sonnet-5-5", fp, buf[:])
+	_, ok := profile_manifest_decode(buf[:n])
+	testing.expect(t, !ok, "the earlier model never decodes for launch")
+	old, iok := profile_manifest_inspect(buf[:n])
+	testing.expect(t, iok && old.historical[0], "the earlier model stays readable")
+	testing.expect(t, old.manifest.fps[0] == fp, "sealed bytes are kept")
+
+	n = literal_manifest(1, 1, 1, "claude-sonnet-5-6", fp, buf[:])
+	m, dok := profile_manifest_decode(buf[:n])
+	testing.expect(t, dok, "the current model decodes")
+	now, nok := profile_manifest_inspect(buf[:n])
+	testing.expect(t, nok && !now.historical[0] && now.manifest == m, "current evidence is not historical")
+	encoded: [PROFILE_MANIFEST_MAX]u8
+	en := profile_manifest_encode(m, encoded[:])
+	testing.expect(t, string(encoded[:en]) == string(buf[:n]), "exact current encoding")
+
+	// Only that exact tuple is extra.
+	Bad :: struct {
+		id, adapter, effort: u8,
+		model:               string,
+	}
+	bad := [?]Bad {
+		{1, 1, 1, "claude-sonnet-5-4"},
+		{1, 1, 1, "claude-sonnet-5-5-medium"},
+		{1, 1, 1, "claude-sonnet-5-"},
+		{1, 1, 0, "claude-sonnet-5-5"},
+		{1, 2, 1, "claude-sonnet-5-5"},
+		{2, 2, 1, "claude-sonnet-5-5"},
+		{3, 3, 0, "claude-sonnet-5-5"},
+	}
+	for b in bad {
+		n = literal_manifest(b.id, b.adapter, b.effort, b.model, fp, buf[:])
+		_, strict := profile_manifest_decode(buf[:n])
+		_, inspected := profile_manifest_inspect(buf[:n])
+		testing.expectf(t, !strict && !inspected, "refused tuple %v", b)
+	}
+	n = literal_manifest(1, 1, 1, "claude-sonnet-5-5", fp, buf[:])
+	_, cut := profile_manifest_inspect(buf[:n - 1])
+	testing.expect(t, !cut, "truncated")
+	buf[n] = 0
+	_, long := profile_manifest_inspect(buf[:n + 1])
+	testing.expect(t, !long, "trailing byte")
+	buf[n - 1] ~= 1
+	_, sum := profile_manifest_inspect(buf[:n])
+	testing.expect(t, !sum, "bad digest")
+}
+
+// The launch fingerprint framing written out with literal model names.
+@(private)
+literal_claude_fingerprint :: proc(model: string) -> (fp: [32]u8) {
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	sha2.update(&ctx, transmute([]u8)string("noko-launch-profile-v1"))
+	exe: [32]u8 = {0 = 1, 1 = 2, 2 = 3}
+	route := [2]u8{1, 1}
+	fields := [?]string {
+		string(route[:]), model, "claude",
+		"deny-all/no-tools/fresh-turn/private-child/empty-env", "/bin/x", string(exe[:]), "/w", "/w/p",
+	}
+	for field in fields {
+		size: [4]u8
+		put_le(size[:], u64(len(field)))
+		sha2.update(&ctx, size[:])
+		sha2.update(&ctx, transmute([]u8)field)
+	}
+	sha2.final(&ctx, fp[:])
+	return
+}
+
+@(test)
+test_fingerprint_binds_the_claude_model :: proc(t: ^testing.T) {
+	current := literal_claude_fingerprint("claude-sonnet-5-6")
+	earlier := literal_claude_fingerprint("claude-sonnet-5-5")
+	got, ok := profile_fingerprint(pgrant(.Claude))
+	testing.expect(t, ok && got == current, "current fingerprint")
+	testing.expect(t, got != earlier, "an earlier fingerprint differs")
+
+	// Well-formed current bytes with the earlier fingerprint grant nothing.
+	buf: [PROFILE_MANIFEST_MAX]u8
+	grants := []Profile_Grant{pgrant(.Claude)}
+	n := literal_manifest(1, 1, 1, "claude-sonnet-5-6", earlier, buf[:])
+	stale, sok := profile_manifest_decode(buf[:n])
+	testing.expect(t, sok && !profile_manifest_authorizes(&stale, .Claude, grants), "stale fingerprint")
+	n = literal_manifest(1, 1, 1, "claude-sonnet-5-6", current, buf[:])
+	fresh, fok := profile_manifest_decode(buf[:n])
+	testing.expect(t, fok && profile_manifest_authorizes(&fresh, .Claude, grants), "current grant")
+}
+
+// Joins the entries of two sealed one-entry manifests in the given order under
+// a fresh trailing digest. Each entry sits between 10 header bytes and a 32
+// byte digest.
+@(private)
+literal_pair :: proc(first, second, out: []u8) -> int {
+	n := copy(out, "NOKOPRF1")
+	out[n] = 2
+	out[n + 1] = 1
+	n += 2
+	n += copy(out[n:], first[10:len(first) - 32])
+	n += copy(out[n:], second[10:len(second) - 32])
+	digest := sha256(out[:n])
+	n += copy(out[n:], digest[:])
+	return n
+}
+
+@(test)
+test_historical_inspection_keeps_canonical_order :: proc(t: ^testing.T) {
+	fp: [32]u8 = {0 = 4}
+	a, b, buf: [PROFILE_MANIFEST_MAX]u8
+	an := literal_manifest(1, 1, 1, "claude-sonnet-5-5", fp, a[:])
+	bn := literal_manifest(2, 2, 1, "gpt-6.3-astra", fp, b[:])
+
+	n := literal_pair(a[:an], b[:bn], buf[:])
+	_, strict := profile_manifest_decode(buf[:n])
+	old, ok := profile_manifest_inspect(buf[:n])
+	testing.expect(t, !strict && ok && old.historical[0] && !old.historical[1], "ordered pair")
+
+	n = literal_pair(b[:bn], a[:an], buf[:])
+	_, strict = profile_manifest_decode(buf[:n])
+	_, ok = profile_manifest_inspect(buf[:n])
+	testing.expect(t, !strict && !ok, "reordered entries")
 }

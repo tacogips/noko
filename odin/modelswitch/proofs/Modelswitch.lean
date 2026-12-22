@@ -230,4 +230,76 @@ example : pclassify 2 2 true false true 64 = PKind.terminal := by decide
 example : pclassify 2 3 true false false 64 = PKind.future := by decide
 example : pclassify 2 2 false false false 64 = PKind.invalid := by decide
 
+-- ---------------------------------------------------------------------------
+-- Sealed catalog authority. Each slot records which model its bytes name and
+-- whether its stored launch digest equals the digest of the offered grant.
+-- Digest equality is an input here. Framing and storage are tested natively.
+-- ---------------------------------------------------------------------------
+
+inductive SealedModel where
+  | current
+  | earlier
+  | foreign
+  deriving DecidableEq, Repr
+
+structure Slot where
+  model : SealedModel
+  digestEq : Bool
+  deriving DecidableEq, Repr
+
+def slotOk (s : Slot) : Bool :=
+  decide (s.model = SealedModel.current) && s.digestEq
+
+-- The launch decision for one selected slot of a sealed catalog.
+def launch (catalog : List Slot) (selected : Nat) : Option SealedModel :=
+  if catalog.all slotOk = true then (catalog[selected]?).map Slot.model else none
+
+-- Inspection reads current and earlier records and grants nothing.
+def inspect (catalog : List Slot) : Option (List SealedModel) :=
+  if catalog.all (fun s => decide (s.model ≠ SealedModel.foreign)) = true then
+    some (catalog.map Slot.model)
+  else none
+
+theorem launch_requires_every_slot (c : List Slot) (i : Nat) (m : SealedModel)
+    (h : launch c i = some m) :
+    ∀ s ∈ c, s.model = SealedModel.current ∧ s.digestEq = true := by
+  unfold launch at h
+  split at h
+  · rename_i hall
+    intro s hs
+    have hs' := List.all_eq_true.mp hall s hs
+    simpa [slotOk] using hs'
+  · cases h
+
+theorem launch_refuses_earlier (c : List Slot) (i : Nat) (s : Slot)
+    (hs : s ∈ c) (he : s.model = SealedModel.earlier) : launch c i = none := by
+  cases h : launch c i with
+  | none => rfl
+  | some m =>
+    have hc := (launch_requires_every_slot c i m h s hs).1
+    rw [he] at hc
+    cases hc
+
+theorem inspect_preserves (c : List Slot) (h : ∀ s ∈ c, s.model ≠ SealedModel.foreign) :
+    inspect c = some (c.map Slot.model) := by
+  have hall : c.all (fun s => decide (s.model ≠ SealedModel.foreign)) = true :=
+    List.all_eq_true.mpr (fun s hs => decide_eq_true (h s hs))
+  unfold inspect
+  simp only [hall, ↓reduceIte]
+
+theorem launch_current_reachable (c : List Slot) (i : Nat) (hi : i < c.length)
+    (h : ∀ s ∈ c, slotOk s = true) : launch c i = some SealedModel.current := by
+  have hall : c.all slotOk = true := List.all_eq_true.mpr h
+  have hm := h c[i] (List.getElem_mem hi)
+  simp [slotOk] at hm
+  unfold launch
+  simp only [hall, ↓reduceIte, List.getElem?_eq_getElem hi]
+  simp [hm.1]
+
+example : launch [⟨.current, true⟩, ⟨.current, true⟩] 1 = some .current := by decide
+example : launch [⟨.earlier, true⟩, ⟨.current, true⟩] 1 = none := by decide
+example : launch [⟨.current, true⟩, ⟨.current, false⟩] 0 = none := by decide
+example : inspect [⟨.earlier, false⟩, ⟨.current, true⟩] = some [.earlier, .current] := by decide
+example : inspect [⟨.foreign, true⟩] = none := by decide
+
 end Modelswitch
