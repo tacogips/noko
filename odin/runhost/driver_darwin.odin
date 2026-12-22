@@ -45,12 +45,13 @@ when RUNHOST_DRIVER {
 		case .Before_Initial_Receipt: return "before_initial_receipt"
 		case .After_Park: return "after_park"
 		case .After_Answer: return "after_answer"
+		case .Before_Answer: return "before_answer"
 		}
 		return ""
 	}
 
 	@(private)
-	driver_hit_count: [8]int
+	driver_hit_count: [len(Barrier_Point)]int
 
 	@(private)
 	driver_barrier :: proc(ctx: rawptr, point: Barrier_Point) {

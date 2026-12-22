@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:durable-window"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:fanout-window", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:durable-window", "verify:answer-cross"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -1616,4 +1616,33 @@ python -B tests/durable_window/staged_check.py "$work/debug/noko" "$work/speed/n
 odin build odin/cmd/noko -vet -vet-packages:main,tui -debug -define:RUNHOST_DRIVER=true -out:"$work/driver-debug/noko"
 odin build odin/cmd/noko -vet -vet-packages:main,tui -o:speed -define:RUNHOST_DRIVER=true -out:"$work/driver-speed/noko"
 python -B tests/durable_window/fault_check.py "$work/driver-debug/noko" "$work/driver-speed/noko"
+'''
+
+[tasks."verify:answer-cross"]
+description = "Verify RC2 cross-channel answer consumption and join recovery: boundaries, Lean proof, Quint model with production replay and mutants, native tests, and both CLI and loopback control on the same parked runs in debug and speed builds with driver cuts"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+work="$RAVEN_RUN_DIR"
+root=$(python -B scripts/odin_paths.py)
+scratch=$(mktemp -d "$root/run.XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch"
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" odin/cmd/noko --require odin/controlsession --require odin/runhost
+python -B "$deps" odin/runhost --forbid odin/controlsession --forbid vendor/odin-graphql
+python -B "$deps" odin/runstate --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd
+python -B "$deps" tests/answer_cross/replay --require odin/runstate --require vendor/raven/quint-odin --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd
+python -B tests/answer_cross/check_model.py
+package="$(pwd -P)/odin/runhost"
+for mode in none speed; do
+  odin test odin/runstate -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runstate-cross-$mode"
+  fixture=$(mktemp -d "$work/runhost-cross-fixture.XXXXXXXX")
+  mkdir "$fixture/.raven"
+  (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/runhost-cross-$mode")
+  odin build odin/cmd/noko -vet -vet-packages:main,controlsession -o:"$mode" -out:"$work/noko-cross-$mode"
+  odin build odin/cmd/noko -vet -vet-packages:main,controlsession -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/noko-cross-driver-$mode"
+  python -B tests/answer_cross/check.py "$work/noko-cross-$mode" "$work/noko-cross-driver-$mode"
+done
 '''

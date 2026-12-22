@@ -252,6 +252,8 @@ Barrier_Point :: enum u8 {
 	Before_Initial_Receipt,
 	After_Park,
 	After_Answer,
+	// The answer is validated and not yet appended.
+	Before_Answer,
 }
 
 // Borrowed effect context. Production binds the native Darwin operations;

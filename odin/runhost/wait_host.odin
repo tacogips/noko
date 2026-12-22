@@ -62,6 +62,8 @@ answer_one :: proc(s: ^Session, out: ^Report) -> bool {
 	}
 	sample, lost := current_sample(s)
 	op := rs.Operation.Answer_True if s.req.answer else rs.Operation.Answer_False
+	// Only the crash driver binds a barrier. Nothing is committed yet.
+	hit_barrier(s, .Before_Answer)
 	adv := advance(s, sample, {event = {op = op, key = q.key}}, lost)
 	switch adv {
 	case .Committed:
