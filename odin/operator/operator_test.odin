@@ -199,7 +199,7 @@ TOPIC_BASE :: LINEAGE_BASE + len(LINEAGE_REFERENCE)
 
 @(private)
 total :: proc() -> int {
-	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE) + len(QUOTA_REFERENCE) + len(RESULT_REFERENCE) + len(HISTORY_REFERENCE) + len(COMPARE_REFERENCE) + len(GIT_FINALIZE_REFERENCE) + len(MEMORY_REFERENCE) + len(FAMILY_REFERENCE) + len(HANDOVER_REFERENCE) + len(EVENTS_REFERENCE) + len(DERIVE_REFERENCE) + len(LINEAGE_REFERENCE) + len(TOPIC_REFERENCE)
+	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE) + len(QUOTA_REFERENCE) + len(RESULT_REFERENCE) + len(HISTORY_REFERENCE) + len(COMPARE_REFERENCE) + len(GIT_FINALIZE_REFERENCE) + len(MEMORY_REFERENCE) + len(FAMILY_REFERENCE) + len(HANDOVER_REFERENCE) + len(EVENTS_REFERENCE) + len(DERIVE_REFERENCE) + len(LINEAGE_REFERENCE) + len(TOPIC_REFERENCE) + len(GENERATION_REFERENCE)
 }
 
 @(test)
@@ -212,11 +212,37 @@ topic_operation_is_a_private_store_writer_without_launch_after_memory :: proc(t:
 	testing.expect_value(t, e.grant, Grant.Store_Write)
 	testing.expect(t, strings.contains(e.condition, "--profile local --target local --operation noko.topic.ACTION --write --expected R"))
 	testing.expect(t, strings.contains(e.offline, "noko topic --help"))
-	testing.expect_value(t, TOPIC_BASE + len(TOPIC_REFERENCE), total())
-	testing.expect_value(t, int(e.op), total() - 1)
+	testing.expect_value(t, TOPIC_BASE + len(TOPIC_REFERENCE), GENERATION_BASE)
+	testing.expect_value(t, int(e.op), total() - 1 - len(GENERATION_REFERENCE))
 	testing.expect_value(t, int(Operation.Memory), MEMORY_BASE)
 	testing.expect_value(t, TOPIC_BASE, 98)
 	testing.expect_value(t, int(e.op), LINEAGE_BASE + 1)
+}
+
+// Generation-controlled local serving, appended last after the topic entry: ordinal 99.
+@(private, rodata)
+GENERATION_REFERENCE := [1]string {
+	"noko.workflow.serve.generation",
+}
+GENERATION_BASE :: TOPIC_BASE + len(TOPIC_REFERENCE)
+
+@(test)
+generation_serving_is_a_loopback_read_only_host_appended_last :: proc(t: ^testing.T) {
+	e, ok := lookup("noko.workflow.serve.generation")
+	testing.expect(t, ok)
+	testing.expect_value(t, int(e.op), GENERATION_BASE)
+	testing.expect_value(t, int(e.op), 99)
+	testing.expect_value(t, int(e.op), total() - 1)
+	testing.expect_value(t, int(e.op), int(Operation.Topic) + 1)
+	testing.expect_value(t, e.group, Group.Generation)
+	testing.expect_value(t, e.effect, Effects{.Reads_Store, .Listens})
+	testing.expect_value(t, e.grant, Grant.Loopback)
+	testing.expect_value(t, e.result, Result.Stream)
+	testing.expect_value(t, e.syntax, "noko workflow serve --generation G --runtime N --store ROOT")
+	testing.expect(t, strings.contains(e.offline, "noko workflow serve --generation --help"))
+	// The one-shot runtime entry stays where it was.
+	run, run_ok := lookup("noko.workflow.serve.runtime")
+	testing.expect(t, run_ok && int(run.op) == RUNTIME_BASE)
 }
 
 @(test)
@@ -233,7 +259,7 @@ git_finalize_operations_are_appended_and_scoped :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(status.op), GIT_FINALIZE_BASE + 1)
 	testing.expect_value(t, status.effect, Effects{.Reads_Store})
 	testing.expect_value(t, status.grant, Grant.None)
-	testing.expect_value(t, int(status.op), total() - 2 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE))
+	testing.expect_value(t, int(status.op), total() - 2 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE))
 	testing.expect_value(t, int(status.op) + 1, MEMORY_BASE)
 	// The quota and durable run entries keep their ordinals.
 	testing.expect_value(t, int(Operation.Ai_Quota), QUOTA_BASE)
@@ -249,7 +275,7 @@ quota_operation_is_offline_and_reads_stdin_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, e.grant, Grant.None)
 	testing.expect_value(t, e.result, Result.Json)
 	testing.expect_value(t, int(e.op), QUOTA_BASE)
-	testing.expect_value(t, int(e.op), total() - 7 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE))
+	testing.expect_value(t, int(e.op), total() - 7 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE))
 	testing.expect_value(t, e.syntax, "noko ai quota --route ROUTE --source SOURCE < RESPONSE")
 	testing.expect(t, strings.contains(e.offline, "noko ai quota --help"))
 	testing.expect(t, strings.contains(e.limit, "65536"))
@@ -270,7 +296,7 @@ reference_id :: proc(i: int) -> string {
 	offset := i
 	for group in ([][]string{
 		REFERENCE[:], LOCAL_REFERENCE[:], WORK_REFERENCE[:], CATALOG_REFERENCE[:],
-		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:], RESULT_REFERENCE[:], HISTORY_REFERENCE[:], COMPARE_REFERENCE[:], GIT_FINALIZE_REFERENCE[:], MEMORY_REFERENCE[:], FAMILY_REFERENCE[:], HANDOVER_REFERENCE[:], EVENTS_REFERENCE[:], DERIVE_REFERENCE[:], LINEAGE_REFERENCE[:], TOPIC_REFERENCE[:],
+		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:], RESULT_REFERENCE[:], HISTORY_REFERENCE[:], COMPARE_REFERENCE[:], GIT_FINALIZE_REFERENCE[:], MEMORY_REFERENCE[:], FAMILY_REFERENCE[:], HANDOVER_REFERENCE[:], EVENTS_REFERENCE[:], DERIVE_REFERENCE[:], LINEAGE_REFERENCE[:], TOPIC_REFERENCE[:], GENERATION_REFERENCE[:],
 	}) {
 		if offset < len(group) {return group[offset]}
 		offset -= len(group)
@@ -362,10 +388,12 @@ CATALOG_REFERENCE := [15]string {
 @(test)
 reference_count_matches_parts :: proc(t: ^testing.T) {
 	testing.expect_value(t, REFERENCE_COUNT, len(REFERENCE) + len(LOCAL_REFERENCE) + len(WORK_REFERENCE) + len(CATALOG_REFERENCE))
-	testing.expect_value(t, count(), 99)
+	testing.expect_value(t, count(), 100)
 	testing.expect_value(t, int(Operation.Events_Init), EVENTS_BASE)
 	testing.expect_value(t, int(Operation.Events_Ack), EVENTS_BASE + len(EVENTS_REFERENCE) - 1)
 	testing.expect_value(t, int(Operation.Topic), TOPIC_BASE)
+	testing.expect_value(t, int(Operation.Serve_Generation), GENERATION_BASE)
+	testing.expect_value(t, GENERATION_BASE, 99)
 	testing.expect_value(t, count(), total())
 	testing.expect_value(t, int(Operation.Workflow_Rerun), DERIVE_BASE)
 	testing.expect_value(t, int(Operation.Session_Lineage), LINEAGE_BASE)
@@ -390,7 +418,7 @@ memory_operation_is_a_private_store_writer_without_launch :: proc(t: ^testing.T)
 	testing.expect_value(t, e.effect, Effects{.Reads_Local, .Reads_Store, .Writes_Store})
 	testing.expect_value(t, e.grant, Grant.Store_Write)
 	testing.expect(t, strings.contains(e.offline, "noko memory --help"))
-	testing.expect_value(t, int(e.op), total() - 1 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE))
+	testing.expect_value(t, int(e.op), total() - 1 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE))
 	testing.expect_value(t, int(e.op), MEMORY_BASE)
 }
 
@@ -418,7 +446,7 @@ session_diff_is_a_read_only_store_comparison_after_every_earlier_id :: proc(t: ^
 	testing.expect_value(t, e.grant, Grant.None)
 	testing.expect_value(t, e.syntax, "noko session diff LEFT RIGHT --store ROOT [--output json]")
 	testing.expect_value(t, int(e.op), COMPARE_BASE)
-	testing.expect_value(t, int(e.op), total() - 4 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE))
+	testing.expect_value(t, int(e.op), total() - 4 - len(FAMILY_REFERENCE) - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE))
 	// The status operation and its exact text are unchanged.
 	status, status_ok := lookup("noko.session.status")
 	testing.expect(t, status_ok && status.syntax == "noko session status N --store ROOT [--output json]")
@@ -435,7 +463,7 @@ session_diff_is_a_read_only_store_comparison_after_every_earlier_id :: proc(t: ^
 family_operations_are_appended_after_git_finalization :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(Operation.Workflow_Run_Child), FAMILY_BASE)
 	testing.expect_value(t, int(Operation.Session_Family), HANDOVER_BASE - 1)
-	testing.expect_value(t, int(Operation.Work_Assign), total() - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE))
+	testing.expect_value(t, int(Operation.Work_Assign), total() - len(HANDOVER_REFERENCE) - len(EVENTS_REFERENCE) - RERUN_TAIL - len(TOPIC_REFERENCE) - len(GENERATION_REFERENCE))
 	testing.expect_value(t, int(Operation.Memory), FAMILY_BASE - 1)
 	testing.expect_value(t, int(Operation.Git_Finalize_Status), FAMILY_BASE - 2)
 }

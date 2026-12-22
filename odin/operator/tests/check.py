@@ -615,7 +615,22 @@ check(len(LINEAGE_PRIOR) == 98 and len(WANT_IDS) == 99 and WANT_IDS[98] == "noko
       and WANT_IDS[:98] == LINEAGE_PRIOR and WANT_IDS[96:98] == ["noko.workflow.rerun", "noko.session.lineage"]
       and WANT_IDS[:len(MEMORY_PRIOR)] == MEMORY_PRIOR and len(MEMORY_PRIOR) == 79
       and len(set(WANT_IDS)) == 99,
-      "99 distinct IDs, the prior 98 unchanged, the topic entry appended last at 98")
+      "99 distinct IDs, the prior 98 unchanged, the topic entry appended at 98")
+TOPIC_PRIOR = list(WANT_IDS)
+GENERATION_GROUP = "generation-controlled local serving (one trusted parent over private pipes; read-only, no write route)"
+ROWS.append((GENERATION_GROUP, "noko.workflow.serve.generation",
+             "serve one saved run's receipt to a trusted parent under a controlled generation",
+             "noko workflow serve --generation G --runtime N --store ROOT",
+             ['noko workflow serve --generation 1 --runtime 7 --store "$ROOT" < "$CONTROL" > "$ACKS"'],
+             "binds 127.0.0.1 only; reads one saved run's confirmed receipt for each admitted request; never launches or writes",
+             "private ROOT; G a positive decimal the parent never reuses; private stdin and stdout pipes; 64-hex bearer as the first stdin line, then control lines; sessionStatus only",
+             'noko session status 7 --store "$ROOT" --output json; noko workflow serve --generation --help'))
+WANT_IDS = [r[1] for r in ROWS]
+check(len(TOPIC_PRIOR) == 99 and len(WANT_IDS) == 100 and WANT_IDS[:99] == TOPIC_PRIOR
+      and WANT_IDS[99] == "noko.workflow.serve.generation" and WANT_IDS[98] == "noko.topic"
+      and WANT_IDS[96:98] == ["noko.workflow.rerun", "noko.session.lineage"]
+      and WANT_IDS[:len(HANDOVER_PRIOR)] == HANDOVER_PRIOR and len(set(WANT_IDS)) == 100,
+      "100 distinct IDs, the prior 99 unchanged, generation serving appended last at 99")
 
 
 def block(row):

@@ -57,6 +57,13 @@ dispatch. Test discovery, launch, cancellation and answering through a
 loopback listener with separate profiles. Compare resulting state and
 diagnostics across CLI and GraphQL. Retire exact SDL equality.
 
+The first generation-aware entry is a separate opt-in mode for one trusted
+parent. It serves only the authorized read-only session status over a bound
+loopback listener. The parent allocates a strictly increasing generation and
+a fresh bearer for each launch, and control end of input revokes admission.
+The design is [noko-service-generation.md](noko-service-generation.md).
+No write route exists in it.
+
 Compare Riela design-docs/specs/design-rielaapp-web-server-http-transport.md
 lines 288 and 349. Expose credential readiness without revealing values.
 Test service restart after a failed configuration update.

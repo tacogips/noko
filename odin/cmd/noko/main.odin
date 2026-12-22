@@ -72,6 +72,9 @@ main :: proc() {
 		// A leading --runtime selects the one-read runtime host; its tail is
 		// validated there and invalid forms exit 2 before stdin or bind.
 		if len(args) >= 4 && args[3] == "--runtime" { os.exit(runtime_serve_main(args[3:])) }
+		// A leading --generation selects the generation-controlled local host. Its
+		// tail is validated there and invalid forms exit 2 before stdin or a bind.
+		if len(args) >= 4 && args[3] == "--generation" { os.exit(generation_serve_main(args[3:])) }
 		// A leading --session-diff selects the one-comparison host in its own branch.
 		if len(args) >= 4 && args[3] == "--session-diff" { os.exit(diff_serve_main(args[3:])) }
 		// A leading --control selects the one-mutation control host (R6). Its

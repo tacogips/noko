@@ -130,6 +130,8 @@ Operation :: enum u8 {
 	Session_Lineage,
 	// Local topic policy control and activity, appended after the lineage report: ordinal 98.
 	Topic,
+	// Generation-controlled local serving for a trusted parent, appended last: ordinal 99.
+	Serve_Generation,
 }
 
 Group :: enum u8 {
@@ -158,6 +160,7 @@ Group :: enum u8 {
 	Derive,
 	Lineage,
 	Topic,
+	Generation,
 }
 
 Effect :: enum u8 {
@@ -236,10 +239,11 @@ GROUP_TITLES := [Group]string {
 	.Memory   = "versioned durable memory (one private store directory; offline, no provider, nothing is ever deleted)",
 	.Family = "local child reservations (one parent call of one child under one private journal; no agent, no provider)",
 	.Handover = "local task handover (signed by caller-held keys; the CLI never sees a private key)",
-	.Events   = "local event ledger (one explicit private store; offline, explicit requests only, no schedule, network or run state)",
+	.Events  = "local event ledger (one explicit private store; offline, explicit requests only, no schedule, network or run state)",
 	.Derive  = "derived reruns (one settled run in a private store becomes a new linked run; the source is never changed)",
 	.Lineage  = "derived run lineage (read-only report of a saved derived run; no launch, no write)",
 	.Topic    = "local topic policy (one private store directory, one MainBot; offline, no provider, never launches)",
+	.Generation = "generation-controlled local serving (one trusted parent over private pipes; read-only, no write route)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -886,6 +890,13 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store, .Writes_Store}, effect_in = "each write edits topics.img in DIR once under the store lock; list, show and activity only read; never launches", grant = .Store_Write,
 		condition = "private DIR with mode 0700; explicit BOT and TOPIC; a write needs --profile local --target local --operation noko.topic.ACTION --write --expected R",
 		offline = `noko topic list --store "$DIR" --bot 42; noko topic --help`, limit = "titles up to 256 bytes, 32 topics, activity limit 1..32, one MainBot per DIR", result = .Json,
+	},
+	.Serve_Generation = {
+		op = .Serve_Generation, id = "noko.workflow.serve.generation", group = .Generation, label = "serve one saved run's receipt to a trusted parent under a controlled generation",
+		syntax = "noko workflow serve --generation G --runtime N --store ROOT", example = `noko workflow serve --generation 1 --runtime 7 --store "$ROOT" < "$CONTROL" > "$ACKS"`,
+		effect = {.Reads_Store, .Listens}, effect_in = "binds 127.0.0.1 only; reads one saved run's confirmed receipt for each admitted request; never launches or writes", grant = .Loopback,
+		condition = "private ROOT; G a positive decimal the parent never reuses; private stdin and stdout pipes; 64-hex bearer as the first stdin line, then control lines; sessionStatus only",
+		offline = `noko session status 7 --store "$ROOT" --output json; noko workflow serve --generation --help`, limit = "16 requests, 64 controls, 60 seconds, 64 KiB response", result = .Stream,
 	},
 }
 
