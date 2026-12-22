@@ -13,6 +13,7 @@ import "core:testing"
 import fr "../flowrun"
 import rs "../runstate"
 import st "../runstore"
+import sv "../sessionview"
 
 @(private="file")
 PARENT_DOC :: `{"format":"noko-local-v1","id":"parent","entryStepId":"a","nodes":[{"id":"lit","kind":"literal","text":"seed"},{"id":"p","kind":"pass"}],"steps":[{"id":"a","nodeId":"lit"},{"id":"b","nodeId":"p"},{"id":"c","nodeId":"p"}],"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b"}},{"fromStepId":"b","target":{"kind":"local","toStepId":"c"}}]}`
@@ -358,4 +359,111 @@ family_binding_pins_the_store_and_policy :: proc(t: ^testing.T) {
 	testing.expect(t, st.family_image_header_valid(rebound) && rebound.family.root.identity.policy != header.family.root.identity.policy)
 	testing.expect(t, header.family.child_policy != header.family.root.identity.policy)
 	testing.expect(t, rs.family_header_valid(header.family))
+}
+
+@(test)
+session_view_codes_follow_the_detecting_reason :: proc(t: ^testing.T) {
+	want := [?]struct{reason: st.Reason, code: sv.Code}{
+		{.None, .Ok}, {.Missing, .Missing}, {.Missing_Result, .Missing}, {.Incomplete, .Missing},
+		{.Corrupt, .Corrupt}, {.Bad_Result, .Corrupt}, {.Identity_Mismatch, .Mixed}, {.Stale, .Stale},
+		{.Policy, .Policy}, {.Unsupported, .Unsupported}, {.Limit, .Limit}, {.IO, .IO},
+		{.Invalid, .IO}, {.Busy, .IO}, {.Ownership_Lost, .Stale}, {.Frozen, .IO}, {.Cancelled, .IO}, {.Unknown_Commit, .IO},
+	}
+	for w in want {
+		testing.expectf(t, view_code(w.reason) == w.code, "%v maps to %v", w.reason, view_code(w.reason))
+	}
+	// Every reason has a code, so a new reason cannot fall through silently.
+	for r in st.Reason {
+		_ = view_code(r)
+	}
+}
+
+@(test)
+session_views_read_family_singleton_and_missing_stores :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fam_store(t, &tmpl)
+	c := new(Fam_Ctx)
+	defer free(c)
+	c.parent_doc, c.child_doc = PARENT_DOC, CHILD_OK_DOC
+	testing.expect(t, fam_run(c, {"run-child", "--store", root, "--run-id", "7", "parent", "child"}) == 0)
+	req, kind := parse_request("run", {"--store", root, "--run-id", "9", "parent"})
+	testing.expect(t, kind == .Ok)
+	out: Report
+	testing.expect(t, execute(req, fam_platform(c), context.allocator, &out) == 0)
+
+	// A consumed family answers the same rows as the CLI reader.
+	row, reason := family_read(root, 7)
+	testing.expect(t, reason == .None)
+	view, code := session_view_read(root, 7, .Family)
+	testing.expect(t, code == .Ok && view.family && view.id == 7 && view.revision == row.revision && view.terminal == "succeeded")
+	testing.expect(t, view.link == "consumed" && view.has_child && view.child_phase == "consumed" && view.child_ordinal == 1 && view.child_attempt == 2 && view.child_terminal == "succeeded")
+	result, result_code := session_view_read(root, 7, .Result)
+	testing.expect(t, result_code == .Ok && result == view)
+	// The singleton has no link and no child.
+	single, single_code := session_view_read(root, 9, .Family)
+	testing.expect(t, single_code == .Ok && !single.family && single.link == "" && !single.has_child && single.terminal == "succeeded")
+	// Progress never reads a family as monitored and an ordinary run is unmonitored.
+	_, progress_code := session_view_read(root, 9, .Progress)
+	testing.expect_value(t, progress_code, sv.Code.Unmonitored)
+	family_progress, family_progress_code := session_view_read(root, 7, .Progress)
+	testing.expect(t, family_progress_code != .Ok && family_progress_code != .Unmonitored && family_progress == Session_View{})
+	// A run that was never created is missing for every grant, with a zero view.
+	for grant in ([]sv.Grant{.Family, .Result, .Progress}) {
+		missing, missing_code := session_view_read(root, 99, grant)
+		testing.expectf(t, missing_code == .Missing && missing == Session_View{}, "grant %v: %v", grant, missing_code)
+	}
+	_, none_code := session_view_read(root, 7, .None)
+	testing.expect_value(t, none_code, sv.Code.Policy)
+	_, zero_code := session_view_read(root, 0, .Family)
+	testing.expect(t, zero_code != .Ok)
+	// Reading does not change the answer. The reads are side-effect free.
+	again, again_code := session_view_read(root, 7, .Family)
+	testing.expect(t, again_code == .Ok && again == view)
+
+	// A removed receipt is missing for the singleton and never repaired by reading.
+	dir := strings.concatenate({root, "/h-0000000000000009"}, context.temp_allocator)
+	path := strings.clone_to_cstring(strings.concatenate({dir, "/receipt"}, context.temp_allocator), context.temp_allocator)
+	testing.expect(t, posix.unlink(path) == .OK)
+	for grant in ([]sv.Grant{.Family, .Result, .Progress}) {
+		_, broken_code := session_view_read(root, 9, grant)
+		testing.expectf(t, broken_code == .Missing, "grant %v: %v", grant, broken_code)
+	}
+	after: posix.stat_t
+	testing.expect(t, posix.stat(path, &after) != .OK)
+}
+
+@(test)
+session_views_report_the_damaged_family_file :: proc(t: ^testing.T) {
+	Damage :: enum {Absent, Symlink, Truncated}
+	want := [Damage]sv.Code{.Absent = .Missing, .Symlink = .Policy, .Truncated = .Corrupt}
+	names := [2]string{FAMILY_FILE_BINDING, FAMILY_FILE_RECEIPT}
+	for file in names {
+		for damage in Damage {
+			tmpl: [posix.PATH_MAX + 1]u8
+			root := fam_store(t, &tmpl)
+			c := new(Fam_Ctx)
+			defer free(c)
+			c.parent_doc, c.child_doc = PARENT_DOC, CHILD_OK_DOC
+			testing.expect(t, fam_run(c, {"run-child", "--store", root, "--run-id", "7", "parent", "child"}) == 0)
+			path := strings.concatenate({root, "/h-0000000000000007/", file}, context.temp_allocator)
+			cpath := strings.clone_to_cstring(path, context.temp_allocator)
+			switch damage {
+			case .Absent:
+				testing.expect(t, posix.unlink(cpath) == .OK)
+			case .Symlink:
+				// A link is refused whether or not its target exists.
+				testing.expect(t, posix.unlink(cpath) == .OK)
+				testing.expect(t, posix.symlink("absent-target", cpath) == .OK)
+			case .Truncated:
+				fd := posix.open(cpath, {.WRONLY})
+				testing.expect(t, fd >= 0)
+				testing.expect(t, posix.ftruncate(fd, 1) == .OK)
+				posix.close(fd)
+			}
+			for grant in ([]sv.Grant{.Family, .Result}) {
+				view, code := session_view_read(root, 7, grant)
+				testing.expectf(t, code == want[damage] && view == Session_View{}, "%s %v: %v", file, damage, code)
+			}
+		}
+	}
 }

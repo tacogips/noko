@@ -178,7 +178,7 @@ session_read :: proc(root: string, id: u64) -> (projection: Receipt_Data, reason
 // The one confirmed read. The optional observer is private and synchronous. It
 // sees each validated frame and its data counts only when this returns None.
 @(private)
-session_read_observed :: proc(root: string, id: u64, observe: st.Observer, observe_ctx: rawptr) -> (projection: Receipt_Data, reason: st.Reason) {
+session_read_observed :: proc(root: string, id: u64, observe: st.Observer, observe_ctx: rawptr, typed := false) -> (projection: Receipt_Data, reason: st.Reason) {
  if id == 0 {return {}, .Invalid}
  root_fd, device, _, rr := walk_root(root)
  if rr != .None {return {}, rr}
@@ -206,6 +206,13 @@ session_read_observed :: proc(root: string, id: u64, observe: st.Observer, obser
  header := info.header
  selected, summary, status := st.committed(root_fd, id, session_read_final_check, &check, observe, observe_ctx)
  if status.reason != .None {return {}, status.reason}
- if !session_stream_matches(selected, summary, header, receipt) {return {}, .Bad_Result}
+ if !session_stream_matches(selected, summary, header, receipt) {
+  if typed {
+   // Distinct reasons for the read-only session views. The CLI collapses both.
+   if selected != header || summary.identity != header.identity {return {}, .Identity_Mismatch}
+   if summary.revision > receipt.revision {return {}, .Stale}
+  }
+  return {}, .Bad_Result
+ }
  return receipt, .None
 }

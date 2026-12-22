@@ -844,7 +844,7 @@ family_read :: proc(root: string, id: u64) -> (row: Family_Row, reason: st.Reaso
 }
 
 @(private)
-family_read_open :: proc(root_fd: i32, device, inode: u64, root: string, id: u64) -> (row: Family_Row, reason: st.Reason) {
+family_read_open :: proc(root_fd: i32, device, inode: u64, root: string, id: u64, typed := false) -> (row: Family_Row, reason: st.Reason) {
 	name: [18]u8
 	copy(name[:2], "h-")
 	hex := id_hex(id)
@@ -856,11 +856,13 @@ family_read_open :: proc(root_fd: i32, device, inode: u64, root: string, id: u64
 		close_fd(check.host)
 	}
 	host, host_reason := open_named_dir(root_fd, check.host_name)
+	open_reason := host_reason // the first failed open, kept for the typed views
 	if host_reason == .None {
 		check.host = host
 		bfd, br := session_open_file(host, FAMILY_FILE_BINDING, device, check.binding_bytes[:])
 		rfd, rr := session_open_file(host, FAMILY_FILE_RECEIPT, device, check.receipt_bytes[:])
 		check.binding, check.receipt = bfd, rfd
+		open_reason = br if br != .None else rr
 		if br == .None && rr == .None {
 			_, _, _, check.binding_size, _, _, _ = fd_meta(bfd)
 			_, _, _, check.receipt_size, _, _, _ = fd_meta(rfd)
@@ -868,11 +870,21 @@ family_read_open :: proc(root_fd: i32, device, inode: u64, root: string, id: u64
 		}
 	}
 	header, head, status := st.family_committed(root_fd, id, family_read_final_check, &check)
-	if status.reason != .None {return {}, status.reason}
+	if status.reason != .None {
+		// Without both pins the final check refuses with Ownership_Lost. The
+		// typed views report the failed open instead. The CLI is unchanged.
+		if typed && status.reason == .Ownership_Lost && !check.have && open_reason != .None {return {}, open_reason}
+		return {}, status.reason
+	}
 	receipt, receipt_ok := decode_family_receipt(check.receipt_bytes[:])
 	bound, bound_reason := st.decode_family_header(check.binding_bytes[:])
 	if !check.have || !receipt_ok || bound_reason != .None || bound != header || receipt.binding != check.binding_bytes {return {}, .Bad_Result}
 	if header.pins.device != device || header.pins.inode != inode || !st.family_image_header_valid(header) {return {}, .Bad_Result}
+	if typed {
+		// Distinct reasons for the read-only session views. The CLI collapses both.
+		if head.summary.identity != header.family.root.identity {return {}, .Identity_Mismatch}
+		if receipt.revision < head.summary.revision {return {}, .Stale}
+	}
 	if receipt.revision != head.summary.revision || receipt.chain != head.summary.digest ||
 	   receipt.terminal != head.summary.terminal || receipt.phase != head.link.phase ||
 	   head.summary.identity != header.family.root.identity {

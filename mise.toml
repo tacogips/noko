@@ -48,7 +48,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:windows", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:answer-cross", "verify:graphql-work-detail", "verify:plan-questions", "verify:event-occurrence"]
+depends = ["verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "test:model-switch", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "test:launch-profiles", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:run-wait", "verify:durable-routes", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:windows", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:durable-plan", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:run-progress", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:answer-cross", "verify:graphql-work-detail", "verify:plan-questions", "verify:event-occurrence", "verify:graphql-session-views"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -1676,4 +1676,63 @@ shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 python -B odin/occurrence/check.py
+'''
+
+[tasks."verify:graphql-session-views"]
+description = "Verify noko workflow serve --session-views: sessionview boundaries, Lean induction, Quint witnesses with production replay and targeted mutants, public import probes, native reader and host tests, an external consumer, and real loopback acceptance against checked and optimized executables"
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+# Existing owners before the change set is exercised, new entries after creation.
+python -B "$deps" odin/runhost --forbid odin/flowapi --forbid vendor/odin-graphql --forbid odin/eventquery --forbid odin/modelquery
+python -B "$deps" odin/cmd/noko --require odin/sessionview --require odin/runhost --require odin/runtimesession --require odin/flowapi --require odin/operator
+python -B "$deps" odin/sessionview --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd --forbid odin/flowapi --forbid odin/operator --forbid odin/runtimesession --forbid vendor/odin-graphql
+python -B "$deps" odin/runhost --require odin/sessionview --forbid odin/flowapi --forbid vendor/odin-graphql
+work="$RAVEN_RUN_DIR"
+.raven/raven lean prove odin/sessionview/proofs/GraphqlSessionViews.lean
+.raven/raven quint check odin/sessionview/graphql_session_views.qnt
+quint run odin/sessionview/graphql_session_views.qnt --main=graphql_session_views --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
+quint test odin/sessionview/graphql_session_views.qnt --main=graphql_session_views --match='Test$' --backend rust --seed=12345
+# Public import boundary: the view surface compiles, every internal name is refused.
+odin build tests/graphql_session_views/probe_ok -vet -o:none -out:"$work/views-probe-ok"
+if odin build tests/graphql_session_views/probe_private -vet -o:none -max-error-count:20 -out:"$work/views-probe-private" > "$work/views-probe-private.log" 2>&1; then
+  echo "private probe compiled"; exit 1
+fi
+for name in family_view_of family_view_read progress_view_read progress_manifest_bytes session_stream_reason observe_progress progress_load_chain progress_restore_head Progress_Ctx Progress_State; do
+  grep -q "'$name' is not exported by 'runhost'" "$work/views-probe-private.log"
+done
+package="$(pwd -P)/odin/runhost"
+for mode in none speed; do
+  out=$(odin test odin/sessionview -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/sessionview-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 4 tests"
+  # The real reader over real private stores, with an exact count so a renamed test cannot pass silently.
+  fixture=$(mktemp -d "$work/views-fixture.XXXXXXXX")
+  mkdir "$fixture/.raven"
+  out=$(cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES=runhost.session_view_codes_follow_the_detecting_reason,runhost.session_views_read_family_singleton_and_missing_stores,runhost.session_views_report_the_damaged_family_file -out:"$work/views-runhost-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 3 tests"
+  names=main.views_parse_accepts_only_the_exact_forms,main.views_help_matches_the_independent_oracle,main.views_family_projects_singleton_and_child_rows,main.views_result_status_is_receipt_only,main.views_progress_reports_engine_only_when_present,main.views_typed_refusals_publish_only_code_and_null_view,main.views_rejected_requests_perform_no_read,main.views_aliases_convey_no_rights_and_variables_are_refused,main.views_foreign_principal_and_missing_identity_perform_no_read,main.views_altered_tuple_is_refused_before_any_read,main.views_at_most_one_read_per_session,main.views_allocation_failure_never_publishes_a_view,main.views_limits_allow_exactly_one_root_field,main.views_failed_settlement_publishes_nothing
+  out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/views-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 14 tests"
+  mkdir -p "$work/views-$mode"
+  odin build odin/cmd/noko -vet -vet-packages:main,operator,runtimesession,sessionview -o:"$mode" -out:"$work/views-$mode/noko"
+done
+python -B "$deps" odin/sessionview/replay --require odin/sessionview --require odin/runtimesession --require vendor/raven/quint-odin --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd
+# runtimesession reaches odin-graphql through flowapi, so the replay closure carries it transitively.
+odin build odin/sessionview/replay -vet -vet-packages:main,sessionview -out:"$work/views-replay"
+for mutant in subject identity run operation stale secondread failsettle; do
+  odin build odin/sessionview/replay -vet -vet-packages:main,sessionview -define:VIEWS_MUTANT="$mutant" -out:"$work/views-replay-$mutant"
+done
+quint test odin/sessionview/graphql_session_views.qnt --main=graphql_session_views --match='^(familySuccess|resultSuccess|progressSuccess|foreignField|foreignSubject|changedTuple|mutationDenied|foreignIdentity|skippedRoot|missingRefusal|corruptRefusal|mixedRefusal|staleRefusal|unmonitoredRefusal|policyRefusal|unsupportedRefusal|limitRefusal|ioRefusal|failedSettlement|interruptedGrant)Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
+python -B odin/sessionview/tests/replay_mutants.py "$work"
+odin build tests/graphql_session_views/consumer -vet -o:speed -out:"$work/graphql-session-views-consumer"
+"$work/graphql-session-views-consumer"
+python -B tests/graphql_session_views/check.py "$work/views-none/noko" "$work/views-speed/noko"
+# Existing owners again after the run.
+python -B "$deps" odin/runhost --forbid odin/flowapi --forbid vendor/odin-graphql --forbid odin/eventquery --forbid odin/modelquery
+python -B "$deps" odin/cmd/noko --require odin/sessionview --require odin/runhost --require odin/runtimesession --require odin/flowapi --require odin/operator
 '''
