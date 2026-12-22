@@ -34,6 +34,14 @@ admit_code_text :: proc(c: fpl.Code) -> string {
 	return "invalid_plan"
 }
 
+// Checked front-end compile and admission for the durable window mode, with no
+// bindings. The diagnostic is returned unchanged. The caller owns a successful
+// plan.
+@(private)
+admit_checked_plan :: proc(source: []u8, agent_cap: bool, a: mem.Allocator) -> (fpl.Plan, fpl.Diagnostic) {
+	return ph.open_checked(source, nil, ph.local_caps(agent_cap), a)
+}
+
 // agent is the validated consent bit. Reopen passes true because launch
 // authority is checked separately against the sealed grant or manifest.
 @(private)

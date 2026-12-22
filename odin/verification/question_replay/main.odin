@@ -13,7 +13,7 @@ import local "../../flowplan/local"
 import fr "../../flowrun"
 import ph "../../planhost"
 import rs "../../runstate"
-import runhost ".."
+import runhost "../../runhost"
 
 HEAD :: `"id":"wait","entryStepId":"start",
 "nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"ag","kind":"agent"},{"id":"cp","kind":"pass"}],

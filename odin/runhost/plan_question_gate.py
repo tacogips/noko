@@ -101,7 +101,7 @@ def stage_quint():
 
 
 def build(tree, out, mode):
-    return ["odin", "build", tree / "odin" / "runhost" / "question_replay", "-vet", f"-o:{mode}", f"-out:{out}"]
+    return ["odin", "build", tree / "odin" / "verification" / "question_replay", "-vet", f"-o:{mode}", f"-out:{out}"]
 
 
 def replay(name, binary, traces):

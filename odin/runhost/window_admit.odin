@@ -20,7 +20,6 @@ package runhost
 import fp "../flowplan"
 import local "../flowplan/local"
 import fr "../flowrun"
-import ph "../planhost"
 import rs "../runstate"
 import st "../runstore"
 import "core:mem"
@@ -227,7 +226,7 @@ window_projection_ok :: proc(pin: ^Window_Pin) -> bool {
 // builds the owner and the projection. No bindings, so plan defaults only. A
 // failure returns a zero pin with nothing left allocated.
 window_pin_open :: proc(source: []u8, agent_cap: bool, a: mem.Allocator) -> (pin: Window_Pin, code: fr.Code) {
-	plan, d := ph.open_checked(source, nil, ph.local_caps(agent_cap), a)
+	plan, d := admit_checked_plan(source, agent_cap, a)
 	if d.code != .None {
 		return {}, window_plan_code(d.code)
 	}
