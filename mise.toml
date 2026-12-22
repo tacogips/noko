@@ -261,6 +261,7 @@ deps=.agents/skills/odin-package-design/scripts/deps.py
 python "$deps" odin/operator --forbid odin/aicli --forbid odin/adapter --forbid odin/cliargs --forbid odin/pdfcli --forbid odin/flowgraph --forbid odin/flowapi --forbid odin/flowrun --forbid odin/runhost --forbid odin/planhost --forbid odin/tui --forbid vendor
 python "$deps" tests/operator_consumer --require odin/operator --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost --forbid odin/tui --forbid vendor
 python "$deps" odin/cmd/noko --require odin/operator
+python "$deps" odin/operator/replay --require odin/operator --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost --forbid odin/tui --forbid vendor
 python "$deps" odin/catalog/clispec --forbid odin/aicli --forbid odin/adapter --forbid odin/flowapi --forbid odin/flowrun --forbid odin/runhost --forbid odin/planhost --forbid odin/tui --forbid vendor
 work="$RAVEN_RUN_DIR"
 .raven/raven lean prove odin/operator/proofs/Operator.lean
@@ -271,6 +272,12 @@ for mode in none speed; do
   "$work/consumer-$mode"
 done
 python -B odin/operator/tests/check.py .raven/bin/noko
+# The same discovery contract against a checked (debug) executable, so both modes
+# print identical bytes for root help, every host help route and early rejection.
+odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,searchcli,workcli,workplan,workview,quotacli -o:none -out:"$work/noko-none"
+python -B odin/operator/tests/check.py "$work/noko-none"
+# Quint model of lookup and selection, production replay and targeted mutants.
+python -B odin/operator/tests/quint_check.py
 # The shipped binary carries Hako's pinned SQLite, and every advertised
 # catalog example runs against a private fixture through the real CLI.
 python -B odin/catalog/check_link.py .raven/bin/noko

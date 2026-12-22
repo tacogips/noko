@@ -112,6 +112,13 @@ WANT :: [?]string {
 	"noko.topic",
 	"noko.workflow.serve.generation",
 	"noko.events.occurrence",
+	"noko.workflow.serve.session-diff",
+	"noko.workflow.serve.runtime.events",
+	"noko.workflow.serve.runtime.models",
+	"noko.workflow.serve.control.cancel",
+	"noko.workflow.serve.control.resume",
+	"noko.workflow.serve.control.continue",
+	"noko.workflow.continue",
 }
 
 // Pinned ordinals: the document operations keep 68 and 69; runtime is 70,
@@ -119,7 +126,8 @@ WANT :: [?]string {
 // session diff is 75, Git finalization is 76 and 77, memory is 78, the four family entries
 // are 79 to 82, the eight signed handover entries are 83 to 90, the five event ledger
 // leaves are 91 to 95, workflow rerun is 96, session lineage is 97, topic is 98, serve
-// generation is 99 and the event occurrence leaf is 100, last.
+// generation is 99 and the event occurrence leaf is 100. The installed loopback hosts and
+// local continue are 101 to 107, last. The total is 108.
 DOCUMENT_BASE :: 68
 EVENTS_ORDINAL :: HANDOVER_ORDINAL + HANDOVER_COUNT
 EVENTS_COUNT :: 5
@@ -139,13 +147,16 @@ HANDOVER_COUNT :: 8
 // Derived rerun and lineage follow the event ledger leaves, last.
 RERUN_ORDINAL :: EVENTS_ORDINAL + EVENTS_COUNT
 LINEAGE_ORDINAL :: RERUN_ORDINAL + 1
-// Local topic policy control follows the lineage report at 98, last.
+// Local topic policy control follows the lineage report at 98.
 TOPIC_ORDINAL :: LINEAGE_ORDINAL + 1
 TOPIC_COUNT :: 1
 // Generation-controlled serving is appended after the topic entry at 99.
 GENERATION_ORDINAL :: TOPIC_ORDINAL + TOPIC_COUNT
-// The event occurrence leaf is appended after generation serving at 100, last.
+// The event occurrence leaf is appended after generation serving at 100.
 OCCURRENCE_ORDINAL :: GENERATION_ORDINAL + 1
+// Installed loopback hosts and local continue are appended last at 101 to 107.
+SERVE_ORDINAL :: 101
+TOTAL_COUNT :: 108
 
 // The fourteen catalog verbs, written here independently of the registry.
 CATALOG_VERBS :: [14]string{"init", "import", "update", "restore", "delete", "list", "versions", "show", "export", "compare", "receipt", "inspect", "validate", "run"}
@@ -231,7 +242,7 @@ main :: proc() {
 	expect(operator.group_title(.Work_Service) == "local work list over loopback GraphQL", "work service group title")
 	q, q_ok := operator.at(QUOTA_ORDINAL)
 	expect(q_ok && q.id == "noko.ai.quota" && q.group == .Quota && q.grant == .None && int(q.op) == QUOTA_ORDINAL, "quota entry at %d", QUOTA_ORDINAL)
-	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == OCCURRENCE_ORDINAL + 1,"quota ID is not at its pinned ordinal")
+	expect(want[QUOTA_ORDINAL] == "noko.ai.quota" && len(want) == TOTAL_COUNT, "quota ID is not at its pinned ordinal")
 	res, res_ok := operator.at(RESULT_ORDINAL)
 	expect(res_ok && res.id == "noko.session.result" && res.group == .Export && res.grant == .None && res.effect == {.Reads_Store} && int(res.op) == RESULT_ORDINAL, "result export entry")
 	expect(want[RESULT_ORDINAL] == "noko.session.result", "result export is not at its pinned ordinal")
@@ -240,19 +251,19 @@ main :: proc() {
 	diff, diff_ok := operator.at(DIFF_ORDINAL)
 	expect(diff_ok && diff.id == "noko.session.diff" && diff.group == .Compare && diff.grant == .None, "diff entry at %d", DIFF_ORDINAL)
 	expect(diff_ok && diff.effect == {.Reads_Store} && int(diff.op) == DIFF_ORDINAL, "diff effects or ordinal")
-	expect(want[DIFF_ORDINAL] == "noko.session.diff" && len(want) == OCCURRENCE_ORDINAL + 1,"diff ID is not at its pinned ordinal")
+	expect(want[DIFF_ORDINAL] == "noko.session.diff" && len(want) == TOTAL_COUNT, "diff ID is not at its pinned ordinal")
 	expect(want[EVENTS_ORDINAL - 1] == "noko.work.handover-show" && want[HANDOVER_ORDINAL] == "noko.work.assign", "handover IDs do not precede the events leaves")
 	expect(want[RERUN_ORDINAL - 1] == "noko.events.ack", "events leaves do not precede rerun")
 	expect(want[GENERATION_ORDINAL - 1] == "noko.topic" && GENERATION_ORDINAL == 99, "topic does not directly precede generation serving")
 	gen, gen_ok := operator.at(GENERATION_ORDINAL)
 	expect(gen_ok && gen.id == "noko.workflow.serve.generation" && gen.group == .Generation && gen.grant == .Loopback, "generation entry at %d", GENERATION_ORDINAL)
-	expect(gen_ok && gen.effect == {.Reads_Store, .Listens} && int(gen.op) == GENERATION_ORDINAL && want[len(want) - 2] == gen.id,"generation effects, ordinal or position")
+	expect(gen_ok && gen.effect == {.Reads_Store, .Listens} && int(gen.op) == GENERATION_ORDINAL && want[SERVE_ORDINAL - 2] == gen.id, "generation effects, ordinal or position")
 	for i in 0 ..< HANDOVER_COUNT {
 		he, hok := operator.at(HANDOVER_ORDINAL + i)
 		expect(hok && he.id == want[HANDOVER_ORDINAL + i] && he.group == .Handover && int(he.op) == HANDOVER_ORDINAL + i, "handover entry %d", i)
 		expect(hok && (he.grant == .Store_Write) == (i < HANDOVER_COUNT - 1) && (.Writes_Store in he.effect) == (i < HANDOVER_COUNT - 1), "handover grant %d", i)
 	}
-	expect(want[len(want) - 1] == "noko.events.occurrence", "the occurrence leaf is not last")
+	expect(want[SERVE_ORDINAL - 1] == "noko.events.occurrence", "the occurrence leaf does not directly precede the serve entries")
 	oc, oc_ok := operator.at(OCCURRENCE_ORDINAL)
 	expect(oc_ok && oc.id == want[OCCURRENCE_ORDINAL] && oc.group == .Events && int(oc.op) == OCCURRENCE_ORDINAL, "occurrence leaf at %d", OCCURRENCE_ORDINAL)
 	expect(oc_ok && oc.grant == .Store_Write && OCCURRENCE_ORDINAL == 100, "occurrence grant or ordinal")
@@ -267,7 +278,7 @@ main :: proc() {
 	expect(rerun_ok && rerun.effect == {.Reads_Store, .Writes_Store, .Launches} && want[RERUN_ORDINAL] == rerun.id, "rerun effects or ordinal")
 	lineage, lineage_ok := operator.at(LINEAGE_ORDINAL)
 	expect(lineage_ok && lineage.id == "noko.session.lineage" && lineage.group == .Lineage && lineage.grant == .None && int(lineage.op) == LINEAGE_ORDINAL, "lineage entry at %d", LINEAGE_ORDINAL)
-	expect(lineage_ok && lineage.effect == {.Reads_Store} && want[LINEAGE_ORDINAL] == lineage.id && want[TOPIC_ORDINAL - 1] == lineage.id && len(want) == OCCURRENCE_ORDINAL + 1,"lineage effects or position")
+	expect(lineage_ok && lineage.effect == {.Reads_Store} && want[LINEAGE_ORDINAL] == lineage.id && want[TOPIC_ORDINAL - 1] == lineage.id && LINEAGE_ORDINAL == 97 && len(want) == TOTAL_COUNT, "lineage effects or position")
 	expect(operator.group_title(.Compare) == "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)", "compare group title")
 	gf, gf_ok := operator.at(GIT_FINALIZE_ORDINAL)
 	expect(gf_ok && gf.id == "noko.workflow.git-finalize" && gf.group == .Git_Final && gf.grant == .Store_Write && int(gf.op) == GIT_FINALIZE_ORDINAL, "git finalize entry at %d", GIT_FINALIZE_ORDINAL)
@@ -288,10 +299,40 @@ main :: proc() {
 	te, tok := operator.at(TOPIC_ORDINAL)
 	expect(tok && te.id == "noko.topic" && te.group == .Topic && int(te.op) == TOPIC_ORDINAL, "topic entry at %d", TOPIC_ORDINAL)
 	expect(tok && te.effect == {.Reads_Store, .Writes_Store} && te.grant == .Store_Write, "topic effects and grant")
-	expect(want[len(want) - 3] == "noko.topic" && TOPIC_ORDINAL == 98, "topic is not directly before generation serving")
+	expect(want[SERVE_ORDINAL - 3] == "noko.topic" && TOPIC_ORDINAL == 98, "topic is not directly before generation serving")
 	expect(operator.group_title(.Generation) == "generation-controlled local serving (one trusted parent over private pipes; read-only, no write route)", "generation group title")
 	expect(operator.group_title(.Topic) == "local topic policy (one private store directory, one MainBot; offline, no provider, never launches)", "topic group title")
 	expect(operator.group_title(.Runtime) == "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)", "runtime group title")
+	expect(operator.count() == TOTAL_COUNT && SERVE_ORDINAL == OCCURRENCE_ORDINAL + 1 && SERVE_ORDINAL == 101, "total %d", operator.count())
+	expect(want[SERVE_ORDINAL + 6] == "noko.workflow.continue" && want[TOTAL_COUNT - 1] == "noko.workflow.continue", "last ID")
+	for id, i in want {
+		for other in want[i + 1:] {
+			expect(id != other, "duplicate %q", id)
+		}
+	}
+	Serve_Row :: struct {
+		group:  operator.Group,
+		effect: operator.Effects,
+		grant:  operator.Grant,
+		result: operator.Result,
+		syntax: string,
+	}
+	rows := [7]Serve_Row {
+		{.Serve_Compare, {.Reads_Store, .Listens}, .Loopback, .Stream, "noko workflow serve --session-diff LEFT RIGHT --store ROOT --once"},
+		{.Serve_Read, {.Reads_Store, .Listens}, .Loopback, .Stream, "noko workflow serve --runtime N --store ROOT --once --events"},
+		{.Serve_Read, {.Reads_Store, .Listens}, .Loopback, .Stream, "noko workflow serve --runtime N --store ROOT --once --models"},
+		{.Serve_Control, {.Reads_Store, .Writes_Store, .Listens}, .Loopback_Write, .Stream, "noko workflow serve --control ID --store ROOT --once --allow cancel --if-revision R"},
+		{.Serve_Control, {.Reads_Store, .Writes_Store, .Launches, .Listens}, .Loopback_Store_Launch, .Stream, "noko workflow serve --control ID --store ROOT --once --allow resume --if-revision R [GRANT]"},
+		{.Serve_Control, {.Reads_Store, .Writes_Store, .Launches, .Listens}, .Loopback_Store_Launch, .Stream, "noko workflow serve --control ID --store ROOT --once --allow continue --if-revision R --question-id Q GRANT"},
+		{.Continue, {.Reads_Store, .Writes_Store, .Launches}, .Store_Launch, .Report, "noko workflow continue --store ROOT --run-id ID --question-id Q --if-revision R --answer true|false GRANT"},
+	}
+	for row, i in rows {
+		se, se_ok := operator.at(SERVE_ORDINAL + i)
+		expect(se_ok && se.id == want[SERVE_ORDINAL + i] && int(se.op) == SERVE_ORDINAL + i, "serve entry %d", i)
+		expect(se_ok && se.group == row.group && se.effect == row.effect && se.grant == row.grant && se.result == row.result && se.syntax == row.syntax, "serve entry %d fields", i)
+		expect(se_ok && .Network not_in se.effect && strings.contains(se.offline, "--help"), "serve entry %d offline", i)
+	}
+	expect(operator.group_title(.Continue) == "local answer and resume (one parked question of one saved run; the answer is consumed once)", "continue group title")
 	size := operator.root_size()
 	expect(size > 0 && size <= ROOT_LIMIT, "root index %d bytes exceeds %d", size, ROOT_LIMIT)
 	buf := make([]u8, size)

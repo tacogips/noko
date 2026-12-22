@@ -130,10 +130,18 @@ Operation :: enum u8 {
 	Session_Lineage,
 	// Local topic policy control and activity, appended after the lineage report: ordinal 98.
 	Topic,
-	// Generation-controlled local serving for a trusted parent, appended last: ordinal 99.
+	// Generation-controlled local serving for a trusted parent, appended after the topic entry: ordinal 99.
 	Serve_Generation,
-	// One-shot occurrence inspection and acceptance, appended last: ordinal 100.
+	// One-shot occurrence inspection and acceptance, appended after generation serving: ordinal 100.
 	Events_Occurrence,
+	// Installed loopback hosts and local continuation, appended last: ordinals 101 to 107.
+	Serve_Session_Diff,
+	Serve_Runtime_Events,
+	Serve_Runtime_Models,
+	Serve_Control_Cancel,
+	Serve_Control_Resume,
+	Serve_Control_Continue,
+	Workflow_Continue,
 }
 
 Group :: enum u8 {
@@ -163,6 +171,10 @@ Group :: enum u8 {
 	Lineage,
 	Topic,
 	Generation,
+	Serve_Compare,
+	Serve_Read,
+	Serve_Control,
+	Continue,
 }
 
 Effect :: enum u8 {
@@ -185,6 +197,8 @@ Grant :: enum u8 {
 	Loopback,
 	Profile_Write,
 	Read_Directory,
+	Loopback_Write,
+	Loopback_Store_Launch,
 }
 
 Result :: enum u8 {
@@ -246,6 +260,10 @@ GROUP_TITLES := [Group]string {
 	.Lineage  = "derived run lineage (read-only report of a saved derived run; no launch, no write)",
 	.Topic    = "local topic policy (one private store directory, one MainBot; offline, no provider, never launches)",
 	.Generation = "generation-controlled local serving (one trusted parent over private pipes; read-only, no write route)",
+	.Serve_Compare = "local session comparison host (one loopback GraphQL read of two saved runs; no launch, no write)",
+	.Serve_Read = "local session read hosts (one loopback GraphQL event page or model read of one saved run; no launch, no write)",
+	.Serve_Control = "local workflow control hosts (one loopback GraphQL mutation of one saved run; each verb needs its own consent)",
+	.Continue = "local answer and resume (one parked question of one saved run; the answer is consumed once)",
 }
 
 // Shared catalog fields. CAT is defined once in the index key.
@@ -920,6 +938,55 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store, .Writes_Store}, effect_in = "reads the ledger; with --accept stores one pending event for the latest due second and binds the source routine.ID; never delivers, starts a workflow or reads a clock",
 		grant = .Store_Write, condition = "private ROOT; the caller supplies the instant, instance, routine, next cursor and overlap counts; accept only after inspecting the same arguments",
 		offline = "itself without --accept; noko events replay --store \"$ROOT\" --instance demo --source routine.report --event at.20240229T120000Z", limit = "expression 1024 bytes, zone 255 bytes, latest match within nine years and at most 3600 seconds old", result = .Json,
+	},
+	.Serve_Session_Diff = {
+		op = .Serve_Session_Diff, id = "noko.workflow.serve.session-diff", group = .Serve_Compare, label = "serve one comparison of two saved runs over loopback GraphQL",
+		syntax = "noko workflow serve --session-diff LEFT RIGHT --store ROOT --once", example = `noko workflow serve --session-diff 7 8 --store "$ROOT" --once < "$TOKEN"`,
+		effect = {.Reads_Store, .Listens}, effect_in = "binds 127.0.0.1 only; reads two saved runs once, equal ids allowed; never launches, writes or repairs",
+		grant = .Loopback, condition = "private ROOT; LEFT and RIGHT fixed at launch; 64-hex token on stdin, bearer on the one request; sessionDiff only, no arguments or aliases; bounds 60 seconds, 8 KiB document, 512 entries, 16384 nodes, 512 KiB response",
+		offline = `noko session diff 7 8 --store "$ROOT" --output json; noko workflow serve --session-diff --help`, limit = "one request, 60 seconds, 8 KiB document, 512 entries, 16384 nodes, 512 KiB response", result = .Stream,
+	},
+	.Serve_Runtime_Events = {
+		op = .Serve_Runtime_Events, id = "noko.workflow.serve.runtime.events", group = .Serve_Read, label = "serve one page of confirmed session events over loopback GraphQL",
+		syntax = "noko workflow serve --runtime N --store ROOT --once --events", example = `noko workflow serve --runtime 7 --store "$ROOT" --once --events < "$TOKEN"`,
+		effect = {.Reads_Store, .Listens}, effect_in = "binds 127.0.0.1 only; reads one committed page of the journal once; never launches or writes",
+		grant = .Loopback, condition = "private ROOT; 64-hex token on stdin, bearer on the one request; sessionEvents only, replaces sessionStatus; after 0 to 4096 default 0, limit 1 to 64 default 32, 8 KiB document, 64 KiB response",
+		offline = `noko session events 7 --store "$ROOT"; noko workflow serve --runtime --help`, limit = "one request, 60 seconds, 8 KiB document, after 0 to 4096 default 0, limit 1 to 64 default 32, 64 KiB response", result = .Stream,
+	},
+	.Serve_Runtime_Models = {
+		op = .Serve_Runtime_Models, id = "noko.workflow.serve.runtime.models", group = .Serve_Read, label = "serve the sealed model choices of one saved run over loopback GraphQL",
+		syntax = "noko workflow serve --runtime N --store ROOT --once --models", example = `noko workflow serve --runtime 7 --store "$ROOT" --once --models < "$TOKEN"`,
+		effect = {.Reads_Store, .Listens}, effect_in = "binds 127.0.0.1 only; reads sealed choices once, no paths or digests; never probes a provider, launches or writes",
+		grant = .Loopback, condition = "private ROOT; 64-hex token on stdin, bearer on the one request; sessionModels only, no arguments, replaces sessionStatus; 8 KiB document, 64 KiB response",
+		offline = `noko workflow model inspect --store "$ROOT" --run-id 7; noko workflow serve --runtime --help`, limit = "one request, 60 seconds, 8 KiB document, 64 KiB response", result = .Stream,
+	},
+	.Serve_Control_Cancel = {
+		op = .Serve_Control_Cancel, id = "noko.workflow.serve.control.cancel", group = .Serve_Control, label = "serve one confirmed cancellation request over loopback GraphQL",
+		syntax = "noko workflow serve --control ID --store ROOT --once --allow cancel --if-revision R", example = `noko workflow serve --control 7 --store "$ROOT" --once --allow cancel --if-revision 3 < "$TOKEN"`,
+		effect = {.Reads_Store, .Writes_Store, .Listens}, effect_in = "binds 127.0.0.1 only; records one cancellation request in the store if the revision matches; never launches",
+		grant = .Loopback_Write, condition = "private ROOT; revision R matches the owned head and the mutation ifRevision; no launch grant; 64-hex token on stdin, bearer on the one request; workflowCancel only; R 1 to 4096, 8 KiB document, 64 KiB response",
+		offline = `noko workflow status --store "$ROOT" --run-id 7; noko workflow serve --control --help`, limit = "one request, 60 seconds, 8 KiB document, R 1 to 4096, 64 KiB response", result = .Stream,
+	},
+	.Serve_Control_Resume = {
+		op = .Serve_Control_Resume, id = "noko.workflow.serve.control.resume", group = .Serve_Control, label = "serve one confirmed resume request over loopback GraphQL",
+		syntax = "noko workflow serve --control ID --store ROOT --once --allow resume --if-revision R [GRANT]", example = `noko workflow serve --control 7 --store "$ROOT" --once --allow resume --if-revision 3 GRANT < "$TOKEN"`,
+		effect = {.Reads_Store, .Writes_Store, .Launches, .Listens}, effect_in = "binds 127.0.0.1 only; may write the store and launch agent steps in a new process if the revision matches; the bearer alone never grants launch",
+		grant = .Loopback_Store_Launch, condition = "private ROOT; revision R matches the owned head and the mutation ifRevision; repeat the entire matching GRANT or PGRANT to launch, none only redisplays; 64-hex token on stdin, bearer on the one request; workflowResume only; R 1 to 4096, 8 KiB document, 64 KiB response",
+		offline = `noko workflow status --store "$ROOT" --run-id 7; noko workflow serve --control --help`, limit = "one request, 60 seconds, 8 KiB document, R 1 to 4096, 64 KiB response", result = .Stream,
+	},
+	.Serve_Control_Continue = {
+		op = .Serve_Control_Continue, id = "noko.workflow.serve.control.continue", group = .Serve_Control, label = "serve one confirmed answer to a parked question over loopback GraphQL",
+		syntax = "noko workflow serve --control ID --store ROOT --once --allow continue --if-revision R --question-id Q GRANT", example = `noko workflow serve --control 7 --store "$ROOT" --once --allow continue --if-revision 3 --question-id "$QUESTION" GRANT < "$TOKEN"`,
+		effect = {.Reads_Store, .Writes_Store, .Launches, .Listens}, effect_in = "binds 127.0.0.1 only; consumes one answer once and resumes the run if revision and question match; the bearer alone never grants launch",
+		grant = .Loopback_Store_Launch, condition = "private ROOT; revision R and 224-hex question Q match the parked run and the mutation; the complete matching GRANT or PGRANT is required; the answer true or false is in the mutation only, both continue; 64-hex token on stdin, bearer on the one request; workflowContinue only; R 1 to 4096, 8 KiB document, 64 KiB response",
+		offline = `noko workflow status --store "$ROOT" --run-id 7; noko workflow serve --control --help`, limit = "one request, 60 seconds, 8 KiB document, R 1 to 4096, 64 KiB response", result = .Stream,
+	},
+	.Workflow_Continue = {
+		op = .Workflow_Continue, id = "noko.workflow.continue", group = .Continue, label = "answer one parked question and resume a saved run",
+		syntax = "noko workflow continue --store ROOT --run-id ID --question-id Q --if-revision R --answer true|false GRANT", example = `noko workflow continue --store "$ROOT" --run-id 7 --question-id "$QUESTION" --if-revision 3 --answer true GRANT`,
+		effect = {.Reads_Store, .Writes_Store, .Launches}, effect_in = "consumes the answer once and resumes the run, launching agent steps; never listens",
+		grant = .Store_Launch, condition = "private ROOT; the pending question and revision from status; each of the three options once in any order; the complete matching GRANT or PGRANT, never both; execution denies a missing grant; at most 72 tokens after the store and run id",
+		offline = `noko workflow status --store "$ROOT" --run-id 7; noko workflow continue --help`, limit = "run id ID is a positive decimal; at most 72 tokens after the store and run id", result = .Report,
 	},
 }
 

@@ -1,0 +1,211 @@
+package main
+
+// Replay runner for odin/operator/discovery.qnt.
+//
+// tests/quint_check.py converts each ITF trace into one tab separated line per state with
+// the typed inputs and the recorded answer. This runner applies each line to the
+// public production procedures operator.lookup and operator.at and compares hit,
+// ID, ordinal, group, grant, effects, result and bounds, init line included.
+// A malformed line is a decode fault with a fixed message and never reaches
+// production. Memory is checked with a tracking allocator.
+//
+// -define:OP_MUTANT=NAME perturbs the observation only, never the production
+// package, so a correct trace must diverge under each named mutant.
+
+import "core:fmt"
+import "core:mem"
+import "core:os"
+import "core:reflect"
+import "core:strconv"
+import "core:strings"
+import operator "../"
+
+MUTANT :: #config(OP_MUTANT, "")
+FIELDS :: 11
+MAX_LINE :: 4096
+
+Step :: struct {
+	op:      string,
+	key:     string,
+	idx:     int,
+	hit:     bool,
+	id:      string,
+	ordinal: int,
+	group:   string,
+	grant:   string,
+	effects: string,
+	result:  string,
+	bound:   string,
+}
+
+decode :: proc(line: string) -> (s: Step, ok: bool) {
+	if len(line) > MAX_LINE {
+		return {}, false
+	}
+	parts := strings.split(line, "\t", context.temp_allocator)
+	if len(parts) != FIELDS {
+		return {}, false
+	}
+	if parts[0] != "init" && parts[0] != "lookup" && parts[0] != "select" {
+		return {}, false
+	}
+	idx, idx_ok := strconv.parse_int(parts[2], 10)
+	ordinal, ord_ok := strconv.parse_int(parts[5], 10)
+	if !idx_ok || !ord_ok || (parts[3] != "true" && parts[3] != "false") {
+		return {}, false
+	}
+	return Step{parts[0], parts[1], idx, parts[3] == "true", parts[4], ordinal, parts[6], parts[7], parts[8], parts[9], parts[10]}, true
+}
+
+// The production answer, optionally perturbed by the named mutant.
+produce :: proc(s: Step) -> (e: operator.Entry, found: bool) {
+	switch s.op {
+	case "lookup":
+		e, found = operator.lookup(s.key)
+	case "select":
+		e, found = operator.at(s.idx)
+	case:
+		return {}, false
+	}
+	if !found {
+		return
+	}
+	when MUTANT == "swapped_mounts" {
+		if e.op == .Serve_Runtime_Events {
+			e, _ = operator.at(int(operator.Operation.Serve_Runtime_Models))
+		} else if e.op == .Serve_Runtime_Models {
+			e, _ = operator.at(int(operator.Operation.Serve_Runtime_Events))
+		}
+	} else when MUTANT == "shifted_lineage" {
+		if e.op == .Session_Lineage {
+			e, _ = operator.at(int(operator.Operation.Workflow_Rerun))
+		}
+	} else when MUTANT == "dropped_launch" {
+		e.effect -= {.Launches}
+	} else when MUTANT == "writable_read" {
+		if e.op == .Serve_Session_Diff {
+			e.effect += {.Writes_Store}
+		}
+	} else when MUTANT == "diff_64k" {
+		e.limit, _ = strings.replace_all(e.limit, "512 KiB", "64 KiB", context.temp_allocator)
+		e.condition, _ = strings.replace_all(e.condition, "512 KiB", "64 KiB", context.temp_allocator)
+	}
+	return
+}
+
+effects_csv :: proc(fx: operator.Effects) -> string {
+	b: strings.Builder
+	strings.builder_init(&b, context.temp_allocator)
+	first := true
+	for f in operator.Effect {
+		if f in fx {
+			if !first {
+				strings.write_string(&b, ",")
+			}
+			strings.write_string(&b, reflect.enum_string(f))
+			first = false
+		}
+	}
+	return strings.to_string(b)
+}
+
+mismatch :: proc(path: string, n: int, field: string) -> bool {
+	fmt.eprintfln("MISMATCH %s line %d field %s", path, n, field)
+	return false
+}
+
+replay_file :: proc(path: string) -> bool {
+	data, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		fmt.eprintfln("DECODE %s unreadable", path)
+		return false
+	}
+	defer delete(data)
+	lines := strings.split(string(data), "\n", context.temp_allocator)
+	steps := 0
+	for line, i in lines {
+		if len(line) == 0 {
+			continue
+		}
+		s, ok := decode(line)
+		if !ok {
+			fmt.eprintfln("DECODE %s line %d malformed", path, i + 1)
+			return false
+		}
+		if (steps == 0) != (s.op == "init") {
+			fmt.eprintfln("DECODE %s line %d init must be first and only first", path, i + 1)
+			return false
+		}
+		steps += 1
+		if s.op == "init" {
+			// The model starts with no answer; nothing is applied to production.
+			if s.hit || s.ordinal != -1 || s.id != "" {
+				return mismatch(path, i + 1, "init")
+			}
+			continue
+		}
+		e, found := produce(s)
+		if found != s.hit {
+			return mismatch(path, i + 1, "hit")
+		}
+		if !found {
+			if len(e.id) != 0 || s.ordinal != -1 || s.id != "" {
+				return mismatch(path, i + 1, "miss")
+			}
+			continue
+		}
+		if e.id != s.id {
+			return mismatch(path, i + 1, "id")
+		}
+		if int(e.op) != s.ordinal {
+			return mismatch(path, i + 1, "ordinal")
+		}
+		if s.group != "*" && reflect.enum_string(e.group) != s.group {
+			return mismatch(path, i + 1, "group")
+		}
+		if s.grant != "*" && reflect.enum_string(e.grant) != s.grant {
+			return mismatch(path, i + 1, "grant")
+		}
+		if s.effects != "*" && effects_csv(e.effect) != s.effects {
+			return mismatch(path, i + 1, "effects")
+		}
+		if s.result != "*" && reflect.enum_string(e.result) != s.result {
+			return mismatch(path, i + 1, "result")
+		}
+		if s.bound != "*" && !strings.contains(e.limit, s.bound) && !strings.contains(e.condition, s.bound) {
+			return mismatch(path, i + 1, "bound")
+		}
+	}
+	if steps == 0 {
+		fmt.eprintfln("DECODE %s empty", path)
+		return false
+	}
+	free_all(context.temp_allocator)
+	return true
+}
+
+main :: proc() {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	context.allocator = mem.tracking_allocator(&track)
+	code := 0
+	if len(os.args) < 2 {
+		fmt.eprintln("DECODE no trace files")
+		code = 1
+	}
+	for path in os.args[1:] {
+		if !replay_file(path) {
+			code = 1
+			break
+		}
+	}
+	if len(track.allocation_map) != 0 || len(track.bad_free_array) != 0 {
+		fmt.eprintfln("MEMORY %d leaked, %d bad frees", len(track.allocation_map), len(track.bad_free_array))
+		code = 1
+	}
+	mem.tracking_allocator_destroy(&track)
+	if code != 0 {
+		os.exit(code)
+	}
+	fmt.println("operator replay ok")
+}

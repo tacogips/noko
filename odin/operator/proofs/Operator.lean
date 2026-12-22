@@ -145,4 +145,72 @@ theorem lookup_sound (l : List Key) (k : Key) (j : Nat) (h : find l k 0 = some j
 theorem lookup_miss (l : List Key) (k : Key) (h : occ l k = 0) : find l k 0 = none :=
   find_none l 0 k h
 
+/-! Append-only growth. Entries added after an existing prefix never move an old
+key, and each new key resolves at the prefix length plus its suffix index. The
+native counterpart is the explicit literal order in operator_test.odin and the
+independent consumer, where 98 prior positions are checked beside seven new ones. -/
+
+theorem occ_append : ∀ (a b : List Key) (k : Key), occ (a ++ b) k = occ a k + occ b k
+  | [], b, k => by simp [occ]
+  | x :: xs, b, k => by
+    have ih := occ_append xs b k
+    show (if x = k then 1 else 0) + occ (xs ++ b) k = ((if x = k then 1 else 0) + occ xs k) + occ b k
+    rw [ih, Nat.add_assoc]
+
+/-- A duplicate-free prefix and a duplicate-free suffix with no shared key stay duplicate-free. -/
+theorem nodup_append : ∀ (a b : List Key), Nodup a → Nodup b →
+    (∀ k, 1 ≤ occ a k → occ b k = 0) → Nodup (a ++ b)
+  | [], b, _, hb, _ => hb
+  | x :: xs, b, ha, hb, hd => by
+    have ha' : occ xs x = 0 ∧ Nodup xs := ha
+    have e : (if x = x then 1 else 0 : Nat) = 1 := by simp
+    have hx : 1 ≤ occ (x :: xs) x := by
+      show 1 ≤ (if x = x then 1 else 0) + occ xs x
+      rw [e]
+      omega
+    have hbx : occ b x = 0 := hd x hx
+    have hd' : ∀ k, 1 ≤ occ xs k → occ b k = 0 := by
+      intro k hk
+      apply hd k
+      show 1 ≤ (if x = k then 1 else 0) + occ xs k
+      exact Nat.le_trans hk (Nat.le_add_left _ _)
+    have ih := nodup_append xs b ha'.2 hb hd'
+    show occ (xs ++ b) x = 0 ∧ Nodup (xs ++ b)
+    refine ⟨?_, ih⟩
+    rw [occ_append, ha'.1, hbx]
+
+theorem nth_append_left : ∀ (a b : List Key) (i : Nat) (k : Key),
+    nth a i = some k → nth (a ++ b) i = some k
+  | [], b, i, k, h => by simp [nth] at h
+  | x :: xs, b, 0, k, h => by simpa [nth] using h
+  | x :: xs, b, i + 1, k, h => by
+    have ih := nth_append_left xs b i k (by simpa [nth] using h)
+    simpa [nth] using ih
+
+theorem nth_append_right : ∀ (a b : List Key) (i : Nat) (k : Key),
+    nth b i = some k → nth (a ++ b) (a.length + i) = some k
+  | [], b, i, k, h => by simpa [nth] using h
+  | x :: xs, b, i, k, h => by
+    have ih := nth_append_right xs b i k h
+    have e : (x :: xs).length + i = (xs.length + i) + 1 := by
+      simp only [List.length_cons]
+      omega
+    rw [e]
+    simpa [nth] using ih
+
+/-- Every key of the old prefix keeps its lookup index after the suffix is appended. -/
+theorem old_key_keeps_index (a b : List Key) (hn : Nodup (a ++ b)) (i : Nat) (k : Key)
+    (h : nth a i = some k) : find (a ++ b) k 0 = some i :=
+  lookup_unambiguous (a ++ b) hn i k (nth_append_left a b i k h)
+
+/-- Every key of the suffix resolves at the prefix length plus its suffix index. -/
+theorem suffix_key_at_prefix_length (a b : List Key) (hn : Nodup (a ++ b)) (i : Nat) (k : Key)
+    (h : nth b i = some k) : find (a ++ b) k 0 = some (a.length + i) :=
+  lookup_unambiguous (a ++ b) hn (a.length + i) k (nth_append_right a b i k h)
+
+/-- Appending loses no miss: a key absent from both parts still misses. -/
+theorem appended_miss (a b : List Key) (k : Key) (ha : occ a k = 0) (hb : occ b k = 0) :
+    find (a ++ b) k 0 = none :=
+  lookup_miss (a ++ b) k (by rw [occ_append, ha, hb])
+
 end Operator

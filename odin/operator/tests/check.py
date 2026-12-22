@@ -575,10 +575,63 @@ ROWS += [
      "private ROOT; N is a confirmed derived run",
      'noko session status 8 --store "$ROOT" --output json; noko session lineage --help'),
 ]
+# Appended to ROWS last, after the topic, generation and occurrence entries.
+SERVE_DIFF_GROUP = "local session comparison host (one loopback GraphQL read of two saved runs; no launch, no write)"
+SERVE_READ_GROUP = "local session read hosts (one loopback GraphQL event page or model read of one saved run; no launch, no write)"
+SERVE_CONTROL_GROUP = "local workflow control hosts (one loopback GraphQL mutation of one saved run; each verb needs its own consent)"
+CONTINUE_GROUP = "local answer and resume (one parked question of one saved run; the answer is consumed once)"
+CONTROL_TAIL = "64-hex token on stdin, bearer on the one request"
+CONTROL_STATUS = 'noko workflow status --store "$ROOT" --run-id 7; noko workflow serve --control --help'
+SERVE_ROWS = [
+    (SERVE_DIFF_GROUP, "noko.workflow.serve.session-diff", "serve one comparison of two saved runs over loopback GraphQL",
+     "noko workflow serve --session-diff LEFT RIGHT --store ROOT --once",
+     ['noko workflow serve --session-diff 7 8 --store "$ROOT" --once < "$TOKEN"'],
+     "binds 127.0.0.1 only; reads two saved runs once, equal ids allowed; never launches, writes or repairs",
+     f"private ROOT; LEFT and RIGHT fixed at launch; {CONTROL_TAIL}; sessionDiff only, no arguments or aliases; bounds 60 seconds, 8 KiB document, 512 entries, 16384 nodes, 512 KiB response",
+     'noko session diff 7 8 --store "$ROOT" --output json; noko workflow serve --session-diff --help'),
+    (SERVE_READ_GROUP, "noko.workflow.serve.runtime.events", "serve one page of confirmed session events over loopback GraphQL",
+     "noko workflow serve --runtime N --store ROOT --once --events",
+     ['noko workflow serve --runtime 7 --store "$ROOT" --once --events < "$TOKEN"'],
+     "binds 127.0.0.1 only; reads one committed page of the journal once; never launches or writes",
+     f"private ROOT; {CONTROL_TAIL}; sessionEvents only, replaces sessionStatus; after 0 to 4096 default 0, limit 1 to 64 default 32, 8 KiB document, 64 KiB response",
+     'noko session events 7 --store "$ROOT"; noko workflow serve --runtime --help'),
+    (SERVE_READ_GROUP, "noko.workflow.serve.runtime.models", "serve the sealed model choices of one saved run over loopback GraphQL",
+     "noko workflow serve --runtime N --store ROOT --once --models",
+     ['noko workflow serve --runtime 7 --store "$ROOT" --once --models < "$TOKEN"'],
+     "binds 127.0.0.1 only; reads sealed choices once, no paths or digests; never probes a provider, launches or writes",
+     f"private ROOT; {CONTROL_TAIL}; sessionModels only, no arguments, replaces sessionStatus; 8 KiB document, 64 KiB response",
+     'noko workflow model inspect --store "$ROOT" --run-id 7; noko workflow serve --runtime --help'),
+    (SERVE_CONTROL_GROUP, "noko.workflow.serve.control.cancel", "serve one confirmed cancellation request over loopback GraphQL",
+     "noko workflow serve --control ID --store ROOT --once --allow cancel --if-revision R",
+     ['noko workflow serve --control 7 --store "$ROOT" --once --allow cancel --if-revision 3 < "$TOKEN"'],
+     "binds 127.0.0.1 only; records one cancellation request in the store if the revision matches; never launches",
+     f"private ROOT; revision R matches the owned head and the mutation ifRevision; no launch grant; {CONTROL_TAIL}; workflowCancel only; R 1 to 4096, 8 KiB document, 64 KiB response",
+     CONTROL_STATUS),
+    (SERVE_CONTROL_GROUP, "noko.workflow.serve.control.resume", "serve one confirmed resume request over loopback GraphQL",
+     "noko workflow serve --control ID --store ROOT --once --allow resume --if-revision R [GRANT]",
+     ['noko workflow serve --control 7 --store "$ROOT" --once --allow resume --if-revision 3 GRANT < "$TOKEN"'],
+     "binds 127.0.0.1 only; may write the store and launch agent steps in a new process if the revision matches; the bearer alone never grants launch",
+     f"private ROOT; revision R matches the owned head and the mutation ifRevision; repeat the entire matching GRANT or PGRANT to launch, none only redisplays; {CONTROL_TAIL}; workflowResume only; R 1 to 4096, 8 KiB document, 64 KiB response",
+     CONTROL_STATUS),
+    (SERVE_CONTROL_GROUP, "noko.workflow.serve.control.continue", "serve one confirmed answer to a parked question over loopback GraphQL",
+     "noko workflow serve --control ID --store ROOT --once --allow continue --if-revision R --question-id Q GRANT",
+     ['noko workflow serve --control 7 --store "$ROOT" --once --allow continue --if-revision 3 --question-id "$QUESTION" GRANT < "$TOKEN"'],
+     "binds 127.0.0.1 only; consumes one answer once and resumes the run if revision and question match; the bearer alone never grants launch",
+     f"private ROOT; revision R and 224-hex question Q match the parked run and the mutation; the complete matching GRANT or PGRANT is required; the answer true or false is in the mutation only, both continue; {CONTROL_TAIL}; workflowContinue only; R 1 to 4096, 8 KiB document, 64 KiB response",
+     CONTROL_STATUS),
+    (CONTINUE_GROUP, "noko.workflow.continue", "answer one parked question and resume a saved run",
+     "noko workflow continue --store ROOT --run-id ID --question-id Q --if-revision R --answer true|false GRANT",
+     ['noko workflow continue --store "$ROOT" --run-id 7 --question-id "$QUESTION" --if-revision 3 --answer true GRANT'],
+     "consumes the answer once and resumes the run, launching agent steps; never listens",
+     "private ROOT; the pending question and revision from status; each of the three options once in any order; the complete matching GRANT or PGRANT, never both; execution denies a missing grant; at most 72 tokens after the store and run id",
+     'noko workflow status --store "$ROOT" --run-id 7; noko workflow continue --help'),
+]
 WANT_IDS = [r[1] for r in ROWS]
 check(len(EVENTS_PRIOR) == 96 and WANT_IDS[:96] == EVENTS_PRIOR and len(WANT_IDS) == 98
       and WANT_IDS[96] == "noko.workflow.rerun" and WANT_IDS[97] == "noko.session.lineage",
       "98 IDs, the prior 96 unchanged, workflow rerun appended at 96 and session lineage last at 97")
+check(len(EVENTS_PRIOR) == 96 and WANT_IDS[:96] == EVENTS_PRIOR,
+      "the prior 96 IDs are unchanged before rerun and lineage")
 check(len(FAMILY_PRIOR) == 83 and FAMILY_PRIOR[:79] == MEMORY_PRIOR
       and FAMILY_PRIOR[79:] == ["noko.workflow.run-child", "noko.workflow.resume-child", "noko.workflow.cancel-child", "noko.session.family"]
       and WANT_IDS[:83] == FAMILY_PRIOR,
@@ -650,7 +703,19 @@ WANT_IDS = [r[1] for r in ROWS]
 check(len(GENERATION_PRIOR) == 100 and len(WANT_IDS) == 101 and WANT_IDS[:100] == GENERATION_PRIOR
       and WANT_IDS[100] == "noko.events.occurrence" and WANT_IDS[99] == "noko.workflow.serve.generation"
       and len(set(WANT_IDS)) == 101,
-      "101 distinct IDs, the prior 100 unchanged, event occurrence appended last at 100")
+      "101 distinct IDs, the prior 100 unchanged, event occurrence appended at 100")
+OCCURRENCE_PRIOR = list(WANT_IDS)
+ROWS += SERVE_ROWS
+WANT_IDS = [r[1] for r in ROWS]
+check(len(OCCURRENCE_PRIOR) == 101 and WANT_IDS[:101] == OCCURRENCE_PRIOR and len(WANT_IDS) == 108
+      and WANT_IDS[96:101] == ["noko.workflow.rerun", "noko.session.lineage", "noko.topic",
+                               "noko.workflow.serve.generation", "noko.events.occurrence"]
+      and WANT_IDS[101:] == ["noko.workflow.serve.session-diff", "noko.workflow.serve.runtime.events",
+                             "noko.workflow.serve.runtime.models", "noko.workflow.serve.control.cancel",
+                             "noko.workflow.serve.control.resume", "noko.workflow.serve.control.continue",
+                             "noko.workflow.continue"]
+      and len(set(WANT_IDS)) == 108,
+      "108 IDs, the prior 101 unchanged, seven installed host and continue entries appended at 101 to 107")
 
 
 def block(row):
@@ -757,12 +822,22 @@ def run(args, *, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, cwd
 # --------------------------------------------------------------------------
 # 1. Positive discovery: exact bytes, status 0, empty stderr, pipe and file.
 
+def first_difference(got, want):
+    got_lines, want_lines = got.split(b"\n"), want.split(b"\n")
+    for n, (a, b) in enumerate(zip(got_lines, want_lines), 1):
+        if a != b:
+            return f"line {n}: got {a[:200]!r} want {b[:200]!r}"
+    return f"lengths {len(got)} and {len(want)}, {len(got_lines)} and {len(want_lines)} lines"
+
+
 before = tree(SCRATCH)
 for alias in ("--help", "-h"):
     proc = run([alias])
     check(proc.returncode == 0, f"root {alias}: exit {proc.returncode}")
     check(proc.stderr == b"", f"root {alias}: stderr {proc.stderr!r}")
-    check(proc.stdout == EXPECTED, f"root {alias}: pipe bytes differ from the independent index")
+    check(proc.stdout == EXPECTED,
+          f"root {alias}: pipe bytes differ from the independent index; "
+          + (first_difference(proc.stdout, EXPECTED) if proc.stdout != EXPECTED else ""))
     check(structural(proc.stdout) is None, f"root {alias}: structure")
     with open(os.path.join(SCRATCH, "redirected.txt"), "wb") as sink:
         proc = run([alias], stdout=sink)
@@ -1086,6 +1161,206 @@ for args in (["workflow", "catalog", "list"], ["workflow", "catalog", "receipt",
     proc = run(args)
     check(proc.returncode == 1 and proc.stdout == b"", f"{args[2:4]}: unconfigured exit {proc.returncode}")
     check(tree(SCRATCH) == snapshot, f"{args[2:4]}: unconfigured read changed the scratch tree")
+# 7a. Installed loopback hosts and local continue: offline help is exact, and
+#     malformed tails exit 2 before any token read, bind, store access or launch.
+#     Expected bytes are authored here, never read from the registry or the binary.
+
+DIFF_USAGE = b"usage: noko workflow serve --session-diff LEFT RIGHT --store ROOT --once\n"
+RUNTIME_USAGE = b"usage: noko workflow serve --runtime N --store ROOT --once\n"
+CONTROL_USAGE = (b"usage: noko workflow serve --control ID --store ROOT --once --allow cancel|resume|continue "
+                 b"--if-revision R [--question-id Q] [GRANT]\n")
+DIFF_HELP = DIFF_USAGE + b"""Serve one confirmed comparison of two saved runs on 127.0.0.1 over GraphQL.
+LEFT and RIGHT are run ids (positive decimals, equal ids compare a run with
+itself) and ROOT an absolute private store. The ordered pair and the store are
+fixed at launch and no request can name another. Nothing launches, resumes,
+repairs or writes a run. stdin carries exactly 64 lowercase hex characters
+and one LF, then EOF. The request sends it as
+"Authorization: Bearer <secret>". On success stdout receives one line,
+http://127.0.0.1:PORT/graphql. Exactly one request is served, the server
+stops after 60 seconds (hard alarm at 61), and the response is at most 512 KiB.
+Query: { sessionDiff {
+  left { sessionId revision terminal rows }
+  right { sessionId revision terminal rows }
+  compatible equal definitionChanged policyChanged terminalChanged
+  added removed changed unchanged
+  entries { kind step wave item occurrence left right leftFailure rightFailure
+            leftAttempt rightAttempt leftIssuances rightIssuances resultChanged } } }
+One root field without arguments, no aliases, and a document of at most 8 KiB.
+Any valid subset of the fields may be selected. The answer equals the diff of
+noko session diff LEFT RIGHT --store ROOT --output json for the same confirmed
+heads. Ids, revisions and attempts are decimal strings. The four counts are
+null when the definitions are incompatible. A busy, missing, torn, stale or
+mismatched run answers with the RESOLVER error and null data, with no read
+detail.
+"""
+RUNTIME_HELP = RUNTIME_USAGE + b"""Serve one confirmed session receipt on 127.0.0.1 over GraphQL. N is the run id
+(a positive decimal) and ROOT an absolute private store. Nothing launches,
+resumes, repairs or writes a run. stdin carries exactly 64 lowercase hex
+characters and one LF, then EOF; the request sends it as
+"Authorization: Bearer <secret>". On success stdout receives one line,
+http://127.0.0.1:PORT/graphql. Exactly one request is served, the server
+stops after 60 seconds (hard alarm at 61), and the response is at most 64 KiB.
+Query: { sessionStatus { sessionId revision terminal { cause } } }
+With --events after --once the one root is instead sessionEvents(after: Int! = 0,
+limit: Int! = 32), one confirmed page of the committed journal as
+noko session events prints it. after is 0 to 4096 and limit is 1 to 64.
+With --models after --once the one root is instead sessionModels, the sealed
+model choices of the run as noko workflow model inspect reports them, with no
+arguments. It reads the committed prefix once and reveals no digests or paths.
+One root field and a document of at most 8 KiB. sessionId and revision are
+decimal strings; terminal is null for a confirmed nonterminal receipt,
+otherwise its cause. A missing, denied, corrupt or stale receipt answers with
+the RESOLVER error and null data, with no read detail.
+"""
+CONTROL_HELP = b"""usage: noko workflow serve --control ID --store ROOT --once --allow cancel --if-revision R
+       noko workflow serve --control ID --store ROOT --once --allow resume --if-revision R [GRANT]
+       noko workflow serve --control ID --store ROOT --once --allow continue --if-revision R --question-id Q GRANT
+Serve exactly one confirmed workflow mutation on 127.0.0.1 over GraphQL. ID is
+the run id (a positive decimal), ROOT an absolute private store, R the checked
+revision and Q the 224 hex character question id of a parked run. GRANT is the
+complete launch grant of "noko workflow resume" and is separate consent. stdin
+carries exactly 64 lowercase hex characters and one LF, then EOF; the request
+sends it as "Authorization: Bearer <secret>". On success stdout receives one
+line, http://127.0.0.1:PORT/graphql. Exactly one request is served, the server
+stops after 60 seconds (hard alarm at 61), and the response is at most 64 KiB.
+Mutation: workflowCancel(ifRevision: "R")
+          workflowResume(ifRevision: "R")
+          workflowContinue(ifRevision: "R", questionId: "Q", answer: true)
+Only the named mutation is mounted. The answer is true or false and both
+continue. The result is one String, the confirmed revision in decimal. A
+refused, stale, busy, unconfirmed or expired operation answers with a fixed
+error and no data. After a lost reply, inspect with "noko session status".
+"""
+CONTINUE_HELP = (b"usage: noko workflow continue --store ROOT --run-id ID --question-id Q --if-revision N --answer true|false GRANT\n"
+                 b"Answers the pending boolean question of a durable run exactly once, then resumes the run.\n"
+                 b"Q and N come from the pending_question object of the run, status or resume view.\n"
+                 b"GRANT is the complete grant that sealed the run, as for noko workflow resume.\n")
+snapshot = tree(SCRATCH)
+for args, want_out in ((["workflow", "serve", "--session-diff", "--help"], DIFF_HELP),
+                       (["workflow", "serve", "--runtime", "--help"], RUNTIME_HELP),
+                       (["workflow", "serve", "--control", "--help"], CONTROL_HELP),
+                       (["workflow", "continue", "--help"], CONTINUE_HELP)):
+    proc = run(args)  # stdin stays open and unwritten, so any read would time out
+    check(proc.returncode == 0 and proc.stderr == b"" and proc.stdout == want_out, f"{args[1:]}: exact help")
+    check(tree(SCRATCH) == snapshot and not os.path.exists(STORE) and not os.path.exists(SENTINEL),
+          f"{args[1:]}: help touched a store, the scratch tree or launched")
+    check(proc.stdout != EXPECTED, f"{args[1:]}: rendered the root index")
+for host_help in (DIFF_HELP, RUNTIME_HELP, CONTROL_HELP):
+    check(b"127.0.0.1" in host_help and b"60 seconds" in host_help, "host help names loopback and its deadline")
+# The registry's offline fields name exactly the help routes proved above.
+for ident, route in (("noko.workflow.serve.session-diff", "noko workflow serve --session-diff --help"),
+                     ("noko.workflow.serve.runtime.events", "noko workflow serve --runtime --help"),
+                     ("noko.workflow.serve.runtime.models", "noko workflow serve --runtime --help"),
+                     ("noko.workflow.serve.control.cancel", "noko workflow serve --control --help"),
+                     ("noko.workflow.serve.control.resume", "noko workflow serve --control --help"),
+                     ("noko.workflow.serve.control.continue", "noko workflow serve --control --help"),
+                     ("noko.workflow.continue", "noko workflow continue --help")):
+    row = [r for r in ROWS if r[1] == ident][0]
+    check(row[7].endswith(route), f"{ident}: offline help route")
+
+TOKEN_HEX = "0" * 64
+QUESTION = "ab" * 112
+GRANT_TAIL = list(GRANT)
+USAGE_REJECTED = [
+    # diff: missing once, missing operand, extra grant, alias-like operand, zero and leading-zero ids.
+    (["--session-diff", "1", "2", "--store", STORE], DIFF_USAGE),
+    (["--session-diff", "1", "--store", STORE, "--once"], DIFF_USAGE),
+    (["--session-diff", "1", "2", "--store", STORE, "--once", *GRANT_TAIL], DIFF_USAGE),
+    (["--session-diff", "1", "2", "--store", STORE, "--once", "--allow", "cancel"], DIFF_USAGE),
+    (["--session-diff", "0", "2", "--store", STORE, "--once"], DIFF_USAGE),
+    (["--session-diff", "01", "2", "--store", STORE, "--once"], DIFF_USAGE),
+    (["--session-diff", "1", "2", "--store", "relative", "--once"], DIFF_USAGE),
+    (["--session-diff", "1", "2", "--store", STORE, "--once", "--once"], DIFF_USAGE),
+    # runtime: swapped, stacked and repeated suffixes, missing once, mixed selectors.
+    (["--runtime", "7", "--store", STORE, "--events", "--once"], RUNTIME_USAGE),
+    (["--runtime", "7", "--store", STORE, "--once", "--events", "--models"], RUNTIME_USAGE),
+    (["--runtime", "7", "--store", STORE, "--once", "--models", "--events"], RUNTIME_USAGE),
+    (["--runtime", "7", "--store", STORE, "--once", "--events", "--events"], RUNTIME_USAGE),
+    (["--runtime", "7", "--store", STORE, "--once", "--models", "--models"], RUNTIME_USAGE),
+    (["--runtime", "7", "--store", STORE, "--events"], RUNTIME_USAGE),
+    (["--runtime", "7", "--store", STORE, "--once", "--session-diff", "1", "2"], RUNTIME_USAGE),
+    (["--runtime", "7", "--store", STORE, "--once", "--control", "7"], RUNTIME_USAGE),
+    (["--runtime", "0", "--store", STORE, "--once", "--events"], RUNTIME_USAGE),
+    # control: revisions 0 and 4097, cancel with consent, missing continue inputs, answer on the host, bad hex.
+    (["--control", "7", "--store", STORE, "--once", "--allow", "cancel", "--if-revision", "0"], CONTROL_USAGE),
+    (["--control", "7", "--store", STORE, "--once", "--allow", "cancel", "--if-revision", "4097"], CONTROL_USAGE),
+    (["--control", "7", "--store", STORE, "--once", "--allow", "resume", "--if-revision", "0"], CONTROL_USAGE),
+    (["--control", "7", "--store", STORE, "--once", "--allow", "resume", "--if-revision", "4097"], CONTROL_USAGE),
+    (["--control", "7", "--store", STORE, "--once", "--allow", "cancel", "--if-revision", "3", *GRANT_TAIL], CONTROL_USAGE),
+    (["--control", "7", "--store", STORE, "--once", "--allow", "continue", "--if-revision", "3", *GRANT_TAIL], CONTROL_USAGE),
+    (["--control", "7", "--store", STORE, "--once", "--allow", "continue", "--if-revision", "3", "--question-id", QUESTION], CONTROL_USAGE),
+    (["--control", "7", "--store", STORE, "--once", "--allow", "continue", "--if-revision", "3", "--question-id", QUESTION,
+      "--answer", "true", *GRANT_TAIL], CONTROL_USAGE),
+    (["--control", "7", "--store", STORE, "--once", "--allow", "continue", "--if-revision", "3", "--question-id", "ab" * 111,
+      *GRANT_TAIL], CONTROL_USAGE),
+    (["--control", "7", "--store", STORE, "--once", "--allow", "continue", "--if-revision", "3", "--question-id", "AB" * 112,
+      *GRANT_TAIL], CONTROL_USAGE),
+    (["--control", "7", "--store", STORE, "--once", "--allow", "bogus", "--if-revision", "3"], CONTROL_USAGE),
+    (["--control", "7", "--store", STORE, "--allow", "cancel", "--once", "--if-revision", "3"], CONTROL_USAGE),
+    (["--control", "7", "--store", STORE, "--once", "--allow", "cancel", "--allow", "resume", "--if-revision", "3"], CONTROL_USAGE),
+]
+snapshot = tree(SCRATCH)
+for tail, usage in USAGE_REJECTED:
+    proc = run(["workflow", "serve", *tail])  # held-open stdin: a token read would time out
+    label = " ".join(tail[:3]) + " ..."
+    check(proc.returncode == 2 and proc.stdout == b"" and proc.stderr == usage,
+          f"{label}: expected usage exit 2, got {proc.returncode} {proc.stderr[:60]!r}")
+    check(tree(SCRATCH) == snapshot and not os.path.exists(STORE) and not os.path.exists(SENTINEL),
+          f"{label}: rejection touched a store, the scratch tree or launched")
+    check(CANARY.encode() not in proc.stdout + proc.stderr, f"{label}: echoed a secret")
+# Direct continue: the question options vary in order but occur once each.
+DIRECT_BASE = ["--store", STORE, "--run-id", "7"]
+DIRECT_OPTS = ["--question-id", QUESTION, "--if-revision", "3", "--answer", "true"]
+DIRECT_BAD = [
+    ["workflow", "continue"],
+    ["workflow", "continue", *DIRECT_BASE],
+    ["workflow", "continue", *DIRECT_BASE, "--question-id", QUESTION, "--if-revision", "3", *GRANT_TAIL],
+    ["workflow", "continue", *DIRECT_BASE, "--if-revision", "3", "--answer", "true", *GRANT_TAIL],
+    ["workflow", "continue", *DIRECT_BASE, *DIRECT_OPTS, "--answer", "false", *GRANT_TAIL],
+    ["workflow", "continue", *DIRECT_BASE, *DIRECT_OPTS, "--question-id", QUESTION, *GRANT_TAIL],
+    ["workflow", "continue", *DIRECT_BASE, *DIRECT_OPTS, "--if-revision", "4", *GRANT_TAIL],
+    ["workflow", "continue", *DIRECT_BASE, "--question-id", "zz" * 112, "--if-revision", "3", "--answer", "true", *GRANT_TAIL],
+    ["workflow", "continue", *DIRECT_BASE, "--question-id", QUESTION, "--if-revision", "3", "--answer", "maybe", *GRANT_TAIL],
+    ["workflow", "continue", *DIRECT_BASE, "--question-id", QUESTION, "--if-revision", "3", "--answer"],
+    ["workflow", "continue", *DIRECT_BASE, *DIRECT_OPTS, *(["--x"] * 70)],
+]
+for args in DIRECT_BAD:
+    proc = run(args)
+    label = " ".join(args[:5]) + " ..."
+    check(proc.returncode == 2 and proc.stdout == b"", f"{label}: expected usage exit 2, got {proc.returncode}")
+    check(tree(SCRATCH) == snapshot and not os.path.exists(STORE) and not os.path.exists(SENTINEL),
+          f"{label}: rejection touched a store, the scratch tree or launched")
+
+
+def run_eof(args):
+    """Run with stdin at immediate EOF so a token read fails at once."""
+    return subprocess.run([EXE, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=ENV, cwd=CWD, timeout=20)
+
+
+# Valid tails pass the real parser, then refuse after parsing (empty token or missing store): never usage,
+# never an endpoint line, never a launch.
+VALID_TAILS = [
+    ["workflow", "serve", "--session-diff", "1", "1", "--store", STORE, "--once"],
+    ["workflow", "serve", "--runtime", "7", "--store", STORE, "--once", "--events"],
+    ["workflow", "serve", "--runtime", "7", "--store", STORE, "--once", "--models"],
+    ["workflow", "serve", "--control", "7", "--store", STORE, "--once", "--allow", "cancel", "--if-revision", "1"],
+    ["workflow", "serve", "--control", "7", "--store", STORE, "--once", "--allow", "resume", "--if-revision", "4096"],
+    ["workflow", "serve", "--control", "7", "--store", STORE, "--once", "--allow", "resume", "--if-revision", "3", *GRANT_TAIL],
+    ["workflow", "serve", "--control", "7", "--store", STORE, "--once", "--allow", "continue", "--if-revision", "3",
+     "--question-id", QUESTION, *GRANT_TAIL],
+    ["workflow", "continue", *DIRECT_BASE, "--answer", "false", "--if-revision", "3", "--question-id", QUESTION, *GRANT_TAIL],
+    ["workflow", "continue", *DIRECT_BASE, *DIRECT_OPTS, *GRANT_TAIL],
+]
+for args in VALID_TAILS:
+    proc = run_eof(args)
+    label = " ".join(args[:4]) + " ..."
+    check(proc.returncode not in (0, 2) and proc.returncode > 0, f"{label}: expected post-parse refusal, got {proc.returncode}")
+    check(b"usage:" not in proc.stderr and b"http://127.0.0.1" not in proc.stdout, f"{label}: usage or endpoint line")
+    check(tree(SCRATCH) == snapshot and not os.path.exists(STORE) and not os.path.exists(SENTINEL),
+          f"{label}: refusal created a store, changed the scratch tree or launched")
+    check(CANARY.encode() not in proc.stdout + proc.stderr, f"{label}: echoed a secret")
+
 # 7. Knowledge help is pure and exact; every ID in the index is a real verb.
 
 snapshot = tree(SCRATCH)
